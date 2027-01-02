@@ -382,23 +382,19 @@ pub fn escape_like_pattern(q: &str) -> String {
 /// Validate a link href against the canonical allowlist (http/https/mailto,
 /// no control or whitespace characters, no protocol-relative URLs, <=2048).
 pub fn validate_href(href: &str) -> Result<(), NotesError> {
-    if href.chars().any(char::is_control) {
+    if href.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(NotesError::InvalidLink);
     }
-    let trimmed = trim_ws(href);
-    if trimmed.is_empty() || trimmed.chars().count() > LINK_MAX {
+    if href.is_empty() || href.chars().count() > LINK_MAX {
         return Err(NotesError::InvalidLink);
     }
-    if trimmed.chars().any(is_ws) {
+    if href.starts_with("//") {
         return Err(NotesError::InvalidLink);
     }
-    if trimmed.starts_with("//") {
-        return Err(NotesError::InvalidLink);
-    }
-    let Some(colon) = trimmed.find(':') else {
+    let Some(colon) = href.find(':') else {
         return Err(NotesError::InvalidLink);
     };
-    let scheme = &trimmed[..colon];
+    let scheme = &href[..colon];
     if scheme.is_empty()
         || !scheme
             .chars()
@@ -413,20 +409,20 @@ pub fn validate_href(href: &str) -> Result<(), NotesError> {
     let scheme_lower = scheme.to_ascii_lowercase();
     match scheme_lower.as_str() {
         "http" | "https" => {
-            let lower = trimmed.to_ascii_lowercase();
+            let lower = href.to_ascii_lowercase();
             let prefix = format!("{scheme_lower}://");
             if !lower.starts_with(&prefix) {
                 return Err(NotesError::InvalidLink);
             }
-            let rest = &trimmed[prefix.len()..];
-            let authority = rest.split('/').next().unwrap_or("");
+            let rest = &href[prefix.len()..];
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
             if authority.is_empty() {
                 return Err(NotesError::InvalidLink);
             }
             Ok(())
         }
         "mailto" => {
-            if trimmed.chars().count() <= "mailto:".len() {
+            if href.chars().count() <= "mailto:".len() {
                 return Err(NotesError::InvalidLink);
             }
             Ok(())

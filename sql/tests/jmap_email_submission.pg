@@ -1,6 +1,6 @@
 -- pgTAP: jmap_email_submission.sql — submission set + get/query (B2)
 BEGIN;
-SELECT plan(40);
+SELECT plan(98);
 
 INSERT INTO domains (name, is_local) VALUES ('sub.test', TRUE)
 ON CONFLICT (name) DO NOTHING;
@@ -563,6 +563,351 @@ SELECT cmp_ok(
   '=',
   2,
   'jmap_email_submission_query computes total before LIMIT pagination (#259)');
+
+-- RFC 8621 §§7, 7.1, 7.3 and 7.5. Identity and mailbox identifiers use
+-- different namespaces. Even the same numeric suffix can name two senders.
+INSERT INTO aliases(id,mailbox_id,domain_id,email)
+SELECT user_id,id,domain_id,CASE id WHEN 5501 THEN 'alias@sub.test' ELSE 'foreign@sub.test' END
+FROM mailboxes WHERE id IN (5501,5502);
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,bcc_addrs,
+                     size_bytes,thread_id,raw_ref,received_at,is_draft,submission_handed_off)
+SELECT n,5501,get_tag_id('Drafts',5501),'<identity-'||n||'@sub.test>','Identity',
+       CASE WHEN n IN (5651,5653,5657) THEN 'ALIAS@sub.test' ELSE 'u@sub.test' END,
+       '[{"email":"to@ext.com"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+       12,'identity-'||n,'raw-'||n,now(),true,false
+FROM generate_series(5650,5657) n;
+INSERT INTO message_tags(message_id,received_at,tag_id,added_by,is_primary)
+SELECT id,received_at,folder_id,'test',true FROM messages
+WHERE mailbox_id=5501 AND id BETWEEN 5650 AND 5657;
+
+SELECT jmap_email_submission_set(5501,105501,'{
+ "legacy":{"emailId":"5650","sendAt":"2100-01-01T00:00:00Z"},
+ "alias":{"emailId":"5651","identityId":"a105501","sendAt":"2100-01-02T00:00:00Z"},
+ "primary":{"emailId":"5652","identityId":"i105501","sendAt":"2100-01-03T00:00:00Z"},
+ "inferred":{"emailId":"5653","sendAt":"2100-01-04T00:00:00Z"},
+ "wrong":{"emailId":"5654","identityId":"a105501","sendAt":"2100-01-05T00:00:00Z"}
+}') AS identity_set \gset
+SELECT is((SELECT jsonb_object_agg(key,value->>'id') FROM jsonb_each(:'identity_set'::jsonb->'created')),
+  '{"legacy":"5650","alias":"5651","primary":"5652","inferred":"5653"}'::jsonb,
+  'a mismatched selector cannot reject successful siblings');
+SELECT is(:'identity_set'::jsonb->'notCreated',
+  '{"wrong":{"type":"invalidProperties","description":"Invalid submission identity"}}'::jsonb,
+  'a real but mismatched personal alias is not the authorized primary');
+SELECT is((SELECT jsonb_object_agg(payload->>'message_id',payload->>'jmap_identity_id')
+  FROM scheduled_actions WHERE mailbox_id=5501 AND action_kind='send'
+    AND payload->>'message_id' IN ('5650','5651','5652','5653','5654')),
+  '{"5650":"i105501","5651":"a105501","5652":"i105501","5653":"a105501"}'::jsonb,
+  'each scheduled action pins the exact prefixed ID, also when omitted on create');
+UPDATE scheduled_actions SET payload=payload-'jmap_identity_id'
+WHERE mailbox_id=5501 AND action_kind='send' AND payload->>'message_id'='5650';
+UPDATE scheduled_actions SET status='enqueued'
+WHERE mailbox_id=5501 AND action_kind='send' AND payload->>'message_id'='5653';
+
+-- The held or deferred metadata must never be copied from a client object.
+SET LOCAL app.capture_notify = 'on';
+SELECT jmap_email_state AS prior_state,sending_sent_today AS prior_sent,used_bytes AS prior_size,
+       notify_count('tag:5501') AS prior_notify,
+       (SELECT count(*) FROM approval_requests WHERE requester_user_id=105501) AS prior_approvals
+FROM mailboxes WHERE id=5501 \gset
+SELECT jmap_email_submission_set(5501,105501,'{
+ "foreign":{"emailId":"5654","identityId":"a105502"},
+ "wrongUser":{"emailId":"5654","identityId":"i105502"},
+ "numeric":{"emailId":"5654","identityId":105501},
+ "raw":{"emailId":"5654","identityId":"5501"},
+ "null":{"emailId":"5654","identityId":null},
+ "padded":{"emailId":"5654","identityId":"i0105501"},
+ "retired":{"emailId":"5654","identityId":"d5501"}
+}', '{"foreign":"forbidden-blob"}') AS rejected \gset
+SELECT is((SELECT jsonb_object_agg(key,value->>'type') FROM jsonb_each(:'rejected'::jsonb->'notCreated')),
+  '{"foreign":"invalidProperties","wrongUser":"invalidProperties","numeric":"invalidProperties",
+    "raw":"invalidProperties","null":"invalidProperties","padded":"invalidProperties","retired":"forbidden"}'::jsonb,
+  'the worker reducer independently rejects malformed, raw, retired and wrong-scope IDs');
+SELECT ok(:'rejected'::jsonb->'created'='{}'::jsonb
+  AND (SELECT jmap_email_state=:prior_state AND sending_sent_today=:prior_sent AND used_bytes=:prior_size
+       FROM mailboxes WHERE id=5501)
+  AND notify_count('tag:5501')=:prior_notify
+  AND (SELECT count(*) FROM approval_requests WHERE requester_user_id=105501)=:prior_approvals
+  AND EXISTS (SELECT FROM messages m JOIN message_tags t ON (t.message_id,t.received_at)=(m.id,m.received_at)
+      WHERE m.mailbox_id=5501 AND m.id=5654 AND m.raw_ref='raw-5654' AND m.is_draft
+        AND t.tag_id=get_tag_id('Drafts',5501) AND t.is_primary)
+  AND NOT EXISTS (SELECT FROM scheduled_actions WHERE mailbox_id=5501 AND payload->>'message_id'='5654')
+  AND NOT EXISTS (SELECT FROM outbound_queue WHERE mailbox_id=5501 AND message_id='<identity-5654@sub.test>')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=5501 AND message_id='<identity-5654@sub.test>'),
+  'rejections leave the source, quota, queue, state, approvals and notifications unchanged');
+SET LOCAL app.capture_notify = 'off';
+
+SELECT is(jmap_email_submission_get(5501,ARRAY[5651]::bigint[])#>>'{list,0,identityId}','a105501',
+  'worker get reads the bound alias with no app context');
+SELECT is(jmap_email_submission_query(5501,'{"identityIds":["a105501"]}')->'ids','["5651","5653"]'::jsonb,
+  'worker query includes pending and enqueued alias submissions');
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,bcc_addrs,
+                     size_bytes,thread_id,raw_ref,received_at,is_draft,submission_handed_off)
+VALUES (5671,5502,get_tag_id('Drafts',5502),'<identity-foreign@sub.test>','Foreign',
+        'rcpt@sub.test','[{"email":"to@ext.com"}]','[]','[]',12,'identity-foreign','foreign-ref',now(),true,false);
+SELECT is(jmap_email_submission_set(5502,105502,
+  '{"foreign":{"emailId":"5671","identityId":"i105502","sendAt":"2100-01-03T00:00:00Z"}}')
+  #>>'{created,foreign,undoStatus}','pending','the foreign mailbox has a real bound pending action');
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '105501';
+SET LOCAL app.current_mailbox_id = '5501';
+SELECT jmap_email_submission_get(5501,ARRAY[5650,5651,5651,5652,5653,999991,999991,999992]::bigint[]) AS fetched \gset
+SELECT is((SELECT jsonb_agg(jsonb_build_array(value->>'id',value->>'identityId') ORDER BY ord)
+  FROM jsonb_array_elements(:'fetched'::jsonb->'list') WITH ORDINALITY a(value,ord)),
+  '[["5650",null],["5651","a105501"],["5652","i105501"],["5653","a105501"]]'::jsonb,
+  'scoped get returns each stored identity once and does not guess from legacy authority');
+SELECT ok(NOT (:'fetched'::jsonb#>'{list,0}' ? 'identityId')
+  AND NOT (jmap_email_submission_get(5501,ARRAY[5591]::bigint[])#>'{list,0}' ? 'identityId')
+  AND :'fetched'::jsonb->'notFound'='["999991","999992"]'::jsonb,
+  'both kinds of legacy row remain visible, missing IDs are disjoint and unique');
+SELECT is(jmap_email_submission_get(5501,ARRAY[]::bigint[])->'list','[]'::jsonb,
+  'explicitly empty get selects no actions');
+SELECT jmap_email_submission_query(5501,'{"identityIds":["a105501","a105501"]}',1,1) AS alias_page \gset
+SELECT is(jsonb_build_array(:'alias_page'::jsonb->'total',:'alias_page'::jsonb->'ids'),
+  '[2,["5653"]]'::jsonb,'alias membership filters before total, offset and limit');
+SELECT jmap_email_submission_query(5501,'{"identityIds":["a105501"]}',2,1) AS end_page \gset
+SELECT is(jsonb_build_array(:'end_page'::jsonb->'total',:'end_page'::jsonb->'ids'),
+  '[2,[]]'::jsonb,'an empty page keeps the full filtered count');
+SELECT is(jmap_email_submission_query(5501,'{"identityIds":["i105501"],"emailIds":["5650","5651","5652","5653","5591"]}')->'ids',
+  '["5652"]'::jsonb,'primary filtering excludes alias and legacy rows on the same account');
+SELECT is(jmap_email_submission_query(5501,'{"identityIds":["i105501","a105501"],
+  "after":"2100-01-02T00:00:00Z","before":"2100-01-04T00:00:00Z",
+  "threadIds":["identity-5651"],"undoStatus":"pending"}')->'ids',
+  '["5651"]'::jsonb,'identity combines with inclusive after, exclusive before, thread and undo');
+SELECT ok((SELECT bool_and(jmap_email_submission_query(5501,jsonb_build_object('identityIds',entry))->>'total'='0')
+  FROM jsonb_array_elements('[null,42,{},[],"i105501",["5501","i5501","a105502","d5501","a0105501"],
+                              ["i105501",null],["a105501",false]]') entry),
+  'raw, foreign and malformed identity lists cannot widen the SQL query');
+SELECT is(jmap_email_submission_get(5502,NULL)->'list','[]'::jsonb,
+  'application reads cannot cross the selected mailbox');
+SELECT is(jmap_email_submission_query(5502,'{"identityIds":["i105502"]}')->>'total','0',
+  'foreign filters cannot change application mailbox scope');
+SET LOCAL ROLE setjoin_worker;
+
+-- Damaged bindings remain available for an unfiltered listing only.
+SELECT is(jmap_email_submission_set(5501,105501,
+  '{"corrupt":{"emailId":"5655","sendAt":"2100-02-01T00:00:00Z"}}')#>>'{created,corrupt,id}',
+  '5655','malformed-evidence control begins as a real schedule');
+UPDATE scheduled_actions SET payload=jsonb_set(payload,'{jmap_identity_id}','"a9223372036854775808"')
+ WHERE mailbox_id=5501 AND action_kind='send' AND payload->>'message_id'='5655';
+SELECT ok(NOT (jmap_email_submission_get(5501,ARRAY[5655]::bigint[])#>'{list,0}' ? 'identityId')
+  AND jmap_email_submission_query(5501,'{"identityIds":["a9223372036854775808"]}')->>'total'='0',
+  'an out-of-range stored alias is not a real selector');
+UPDATE scheduled_actions SET payload=payload||'{"jmap_identity_id":"i105501","actor_user_id":105502}'
+ WHERE mailbox_id=5501 AND action_kind='send' AND payload->>'message_id'='5655';
+SELECT ok(NOT (jmap_email_submission_get(5501,ARRAY[5655]::bigint[])#>'{list,0}' ? 'identityId')
+  AND jmap_email_submission_query(5501,'{"identityIds":["i105501"],"emailIds":["5655"]}')->>'total'='0',
+  'inconsistent authority and actor cannot produce a binding');
+SELECT is(jmap_email_submission_set(5501,105501,
+  '{"encrypted":{"emailId":"5656","onSendUndoWindowSeconds":90}}',
+  '{"encrypted":"ciphertext"}','{"encrypted":true}')#>>'{created,encrypted,undoStatus}',
+  'pending','the encrypted owner undo path schedules a real action');
+SELECT jmap_email_submission_get(5501,ARRAY[5656]::bigint[])#>'{list,0}' AS sealed \gset
+SELECT ok(:'sealed'::jsonb->>'identityId'='i105501'
+  AND :'sealed'::jsonb->>'undoSendBefore'=:'sealed'::jsonb->>'sendAt'
+  AND jmap_email_submission_query(5501,'{"identityIds":["i105501"],"emailIds":["5656"]}')->'ids'='["5656"]',
+  'encrypted undo snapshots the same identity and deadline as its pending projection');
+
+-- A duplicate send is legal (rule_replay_handoff.pg). Choose one physical
+-- action before applying any filter. Cancellation deliberately uses UUID order.
+SELECT is(jmap_email_submission_set(5501,105501,
+  '{"first":{"emailId":"5657","sendAt":"2101-01-02T00:00:00Z"}}')#>>'{created,first,id}',
+  '5657','duplicate control begins with one bound alias');
+SELECT id AS first_uuid, payload AS first_payload FROM scheduled_actions
+ WHERE mailbox_id=5501 AND action_kind='send' AND payload->>'message_id'='5657' \gset
+INSERT INTO scheduled_actions(id,action_kind,mailbox_id,fire_at,payload,dedup_key)
+SELECT '00000000-0000-0000-0000-000000000001','send',mailbox_id,'2101-01-01T00:00:00Z',
+       jsonb_build_object('message_id',id,'received_at',received_at,'undo',true),
+       '00000000-0000-0000-0000-000000000001'
+FROM messages WHERE mailbox_id=5501 AND id=5657;
+SELECT jmap_email_submission_get(5501,ARRAY[5657,5657,999991,999991]::bigint[]) AS duplicate \gset
+SELECT is(:'duplicate'::jsonb->'list',
+  '[{"id":"5657","emailId":"5657","undoStatus":"pending","sendAt":"2101-01-01T00:00:00+00:00",
+     "undoSendBefore":"2101-01-01T00:00:00+00:00"}]'::jsonb,
+  'an earlier unbound action cannot inherit the alias of a different UUID');
+SELECT is(:'duplicate'::jsonb->'notFound','["999991"]'::jsonb,'duplicate action and request IDs stay disjoint');
+SELECT is(jmap_email_submission_query(5501,'{"identityIds":["a105501"],"emailIds":["5657"]}')->>'total',
+  '0','filtering cannot reveal a later bound action');
+SELECT is(jmap_email_submission_query(5501,'{"emailIds":["5657"],"after":"2101-01-02T00:00:00Z"}')->>'total',
+  '0','date filtering cannot select the hidden sibling');
+UPDATE scheduled_actions SET fire_at='2101-01-03T00:00:00Z' WHERE mailbox_id=5501
+  AND id='00000000-0000-0000-0000-000000000001' AND action_kind='send';
+SELECT ok(:'first_uuid'::uuid>'00000000-0000-0000-0000-000000000001'::uuid AND
+  jmap_email_submission_query(5501,'{"emailIds":["5657"]}')->>'total'='1',
+  'earliest send now has the larger UUID and counts once');
+SELECT jmap_email_submission_get(5501,ARRAY[5657]::bigint[])->'list' AS first_visible \gset
+SELECT is(:'first_visible'::jsonb,
+  '[{"id":"5657","emailId":"5657","identityId":"a105501","undoStatus":"pending",
+     "sendAt":"2101-01-02T00:00:00+00:00","undoSendBefore":null}]'::jsonb,
+  'the first bound action supplies both its identity and its own undo flag');
+SELECT is(message_cancel(5501,5657)->>'cancelled','true','cancellation removes the smaller UUID');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(id,payload)) FROM scheduled_actions
+  WHERE mailbox_id=5501 AND action_kind='send' AND payload->>'message_id'='5657'),
+  jsonb_build_array(jsonb_build_array(:'first_uuid',:'first_payload'::jsonb)),
+  'only the untouched larger UUID survives cancellation');
+SELECT is(jmap_email_submission_get(5501,ARRAY[5657]::bigint[])->'list',:'first_visible'::jsonb,
+  'the survivor alone supplies identity and undo fields after cancellation');
+SELECT is(jmap_email_submission_query(5501,'{"emailIds":["5657"],"identityIds":["a105501"],
+  "undoStatus":"pending","before":"2101-01-03T00:00:00Z"}')->'ids','["5657"]'::jsonb,
+  'the surviving identity and release time still match together');
+
+-- Another real submission of the same public ID selects a different sender.
+UPDATE messages SET from_addr='u@sub.test' WHERE mailbox_id=5501 AND id=5657 AND received_at=now();
+SELECT is(jmap_email_submission_set(5501,105501,
+  '{"other":{"emailId":"5657","identityId":"i105501","sendAt":"2101-01-02T00:00:00Z"}}')
+  #>>'{created,other,id}','5657','the same draft may have a second identity on another action');
+SELECT id AS other_uuid FROM scheduled_actions WHERE mailbox_id=5501 AND action_kind='send'
+  AND payload->>'message_id'='5657' AND id<>:'first_uuid' \gset
+SELECT is(jmap_email_submission_get(5501,ARRAY[5657]::bigint[])#>>'{list,0,identityId}',
+  CASE WHEN :'first_uuid'::uuid<:'other_uuid'::uuid THEN 'a105501' ELSE 'i105501' END,
+  'equal release times are resolved by UUID, independent of current draft From');
+SELECT is(jmap_email_submission_query(5501,jsonb_build_object('emailIds','["5657"]'::jsonb,
+  'identityIds',jsonb_build_array(CASE WHEN :'first_uuid'::uuid<:'other_uuid'::uuid
+    THEN 'i105501' ELSE 'a105501' END)))->>'total','0',
+  'the other bound identity cannot select the hidden action at a tie');
+UPDATE scheduled_actions SET fire_at='2101-01-04T00:00:00Z'
+ WHERE mailbox_id=5501 AND id=:'other_uuid' AND action_kind='send';
+SELECT is(jmap_email_submission_query(5501,'{"identityIds":["i105501"],"emailIds":["5657"]}')->'ids',
+  '[]'::jsonb,'a later primary cannot override the earlier alias');
+UPDATE scheduled_actions SET status='done' WHERE mailbox_id=5501 AND id=:'first_uuid' AND action_kind='send';
+SELECT is(jmap_email_submission_get(5501,ARRAY[5657]::bigint[])#>>'{list,0,identityId}',
+  'i105501','when the first action leaves, the other independently bound action becomes visible');
+SELECT is(jmap_email_submission_query(5501,'{"identityIds":["i105501"],"emailIds":["5657"]}')->'ids',
+  '["5657"]'::jsonb,'query follows the same representative as get after the transition');
+
+SELECT is(jmap_email_submission_set(5501,105501,
+  '{"same":{"emailId":"5657","identityId":"i105501","sendAt":"2101-01-05T00:00:00Z"}}')
+  #>>'{created,same,undoStatus}','pending','the same sender can have another pending action');
+SELECT is(jsonb_build_array(
+    jmap_email_submission_get(5501,ARRAY[5657]::bigint[])->'list',
+    jmap_email_submission_query(5501,'{"identityIds":["i105501"],"emailIds":["5657"]}')->'total'),
+  '[[{"id":"5657","emailId":"5657","identityId":"i105501","undoStatus":"pending",
+      "sendAt":"2101-01-04T00:00:00+00:00","undoSendBefore":null}],1]'::jsonb,
+  'equal bindings return one object with one release time and count once');
+
+-- identity_address_admission.pg permits a same-person alias with the
+-- primary address. RFC 8621 §7 preserves the selected ID for each action.
+INSERT INTO aliases(id,mailbox_id,domain_id,email,is_primary)
+SELECT 105503,id,domain_id,email,false FROM mailboxes WHERE id=5501 AND user_id=105501;
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,bcc_addrs,
+                     size_bytes,thread_id,raw_ref,received_at,is_draft,submission_handed_off)
+SELECT n,5501,get_tag_id('Drafts',5501),'<same-'||n||'@sub.test>','Same address','U@Sub.Test',
+       '[{"email":"to@ext.com"}]'::jsonb,'[]'::jsonb,'[]'::jsonb,
+       12,'same-'||n,'raw-'||n,now(),true,false
+FROM generate_series(5660,5667) n;
+INSERT INTO message_tags(message_id,received_at,tag_id,added_by,is_primary)
+SELECT id,received_at,folder_id,'test',true FROM messages
+WHERE mailbox_id=5501 AND id BETWEEN 5660 AND 5667;
+SELECT jmap_email_submission_set(5501,105501,'{
+  "omitted":{"emailId":"5660","sendAt":"2102-01-01T00:00:00Z"},
+  "alias":{"emailId":"5661","identityId":"a105503","sendAt":"2102-01-02T00:00:00Z"},
+  "primary":{"emailId":"5662","identityId":"i105501","sendAt":"2102-01-03T00:00:00Z"}
+}') AS same_address \gset
+SELECT is((SELECT jsonb_object_agg(key,value->>'id') FROM jsonb_each(:'same_address'::jsonb->'created')),
+  '{"omitted":"5660","alias":"5661","primary":"5662"}'::jsonb,
+  'mixed-case From accepts the selected alias, selected primary and omitted selector');
+SELECT is((SELECT jsonb_object_agg(payload->>'message_id',payload->>'jmap_identity_id')
+  FROM scheduled_actions WHERE mailbox_id=5501 AND action_kind='send'
+    AND payload->>'message_id' IN ('5660','5661','5662')),
+  '{"5660":"i105501","5661":"a105503","5662":"i105501"}'::jsonb,
+  'omission prefers the primary and explicit selection persists the exact alias');
+
+DELETE FROM aliases WHERE mailbox_id=5501 AND id=105503;
+INSERT INTO aliases(id,mailbox_id,domain_id,email,is_primary)
+SELECT 105504,id,domain_id,email,false FROM mailboxes WHERE id=5501 AND user_id=105501;
+SET LOCAL app.capture_notify = 'on';
+SELECT jmap_email_state AS same_state,sending_sent_today AS same_sent,used_bytes AS same_size,
+       notify_count('tag:5501') AS same_notify FROM mailboxes WHERE id=5501 \gset
+SELECT jmap_email_submission_set(5501,105501,'{
+  "stale":{"emailId":"5663","identityId":"a105503","sendAt":"2102-01-04T00:00:00Z"},
+  "other":{"emailId":"5663","identityId":"a105501","sendAt":"2102-01-05T00:00:00Z"}
+}', '{"stale":"stale-wire","other":"other-wire"}') AS stale_alias \gset
+SELECT is((SELECT jsonb_object_agg(key,value->>'type') FROM jsonb_each(:'stale_alias'::jsonb->'notCreated')),
+  '{"stale":"invalidProperties","other":"invalidProperties"}'::jsonb,
+  'a retired ID and a differently addressed alias cannot fall back to the primary or replacement');
+SELECT ok(:'stale_alias'::jsonb->'created'='{}'::jsonb
+  AND (SELECT jmap_email_state=:same_state AND sending_sent_today=:same_sent AND used_bytes=:same_size
+       FROM mailboxes WHERE id=5501)
+  AND notify_count('tag:5501')=:same_notify
+  AND EXISTS (SELECT FROM messages m JOIN message_tags t ON (t.message_id,t.received_at)=(m.id,m.received_at)
+    WHERE m.mailbox_id=5501 AND m.id=5663 AND m.is_draft AND m.raw_ref='raw-5663'
+      AND t.tag_id=get_tag_id('Drafts',5501) AND t.is_primary)
+  AND NOT EXISTS (SELECT FROM scheduled_actions WHERE mailbox_id=5501 AND payload->>'message_id'='5663')
+  AND NOT EXISTS (SELECT FROM approval_requests WHERE requester_user_id=105501 AND payload->>'p_source_message_id'='5663')
+  AND NOT EXISTS (SELECT FROM outbound_queue WHERE mailbox_id=5501 AND message_id='<same-5663@sub.test>')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=5501 AND message_id='<same-5663@sub.test>'),
+  'refused stale and unrelated aliases leave the draft, scheduling, quota and notification state intact');
+SET LOCAL app.capture_notify = 'off';
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT jsonb_object_agg(value->>'id',value->>'identityId')
+  FROM jsonb_array_elements(jmap_email_submission_get(5501,ARRAY[5660,5661,5662]::bigint[])->'list')),
+  '{"5660":"i105501","5661":"a105503","5662":"i105501"}'::jsonb,
+  'get retains the historical alias after deletion and recreation at the primary address');
+SELECT jmap_email_submission_query(5501,
+  '{"identityIds":["i105501"],"emailIds":["5660","5661","5662"]}',1,1) AS primary_page \gset
+SELECT is(jsonb_build_array(:'primary_page'::jsonb->'total',:'primary_page'::jsonb->'ids'),
+  '[2,["5662"]]'::jsonb,'primary page excludes the explicit alias before limiting');
+SELECT jmap_email_submission_query(5501,'{"identityIds":["a105503"]}',0,1) AS same_page \gset
+SELECT is(jsonb_build_array(:'same_page'::jsonb->'total',:'same_page'::jsonb->'ids'),
+  '[1,["5661"]]'::jsonb,'only the originally selected ID matches the alias submission');
+SELECT is(jmap_email_submission_query(5501,'{"identityIds":["a105504"]}')->>'total','0',
+  'recreating the address does not transfer the historical submission');
+
+-- A primary ID can only have been issued for the personal mailbox
+-- recorded in its authority. None of these actions loses unfiltered visibility.
+SET LOCAL ROLE setjoin_worker;
+SELECT jmap_email_submission_set(5501,105501,'{
+  "missing":{"emailId":"5664","sendAt":"2102-02-01T00:00:00Z"},
+  "null":{"emailId":"5665","sendAt":"2102-02-02T00:00:00Z"},
+  "text":{"emailId":"5666","sendAt":"2102-02-03T00:00:00Z"},
+  "other":{"emailId":"5667","sendAt":"2102-02-04T00:00:00Z"}
+}') AS malformed_controls \gset
+SELECT is(jmap_email_submission_query(5501,
+  '{"emailIds":["5664","5665","5666","5667"],"identityIds":["i105501"]}')->'ids',
+  '["5664","5665","5666","5667"]'::jsonb,'all primary controls match before stored evidence is damaged');
+UPDATE scheduled_actions SET payload=CASE payload->>'message_id'
+    WHEN '5664' THEN payload #- '{authority,personal_mailbox_id}'
+    WHEN '5665' THEN jsonb_set(payload,'{authority,personal_mailbox_id}','null')
+    WHEN '5666' THEN jsonb_set(payload,'{authority,personal_mailbox_id}','"5501"')
+    WHEN '5667' THEN jsonb_set(payload,'{authority,personal_mailbox_id}','5502')
+  END
+WHERE mailbox_id=5501 AND action_kind='send' AND payload->>'message_id' IN ('5664','5665','5666','5667');
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT jsonb_agg(jsonb_build_array(value->>'id',value ? 'identityId') ORDER BY ord)
+  FROM jsonb_array_elements(jmap_email_submission_get(5501,ARRAY[5664,5665,5666,5667]::bigint[])->'list')
+    WITH ORDINALITY a(value,ord)),
+  '[["5664",false],["5665",false],["5666",false],["5667",false]]'::jsonb,
+  'get omits primary IDs with missing, null, text or wrong numeric personal mailbox evidence');
+SELECT ok(jmap_email_submission_query(5501)->'ids' @> '["5664","5665","5666","5667"]'::jsonb,
+  'unfiltered query still includes every action with damaged primary evidence');
+SELECT jmap_email_submission_query(5501,
+  '{"emailIds":["5664","5665","5666","5667"],"identityIds":["i105501"]}') AS damaged_page \gset
+SELECT is(jsonb_build_array(:'damaged_page'::jsonb->'total',:'damaged_page'::jsonb->'ids'),
+  '[0,[]]'::jsonb,'a currently matching primary cannot repair missing or inconsistent stored authority');
+
+-- Aliases belong to the selected mailbox even when the actor's own primary
+-- mailbox is elsewhere. Use a real secondary account and the real worker.
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+SELECT 5503,user_id,domain_id,'secondary@sub.test','Secondary','personal',false
+FROM mailboxes WHERE id=5501 AND user_id=105501;
+INSERT INTO aliases(id,mailbox_id,domain_id,email,is_primary)
+SELECT 105505,id,domain_id,'secondary-alias@sub.test',false FROM mailboxes WHERE id=5503 AND user_id=105501;
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,bcc_addrs,
+                     size_bytes,thread_id,raw_ref,received_at,is_draft,submission_handed_off)
+VALUES (5668,5503,get_tag_id('Drafts',5503),'<secondary@sub.test>','Secondary','secondary-alias@sub.test',
+        '[{"email":"to@ext.com"}]','[]','[]',12,'secondary','raw-secondary',now(),true,false);
+SET LOCAL app.current_mailbox_id = '5503';
+SELECT is(jmap_email_submission_set(5503,105501,
+  '{"secondary":{"emailId":"5668","identityId":"a105505","sendAt":"2102-03-01T00:00:00Z"}}')
+  #>>'{created,secondary,id}','5668','the owner can still submit the selected secondary mailbox alias');
+SELECT is((SELECT payload#>'{authority,personal_mailbox_id}' FROM scheduled_actions
+    WHERE mailbox_id=5503 AND action_kind='send' AND payload->>'message_id'='5668'),
+  '5501'::jsonb,'a real secondary alias has a different personal mailbox in its authority');
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_email_submission_get(5503,ARRAY[5668]::bigint[])#>>'{list,0,identityId}',
+  'a105505','secondary alias get is independent of the stored personal mailbox');
+SELECT is(jmap_email_submission_query(5503,'{"identityIds":["a105505"]}')->'ids',
+  '["5668"]'::jsonb,'secondary alias query matches the selected mailbox and alias');
 
 SELECT * FROM finish();
 ROLLBACK;

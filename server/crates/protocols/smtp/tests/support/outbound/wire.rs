@@ -40,7 +40,7 @@ impl Session {
 }
 
 pub(super) fn compare(name: &str, mut actual: Vec<Session>, mut expected: Vec<Session>) {
-    // Sessions may finish in any order. Command and DATA order within each
+    // Sessions may finish in any order. Command and payload order within each
     // session is significant, including an unsuccessful pooled attempt.
     actual.sort();
     expected.sort();
@@ -70,7 +70,7 @@ pub(super) fn compare(name: &str, mut actual: Vec<Session>, mut expected: Vec<Se
                     .position(|(a, b)| a != b)
                     .unwrap_or(wire.len().min(expected.len()));
                 panic!(
-                    "{name}: remote DATA differs at byte {offset} (received {}, expected {})",
+                    "{name}: remote payload differs at byte {offset} (received {}, expected {})",
                     wire.len(),
                     expected.len()
                 );
@@ -111,7 +111,12 @@ pub(super) fn forwarded(name: &str, input: &[u8]) -> Vec<u8> {
         // Unknown context needs an inert destination. An unrelated malformed
         // byte must survive a successful rewrite in a plain-text part.
         "unwrap-edge-unknown-inert" => return rewritten(input, &["https://origin.test/plain"]),
-        "unwrap-edge-binary-plain" | "unwrap-plain" => return rewritten(input, &[URL]),
+        "unwrap-edge-binary-plain"
+        | "unwrap-plain"
+        | "unwrap-no-8bitmime"
+        | "unwrap-bdat"
+        | "unwrap-no-chunking"
+        | "unwrap-no-binarymime" => return rewritten(input, &[URL]),
         "unwrap-retiring-key" => return rewritten(input, &["https://origin.test/old"]),
         "unwrap-broken-multipart"
         | "unwrap-invalid-base64"
@@ -121,6 +126,7 @@ pub(super) fn forwarded(name: &str, input: &[u8]) -> Vec<u8> {
         | "unwrap-not-forward"
         | "unwrap-edge-unknown-markup"
         | "unwrap-edge-binary-unknown"
+        | "unwrap-no-smtputf8"
         | "unwrap-edge-qp-malformed" => return input.to_vec(),
         _ => {}
     }

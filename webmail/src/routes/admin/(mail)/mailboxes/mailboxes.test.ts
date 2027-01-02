@@ -38,18 +38,26 @@ const mailbox = {
 	deletedPurgeDays: 30, spamPurgeDays: 14, litigationHold: false
 };
 
-function grantPermissions(permissions = ['domains.read', 'users.create', 'users.read', 'mail.export']) {
+function mailCapabilities(permissions = ['domains.read', 'users.create', 'users.read', 'mail.export']) {
+	const consoles = permissions.includes('users.read') ? ['mail', 'auth'] : ['mail'];
+	return { 'urn:setjoin:params:jmap:mail': { admin: { consoles, permissions } } };
+}
+
+function renderWithPermissions(permissions?: string[]) {
+	return renderAsUser(Page, {}, { isAdmin: true }, {
+		capabilities: { 'urn:ietf:params:jmap:core': {}, ...mailCapabilities(permissions) }
+	});
+}
+
+function grantPermissions(permissions?: string[]) {
 	jmapSession.update((current) => {
 		if (!current) throw new Error('Expected a mounted member session');
-		return { ...current, capabilities: { ...current.capabilities,
-			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: permissions } }
-		} };
+		return { ...current, capabilities: { ...current.capabilities, ...mailCapabilities(permissions) } };
 	});
 }
 
 async function renderPage() {
-	const rendered = await renderAsUser(Page, {}, { isAdmin: true });
-	grantPermissions();
+	const rendered = await renderWithPermissions();
 	await waitFor(() => expect(screen.queryByText('Loading…')).not.toBeInTheDocument());
 	await waitFor(() => expect(screen.getByRole('button', { name: 'New mailbox' })).toBeEnabled());
 	return rendered;
@@ -76,8 +84,7 @@ describe('admin mailboxes workflows', () => {
 
 	// AUTH_CONSOLE on GET /admin/users differs from the mailbox read and export grants.
 	it('keeps the owner directory private for a viewer who only exports mail', async () => {
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions(['domains.read', 'mail.export']);
+		await renderWithPermissions(['domains.read', 'mail.export']);
 		expect(await screen.findByRole('button', { name: 'Export' })).toBeEnabled();
 		expect(api.users).not.toHaveBeenCalled();
 		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
@@ -85,8 +92,7 @@ describe('admin mailboxes workflows', () => {
 	});
 
 	it('does not read mailboxes from console visibility alone', async () => {
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions(['exchange.assessment.read']);
+		await renderWithPermissions(['exchange.assessment.read']);
 		await tick();
 		expect(api.list).not.toHaveBeenCalled();
 		expect(api.users).not.toHaveBeenCalled();
@@ -95,8 +101,7 @@ describe('admin mailboxes workflows', () => {
 
 	it('keeps a 403 owner lookup local and preserves existing mailbox authority', async () => {
 		api.users.mockRejectedValueOnce(Object.assign(new Error('directory forbidden'), { status: 403 }));
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions();
+		await renderWithPermissions();
 		expect(await screen.findByText('Failed to load users.')).toBeVisible();
 		expect(await screen.findByText(mailbox.email)).toBeVisible();
 		expect(api.users).toHaveBeenCalledTimes(1);
@@ -281,8 +286,7 @@ describe('admin mailboxes workflows', () => {
 	it('surfaces mailbox and user-loading failures without opening unsafe flows', async () => {
 		api.list.mockRejectedValueOnce(new Error('mailbox unavailable'));
 		api.users.mockRejectedValueOnce(new Error('directory unavailable'));
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions();
+		await renderWithPermissions();
 		expect(await screen.findByText('Failed to load mailboxes.')).toBeVisible();
 		expect(await screen.findByText('Failed to load users.')).toBeVisible();
 		expect(screen.queryByText(/mailbox unavailable|directory unavailable/)).toBeNull();
@@ -371,8 +375,7 @@ describe('admin mailboxes workflows', () => {
 	it('retries the owner directory and re-enables mailbox creation', async () => {
 		api.users.mockRejectedValueOnce(new Error('users unavailable'))
 			.mockResolvedValueOnce([{ id: 3, email: 'alice@example.test', displayName: 'Alice' }]);
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions();
+		await renderWithPermissions();
 		expect(await screen.findByText('Failed to load users.')).toBeVisible();
 		expect(screen.queryByText('users unavailable')).toBeNull();
 		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
@@ -434,8 +437,7 @@ describe('admin mailboxes workflows', () => {
 	});
 
 	it('requires a directory grant for creation without hiding existing mailbox actions', async () => {
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions(['domains.read', 'users.create']);
+		await renderWithPermissions(['domains.read', 'users.create']);
 		expect(await screen.findByText(t('admin.transfer.directory_required'))).toBeVisible();
 		expect(await screen.findByText(mailbox.email)).toBeVisible();
 		expect(api.users).not.toHaveBeenCalled();
@@ -463,8 +465,7 @@ describe('admin mailboxes workflows', () => {
 		const ownersPending = Promise.withResolvers<never>();
 		api.list.mockReturnValueOnce(listPending.promise);
 		api.users.mockReturnValueOnce(ownersPending.promise);
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions();
+		await renderWithPermissions();
 		await waitFor(() => expect(api.users).toHaveBeenCalledTimes(1));
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(1));
 		const listRequest = api.list.mock.calls[0][2] as { signal: AbortSignal; stillCurrent: () => boolean };
@@ -498,8 +499,7 @@ describe('admin mailboxes workflows', () => {
 		const staleOwner = { id: 41, email: 'stale-owner@example.test', displayName: 'Stale Owner' };
 		const currentOwner = { id: 42, email: 'current-owner@example.test', displayName: 'Current Owner' };
 		api.users.mockReturnValueOnce(firstLookup.promise).mockReturnValueOnce(restoredLookup.promise);
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grantPermissions();
+		await renderWithPermissions();
 		await waitFor(() => expect(api.users).toHaveBeenCalledTimes(1));
 		const staleRequest = api.users.mock.calls[0][3] as { signal: AbortSignal; stillCurrent: () => boolean };
 		expect(api.users).toHaveBeenNthCalledWith(1, undefined, 50, 0, guarded);

@@ -13,15 +13,6 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Go `maxThreatResponseDelay`.
 const MAX_DELAY: Duration = Duration::from_secs(15);
 const DENIED: &str = "Access denied by security policy";
-/// Go `anyThreatFeatureEnabled` (authserverd security_runtime.go).
-const CONTROLS: [&str; 6] = [
-    "feature.threat_feed",
-    "feature.geo_block",
-    "feature.spray_detect",
-    "feature.captcha",
-    "feature.tarpit",
-    "feature.rate_limit",
-];
 
 /// The admitted credential and factor-management routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,14 +24,19 @@ pub(super) enum Route {
     Verify,
     /// Unconditional route whose threat username is always empty (`""`).
     Anonymous,
+    /// Preserve the SAML adapter's 4 MiB form limit.
+    SamlAcs,
 }
 
 impl Route {
-    /// Go mounts (#349 F1/F2): login and refresh run the middleware only while one
-    /// of [`CONTROLS`] is on (`dynamicCredentialHandler`); all other wrapped routes
-    /// are always wrapped (authserverd always installs the policy engine).
-    fn dynamic(self) -> bool {
-        matches!(self, Route::Login | Route::Refresh)
+    // Only preflight skips admission. Optional feature flags never disable
+    // the gate's IP rules, lockout check or attempt recording.
+    fn body_limit(self, method: &Method) -> Option<usize> {
+        match self {
+            _ if method == Method::OPTIONS => None,
+            Self::SamlAcs => Some(4 << 20),
+            _ => Some(BODY_LIMIT),
+        }
     }
 }
 
@@ -53,6 +49,7 @@ pub(super) struct ThreatOutcome {
     /// Divergence `forgot-begin-success-keeps-lockout`: a 2xx that proves no
     /// credential writes Go's `success` attempt row but never clears lockout keys.
     pub(super) unproven: bool,
+    redirect_success: bool,
 }
 
 /// A request past the read stage: no database access and no effect so far.
@@ -62,8 +59,7 @@ pub(super) struct Staged {
 }
 
 enum Stage {
-    /// Admission not mounted (dynamic route with every control off, or OPTIONS):
-    /// the body is untouched and no tail runs.
+    /// OPTIONS preflight leaves the body untouched and skips the tail.
     Pass(Body),
     Read {
         raw: Bytes,
@@ -76,29 +72,33 @@ enum Stage {
 pub(super) struct Admitted(Option<(Arc<Gate>, Box<setjoin_threat::ConnectionMeta>)>);
 
 impl AuthServer {
-    /// Stage 1 (Go Middleware through extractMeta): mount, OPTIONS, the 1 MiB body
+    /// Stage 1 (Go Middleware through extractMeta): mount, OPTIONS, the bounded body
     /// read and the request meta. No gate means 503: a server without a gate never
     /// skips admission (#349 invariant).
     pub(super) async fn threat_stage(
         &self,
         req: Request<Body>,
         route: Route,
-    ) -> Result<Staged, Response<Body>> {
-        let Some(gate) = self.gate.clone() else {
-            return Err(Self::failure(
+    ) -> AuthResult<Staged> {
+        let Some(gate) = self
+            .gate
+            .as_ref()
+            .or(self.local_http_gate.as_ref())
+            .cloned()
+        else {
+            return Err(Box::new(Self::failure(
                 503,
                 "threat admission unavailable",
                 req.uri().path(),
-            ));
+            )));
         };
-        let mounted = !route.dynamic() || CONTROLS.iter().any(|key| gate.enabled(key));
-        if req.method() == Method::OPTIONS || !mounted {
+        let Some(limit) = route.body_limit(req.method()) else {
             let (parts, input) = req.into_parts();
             return Ok(Staged {
                 parts,
                 stage: Stage::Pass(input),
             });
-        }
+        };
         let source_ip = self.client_ip(&req).to_string();
         let user_agent = req
             .headers()
@@ -107,34 +107,36 @@ impl AuthServer {
             .unwrap_or("")
             .to_owned();
         let (parts, input) = req.into_parts();
-        let raw = match tokio::time::timeout(
-            BODY_READ_TIMEOUT,
-            Limited::new(input, BODY_LIMIT).collect(),
-        )
-        .await
-        {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
-                return Err(threat_reply(
-                    413,
-                    "body_too_large",
-                    "request body exceeds the security limit",
-                    None,
-                    Duration::ZERO,
-                )
-                .await);
-            }
-            _ => {
-                return Err(threat_reply(
-                    400,
-                    "invalid_body",
-                    "request body could not be read",
-                    None,
-                    Duration::ZERO,
-                )
-                .await);
-            }
-        };
+        let raw =
+            match tokio::time::timeout(BODY_READ_TIMEOUT, Limited::new(input, limit).collect())
+                .await
+            {
+                Ok(Ok(collected)) => collected.to_bytes(),
+                Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                    return Err(Box::new(
+                        threat_reply(
+                            413,
+                            "body_too_large",
+                            "request body exceeds the security limit",
+                            None,
+                            Duration::ZERO,
+                        )
+                        .await,
+                    ));
+                }
+                _ => {
+                    return Err(Box::new(
+                        threat_reply(
+                            400,
+                            "invalid_body",
+                            "request body could not be read",
+                            None,
+                            Duration::ZERO,
+                        )
+                        .await,
+                    ));
+                }
+            };
         let meta = setjoin_threat::ConnectionMeta {
             source_ip,
             username: self.threat_username(route, &raw),
@@ -160,7 +162,7 @@ impl AuthServer {
             Route::Login => login_username(raw),
             Route::Refresh => self.refresh_username(raw),
             Route::Reset | Route::Begin | Route::Verify => field_username(raw),
-            Route::Anonymous => String::new(),
+            Route::Anonymous | Route::SamlAcs => String::new(),
         }
     }
 
@@ -193,7 +195,7 @@ impl AuthServer {
     pub(super) async fn threat_admit(
         &self,
         staged: Staged,
-    ) -> Result<(Request<Body>, Admitted), Response<Body>> {
+    ) -> AuthResult<(Request<Body>, Admitted)> {
         let Staged { parts, stage } = staged;
         let (raw, gate, meta) = match stage {
             Stage::Pass(input) => {
@@ -243,14 +245,16 @@ impl AuthServer {
             let solved = decision.action != ThreatAction::Allow || claimed;
             if !solved {
                 gate.refusal(&meta, "captcha_needed").await;
-                return Err(threat_reply(
-                    403,
-                    "captcha",
-                    "CAPTCHA verification failed",
-                    None,
-                    Duration::ZERO,
-                )
-                .await);
+                return Err(Box::new(
+                    threat_reply(
+                        403,
+                        "captcha",
+                        "CAPTCHA verification failed",
+                        None,
+                        Duration::ZERO,
+                    )
+                    .await,
+                ));
             }
             decision
         };
@@ -266,7 +270,7 @@ impl AuthServer {
                 &decision.reason
             };
             gate.refusal(&meta, reason).await;
-            return Err(threat_result(secret, &binding, &decision).await);
+            return Err(Box::new(threat_result(secret, &binding, &decision).await));
         }
         Ok((
             Request::from_parts(parts, body(raw)),
@@ -296,12 +300,21 @@ impl AuthServer {
         if reply.status().is_server_error() {
             return reply;
         }
-        let success = matches!(reply.status().as_u16(), 200 | 204);
+        let success = matches!(reply.status().as_u16(), 200 | 204) || outcome.redirect_success;
         if success && outcome.unproven {
             gate.attempt(&meta, "success").await;
         } else {
             gate.record(&meta, success, outcome.user_id).await;
         }
+        reply
+    }
+
+    /// SAML and OIDC callbacks redirect the browser on success.
+    pub(super) fn threat_redirect(mut reply: Response<Body>) -> Response<Body> {
+        reply.extensions_mut().insert(ThreatOutcome {
+            redirect_success: true,
+            ..Default::default()
+        });
         reply
     }
 
@@ -534,6 +547,15 @@ pub(super) fn go_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_and_refresh_always_stage_non_preflight_requests() {
+        for route in [Route::Login, Route::Refresh] {
+            assert_eq!(route.body_limit(&Method::POST), Some(BODY_LIMIT));
+            assert_eq!(route.body_limit(&Method::OPTIONS), None);
+        }
+        assert_eq!(Route::SamlAcs.body_limit(&Method::POST), Some(4 << 20));
+    }
 
     #[tokio::test]
     async fn unavailable_ip_rule_lookup_rejects() {

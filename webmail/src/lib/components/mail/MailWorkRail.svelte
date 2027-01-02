@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { Button } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
@@ -13,7 +14,7 @@
 		mailWorkMetricsGet, mailWorkNotificationPreferenceSet, mailWorkNotificationPreferencesGet,
 		mailWorkPolicyGet, mailWorkPolicySet,
 		type MailActivityItem, type MailWorkCollaborator, type MailWorkItem, type MailWorkMetrics,
-		type MailWorkNotificationDelivery, type MailWorkNotificationPreference, type MailWorkPolicyProjection,
+		type MailWorkNotificationPreference, type MailWorkPolicyProjection,
 		type MailWorkStatus,
 	} from '$lib/mail/mailWork';
 
@@ -23,11 +24,20 @@
 			notificationsEnabled?: boolean; analyticsEnabled?: boolean; integrationsEnabled?: boolean;
 			onClose: () => void; onChanged?: () => void } = $props();
 	let work = $state<MailWorkItem | null>(null);
+	let workLoaded = $state(false);
 	let loading = $state(true);
 	let pending = $state(false);
 	let error = $state('');
 	let dueLocal = $state('');
-	let activity = $state<MailActivityItem[]>([]);
+	function localDeadline(value: string | null | undefined) {
+		if (!value) return '';
+		const instant = new SvelteDate(value);
+		if (!Number.isFinite(instant.getTime())) return null;
+		// datetime-local expects the viewer's wall clock, including the offset at the deadline.
+		return new SvelteDate(instant.getTime() - instant.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+	}
+	const savedDeadline = $derived(localDeadline(work?.dueAt));
+	let activity = $state<MailActivityItem[] | null>(null);
 	let commentBody = $state('');
 	let preferences = $state<MailWorkNotificationPreference[]>([]);
 	let metrics = $state<MailWorkMetrics | null>(null);
@@ -45,6 +55,9 @@
 	let mentionTargets = $state<MailWorkCollaborator[]>([]);
 	let mentionSearching = $state(false);
 	let editingCommentId = $state<string | null>(null);
+	const editUnavailable = $derived(editingCommentId !== null && !activity?.some(item =>
+		item.kind === 'comment' && item.id === editingCommentId && !item.tombstoned && item.body
+		&& item.authorUserId === String($user?.userId ?? '')));
 	let retainedMentionIds = $state<string[]>([]);
 	let policy = $state<MailWorkPolicyProjection | null>(null);
 	let policyTimezone = $state('UTC');
@@ -68,7 +81,7 @@
 		void load();
 		if (integrationsEnabled && canCollaborate) void loadIntegrationTargets();
 		const timer = window.setInterval(() => {
-			if (current() && !pending && document.visibilityState === 'visible') void load(true);
+			if (current() && !loadInFlight && !pending && document.visibilityState === 'visible') void load(workLoaded);
 		}, 10_000);
 		return () => {
 			closed = true;
@@ -129,28 +142,36 @@
 	}
 
 	function beginEdit(item: MailActivityItem) {
-		if (item.kind !== 'comment' || item.tombstoned || !item.body) return;
+		if (!current() || pending || !canCollaborate || item.kind !== 'comment' || item.tombstoned || !item.body) return;
+		resetMentions();
 		editingCommentId = item.id;
 		commentBody = item.body;
 		retainedMentionIds = (item.mentions ?? []).map((mention) => mention.userId);
+	}
+
+	function resetMentions() {
+		mentionRequest++;
+		mentionSearching = false;
 		mentionTargets = [];
 		mentionQuery = '';
 		mentionResults = [];
 	}
 
 	function cancelEdit() {
+		resetMentions();
 		editingCommentId = null;
 		retainedMentionIds = [];
 		commentBody = '';
 	}
 
 	async function handoff() {
-		if (!handoffTarget || !commentBody.trim() || pending || !work) return;
+		if (!current() || !canCollaborate || editingCommentId || !handoffTarget || !commentBody.trim() || pending || !work) return;
 		pending = true; error = '';
 		try {
 			await mailCommentSet({ accountId, threadId, expectedGeneration: work.generation,
 				body: commentBody.trim(), handoffUserId: String(handoffTarget.id) });
-			commentBody = ''; handoffTarget = null; handoffQuery = ''; handoffResults = [];
+			cancelEdit();
+			handoffTarget = null; handoffQuery = ''; handoffResults = [];
 			await load();
 			if (current()) onChanged?.();
 		} catch { await load(true); if (current()) error = t('inbox.work.conflict'); }
@@ -158,7 +179,7 @@
 	}
 
 	async function enqueueAction(actionKind: 'task' | 'chat' | 'drive') {
-		if (pending || !work) return;
+		if (!current() || !canCollaborate || pending || !work) return;
 		const targetId = actionKind === 'chat' ? chatTargetId : actionKind === 'drive' ? driveTargetId : undefined;
 		if (actionKind !== 'task' && !targetId) return;
 		pending = true; error = ''; actionQueued = '';
@@ -172,18 +193,43 @@
 		finally { pending = false; }
 	}
 
+	let loadRequest = 0;
+	let loadInFlight = $state(false);
 	async function load(background = false) {
 		if (!current()) return;
-		if (!background) loading = true;
-		error = '';
+		const request = ++loadRequest;
+		loadInFlight = true;
+		const live = () => current() && request === loadRequest;
+		if (!background) {
+			loading = true;
+			workLoaded = false;
+			activity = null;
+			preferences = [];
+			metrics = null;
+			policy = null;
+			error = '';
+		}
 		try {
 			const projection = await mailWorkGet(accountId, threadId);
-			if (!current()) return;
-			work = projection.list[0] ?? null;
-			dueLocal = work?.dueAt ? work.dueAt.slice(0, 16) : '';
+			if (!live()) return;
+			const next = projection?.list?.[0] ?? null;
+			if (projection?.accountId !== accountId || !Array.isArray(projection.list)
+				|| projection.list.length > 1 || (projection.list.length === 1 &&
+					(!next || next.threadId !== threadId || typeof next.generation !== 'string' || !next.generation.trim()))) {
+				workLoaded = false;
+				error = t('inbox.work.error');
+				return;
+			}
+			if (!background || work?.generation !== next?.generation || dueLocal === savedDeadline) {
+				dueLocal = localDeadline(next?.dueAt) ?? '';
+			}
+			// A replacement must never pair an old comment with a newer expected generation.
+			if (work?.generation !== next?.generation) activity = null;
+			work = next;
+			workLoaded = true;
 			if (commentsEnabled) {
 				const rows = await mailCommentGet(accountId, threadId);
-				if (!current()) return;
+				if (!live()) return;
 				activity = rows;
 			}
 			if (!background && notificationsEnabled && canCollaborate) {
@@ -192,38 +238,51 @@
 				preferences = rows;
 			}
 			if (!background && analyticsEnabled) {
-				const to = new Date();
-				const from = new Date(to); from.setUTCDate(from.getUTCDate() - 29);
+				const to = new SvelteDate();
+				const from = new SvelteDate(to.getTime()); from.setUTCDate(from.getUTCDate() - 29);
 				const result = await mailWorkMetricsGet(accountId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10));
 				if (!current()) return;
+				if (result.accountId !== accountId) throw new Error();
 				metrics = result;
 			}
 			if (!background) {
 				const result = await mailWorkPolicyGet(accountId);
 				if (!current()) return;
+				const calendar = result.policy;
+				if (result.accountId !== accountId || typeof calendar?.timezone !== 'string'
+					|| typeof calendar.workdayStart !== 'string' || typeof calendar.workdayEnd !== 'string'
+					|| !Number.isInteger(calendar.weekdayMask) || calendar.weekdayMask < 1 || calendar.weekdayMask > 127
+					|| !Number.isInteger(calendar.slaMinutes) || !Array.isArray(calendar.holidays)
+					|| Array.from(calendar.holidays).some(day => typeof day !== 'string' || !day.trim())) throw new Error();
+				policyTimezone = calendar.timezone;
+				policyWeekdayMask = calendar.weekdayMask;
+				policyStart = calendar.workdayStart.slice(0, 5);
+				policyEnd = calendar.workdayEnd.slice(0, 5);
+				policyHolidays = calendar.holidays.join(', ');
+				policySlaMinutes = calendar.slaMinutes;
 				policy = result;
-				policyTimezone = policy.policy.timezone;
-				policyWeekdayMask = policy.policy.weekdayMask;
-				policyStart = policy.policy.workdayStart.slice(0, 5);
-				policyEnd = policy.policy.workdayEnd.slice(0, 5);
-				policyHolidays = policy.policy.holidays.join(', ');
-				policySlaMinutes = policy.policy.slaMinutes;
 			}
 		} catch { if (current() && !background) error = t('inbox.work.error'); }
-		finally { if (current() && !background) loading = false; }
+		finally {
+			if (request === loadRequest) loadInFlight = false;
+			if (current() && !background) loading = false;
+		}
 	}
 
 	function togglePolicyWeekday(bit: number) {
-		const next = policyWeekdayMask ^ bit;
-		if (next > 0) policyWeekdayMask = next;
+		policyWeekdayMask ^= bit;
 	}
 
+	const validPolicy = $derived(policyTimezone.trim() !== '' && policyWeekdayMask > 0 &&
+		policyStart !== '' && policyStart < policyEnd && Number.isInteger(policySlaMinutes) &&
+		policySlaMinutes >= 1 && policySlaMinutes <= 525600);
+
 	async function savePolicy() {
-		if (!policy?.canManage || pending) return;
-		const holidays = Array.from(new Set(policyHolidays.split(',').map((value) => value.trim()).filter(Boolean)));
+		if (!current() || policy?.canManage !== true || pending || !validPolicy) return;
+		const holidays = Array.from(new SvelteSet(policyHolidays.split(',').map((value) => value.trim()).filter(Boolean)));
 		pending = true; error = '';
 		try {
-			policy = await mailWorkPolicySet({ accountId,
+			await mailWorkPolicySet({ accountId,
 				expectedGeneration: policy.policy.generation ?? '0', timezone: policyTimezone.trim(),
 				weekdayMask: policyWeekdayMask, workdayStart: policyStart, workdayEnd: policyEnd,
 				holidays, slaMinutes: policySlaMinutes });
@@ -233,8 +292,11 @@
 		finally { pending = false; }
 	}
 
-	async function setPreference(preference: MailWorkNotificationPreference, delivery: MailWorkNotificationDelivery) {
-		if (pending || !canCollaborate) return;
+	async function setPreference(preference: MailWorkNotificationPreference, select: HTMLSelectElement) {
+		const delivery = select.value;
+		select.value = preference.delivery;
+		if (!current() || pending || !canCollaborate) return;
+		if (delivery !== 'immediate' && delivery !== 'digest' && delivery !== 'off') return;
 		pending = true; error = '';
 		try {
 			await mailWorkNotificationPreferenceSet({
@@ -251,18 +313,17 @@
 
 	async function addComment() {
 		const body = commentBody.trim();
-		if (!body || pending || !canCollaborate) return;
+		if (!current() || !body || pending || !canCollaborate || editUnavailable) return;
 		pending = true; error = '';
 		try {
-			const mentionUserIds = Array.from(new Set([
+			const mentionUserIds = Array.from(new SvelteSet([
 				...retainedMentionIds,
 				...mentionTargets.map((member) => String(member.id)),
 			]));
 			await mailCommentSet({ accountId, threadId, expectedGeneration: work?.generation ?? '0', body,
 				...(mentionUserIds.length ? { mentionUserIds } : {}),
 				...(editingCommentId ? { replacesCommentId: editingCommentId } : {}) });
-			commentBody = ''; editingCommentId = null; retainedMentionIds = [];
-			mentionTargets = []; mentionQuery = ''; mentionResults = [];
+			cancelEdit();
 			await load();
 			if (current()) onChanged?.();
 		} catch { await load(true); if (current()) error = t('inbox.work.conflict'); }
@@ -270,14 +331,15 @@
 	}
 
 	async function mutate(action: 'claim' | 'status' | 'due', status?: MailWorkStatus) {
-		if (pending || !canCollaborate) return;
+		if (!current() || pending || !canCollaborate) return;
+		if (action === 'due' && (savedDeadline === null || dueLocal === savedDeadline)) return;
 		pending = true; error = '';
 		try {
 			await mailWorkSet({
 				accountId, threadId, action,
 				expectedGeneration: work?.generation ?? '0',
 				...(status ? { status } : {}),
-				...(action === 'due' ? { dueAt: dueLocal ? new Date(dueLocal).toISOString() : null } : {}),
+				...(action === 'due' ? { dueAt: dueLocal ? new SvelteDate(dueLocal).toISOString() : null } : {}),
 				reason: action === 'claim' ? 'Claimed from reading rail' : 'Updated from reading rail',
 			});
 			await load();
@@ -294,7 +356,7 @@
 	</header>
 	{#if loading}
 		<p>{t('common.loading')}</p>
-	{:else}
+	{:else if workLoaded}
 		<div class="status" aria-live="polite">
 			<span>{t('inbox.work.status')}</span>
 			<strong>{work ? t(`inbox.work.${work.status}`) : t('inbox.work.unassigned')}</strong>
@@ -310,23 +372,26 @@
 				<Button size="sm" variant="primary" disabled={pending} onclick={() => mutate('status', 'done')}>{t('inbox.work.done')}</Button>
 			</div>
 			<label>{t('inbox.work.due')}<input type="datetime-local" bind:value={dueLocal} disabled={pending} /></label>
-			<Button size="sm" variant="ghost" disabled={pending} onclick={() => mutate('due')}>{t('common.save')}</Button>
+			<Button size="sm" variant="ghost" disabled={pending || savedDeadline === null || dueLocal === savedDeadline} onclick={() => mutate('due')}>{t('common.save')}</Button>
 		{/if}
 		{#if commentsEnabled}
 			<section class="activity" aria-label={t('inbox.work.activity')}>
 				<h3>{t('inbox.work.activity')}</h3>
-				{#if activity.length === 0}<p>{t('inbox.work.no_comments')}</p>{/if}
-				{#each activity as item (item.id)}
+				{#if activity === null}
+					{#if loadInFlight}<p>{t('common.loading')}</p>
+					{:else if !error}<p class="error" role="alert">{t('inbox.work.error')}</p>{/if}
+				{:else if activity.length === 0}<p>{t('inbox.work.no_comments')}</p>{/if}
+				{#each activity ?? [] as item (item.id)}
 					<div class="activity-item">
 						<div class="activity-head">
 							<strong>{item.kind === 'comment' ? item.authorDisplay : item.actorDisplay}</strong>
-							{#if item.kind === 'comment' && item.authorUserId === String($user?.userId ?? '') && !item.tombstoned}
-								<button type="button" onclick={() => beginEdit(item)}>{t('inbox.work.edit_comment')}</button>
+							{#if canCollaborate && item.kind === 'comment' && item.authorUserId === String($user?.userId ?? '') && !item.tombstoned}
+								<button type="button" disabled={pending} onclick={() => beginEdit(item)}>{t('inbox.work.edit_comment')}</button>
 							{/if}
 						</div>
-						<span>{item.kind === 'comment' ? (item.body ?? t('inbox.work.edited')) : item.eventType}</span>
+						<span>{item.kind === 'comment' ? (item.tombstoned || !item.body ? t('inbox.work.edited') : item.body) : item.eventType}</span>
 						{#if item.kind === 'comment' && item.edited && !item.tombstoned}<small>{t('inbox.work.revised')}</small>{/if}
-						{#if item.kind === 'comment' && (item.mentions?.length ?? 0) > 0}<small>{t('inbox.work.mention_count', { count: String(item.mentions?.length ?? 0) })}</small>{/if}
+						{#if item.kind === 'comment' && !item.tombstoned && (item.mentions?.length ?? 0) > 0}<small>{t('inbox.work.mention_count', { count: String(item.mentions?.length ?? 0) })}</small>{/if}
 					</div>
 				{/each}
 				{#if canCollaborate}
@@ -342,11 +407,12 @@
 						</button>
 					{/each}
 					{#if retainedMentionIds.length > 0}<p>{t('inbox.work.mentions_retained', { count: String(retainedMentionIds.length) })}</p>{/if}
+					{#if activity && editUnavailable && !error}<p class="error" role="alert">{t('inbox.work.conflict')}</p>{/if}
 					<div class="comment-actions">
-						<Button size="sm" variant="primary" disabled={pending || !commentBody.trim()} onclick={addComment}>{editingCommentId ? t('common.save') : t('inbox.work.add_comment')}</Button>
+						<Button size="sm" variant="primary" disabled={pending || editUnavailable || !commentBody.trim()} onclick={addComment}>{editingCommentId ? t('common.save') : t('inbox.work.add_comment')}</Button>
 						{#if editingCommentId}<Button size="sm" variant="ghost" disabled={pending} onclick={cancelEdit}>{t('common.cancel')}</Button>{/if}
 					</div>
-					{#if work}
+					{#if work && !editingCommentId}
 						<label>{t('inbox.work.handoff_to')}
 							<input type="search" bind:value={handoffQuery} disabled={pending}
 								placeholder={t('inbox.work.handoff_search')} oninput={() => void runHandoffSearch()} />
@@ -397,7 +463,7 @@
 				{#each preferences as preference (preference.category)}
 					<label>{t(`inbox.work.notify_${preference.category}`)}
 						<select value={preference.delivery} disabled={pending}
-							onchange={(event) => setPreference(preference, event.currentTarget.value as MailWorkNotificationDelivery)}>
+							onchange={(event) => setPreference(preference, event.currentTarget)}>
 							<option value="immediate">{t('inbox.work.immediate')}</option>
 							<option value="digest">{t('inbox.work.digest')}</option>
 							<option value="off">{t('inbox.work.off')}</option>
@@ -410,7 +476,7 @@
 			<section class="policy" aria-label={t('inbox.work.policy')}>
 				<h3>{t('inbox.work.policy')}</h3>
 				<p>{t('inbox.work.policy_summary', { timezone: policy.policy.timezone, minutes: String(policy.policy.slaMinutes) })}</p>
-				{#if policy.canManage}
+				{#if policy.canManage === true}
 					<label>{t('inbox.work.policy_timezone')}<input maxlength="64" bind:value={policyTimezone} disabled={pending} /></label>
 					<fieldset>
 						<legend>{t('inbox.work.policy_days')}</legend>
@@ -428,14 +494,14 @@
 					<label>{t('inbox.work.policy_sla')}<input type="number" min="1" max="525600" bind:value={policySlaMinutes} disabled={pending} /></label>
 					<label>{t('inbox.work.policy_holidays')}<input placeholder="2026-01-01, 2026-02-17" bind:value={policyHolidays} disabled={pending} /></label>
 					<p>{t('inbox.work.policy_future_only')}</p>
-					<Button size="sm" variant="secondary" disabled={pending || !policyTimezone.trim() || policyWeekdayMask < 1 || policyStart >= policyEnd || policySlaMinutes < 1} onclick={savePolicy}>{t('common.save')}</Button>
+					<Button size="sm" variant="secondary" disabled={pending || !validPolicy} onclick={savePolicy}>{t('common.save')}</Button>
 				{/if}
 			</section>
 		{/if}
 			{#if analyticsEnabled && metrics}
 			<section class="metrics" aria-label={t('inbox.work.analytics')}>
 				<h3>{t('inbox.work.analytics')}</h3>
-					{#if metrics.available}
+					{#if metrics.available === true}
 						<p>{t('inbox.work.analytics_available')} · {metrics.list?.length ?? 0} {t('inbox.work.days')}</p>
 						<div class="metric-table" role="table" aria-label={t('inbox.work.analytics')}>
 							<div class="metric-row metric-head" role="row">

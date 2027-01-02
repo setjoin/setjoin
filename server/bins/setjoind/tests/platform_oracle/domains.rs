@@ -317,16 +317,7 @@ impl RequestCheck<'_> {
             return reply.expect(200, &json!(list));
         }
         match label {
-            "scoped" => {
-                return error(
-                    403,
-                    if create {
-                        "scoped admins cannot create domains"
-                    } else {
-                        "access denied: domain not in scope"
-                    },
-                )
-            }
+            "scoped" => return error(403, "access denied: domain not in scope"),
             "word" | "float" | "huge" | "bad-id" | "bad-id-bad-json" | "huge-id" => {
                 return error(400, "invalid domain id")
             }

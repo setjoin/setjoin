@@ -34,6 +34,78 @@
 //! ```
 
 mod exchange_backend;
+pub(crate) mod exchange_mapi_cookies;
+pub(crate) mod exchange_mapi_session;
+#[cfg(feature = "route-tests")]
+#[doc(hidden)]
+pub use exchange_backend::{
+    eas_provision,
+    mapi_store::{
+        directory::Clock as MapiClock, session_adapter::Pg17SessionExecutor, RetainedMapiStore,
+        RetainedMapiTransport,
+    },
+};
+#[cfg(feature = "route-tests")]
+#[doc(hidden)]
+pub fn p06_finalize_header_fence(response: &mut hyper::Response<Body>) -> bool {
+    match response
+        .extensions_mut()
+        .remove::<exchange_mapi_session::PendingHeaderFence>()
+    {
+        Some(fence) => fence.finalize(response),
+        None => true,
+    }
+}
+
+#[cfg(feature = "route-tests")]
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub mod p06_harness {
+    pub use crate::exchange_backend::{
+        IsolatedTrialRuntime, ProductionExchangeBackend, TrialResourceBinding,
+    };
+    pub use crate::exchange_mapi_cookies::{
+        capture_pre_auth, classify_trial_mapi_path, format_clear_cookie_headers,
+        format_set_cookie_headers, MapiCookieEndpoint, PrivateMapiCookies,
+    };
+    pub use crate::exchange_mapi_session::{
+        AllowedIdentity, ExecutorError, FixtureSpec, FreshnessError, FreshnessEvidence,
+        IdentityBinding, IsolatedMapiExecutor, MapiSessionStore, OpEffect, ProposedSessionState,
+        SessionView, StagedOpOutcome, SystemSessionClock, TrialGateCore, TrialLifecycleState,
+        ValidatedIsolatedOp,
+    };
+
+    pub fn published_protocols(backend: &ProductionExchangeBackend) -> Option<(bool, bool, bool)> {
+        backend
+            .published_protocols()
+            .map(|p| (p.ews, p.mapi_http, p.oab))
+    }
+
+    pub fn store_boot_id(store: &MapiSessionStore) -> [u8; 16] {
+        store.boot_id()
+    }
+
+    pub fn reserve_op_for_test(
+        store: &std::sync::Arc<MapiSessionStore>,
+        dynamic_bytes: usize,
+    ) -> Result<Box<dyn std::any::Any + Send>, hyper::StatusCode> {
+        store
+            .reserve_op(dynamic_bytes)
+            .map(|r| Box::new(r) as Box<dyn std::any::Any + Send>)
+    }
+
+    pub async fn dispatch_mailbox(
+        router: &setjoin_http_adapters::exchange_protocol_router::ExchangeProtocolRouter,
+        backend: std::sync::Arc<ProductionExchangeBackend>,
+        gate: Option<&dyn setjoin_http_adapters::http_gate::HttpPolicyGate>,
+        req: hyper::Request<setjoin_http_adapters::Body>,
+        ctx: &setjoin_http_adapters::RequestContext,
+    ) -> hyper::Response<setjoin_http_adapters::Body> {
+        let provider = crate::exchange_protocols::BoundProvider::Mailbox(backend);
+        crate::exchange_protocols::dispatch(router, &provider, gate, req, ctx).await
+    }
+}
+
 mod exchange_protocols;
 pub use exchange_protocols::{
     parse_exchange_protocols, AuthAuthorityProtocolHost, ExchangeDenial, ExchangeHostProvider,
@@ -50,6 +122,10 @@ pub mod exchange_protocols_admin_http;
 pub mod exchange_runtime_boot;
 pub mod exchange_service_host;
 pub mod exchange_service_wiring;
+#[cfg(test)]
+#[path = "../tests/exchange_tls.rs"]
+mod exchange_tls;
+pub mod exchange_trial_host;
 pub mod http_limits;
 pub mod imap_runtime;
 pub mod jmap_admission_hook;
@@ -78,6 +154,32 @@ use setjoin_boot::Subsystems;
 use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+use setjoin_http_adapters::{
+    acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels,
+    chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive,
+    drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap,
+    link_protect, mailboxes, meet, meet_livekit, notes, proxy, retention_audit, rtc, search_facade,
+    setup_control, subscription_sync, surface, Body, BoxError, BoxFuture, Intercept,
+    RequestContext, TrustedProxies,
+};
+
+use setjoin_admin_adapters::{
+    admin_access_reviews, admin_agent, admin_identity, admin_identity_v2,
+    admin_identity_v2_upgrade, admin_org_policies, admin_scope_sets, admin_sod,
+    admin_users_lifecycle, agent, approvals, auth_admin, conditional_access, devices,
+    directory_sync, guests, identity_self_service, mail_security, mail_security_tls,
+    mail_security_trace, mailbox_io, migration, migration_runner, offline, platform, platform_jobs,
+    platform_storage, platform_terms, platform_updates, platform_webhooks, rules, scim,
+    smime_trust, user_settings,
+};
+
+use setjoin_worker_adapters::{
+    admin_job_workers, blob_cleanup, blob_store, booking_worker, cron_catalog,
+    directory_sync_workers, dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers,
+    mdm_notify, meet_worker, notify_drain, push_drain, secevents, smtp_events, smtp_outbound,
+    spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook,
+};
 
 /// Exit code for invalid/conflicting CLI flags or subsystem specifications.
 pub const EXIT_USAGE: u8 = 2;
@@ -192,14 +294,23 @@ fn validate_activated_storage(
     Ok(())
 }
 
+fn load_runtime_settings(environment: &[(String, String)]) -> Result<Settings, String> {
+    let settings = Settings::load_ordered(environment)?;
+    // Refuse explicit environment and file settings before publishing them.
+    if settings.explicit("db.owner_dsn").is_some() {
+        return Err("DB_OWNER_DSN must be absent from runtime units".into());
+    }
+    Ok(settings)
+}
+
 /// Main process entry point called by `bins/setjoind/src/main.rs`.
 pub fn run_cli() -> ExitCode {
     setjoin_tls::install_default_provider();
     // A Unix executable name need not be UTF-8. Non-UTF-8 arguments cannot
     // match any valid selector and still produce the usual usage diagnostic.
     let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
-    let env_subsystems =
-        std::env::var_os("SETJOIND_SUBSYSTEMS").map(|value| value.to_string_lossy().into_owned());
+    // Leave malformed bytes for the startup environment check below.
+    let env_subsystems = std::env::var("SETJOIND_SUBSYSTEMS").ok();
     let subsystems = match parse_cli(args, env_subsystems.as_deref()) {
         Ok(CliAction::Version) => {
             println!("setjoind {}", setjoin_schema::BUILD_VERSION);
@@ -213,6 +324,14 @@ pub fn run_cli() -> ExitCode {
     };
 
     // Capture and scrub NOTIFY_SOCKET immediately so child processes never inherit it.
+    let invalid_scrubbed_env = [
+        "NOTIFY_SOCKET",
+        "LISTEN_PID",
+        "LISTEN_FDS",
+        "LISTEN_FDNAMES",
+    ]
+    .into_iter()
+    .any(|key| std::env::var_os(key).is_some_and(|s| s.to_str().is_none()));
     let sd_notify = SdNotify::from_env_and_scrub();
 
     if let Some(error) = crate::routes::override_error_from_env() {
@@ -220,15 +339,15 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Release N+1 (#560): refuse retired built-in ACME env vars BEFORE std::env::vars(),
+    // Release N+1 (#560): refuse retired built-in ACME env vars before settings,
     // boot, DB pools, ListenHub, or any listener bind.
     if let Some(error) = crate::acme::retirement_error_from_env() {
         eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }
 
-    // Consume activation before vars() so a malformed descriptor name cannot
-    // panic during Unicode conversion. Own and mark inherited FDs before
+    // Consume activation before decoding settings so malformed descriptor
+    // names retain their activation diagnostic. Own and mark inherited FDs before
     // building the Tokio runtime or running boot/schema checks, so FD 3+ is
     // never Tokio's own epoll/eventfd and any refusal closes every descriptor
     // with zero `accept()` calls.
@@ -245,7 +364,18 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let environment: Vec<(String, String)> = std::env::vars().collect();
+    if invalid_scrubbed_env {
+        eprintln!("setjoind: environment names and values must be UTF-8");
+        return ExitCode::FAILURE;
+    }
+    let mut environment = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else {
+            eprintln!("setjoind: environment names and values must be UTF-8");
+            return ExitCode::FAILURE;
+        };
+        environment.push((name, value));
+    }
     let env_get = |k: &str| {
         environment
             .iter()
@@ -253,7 +383,7 @@ pub fn run_cli() -> ExitCode {
             .find(|(name, _)| name == k)
             .map(|(_, value)| value.as_str())
     };
-    let settings = match Settings::load_ordered(&environment) {
+    let settings = match load_runtime_settings(&environment) {
         Ok(settings) => settings,
         Err(error) => {
             eprintln!("setjoind: {error}");
@@ -304,7 +434,8 @@ pub fn run_cli() -> ExitCode {
     };
 
     // Strict pre-bind schema check (`actual == expected`) BEFORE any listener binds.
-    let boot_posture = match runtime.block_on(setjoin_boot::run_for_subsystems(subsystems, true)) {
+    let boot_posture = match runtime.block_on(setjoin_boot::run_for_runtime_subsystems(subsystems))
+    {
         Ok(posture) => Arc::new(posture),
         Err(refusal) => {
             drop(captured);
@@ -406,12 +537,12 @@ async fn init_in_process_auth(
 
     let app_pool =
         AppPool::from_dsn(&config.dsn, 25).map_err(|e| format!("open auth request pool: {e}"))?;
-    let worker_dsn = config
+    let admin_pool = config
         .worker_dsn
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&config.dsn);
-    let admin_pool = AdminWorkerPool::from_dsn(worker_dsn, 8)
+        .filter(|dsn| !dsn.trim().is_empty() && dsn.trim() != config.dsn.trim())
+        .map(|dsn| AdminWorkerPool::from_dsn(dsn, 8))
+        .transpose()
         .map_err(|e| format!("open auth worker pool: {e}"))?;
     let worker_pools =
         setjoin_threat::WorkerPools::from_dsns(&config.dsn, config.worker_dsn.as_deref())
@@ -467,7 +598,7 @@ async fn init_in_process_auth(
     let server = Arc::new(
         AuthServer::load_shared_with_hub(
             app_pool,
-            Some(admin_pool),
+            admin_pool,
             config,
             unified_with_http,
             listen_hub.cloned(),
@@ -537,11 +668,7 @@ pub async fn run_subsystems(
     }
 
     // Spawn ONE shared DB_DIRECT_DSN ListenHub for all subsystems in this process.
-    let db_dsn = std::env::var("DB_DSN").ok().filter(|s| !s.is_empty());
-    let direct_dsn = std::env::var("DB_DIRECT_DSN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| db_dsn.clone());
+    let direct_dsn = runtime::shared_listen_hub_dsn(|name| std::env::var(name))?;
     let (listen_hub, _hub_guard) = direct_dsn
         .map(spawn_listen_hub)
         .transpose()
@@ -621,9 +748,7 @@ pub async fn run_subsystems(
                 .await;
         });
         eprintln!("setjoind: auth listening on {bound}");
-        if !shutdown.is_cancelled() {
-            let _ = sd_notify.notify_ready();
-        }
+        let readiness = sd_notify.notify_ready_or_cancel(&shutdown);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -654,7 +779,7 @@ pub async fn run_subsystems(
         .await
         .map_err(|_| "auth shutdown deadline expired")??;
         eprintln!("setjoind: shutting down");
-        return Ok(());
+        return readiness.map_err(|err| format!("sd_notify READY failed: {err}"));
     }
 
     // Co-located auth (when `subsystems.auth` is active alongside other subsystems)
@@ -826,6 +951,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_rejects_explicit_owner_before_installing_settings() {
+        assert!(load_runtime_settings(&[]).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("host.yaml");
+        std::fs::write(&config, "db:\n  owner_dsn: 'user=operator'\n").unwrap();
+        for setting in [
+            ("DB_OWNER_DSN".into(), String::new()),
+            ("DB_OWNER_DSN".into(), "user=operator".into()),
+            ("SETJOIN_CONFIG".into(), config.display().to_string()),
+        ] {
+            assert_eq!(
+                load_runtime_settings(&[setting]).err().as_deref(),
+                Some("DB_OWNER_DSN must be absent from runtime units")
+            );
+        }
+    }
+
+    #[test]
     fn cli_parses_subsystems_flag_equals_and_space_forms() {
         assert_eq!(
             parse_cli(["setjoind", "--subsystems=all"], None).unwrap(),
@@ -902,29 +1045,3 @@ mod tests {
         assert!(parse_cli(["setjoind"], Some("invalid_subsystem")).is_err());
     }
 }
-
-use setjoin_http_adapters::{
-    acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels,
-    chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive,
-    drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap,
-    link_protect, mailboxes, meet, meet_livekit, notes, proxy, retention_audit, rtc, search_facade,
-    setup_control, subscription_sync, surface, Body, BoxError, BoxFuture, Intercept,
-    RequestContext, TrustedProxies,
-};
-
-use setjoin_admin_adapters::{
-    admin_access_reviews, admin_agent, admin_identity, admin_identity_v2,
-    admin_identity_v2_upgrade, admin_org_policies, admin_scope_sets, admin_sod,
-    admin_users_lifecycle, agent, approvals, auth_admin, conditional_access, devices,
-    directory_sync, guests, identity_self_service, mail_security, mail_security_tls,
-    mail_security_trace, mailbox_io, migration, migration_runner, offline, platform, platform_jobs,
-    platform_storage, platform_terms, platform_updates, platform_webhooks, rules, scim,
-    smime_trust, user_settings,
-};
-
-use setjoin_worker_adapters::{
-    admin_job_workers, blob_cleanup, blob_store, booking_worker, cron_catalog,
-    directory_sync_workers, dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers,
-    mdm_notify, meet_worker, notify_drain, push_drain, secevents, smtp_events, smtp_outbound,
-    spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook,
-};

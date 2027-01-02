@@ -2,7 +2,7 @@
 //! stop, register), the two semantic-recording reads and the admin recordings
 //! registry. Frozen Go is the oracle. No peripheral is called: the reducers own
 //! every decision, and a local package is only ever a receipt, never bytes.
-use super::{meet_problem, random_16, read_body, Authed, Body, Fields, Kind, ReadError};
+use super::{random_16, read_body, Authed, Body, Fields, Kind, ReadError, RouteResult};
 use hyper::Request;
 use hyper::Response;
 use serde::de::DeserializeOwned;
@@ -507,21 +507,12 @@ fn verify_digest(text: &str, claimed: &str) -> Result<(), String> {
 }
 
 impl Authed<'_> {
-    fn new_operation(&self) -> Result<[u8; 16], Response<Body>> {
-        random_16().ok_or_else(|| self.problem(500, "request failed"))
-    }
-
-    fn numeric(&self, text: &str, what: &str) -> Result<i64, Response<Body>> {
-        text.parse::<i64>()
-            .map_err(|_| self.problem(400, &format!("invalid {what} id")))
-    }
-
     /// Go's `WriteProblem` 413: instance kept, title `http.StatusText(413)`.
-    fn too_large(&self) -> Response<Body> {
+    fn too_large(&self) -> Box<Response<Body>> {
         self.problem(413, "request body exceeds the allowed size")
     }
 
-    fn unprocessable(&self, detail: &str) -> Response<Body> {
+    fn unprocessable(&self, detail: &str) -> Box<Response<Body>> {
         self.problem(422, detail)
     }
 
@@ -533,7 +524,8 @@ impl Authed<'_> {
         mut r: Request<Body>,
     ) -> Response<Body> {
         match self.dispatch_c(kind, meeting, recording, &mut r).await {
-            Ok(reply) | Err(reply) => reply,
+            Ok(reply) => reply,
+            Err(reply) => *reply,
         }
     }
 
@@ -543,7 +535,7 @@ impl Authed<'_> {
         meeting: &str,
         recording: Option<&str>,
         r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let (factory, user) = (self.factory, self.user);
         // Committed-state reads are never flag-gated; every local-capture route is
         // new intent behind feature.meet_local_recording (OFF is a plain 404).
@@ -554,11 +546,11 @@ impl Authed<'_> {
                 Err(_) => return Err(self.plain(500, "internal error")),
             }
         }
-        let id = self.numeric(meeting, "meeting")?;
+        let id = self.id_of(meeting, "meeting")?;
         if kind == Kind::LocalLease {
             return self.lease(id, r).await;
         }
-        let rid = self.numeric(recording.unwrap_or(""), "semantic recording")?;
+        let rid = self.id_of(recording.unwrap_or(""), "semantic recording")?;
         match kind {
             Kind::SemPackage | Kind::SemReplay => {
                 let out = if kind == Kind::SemPackage {
@@ -568,13 +560,7 @@ impl Authed<'_> {
                 };
                 match out {
                     Ok(raw) => Ok(self.json(200, &raw)),
-                    Err(e) => Err(super::failure(
-                        &e,
-                        self.path,
-                        self.scheme,
-                        self.id.clone(),
-                        self.language,
-                    )),
+                    Err(e) => Err(self.failure(&e)),
                 }
             }
             Kind::LocalHeartbeat => self.heartbeat(id, rid, r).await,
@@ -584,11 +570,7 @@ impl Authed<'_> {
         }
     }
 
-    async fn lease(
-        &self,
-        id: i64,
-        r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    async fn lease(&self, id: i64, r: &mut Request<Body>) -> RouteResult<Response<Body>> {
         let fields = self.fields(r).await?;
         let invalid = |()| self.problem(400, "invalid JSON");
         let Fields(pairs) = fields;
@@ -640,7 +622,7 @@ impl Authed<'_> {
                 &surfaces_json,
                 &producer_json,
                 seconds,
-                self.new_operation()?,
+                self.operation()?,
             )
             .await,
         )?;
@@ -652,7 +634,7 @@ impl Authed<'_> {
         id: i64,
         rid: i64,
         r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let Fields(pairs) = self.fields(r).await?;
         let invalid = |()| self.problem(400, "invalid JSON");
         let generation: i64 = scalar(&pairs, "leaseGeneration").map_err(invalid)?;
@@ -680,19 +662,14 @@ impl Authed<'_> {
                 seq,
                 state,
                 disk,
-                self.new_operation()?,
+                self.operation()?,
             )
             .await,
         )?;
         Ok(self.json(200, &raw))
     }
 
-    async fn stop(
-        &self,
-        id: i64,
-        rid: i64,
-        r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    async fn stop(&self, id: i64, rid: i64, r: &mut Request<Body>) -> RouteResult<Response<Body>> {
         let Fields(pairs) = self.fields(r).await?;
         let invalid = |()| self.problem(400, "invalid JSON");
         let generation: Option<i64> = pointer(&pairs, "leaseGeneration").map_err(invalid)?;
@@ -713,7 +690,7 @@ impl Authed<'_> {
                 rid,
                 generation,
                 &reason,
-                self.new_operation()?,
+                self.operation()?,
             )
             .await,
         )?;
@@ -725,7 +702,7 @@ impl Authed<'_> {
         id: i64,
         rid: i64,
         r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let bytes = match read_body(r).await {
             Ok(bytes) => bytes,
             Err(ReadError::TooLarge) => return Err(self.too_large()),
@@ -740,15 +717,11 @@ impl Authed<'_> {
         decoder.end().map_err(|_| invalid())?;
         let parsed = descriptor(&pairs).map_err(|()| invalid())?;
         let not_admitted = |detail: &str| {
-            meet_problem(
+            self.meet_problem(
                 403,
                 detail,
                 "local-package-not-admitted",
                 "local-package-not-admitted",
-                self.path,
-                self.scheme,
-                self.id.clone(),
-                self.language,
             )
         };
         // The slug here is Go's literal `Code`/`Type` pair, not a reducer code.
@@ -761,15 +734,8 @@ impl Authed<'_> {
             return Err(self.problem(500, "request failed"));
         };
         let raw = self.commit(
-            crate::local_register(
-                self.factory,
-                self.user,
-                id,
-                rid,
-                &exact,
-                self.new_operation()?,
-            )
-            .await,
+            crate::local_register(self.factory, self.user, id, rid, &exact, self.operation()?)
+                .await,
         )?;
         Ok(self.json(200, &raw))
     }

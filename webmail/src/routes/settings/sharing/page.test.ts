@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { t } from '$lib/i18n';
 import SharingPage from './+page.svelte';
 
 const getSharingOverview = vi.fn();
@@ -124,6 +125,28 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 		await fireEvent.click(calRow.querySelector('button')!);
 
 		await waitFor(() => expect(revokeShare).toHaveBeenCalledWith('9', 'carol@test.local'));
+	});
+
+	it('blocks delegation during revocation and clears the prior success on failure', async () => {
+		const pending = Promise.withResolvers<void>();
+		revokeShare.mockResolvedValueOnce(undefined).mockReturnValueOnce(pending.promise);
+		getSharingOverview.mockResolvedValueOnce({
+			...POPULATED,
+			calendarGrants: [...POPULATED.calendarGrants, { ...POPULATED.calendarGrants[0], calendarId: 10 }]
+		}).mockResolvedValueOnce(POPULATED);
+		const { container } = render(SharingPage);
+		await fireEvent.click(await screen.findByRole('button', { name: /carol.*Work.*#10/ }));
+		const live = container.querySelector('.sj-sharing-announce')!;
+		await waitFor(() => expect(live).toHaveTextContent('Access removed'));
+		const remove = await screen.findByRole('button', { name: /carol.*Work.*#9/ });
+		await waitFor(() => expect(remove).toBeEnabled());
+		await fireEvent.click(remove);
+		expect(screen.getByRole('button', { name: t('sharing.delegate_access') })).toBeDisabled();
+		expect(live.textContent).toBe('');
+		pending.reject(new Error('Removal failed'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Removal failed');
+		expect(live.textContent).toBe('');
+		expect(getSharingOverview).toHaveBeenCalledTimes(2);
 	});
 
 	it('keeps raw delegate permission and calendar scope identifiers visible for verification', async () => {

@@ -260,8 +260,29 @@ fn append(out: &mut String, text: &str, limit: usize, error: Error) -> Result<()
     Ok(())
 }
 
+// Discarded markers cannot close, separate or reopen a live field. A whole
+// discarded field has no effect, even inside a live field's cached result.
+fn check_discarded_markers(subtree: roxmltree::Node<'_, '_>) -> Result<()> {
+    let mut depth = 0usize;
+    for marker in subtree
+        .descendants()
+        .filter(|n| n.has_tag_name((WML_NS, "fldChar")))
+    {
+        match marker.attribute((WML_NS, "fldCharType")) {
+            Some("begin") => depth += 1,
+            Some("end") => depth = depth.checked_sub(1).ok_or(Error::InvalidInstruction)?,
+            Some("separate") if depth > 0 => {}
+            _ => return Err(Error::InvalidInstruction),
+        }
+    }
+    if depth != 0 {
+        return Err(Error::InvalidInstruction);
+    }
+    Ok(())
+}
+
 /// Collect simple fields and complex fields with an optional result separator.
-/// For tracked moves, keep fields only at their accepted destination.
+/// Skip tracked deletions and keep moves only at their accepted destination.
 /// Only actual field markers introduce nesting in complex instructions.
 /// Reject fields inside cached results so those cannot advance the record.
 pub fn parse_ooxml(xml: &str) -> Result<Vec<Field>> {
@@ -275,15 +296,16 @@ pub fn parse_ooxml(xml: &str) -> Result<Vec<Field>> {
     let mut depth = 0usize;
     let mut cached = false;
     let mut simple_end = 0;
-    let mut move_from_end = 0;
+    let mut discarded_end = 0;
     for node in doc.descendants().filter(roxmltree::Node::is_element) {
-        // Skip the entire source before its markers or text can affect a live
-        // instruction. Document order leaves moveTo in its original position.
-        if node.range().start < move_from_end {
+        if node.range().start < discarded_end {
             continue;
         }
-        if node.has_tag_name((WML_NS, "moveFrom")) {
-            move_from_end = node.range().end;
+        if node.has_tag_name((WML_NS, "del")) || node.has_tag_name((WML_NS, "moveFrom")) {
+            if depth > 0 {
+                check_discarded_markers(node)?;
+            }
+            discarded_end = node.range().end;
             continue;
         }
         let tag = node.tag_name().name();
@@ -560,6 +582,59 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn deleted_fields_neither_advance_nor_consume_result_slots() -> Result<()> {
+        let name = r#"<w:fldSimple w:instr="MERGEFIELD Name"/>"#;
+        let simple = r#"<w:fldSimple w:instr="NEXT"/>"#;
+        let complex = r#"<w:r><w:fldChar w:fldCharType="begin"/>
+            <w:instrText>NEXT</w:instrText><w:fldChar w:fldCharType="separate"/>
+            <w:t>stale</w:t><w:fldChar w:fldCharType="end"/></w:r>"#;
+        for next in [simple, complex] {
+            let xml = format!(
+                r#"<w:p xmlns:w="{WML_NS}">
+                    <w:del>{simple}{complex}</w:del>{name}
+                    <w:ins>{next}</w:ins>
+                    <w:del><w:ins>{next}</w:ins>{name}</w:del>{name}
+                    <w:del>{}</w:del>
+                </w:p>"#,
+                complex.replace("w:instrText", "w:delInstrText")
+            );
+            let fields = parse_ooxml(&xml)?;
+            let rows = [record("Alice"), record("Bob")];
+            let result = evaluate(&fields, &rows, 0)?;
+            assert_eq!(result.results, ["Alice", "", "Bob"]);
+            assert_eq!(result.record_index, 1);
+            assert_eq!(evaluate(&fields, &rows, 1), Err(Error::NoRecord));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_markers_must_not_bridge_live_complex_fields() {
+        let begin = r#"<w:fldChar w:fldCharType="begin"/>"#;
+        let end = r#"<w:fldChar w:fldCharType="end"/>"#;
+        let sep = r#"<w:fldChar w:fldCharType="separate"/>"#;
+        let next = "<w:instrText>NEXT</w:instrText>";
+        for tag in ["del", "moveFrom"] {
+            let discard = |body: &str| format!("<w:{tag}>{body}</w:{tag}>");
+            for body in [
+                format!("{}{next}{end}", discard(begin)),
+                format!("{begin}{next}{}", discard(end)),
+                format!("{begin}{next}{}{end}", discard(sep)),
+                format!("{begin}{next}{}{end}", discard(&format!("{end}{begin}"))),
+            ] {
+                let xml = format!(r#"<w:p xmlns:w="{WML_NS}">{body}</w:p>"#);
+                assert_eq!(parse_ooxml(&xml), Err(Error::InvalidInstruction), "{body}");
+            }
+            let hidden = discard(&format!("{begin}{next}{sep}{end}"));
+            let xml = format!(r#"<w:p xmlns:w="{WML_NS}">{begin}{next}{sep}{hidden}{end}</w:p>"#);
+            assert_eq!(
+                parse_ooxml(&xml),
+                Ok(vec![Field::parse("NEXT").expect("live NEXT")])
+            );
+        }
     }
 
     #[test]

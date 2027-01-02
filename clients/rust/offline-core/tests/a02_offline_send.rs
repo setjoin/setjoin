@@ -23,11 +23,23 @@ const DAY_MS: i64 = 86_400_000;
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 fn open_core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
-    let vault = dir.path().join("guard.db").to_string_lossy().into_owned();
+    open_core_at(dir.path(), pass)
+}
+
+fn unopened_core(dir: &std::path::Path, pass: &str) -> Arc<OfflineCore> {
+    let vault = dir.join("guard.db").to_string_lossy().into_owned();
     let key: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
     let guard = GuardCore::new_with_key(vault, key).expect("vault open");
-    let core = OfflineCore::for_shell(guard);
-    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    OfflineCore::for_shell(guard)
+}
+
+fn open_core_at(dir: &std::path::Path, pass: &str) -> Arc<OfflineCore> {
+    open_named_core(dir, pass, "mail.db")
+}
+
+fn open_named_core(dir: &std::path::Path, pass: &str, database: &str) -> Arc<OfflineCore> {
+    let core = unopened_core(dir, pass);
+    let path = dir.join(database).to_string_lossy().into_owned();
     core.open_store("mail".into(), path, "standard".into())
         .expect("open mail store");
     core
@@ -278,6 +290,20 @@ fn a02_01_draft_with_attachment_survives_restart_edit_remove_zero_queue_zero_sen
     assert!(session.list_outbox(NOW_MS + 300).unwrap().is_empty());
     let transport = MockTransport::new(Some(core));
     assert_eq!(transport.submit_count(), 0);
+}
+
+#[test]
+fn a02_mismatched_edit_preserves_both_drafts_and_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, session) = stage_sample(open_core(&dir, "a02-edit-target"));
+    let other = draft_input("other", "mbox-1", &["b@example.test"], "Other", "B", vec![]);
+    session.save_draft(&other, NOW_MS).unwrap();
+    let before = session.list_drafts(NOW_MS).unwrap();
+    assert!(matches!(
+        session.update_draft("sample", &other, NOW_MS + 1),
+        Err(A02Error::InvalidInput(_))
+    ));
+    assert_eq!(session.list_drafts(NOW_MS + 1).unwrap(), before);
 }
 
 #[test]
@@ -1721,6 +1747,373 @@ fn stage_sample(core: Arc<OfflineCore>) -> (String, A02Session) {
     (owner, session)
 }
 
+struct DuringSubmit<'a>(&'a dyn Fn(&A02SubmitRequest) -> SubmitOutcome);
+
+fn marker_path(dir: &tempfile::TempDir, database: &str, operation: &str) -> std::path::PathBuf {
+    let name = hex::encode(Sha256::digest(
+        format!("{database}\0{operation}").as_bytes(),
+    ));
+    dir.path().join(format!(".a02-{name}.lock"))
+}
+
+impl A02Transport for DuringSubmit<'_> {
+    fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
+        Ok(true)
+    }
+
+    fn lookup_receipt(&self, _: &str, _: &str, _: &str, _: &str) -> ReceiptLookup {
+        ReceiptLookup::Absent
+    }
+
+    fn submit(&self, request: &A02SubmitRequest) -> SubmitOutcome {
+        (self.0)(request)
+    }
+}
+
+#[test]
+fn a02_reopen_recovers_only_the_crashed_process_while_another_send_is_live() {
+    const CHILD_DIR: &str = "SETJOIN_A02_TEST_CLAIM_DIR";
+    const CRASH: i32 = 73;
+    const PASS: &str = "a02-cross-process";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let core = open_core_at(std::path::Path::new(&dir), PASS);
+        let owner = register_owner(&core, "101", "sender@example.test", NOW_MS);
+        let child = open_unlocked_session(core, &owner, "101", NOW_MS);
+        assert_eq!(
+            child.get_outbox("live", NOW_MS).unwrap().unwrap().state,
+            A02OutboxState::Submitting
+        );
+        let draft = draft_input(
+            "child",
+            "mbox-1",
+            &["recipient@example.test"],
+            "A02",
+            "body",
+            vec![],
+        );
+        child.save_draft(&draft, NOW_MS).unwrap();
+        child.queue_send("child", "crashed", NOW_MS).unwrap();
+        let crash = DuringSubmit(&|req| {
+            assert_eq!(req.queue_id, "crashed");
+            // Exit without running destructors after committing the claim.
+            std::process::exit(CRASH)
+        });
+        let unexpected = child.attempt_send_queued("crashed", &crash, NOW_MS);
+        panic!("child did not reach submit: {unexpected:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, PASS));
+    let original = sender.queue_send("sample", "live", NOW_MS).unwrap();
+    let submit = |req: &A02SubmitRequest| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a02_reopen_recovers_only_the_crashed_process_while_another_send_is_live",
+            ])
+            .env(CHILD_DIR, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(CRASH), "{child:?}");
+
+        // Race two fresh WAL connections. Both must see the same recovery
+        // and neither can cancel or redispatch the still-live operation.
+        let first = unopened_core(dir.path(), PASS);
+        let second = unopened_core(dir.path(), PASS);
+        let start = std::sync::Barrier::new(2);
+        let observe = |core: Arc<OfflineCore>| {
+            let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+            start.wait();
+            core.open_store("mail".into(), path, "standard".into())
+                .unwrap();
+            let peer = open_unlocked_session(core, &owner, "101", NOW_MS);
+            let live = peer.get_outbox("live", NOW_MS).unwrap().unwrap();
+            assert_eq!(live.state, A02OutboxState::Submitting);
+            assert_eq!(live.operation_id, req.operation_id);
+            assert_eq!(
+                peer.cancel_queued("live", NOW_MS),
+                Err(A02Error::InvalidState {
+                    current: A02OutboxState::Submitting
+                })
+            );
+            let crashed = peer.get_outbox("crashed", NOW_MS).unwrap().unwrap();
+            assert_eq!(crashed.state, A02OutboxState::Unconfirmed);
+            assert_eq!(
+                crashed.last_error.as_deref(),
+                Some("interrupted_submission")
+            );
+            let no_send = MockTransport::new(None);
+            for item in [live, crashed] {
+                assert_eq!(
+                    peer.attempt_send_queued(&item.queue_id, &no_send, NOW_MS),
+                    Err(A02Error::InvalidState {
+                        current: item.state
+                    })
+                );
+            }
+            assert!(no_send.calls().is_empty());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| observe(first));
+            observe(second);
+        });
+        SubmitOutcome::Confirmed {
+            receipt_id: "live-receipt".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    let settled = sender
+        .attempt_send_queued("live", &DuringSubmit(&submit), NOW_MS)
+        .unwrap();
+    assert_eq!(settled.state, A02OutboxState::Confirmed);
+    assert_eq!(settled.operation_id, original.operation_id);
+    assert_eq!(settled.receipt_id.as_deref(), Some("live-receipt"));
+    drop(sender);
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".a02-")
+    }));
+    let reopened = open_unlocked_session(open_core(&dir, PASS), &owner, "101", NOW_MS);
+    assert_eq!(
+        reopened.get_outbox("live", NOW_MS).unwrap().unwrap(),
+        settled
+    );
+    assert_eq!(
+        reopened
+            .get_outbox("crashed", NOW_MS)
+            .unwrap()
+            .unwrap()
+            .state,
+        A02OutboxState::Unconfirmed
+    );
+}
+
+#[test]
+fn a02_transport_unwind_leaves_an_unlocked_marker_until_reopen() {
+    const PASS: &str = "a02-unwind";
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, PASS));
+    let live = sender.queue_send("sample", "live", NOW_MS).unwrap();
+    let other = draft_input("other", "mbox-1", &["b@example.test"], "S", "B", vec![]);
+    sender.save_draft(&other, NOW_MS).unwrap();
+    let interrupted = sender.queue_send("other", "interrupted", NOW_MS).unwrap();
+    let marker = marker_path(&dir, "mail.db", &interrupted.operation_id);
+    let submit = |req: &A02SubmitRequest| {
+        let panic = DuringSubmit(&|_| panic!("synthetic transport panic"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sender.attempt_send_queued("interrupted", &panic, NOW_MS)
+        }));
+        assert!(result.is_err());
+        assert!(marker.is_file(), "unwinding must never unlink the marker");
+        let handle = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&marker)
+            .unwrap();
+        handle
+            .try_lock()
+            .expect("the abandoned marker must be unlocked");
+        drop(handle);
+        let peer = open_unlocked_session(open_core(&dir, PASS), &owner, "101", NOW_MS);
+        let recovered = peer.get_outbox("interrupted", NOW_MS).unwrap().unwrap();
+        assert_eq!(recovered.state, A02OutboxState::Unconfirmed);
+        assert_eq!(recovered.operation_id, interrupted.operation_id);
+        assert!(!marker.exists());
+        assert_eq!(
+            peer.get_outbox("live", NOW_MS).unwrap().unwrap().state,
+            A02OutboxState::Submitting
+        );
+        assert!(marker_path(&dir, "mail.db", &live.operation_id).is_file());
+        SubmitOutcome::Confirmed {
+            receipt_id: "live-after-panic".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    let settled = sender
+        .attempt_send_queued("live", &DuringSubmit(&submit), NOW_MS)
+        .unwrap();
+    assert_eq!(settled.state, A02OutboxState::Confirmed);
+    assert!(!marker_path(&dir, "mail.db", &live.operation_id).exists());
+}
+
+#[test]
+fn a02_settlement_preserves_a_replacement_empty_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, sender) = stage_sample(open_core(&dir, "a02-replacement"));
+    let queued = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let marker = marker_path(&dir, "mail.db", &queued.operation_id);
+    let displaced = dir.path().join("displaced");
+    let replace = |_: &A02SubmitRequest| {
+        std::fs::rename(&marker, &displaced).unwrap();
+        std::fs::File::create_new(&marker).unwrap();
+        SubmitOutcome::UnknownLostResponse
+    };
+    let result = sender
+        .attempt_send_queued("q", &DuringSubmit(&replace), NOW_MS)
+        .unwrap();
+    assert_eq!(result.state, A02OutboxState::Unconfirmed);
+    assert!(displaced.is_file());
+    assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+}
+
+#[test]
+fn a02_long_database_name_and_neighbor_with_same_operation_have_independent_markers() {
+    const PASS: &str = "a02-long-name";
+    let dir = tempfile::tempdir().unwrap();
+    // Valid for SQLite and its WAL sidecars, too long to append 74 bytes.
+    let long_name = format!("{}.db", "m".repeat(186));
+    let (owner, sender) = stage_sample(open_named_core(dir.path(), PASS, &long_name));
+    let original = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let (_, neighbor) = stage_sample(open_core(&dir, PASS));
+    let adjacent = neighbor.queue_send("sample", "q", NOW_MS).unwrap();
+    // Model a restored copy in the same directory without copying a live WAL.
+    let raw = open_raw_sqlcipher(&dir, PASS);
+    assert_eq!(
+        raw.execute(
+            "UPDATE a02_outbox_items SET operation_id = ?1
+              WHERE owner_id = ?2 AND account_id = '101' AND queue_id = 'q'
+                AND operation_id = ?3 AND state = 'queued'",
+            [&original.operation_id, &owner, &adjacent.operation_id],
+        )
+        .unwrap(),
+        1
+    );
+    drop(raw);
+    let first = marker_path(&dir, &long_name, &original.operation_id);
+    let second = marker_path(&dir, "mail.db", &original.operation_id);
+    let submit_neighbor = |req: &A02SubmitRequest| {
+        assert_eq!(req.operation_id, original.operation_id);
+        assert!(first.is_file() && second.is_file());
+        let reopened = open_named_core(dir.path(), PASS, &long_name);
+        let peer = open_unlocked_session(reopened, &owner, "101", NOW_MS);
+        assert_eq!(
+            peer.get_outbox("q", NOW_MS).unwrap().unwrap().state,
+            A02OutboxState::Submitting
+        );
+        SubmitOutcome::UnknownLostResponse
+    };
+    let submit = |req: &A02SubmitRequest| {
+        let result = neighbor
+            .attempt_send_queued("q", &DuringSubmit(&submit_neighbor), NOW_MS)
+            .unwrap();
+        assert_eq!(result.state, A02OutboxState::Unconfirmed);
+        assert!(first.is_file() && !second.exists());
+        SubmitOutcome::Confirmed {
+            receipt_id: "long-name".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    let result = sender
+        .attempt_send_queued("q", &DuringSubmit(&submit), NOW_MS)
+        .unwrap();
+    assert_eq!(result.state, A02OutboxState::Confirmed);
+    assert!(!first.exists() && !second.exists());
+}
+
+#[test]
+fn a02_recovery_rolls_back_all_claims_when_a_later_probe_fails() {
+    const PASS: &str = "a02-recovery-rollback";
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, PASS));
+    let first = sender.queue_send("sample", "q1", NOW_MS).unwrap();
+    let other = draft_input("other", "mbox-1", &["b@example.test"], "S", "B", vec![]);
+    sender.save_draft(&other, NOW_MS).unwrap();
+    let second = sender.queue_send("other", "q2", NOW_MS).unwrap();
+    // A previous build left two interrupted operations without markers.
+    let raw = open_raw_sqlcipher(&dir, PASS);
+    assert_eq!(
+        raw.execute(
+            "UPDATE a02_outbox_items SET state = 'submitting'
+              WHERE owner_id = ?1 AND account_id = '101' AND state = 'queued'
+                AND queue_id IN ('q1','q2')",
+            [&owner],
+        )
+        .unwrap(),
+        2
+    );
+    drop(raw);
+    let later = first.operation_id.max(second.operation_id);
+    let invalid = marker_path(&dir, "mail.db", &later);
+    std::fs::write(&invalid, b"unrelated").unwrap();
+
+    let core = unopened_core(dir.path(), PASS);
+    let open = || {
+        let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        core.open_store("mail".into(), path, "standard".into())
+    };
+    assert!(matches!(
+        open(),
+        Err(offline_core::OfflineError::Integrity(_))
+    ));
+    assert!(!core.is_open("mail".into()));
+    let pending = sender.list_outbox(NOW_MS).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending
+        .iter()
+        .all(|item| item.state == A02OutboxState::Submitting && item.last_error.is_none()));
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"unrelated");
+    std::fs::remove_file(invalid).unwrap();
+    open().unwrap();
+    let recovered = sender.list_outbox(NOW_MS).unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert!(recovered
+        .iter()
+        .all(|item| item.state == A02OutboxState::Unconfirmed
+            && item.last_error.as_deref() == Some("interrupted_submission")));
+}
+
+#[test]
+fn a02_invalid_lock_file_keeps_submission_queued_and_cannot_be_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, sender) = stage_sample(open_core(&dir, "a02-invalid-lock"));
+    let original = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let lock = marker_path(&dir, "mail.db", &original.operation_id);
+    std::fs::write(&lock, b"unrelated").unwrap();
+    let inbox = SyntheticInbox::default();
+    assert!(matches!(
+        sender.attempt_send_queued("q", &inbox, NOW_MS),
+        Err(A02Error::Integrity(_))
+    ));
+    assert!(inbox.deliveries.lock().unwrap().is_empty());
+    assert_eq!(sender.get_outbox("q", NOW_MS).unwrap().unwrap(), original);
+    assert_eq!(std::fs::read(&lock).unwrap(), b"unrelated");
+    std::fs::remove_file(lock).unwrap();
+    let sent = sender.attempt_send_queued("q", &inbox, NOW_MS).unwrap();
+    assert_eq!(sent.state, A02OutboxState::Unconfirmed);
+    assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a02_late_submit_receipt_cannot_settle_a_reused_queue_after_another_core_wipes_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, sender) = stage_sample(open_core(&dir, "a02-late-submit"));
+    let original = sender.queue_send("sample", "q", NOW_MS).unwrap();
+    let replace = |req: &A02SubmitRequest| {
+        let peer = open_core(&dir, "a02-late-submit");
+        peer.a01_wipe_owner(&owner).unwrap();
+        let (_, editor) = stage_sample(peer);
+        let next = editor.queue_send("sample", "q", NOW_MS).unwrap();
+        assert_ne!(next.operation_id, req.operation_id);
+        assert_eq!(next.attachment_digest, req.attachment_digest);
+        SubmitOutcome::Confirmed {
+            receipt_id: "stale-receipt".into(),
+            attachment_digest: req.attachment_digest.clone(),
+        }
+    };
+    assert_eq!(
+        sender.attempt_send_queued("q", &DuringSubmit(&replace), NOW_MS),
+        Err(A02Error::NotFound)
+    );
+    let peer = open_unlocked_session(open_core(&dir, "a02-late-submit"), &owner, "101", NOW_MS);
+    let next = peer.get_outbox("q", NOW_MS).unwrap().unwrap();
+    assert_ne!(next.operation_id, original.operation_id);
+    assert_eq!(next.state, A02OutboxState::Queued);
+    assert!(next.receipt_id.is_none());
+}
+
 #[test]
 fn a02_synthetic_inbox_counts_only_explicit_send_after_cold_reconnect() {
     let dir = tempfile::tempdir().unwrap();
@@ -1943,6 +2336,377 @@ impl A02Transport for RetiringTransport<'_> {
         (self.retire)();
         SubmitOutcome::UnknownLostResponse
     }
+}
+
+#[test]
+fn a02_presubmit_lookup_settles_an_overlapping_send_only_for_the_same_receipt() {
+    for (state, conflict) in [
+        (A02OutboxState::Unconfirmed, false),
+        (A02OutboxState::ReturnedToDraft, false),
+        (A02OutboxState::Confirmed, false),
+        (A02OutboxState::Confirmed, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-overlap-send"));
+        let inbox = SyntheticInbox::default();
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        let receipt = format!("received-{}", queued.operation_id);
+        let send = || {
+            let lost = session
+                .attempt_send_queued("q", &inbox, NOW_MS + 2)
+                .unwrap();
+            assert_eq!(lost.state, A02OutboxState::Unconfirmed);
+            if state == A02OutboxState::ReturnedToDraft {
+                session
+                    .return_unconfirmed_to_draft("q", "copy", true, NOW_MS + 3)
+                    .unwrap();
+            } else if state == A02OutboxState::Confirmed {
+                session
+                    .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+                    .unwrap();
+            }
+        };
+        let slower = RetiringTransport {
+            retire: &send,
+            deny_verify: false,
+            retire_on_lookup: Some(ReceiptLookup::Committed {
+                receipt_id: if conflict {
+                    "other".into()
+                } else {
+                    receipt.clone()
+                },
+                attachment_digest: queued.attachment_digest,
+            }),
+        };
+        let result = session.attempt_send_queued("q", &slower, NOW_MS + 1);
+        let stored = session.get_outbox("q", NOW_MS + 4).unwrap().unwrap();
+        assert_eq!(stored.operation_id, queued.operation_id);
+        assert_eq!(stored.state, A02OutboxState::Confirmed);
+        assert_eq!(stored.receipt_id.as_ref(), Some(&receipt));
+        let latest = if state == A02OutboxState::Unconfirmed {
+            NOW_MS + 2
+        } else {
+            NOW_MS + 3
+        };
+        assert_eq!(stored.updated_at, latest);
+        assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+        if conflict {
+            assert!(matches!(result, Err(A02Error::Integrity(_))));
+        } else {
+            assert_eq!(result, Ok(stored));
+        }
+    }
+}
+
+#[test]
+fn a02_receipt_during_live_submit_survives_the_submit_response() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for response in [None, Some("receipt"), Some("conflict"), Some("rejected")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-live-lookup"));
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        let marker = marker_path(&dir, "mail.db", &queued.operation_id);
+        let result = std::thread::scope(|scope| {
+            let (looking, ready) = mpsc::channel();
+            let (delivered, wait) = mpsc::channel();
+            let (settled, done) = mpsc::channel();
+            let peer = &session;
+            let digest = queued.attachment_digest.clone();
+            scope.spawn(move || {
+                let lookup = || {
+                    looking.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                };
+                let transport = RetiringTransport {
+                    retire: &lookup,
+                    deny_verify: false,
+                    retire_on_lookup: Some(ReceiptLookup::Committed {
+                        receipt_id: "receipt".into(),
+                        attachment_digest: digest,
+                    }),
+                };
+                let result = peer.attempt_send_queued("q", &transport, NOW_MS + 1);
+                settled.send(result).unwrap();
+            });
+            ready.recv().unwrap();
+            let submit = |req: &A02SubmitRequest| {
+                assert_eq!(req.operation_id, queued.operation_id);
+                delivered.send(()).unwrap();
+                let item = done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                assert_eq!(item.state, A02OutboxState::Confirmed);
+                assert!(marker.exists());
+                match response {
+                    None => SubmitOutcome::UnknownLostResponse,
+                    Some("rejected") => SubmitOutcome::Rejected {
+                        reason: "rejected".into(),
+                    },
+                    Some(id) => SubmitOutcome::Confirmed {
+                        receipt_id: id.into(),
+                        attachment_digest: req.attachment_digest.clone(),
+                    },
+                }
+            };
+            session.attempt_send_queued("q", &DuringSubmit(&submit), NOW_MS + 2)
+        });
+        assert!(!marker.exists());
+        let stored = session.get_outbox("q", NOW_MS + 3).unwrap().unwrap();
+        assert_eq!(stored.operation_id, queued.operation_id);
+        assert_eq!(stored.receipt_id.as_deref(), Some("receipt"));
+        assert_eq!(stored.updated_at, NOW_MS + 2);
+        if matches!(response, Some("conflict" | "rejected")) {
+            assert!(matches!(result, Err(A02Error::Integrity(_))));
+        } else {
+            assert_eq!(result, Ok(stored));
+        }
+    }
+}
+
+#[test]
+fn a02_overlapping_reconciliation_accepts_only_the_same_receipt() {
+    for matching in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a02-overlap");
+        let (owner, session) = stage_sample(core.clone());
+        let inbox = SyntheticInbox::default();
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        let lost = session
+            .attempt_send_queued("q", &inbox, NOW_MS + 1)
+            .unwrap();
+        assert_eq!(lost.state, A02OutboxState::Unconfirmed);
+        let receipt = format!("received-{}", queued.operation_id);
+        let settle = || {
+            let first = session
+                .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+                .unwrap();
+            assert_eq!(first.state, A02OutboxState::Confirmed);
+        };
+        let slower = RetiringTransport {
+            retire: &settle,
+            deny_verify: false,
+            retire_on_lookup: Some(ReceiptLookup::Committed {
+                receipt_id: if matching {
+                    receipt.clone()
+                } else {
+                    "other".into()
+                },
+                attachment_digest: queued.attachment_digest,
+            }),
+        };
+        let result = session.reconcile_unconfirmed("q", &slower, NOW_MS + 2);
+        let stored = session.get_outbox("q", NOW_MS + 4).unwrap().unwrap();
+        assert_eq!(stored.receipt_id.as_ref(), Some(&receipt));
+        assert_eq!(stored.updated_at, NOW_MS + 3);
+        assert_eq!(stored.operation_id, queued.operation_id);
+        if matching {
+            assert_eq!(result, Ok(stored));
+        } else {
+            assert!(matches!(result, Err(A02Error::Integrity(_))));
+        }
+        assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+        core.a02_set_send_right(&owner, "101", "mbox-1", false, NOW_MS + 5)
+            .unwrap();
+        assert_eq!(
+            session.reconcile_unconfirmed("q", &slower, NOW_MS + 5),
+            Err(A02Error::AuthRevoked)
+        );
+    }
+}
+
+#[test]
+fn a02_revocation_after_concurrent_confirmation_denies_a_late_absent_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a02-revoke-after-confirm");
+    let (owner, session) = stage_sample(core.clone());
+    let inbox = SyntheticInbox::default();
+    let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+    session
+        .attempt_send_queued("q", &inbox, NOW_MS + 1)
+        .unwrap();
+    let settle_then_revoke = || {
+        let settled = session
+            .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+            .unwrap();
+        assert_eq!(settled.state, A02OutboxState::Confirmed);
+        core.a02_set_send_right(&owner, "101", "mbox-1", false, NOW_MS + 4)
+            .unwrap();
+    };
+    let slow = SyntheticInbox {
+        during_lookup: Some(&settle_then_revoke),
+        ..Default::default()
+    };
+    assert_eq!(
+        session.reconcile_unconfirmed("q", &slow, NOW_MS + 2),
+        Err(A02Error::AuthRevoked)
+    );
+    let stored = session.get_outbox("q", NOW_MS + 5).unwrap().unwrap();
+    assert_eq!(stored.operation_id, queued.operation_id);
+    assert_eq!(stored.state, A02OutboxState::Confirmed);
+    assert_eq!(stored.updated_at, NOW_MS + 3);
+    assert!(stored.last_error.is_none());
+    assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+    assert!(slow.deliveries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a02_slow_inconclusive_lookup_preserves_newer_evidence() {
+    for (confirmed, started_at) in [(false, NOW_MS + 2), (false, NOW_MS + 3), (true, NOW_MS + 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-late-lookup"));
+        let inbox = SyntheticInbox::default();
+        let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+        session
+            .attempt_send_queued("q", &inbox, NOW_MS + 1)
+            .unwrap();
+        let newer = || {
+            if confirmed {
+                session
+                    .reconcile_unconfirmed("q", &inbox, NOW_MS + 3)
+                    .unwrap();
+            } else {
+                let mismatch = MockTransport::new(None);
+                mismatch.push_verify(Ok(true));
+                mismatch.push_lookup(ReceiptLookup::Committed {
+                    receipt_id: "receipt".into(),
+                    attachment_digest: "0".repeat(64),
+                });
+                assert!(matches!(
+                    session.reconcile_unconfirmed("q", &mismatch, NOW_MS + 3),
+                    Err(A02Error::Integrity(_))
+                ));
+            }
+        };
+        let slow = RetiringTransport {
+            retire: &newer,
+            deny_verify: false,
+            retire_on_lookup: Some(if confirmed {
+                ReceiptLookup::Unavailable {
+                    reason: "offline".into(),
+                }
+            } else {
+                ReceiptLookup::Absent
+            }),
+        };
+        let result = session
+            .reconcile_unconfirmed("q", &slow, started_at)
+            .unwrap();
+        let stored = session.get_outbox("q", NOW_MS + 4).unwrap().unwrap();
+        assert_eq!(result, stored);
+        assert_eq!(stored.operation_id, queued.operation_id);
+        assert_eq!(stored.updated_at, NOW_MS + 3);
+        if confirmed {
+            assert_eq!(stored.state, A02OutboxState::Confirmed);
+            assert!(stored.last_error.is_none());
+        } else {
+            assert_eq!(stored.state, A02OutboxState::Unconfirmed);
+            assert_eq!(
+                stored.last_error.as_deref(),
+                Some("receipt_integrity_mismatch")
+            );
+        }
+        assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a02_clock_rollback_cannot_erase_receipt_mismatch_before_queue_time() {
+    for pre_submit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = stage_sample(open_core(&dir, "a02-clock-rollback"));
+        let queued = session.queue_send("sample", "q", NOW_MS + 4).unwrap();
+        let transport = MockTransport::new(None);
+        transport.push_verify(Ok(true));
+        if pre_submit {
+            transport.push_lookup(ReceiptLookup::Committed {
+                receipt_id: "receipt".into(),
+                attachment_digest: "0".repeat(64),
+            });
+        } else {
+            transport.push_lookup(ReceiptLookup::Absent);
+            transport.push_submit(SubmitOutcome::Confirmed {
+                receipt_id: "receipt".into(),
+                attachment_digest: "0".repeat(64),
+            });
+        }
+        assert!(matches!(
+            session.attempt_send_queued("q", &transport, NOW_MS + 1),
+            Err(A02Error::Integrity(_))
+        ));
+        transport.push_verify(Ok(true));
+        transport.push_lookup(ReceiptLookup::Absent);
+        let item = session
+            .reconcile_unconfirmed("q", &transport, NOW_MS + 2)
+            .unwrap();
+        assert_eq!(item.operation_id, queued.operation_id);
+        assert_eq!(item.state, A02OutboxState::Unconfirmed);
+        assert_eq!(item.updated_at, queued.created_at);
+        assert_eq!(
+            item.last_error.as_deref(),
+            Some("receipt_integrity_mismatch")
+        );
+        assert_eq!(transport.submit_count(), usize::from(!pre_submit));
+    }
+}
+
+#[test]
+fn a02_delayed_return_keeps_newer_receipt_evidence_against_stale_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, session) = stage_sample(open_core(&dir, "a02-delayed-return"));
+    let inbox = SyntheticInbox::default();
+    let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+    session
+        .attempt_send_queued("q", &inbox, NOW_MS + 1)
+        .unwrap();
+    let mismatch = MockTransport::new(None);
+    mismatch.push_verify(Ok(true));
+    mismatch.push_lookup(ReceiptLookup::Committed {
+        receipt_id: "receipt".into(),
+        attachment_digest: "0".repeat(64),
+    });
+    assert!(matches!(
+        session.reconcile_unconfirmed("q", &mismatch, NOW_MS + 4),
+        Err(A02Error::Integrity(_))
+    ));
+    session
+        .return_unconfirmed_to_draft("q", "copy", true, NOW_MS + 2)
+        .unwrap();
+    let absent = SyntheticInbox::default();
+    let item = session
+        .reconcile_unconfirmed("q", &absent, NOW_MS + 3)
+        .unwrap();
+    assert_eq!(item.operation_id, queued.operation_id);
+    assert_eq!(item.state, A02OutboxState::ReturnedToDraft);
+    assert_eq!(item.updated_at, NOW_MS + 4);
+    assert_eq!(
+        item.last_error.as_deref(),
+        Some("receipt_integrity_mismatch")
+    );
+    assert!(absent.deliveries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a02_late_receipt_after_return_preserves_the_newer_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, session) = stage_sample(open_core(&dir, "a02-late-return"));
+    let queued = session.queue_send("sample", "q", NOW_MS).unwrap();
+    let restore = || {
+        session
+            .return_unconfirmed_to_draft("q", "copy", true, NOW_MS + 3)
+            .unwrap();
+    };
+    let mut inbox = SyntheticInbox::default();
+    session
+        .attempt_send_queued("q", &inbox, NOW_MS + 1)
+        .unwrap();
+    inbox.during_lookup = Some(&restore);
+    let settled = session
+        .reconcile_unconfirmed("q", &inbox, NOW_MS + 2)
+        .unwrap();
+    assert_eq!(settled.operation_id, queued.operation_id);
+    assert_eq!(settled.state, A02OutboxState::Confirmed);
+    assert_eq!(settled.updated_at, NOW_MS + 3);
+    assert_eq!(inbox.deliveries.lock().unwrap().len(), 1);
 }
 
 #[test]

@@ -2,29 +2,22 @@
 
 ## Why This Exists
 
-A mis-configured Conditional Access policy can lock **all** admins out of the system
-if it is `on`, `scope_type=global`, `action=block` or `action=step_up`, and the
-`exclude_users`/`exclude_groups` lists leave zero admin principals reachable.
-
-The `ca_lockout_guard` reducer (BZ080) is the last-resort floor: every CA write
-reducer calls it before mutation, and the database also re-runs it at transaction
-end after any role-assignment, break-glass, user-group membership, or user
-enabled/delete mutation. All paths share one transaction-scoped advisory fence,
-so a policy write cannot race a reachability change.
-
-The break-glass set remains the **pro-active** safety layer that must be
-configured BEFORE any enforcing policy is turned on.
+A global block or step-up rule can prevent every administrator from signing
+in. A policy write and a change to administrator reachability share the same
+transaction lock. The [database guard](../../sql/reducers/ca_lockout_guard.sql)
+checks each enforcing global rule separately. Different rules can exempt
+different administrators. Designate at least one emergency administrator
+exempt from every policy before enabling enforcement.
 
 ## Step-Zero Requirement
 
 > **Before activating any `on`-state block/step-up policy, designate at least one
 > break-glass admin user in `system_config.ca_break_glass_user_ids`.**
 
-The break-glass set is a JSON array of admin user IDs stored in
-`system_config` (key `ca_break_glass_user_ids`). These users are excluded from
-**every** conditional access policy in every evaluation — even when the policy
-excludes them by neither `exclude_users` nor `exclude_groups`. The exclusion fires
-BEFORE the fail-closed branch so an eval error can never strand a break-glass admin.
+Store the administrator IDs as a JSON array in `system_config` under
+`ca_break_glass_user_ids`. The evaluator exempts a user in its loaded set
+from every conditional access policy. Verify a sign-in through each
+required entry point after changing the set.
 
 ## Setting the Break-Glass Set
 
@@ -32,49 +25,46 @@ Via the admin UI: `Admin → Conditional Access → Break-Glass Set` (the
 `BreakGlassBanner` at the top of the policy list shows the current state and
 provides a set/edit CTA).
 
-Via the API (gated `access.policy_write`):
+Use an organization-wide `access.policy_write` grant to set a nonempty list.
 
 ```http
-PUT /admin/conditional-access/break-glass
+PUT /api/admin/conditional-access/break-glass
 Content-Type: application/json
 Authorization: Bearer <admin_token>
 
 [1001, 1042]
 ```
 
-Response: 204 No Content on success.
+The server returns 204 No Content on success.
 
 ## Reading the Break-Glass Set
 
+The route requires `access.policy_read`. The actor must have organization-wide
+policy read or write authority.
+
 ```http
-GET /admin/conditional-access/break-glass
+GET /api/admin/conditional-access/break-glass
 Authorization: Bearer <admin_token>
 ```
 
 Response: `{ "admins": [{"id": 1001, "email": "...", "display_name": "..."}] }`
 
-An absent or empty array indicates no break-glass set is configured — treat this as
-a WARNING if any `on`-state block policies exist.
+An empty `admins` array leaves emergency access unconfirmed. It can mean
+the setting is missing, empty, invalid or unreadable. Investigate the
+setting and verify a sign-in before enabling a blocking policy.
 
 ## How It Works (Engine Layer)
 
-1. **Startup**: both `mailserverd` and `authserverd` call
-   `policyStore.LoadBreakGlass(ctx)` immediately after `CheckFailModePosture()` and
-   pass the result to `policyEngine.SetBreakGlass(bg)`.
-2. **On NOTIFY**: whenever `ca_break_glass_set` (or any CA write) fires
-   `ca_notify_policy_change`, the `conditional_access` NOTIFY handler in both
-   servers calls `policyStore.LoadBreakGlass` and — **only on success** — calls
-   `policyEngine.SetBreakGlass` to refresh the in-memory snapshot. A transient DB
-   error during a NOTIFY refresh leaves the prior snapshot intact (the engine never
-   clears `pe.breakGlass` on a failed load — T6 safety).
-3. **Evaluation**: `PolicyEngine.Evaluate` reads `pe.breakGlass` (under `cacheMu`
-   read-lock) **before `loadPolicies` is called** — before any DB or geo-resolver
-   call that could fail. A principal in the break-glass set is immediately returned
-   `DecisionAllow` for **every** policy (including report-only and on-state block
-   policies), and this short-circuit fires even when the policy cache is cold or the
-   DB is down. The exclusion is INTERNAL to the engine; it requires no per-server
-   wiring (I1 fix — the `ExcludeChecker` hook is also supported but not required
-   for system break-glass to function).
+The [shared Rust engine](../../server/crates/authz/src/policy/runtime.rs)
+loads the set during initialization. It checks the loaded IDs before
+reading policy metadata or resolving membership. A listed user bypasses
+both enforcing and report-only policies.
+
+A `conditional_access` notification invalidates cached policy metadata.
+If refreshing the emergency IDs fails, the gateway keeps its last
+successful set. The [standalone auth listener](../../server/bins/auth/src/ca.rs)
+uses `invalidate_auth`, which clears stale IDs on a read error. A cold
+start without a successful read has no cached exemptions.
 
 ## Audit
 
@@ -86,20 +76,15 @@ Every `ca_break_glass_set` call writes an `admin_audit_log` row with:
 
 ## Minimum Guarantee (ca_lockout_guard / BZ080)
 
-Even if no break-glass set is configured, the `ca_lockout_guard` reducer prevents
-any serialized policy or reachability transaction from locking out all admins.
-BZ080 is raised when:
-- the policy being written is `on` + `scope_type=global`
-- its action is `block` or `step_up`
-- after accounting for `exclude_users`/`exclude_groups` and the system
-  break-glass set, zero enabled admin principals with a permanent, non-JIT role
-  assignment remain reachable
+For each `on` global policy with a `block` or `step_up` grant, BZ080
+requires at least one enabled administrator covered by a direct user
+exclusion, an excluded group or the emergency set. The administrator
+needs a permanent, non-JIT assignment. An expiring grant or an eligible
+assignment can lapse without another write.
 
-Finite `expires_at` assignments and eligible/JIT activation windows do not count
-as the last escape path: they can lapse without a database mutation, so accepting
-one would recreate the lockout after the timer expires. Deferred constraint
-validation observes the transaction's final state, allowing safe remove-then-add
-role/group replacements while rejecting an unsafe commit.
-
-The guard is the floor; the break-glass set is the pro-active roof.
-Set the break-glass set FIRST. The guard is there to catch you if you forget.
+Deferred triggers recheck active policies after changes to assignments,
+emergency settings, group membership or account availability. The private
+worker-owned function sees all domains under forced row security. It
+checks the final transaction state, so a replacement can restore a valid
+exemption before commit. Check the whole policy set with a real emergency
+sign-in. A successful save alone proves only the per-policy condition.

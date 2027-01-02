@@ -418,7 +418,7 @@ pub fn spec(case: &str) -> Spec {
             jmap("Mailbox/changes", &format!(r#"{{"accountId":"{}","sinceState":"0","maxChanges":1}}"#, fx.a.mailbox))
         }),
         "mailbox-query-changes" => Spec::new("POST /jmap Mailbox/queryChanges", "mailbox-query-changes", |fx| {
-            jmap("Mailbox/queryChanges", &format!(r#"{{"accountId":"{}","filter":{{"role":"inbox"}},"sort":[]}}"#, fx.a.mailbox))
+            jmap("Mailbox/queryChanges", &format!(r#"{{"accountId":"{}","filter":{{"role":"inbox"}},"sort":[],"sinceQueryState":"0"}}"#, fx.a.mailbox))
         }),
         "mailbox-get-ids" => Spec::new("POST /jmap Mailbox/get", "mailbox-get-ids", |fx| {
             jmap("Mailbox/get", &format!(r#"{{"accountId":"{}","ids":["{}","{}","bad","999999999"],"properties":["name"]}}"#, fx.a.mailbox, fx.a.label, fx.f.as_ref().unwrap().label))
@@ -463,6 +463,22 @@ pub fn spec(case: &str) -> Spec {
         "submission-set-db-nul"=>Spec::new("POST /jmap EmailSubmission/set","submission-set-db-nul",|fx|{
             create(fx,r#", "identityId":"\u0000""#)
         }),
+        "submission-set-database-fault" => Spec::new("POST /jmap EmailSubmission/set", "submission-set-database-fault", |fx| {
+            create(fx, r#", "sendAt":"2099-01-02T03:04:05Z""#)
+        }),
+        "submission-identity-mixed" => Spec::new("POST /jmap EmailSubmission/set", "submission-identity-mixed", |fx| {
+            let args = serde_json::json!({
+                "accountId":fx.a.mailbox.to_string(),
+                "create":{
+                    "nul":{"emailId":fx.a.inbox_only.to_string(),"identityId":"a7\0"},
+                    "mismatch":{"emailId":fx.a.two_labels.to_string(),
+                        "identityId":format!("i{}",fx.f.as_ref().unwrap().user)},
+                    "plain":{"emailId":fx.a.two_labels.to_string(),
+                        "identityId":format!("i{}",fx.a.user),"sendAt":"2099-01-02T03:04:05Z"}
+                }
+            });
+            submission("EmailSubmission/set", &args.to_string())
+        }).seed(Seed::MissingAttachment).foreign(),
         "submission-get-db-error"=>Spec::new("POST /jmap EmailSubmission/get","submission-get-db-error",|fx|{
             submission("EmailSubmission/get",&format!(r#"{{"accountId":"{}","ids":["{}"]}}"#,fx.a.mailbox,fx.a.inbox_only))
         }).seed(Seed::BrokenScheduled),

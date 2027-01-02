@@ -265,6 +265,15 @@ from `webmail/` after installing dependencies, building the SPA and provisioning
 Chromium. The new namespace has its own loopback device. Use the normal
 supported runner for live stack checks and qualification.
 
+## Scoped Agent audit
+
+The [Agent Access browser tests](admin-agent-access.spec.ts) use mocked
+discovery and responses. Open Admin from Apps and confirm a scoped reader
+lands on Audit without fetching governance data. The exporter case checks
+the Unicode reason in the query, omission of an invalid header and the
+downloaded CSV bytes. Live [gateway checks](../../server/bins/setjoind/tests/agent_admin_governance.rs)
+verify scope and role enforcement separately.
+
 ## Evidence review
 
 [Two admin cases](admin-evidence.spec.ts) run against the local SPA with empty storage and intercepted requests. Test selection, cancellation, a partial hold and the exact downloaded bytes at 390 pixels. At 320 pixels check the three purge outcomes and the refreshed held row. The cases use synthetic data, block live actions and leave server policy unchanged. The PR browser project runs both cases without a seeded login.
@@ -427,6 +436,14 @@ The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the 
 
 ## Single task submit (#945)
 
+The [Tasks keyboard checks](tasks-u09.spec.ts) use intercepted JMAP in UTC.
+A partial due date blocks Save and returns focus to the field. Enter on a
+blank title shows the required error without submitting. Enter in the
+checklist adds an item locally. Enter on a valid title submits
+the due date and reminder. Clear the saved due date and submit again.
+Check `dueAt: null`, the unchanged `reminderAt`, focus return and both
+fields after reopening.
+
 The slow-network case in [network-resilience.spec.ts](network-resilience.spec.ts)
 holds the real create while Enter exercises the duplicate-submit guard. Keep
 the route installed through the receipt and board refresh. Verify one create
@@ -454,6 +471,14 @@ release on hold.
   Resize during every tour step and confirm that the active ring, pointer
   and keyboard description follow the visible menu, Compose, search or
   message subject.
+- After a search with no results, switch between personal and shared mail
+  using the sidebar, Back and Forward. Check that the search box clears,
+  the next query omits `subject` and `hasKeyword`, and no write occurs.
+  Quick filters reset on return to personal mail and hide in shared mail.
+- In Flat view, constrain the Messages grid to 40 CSS pixels high while
+  keeping the sender target at least 44 pixels tall. ArrowDown must scroll
+  the focused subject fully into view. Repeated End must keep that row
+  selected and the scroll position unchanged.
 - Edit two synthetic messages before autosave. Escape and Close must preserve
   edits until explicit discard or confirmed save. Minimize and restore one,
   discard the other, save and read the confirmed draft from Drafts. Check
@@ -498,6 +523,10 @@ The contact photo journey checks both a confirmed edit and a rejected edit after
 - [settings-editors-review.spec.ts](settings-editors-review.spec.ts) runs in the PR static browser gate under `@admin` with empty storage and route-mocked settings envelopes (no database). It covers T65 German welcome-email long copy at 320/390/768/1280: unchanged and edited overflow, focused-body placeholder insertion at the caret with focus/caret restored to the German body only, forward Tab order through chips/preview/test/save/discard, disjoint in-viewport actions, and test-send success (dirty draft not saved), rejected test and save failures preserving edits, explicit save and discard receipts. It also covers T34/T35: named quick-step/template save and delete feedback with drafts/rows kept on failure or un-saved-switch "Keep editing"; read-only rule reasons linked to switches by `aria-describedby`, wrapped raw details at 320, keyboard toggle and delete 409 recovery; signatures `role=status` loading before empty, read-failure vs empty with retry, save-failure draft preservation and unique delete names. Long-content 320px checks require no page/scroll-container overflow and 44px touch targets; axe-core runs with serious/critical impact as the gate. The matching layout fixes wrap German welcome tabs and long template/signature names, make the scrollable welcome HTML preview focusable and wrap rule JSON inside the row. It does not prove live authorization, delivery or database state.
 - With no external Assist provider, the summary test requires the specific unconfigured-provider response and the visible failure message in the Summary panel.
 - The admin route matrix derives the list from the console catalog. DMARC, MAM, Terms, Drive and System require successful initial reads and matching rendered content after loading.
+- The [parallel vCard journey](contacts-vcard-import.spec.ts) checks that the
+  import receipt accounts for both [sample cards](fixtures/sample.vcf) with
+  no errors. After reload, read the downloaded vCard by UID. Alice must have
+  exactly one `BDAY:20000229` and Bob none. Delete the download on exit.
 - The parallel contact journey checks the local photo preview, the save response and the decoded photo after reload. It removes the created contact with `ContactCard/set`. The 401 recovery case starts in a separate browser session and expires only that context. A slow mutation stays intercepted through its response.
 - The inline-image spec checks the uploaded path, authenticated download, exact PNG bytes and decoded width in both copies of a self-send. The inline-image and trusted-sender specs use the real service worker. Both assert an empty iframe sandbox. When tracing, only Chromium's exact refusal to execute the Playwright DOM snapshot in that opaque frame is expected. A local PNG responds at the test sender's image URL. The test counts requests before consent, after consent, after reload and after removal.
 

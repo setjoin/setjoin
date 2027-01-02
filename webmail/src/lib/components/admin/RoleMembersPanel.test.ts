@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { jmapSession } from '$lib/stores/session';
 import { get } from 'svelte/store';
 import { tick } from 'svelte';
-import { render } from '@testing-library/svelte/svelte5';
+import { render, within } from '@testing-library/svelte/svelte5';
 import { fireEvent, waitFor } from '@testing-library/svelte';
 import RoleMembersPanel from './RoleMembersPanel.svelte';
 
@@ -79,6 +79,103 @@ describe('RoleMembersPanel — admin-protection', () => {
 		expect(alice?.textContent).toContain('Granted by administrator #72');
 		expect(bob?.textContent).toContain('Granted via SSO');
 		expect(bob?.textContent).not.toContain('Granted by administrator');
+	});
+
+	it('retires selections and confirmations on a role switch or loss of edit access', async () => {
+		const { adminGetRole, adminRemoveMember } = await import('$lib/admin/roles');
+		vi.mocked(adminGetRole)
+			.mockResolvedValueOnce(makeRoleDetail([MANAGEABLE_MEMBER]))
+			.mockResolvedValueOnce({ role: { ...ROLE, id: 2 }, members: [{ ...MANAGEABLE_MEMBER, displayName: 'Lee' }] });
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByRole('checkbox', { name: 'Alice' }));
+		await fireEvent.click(view.getByText('Remove'));
+		expect(view.getByRole('dialog')).toBeInTheDocument();
+		await view.rerender({ roleId: 2, canEdit: true });
+		await view.findByText('Lee');
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(view.getByRole('checkbox', { name: 'Lee' })).not.toBeChecked();
+		await fireEvent.click(view.getByText('Remove'));
+		await view.rerender({ roleId: 2, canEdit: false });
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(adminRemoveMember).not.toHaveBeenCalled();
+	});
+
+	it('withholds member actions when the response identifies a different role', async () => {
+		const { adminGetRole } = await import('$lib/admin/roles');
+		vi.mocked(adminGetRole).mockResolvedValue(makeRoleDetail([MANAGEABLE_MEMBER]));
+		const view = render(RoleMembersPanel, { props: { roleId: 2, canEdit: true } });
+		await view.findByRole('alert');
+		expect(adminGetRole).toHaveBeenCalledWith(2);
+		expect(view.queryByText('Alice')).toBeNull();
+		expect(view.queryByText('Remove')).toBeNull();
+		expect(view.queryByText('Add member')).toBeNull();
+	});
+
+	it('does not offer to remove the same member again after a failed refresh', async () => {
+		const { adminGetRole, adminRemoveMember } = await import('$lib/admin/roles');
+		vi.mocked(adminGetRole)
+			.mockResolvedValueOnce(makeRoleDetail([MANAGEABLE_MEMBER]))
+			.mockRejectedValueOnce(new Error('refresh failed'));
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Remove'));
+		await fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: 'Remove' }));
+		expect(await view.findByRole('alert')).toHaveTextContent('refresh failed');
+		expect(view.queryByText('Alice')).toBeNull();
+		expect(view.queryByText('Remove')).toBeNull();
+		expect(adminRemoveMember).toHaveBeenCalledOnce();
+	});
+
+	it('does not replace current members with a late response for another role', async () => {
+		const { adminGetRole } = await import('$lib/admin/roles');
+		const stale = Promise.withResolvers<ReturnType<typeof makeRoleDetail>>();
+		vi.mocked(adminGetRole)
+			.mockReturnValueOnce(stale.promise)
+			.mockResolvedValueOnce({ role: { ...ROLE, id: 2 }, members: [PROTECTED_MEMBER] });
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await waitFor(() => expect(adminGetRole).toHaveBeenCalledWith(1));
+		await view.rerender({ roleId: 2, canEdit: true });
+		await view.findByText('Bob');
+		stale.resolve(makeRoleDetail([MANAGEABLE_MEMBER]));
+		await tick();
+		expect(view.queryByText('Alice')).toBeNull();
+		expect(view.getByText('Remove')).toBeDisabled();
+	});
+
+	it('keeps a removal pending when the domain labels refresh for the same role', async () => {
+		const { adminGetRole, adminRemoveMember } = await import('$lib/admin/roles');
+		const removal = Promise.withResolvers<void>();
+		vi.mocked(adminGetRole).mockResolvedValue(makeRoleDetail([MANAGEABLE_MEMBER]));
+		vi.mocked(adminRemoveMember).mockReturnValueOnce(removal.promise);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		const remove = await view.findByText('Remove');
+		await fireEvent.click(remove);
+		await fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: 'Remove' }));
+		await view.rerender({ domains: [{ id: 1, name: 'example.com' }] });
+		expect(adminGetRole).toHaveBeenCalledOnce();
+		expect(remove).toBeDisabled();
+		removal.reject(new Error('removal failed'));
+		expect(await view.findByText('removal failed')).toBeInTheDocument();
+		expect(remove).toBeEnabled();
+		expect(adminRemoveMember).toHaveBeenCalledOnce();
+	});
+
+	it('submits one removal and ignores its late failure after changing roles', async () => {
+		const { adminGetRole, adminRemoveMember } = await import('$lib/admin/roles');
+		const removal = Promise.withResolvers<void>();
+		vi.mocked(adminGetRole)
+			.mockResolvedValueOnce(makeRoleDetail([MANAGEABLE_MEMBER]))
+			.mockResolvedValueOnce({ role: { ...ROLE, id: 2 }, members: [] });
+		vi.mocked(adminRemoveMember).mockReturnValueOnce(removal.promise);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Remove'));
+		const confirm = within(view.getByRole('dialog')).getByRole('button', { name: 'Remove' });
+		confirm.click();
+		confirm.click();
+		expect(adminRemoveMember).toHaveBeenCalledTimes(1);
+		await view.rerender({ roleId: 2, canEdit: true });
+		removal.reject(new Error('old removal failed'));
+		await tick();
+		expect(view.queryByText('old removal failed')).toBeNull();
 	});
 
 	it('shows remove button enabled for a manageable member', async () => {
@@ -296,6 +393,71 @@ describe('RoleMembersPanel — bulk add members', () => {
 		expect(pickerText).toContain('dave@example.com');
 		expect(pickerText).not.toContain('carol@example.com');
 		vi.unstubAllGlobals();
+	});
+
+	it('keeps selected users visible across searches and ignores stale results and duplicate submissions', async () => {
+		const { adminUserList, bulkAssignRole, getBulkRoleJob } = await import('$lib/admin/client');
+		const other = { ...MANAGEABLE_USER, id: 31, email: 'lee@example.com', displayName: 'Lee' };
+		const stale = Promise.withResolvers<typeof MANAGEABLE_USER[]>();
+		vi.mocked(adminUserList)
+			.mockResolvedValueOnce([MANAGEABLE_USER])
+			.mockReturnValueOnce(stale.promise)
+			.mockResolvedValueOnce([other]);
+		const queued = Promise.withResolvers<{ jobId: number }>();
+		vi.mocked(bulkAssignRole).mockReturnValueOnce(queued.promise);
+		vi.mocked(getBulkRoleJob).mockResolvedValue(BULK_JOB_DONE_ASSIGN);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Add members'));
+		await fireEvent.click(await view.findByRole('checkbox', { name: /dave@example.com/ }));
+		const search = view.container.querySelector('.sj-assign-form input')!;
+		await fireEvent.input(search, { target: { value: 'l' } });
+		await fireEvent.input(search, { target: { value: 'lee' } });
+		expect(adminUserList).toHaveBeenLastCalledWith('lee');
+		await view.findByRole('checkbox', { name: /lee@example.com/ });
+		stale.resolve([MANAGEABLE_USER]);
+		await tick();
+		await fireEvent.click(view.getByRole('button', { name: 'Remove dave@example.com' }));
+		await fireEvent.click(view.getByRole('checkbox', { name: /lee@example.com/ }));
+		const submit = view.getByRole('button', { name: 'Add members (1)' });
+		submit.click();
+		submit.click();
+		expect(bulkAssignRole).toHaveBeenCalledTimes(1);
+		expect(bulkAssignRole).toHaveBeenCalledWith(1, [other.id], undefined, undefined, null);
+		queued.resolve({ jobId: 42 });
+		await waitFor(() => expect(getBulkRoleJob).toHaveBeenCalledWith(42));
+	});
+
+	it('drops a selected user who becomes unmanageable in the current search', async () => {
+		const { adminUserList } = await import('$lib/admin/client');
+		vi.mocked(adminUserList)
+			.mockResolvedValueOnce([MANAGEABLE_USER])
+			.mockResolvedValueOnce([{ ...MANAGEABLE_USER, manageable: false }]);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Add members'));
+		await fireEvent.click(await view.findByRole('checkbox', { name: /dave@example.com/ }));
+		await fireEvent.input(view.container.querySelector('.sj-assign-form input')!, { target: { value: 'dave' } });
+		expect(await view.findByRole('button', { name: 'Add members (0)' })).toBeDisabled();
+		expect(view.queryByRole('button', { name: 'Remove dave@example.com' })).toBeNull();
+	});
+
+	it('never treats a failed department selection as a whole-domain bulk grant', async () => {
+		const { adminUserList, adminDeptTree, bulkAssignRole } = await import('$lib/admin/client');
+		vi.mocked(adminUserList).mockResolvedValue([MANAGEABLE_USER]);
+		const departments = Promise.withResolvers<never>();
+		vi.mocked(adminDeptTree).mockReturnValue(departments.promise);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Add members'));
+		await fireEvent.click(await view.findByRole('checkbox', { name: /dave@example.com/ }));
+		await fireEvent.click(view.getByRole('radio', { name: /Limit to a department/ }));
+		const submit = view.getByRole('button', { name: 'Add members (1)' });
+		expect(submit).toBeDisabled();
+		departments.reject(new Error('unavailable'));
+		await view.findByText("Couldn't load departments");
+		expect(submit).toBeDisabled();
+		await fireEvent.click(submit);
+		expect(bulkAssignRole).not.toHaveBeenCalled();
+		await fireEvent.click(view.getByRole('radio', { name: /Whole domain/ }));
+		expect(submit).toBeEnabled();
 	});
 
 	it('submitting bulk add calls bulkAssignRole then polls getBulkRoleJob and renders the report', async () => {
@@ -661,6 +823,33 @@ describe('RoleMembersPanel — OU scope picker on single-assign', () => {
 		vi.mocked(adminAssignMember).mockResolvedValue({ id: 99 });
 		const { adminUserList } = await import('$lib/admin/client');
 		vi.mocked(adminUserList).mockResolvedValue([MANAGEABLE_USER]);
+	});
+
+	it('only offers manageable users and drops an obsolete selection and late search results', async () => {
+		const { adminUserList } = await import('$lib/admin/client');
+		const { adminAssignMember } = await import('$lib/admin/roles');
+		const pending = Promise.withResolvers<typeof MANAGEABLE_USER[]>();
+		vi.mocked(adminUserList)
+			.mockResolvedValueOnce([MANAGEABLE_USER, UNMANAGEABLE_USER])
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce([UNMANAGEABLE_USER]);
+		const view = render(RoleMembersPanel, { props: { roleId: 1, canEdit: true } });
+		await fireEvent.click(await view.findByText('Add member'));
+		const option = await view.findByRole('option', { name: MANAGEABLE_USER.email });
+		expect(view.queryByRole('option', { name: UNMANAGEABLE_USER.email })).toBeNull();
+		await fireEvent.change(option.closest('select')!, { target: { value: String(MANAGEABLE_USER.id) } });
+		const search = view.container.querySelector('.sj-assign-form input')!;
+		await fireEvent.input(search, { target: { value: 'dave' } });
+		expect(adminUserList).toHaveBeenLastCalledWith('dave');
+		expect(view.queryByRole('option', { name: MANAGEABLE_USER.email })).toBeNull();
+		await fireEvent.input(search, { target: { value: 'carol' } });
+		expect(adminUserList).toHaveBeenLastCalledWith('carol');
+		pending.resolve([MANAGEABLE_USER]);
+		await tick();
+		expect(view.queryByRole('option', { name: MANAGEABLE_USER.email })).toBeNull();
+		expect(view.queryByRole('option', { name: UNMANAGEABLE_USER.email })).toBeNull();
+		await fireEvent.click(view.getByRole('button', { name: 'Assign' }));
+		expect(adminAssignMember).not.toHaveBeenCalled();
 	});
 
 	it('single-assign form renders the DepartmentTreePicker under a Scope section', async () => {

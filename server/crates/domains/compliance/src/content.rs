@@ -28,9 +28,10 @@ pub async fn search(
             .await
     } else {
         let mailboxes: Option<Vec<i64>> = q.mailboxes.as_ref().filter(|xs| !xs.is_empty()).cloned();
+        let from = super::kql::address_literal(&q.from);
         tx.query_contract(
             &sql::CONTENT_SEARCH_FILTERED,
-            &[&q.keywords, &q.from, &q.date_from, &q.date_to, &mailboxes],
+            &[&q.keywords, &from, &q.date_from, &q.date_to, &mailboxes],
         )
         .await
     };

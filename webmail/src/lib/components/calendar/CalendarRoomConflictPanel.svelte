@@ -4,6 +4,7 @@
 	import { SvelteDate } from 'svelte/reactivity';
 	import type { Locale } from '$lib/i18n';
 	import type { AvailabilityInterval } from '$lib/types/jmap';
+	import { MAX_QUANTITY } from './room-booking/roomBooking';
 
 	/** One room, with whole-minute ISO timestamps including Z or a numeric offset. */
 	export interface RoomConflicts {
@@ -46,8 +47,8 @@
 		const { capacity, attendeeCount, setupMinutes, teardownMinutes, busy, alternatives, nowMs } = data;
 		const requested = span(data.requested);
 		if (!name || !requested || !Number.isSafeInteger(nowMs) || nowMs < 0 ||
-			!Number.isSafeInteger(attendeeCount) || attendeeCount < 1 ||
-			(capacity !== null && (!Number.isSafeInteger(capacity) || capacity < 0)) ||
+			!Number.isSafeInteger(attendeeCount) || attendeeCount < 1 || attendeeCount > MAX_QUANTITY ||
+			(capacity !== null && (!Number.isSafeInteger(capacity) || capacity < 0 || capacity > MAX_QUANTITY)) ||
 			![setupMinutes, teardownMinutes].every(n => Number.isInteger(n) && n >= 0 && n <= 1440) ||
 			!Array.isArray(busy) || busy.length > 256 ||
 			!Array.isArray(alternatives) || alternatives.length > 64) return null;
@@ -138,7 +139,10 @@
 
 	let panel: HTMLElement;
 	const text = $derived(copy[$locale]);
-	const view = $derived(snapshot(conflicts));
+	const currentConflicts = $derived(conflicts);
+	const selectHandler = $derived(onSelect);
+	const retryHandler = $derived(onRetry);
+	const view = $derived(snapshot(currentConflicts));
 	const formats = $derived.by(() => {
 		void $locale;
 		const language = localeCode();
@@ -156,11 +160,9 @@
 		};
 	});
 
-	// Replacing the snapshot or either callback isolates feedback from earlier requests.
+	// Replacing the snapshot or its active callback isolates feedback from earlier requests.
 	const feedback = $derived.by(() => {
-		void view;
-		void onSelect;
-		void onRetry;
+		void (view ? selectHandler : retryHandler);
 		const state = $state({ pending: false, failed: false });
 		return state;
 	});

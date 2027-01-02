@@ -1,16 +1,13 @@
 //! Local capture, semantic package and replay reads, and the admin recording registry.
 use crate::common;
 use crate::meet_checks::*;
-use jiff::Timestamp;
-use setjoin_conformance::check;
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::Request;
-use meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
+use jiff::Timestamp;
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};

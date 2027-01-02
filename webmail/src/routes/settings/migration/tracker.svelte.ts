@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { Action } from './migrationChoices';
 import { filesProblem, isTerminal, legalActions, sourceList } from './migrationChoices';
 import type { LatestReceipt } from './latestReceipt';
@@ -48,13 +49,20 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	let stale = $state(false);
 	let busy = $state(false);
 	let priorTerminalId = '';
+	const terminalIds = new SvelteSet<string>();
+	const reviewedIds = new SvelteSet<string>();
 	let attached = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let request: AbortController | undefined;
 	let reviewOwner: ReviewOwner | undefined;
 
-	function readReceipt(signal: AbortSignal) {
-		return readLatest(signal, reviewOwner);
+	async function readReceipt(signal: AbortSignal) {
+		const receipt = await readLatest(signal, reviewOwner);
+		if (!signal.aborted && receipt.status !== 'none') {
+			if (isTerminal(receipt.status)) terminalIds.add(receipt.id);
+			if (receipt.progress.review) reviewedIds.add(receipt.id);
+		}
+		return receipt;
 	}
 
 	function detach() {
@@ -68,6 +76,8 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 		stale = false;
 		createdId = '';
 		priorTerminalId = '';
+		terminalIds.clear();
+		reviewedIds.clear();
 		uploadIssue = false;
 		notice = '';
 		job = null;
@@ -93,6 +103,11 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 	}
 
 	function display(current: JobReceipt) {
+		// A missing review must not turn a checkpointed job into a legacy resume.
+		if (current.status === 'paused' && !current.progress.review && reviewedIds.has(current.id)) {
+			block(N.review);
+			return;
+		}
 		job = current;
 		step = 'job';
 		stale = false;
@@ -140,7 +155,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 				// last receipt until the operator explicitly confirms absence.
 				const confirmedMissing = deliberate && step === 'blocked' && notice === N.missing;
 				if (createdId) block(N.missing);
-				else if (job && !confirmedMissing) { job = null; block(N.missing); }
+				else if (job && !confirmedMissing) block(N.missing);
 				else setup();
 				return;
 			}
@@ -161,6 +176,10 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 					display(fresh);
 					notice = N.previous;
 				} else block(N.previous);
+				return;
+			}
+			if (terminalIds.has(fresh.id) && !isTerminal(fresh.status)) {
+				block(N.review);
 				return;
 			}
 			display(fresh);
@@ -197,6 +216,11 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 				return;
 			}
 			if (signal.aborted) return;
+			if (terminalIds.has(id)) {
+				priorTerminalId = id;
+				block(N.unknown);
+				return;
+			}
 			createdId = id;
 			// Only ID and pending were acknowledged by the 201. No counts until the read.
 			display({ projection: 'latest', id, status: 'pending', sources: [], progress: {} });

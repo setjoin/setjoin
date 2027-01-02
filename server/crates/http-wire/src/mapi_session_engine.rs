@@ -76,6 +76,36 @@ impl<'a> SessionScope<'a> {
     pub fn mailbox(self) -> notify::Session {
         self.mailbox
     }
+
+    /// Save the original connection identity for comparison with later calls.
+    pub fn to_owned_scope(self) -> OwnedSessionScope {
+        OwnedSessionScope {
+            directory: self.directory.to_owned_context(),
+            mailbox: self.mailbox,
+            dn: self.dn.into(),
+            guid: self.guid,
+        }
+    }
+}
+
+/// Immutable connection identity. Each call still requires fresh authorization.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnedSessionScope {
+    directory: nspi::OwnedSessionContext,
+    mailbox: notify::Session,
+    dn: Box<str>,
+    guid: [u8; 16],
+}
+
+impl OwnedSessionScope {
+    pub fn as_scope(&self) -> SessionScope<'_> {
+        SessionScope {
+            directory: self.directory.as_context(),
+            mailbox: self.mailbox,
+            dn: &self.dn,
+            guid: self.guid,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +606,10 @@ mod tests {
     }
 
     fn connect(dn: &str) -> Result<MapiSessionEngine<'static>, Error> {
+        connect_as(owner(), dn)
+    }
+
+    fn connect_as<'s>(scope: SessionScope<'s>, dn: &str) -> Result<MapiSessionEngine<'s>, Error> {
         let bytes = http::encode_request(&frame(http::Request::Connect {
             user_dn: dn,
             flags: 0,
@@ -592,7 +626,7 @@ mod tests {
             dn_prefix: "/o=Example",
             display_name: "A".into(),
         });
-        let (engine, response) = MapiSessionEngine::connect(owner(), &bytes, &reply)?;
+        let (engine, response) = MapiSessionEngine::connect(scope, &bytes, &reply)?;
         assert_eq!(
             http::parse_response(http::RequestType::Connect, &response).unwrap(),
             reply
@@ -957,7 +991,8 @@ mod tests {
     #[test]
     fn every_scope_component_fences_all_operations_before_dispatch() {
         let auth = owner();
-        let mut engine = connect(auth.dn).unwrap();
+        let saved = auth.to_owned_scope();
+        let mut engine = connect_as(saved.as_scope(), auth.dn).unwrap();
         let handle = subscribe(&mut engine);
         engine.enqueue(auth, handle, event(42)).unwrap();
         let bind = frame(nspi::Response::Bind {
@@ -1000,6 +1035,7 @@ mod tests {
                 ..auth
             },
         ] {
+            assert!(saved != other.to_owned_scope());
             assert_eq!(
                 engine.execute(other, &[], |_, _, _| unreachable!()),
                 Err(Error::WrongSession)
@@ -1045,6 +1081,53 @@ mod tests {
         assert_eq!(engine.pop_notification(auth, handle), Err(Error::Closed));
         assert_eq!(engine.nspi_response(auth, &bind), Err(Error::Closed));
         assert_eq!(engine.disconnect(auth, &bytes), Err(Error::Closed));
+    }
+
+    #[test]
+    fn owned_scope_preserves_the_directory_principal_after_the_original_strings_expire() {
+        use crate::oab_binpatch::Scope;
+        use nspi::DirectoryPrincipal::{Active, Disabled, Revoked};
+
+        let policy = Scope {
+            tenant_id: 3,
+            abp_id: 7,
+        };
+        let saved = {
+            let segment = String::from("Sales");
+            let dn = String::from("/o=Example/cn=A");
+            let directory = nspi::SessionContext::new(3, &segment, [1; 16])
+                .unwrap()
+                .with_principal(Active(policy));
+            SessionScope::new(directory, owner().mailbox(), &dn, [2; 16])
+                .unwrap()
+                .to_owned_scope()
+        };
+        let auth = owner();
+        let current = |principal| SessionScope {
+            directory: auth.directory().with_principal(principal),
+            ..auth
+        };
+        let mut engine = connect_as(saved.as_scope(), auth.dn).unwrap();
+        let bytes = http::encode_request(&frame(http::Request::Disconnect)).unwrap();
+        for other in [
+            auth,
+            current(Disabled),
+            current(Revoked),
+            current(Active(Scope {
+                abp_id: 8,
+                ..policy
+            })),
+            current(Active(Scope {
+                tenant_id: 4,
+                ..policy
+            })),
+        ] {
+            assert!(saved != other.to_owned_scope());
+            assert_eq!(engine.disconnect(other, &bytes), Err(Error::WrongSession));
+        }
+        let exact = current(Active(policy));
+        assert!(saved == exact.to_owned_scope());
+        engine.disconnect(exact, &bytes).unwrap();
     }
 
     #[test]

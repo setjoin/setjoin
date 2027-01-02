@@ -465,10 +465,17 @@ fn review_folders<'a>(inventory: &'a Inventory, issues: &mut Vec<Remediation<'a>
 fn bare_smtp(address: &str) -> bool {
     address.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty()
-            && !domain.is_empty()
+            && domain.split('.').all(|label| !label.is_empty())
             && !domain.contains('@')
             && !address.contains(':')
             && !address.contains(char::is_whitespace)
+            && setjoin_mime::parse_address(address.as_bytes()).is_ok_and(|parsed| {
+                parsed.name.is_empty()
+                    && (parsed.address == address.as_bytes()
+                        || (local.starts_with('"')
+                            && local.ends_with('"')
+                            && parsed.address.ends_with(&address.as_bytes()[local.len()..])))
+            })
     })
 }
 
@@ -477,9 +484,17 @@ fn bare_smtp(address: &str) -> bool {
 fn normalized(field: MailField, value: &str) -> String {
     let key = value.trim().to_lowercase();
     if field == MailField::Address {
-        if let Some(address) = key.strip_prefix("smtp:") {
-            return address.trim().to_owned();
+        let address = key.strip_prefix("smtp:").unwrap_or(&key).trim();
+        if address.starts_with('"') && !address.contains(':') {
+            if let Some(decoded) = setjoin_mime::parse_address(address.as_bytes())
+                .ok()
+                .filter(|parsed| parsed.name.is_empty())
+                .and_then(|parsed| String::from_utf8(parsed.address).ok())
+            {
+                return decoded;
+            }
         }
+        return address.to_owned();
     }
     key
 }
@@ -727,6 +742,89 @@ mod tests {
         let result = plan(&inventory, 1);
         assert!(result.is_ready());
         assert_eq!(result.folders[0].folder.mail.as_ref(), Some(&identity));
+    }
+
+    #[test]
+    fn quoted_smtp_local_cannot_bypass_a_reserved_address() {
+        for (primary, reserved) in [
+            ("\"Team\"@example.org", "SMTP:team@example.org"),
+            ("team@example.org", "smtp:\"Team\"@example.org"),
+        ] {
+            let inventory = Inventory {
+                folders: vec![PublicFolder {
+                    mail: Some(mail("team", primary, &[])),
+                    ..folder("a", None, 1)
+                }],
+                reserved_addresses: vec![reserved.into()],
+                mailboxes: vec![mailbox(1, 1, 0)],
+                ..Inventory::default()
+            };
+            let result = plan(&inventory, 1);
+            assert!(!result.is_ready());
+            assert_eq!(
+                result.remediation,
+                [Remediation::MailConflict {
+                    field: MailField::Address,
+                    normalized: "team@example.org".into(),
+                    folders: vec!["a"],
+                    reserved: true,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn empty_smtp_domain_labels_block_public_folder_migration() {
+        let primary = "team@example..org";
+        let proxies = ["smtp:team@.example.org", "SMTP:team@example.org."];
+        let inventory = Inventory {
+            folders: vec![PublicFolder {
+                mail: Some(mail("team", primary, &proxies)),
+                ..folder("a", None, 1)
+            }],
+            mailboxes: vec![mailbox(1, 1, 0)],
+            ..Inventory::default()
+        };
+        let result = plan(&inventory, 1);
+        assert!(!result.is_ready());
+        assert_eq!(result.remediation.len(), 1 + proxies.len());
+        for value in std::iter::once(primary).chain(proxies) {
+            assert!(result.remediation.contains(&Remediation::InvalidMailValue {
+                folder: "a",
+                field: MailField::Address,
+                value,
+            }));
+        }
+    }
+
+    #[test]
+    fn malformed_or_wrapped_smtp_addresses_block_public_folder_migration() {
+        let primary = "te..am@example.org";
+        let proxies = [
+            "smtp:.team@example.org",
+            "SMTP:team.@example.org",
+            "smtp:<team@example.org>",
+        ];
+        let inventory = Inventory {
+            folders: vec![PublicFolder {
+                mail: Some(mail("team", primary, &proxies)),
+                ..folder("a", None, 1)
+            }],
+            mailboxes: vec![mailbox(1, 1, 0)],
+            reserved_addresses: vec!["team@example.org".into()],
+            ..Inventory::default()
+        };
+        let result = plan(&inventory, 1);
+        assert!(!result.is_ready());
+        for value in std::iter::once(primary).chain(proxies) {
+            assert!(result.remediation.contains(&Remediation::InvalidMailValue {
+                folder: "a",
+                field: MailField::Address,
+                value,
+            }));
+        }
+        assert!(bare_smtp("te.am@example.org"));
+        assert!(bare_smtp("\"te..am\"@example.org"));
     }
 
     #[test]

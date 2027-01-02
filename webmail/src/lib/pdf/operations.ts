@@ -1,9 +1,11 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type {
 	PdfCommand, PdfHistory, PdfPageRef, PdfPages, RedactionEvidence, RedactionStatus
 } from './types';
 
 function pageAt(pages: PdfPages, index: number): PdfPageRef {
-	if (!Number.isSafeInteger(index) || index < 0 || index >= pages.length) {
+	if (!Array.isArray(pages) || !Number.isSafeInteger(index) || index < 0 || index >= pages.length ||
+		!Object.hasOwn(pages, index) || !pages[index]) {
 		throw new RangeError('Page index outside the page list');
 	}
 	return pages[index];
@@ -35,18 +37,24 @@ export function toggleDeletePage(pages: PdfPages, index: number): PdfPages {
 }
 
 export function createHistory(pages: PdfPages): PdfHistory {
-	const ids = new Set<string>();
-	const present = Array.from(pages, (page) => {
-		if (!page || typeof page.id !== 'string' || !page.id.trim() || ids.has(page.id)) {
+	if (!Array.isArray(pages)) throw new TypeError('Expected a page list');
+	const ids = new SvelteSet<string>();
+	const present: PdfPageRef[] = [];
+	for (let i = 0; i < pages.length; i++) {
+		if (!Object.hasOwn(pages, i)) throw new TypeError('Missing page');
+		const page: PdfPageRef = pages[i];
+		if (!page) throw new TypeError('Missing page');
+		const { id, sourceIndex, rotationDeg, deleted } = page;
+		if (typeof id !== 'string' || !id.trim() || ids.has(id)) {
 			throw new TypeError('Each page needs a unique non-empty ID');
 		}
-		if (!Number.isSafeInteger(page.sourceIndex) || page.sourceIndex < 0 ||
-			![0, 90, 180, 270].includes(page.rotationDeg) || typeof page.deleted !== 'boolean') {
+		if (!Number.isSafeInteger(sourceIndex) || sourceIndex < 0 ||
+			![0, 90, 180, 270].includes(rotationDeg) || typeof deleted !== 'boolean') {
 			throw new TypeError('Invalid page metadata');
 		}
-		ids.add(page.id);
-		return { ...page };
-	});
+		ids.add(id);
+		present.push({ id, sourceIndex, rotationDeg, deleted });
+	}
 	return { past: [], present, future: [] };
 }
 
@@ -79,13 +87,24 @@ export function applyCommand(history: PdfHistory, command: PdfCommand, index: nu
 	return { past: [...past, present], present: next, future: [] };
 }
 
+// Reserve undefined for an omitted optional field. Inherited values and accessors
+// cannot supply evidence or stand in for an absent audit.
+function evidenceField(record: unknown, key: string): unknown {
+	if (record === null || typeof record !== 'object' || Array.isArray(record)) return null;
+	const field = Object.getOwnPropertyDescriptor(record, key);
+	if (!field) return key in record ? null : undefined;
+	return Object.hasOwn(field, 'value') ? field.value : null;
+}
+
 /** Display only. Saving still requires the server's audit of the exact output bytes. */
 export function redactionStatus(evidence?: RedactionEvidence): RedactionStatus {
-	if (!evidence) return 'none';
-	if (evidence.method !== 'true_burn') return 'rejected_faux_overlay';
-	const { audit } = evidence;
-	if (!audit) return 'pending_true_burn';
-	return audit.passed === true && audit.fauxRedactionCount === 0 && audit.recoverableTextCount === 0
+	if (evidence === undefined) return 'none';
+	if (evidenceField(evidence, 'method') !== 'true_burn') return 'rejected_faux_overlay';
+	const audit = evidenceField(evidence, 'audit');
+	if (audit === undefined) return 'pending_true_burn';
+	return evidenceField(audit, 'passed') === true &&
+		evidenceField(audit, 'fauxRedactionCount') === 0 &&
+		evidenceField(audit, 'recoverableTextCount') === 0
 		? 'verified_zero_text'
 		: 'rejected_faux_overlay';
 }

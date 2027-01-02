@@ -6,6 +6,7 @@
 //! documented follow-up (needs a display).
 
 import type { MediaAccessPermissionRequest, Session, WebContents } from 'electron';
+import { isSenderAllowed } from './ipc-origin';
 
 /**
  * The session-level CSP layered on the SvelteKit `<meta>` CSP.
@@ -13,9 +14,8 @@ import type { MediaAccessPermissionRequest, Session, WebContents } from 'electro
  * Drive P3 (batch-1 #2 + batch-3 #2): img-src/media-src/connect-src gain
  * blob:/loopback so the SecureViewer's RAM-blob renders (<img src="blob:">,
  * pdf.js's blob-URL fetch) and the loopback <video src="http://127.0.0.1:*">
- * aren't refused by the bare "default-src 'self'" fallback. script-src stays
- * ABSENT deliberately (falls back to default-src 'self') — no regression to
- * the M9 inline-script lockdown. Mirror any change here in svelte.config.js's
+ * aren't refused by the bare "default-src 'self'" fallback.
+ * Mirror any change here in svelte.config.js's
  * meta CSP: onHeadersReceived only fires for HTTP(S) responses, so in
  * packaged `loadFile` mode this header never applies and the meta CSP is the
  * only document policy in effect.
@@ -49,22 +49,10 @@ export const SESSION_CSP =
 
 /**
  * True when navigating to `targetUrl` should be DENIED (it is off the bundled
- * app origin). Same-origin (by the `file://` prefix or parsed http origin) is
- * allowed; everything else is denied.
+ * app origin). Use the same document check as IPC and preload.
  */
 export function shouldDenyNavigation(targetUrl: string, appOrigins: string[]): boolean {
-	for (const origin of appOrigins) {
-		if (origin.startsWith('file://')) {
-			if (targetUrl === origin || targetUrl.startsWith(origin)) return false;
-		} else {
-			try {
-				if (new URL(targetUrl).origin === origin) return false;
-			} catch {
-				// unparseable → deny
-			}
-		}
-	}
-	return true;
+	return !isSenderAllowed(targetUrl, appOrigins);
 }
 
 /** A synchronous permission check never substitutes for explicit consent. */
@@ -77,22 +65,14 @@ function mediaRequester(
 	{ requestingUrl, isMainFrame, securityOrigin }: MediaAccessPermissionRequest,
 	appOrigins: string[],
 ): string | null {
-	if (isMainFrame !== true) return null;
+	if (isMainFrame !== true || !isSenderAllowed(requestingUrl, appOrigins)) return null;
 	const url = new URL(requestingUrl);
-	if (url.username || url.password) return null;
 	if (url.protocol === 'file:') {
-		// A file origin alone cannot identify the bundled SPA. Match its entire path.
-		url.search = '';
-		url.hash = '';
-		if (!appOrigins.includes(url.href)) return null;
 		if (securityOrigin !== undefined && !['file://', 'file:///'].includes(securityOrigin)) {
 			return null;
 		}
 		return 'SetJoin';
 	}
-	const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-	if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) return null;
-	if (!appOrigins.includes(url.origin)) return null;
 	if (securityOrigin !== undefined && ![url.origin, `${url.origin}/`].includes(securityOrigin)) {
 		return null;
 	}
@@ -124,7 +104,8 @@ function mediaRequester(
 export function shouldInjectSessionCsp(responseHeaders: Record<string, string[]> | undefined): boolean {
 	if (responseHeaders === undefined) return true;
 	for (const [name, values] of Object.entries(responseHeaders)) {
-		if (name.toLowerCase() === 'content-security-policy' && values !== undefined && values.length > 0) {
+		if (name.toLowerCase() === 'content-security-policy' &&
+			Array.isArray(values) && values.some(value => typeof value === 'string' && value.trim())) {
 			return false;
 		}
 	}
@@ -133,19 +114,22 @@ export function shouldInjectSessionCsp(responseHeaders: Record<string, string[]>
 
 /**
  * Wire the lockdown onto a real session + webContents. Called from main.ts after
- * window creation. `appOrigins` is the same allowlist the IPC gate uses.
+ * window creation. Release the permission handler when the owning window closes.
  */
 export function applySessionLockdown(
 	session: Session,
 	webContents: WebContents,
 	appOrigins: string[],
-): void {
+): () => void {
 	// Deny all window.open — external links go through the openExternal bridge.
 	webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
 	// Deny navigation off the bundled app origin.
 	webContents.on('will-navigate', (event, url) => {
 		if (shouldDenyNavigation(url, appOrigins)) event.preventDefault();
+	});
+	webContents.on('will-redirect', (event) => {
+		if (event.isMainFrame && shouldDenyNavigation(event.url, appOrigins)) event.preventDefault();
 	});
 
 	// Session-level CSP layered on the SvelteKit meta CSP — only where the
@@ -157,7 +141,8 @@ export function applySessionLockdown(
 		}
 		callback({
 			responseHeaders: {
-				...details.responseHeaders,
+				...Object.fromEntries(Object.entries(details.responseHeaders ?? {})
+					.filter(([name]) => name.toLowerCase() !== 'content-security-policy')),
 				'Content-Security-Policy': [SESSION_CSP],
 			},
 		});
@@ -167,6 +152,9 @@ export function applySessionLockdown(
 	let generation = 0;
 	webContents.on('did-start-navigation', ({ isMainFrame }) => {
 		if (isMainFrame) generation++;
+	});
+	webContents.on('did-navigate', () => {
+		generation++;
 	});
 	webContents.on('render-process-gone', () => {
 		generation++;
@@ -210,4 +198,10 @@ export function applySessionLockdown(
 		// Malformed requests, a lost window or a failed dialog all fail closed.
 		void requestMedia(details).then(cb, () => cb(false));
 	});
+	return () => {
+		generation++;
+		// The shared session outlives this window. Keep denying requests while
+		// the tray runs without retaining the closed WebContents.
+		session.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
+	};
 }

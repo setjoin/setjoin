@@ -136,7 +136,8 @@ fn event(e: &mut Changes, fx: &Fx, label: &str) -> Result<i64, BoxError> {
         tag(&row["etag"], 64)?
     };
     let mut expected = json!({"id":id,"calendar_id":calendar,"uid":uid,"component_type":"VEVENT","title":title,"description":"",
-        "location":"","start_at":"2026-11-07T10:00:00+00:00","end_at":"2026-11-07T11:00:00+00:00","all_day":false,"timezone":if upload{""}else{"UTC"},
+        "location":"","start_at":"2026-11-07T10:00:00+00:00","end_at":"2026-11-07T11:00:00+00:00",
+        "all_day":false,"timezone":"UTC",
         "percent_complete":if upload{Some(0)}else{None},"rrule":"","status":"confirmed","transp":"OPAQUE","is_meeting":false,
         "sequence":0,"jmap_state":if upload{0}else{1},"etag":etag,"created_at":created,"updated_at":created,"classification":"PUBLIC"});
     for field in [

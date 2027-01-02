@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SvelteSet } from 'svelte/reactivity';
 import { copy } from './copy';
 import { familyIds, parseMatrix, statuses, visibleRows, type FamilyReport, type MatrixView } from './matrix';
 
@@ -54,6 +55,59 @@ describe('formula qualification', () => {
 			[{ ...partial, rate: 1 }], [{ ...partial, total: 3 }],
 			[verified, { ...pending, total: Number.MAX_SAFE_INTEGER }]
 		]) expect(parseMatrix(input)).toBeNull();
+	});
+
+	it('rejects a computed qualification that changes after validation', () => {
+		let reads = 0;
+		const report = { ...unsupported, get status() { return reads++ === 0 ? 'unsupported' : 'verified'; } };
+		expect(parseMatrix([report])).toBeNull();
+		expect(reads).toBe(0);
+	});
+
+	it('rejects computed array entries before they can change an already validated family', () => {
+		const cube = { ...unsupported };
+		const reports = [cube, verified];
+		Object.defineProperty(reports, 1, {
+			get() {
+				cube.status = 'verified';
+				return verified;
+			}
+		});
+		expect(parseMatrix(reports)).toBeNull();
+		expect(cube.status).toBe('unsupported');
+	});
+
+	it('reads array slots and report fields from data descriptors without invoking proxy getters', () => {
+		const reads: PropertyKey[] = [];
+		const cube = new Proxy(unsupported, {
+			get(target, key) {
+				reads.push(key);
+				return Reflect.get(target, key);
+			}
+		});
+		const reports = new Proxy([cube], {
+			get(target, key) {
+				reads.push(key);
+				return key === '0' ? verified : Reflect.get(target, key);
+			}
+		});
+		expect(matrix(reports)).toEqual(matrix([unsupported]));
+		expect(matrix([cube])).toEqual(matrix([unsupported]));
+		expect(reads).toEqual([]);
+	});
+
+	it('detaches validated reports before inspecting later slots and rejects unreadable snapshots', () => {
+		const cube = { ...unsupported };
+		const reports = new Proxy([cube, verified], {
+			getOwnPropertyDescriptor(target, key) {
+				if (key === '1') cube.status = 'verified';
+				return Reflect.getOwnPropertyDescriptor(target, key);
+			}
+		});
+		expect(matrix(reports)).toEqual(matrix([unsupported, verified]));
+		const revoked = Proxy.revocable([verified], {});
+		revoked.revoke();
+		expect(parseMatrix(revoked.proxy)).toBeNull();
 	});
 
 	it('rejects inconsistent qualifications and unsupported claims of calculated parity', () => {
@@ -112,7 +166,7 @@ describe('matrix views', () => {
 	it.each(['en', 'zh', 'de'] as const)('localizes every family and status in %s', language => {
 		const { names, status } = copy[language];
 		expect(Object.keys(names)).toEqual(familyIds);
-		expect(new Set(Object.values(names)).size).toBe(29);
+		expect(new SvelteSet(Object.values(names)).size).toBe(29);
 		expect(Object.keys(status)).toEqual(statuses);
 		for (const label of [...Object.values(names), ...Object.values(status)]) {
 			expect(label.trim()).not.toBe('');

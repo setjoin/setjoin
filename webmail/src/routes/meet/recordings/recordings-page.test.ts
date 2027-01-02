@@ -9,6 +9,8 @@ import Page, { MEET_RECORDINGS, type MeetRecordingsHost, type RecordingView } fr
 const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		user: writable<AuthUser | null>(null),
 		authGeneration: writable(1),
 		discoveryRevision: writable(1),
@@ -63,6 +65,8 @@ function expectClosed() {
 }
 
 beforeEach(() => {
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
 	stores.user.set(member);
 	stores.authGeneration.set(1);
 	stores.discoveryRevision.set(1);
@@ -80,7 +84,8 @@ afterEach(() => {
 describe('Meet recordings route', () => {
 	it.each([
 		['unresolved session', () => stores.sessionResolved.set(false)],
-		['signed out', () => stores.user.set(null)],
+		['signed out with cached user', () => stores.authenticated.set(false)],
+		['missing user', () => stores.user.set(null)],
 		['guest account', () => stores.user.set({ ...member, accountType: 'guest' })],
 		['guest session', () => stores.isGuestSession.set(true)],
 		['Meet disabled', () => stores.effectiveCaps.set({ enabledApps: ['mail'] })]
@@ -94,6 +99,50 @@ describe('Meet recordings route', () => {
 			expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
 		}
 		expect(host).not.toHaveBeenCalled();
+	});
+
+	it('retires the recording while authentication is rechecked with discovery still cached', async () => {
+		const { host } = mountHost();
+		const [, signal, publish] = host.mock.calls[0];
+		publish(recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		stores.authInitializing.set(true);
+		await tick();
+		expect(signal.aborted).toBe(true);
+		expectClosed();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Checking access…');
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+		stores.authInitializing.set(false);
+		await tick();
+		expect(host).toHaveBeenCalledTimes(2);
+		publish(recording());
+		await tick();
+		expectClosed();
+	});
+
+	it.each([
+		['authentication', stores.authInitializing, true],
+		['discovery', stores.sessionResolved, false]
+	] as const)('retires a publisher when a %s recheck finishes before render', async (_, store, checking) => {
+		const { host } = mountHost();
+		const [, signal, publish] = host.mock.calls[0];
+		publish(recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		store.set(checking);
+		store.set(!checking);
+		await tick();
+		expect(signal.aborted).toBe(true);
+		expect(host).toHaveBeenCalledTimes(2);
+		expectClosed();
+		publish(recording());
+		await tick();
+		expectClosed();
+		host.mock.calls[1][2](recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
 	});
 
 	it('does not connect a host for an already ended login', () => {
@@ -178,13 +227,15 @@ describe('Meet recordings route', () => {
 		expect(view.deck.presentation.changePage).toHaveBeenCalledWith(2);
 		await fireEvent.click(screen.getByRole('button', { name: /Slide Agenda/ }));
 		expect(view.timeline.onSeek).toHaveBeenCalledWith(8_000_123);
-		expect(screen.getByRole('slider')).toHaveValue('0');
+		const slider = screen.getByRole('slider');
+		expect(slider).toHaveValue('0');
 		publish({
 			...view, deck: { ...view.deck, presenterEpoch: null },
 			timeline: { ...view.timeline, currentUs: 8_000_123 }
 		});
 		await tick();
-		expect(screen.getByRole('slider')).toHaveValue('8000123');
+		expect(screen.getByRole('slider')).toBe(slider);
+		expect(slider).toHaveValue('8000123');
 		expect(screen.queryByRole('button', { name: 'Next page' })).toBeNull();
 		publish(null);
 		await tick();
@@ -210,6 +261,36 @@ describe('Meet recordings route', () => {
 		}
 	});
 
+	it.each(['deck revocation', 'player failure'])('rechecks a republished view after %s', async (reason) => {
+		const { host } = mountHost();
+		const [, , publish] = host.mock.calls[0];
+		const view: RecordingView = recording();
+		publish(view);
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		if (reason === 'deck revocation') view.deck = { ...view.deck, revoked: true };
+		else view.timeline = { ...view.timeline, durationUs: 0 };
+		publish(view);
+		await tick();
+		expectClosed();
+		expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
+	});
+
+	it.each(['enabled', 'revoked'])('withdraws the deck and timeline on a malformed %s flag', async (flag) => {
+		const { host } = mountHost();
+		const [, , publish] = host.mock.calls[0];
+		publish(recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		const invalid = recording();
+		if (flag === 'enabled') Object.assign(invalid.deck.presentation, { enabled: 'false' });
+		else Object.assign(invalid.deck, { revoked: 0 });
+		publish(invalid);
+		await tick();
+		expectClosed();
+		expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
+	});
+
 	it('discards a keyboard preview when the host switches recordings', async () => {
 		const { host } = mountHost();
 		const [, , publish] = host.mock.calls[0];
@@ -224,7 +305,29 @@ describe('Meet recordings route', () => {
 		expect(view.timeline.onSeek).not.toHaveBeenCalled();
 	});
 
+	it.each(['withdrawal', 'revocation', 'recording switch'])(
+		'discards a keyboard preview when the same recording returns before render after %s', async (reason) => {
+			const { host } = mountHost();
+			const [, , publish] = host.mock.calls[0];
+			const view = recording();
+			publish(view);
+			await tick();
+			const slider = screen.getByRole('slider');
+			await fireEvent.keyDown(slider, { key: 'ArrowRight' });
+			expect(slider).toHaveValue('5000000');
+			publish(reason === 'withdrawal' ? null : reason === 'revocation'
+				? { ...view, deck: { ...view.deck, revoked: true } }
+				: { ...view, recordingId: 8 });
+			publish(view);
+			await tick();
+			expect(slider).not.toBeInTheDocument();
+			expect(screen.getByRole('slider')).toHaveValue('0');
+			expect(view.timeline.onSeek).not.toHaveBeenCalled();
+		}
+	);
+
 	it.each([
+		['sign-out with cached user', () => stores.authenticated.set(false)],
 		['member', () => stores.user.set({ ...member, email: 'other@example.test' })],
 		['login', () => stores.authGeneration.set(2)],
 		['discovery', () => stores.discoveryRevision.set(2)],

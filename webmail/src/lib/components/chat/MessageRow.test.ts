@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import MessageRow, { sameGroup } from './MessageRow.svelte';
 import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 import type { ChatAttachment, ChatMessage } from '$lib/chat/api';
 import * as chatApi from '$lib/chat/api';
 import { toasts, clearToasts } from '$lib/components/ui';
+import { reset as endLogin } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
 
 vi.mock('$lib/chat/api');
@@ -104,6 +106,10 @@ describe('sameGroup (5-minute same-author grouping boundary)', () => {
 	// of the constant under test so a mutated window value fails these.
 	const FIVE_MIN_MS = 5 * 60 * 1000;
 	const base = { authorId: 1, createdAt: '2026-07-11T00:00:00Z' };
+
+	it('does not group a timestamp earlier than the preceding message', () => {
+		expect(sameGroup(base, { authorId: 1, createdAt: '2026-07-10T00:00:00Z' })).toBe(false);
+	});
 
 	it('same author within 5 min -> true', () => {
 		const cur = { authorId: 1, createdAt: new Date(new Date(base.createdAt).getTime() + FIVE_MIN_MS - 1).toISOString() };
@@ -269,6 +275,80 @@ describe('MessageRow', () => {
 			Reflect.deleteProperty(chatStore, 'deleteMessage');
 		});
 
+		it('serializes saves and keeps text typed while the first edit is pending', async () => {
+			const first = Promise.withResolvers<void>();
+			chatStore.editMessage = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
+			render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText('Edit'));
+			const input = screen.getByRole('textbox');
+			const save = screen.getByRole('button', { name: 'Save' });
+			await fireEvent.input(input, { target: { value: 'first' } });
+			await fireEvent.click(save);
+			await fireEvent.input(input, { target: { value: 'second' } });
+			expect(save).toBeDisabled();
+			await fireEvent.click(save);
+			expect(chatStore.editMessage).toHaveBeenCalledExactlyOnceWith(1, 1, 'first');
+			first.resolve();
+			await waitFor(() => expect(save).toBeEnabled());
+			expect(screen.getByRole('textbox')).toHaveValue('second');
+			await fireEvent.click(save);
+			expect(chatStore.editMessage).toHaveBeenNthCalledWith(2, 1, 1, 'second');
+			await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
+		});
+
+		it('shares the edit and delete lock between timeline and thread until the request settles', async () => {
+			const request = Promise.withResolvers<void>();
+			chatStore.deleteMessage = vi.fn().mockReturnValueOnce(request.promise);
+			const timeline = render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			const thread = within(render(MessageRow, { ...baseProps, isMine: true, message: msg() }).container);
+			await fireEvent.click(within(timeline.container).getByLabelText('More actions'));
+			await fireEvent.click(within(timeline.container).getByText('Delete'));
+			await timeline.unmount();
+			await fireEvent.click(thread.getByLabelText('More actions'));
+			expect(thread.getByText('Edit')).toBeDisabled();
+			expect(thread.getByText('Delete')).toBeDisabled();
+			await fireEvent.click(thread.getByText('Delete'));
+			expect(chatStore.deleteMessage).toHaveBeenCalledExactlyOnceWith(1, 1);
+			request.reject(chatError('BZ161', 'access denied'));
+			await waitFor(() => expect(thread.getByText('Edit')).toBeEnabled());
+			expect(thread.getByText('Delete')).toBeEnabled();
+		});
+
+		it('blocks another delete or edit until a pending delete fails', async () => {
+			const request = Promise.withResolvers<void>();
+			chatStore.deleteMessage = vi.fn().mockReturnValueOnce(request.promise);
+			render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			const more = screen.getByLabelText('More actions');
+			await fireEvent.click(more);
+			await fireEvent.click(screen.getByText('Delete'));
+			await fireEvent.click(more);
+			expect(screen.getByText('Edit')).toBeDisabled();
+			expect(screen.getByText('Delete')).toBeDisabled();
+			await fireEvent.click(screen.getByText('Delete'));
+			expect(chatStore.deleteMessage).toHaveBeenCalledExactlyOnceWith(1, 1);
+			request.reject(chatError('BZ161', 'access denied'));
+			await waitFor(() => expect(screen.getByText('Delete')).toBeEnabled());
+			expect(screen.getByText('Edit')).toBeEnabled();
+		});
+
+		it.each(['Edit', 'Delete'])('does not toast a late %s failure after logout', async (action) => {
+			const request = Promise.withResolvers<void>();
+			const mutation = vi.fn().mockReturnValueOnce(request.promise);
+			if (action === 'Edit') chatStore.editMessage = mutation;
+			else chatStore.deleteMessage = mutation;
+			const view = render(MessageRow, { ...baseProps, isMine: true, message: msg() });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText(action));
+			if (action === 'Edit') await fireEvent.click(screen.getByText('Save'));
+			expect(mutation).toHaveBeenCalledTimes(1);
+			await view.unmount();
+			endLogin();
+			request.reject(chatError('BZ161', 'previous login'));
+			await tick();
+			expect(toasts).toHaveLength(0);
+		});
+
 		it('an edit rejected with BZ193 keeps the edit box open and toasts the WORM-specific reason', async () => {
 			chatStore.editMessage = vi.fn().mockRejectedValue(chatError('BZ193', 'conflict'));
 			render(MessageRow, { ...baseProps, isMine: true, message: msg({ body: 'hello' }) });
@@ -362,6 +442,15 @@ describe('MessageRow — Task 16 locale-aware relative timestamps', () => {
 // moved to their own components). This smoke test proves MessageRow still
 // mounts MessageAttachments for a real attachment.
 describe('MessageRow — attachments (wiring smoke test; see MessageAttachments.test.ts)', () => {
+	it('does not resolve or display attachments retained on a deleted row', () => {
+		const { container } = render(MessageRow, {
+			...baseProps, message: msg({ deletedAt: '2026-07-11T00:05:00Z', attachments: [attachment()] }),
+		});
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(container.querySelector('.mrow__attachments')).toBeNull();
+		expect(getNodesMeta).not.toHaveBeenCalled();
+	});
+
 	it('an image attachment resolves and renders a thumbnail through the mounted MessageAttachments child', async () => {
 		getNodesMeta.mockResolvedValue([{ nodeId: 5, headVersionId: 9, deletedAt: null }]);
 		fetchVersionContent.mockResolvedValue({ blob: async () => new Blob(['x'], { type: 'image/png' }) });
@@ -420,6 +509,41 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 			expect(chatStore.messagesByChannel[1][0].pinned).toBe(false);
 		});
 
+		it('rolls back the optimistic pin when history prepends a replacement array', async () => {
+			const request = Promise.withResolvers<{ pinned: boolean }>();
+			vi.mocked(chatApi.togglePin).mockReturnValueOnce(request.promise);
+			const message = msg({ messageId: 5, seq: 5, pinned: false });
+			chatStore.messagesByChannel[1] = [message];
+			render(MessageRow, { ...baseProps, message, canModerate: true });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText('Pin message'));
+			expect(chatStore.messagesByChannel[1][0].pinned).toBe(true);
+			chatStore.messagesByChannel[1] = [msg({ pinned: true }), ...chatStore.messagesByChannel[1]];
+			request.reject(chatError('BZ161', 'access denied'));
+			await waitFor(() => expect(toasts.at(-1)?.message).toBe('access denied'));
+			expect(chatStore.messagesByChannel[1].map((row) => row.pinned)).toEqual([true, false]);
+		});
+
+		it.each(['receipt', 'rollback'])('keeps a newer replayed pin state after a late %s', async (outcome) => {
+			const request = Promise.withResolvers<{ pinned: boolean }>();
+			vi.mocked(chatApi.togglePin).mockReturnValueOnce(request.promise);
+			const message = msg({ pinned: false });
+			chatStore.messagesByChannel[1] = [message];
+			render(MessageRow, { ...baseProps, message, canModerate: true });
+			const more = screen.getByLabelText('More actions');
+			await fireEvent.click(more);
+			await fireEvent.click(screen.getByText('Pin message'));
+			expect(chatStore.messagesByChannel[1][0].pinned).toBe(true);
+			const replay = { ...message, seq: 3, pinned: outcome === 'rollback' };
+			chatStore.messagesByChannel[1][0] = replay;
+			await fireEvent.click(more);
+			expect(screen.getByText('Pin message')).toBeDisabled();
+			if (outcome === 'rollback') request.reject(chatError('BZ161', 'access denied'));
+			else request.resolve({ pinned: true });
+			await waitFor(() => expect(screen.getByText('Pin message')).toBeEnabled());
+			expect(chatStore.messagesByChannel[1][0]).toMatchObject(replay);
+		});
+
 		it('a rejected translate toasts instead of silently leaving the body unchanged', async () => {
 			jmapSession.set({ effectiveCapabilities: { features: { assist: true } } } as never);
 			vi.mocked(chatApi.translateMessage).mockRejectedValue(chatError('BZ163', 'not a member'));
@@ -429,6 +553,48 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 			await waitFor(() => expect(toasts.at(-1)?.message).toBe('not a member'));
 			expect(toasts.at(-1)?.variant).toBe('danger');
 		});
+	});
+
+	it('blocks repeated pin and bookmark toggles independently across menu reopens', async () => {
+		const pin = Promise.withResolvers<{ pinned: boolean }>();
+		const save = Promise.withResolvers<{ saved: boolean }>();
+		vi.mocked(chatApi.togglePin).mockReturnValueOnce(pin.promise);
+		vi.mocked(chatApi.toggleSave).mockReturnValueOnce(save.promise);
+		chatStore.messagesByChannel = { 1: [msg({ pinned: false })] };
+		render(MessageRow, { ...baseProps, message: msg(), canModerate: true });
+		const more = screen.getByLabelText('More actions');
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByText('Pin message'));
+		await fireEvent.click(more);
+		expect(screen.getByText('Pin message')).toBeDisabled();
+		await fireEvent.click(screen.getByText('Save message'));
+		await fireEvent.click(more);
+		expect(screen.getByText('Remove from saved')).toBeDisabled();
+		const thread = within(render(MessageRow, { ...baseProps, message: msg(), canModerate: true }).container);
+		await fireEvent.click(thread.getByLabelText('More actions'));
+		expect(thread.getByText('Pin message')).toBeDisabled();
+		expect(thread.getByText('Save message')).toBeDisabled();
+		await fireEvent.click(thread.getByLabelText('More actions'));
+		pin.resolve({ pinned: true });
+		save.reject(chatError('BZ161', 'access denied'));
+		await waitFor(() => expect(screen.getByText('Save message')).toBeEnabled());
+		expect(screen.getByText('Pin message')).toBeEnabled();
+		expect(chatStore.messagesByChannel[1][0].pinned).toBe(true);
+		expect(toasts.at(-1)?.message).toBe('access denied');
+		clearToasts();
+	});
+
+	it('shares confirmed bookmarks between the timeline and thread in both directions', async () => {
+		vi.mocked(chatApi.toggleSave).mockResolvedValueOnce({ saved: true }).mockResolvedValueOnce({ saved: false });
+		const timeline = within(render(MessageRow, { ...baseProps, message: msg() }).container);
+		const thread = within(render(MessageRow, { ...baseProps, message: msg() }).container);
+		await fireEvent.click(timeline.getByLabelText('More actions'));
+		await fireEvent.click(timeline.getByText('Save message'));
+		await fireEvent.click(thread.getByLabelText('More actions'));
+		await fireEvent.click(await thread.findByText('Remove from saved'));
+		await fireEvent.click(timeline.getByLabelText('More actions'));
+		expect(await timeline.findByText('Save message')).toBeEnabled();
+		expect(chatApi.toggleSave).toHaveBeenCalledTimes(2);
 	});
 
 	it('save is offered to every member and calls chatApi.toggleSave, flipping the label', async () => {
@@ -442,6 +608,13 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 		expect(screen.getByText('Remove from saved')).toBeTruthy();
 	});
 
+	it.each(['poll', 'call'] as const)('omits Translate on a %s card that cannot display it', async (msgType) => {
+		render(MessageRow, { ...baseProps, message: msg({ msgType }) });
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		expect(screen.getByText('Save message')).toBeTruthy();
+		expect(screen.queryByText('Translate')).toBeNull();
+	});
+
 	it('Translate renders the translation inline with a Show original toggle (never replacing the body)', async () => {
 		vi.mocked(chatApi.translateMessage).mockResolvedValue({ translated: 'bonjour' });
 		render(MessageRow, { ...baseProps, message: msg({ messageId: 9, body: 'hello' }), isMine: false });
@@ -451,6 +624,38 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 		expect(screen.getByText('hello')).toBeTruthy(); // original still shown, never replaced
 		await fireEvent.click(screen.getByText('Show original'));
 		expect(screen.queryByText('bonjour')).toBeNull();
+	});
+
+	it('keeps a translation through reaction updates but removes it on a same-ID edit', async () => {
+		vi.mocked(chatApi.translateMessage).mockResolvedValueOnce({ translated: 'bonjour' });
+		const message = msg();
+		const { rerender } = render(MessageRow, { ...baseProps, message });
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		await fireEvent.click(screen.getByText('Translate'));
+		await screen.findByText('bonjour');
+		await rerender({ message: { ...message, reactions: [{ emoji: '👍', count: 1, mine: false }] } });
+		expect(screen.getByText('bonjour')).toBeTruthy();
+		await rerender({ message: { ...message, seq: 2, body: 'goodbye', editedAt: '2026-07-11T00:01:00Z' } });
+		expect(screen.getByTestId('msg-1')).toHaveTextContent('goodbye');
+		expect(screen.queryByText('bonjour')).toBeNull();
+	});
+
+	it('ignores a translation that resolves after the source message is edited', async () => {
+		const request = Promise.withResolvers<string>();
+		const translate = vi.spyOn(chatStore, 'translateMessage').mockReturnValueOnce(request.promise);
+		try {
+			const { rerender } = render(MessageRow, { ...baseProps, message: msg() });
+			await fireEvent.click(screen.getByLabelText('More actions'));
+			await fireEvent.click(screen.getByText('Translate'));
+			expect(translate).toHaveBeenCalledOnce();
+			await rerender({ message: msg({ seq: 2, body: 'goodbye', editedAt: '2026-07-11T00:01:00Z' }) });
+			request.resolve('bonjour');
+			await request.promise;
+			await tick();
+			expect(screen.queryByText('bonjour')).toBeNull();
+		} finally {
+			translate.mockRestore();
+		}
 	});
 
 	it('an already-deleted message offers no overflow menu at all', () => {
@@ -502,6 +707,23 @@ describe('MessageRow — A3 QoL Task 15: read receipts (DES-010)', () => {
 		render(MessageRow, { ...baseProps, message: m, isMine: true });
 		await waitFor(() => expect(chatApi.getChannelReaders).toHaveBeenCalledWith(1));
 		await waitFor(() => expect(screen.getByText('Read by 1')).toBeTruthy()); // self excluded, only user 2 caught up
+	});
+
+	it('ignores a late reader snapshot for the prior sequence after an edit', async () => {
+		const first = Promise.withResolvers<Awaited<ReturnType<typeof chatApi.getChannelReaders>>>();
+		vi.mocked(chatApi.getChannelReaders).mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce([{ userId: 2, lastReadSeq: 6 }]);
+		chatStore.selfUserId = 1;
+		const message = msg({ authorId: 1, seq: 5 });
+		chatStore.messagesByChannel[1] = [message];
+		const { rerender } = render(MessageRow, { ...baseProps, message, isMine: true });
+		await waitFor(() => expect(chatApi.getChannelReaders).toHaveBeenCalledTimes(1));
+		await rerender({ message: { ...message, seq: 6, editedAt: '2026-07-11T00:01:00Z' } });
+		await screen.findByText('Read by 1');
+		first.resolve([{ userId: 2, lastReadSeq: 5 }, { userId: 3, lastReadSeq: 5 }]);
+		await first.promise;
+		await tick();
+		expect(screen.getByText('Read by 1')).toBeTruthy();
 	});
 
 	it('no read-receipt UI on a message that is not my own latest', () => {
@@ -804,6 +1026,24 @@ describe('MessageRow — Pillar C1 Task 4B: spam-quarantine collapse + reveal', 
 		expect(screen.queryByText('urgent click now')).toBeNull();
 	});
 
+	it('shows the deletion placeholder without a reveal action for a deleted quarantined message', () => {
+		render(MessageRow, { ...baseProps, message: quarantinedMsg({ deletedAt: '2026-07-13T00:00:00Z' }) });
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(screen.queryByTestId('quarantine-reveal')).toBeNull();
+		expect(screen.queryByText('urgent click now')).toBeNull();
+	});
+
+	it('offers translation only after the quarantined body is revealed', async () => {
+		render(MessageRow, { ...baseProps, message: quarantinedMsg() });
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		expect(screen.getByText('Save message')).toBeTruthy();
+		expect(screen.queryByText('Translate')).toBeNull();
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		await fireEvent.click(screen.getByTestId('quarantine-reveal'));
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		expect(screen.getByText('Translate')).toBeTruthy();
+	});
+
 	it('"Show anyway" reveals the ordinary body and removes the banner', async () => {
 		render(MessageRow, { ...baseProps, message: quarantinedMsg() });
 		await fireEvent.click(screen.getByTestId('quarantine-reveal'));
@@ -866,6 +1106,22 @@ describe('MessageRow — Pillar C2 Task 7: federation gap marker + divergence wa
 		expect(container.querySelector('.ml__row')).toBeNull();
 	});
 
+	it.each([
+		{ from: 'invalid', to: '2026-07-02T00:00:00Z' },
+		{ from: '2026-07-01T00:00:00Z', to: '' },
+		{ from: '2026-07-03T00:00:00Z', to: '2026-07-02T00:00:00Z' },
+	])('omits a malformed federation gap interval %o', (interval) => {
+		const body = JSON.stringify({ kind: 'federation_gap', ...interval });
+		const { container } = render(MessageRow, { ...baseProps, message: msg({ authorId: null, msgType: 'system', body }) });
+		expect(container.querySelector('.mrow__gap-marker, .ml__row')).toBeNull();
+	});
+
+	it.each([{ deletedAt: '2026-07-03T00:00:00Z' }, { spamQuarantined: true }])('withholds a hidden federation gap %o', (flags) => {
+		const body = JSON.stringify({ kind: 'federation_gap', from: '2026-07-01T00:00:00Z', to: '2026-07-02T00:00:00Z' });
+		const { container } = render(MessageRow, { ...baseProps, message: msg({ authorId: null, msgType: 'system', body, ...flags }) });
+		expect(container.querySelector('.mrow__gap-marker, .ml__row')).toBeNull();
+	});
+
 	it("a 'system' row with a malformed/foreign body renders nothing — never the raw JSON, never an authored row", () => {
 		const { container } = render(MessageRow, {
 			...baseProps,
@@ -889,6 +1145,20 @@ describe('MessageRow — Pillar C2 Task 7: federation gap marker + divergence wa
 
 		await rerender({ ...baseProps, isMine: true, isFederatedRoom: true, message: msg({ messageId: 72 }) });
 		expect(screen.getByText(/other member organizations keep the original message/)).toBeTruthy();
+	});
+
+	it('retires a pending confirmation and reaction controls when replay deletes the row', async () => {
+		const message = msg({ reactions: [{ emoji: '👍', count: 1, mine: false }] });
+		const { rerender } = render(MessageRow, { ...baseProps, message, canModerate: true, isFederatedRoom: true });
+		expect(screen.getByRole('button', { name: '👍 1' })).toBeEnabled();
+		await fireEvent.click(screen.getByLabelText('More actions'));
+		await fireEvent.click(screen.getByText('Delete'));
+		expect(screen.getByText('Delete this message?')).toBeTruthy();
+		await rerender({ message: { ...message, seq: 2, deletedAt: '2026-07-11T00:01:00Z' } });
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(screen.queryByText('Delete this message?')).toBeNull();
+		expect(screen.queryByRole('button', { name: '👍 1' })).toBeNull();
+		expect(chatApi.deleteMessage).not.toHaveBeenCalled();
 	});
 
 	it('deleting in a federated room opens a confirm dialog with the divergence warning (no immediate delete)', async () => {

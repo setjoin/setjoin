@@ -10,6 +10,8 @@ By default FILE contains UTF-8 JSON. With --sse supply one saved Server-Sent
 Event with optional "event: capture", one or more "data:" lines containing
 the JSON and a terminating blank line. Comments are allowed. The file limit
 is 16 MiB. Observations use UTC seconds ending in Z and expire after seven days.
+All 24 revocation probe references must be distinct within a capture, even
+when iOS Mail did not observe the disable.
 
 Exit 0 verifies 21 required passes and seven separate iOS Mail observations.
 This cannot establish custody, authenticate sign-off or approve GA. Run
@@ -192,13 +194,12 @@ def check_time(stamp: str, now: datetime) -> None:
     require(timedelta(0) <= age <= timedelta(days=7), "stale or future timestamp")
 
 
-def revocation(obs: Document) -> bool:
+def revocation(obs: Document, probe_refs: set[str]) -> bool:
     fields(obs, "ad_disabled", "client_observed", "protocol_probes")
     require(obs["ad_disabled"] is True, "missing AD disable")
     rows = obs["protocol_probes"]
     require(isinstance(rows, list) and len(rows) == 6, "incomplete revocation")
     remaining = set(PROTOCOLS)
-    refs = set()
     for row in rows:
         fields(
             row,
@@ -211,14 +212,16 @@ def revocation(obs: Document) -> bool:
         protocol = row["protocol"]
         require(isinstance(protocol, str) and protocol in remaining, "invalid protocol")
         remaining.remove(protocol)
-        refs.add(fingerprint(row["probe_ref"]))
+        ref = fingerprint(row["probe_ref"])
+        require(ref not in probe_refs, "reused probe")
+        probe_refs.add(ref)
         require(
             row["before_allowed"] is True
             and row["status"] in (401, 403)
             and row["stale_session_leak"] is False,
             "revocation failed",
         )
-    require(not remaining and len(refs) == 6, "incomplete protocol evidence")
+    require(not remaining, "incomplete protocol evidence")
     observed = obs["client_observed"]
     if not isinstance(observed, bool):
         raise Rejected("invalid AD observation")
@@ -253,9 +256,9 @@ def migration(obs: Document, run_id: str) -> bool:
     return recovered and expected == actual and len(dest) == len(source)
 
 
-def passed(journey: str, obs: Document, run_id: str) -> bool:
+def passed(journey: str, obs: Document, run_id: str, probe_refs: set[str]) -> bool:
     if journey == DISABLE:
-        return revocation(obs)
+        return revocation(obs, probe_refs)
     if journey == CUTOVER:
         return migration(obs, run_id)
     fields(obs, *STEPS[journey])
@@ -277,6 +280,7 @@ def scorecard(doc: Document, args: argparse.Namespace, now: datetime) -> Documen
     require(isinstance(records, list) and len(records) == 28, "incomplete matrix")
     results: dict[str, dict[str, str]] = {client: {} for client in CLIENTS}
     artifacts = set()
+    probe_refs: set[str] = set()
     for record in records:
         fields(record, "payload", "artifact_sha256")
         payload = record["payload"]
@@ -309,7 +313,7 @@ def scorecard(doc: Document, args: argparse.Namespace, now: datetime) -> Documen
         require(artifact == record["artifact_sha256"], "artifact mismatch")
         require(artifact not in artifacts, "duplicate artifact")
         artifacts.add(artifact)
-        success = passed(journey, payload["observation"], run["run_id"])
+        success = passed(journey, payload["observation"], run["run_id"], probe_refs)
         outcome = "pass" if success else "fail"
         require(payload["outcome"] == outcome, "inconsistent outcome")
         require(success or client == PROBE, "required journey failed")
@@ -541,10 +545,19 @@ def self_test(path: Path) -> Document:
     change(-5, "send after revocation", False, obs, "subsequent_send_denied")
     change(5, "incomplete revocation", [], obs, "protocol_probes")
     change(5, "invalid protocol", "Ews", obs, "protocol_probes", 0, "protocol")
+    change(-2, "invalid fingerprint", [], obs, "protocol_probes", 0, "probe_ref")
     change(5, "revocation failed", 200, obs, "protocol_probes", 0, "status")
     change(
         -2, "revocation failed", True, obs, "protocol_probes", 0, "stale_session_leak"
     )
+    # Reuse LTSC's EWS reference within LTSC, on Android EWS, and on other
+    # protocols in iOS Outlook and iOS Mail.
+    outlook = base["records"][5]["payload"][obs]
+    ews_ref = outlook["protocol_probes"][1]["probe_ref"]
+    for index, target in ((5, 0), (12, 1), (19, 0), (-2, -1)):
+        change(
+            index, "reused probe", ews_ref, obs, "protocol_probes", target, "probe_ref"
+        )
     change(
         6,
         "invalid recovery receipt",
@@ -580,6 +593,13 @@ def self_test(path: Path) -> Document:
             probes = result["informational"]["IosMailProbe"]
             if probes[journey] != "fail":
                 raise AssertionError("lost probe failure")
+            if journey == DISABLE:
+                payload[obs]["protocol_probes"][-1]["probe_ref"] = ews_ref
+                record["artifact_sha256"] = digest(canonical(payload))
+                check(canonical(doc), "reused probe")
+                doc["records"].reverse()  # iOS Mail supplies the reference first.
+                event = b"data: " + canonical(doc) + b"\n\n"
+                check(event, "reused probe", sse=True)
     return {"self_test": "pass", "checks": checks}
 
 

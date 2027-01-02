@@ -407,13 +407,24 @@ async fn vcf_import_atomic_overwrite_preserves_failed_originals() -> Result<(), 
     let token = common::recovery_token(a.user);
     let boundary = "atomic864bound";
     let book_s = book_id.to_string();
-    let upload = |vcf: &str| {
-        format!(
+    let overwrite = |vcf: &str| {
+        let form = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"addressBookId\"\r\n\r\n{book_s}\r\n\
              --{boundary}\r\nContent-Disposition: form-data; name=\"strategy\"\r\n\r\noverwrite\r\n\
              --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"c.vcf\"\r\n\r\n{vcf}\r\n\
              --{boundary}--\r\n"
-        )
+        );
+        Request::builder()
+            .method("POST")
+            .uri("/api/contacts/import/vcf")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("authorization", format!("Bearer {token}"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(common::full(form))
     };
 
     let result = std::panic::AssertUnwindSafe(async {
@@ -436,21 +447,7 @@ async fn vcf_import_atomic_overwrite_preserves_failed_originals() -> Result<(), 
 
         // 1. All-failed overwrite (bad BDAY) keeps ID, etag, notes, group membership, state, journal, and emits zero wakeups.
         let bad_vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-bad\r\nFN:Bad Card\r\nBDAY:00000101\r\nEND:VCARD\r\n";
-        let resp = common::send(
-            addr,
-            Request::builder()
-                .method("POST")
-                .uri("/api/contacts/import/vcf")
-                .header("host", "mail.test")
-                .header("origin", "http://mail.test")
-                .header("authorization", format!("Bearer {token}"))
-                .header(
-                    "content-type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(common::full(upload(bad_vcf)))?,
-        )
-        .await;
+        let resp = common::send(addr, overwrite(bad_vcf)?).await;
         assert_eq!(resp.status().as_u16(), 200);
         let doc: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
         assert_eq!(doc["imported"], 0, "{doc}");
@@ -458,6 +455,15 @@ async fn vcf_import_atomic_overwrite_preserves_failed_originals() -> Result<(), 
             doc["errors"],
             serde_json::json!(["contact u-bad: database error"]),
             "{doc}"
+        );
+        let yearless = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u-bad\r\nFN:Yearless\r\nBDAY:--0229\r\nEND:VCARD\r\n";
+        let resp = common::send(addr, overwrite(yearless)?).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let doc: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        let bad_birthday = "vcard parse: contact u-bad: unsupported birthday (use BDAY:YYYYMMDD)";
+        assert_eq!(
+            doc,
+            serde_json::json!({"imported": 0, "skipped": 0, "errors": [bad_birthday]})
         );
         let kept = owner
             .query_one(
@@ -500,34 +506,23 @@ async fn vcf_import_atomic_overwrite_preserves_failed_originals() -> Result<(), 
         assert!(notices.drain(&owner).await?.is_empty());
         assert!(bells.drain(&owner).await?.is_empty());
 
-        // 2. Mixed batch: failed u-bad + valid u-ok + later failing duplicate u-ok.
+        // 2. Mixed batch: unsupported birthday, database failure, valid leap day and failing duplicate.
         // Keeps u-bad intact, replaces u-ok with a new ID, keeps that winning replacement on the duplicate failure,
         // and emits exactly one batch notice and sync wake.
         let mixed_vcf = "\
+            BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u-bad\r\nFN:No Year\r\nbDaY;VALUE=date:--02\r\n 29\r\nEND:VCARD\r\n\
             BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-bad\r\nFN:Still Bad\r\nBDAY:00000101\r\nEND:VCARD\r\n\
-            BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-ok\r\nFN:Winner OK\r\nBDAY:19920304\r\nEND:VCARD\r\n\
+            BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-ok\r\nFN:Winner OK\r\nBDAY:20000229\r\nEND:VCARD\r\n\
             BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u-ok\r\nFN:Loser Bad\r\nBDAY:00000101\r\nEND:VCARD\r\n";
-        let resp = common::send(
-            addr,
-            Request::builder()
-                .method("POST")
-                .uri("/api/contacts/import/vcf")
-                .header("host", "mail.test")
-                .header("origin", "http://mail.test")
-                .header("authorization", format!("Bearer {token}"))
-                .header(
-                    "content-type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(common::full(upload(mixed_vcf)))?,
-        )
-        .await;
+        let resp = common::send(addr, overwrite(mixed_vcf)?).await;
         assert_eq!(resp.status().as_u16(), 200);
         let doc: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
         assert_eq!(doc["imported"], 1, "{doc}");
+        assert_eq!(doc["skipped"], 0, "{doc}");
         assert_eq!(
             doc["errors"],
             serde_json::json!([
+                bad_birthday,
                 "contact u-bad: database error",
                 "contact u-ok: database error"
             ]),
@@ -549,6 +544,39 @@ async fn vcf_import_atomic_overwrite_preserves_failed_originals() -> Result<(), 
             .await?;
         assert_ne!(winner.get::<_, i64>(0), ok_orig);
         assert_eq!(winner.get::<_, String>(1), "Winner OK");
+
+        // 3. A later yearless overwrite must leave the winning contact available by its exact ID.
+        let winner_id = winner.get::<_, i64>(0);
+        let resp = common::send(addr, overwrite(&yearless.replace("u-bad", "u-ok"))?).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let doc: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        assert_eq!(
+            doc,
+            serde_json::json!({
+                "imported": 0, "skipped": 0,
+                "errors": ["vcard parse: contact u-ok: unsupported birthday (use BDAY:YYYYMMDD)"]
+            })
+        );
+        let resp = common::send(
+            addr,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/contacts/export/vcf?contactId={winner_id}"))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?,
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let exported = String::from_utf8(common::body_bytes(resp).await.to_vec())?;
+        let identity: Vec<_> = exported
+            .lines()
+            .filter(|line| {
+                line.starts_with("UID:") || line.starts_with("FN:") || line.starts_with("BDAY")
+            })
+            .collect();
+        assert_eq!(identity, ["UID:u-ok", "FN:Winner OK", "BDAY:20000229"]);
         assert_eq!(notices.drain(&owner).await?.len(), 1);
         assert_eq!(
             bells.drain(&owner).await?,

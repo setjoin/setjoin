@@ -19,7 +19,7 @@ const network = vi.fn();
 beforeEach(() => {
 	vi.stubGlobal('fetch', network.mockClear());
 	vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-	vi.setSystemTime(new Date('2028-02-29T23:59:59.999Z'));
+	vi.setSystemTime(Date.parse('2028-02-29T23:59:59.999Z'));
 });
 
 afterEach(() => {
@@ -83,6 +83,55 @@ describe('LotExpirySelector', () => {
 		expect(onPick).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		{ field: 'company', change: { activeCompanyId: 'company-b' }, record: { companyId: 'company-b' } },
+		{ field: 'identity', change: { identityId: 'picker-b' }, record: { identityId: 'picker-b' } },
+	])('retires a same-number control on a $field switch', async ({ change, record }) => {
+		const onPick = vi.fn();
+		const other = { ...lot, ...record };
+		const { rerender } = render(LotExpirySelector, { ...access, stock: [lot, other], onPick });
+		const previous = screen.getByRole('button', { name: 'Select Lot L-1' });
+		await rerender(change);
+		const current = screen.getByRole('button', { name: 'Select Lot L-1' });
+		expect(previous).not.toBeInTheDocument();
+		await fireEvent.click(previous);
+		expect(onPick).not.toHaveBeenCalled();
+		expect(current).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(current);
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(other);
+	});
+
+	it.each([
+		{ field: 'number', replacement: { ...serial, number: 'S-3' }, name: 'Select Serial number S-3' },
+		{ field: 'tracking', replacement: { ...serial, tracking: 'lot' as const }, name: 'Select Lot S-2' },
+	])('never transfers a click or selection when a retained record changes $field', async ({ replacement, name }) => {
+		const onPick = vi.fn();
+		let current = serial;
+		const retained = Object.freeze({
+			...serial,
+			get number() { return current.number; },
+			get tracking() { return current.tracking; },
+		});
+		const { rerender } = render(LotExpirySelector, { ...access, stock: [retained], onPick });
+		const previous = screen.getByRole('button', { name: 'Select Serial number S-2' });
+		current = replacement;
+		await fireEvent.click(previous);
+		expect(onPick).not.toHaveBeenCalled();
+		const button = screen.getByRole('button', { name });
+		expect(button).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(button);
+		expect(button).toHaveAttribute('aria-pressed', 'true');
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(replacement);
+
+		current = serial;
+		await rerender({ stock: [retained] });
+		expect(screen.getByRole('button', { name: 'Select Serial number S-2' })).toHaveAttribute('aria-pressed', 'false');
+		expect(screen.getByRole('status')).toHaveTextContent(/Recommended.*S-2/);
+		expect(onPick).toHaveBeenCalledTimes(1);
+	});
+
 	it('rechecks revocation on click before a retained row has been redrawn', async () => {
 		const onPick = vi.fn();
 		let revoked = false;
@@ -95,6 +144,47 @@ describe('LotExpirySelector', () => {
 		await rerender({ stock: [retained] });
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(screen.getByText('Access revoked.')).toBeVisible();
+	});
+
+	it.each([lot, serial])('refuses a $tracking pick if an expired row now shares its number', async item => {
+		const onPick = vi.fn();
+		let number = 'OLD';
+		const retained = Object.freeze({ ...item, expiresOn: expired.expiresOn, get number() { return number; } });
+		render(LotExpirySelector, { ...access, stock: [retained, item], onPick });
+		const name = item.tracking === 'lot' ? 'Select Lot L-1' : 'Select Serial number S-2';
+		const button = screen.getByRole('button', { name });
+		expect(button).toBeEnabled();
+
+		number = item.number;
+		await fireEvent.click(button);
+		expect(onPick).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent('unique');
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('rechecks a retained lot when reservations consume its last units before a pick', async () => {
+		const onPick = vi.fn();
+		let reserved = 0;
+		const retained = Object.freeze({ ...lot, get available() { return lot.available - reserved; } });
+		const { rerender } = render(LotExpirySelector, { ...access, stock: [retained, serial], onPick });
+		const button = screen.getByRole('button', { name: 'Select Lot L-1' });
+		expect(button).toHaveAccessibleDescription(/Available 4/);
+
+		reserved = 4;
+		await fireEvent.click(button);
+		expect(onPick).not.toHaveBeenCalled();
+		expect(button).toBeDisabled();
+		expect(button).toHaveAccessibleDescription(/Available 0.*Out of stock/);
+		expect(screen.getByRole('status')).toHaveTextContent(/Recommended.*S-2/);
+
+		reserved = 1;
+		await rerender({ stock: [serial, retained] });
+		expect(button).toBeEnabled();
+		expect(button).toHaveAccessibleDescription(/Available 3/);
+		await fireEvent.click(button);
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(retained);
+		expect(button).toHaveAttribute('aria-pressed', 'true');
 	});
 
 	it('replaces revoked stock with opaque tombstones and never restores the old pick', async () => {
@@ -227,12 +317,36 @@ describe('LotExpirySelector', () => {
 		expect(onPick).toHaveBeenCalledTimes(1);
 	});
 
+	it('breaks FEFO ties by tracking type and never substitutes the next pick on a stale click', async () => {
+		const onPick = vi.fn();
+		const tied = { ...serial, number: lot.number, expiresOn: lot.expiresOn };
+		const next = { ...lot, number: 'A', expiresOn: serial.expiresOn };
+		render(LotExpirySelector, { ...access, stock: [next, tied, lot], onPick });
+		const [first, second, third] = screen.getAllByRole('button');
+		expect(first).toHaveAccessibleName('Select Lot L-1');
+		expect(second).toHaveAccessibleName('Select Serial number L-1');
+		expect(second).toBeEnabled();
+		expect(third).toHaveAccessibleName('Select Lot A');
+		expect(screen.getByRole('status')).toHaveTextContent(/Recommended.*Lot L-1/);
+
+		vi.setSystemTime(Date.parse('2028-03-01T00:00:00Z'));
+		await fireEvent.click(second);
+		expect(onPick).not.toHaveBeenCalled();
+		expect(first).toBeDisabled();
+		expect(second).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent(/Recommended.*Lot A/);
+		expect(third).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(third);
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(next);
+	});
+
 	it('rechecks expiry on click even when the midnight timer has not fired', async () => {
 		const onPick = vi.fn();
 		render(LotExpirySelector, { ...access, stock: [lot], onPick });
 		const button = screen.getByRole('button');
 		expect(button).toBeEnabled();
-		vi.setSystemTime(new Date('2028-03-01T00:00:00Z'));
+		vi.setSystemTime(Date.parse('2028-03-01T00:00:00Z'));
 		await fireEvent.click(button);
 		expect(onPick).not.toHaveBeenCalled();
 		expect(button).toBeDisabled();

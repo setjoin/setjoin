@@ -196,7 +196,11 @@ impl RiskSignInStepUpGuard {
     }
 
     fn check(&mut self, actor: Actor, live: Live<'_>, now: i64) -> Result<(), Denial> {
-        self.observe(live.binding, live.status)?;
+        let active = match self.observe(live.binding, live.status) {
+            Ok(()) => true,
+            Err(Denial::Forbidden) => false,
+            Err(reason) => return Err(reason),
+        };
         actor.require_direct_user(live.binding)?;
         let score = RiskTier::from_score(live.score);
         let minimum = live
@@ -208,6 +212,7 @@ impl RiskSignInStepUpGuard {
         // broken clock or missing second source cannot cancel that evidence.
         let floor = match (score, minimum) {
             (Ok(RiskTier::Critical), _) | (_, Some(RiskTier::Critical)) => RiskTier::Critical,
+            _ if !active => return Err(Denial::Forbidden),
             (score, minimum) => {
                 if !(0..=MAX_UNIX_SECONDS).contains(&now) || now < self.last_now {
                     return Err(Denial::InvalidClock);
@@ -454,6 +459,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn temporary_ineligibility_cannot_mask_critical_risk() {
+        let key = binding();
+        for (score, minimum) in [(100.0, RiskTier::Low), (0.0, RiskTier::Critical)] {
+            let mut guard = guard();
+            let event = Live {
+                status: Ineligible,
+                policy: Some(policy(minimum)),
+                ..live(&key, score, Mfa::Passkey)
+            };
+            assert_eq!(guard.check(direct(), event, 1), Err(RevokeSession));
+            assert_eq!(
+                guard.check(direct(), live(&key, 0.0, Mfa::Passkey), 2),
+                Err(RevokeSession)
+            );
+        }
+
+        let mut guard = guard();
+        let transient = Live {
+            status: Ineligible,
+            ..live(&key, 80.0, Mfa::Passkey)
+        };
+        assert_eq!(guard.check(direct(), transient, 1), Err(Forbidden));
+        assert_eq!(guard.check(direct(), live(&key, 0.0, Mfa::None), 2), Ok(()));
     }
 
     #[test]

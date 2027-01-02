@@ -1,0 +1,487 @@
+BEGIN;
+SELECT plan(78);
+
+SELECT 'public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])'::regprocedure::oid AS fn \gset
+SELECT ok(prosecdef AND proowner = 'setjoin_worker'::regrole AND cardinality(proconfig)=2
+          AND 'search_path=pg_catalog, public, pg_temp' = ANY(proconfig)
+          AND EXISTS (SELECT FROM unnest(proconfig) cfg WHERE lower(cfg)='timezone=utc'),
+          'worker definer pins the lookup path and UTC') FROM pg_proc WHERE oid=:fn;
+SELECT ok(has_function_privilege('setjoin_app',:fn::oid,'EXECUTE')
+          AND has_function_privilege('setjoin_worker',:fn::oid,'EXECUTE')
+          AND NOT has_function_privilege('public',:fn::oid,'EXECUTE')
+          AND NOT has_table_privilege('setjoin_app','public.message_retention_tags','INSERT,UPDATE,DELETE'),
+          'only the scoped entry exposes retention-aware COPY to the app');
+
+SELECT mk_account('copy-owner') AS mb, mk_account('copy-peer') AS peer \gset
+SELECT user_id AS actor, domain_id AS tenant FROM account_scope(:mb) \gset
+SELECT user_id AS delegate_id FROM account_scope(:peer) \gset
+SELECT get_tag_id('Inbox',:mb) AS src, get_tag_id('Sent',:mb) AS dst,
+       get_tag_id('Inbox',:peer) AS foreign_tag \gset
+SELECT '2021-01-15 10:00:00.123456+00'::timestamptz AS stamp, encode(sha256('copy-part'),'hex') AS sha \gset
+INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type) VALUES (:'sha',:'sha',9,'text/plain');
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,from_addr,sender_addr,
+    to_addrs,subject,body_text,body_html,crypto_type,smime_status,raw_ref,size_bytes,has_attachments,
+    is_read,is_flagged,is_answered,is_draft,categories,scheduled_at,submission_handed_off,
+    reply_parent_id,reply_parent_received_at,flag_reminder_at,imap_internal_date,imap_internal_zone)
+VALUES (:mb,:src,81,:'stamp','<copy@example.test>','copy-thread','from@example.test','sender@example.test',
+    '["to@example.test"]','subject','body','<p>body</p>','smime-signed','valid','copy-raw',40,true,
+    true,true,true,true,ARRAY['blue'],now()+interval '1 day',true,123,:'stamp',now(),timestamp '9999-12-31 23:59:59','-2359')
+RETURNING id AS first_id \gset
+INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_id,content_type,disposition,size_bytes)
+VALUES (:first_id,:'stamp',:'sha','part.txt','part-1','text/plain','inline',9)
+RETURNING id AS part_id \gset
+-- Initially incomplete to force a failure on the second ordinal.
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,from_addr,raw_ref,size_bytes,has_attachments)
+VALUES (:mb,:src,82,:'stamp','<second@example.test>','other-thread','from@example.test','other-raw',20,true)
+RETURNING id AS second_id \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+VALUES (:first_id,:'stamp',:src,true,11),(:second_id,:'stamp',:src,true,12);
+UPDATE mailboxes SET used_bytes=60 WHERE id=:mb
+RETURNING jmap_email_state AS base_email, jmap_tag_state AS base_tag \gset
+SELECT imap_uid_next AS base_uid, imap_uid_validity AS validity FROM tags WHERE id=:dst \gset
+SELECT format($$SELECT * FROM public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],
+    ARRAY[%L]::timestamptz[],ARRAY[11]::bigint[])$$,:mb,:src,:dst,:first_id,:'stamp') AS copy_one,
+    format($$SELECT * FROM public.imap_batch_copy(%s,%s,%s,ARRAY[%s,%s]::bigint[],
+    ARRAY[%L,%L]::timestamptz[],ARRAY[11,12]::bigint[])$$,
+    :mb,:src,:dst,:first_id,:second_id,:'stamp',:'stamp') AS copy_two \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id','',true), set_config('app.current_mailbox_id',:mb::text,true),
+       set_config('app.current_tenant_id',:tenant::text,true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','missing actor denied');
+SELECT set_config('app.current_user_id',:actor::text,true),set_config('app.current_tenant_id','',true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','missing tenant denied for the owner');
+SELECT set_config('app.current_tenant_id','0',true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','nonpositive tenant denied');
+SELECT set_config('app.current_tenant_id',(:tenant+1)::text,true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','foreign tenant denied');
+SELECT set_config('app.current_tenant_id',:tenant::text,true),set_config('app.current_mailbox_id','',true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','missing selected mailbox denied');
+SELECT set_config('app.current_mailbox_id',:peer::text,true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','foreign selected mailbox denied');
+SELECT set_config('app.current_mailbox_id',:mb::text,true),set_config('app.current_user_id',:delegate_id::text,true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','unrelated actor denied under the app role');
+RESET ROLE;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:mb,:delegate_id,'read',:actor);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','read access cannot copy');
+RESET ROLE;
+DELETE FROM mailbox_delegates WHERE mailbox_id=:mb AND user_id=:delegate_id;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:mb,:delegate_id,'send_as',:actor);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','send access cannot copy');
+RESET ROLE;
+SELECT set_config('app.current_user_id',:actor::text,true);
+UPDATE users SET enabled=false WHERE id=:actor;
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','disabled owner denied');
+UPDATE users SET enabled=true WHERE id=:actor;
+UPDATE mailboxes SET enabled=false WHERE id=:mb;
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','disabled mailbox denied');
+UPDATE mailboxes SET enabled=true WHERE id=:mb;
+
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM public.imap_batch_copy(:mb,:src,:dst,'{}','{}','{}')),
+          0::bigint,'empty selection returns no mapping');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,'{1}','{}','{1}')$$,:mb,:src,:dst),
+    'BZ285','IMAP COPY requires aligned arrays','unequal arrays rejected');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,NULL,'{}','{}')$$,:mb,:src,:dst),
+    'BZ285','IMAP COPY requires aligned arrays','missing input is not an empty selection');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,'{1,1}',ARRAY[%L,%L]::timestamptz[],'{1,2}')$$,
+    :mb,:src,:dst,:'stamp',:'stamp'),'BZ040','Invalid IMAP COPY selection','duplicate locator rejected');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,'{1}',ARRAY[%L]::timestamptz[],'{0}')$$,
+    :mb,:src,:dst,:'stamp'),'BZ040','Invalid IMAP COPY selection','invalid UID rejected');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],ARRAY[%L]::timestamptz[],'{11}')$$,
+    :mb,:src,:foreign_tag,:first_id,:'stamp'),'BZ268','IMAP tag not found','foreign destination rejected');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],ARRAY[%L]::timestamptz[],'{11}')$$,
+    :mb,:foreign_tag,:dst,:first_id,:'stamp'),'BZ021','IMAP COPY membership unavailable','foreign source rejected');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],ARRAY[%L]::timestamptz[],'{81}')$$,
+    :mb,:src,:dst,:first_id,:'stamp'),'BZ021','Stale IMAP COPY source UID','ready source rejects legacy UID');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],ARRAY[%L]::timestamptz[],'{11}')$$,
+    :mb,:src,:dst,:first_id,:'stamp'::timestamptz+interval '1 microsecond'),
+    'BZ021','IMAP COPY source unavailable','message ID alone cannot match a stale partition locator');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,
+    array_fill(1::bigint,ARRAY[4097]),array_fill(now(),ARRAY[4097]),array_fill(1::bigint,ARRAY[4097]))$$,
+    :mb,:src,:dst),'BZ040','IMAP COPY batch too large','oversized input rejected before publication locks');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,'{1,2}',ARRAY[%L,%L]::timestamptz[],'{1,1}')$$,
+    :mb,:src,:dst,:'stamp',:'stamp'),'BZ040','Invalid IMAP COPY selection','duplicate source UID rejected');
+SELECT throws_ok(format($$SELECT public.imap_batch_copy(%s,%s,%s,'{1}',ARRAY[%L]::timestamptz[],'{4294967296}')$$,
+    :mb,:src,:dst,:'stamp'),'BZ040','Invalid IMAP COPY selection','UID above the wire maximum rejected');
+RESET ROLE;
+UPDATE messages SET is_deleted=true,deleted_at=now() WHERE mailbox_id=:mb AND id=:first_id;
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY source unavailable','deleted source rejected');
+UPDATE messages SET is_deleted=false,deleted_at=NULL WHERE mailbox_id=:mb AND id=:first_id;
+
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','missing attachment aborts both copies');
+INSERT INTO blob_gc_state(blob_sha256,gc_state,reclaim_eligible_at,purging_at)
+VALUES (:'sha','purging',now(),now());
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','purging content cannot be republished');
+UPDATE messages SET raw_ref='inbound/'||:'sha' WHERE mailbox_id=:mb AND id=:first_id;
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','an inbound key cannot excuse a missing detached blob');
+UPDATE messages SET raw_ref='blobs/'||:'sha' WHERE mailbox_id=:mb AND id=:first_id;
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','a submission key cannot excuse a purging detached blob');
+DELETE FROM blob_gc_state WHERE blob_sha256=:'sha';
+UPDATE message_attachments a SET size_bytes=10 FROM messages m
+ WHERE m.mailbox_id=:mb AND m.id=:first_id AND m.received_at=:'stamp'
+   AND (a.message_id,a.received_at)=(m.id,m.received_at) AND a.id=:part_id;
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','a submission key cannot excuse a detached size mismatch');
+UPDATE message_attachments a SET size_bytes=9 FROM messages m
+ WHERE m.mailbox_id=:mb AND m.id=:first_id AND m.received_at=:'stamp'
+   AND (a.message_id,a.received_at)=(m.id,m.received_at) AND a.id=:part_id;
+UPDATE messages SET raw_ref='copy-raw' WHERE mailbox_id=:mb AND id=:first_id;
+
+-- Even with no room for a copy, the invalid second ordinal must be detected
+-- before the first charge. A bare object hash is not an SMTP wire key.
+UPDATE mailboxes SET quota_bytes=60 WHERE id=:mb;
+UPDATE messages SET raw_ref='inbound/'||:'sha'||'/extra' WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','a malformed inbound key cannot stand in for detached parts');
+UPDATE messages SET raw_ref=:'sha' WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','a bare digest cannot stand in for detached parts');
+UPDATE messages SET raw_ref='blobs/'||repeat('A',64) WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','submission digest must be lowercase');
+UPDATE messages SET raw_ref='blobs/'||left(:'sha',63) WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','truncated submission digest rejected');
+UPDATE messages SET raw_ref='blobs/'||:'sha'||'/extra' WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','submission key cannot contain an extra path');
+UPDATE messages SET raw_ref='blobs/'||:'sha',size_bytes=0 WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ021','IMAP COPY attachment unavailable','empty submission cannot contain attachment bytes');
+UPDATE messages SET raw_ref='other-raw',size_bytes=20,has_attachments=false WHERE mailbox_id=:mb AND id=:second_id;
+UPDATE mailboxes SET quota_bytes=119 WHERE id=:mb;
+
+-- A valid preflight cannot replace checking what the INSERT published.
+CREATE FUNCTION pg_temp.skip_copy_part() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER skip_copy_part BEFORE INSERT ON public.message_attachments
+FOR EACH ROW WHEN (NEW.blob_sha256=:'sha' AND NEW.message_id<>:first_id)
+EXECUTE FUNCTION pg_temp.skip_copy_part();
+SELECT throws_ok(:'copy_one','BZ021','IMAP COPY attachment unavailable','a suppressed detached insert aborts the copy');
+DROP TRIGGER skip_copy_part ON public.message_attachments;
+
+UPDATE tags SET imap_uid_next=4294967294 WHERE mailbox_id=:mb AND id=:dst;
+SELECT throws_ok(:'copy_two','BZ040','IMAP COPY UID exhausted','the batch must leave a representable UIDNEXT');
+UPDATE tags SET imap_uid_next=4294967295 WHERE mailbox_id=:mb AND id=:dst;
+SELECT throws_ok(:'copy_one','BZ040','IMAP COPY UID exhausted','even a single copy cannot exhaust UIDNEXT');
+SELECT ok((SELECT imap_uid_next=4294967295 AND total_count=0 FROM tags WHERE mailbox_id=:mb AND id=:dst)
+          AND NOT EXISTS (SELECT 1 FROM imap_membership_uid_ledger WHERE tag_id=:dst),
+          'exhaustion never advances the destination or consumes a UID');
+UPDATE tags SET imap_uid_next=:base_uid WHERE mailbox_id=:mb AND id=:dst;
+SELECT throws_ok(:'copy_two','BZ001','IMAP COPY exceeds mailbox quota','aggregate charge exceeds capacity');
+UPDATE mailboxes SET quota_bytes=9223372036854775807 WHERE id=:mb;
+UPDATE messages SET size_bytes=9223372036854775807 WHERE mailbox_id=:mb AND id=:second_id;
+SELECT throws_ok(:'copy_two','BZ001','IMAP COPY exceeds mailbox quota','oversized sum fails without bigint overflow');
+UPDATE messages SET size_bytes=20 WHERE mailbox_id=:mb AND id=:second_id;
+INSERT INTO admin_role_groups(name,permissions) VALUES ('IMAP COPY quota fixture',ARRAY['domains.write'])
+RETURNING id AS quota_group \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:actor,:quota_group,:delegate_id);
+SELECT mailbox_quota_apply(:mb,'tenant',70,100,120);
+SELECT throws_ok(:'copy_two','BZ001','ProhibitSendReceive','effective Exchange quota rejects equality');
+SELECT mailbox_quota_apply(:mb,'tenant',1000,2000,3000);
+-- Interrupt the last write, after both created rows and intent publications.
+-- Scope the fault to the fixture mailbox and this single operation.
+SELECT count(*) AS initial_pushes FROM notify_intents WHERE channel='tag:'||:mb \gset
+CREATE FUNCTION pg_temp.reject_copy_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'IMAP COPY audit fixture fault' USING ERRCODE='40001';
+END;
+$$;
+CREATE TRIGGER reject_copy_audit BEFORE INSERT ON public.mailbox_audit_log
+FOR EACH ROW WHEN (NEW.mailbox_id=:mb AND NEW.action='imap_copy')
+EXECUTE FUNCTION pg_temp.reject_copy_audit();
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'copy_two','40001','IMAP COPY audit fixture fault','a late audit failure aborts the entire copy');
+RESET ROLE;
+DROP TRIGGER reject_copy_audit ON public.mailbox_audit_log;
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='tag:'||:mb),
+          :initial_pushes::bigint,'late failure rolls back every destination notification');
+SELECT ok((SELECT used_bytes=60 AND jmap_email_state=:base_email AND jmap_tag_state=:base_tag FROM mailboxes WHERE id=:mb)
+    AND (SELECT imap_uid_next=:base_uid AND total_count=0 FROM tags WHERE id=:dst)
+    AND (SELECT count(*)=2 FROM messages WHERE mailbox_id=:mb)
+    AND NOT EXISTS (SELECT 1 FROM imap_membership_uid_ledger WHERE tag_id=:dst)
+    AND NOT EXISTS (SELECT 1 FROM jmap_changes_journal WHERE mailbox_id=:mb AND datatype='email')
+    AND NOT EXISTS (SELECT 1 FROM mailbox_audit_log WHERE action='imap_copy' AND mailbox_id=:mb),
+    'failures and empty selection leave no partial data, UID, state, charge or audit');
+
+CREATE TEMP TABLE copied AS SELECT * FROM public.imap_batch_copy(:mb,:src,:dst,'{}','{}','{}') WITH NO DATA;
+GRANT INSERT ON copied TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+INSERT INTO copied SELECT * FROM public.imap_batch_copy(:mb,:src,:dst,
+    ARRAY[:first_id,:second_id]::bigint[],ARRAY[:'stamp',:'stamp']::timestamptz[],ARRAY[11,12]::bigint[]);
+RESET ROLE;
+SELECT destination_id AS new_id FROM copied WHERE ordinal=1 \gset
+SELECT is((SELECT count(*) FROM copied WHERE source_id<>destination_id AND source_received_at=destination_received_at
+           AND destination_uidvalidity=:validity AND destination_uid=:base_uid+ordinal-1),2::bigint,
+          'location COPY returns fresh identities with original receipt and actual UIDVALIDITY');
+-- #2125 and RFC 9051 section 2.3.3. The caller's date survives COPY but
+-- cannot move the attachment or extend the receipt-based retention period.
+SELECT is((SELECT count(*) FROM copied c
+           JOIN messages m ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+           JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+           WHERE m.mailbox_id=:mb AND m.folder_id=:dst AND m.received_at=:'stamp'
+             AND r.expires_at=:'stamp'::timestamptz + interval '720 hours'
+             AND ((c.source_id=:first_id AND m.imap_internal_date=timestamp '9999-12-31 23:59:59'
+                   AND m.imap_internal_zone='-2359')
+               OR (c.source_id=:second_id AND m.imap_internal_date IS NULL AND m.imap_internal_zone IS NULL))),
+          2::bigint,'dated and legacy copies keep their own dates and expire 30 days after receipt');
+SELECT ok((SELECT m.folder_id=:src AND mt.imap_uid=11 AND mt.is_primary AND m.imap_uid=81
+           FROM messages m JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+           WHERE m.mailbox_id=:mb AND m.id=:first_id AND mt.tag_id=:src),
+          'original exclusive location, primary membership and UIDs survive');
+SELECT ok((SELECT folder_id=:dst AND message_id='<copy@example.test>' AND thread_id='copy-thread'
+           AND sender_addr='sender@example.test' AND to_addrs='["to@example.test"]'::jsonb
+           AND body_text='body' AND body_html='<p>body</p>' AND raw_ref='copy-raw'
+           AND crypto_type='smime-signed' AND smime_status='valid' AND has_attachments
+           AND is_read AND is_flagged AND is_answered AND is_draft AND categories=ARRAY['blue']
+           AND NOT is_deleted AND deleted_at IS NULL AND scheduled_at IS NULL AND flag_reminder_at IS NULL
+           AND submission_handed_off IS FALSE AND reply_parent_id IS NULL AND reply_parent_received_at IS NULL
+           FROM messages WHERE mailbox_id=:mb AND id=:new_id),
+          'content, sender, encryption and initial flags survive without submission or reply authority');
+SELECT ok((SELECT id<>:part_id AND blob_sha256=:'sha' AND filename='part.txt' AND content_id='part-1'
+           AND disposition='inline' AND content_type='text/plain' AND size_bytes=9
+           FROM message_attachments WHERE message_id=:new_id AND received_at=:'stamp'),
+          'independent attachment metadata shares the immutable blob');
+SELECT ok((SELECT used_bytes=120 AND jmap_email_state=:base_email+2 AND jmap_tag_state=:base_tag+2
+           FROM mailboxes WHERE id=:mb), 'charge and email/tag state account for both copies');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='tag:'||:mb
+             AND payload::jsonb->>'event'='state_change' AND (payload::jsonb->>'tag_id')::bigint=:dst
+             AND (payload::jsonb->>'state')::bigint IN (:base_email+1,:base_email+2)),
+          2::bigint,'each committed destination create publishes its tag and state');
+SELECT is((SELECT count(*) FROM copied c JOIN jmap_changes_journal j ON j.entity_id=c.destination_id
+    JOIN messages m ON m.id=c.destination_id AND m.mailbox_id=j.mailbox_id
+    JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+    WHERE j.mailbox_id=:mb AND j.datatype='email' AND j.op='created' AND j.collection_id=:dst
+      AND mt.tag_id=:dst AND mt.is_primary AND j.imap_uid=c.destination_uid
+      AND j.state_seq=:base_email+c.ordinal AND m.imap_modseq=j.state_seq+1 AND mt.imap_modseq=m.imap_modseq),
+    2::bigint,'ordered created changes stamp the destination MODSEQ');
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE actor_user_id=:actor AND action='imap_copy'
+           AND mailbox_id=:mb AND message_id IS NULL AND details = jsonb_build_object(
+               'source_tag_id',:src,'destination_tag_id',:dst,'count',2,'bytes',60)),1::bigint,
+          'one transactional mailbox audit for the batch');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='imap_copy' AND target_id=:mb),
+          0::bigint,'IMAP COPY is not an administrative action');
+UPDATE messages SET is_read=false WHERE mailbox_id=:mb AND id=:new_id;
+UPDATE messages SET is_flagged=false WHERE mailbox_id=:mb AND id=:first_id;
+SELECT ok((SELECT is_read FROM messages WHERE mailbox_id=:mb AND id=:first_id)
+          AND (SELECT is_flagged FROM messages WHERE mailbox_id=:mb AND id=:new_id),
+          'flag changes in either direction are independent');
+
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:mb,:delegate_id,'full_access',:actor);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:delegate_id::text,true), set_config('app.current_tenant_id','',true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','full access requires an explicit authenticated tenant');
+SELECT set_config('app.current_tenant_id',(:tenant+1)::text,true);
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','full access cannot cross the authenticated tenant');
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+SELECT destination_id AS repeat_id, destination_uid AS repeat_uid FROM public.imap_batch_copy(:mb,:src,:dst,
+    ARRAY[:first_id]::bigint[],ARRAY[:'stamp']::timestamptz[],ARRAY[11]::bigint[]) \gset
+RESET ROLE;
+SELECT ok(:repeat_id<>:new_id AND :repeat_uid=:base_uid+2 AND EXISTS (
+    SELECT 1 FROM mailbox_audit_log WHERE actor_user_id=:delegate_id AND mailbox_id=:mb AND action='imap_copy'),
+    'full-access delegate can repeat COPY with a fresh message and UID');
+DELETE FROM mailbox_delegates WHERE mailbox_id=:mb AND user_id=:delegate_id AND permission='full_access';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'copy_one','42501','IMAP COPY access denied','revoked full access cannot be replayed');
+RESET ROLE;
+SELECT set_config('app.current_user_id',:actor::text,true);
+SET LOCAL ROLE setjoin_worker;
+SELECT destination_id AS same_id, destination_uid AS same_uid FROM public.imap_batch_copy(:mb,:src,:src,
+    ARRAY[:first_id]::bigint[],ARRAY[:'stamp']::timestamptz[],ARRAY[11]::bigint[]) \gset
+RESET ROLE;
+SELECT ok(:same_id<>:first_id AND :same_uid=13 AND (SELECT total_count=3 FROM tags WHERE id=:src),
+          'same-folder COPY adds another primary membership');
+
+UPDATE messages SET is_deleted=true,deleted_at=now() WHERE mailbox_id=:mb AND id=:new_id;
+SELECT jmap_email_purge(:mb,ARRAY[:new_id]::bigint[],false);
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:new_id)
+          AND EXISTS (SELECT 1 FROM message_attachments WHERE message_id=:first_id AND id=:part_id),
+          'purging the copy leaves the source attachment intact');
+
+-- Historical held attachment construction goes through the V035 trigger.
+-- An expired explicit hold still overrides the default delete policy.
+INSERT INTO retention_policies(name,action) VALUES ('IMAP COPY item hold','hold') RETURNING id AS policy \gset
+INSERT INTO message_retention_tags(message_id,received_at,policy_id,expires_at)
+SELECT m.id,m.received_at,:policy,now()-interval '1 day' FROM messages m
+ WHERE m.mailbox_id=:mb AND m.id=:same_id AND m.received_at=:'stamp'
+ON CONFLICT (message_id,received_at) DO UPDATE
+ SET policy_id=excluded.policy_id,expires_at=excluded.expires_at
+ WHERE EXISTS (SELECT 1 FROM messages m WHERE m.mailbox_id=:mb
+   AND (m.id,m.received_at)=(message_retention_tags.message_id,message_retention_tags.received_at));
+SELECT ok((SELECT r.policy_id=:policy AND r.expires_at<now() AND NOT m.held
+           FROM messages m JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+           WHERE m.mailbox_id=:mb AND m.id=:same_id AND m.received_at=:'stamp')
+          AND (SELECT r.policy_id<>:policy AND p.action='delete' AND r.expires_at<now()
+               FROM messages m JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+               JOIN retention_policies p ON p.id=r.policy_id
+               WHERE m.mailbox_id=:mb AND m.id=:repeat_id AND m.received_at=:'stamp'),
+          'hold fixture replaces only its own default retention tag and leaves a delete-policy control');
+SET LOCAL ROLE setjoin_app;
+SELECT destination_id AS policy_only_id FROM public.imap_batch_copy(:mb,:src,:dst,
+    ARRAY[:same_id]::bigint[],ARRAY[:'stamp']::timestamptz[],ARRAY[:same_uid]::bigint[]) \gset
+RESET ROLE;
+SELECT ok((SELECT NOT m.held AND r.policy_id=:policy AND r.expires_at<now()
+           FROM messages m JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+           WHERE m.mailbox_id=:mb AND m.id=:policy_only_id)
+          AND EXISTS (SELECT 1 FROM recoverable_item_versions WHERE mailbox_id=:mb AND message_id=:policy_only_id
+                      AND received_at=:'stamp' AND attachment_blobs='[]'::jsonb),
+          'an expired hold policy alone protects historical attachment construction');
+SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s',:mb,:policy_only_id),
+                 'BZ015','Held mail cannot be purged','the copied hold survives without an item flag');
+UPDATE messages SET held=true WHERE mailbox_id=:mb AND id=:same_id;
+SET LOCAL ROLE setjoin_app;
+SELECT destination_id AS held_id FROM public.imap_batch_copy(:mb,:src,:dst,
+    ARRAY[:same_id]::bigint[],ARRAY[:'stamp']::timestamptz[],ARRAY[:same_uid]::bigint[]) \gset
+RESET ROLE;
+SELECT ok((SELECT m.held AND r.policy_id=:policy AND r.expires_at<now()
+           FROM messages m JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+           WHERE m.mailbox_id=:mb AND m.id=:held_id)
+          AND EXISTS (SELECT 1 FROM recoverable_item_versions WHERE mailbox_id=:mb AND message_id=:held_id
+                      AND received_at=:'stamp' AND attachment_blobs='[]'::jsonb),
+          'held copy preserves protection and records the historical attachment preimage');
+UPDATE message_attachments SET filename='changed.txt' WHERE message_id=:held_id AND received_at=:'stamp';
+SELECT ok(EXISTS (SELECT 1 FROM recoverable_item_versions WHERE mailbox_id=:mb AND message_id=:held_id
+                  AND attachment_blobs->0->>'sha256'=:'sha' AND attachment_blobs->0->>'filename'='part.txt')
+          AND (SELECT filename='part.txt' FROM message_attachments WHERE message_id=:same_id AND received_at=:'stamp'),
+          'editing a held copy records complete evidence and leaves the source unchanged');
+SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s',:mb,:held_id),
+                 'BZ015',NULL,'held copy cannot be physically purged');
+UPDATE messages SET is_deleted=true,deleted_at=now() WHERE mailbox_id=:mb AND id=:first_id;
+SELECT jmap_email_purge(:mb,ARRAY[:first_id]::bigint[],false);
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:first_id)
+          AND EXISTS (SELECT 1 FROM messages m JOIN message_attachments a
+                      ON (a.message_id,a.received_at)=(m.id,m.received_at)
+                      WHERE m.mailbox_id=:mb AND m.id=:repeat_id AND a.blob_sha256=:'sha')
+          AND NOT EXISTS (SELECT 1 FROM orphaned_message_blobs WHERE raw_ref='copy-raw'),
+          'source purge leaves the repeated copy and shared content live');
+
+-- Inbound SMTP stores the entire multipart object. The attachment lives
+-- inside those bytes, without a detached message_attachments row.
+SELECT E'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n--b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename="part.txt"\r\n\r\npart\r\n--b--\r\n' AS wire \gset
+SELECT 'inbound/'||encode(sha256(convert_to(:'wire','UTF8')),'hex') AS inbound_ref,
+       octet_length(:'wire'::text) AS wire_size \gset
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,from_addr,raw_ref,size_bytes,has_attachments)
+VALUES (:mb,:src,94,:'stamp','<inbound@example.test>','wire','from@example.test',:'inbound_ref',:wire_size,true)
+RETURNING id AS wire_id \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary)
+VALUES (:wire_id,:'stamp',:src,true) RETURNING imap_uid AS wire_uid \gset
+UPDATE mailboxes SET used_bytes=used_bytes+:wire_size WHERE id=:mb RETURNING used_bytes AS wire_base \gset
+UPDATE tags SET imap_uid_next=4294967294 WHERE mailbox_id=:mb AND id=:dst;
+SET LOCAL ROLE setjoin_app;
+SELECT destination_id AS wire_copy, destination_uid AS wire_copy_uid FROM public.imap_batch_copy(:mb,:src,:dst,
+    ARRAY[:wire_id]::bigint[],ARRAY[:'stamp']::timestamptz[],ARRAY[:wire_uid]::bigint[]) \gset
+RESET ROLE;
+SELECT ok(:wire_copy<>:wire_id AND
+          (SELECT count(*)=2 FROM messages m WHERE m.mailbox_id=:mb AND m.id IN (:wire_id,:wire_copy)
+              AND m.received_at=:'stamp' AND m.raw_ref=:'inbound_ref' AND m.has_attachments
+              AND m.size_bytes=:wire_size AND NOT EXISTS (SELECT 1 FROM message_attachments a
+                WHERE (a.message_id,a.received_at)=(m.id,m.received_at)))
+          AND (SELECT used_bytes=:wire_base+:wire_size FROM mailboxes WHERE id=:mb),
+          'complete inbound multipart MIME copies without detached rows and charges the exact wire size');
+SELECT ok(:wire_copy_uid=4294967294 AND (SELECT imap_uid_next=4294967295 FROM tags WHERE mailbox_id=:mb AND id=:dst),
+          'the last allocation that preserves a valid UIDNEXT succeeds');
+
+-- Two APPENDs carry the same literal. Only the new row has the IMAP
+-- projection. COPY must neither infer it from legacy bytes nor use it as the
+-- internal ID, and each ordinal must keep its own source's value.
+SELECT get_tag_id('Drafts',:mb) AS mid_src, get_tag_id('Trash',:mb) AS mid_dst,
+       E'From: author@example.test\r\nMessage-ID: <Case.42@Example.test>\r\n\r\nbody' AS mid_wire \gset
+SELECT format('append-%s-%s-',:mb,:mid_src) AS mid_prefix \gset
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,
+                     from_addr,raw_ref,size_bytes,body_text,imap_append_message_id,imap_internal_date,imap_internal_zone)
+VALUES (:mb,:mid_src,1,:'stamp','<append-1@setjoin.local>',:'mid_prefix'||'1','',
+        :'mid_prefix'||'1',octet_length(:'mid_wire'::text),:'mid_wire','<Case.42@Example.test>',
+        timestamp '2000-02-29 23:45:01','-0000')
+RETURNING id AS mid_current \gset
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,
+                     from_addr,raw_ref,size_bytes,body_text)
+VALUES (:mb,:mid_src,3,:'stamp','<append-3@setjoin.local>',:'mid_prefix'||'3','',
+        :'mid_prefix'||'3',octet_length(:'mid_wire'::text),:'mid_wire')
+RETURNING id AS mid_legacy \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+VALUES (:mid_current,:'stamp',:mid_src,true,2),(:mid_legacy,:'stamp',:mid_src,true,4);
+UPDATE mailboxes SET used_bytes=used_bytes+2*octet_length(:'mid_wire'::text) WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+INSERT INTO copied SELECT * FROM public.imap_batch_copy(:mb,:mid_src,:mid_dst,
+    ARRAY[:mid_current,:mid_legacy]::bigint[],ARRAY[:'stamp',:'stamp']::timestamptz[],ARRAY[2,4]::bigint[]);
+RESET ROLE;
+SELECT is((SELECT count(*) FROM copied c JOIN messages m
+             ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+            WHERE m.mailbox_id=:mb AND m.folder_id=:mid_dst AND m.body_text=:'mid_wire'
+              AND m.thread_id=m.raw_ref AND m.id<>c.source_id
+              AND ((c.ordinal=1 AND c.source_id=:mid_current AND m.raw_ref=:'mid_prefix'||'1'
+                    AND m.message_id='<append-1@setjoin.local>' AND m.imap_append_message_id='<Case.42@Example.test>'
+                    AND m.imap_internal_date=timestamp '2000-02-29 23:45:01' AND m.imap_internal_zone='-0000')
+                OR (c.ordinal=2 AND c.source_id=:mid_legacy AND m.raw_ref=:'mid_prefix'||'3'
+                    AND m.message_id='<append-3@setjoin.local>' AND m.imap_append_message_id IS NULL
+                    AND m.imap_internal_date IS NULL AND m.imap_internal_zone IS NULL))),
+          2::bigint,'COPY preserves each APPEND header, signed date, internal ID and legacy NULLs');
+
+-- RFC 3501 §6.4.7. Exercise the actual SMTP Sent writer and its local
+-- delivery. The two mailboxes share a MIME key, never a message identity.
+SELECT email AS sender, get_tag_id('Sent',:peer) AS sent_tag FROM mailboxes
+ WHERE id=:peer AND user_id=:delegate_id \gset
+SELECT email AS recipient FROM mailboxes WHERE id=:mb AND user_id=:actor \gset
+SELECT format(E'From: %s\r\nTo: %s\r\nMessage-ID: <submitted@mk.test>\r\nSubject: submitted\r\n%s',
+              :'sender',:'recipient',:'wire') AS sent_wire \gset
+SELECT 'blobs/'||encode(sha256(convert_to(:'sent_wire','UTF8')),'hex') AS sent_ref,
+       octet_length(:'sent_wire'::text) AS sent_size \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT set_config('app.current_user_id',:delegate_id::text,true),set_config('app.current_mailbox_id',:peer::text,true),
+       set_config('app.smtp_dlp_attachments','[{"filename":"part.txt","size_bytes":4}]',true);
+SELECT message_id AS sent_id FROM public.smtp_submission_send(
+    :delegate_id,:peer,:'sent_ref','<submitted@mk.test>',:'sender',
+    jsonb_build_array(jsonb_build_object('email',:'recipient')),'[]','[]','submitted',
+    NULL,NULL,'body',NULL,:sent_size,true,NULL,jsonb_build_array(:'recipient')) \gset
+RESET ROLE;
+SELECT m.received_at AS sent_stamp, mt.imap_uid AS sent_uid
+  FROM messages m JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+ WHERE m.mailbox_id=:peer AND m.id=:sent_id AND mt.tag_id=:sent_tag AND mt.is_primary \gset
+SELECT ok((SELECT count(*)=2 AND count(DISTINCT m.mailbox_id)=2 FROM messages m
+           WHERE m.mailbox_id IN (:mb,:peer) AND m.raw_ref=:'sent_ref' AND m.size_bytes=:sent_size
+             AND m.has_attachments AND NOT EXISTS (SELECT FROM message_attachments a
+               WHERE (a.message_id,a.received_at)=(m.id,m.received_at))),
+          'SMTP Sent and local delivery both carry an embedded attachment without detached rows');
+SELECT imap_uid_next AS sent_next FROM tags WHERE mailbox_id=:peer AND id=:foreign_tag \gset
+SELECT used_bytes AS sent_base FROM mailboxes WHERE id=:peer \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:actor::text,true),set_config('app.current_mailbox_id',:mb::text,true);
+SELECT throws_ok(format($$SELECT * FROM public.imap_batch_copy(%s,%s,%s,ARRAY[%s]::bigint[],
+    ARRAY[%L]::timestamptz[],ARRAY[%s]::bigint[])$$,:mb,:src,:mid_dst,:sent_id,:'sent_stamp',:sent_uid),
+    'BZ021','IMAP COPY source unavailable','a recipient sharing the wire key cannot copy the sender row');
+SELECT set_config('app.current_user_id',:delegate_id::text,true),set_config('app.current_mailbox_id',:peer::text,true);
+INSERT INTO copied SELECT * FROM public.imap_batch_copy(:peer,:sent_tag,:foreign_tag,
+    ARRAY[:sent_id]::bigint[],ARRAY[:'sent_stamp']::timestamptz[],ARRAY[:sent_uid]::bigint[]);
+INSERT INTO copied SELECT * FROM public.imap_batch_copy(:peer,:sent_tag,:foreign_tag,
+    ARRAY[:sent_id]::bigint[],ARRAY[:'sent_stamp']::timestamptz[],ARRAY[:sent_uid]::bigint[]);
+RESET ROLE;
+SELECT ok((SELECT count(DISTINCT m.id)=2 AND min(c.destination_uid)=:sent_next
+                  AND max(c.destination_uid)=:sent_next+1
+             FROM copied c JOIN messages m ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+            WHERE m.mailbox_id=:peer AND m.folder_id=:foreign_tag AND c.source_id=:sent_id
+              AND m.id<>:sent_id AND m.received_at=:'sent_stamp' AND m.raw_ref=:'sent_ref'
+              AND m.size_bytes=:sent_size AND m.has_attachments AND m.is_read
+              AND NOT EXISTS (SELECT FROM message_attachments a
+                WHERE (a.message_id,a.received_at)=(m.id,m.received_at)))
+          AND (SELECT used_bytes=:sent_base+2*:sent_size FROM mailboxes WHERE id=:peer),
+          'repeated Sent COPY retains the original object, charges twice and allocates fresh IDs and UIDs');
+
+-- Shared mailboxes have a live lifecycle row but no owner user ID.
+SELECT mk_shared_mailbox('copy-shared') AS shared_mb \gset
+SELECT get_tag_id('Inbox',:shared_mb) AS shared_src, get_tag_id('Sent',:shared_mb) AS shared_dst \gset
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:shared_mb,:delegate_id,'full_access',:actor);
+INSERT INTO messages(mailbox_id,folder_id,imap_uid,received_at,message_id,thread_id,from_addr,raw_ref,size_bytes)
+VALUES (:shared_mb,:shared_src,1,:'stamp','<shared@example.test>','thread','from@example.test','shared-raw',20)
+RETURNING id AS shared_id \gset
+INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+VALUES (:shared_id,:'stamp',:shared_src,true,1);
+SELECT set_config('app.current_mailbox_id',:shared_mb::text,true),set_config('app.current_user_id',:delegate_id::text,true);
+SELECT set_config('app.current_tenant_id',:tenant::text,true);
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM public.imap_batch_copy(:shared_mb,:shared_src,:shared_dst,
+    ARRAY[:shared_id]::bigint[],ARRAY[:'stamp']::timestamptz[],ARRAY[1]::bigint[])),
+    1::bigint,'active shared binding and full access allow COPY without a personal owner');
+
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

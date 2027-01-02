@@ -68,6 +68,64 @@ describe('Note editor', () => {
 		expectPageRights(role);
 	});
 
+	it('keeps an invalid Quick Note draft and counts nonempty lines before case deduplication', async () => {
+		const { store, api } = fixture('owner');
+		store.newQuick();
+		const create = vi.spyOn(api, 'createQuick').mockResolvedValue({ outcome: 'created' });
+		render(NotePageEditor, { store });
+		const categories = screen.getByLabelText('Categories (one per line)');
+		const twenty = Array.from({ length: 20 }, (_, index) => 'Group ' + index);
+		const invalid = [...twenty, '  GROUP\t0  '].join('\n');
+		await fireEvent.input(screen.getByLabelText('Page text'), { target: { value: 'Draft text' } });
+		await fireEvent.input(categories, { target: { value: invalid } });
+		expect(categories).toHaveAttribute('aria-invalid', 'true');
+		expect(categories).toHaveAccessibleDescription(/up to 20 categories/);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.write).not.toHaveBeenCalled();
+		expect(store.dirty).toBe(true);
+		expect(categories).toHaveValue(invalid);
+		expect(screen.getByLabelText('Page text')).toHaveValue('Draft text');
+
+		await fireEvent.input(categories, { target: { value: ['\t ', ...twenty, '\f\v', ''].join('\n') } });
+		expect(categories).not.toHaveAttribute('aria-invalid');
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		await click('Save');
+		expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			categories: twenty, content: plainDocument('Draft text'),
+		}));
+	});
+
+	it('checks Quick Note revisions in NFC code points and collapses only ASCII whitespace', async () => {
+		const { store, api } = fixture('owner');
+		store.page = {
+			...store.page!, isShared: false, containerKind: 'quick_notes',
+			createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z',
+		};
+		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
+		render(NotePageEditor, { store });
+		const categories = screen.getByLabelText('Categories (one per line)');
+		const boundary = '😀'.repeat(63) + 'e\u0301';
+		await fireEvent.input(categories, { target: { value: boundary + '\u00a0' } });
+		expect(categories).toHaveAccessibleDescription(/64 characters/);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.dirty).toBe(true);
+		expect(store.write).not.toHaveBeenCalled();
+		await fireEvent.input(categories, { target: { value: 'bad\0category' } });
+		expect(categories).toHaveAccessibleDescription(/invalid characters/);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+
+		const corrected = '\t' + boundary + ' \n  Board\t \v\fQ1  \n\u00a0Finance\u00a0';
+		await fireEvent.input(categories, { target: { value: corrected } });
+		expect(categories).not.toHaveAttribute('aria-describedby');
+		expect(categories).toHaveValue(corrected);
+		await click('Save');
+		expect(save).toHaveBeenCalledExactlyOnceWith('page', expect.objectContaining({
+			baseRevision: 2, categories: ['😀'.repeat(63) + 'é', 'Board Q1', '\u00a0Finance\u00a0'],
+		}));
+	});
+
 	it('saves a private page revision, reopens the hidden container by page ID and redacts the source', async () => {
 		const store = new NotesStore(() => true);
 		const page = {
@@ -156,6 +214,93 @@ describe('Note editor', () => {
 		expect(done).toBeDisabled();
 	});
 
+	it('clears dirty state when a plain-text edit is reverted in the link editor', async () => {
+		const { store } = fixture('editor');
+		render(NotePageEditor, { store });
+		await fireEvent.input(screen.getByLabelText('Page text'), { target: { value: 'Temporary' } });
+		await click('Edit links');
+		expect(store.dirty).toBe(true);
+		await fireEvent.input(screen.getByDisplayValue('Temporary'), { target: { value: 'Visible' } });
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.write).not.toHaveBeenCalled();
+		await fireEvent.input(screen.getByLabelText('Link URL'), { target: { value: 'https://example.test/' } });
+		expect(store.dirty).toBe(true);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+	});
+
+	it('restores an empty line after undoing plain text and a link across the editor switch', async () => {
+		const { store } = fixture('editor');
+		store.page = { ...store.page!, content: plainDocument('Keep\n') };
+		render(NotePageEditor, { store });
+		await fireEvent.input(screen.getByLabelText('Page text'), { target: { value: 'Keep\nTemporary' } });
+		await click('Edit links');
+		const link = screen.getAllByLabelText('Link URL')[1];
+		await fireEvent.input(link, { target: { value: 'https://example.test/' } });
+		await fireEvent.input(screen.getByDisplayValue('Temporary'), { target: { value: '' } });
+		expect(store.dirty).toBe(true);
+		expect(link).toHaveValue('https://example.test/');
+		await fireEvent.input(link, { target: { value: '' } });
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		await click('Save');
+		expect(store.write).not.toHaveBeenCalled();
+	});
+
+	it('restores sparse paragraphs and implicit task state after undoing rich edits', async () => {
+		const { store, api } = fixture('editor');
+		const content = { type: 'doc', content: [
+			{ type: 'paragraph', content: [] },
+			{ type: 'taskList', content: [{ type: 'taskItem', content: [{ type: 'paragraph' }] }] }
+		] };
+		store.page = { ...store.page!, content };
+		const save = vi.spyOn(api, 'save').mockResolvedValue({ outcome: 'saved' });
+		render(NotePageEditor, { store });
+		const body = screen.getAllByLabelText('Page text')[0];
+		const link = screen.getAllByLabelText('Link URL')[0];
+		await fireEvent.input(body, { target: { value: 'Draft' } });
+		await fireEvent.input(link, { target: { value: 'https://example.test/' } });
+		await fireEvent.input(body, { target: { value: '' } });
+		expect(store.dirty).toBe(true);
+		expect(link).toHaveValue('https://example.test/');
+		await fireEvent.input(link, { target: { value: '' } });
+		expect(store.dirty).toBe(false);
+
+		const task = screen.getByRole('checkbox', { name: 'Completed' });
+		await fireEvent.click(task);
+		expect(store.dirty).toBe(true);
+		await fireEvent.click(task);
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		const taskBody = screen.getAllByLabelText('Page text')[1];
+		await fireEvent.input(taskBody, { target: { value: 'Temporary' } });
+		await fireEvent.input(taskBody, { target: { value: '' } });
+		expect(store.dirty).toBe(false);
+		await fireEvent.input(taskBody, { target: { value: 'Keep' } });
+		await click('Save');
+		expect(save).toHaveBeenCalledWith('page', expect.objectContaining({ content: { type: 'doc', content: [
+			{ type: 'paragraph', content: [] },
+			{ type: 'taskList', content: [{ type: 'taskItem', content: plainDocument('Keep').content }] }
+		] } }));
+	});
+
+	it('restores the original mark order when a removed link is reentered', async () => {
+		const { store } = fixture('editor');
+		const href = 'https://example.test/';
+		const marks = [{ type: 'link', attrs: { href } }, { type: 'bold' }];
+		store.page = { ...store.page!, content: { type: 'doc', content: [
+			{ type: 'paragraph', content: [{ type: 'text', text: 'Guide', marks }] }
+		] } };
+		render(NotePageEditor, { store });
+		const link = screen.getByLabelText('Link URL');
+		await fireEvent.input(link, { target: { value: '' } });
+		expect(store.dirty).toBe(true);
+		await fireEvent.input(link, { target: { value: href } });
+		expect(store.dirty).toBe(false);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+	});
+
 	it.each(['\u0001', '\u007f', '\u0080'])('blocks a link containing control character %j', async control => {
 		const { store } = fixture('editor');
 		render(NotePageEditor, { store });
@@ -166,6 +311,30 @@ describe('Note editor', () => {
 		expect(store.dirty).toBe(true);
 		expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
 	});
+
+	it.each([['bulletList', 'listItem'], ['taskList', 'taskItem']])(
+		'keeps adjacent marked runs on one line for each repeated %s row', (list, item) => {
+			const { store } = fixture('viewer');
+			const row = { type: item, content: [
+				{ type: 'paragraph', content: [] },
+				{ type: 'text', text: 'Tea    ', marks: [{ type: 'bold' }] },
+				{ type: 'text', text: '2', marks: [
+					{ type: 'italic' }, { type: 'link', attrs: { href: 'https://example.test/tea' } }
+				] },
+				{ type: 'paragraph', content: [{ type: 'text', text: 'Total' }] }
+			] };
+			const content = { type: 'doc', content: [{ type: list, content: [row, structuredClone(row)] }] };
+			const original = structuredClone(content);
+			store.page = { ...store.page!, content };
+			render(NotePageEditor, { store });
+
+			const links = screen.getAllByRole('link', { name: '2' });
+			expect(links.map(link => link.parentElement?.textContent?.trim())).toEqual(['Tea    2', 'Tea    2']);
+			expect(links[0].parentElement).not.toBe(links[1].parentElement);
+			expect(screen.getAllByText('Total')).toHaveLength(2);
+			expect(store.page?.content).toEqual(original);
+		}
+	);
 
 	it('renders and edits direct list and task text without wrapping or dropping marks', async () => {
 		const marks = [{ type: 'link', attrs: { href: 'https://example.test' } }];

@@ -52,9 +52,12 @@ function openPage(initial?: Version) {
 		userId: 7, tenantId: 4, versionId: 11, request,
 		authGeneration: get(authGeneration), discoveryRevision: get(discoveryRevision)
 	};
-	const data = (version?: Version) => ({ pdf: version && { ...scope, version } });
+	const data = (version?: Version, envelopeEvidence?: EnvelopeEvidence) => ({
+		pdf: version && { ...scope, version, envelopeEvidence }
+	});
 	const { rerender } = render(PdfSetPage, { data: data(initial) });
-	return { request, show: (version: Version) => rerender({ data: data(version) }) };
+	const show = (version: Version, evidence?: EnvelopeEvidence) => rerender({ data: data(version, evidence) });
+	return { request, show };
 }
 
 function button(name: string) {
@@ -185,7 +188,19 @@ describe('PdfSet Phase A decision flow (#1533)', () => {
 		expect(pdfAdmissionState(signed)).toMatchObject({
 			admission: 'ReadOnly', envelope: 'preserved', copyGatePassed: false
 		});
-		expect(screen.getByText(/Signature bytes preserved verbatim/)).toBeVisible();
+		function expectLockedCopy() {
+			expect(button('Export copy')).toBeDisabled();
+			expect(button('Save new copy')).toBeDisabled();
+			expect(button('Overwrite original')).toBeDisabled();
+			expect(button('Delete version')).toBeDisabled();
+		}
+		// ARCH-048 requires restoration of the exact signed PDF before claiming preservation.
+		function expectUnverified() {
+			expect(screen.getByText(/Outer envelope encryption and signature preservation are unverified/)).toBeVisible();
+			expect(screen.queryByText(/Signature bytes preserved verbatim/)).toBeNull();
+			expectLockedCopy();
+		}
+		expectUnverified();
 		const signedSha256 = 'c'.repeat(64);
 		const opened = {
 			result: 'unwrapped', truncated: false, signatureVerified: true,
@@ -196,31 +211,39 @@ describe('PdfSet Phase A decision flow (#1533)', () => {
 			props: { evidence: opened, onExport }
 		});
 		expect(screen.queryByRole('button', { name: 'Export signed PDF' })).toBeNull();
-		await envelope.rerender({
-			featureEnabled: true, evidence: { ...opened, result: 'encrypted_outer_intact' }
-		});
+		const intact = { ...opened, result: 'encrypted_outer_intact' } satisfies EnvelopeEvidence;
+		await show(signed, intact);
+		await envelope.rerender({ featureEnabled: true, evidence: intact });
+		expectUnverified();
 		const original = button('Export signed PDF');
 		expect(original).toBeDisabled();
+		await show(signed, opened);
 		await envelope.rerender({ evidence: opened });
+		expect(screen.getByText(/Signature bytes preserved verbatim/)).toBeVisible();
 		expect(original).toBeEnabled();
-		expect(button('Export copy')).toBeDisabled();
-		expect(button('Save new copy')).toBeDisabled();
-		expect(button('Overwrite original')).toBeDisabled();
+		expectLockedCopy();
 		await fireEvent.click(original);
 		expect(onExport).toHaveBeenCalledExactlyOnceWith(signedSha256);
 
-		await show({ ...signed, outerEnvelope: { encrypted: true, signatureBytesPreserved: false } });
-		expect(screen.queryByText(/Signature bytes preserved verbatim/)).toBeNull();
+		await show({ ...signed, outerEnvelope: { encrypted: true, signatureBytesPreserved: false } }, opened);
+		expectUnverified();
+		await show(signed, opened);
+		expect(screen.getByText(/Signature bytes preserved verbatim/)).toBeVisible();
+		expectLockedCopy();
 		for (const change of [
-			{ unwrappedSha256: copySha256 }, { unwrappedByteLength: 2047 }, { signatureVerified: false }
+			{ unwrappedSha256: copySha256 }, { unwrappedByteLength: 2047 }, { signatureVerified: false },
+			{ truncated: true }
 		]) {
-			await envelope.rerender({ evidence: { ...opened, ...change } });
+			const evidence = { ...opened, ...change };
+			await show(signed, evidence);
+			await envelope.rerender({ evidence });
+			expectUnverified();
 			expect(original).toHaveAccessibleDescription(/Export blocked/);
 			expect(original).toBeDisabled();
 			await fireEvent.click(original);
 		}
 		expect(onExport).toHaveBeenCalledOnce();
-		expect(request.exportCopy).not.toHaveBeenCalled();
+		for (const handler of Object.values(request)) expect(handler).not.toHaveBeenCalled();
 	});
 
 	it('defers viewport activation and navigation to the IME and native shortcuts', () => {

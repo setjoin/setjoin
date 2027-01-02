@@ -39,12 +39,12 @@ mailctl ca install-pack docs/starter-packs/minimal-safe.json
 # 3. Simulate a user to verify the policy fires as expected
 mailctl ca simulate --user alice@corp.example --expect allow
 
-# 4. Review sign-in log to confirm coverage and would_block counts
-mailctl ca signin-log --limit 20
+# 4. Review policy 1 with both read-only requests in section 4.1.
+# GET /api/admin/conditional-access/policies/1/impact
+# GET /api/admin/conditional-access/policies/1/impact?list=blocked_users
 
 # 5. Promote a policy from report_only → on (enforced)
-#    The promote command fetches impact first; refuses when --yes is absent
-#    and would_block > 0, so you always see blast radius before committing.
+#    Review affected people and administrators before supplying --yes.
 mailctl ca promote --id 1 --yes
 
 # 6. Run coverage to find any gaps
@@ -203,14 +203,24 @@ confirmed your users have MFA enrolled.
 }
 ```
 
-Promote from `report_only`: `mailctl ca promote --id <id>`. The promote command
-fetches impact first; without `--yes` it refuses when `would_block > 0`, naming
-the blocked-user count in the refusal — that refusal is the only blast-radius
-display it gives. `--yes` skips the impact display and promotes even when users
-would be blocked; reserve it for automation, and treat supplying it as the
-operator's recorded obligation to have reviewed the blast radius first (request
-the same `GET /admin/conditional-access/policies/<id>/impact` the promote
-command uses before passing `--yes`).
+Review a `report_only` policy with these read-only requests.
+
+- `GET /api/admin/conditional-access/policies/<id>/impact` returns the
+  seven-day summary. `would_block` counts sign-ins. Three blocked sign-ins
+  by one person contribute three events. `distinct_users` includes all
+  outcomes, even for people who would never be blocked.
+- `GET /api/admin/conditional-access/policies/<id>/impact?list=blocked_users`
+  returns distinct blocked people. `total` includes everyone even when
+  the response shows only 200 people. Check `admin_users` for affected
+  administrators outside that sample.
+
+**Running `mailctl ca promote` can enable enforcement even without `--yes`.**
+A zero `would_block` count proceeds immediately. A positive count stops
+the command unless you pass `--yes`. Run it only after reviewing the impact.
+
+The first successful promotion recounts the seven-day window and reports
+distinct blocked people in `would_block_users`. The audit snapshot counts
+sign-ins. Repeating the operation on a policy already in force returns zero.
 
 ### 4.2 Block high-risk countries
 
@@ -346,8 +356,10 @@ mailctl ca install-pack docs/starter-packs/minimal-safe.json
 
 ### Step 3 — Monitor in report_only
 
-Run `mailctl ca signin-log --limit 100` and review the `would_block` count per
-policy. Let policies run in `report_only` for at least 7 days before promoting.
+Let each policy run in `report_only` for at least seven days. Use the impact
+requests in section 4.1 to review blocked sign-ins and distinct people. To
+investigate individual sign-ins, pass a numeric user ID to `mailctl ca
+signin-log --user <id> --limit 100`.
 
 ### Step 4 — Simulate targeted users
 
@@ -358,11 +370,10 @@ mailctl ca simulate --user contractor@external.example --expect step_up
 
 ### Step 5 — Promote one policy at a time
 
-```bash
-# The promote command fetches impact and refuses without --yes when would_block > 0.
-mailctl ca promote --id 1
+Review the seven-day summary and blocked people as described in section 4.1.
+Use the following command only when you are ready to enable enforcement.
 
-# Or, if you have reviewed the blast radius and are ready:
+```bash
 mailctl ca promote --id 1 --yes
 ```
 
@@ -595,7 +606,8 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" \
 
 - Maintain at least **two** break-glass accounts in separate auth silos.
 - Break-glass accounts should use phishing-resistant credentials (hardware keys).
-- Audit break-glass logins: `mailctl ca signin-log --user breakglass@corp.example`
+- Audit break-glass logins with `mailctl ca signin-log --user <id>` using
+  the account's numeric ID.
 - Test break-glass accounts monthly (ensure they can still sign in).
 - All break-glass set writes are recorded in `admin_audit_log` (`action='ca_break_glass_set'`).
 
@@ -606,7 +618,7 @@ If you are locked out and cannot sign in normally:
 1. Sign in with a break-glass account (exempt from all CA policies).
 2. Navigate to Admin → Conditional Access.
 3. Set the offending policy to `off` or `report_only`.
-4. Investigate the cause using `mailctl ca doctor` and `mailctl ca signin-log`.
+4. Investigate the cause using `mailctl ca doctor` and `mailctl ca signin-log --user <id>`.
 5. Re-promote only after the root cause is resolved and blast-radius re-checked.
 
 See also: `docs/standards/CONDITIONAL_ACCESS_BREAK_GLASS.md`

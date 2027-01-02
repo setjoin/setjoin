@@ -152,6 +152,25 @@ fn observe(case: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn worm_health_probe_recreates_missing_bucket_with_object_lock() {
+    let _serial = serial();
+    let r = observe(serde_json::json!({
+        "id": "worm-missing-after-listing",
+        "storage": {"missing_after_listing": true},
+        "env": {"WORM_MODE": "compliance"}
+    }));
+    assert_eq!(r["exit"], 0, "{r}");
+    let locks: Vec<_> = r["storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|call| call["method"] == "PUT" && call["operation"] == "bucket")
+        .map(|call| call["lock"].as_str())
+        .collect();
+    assert_eq!(locks, [Some("true")]);
+}
+
+#[test]
 fn runtime_does_not_depend_on_the_partition_ddl_function() {
     let _serial = serial();
     let r = observe(serde_json::json!({
@@ -186,7 +205,7 @@ fn distinct_owner_is_refused_before_any_runtime_work() {
 }
 
 #[test]
-fn one_boot_repairs_crashed_outbound_rows() {
+fn one_boot_holds_legacy_sends_without_replaying_unknown_delivery() {
     let _serial = serial();
     let r = observe(serde_json::json!({"id":"recovery-rows",
         "before":"INSERT INTO outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,queued_at) VALUES ('boot-recovery','boot@example.test',ARRAY['to@example.test'],'fixture','sending',now()-interval '10 minutes')",
@@ -194,7 +213,7 @@ fn one_boot_repairs_crashed_outbound_rows() {
         "effects":"SELECT jsonb_build_object('status',status,'error',last_error) FROM outbound_queue WHERE message_id='boot-recovery'"}));
     assert_eq!(
         r["database"],
-        serde_json::json!({"status":"pending","error":"reset by startup_recovery after crash"})
+        serde_json::json!({"status":"uncertain","error":"SMTP delivery uncertain without a matching claim. Manual reconciliation required."})
     );
     assert!(
         r["events"]
@@ -213,7 +232,7 @@ fn recovery_report_reaches_first_admin_mailbox() {
     let _serial = serial();
     let r = observe(serde_json::json!({"id":"report",
         "before":"CREATE TABLE boot_account AS SELECT mk_account('boot-report') AS id; UPDATE users SET is_local_admin=true WHERE id=(SELECT user_id FROM mailboxes WHERE id=(SELECT id FROM boot_account)); INSERT INTO outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,queued_at) VALUES ('boot-report','boot@example.test',ARRAY['to@example.test'],'fixture','sending',now()-interval '10 minutes')",
-        "after":"BEGIN; DELETE FROM outbound_queue WHERE message_id='boot-report'; DELETE FROM messages WHERE mailbox_id=(SELECT id FROM boot_account); DELETE FROM mailboxes WHERE id=(SELECT id FROM boot_account); DELETE FROM users WHERE display_name='boot-report'; DROP TABLE boot_account; DELETE FROM domains WHERE name='mk.test' AND NOT EXISTS (SELECT 1 FROM mailboxes m WHERE m.domain_id=domains.id); DELETE FROM crash_events WHERE component='postgresql'; COMMIT",
+        "after":"BEGIN; DELETE FROM outbound_queue WHERE message_id='boot-report'; DELETE FROM message_retention_tags t USING messages m WHERE t.message_id = m.id AND t.received_at = m.received_at AND m.mailbox_id = (SELECT id FROM boot_account); DELETE FROM messages WHERE mailbox_id=(SELECT id FROM boot_account); DELETE FROM mailboxes WHERE id=(SELECT id FROM boot_account); DELETE FROM users WHERE display_name='boot-report'; DROP TABLE boot_account; DELETE FROM domains WHERE name='mk.test' AND NOT EXISTS (SELECT 1 FROM mailboxes m WHERE m.domain_id=domains.id); DELETE FROM crash_events WHERE component='postgresql'; COMMIT",
         "effects":"SELECT jsonb_build_object('reports',count(*)) FROM messages WHERE raw_ref='internal://startup-report' AND subject='Mailserver Startup Recovery Report'"}));
     assert!(r["database"]["reports"].as_i64().unwrap() > 0, "{r}");
     assert!(

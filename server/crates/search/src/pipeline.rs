@@ -630,8 +630,8 @@ where
         lease_lost: Option<Arc<AtomicBool>>,
     ) -> Result<IndexBatchSummary, SearchError> {
         let lease_ref = lease_lost.as_deref();
-        // Seamlessly pick up any strictly newer epoch committed on disk by `mailctl search rebuild`.
-        let _ = self.engine.reload_if_disk_epoch_advanced();
+        self.engine.reload_if_disk_epoch_advanced()?;
+        let upsert_fence = self.engine.upsert_fence();
         let limit = payload
             .batch_limit
             .unwrap_or(DEFAULT_INDEX_BATCH_LIMIT)
@@ -759,7 +759,7 @@ where
             check_lease_alive(lease_ref)?;
             total_upserted += self
                 .engine
-                .upsert_batch_checked(chunk, lease_lost.clone())
+                .upsert_batch_fenced(chunk, lease_lost.clone(), upsert_fence.clone())
                 .await?;
         }
         summary.upserted_docs = total_upserted;
@@ -822,15 +822,6 @@ where
                     accepted_corpora.insert(corpus);
                 }
                 summary.watermarks.insert(corpus, committed_seq);
-                let (remaining_outbox, remaining_dirty_keys) =
-                    count_remaining_unindexed(self.db.as_ref(), corpus).await?;
-                if remaining_outbox > 0 {
-                    summary.has_more = true;
-                }
-                summary.remaining_dirty.insert(
-                    corpus,
-                    remaining_outbox.saturating_add(remaining_dirty_keys),
-                );
             }
         } else {
             // Unfenced single-node/direct pipeline settlement.
@@ -852,15 +843,6 @@ where
                     accepted_corpora.insert(corpus);
                 }
                 summary.watermarks.insert(corpus, committed_seq);
-                let (remaining_outbox, remaining_dirty_keys) =
-                    count_remaining_unindexed(self.db.as_ref(), corpus).await?;
-                if remaining_outbox > 0 {
-                    summary.has_more = true;
-                }
-                summary.remaining_dirty.insert(
-                    corpus,
-                    remaining_outbox.saturating_add(remaining_dirty_keys),
-                );
             }
         }
 
@@ -871,6 +853,15 @@ where
             .filter(|k| accepted_corpora.contains(&k.corpus))
             .collect();
         delete_processed_dirty_keys(self.db.as_ref(), &eligible_dirty, batch_started_at).await?;
+        for &corpus in summary.watermarks.keys() {
+            let (remaining_outbox, remaining_dirty_keys) =
+                count_remaining_unindexed(self.db.as_ref(), corpus).await?;
+            summary.has_more |= remaining_outbox > 0;
+            summary.remaining_dirty.insert(
+                corpus,
+                remaining_outbox.saturating_add(remaining_dirty_keys),
+            );
+        }
 
         Ok(summary)
     }
@@ -892,14 +883,8 @@ where
             DocCorpus::Mail => {
                 if entry.op == "delete" {
                     if let Some(ts) = entry.received_at {
-                        final_ops.insert(
-                            DocumentKey::Mail {
-                                mailbox_id: entry.scope_id,
-                                id: entry.entity_id,
-                                received_at: ts,
-                            },
-                            FinalOp::Delete,
-                        );
+                        self.delete_mail_docs(entry.scope_id, entry.entity_id, ts, final_ops)
+                            .await?;
                     }
                     return Ok(());
                 }
@@ -970,6 +955,52 @@ where
                 self.hydrate_drive_file_doc(entry, final_ops).await
             }
         }
+    }
+
+    async fn delete_mail_docs(
+        &self,
+        mailbox_id: i64,
+        id: i64,
+        received_at: Timestamp,
+        final_ops: &mut HashMap<DocumentKey, FinalOp>,
+    ) -> Result<(), SearchError> {
+        // Soft deletion leaves the attachment rows in place. Hard deletes also
+        // have individual outbox tombstones captured before the cascade.
+        let params: [Param<'_>; 3] = [
+            (&mailbox_id, Type::INT8),
+            (&id, Type::INT8),
+            (&received_at, Type::TIMESTAMPTZ),
+        ];
+        let rows = self
+            .db
+            .query_typed(
+                "SELECT ma.id FROM public.messages m \
+                   JOIN public.message_attachments ma \
+                     ON ma.message_id = m.id AND ma.received_at = m.received_at \
+                  WHERE m.mailbox_id = $1 AND m.id = $2 AND m.received_at = $3",
+                &params,
+            )
+            .await?;
+        for row in rows {
+            final_ops.insert(
+                DocumentKey::MailAttachment {
+                    mailbox_id,
+                    id,
+                    received_at,
+                    sub_id: col(&row, 0)?,
+                },
+                FinalOp::Delete,
+            );
+        }
+        final_ops.insert(
+            DocumentKey::Mail {
+                mailbox_id,
+                id,
+                received_at,
+            },
+            FinalOp::Delete,
+        );
+        Ok(())
     }
 
     async fn hydrate_mail_docs(
@@ -1044,30 +1075,23 @@ where
         let held: bool = col(row, 12)?;
         let crypto_sealed: bool = col(row, 13)?;
 
+        if is_deleted && !held {
+            return self
+                .delete_mail_docs(mailbox_id, id, received_at, final_ops)
+                .await;
+        }
         let key = DocumentKey::Mail {
             mailbox_id,
             id,
             received_at,
         };
-        if is_deleted && !held {
-            final_ops.insert(key, FinalOp::Delete);
-            return Ok(());
-        }
         let visibility = if is_deleted && held {
             SearchVisibility::ComplianceOnly
         } else {
             SearchVisibility::Live
         };
 
-        let mut headers = Vec::new();
-        if !from_addr.is_empty() {
-            headers.push(from_addr.clone());
-        }
-        if !from_name.is_empty() {
-            headers.push(from_name);
-        }
-        headers.extend(extract_json_address_strings(&to_json));
-        headers.extend(extract_json_address_strings(&cc_json));
+        let mut headers = mail_envelope_headers(&from_addr, from_name, &to_json, &cc_json);
 
         let mut identifiers = Vec::new();
         if !message_id.is_empty() {
@@ -1083,7 +1107,7 @@ where
             .db
             .query_typed(
                 "SELECT ma.id, ma.blob_sha256, coalesce(ma.filename, ''), ma.content_type, \
-                        et.extraction_status, et.extracted_text \
+                        et.extraction_status, et.extracted_text, et.extractor_version \
                    FROM public.message_attachments ma \
                    LEFT JOIN public.search_extracted_text et \
                      ON et.content_sha256 = ma.blob_sha256 \
@@ -1102,6 +1126,13 @@ where
             }
         }
 
+        let mut attachment_headers = Vec::new();
+        if !crypto_sealed && !att_rows.is_empty() {
+            attachment_headers.clone_from(&headers);
+            if !subject.is_empty() {
+                attachment_headers.push(subject.clone());
+            }
+        }
         for arow in att_rows {
             let att_id: i64 = col(&arow, 0)?;
             let blob_sha: String = col(&arow, 1)?;
@@ -1109,8 +1140,11 @@ where
             let content_type: String = col(&arow, 3)?;
             let mut status_opt: Option<String> = col(&arow, 4)?;
             let mut text_opt: Option<String> = col(&arow, 5)?;
+            let version: Option<i16> = col(&arow, 6)?;
 
-            if !crypto_sealed && status_opt.is_none() {
+            if !crypto_sealed
+                && (status_opt.is_none() || version.is_none_or(|v| v < EXTRACTOR_VERSION))
+            {
                 if let Some(svc) = &self.extractor {
                     let req = SearchExtractPayload {
                         content_sha256: blob_sha.clone(),
@@ -1178,11 +1212,7 @@ where
                         filename.clone()
                     },
                     body: indexable_text,
-                    headers: if crypto_sealed {
-                        Vec::new()
-                    } else {
-                        headers.clone()
-                    },
+                    headers: attachment_headers.clone(),
                     identifiers: att_identifiers,
                     sort_i64: received_at.as_microsecond(),
                     sort_name: if crypto_sealed {
@@ -1221,7 +1251,12 @@ where
         entry: &OutboxEntry,
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
-        let params: [Param<'_>; 1] = [(&entry.sub_id, Type::INT8)];
+        let params: [Param<'_>; 4] = [
+            (&entry.sub_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+            (&entry.entity_id, Type::INT8),
+            (&entry.received_at, Type::TIMESTAMPTZ),
+        ];
         let rows = self
             .db
             .query_typed(
@@ -1229,13 +1264,16 @@ where
                         m.from_addr, m.is_deleted, m.held, \
                         coalesce(m.crypto_type = 'smime-encrypted', false), \
                         ma.id, ma.blob_sha256, coalesce(ma.filename, ''), ma.content_type, \
-                        et.extraction_status, et.extracted_text \
+                        et.extraction_status, et.extracted_text, \
+                        coalesce(m.from_name, ''), m.to_addrs::text, m.cc_addrs::text, \
+                        et.extractor_version \
                    FROM public.message_attachments ma \
                    JOIN public.messages m \
                      ON m.id = ma.message_id AND m.received_at = ma.received_at \
                    LEFT JOIN public.search_extracted_text et \
                      ON et.content_sha256 = ma.blob_sha256 \
-                  WHERE ma.id = $1",
+                  WHERE ma.id = $1 AND m.mailbox_id = $2 AND m.id = $3 \
+                    AND ($4::timestamptz IS NULL OR m.received_at = $4)",
                 &params,
             )
             .await?;
@@ -1269,6 +1307,7 @@ where
         let content_type: String = col(row, 11)?;
         let mut status_opt: Option<String> = col(row, 12)?;
         let mut text_opt: Option<String> = col(row, 13)?;
+        let version: Option<i16> = col(row, 17)?;
 
         let key = DocumentKey::MailAttachment {
             mailbox_id,
@@ -1286,7 +1325,8 @@ where
             SearchVisibility::Live
         };
 
-        if !crypto_sealed && status_opt.is_none() {
+        if !crypto_sealed && (status_opt.is_none() || version.is_none_or(|v| v < EXTRACTOR_VERSION))
+        {
             if let Some(svc) = &self.extractor {
                 let req = SearchExtractPayload {
                     content_sha256: blob_sha,
@@ -1316,12 +1356,12 @@ where
                 .and(text_opt)
         };
 
-        let mut headers = Vec::new();
+        let from_name: String = col(row, 14)?;
+        let to_json: String = col(row, 15)?;
+        let cc_json: String = col(row, 16)?;
+        let mut headers = mail_envelope_headers(&from_addr, from_name, &to_json, &cc_json);
         if !subject.is_empty() {
             headers.push(subject);
-        }
-        if !from_addr.is_empty() {
-            headers.push(from_addr);
         }
         let identifiers = if crypto_sealed || filename.is_empty() {
             Vec::new()
@@ -1359,13 +1399,16 @@ where
         entry: &OutboxEntry,
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
-        let params: [Param<'_>; 1] = [(&entry.entity_id, Type::INT8)];
+        let params: [Param<'_>; 2] = [
+            (&entry.entity_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+        ];
         let rows = self
             .db
             .query_typed(
                 "SELECT cm.id, cm.channel_id, cm.body, cm.deleted_at, cm.created_at \
                    FROM public.chat_messages cm \
-                  WHERE cm.id = $1",
+                  WHERE cm.id = $1 AND cm.channel_id = $2",
                 &params,
             )
             .await?;
@@ -1407,7 +1450,7 @@ where
             .db
             .query_typed(
                 "SELECT r.prior_body FROM public.chat_message_revisions r \
-                  WHERE r.message_id = $1 ORDER BY r.id ASC",
+                  WHERE r.message_id = $1 AND r.channel_id = $2 ORDER BY r.id ASC",
                 &params,
             )
             .await?;
@@ -1449,7 +1492,8 @@ where
                         dfv.content_sha256 \
                    FROM public.chat_message_attachments cma \
                    JOIN public.drive_file_versions dfv ON dfv.id = cma.version_id \
-                  WHERE cma.message_id = $1 ORDER BY cma.ordinal ASC, cma.id ASC",
+                  WHERE cma.message_id = $1 AND cma.channel_id = $2 \
+                  ORDER BY cma.ordinal ASC, cma.id ASC",
                 &params,
             )
             .await?;
@@ -1521,16 +1565,20 @@ where
         entry: &OutboxEntry,
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
-        let params: [Param<'_>; 1] = [(&entry.entity_id, Type::INT8)];
+        let params: [Param<'_>; 2] = [
+            (&entry.entity_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+        ];
         let rows = self
             .db
             .query_typed(
                 "SELECT dn.id, dn.space_id, dn.name, dn.deleted_at, dn.purged_at, dn.created_at, \
-                        df.head_version_id, dfv.content_sha256, dfv.content_type \
+                        dfv.id, dfv.content_sha256, dfv.content_type \
                    FROM public.drive_nodes dn \
-                   LEFT JOIN public.drive_files df ON df.node_id = dn.id \
-                   LEFT JOIN public.drive_file_versions dfv ON dfv.id = df.head_version_id \
-                  WHERE dn.id = $1",
+                   LEFT JOIN public.drive_files df ON df.node_id = dn.id AND df.space_id = dn.space_id \
+                   LEFT JOIN public.drive_file_versions dfv \
+                     ON dfv.id = df.head_version_id AND dfv.file_node_id = dn.id AND dfv.space_id = dn.space_id \
+                  WHERE dn.id = $1 AND dn.space_id = $2",
                 &params,
             )
             .await?;
@@ -1636,7 +1684,11 @@ where
         final_ops: &mut HashMap<DocumentKey, FinalOp>,
     ) -> Result<(), SearchError> {
         let version_id = entry.sub_id;
-        let params: [Param<'_>; 1] = [(&version_id, Type::INT8)];
+        let params: [Param<'_>; 3] = [
+            (&version_id, Type::INT8),
+            (&entry.scope_id, Type::INT8),
+            (&entry.entity_id, Type::INT8),
+        ];
         let rows = self
             .db
             .query_typed(
@@ -1644,7 +1696,7 @@ where
                         dfv.id, dfv.content_sha256, dfv.content_type, dfv.created_at \
                    FROM public.drive_file_versions dfv \
                    JOIN public.drive_nodes dn ON dn.id = dfv.file_node_id \
-                  WHERE dfv.id = $1",
+                  WHERE dfv.id = $1 AND dn.space_id = $2 AND dfv.space_id = $2 AND dn.id = $3",
                 &params,
             )
             .await?;
@@ -2750,6 +2802,24 @@ async fn count_remaining_unindexed(
         None => (0, 0),
     };
     Ok((outbox_count.max(0) as u64, dirty_count.max(0) as u64))
+}
+
+fn mail_envelope_headers(
+    from_addr: &str,
+    from_name: String,
+    to_json: &str,
+    cc_json: &str,
+) -> Vec<String> {
+    let mut headers = Vec::new();
+    if !from_addr.is_empty() {
+        headers.push(from_addr.to_owned());
+    }
+    if !from_name.is_empty() {
+        headers.push(from_name);
+    }
+    headers.extend(extract_json_address_strings(to_json));
+    headers.extend(extract_json_address_strings(cc_json));
+    headers
 }
 
 fn extract_json_address_strings(raw_json: &str) -> Vec<String> {

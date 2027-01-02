@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** Static inventory of named, already exported text. No Office host or execution path. */
 export interface VbaModule {
 	readonly name: string;
@@ -98,7 +100,7 @@ function inspectCode(statement: Statement, categories: Set<VbaDependency>): stri
 	return code;
 }
 
-const nativeFunctions = new Map([
+const nativeFunctions = new SvelteMap<string, string>([
 	['abs', 'ABS'], ['sqr', 'SQRT'], ['sgn', 'SIGN'], ['int', 'INT']
 ]);
 
@@ -118,7 +120,7 @@ const eventName = /^(?:(?:workbook|worksheet|document|application|userform|class
 
 // A bare identifier on the right can itself be a parameterless function.
 // Stay within a small vocabulary of local values and Office members.
-const bodyNames = new Set([
+const bodyNames = new SvelteSet([
 	'true', 'false', 'msgbox', 'debug', 'print', 'vba', 'set', 'application', 'thisworkbook',
 	'activeworkbook', 'activesheet', 'activedocument', 'thisdocument', 'selection', 'range',
 	'cells', 'worksheets', 'sheets', 'workbooks', 'documents', 'value', 'value2', 'text',
@@ -145,9 +147,9 @@ function knownBody(code: string, locals: Set<string>): boolean {
 
 function assessModule({ name, kind, source }: VbaModule): VbaModuleAssessment {
 	const findings: VbaFinding[] = [];
-	const seen = new Set<VbaDependency>();
+	const seen = new SvelteSet<VbaDependency>();
 	const lines: string[] = [];
-	const locals = new Set<string>();
+	const locals = new SvelteSet<string>();
 	const xlm = kind === 'xlm4';
 	let procedure: string | undefined;
 	function record(category: VbaDependency, { line, endLine, text }: Evidence) {
@@ -156,9 +158,9 @@ function assessModule({ name, kind, source }: VbaModule): VbaModuleAssessment {
 	}
 
 	for (const statement of statements(source, xlm)) {
-		const categories = new Set<VbaDependency>();
+		const categories = new SvelteSet<VbaDependency>();
 		const code = inspectCode(statement, categories).toLowerCase();
-		if (xlm || /^=\s*(?:exec|call|register(?:\.id)?|get\.cell|fopen|halt)\s*\(/.test(code)) {
+		if (xlm || /^=\s*(?:exec|call|register(?:\.id)?|get\.cell|f(?:open|write|read|close)|halt)\s*\(/.test(code)) {
 			categories.add('xlm4');
 			if (/\bexec\s*\(/.test(code)) categories.add('process');
 			if (/\b(?:call|register(?:\.id)?)\s*\(/.test(code)) categories.add('api');
@@ -209,7 +211,7 @@ function assessModule({ name, kind, source }: VbaModule): VbaModuleAssessment {
 
 export function assessVbaModules(input: readonly VbaModule[]): VbaAssessment {
 	if (!Array.isArray(input) || !input.length) throw new TypeError('Expected named macro modules');
-	const names = new Set<string>();
+	const names = new SvelteSet<string>();
 	const counts: Counts = { NativeReplacement: 0, RewriteRequired: 0, ManualReview: 0, Blocked: 0 };
 	const modules = Array.from(input, (module: VbaModule) => {
 		const { name, kind, source } = module;

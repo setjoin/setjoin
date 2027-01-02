@@ -11,7 +11,10 @@ interface PendingPushAction {
 	messageId: string;
 }
 
-let pending = $state<PendingPushAction | null>(null);
+type PushActionHandler = (actionId: string, messageId: string) => void;
+type PushActionWindow = Window & { __setjoinPushAction?: PushActionHandler };
+let activeHandler: PushActionHandler | undefined;
+let pending = $state.raw<PendingPushAction | null>(null);
 
 /**
  * Consumed by the inbox page once its deep-link restore (`?t=`) has resolved
@@ -22,20 +25,37 @@ let pending = $state<PendingPushAction | null>(null);
 export function consumePendingPushAction(): PendingPushAction | null {
 	const p = pending;
 	pending = null;
+	if (!p || !activeHandler || (window as PushActionWindow).__setjoinPushAction !== activeHandler) return null;
 	return p;
+}
+
+async function openMessage(actionId: string, messageId: string): Promise<void> {
+	pending = null;
+	if (typeof messageId !== 'string' || !messageId.trim()) return;
+	const intent = actionId === 'archive' ? { actionId, messageId } : null;
+	try {
+		const target = `/inbox?t=${encodeURIComponent(messageId)}`;
+		pending = intent;
+		await goto(target);
+	} catch {
+		// A later tap may already own the pending action.
+		if (pending === intent) pending = null;
+	}
 }
 
 /** Registers the bridge callback. Returns an unsubscribe for onMount cleanup. */
 export function installPushActionHandler(): () => void {
-	const w = window as unknown as { __setjoinPushAction?: (actionId: string, messageId: string) => void };
-	w.__setjoinPushAction = (actionId, messageId) => {
-		if (actionId === 'archive') pending = { actionId, messageId };
-		// Every action (archive included) opens/focuses the message's thread —
-		// mirrors the SW's notificationclick routing (routeNotificationClick in
-		// service-worker.ts) so native and PWA push land on the same deep link.
-		void goto(`/inbox?t=${encodeURIComponent(messageId)}`);
+	const w = window as PushActionWindow;
+	pending = null;
+	const handler = (actionId: string, messageId: string) => {
+		if (activeHandler === handler && w.__setjoinPushAction === handler) void openMessage(actionId, messageId);
 	};
+	activeHandler = handler;
+	w.__setjoinPushAction = handler;
 	return () => {
-		delete w.__setjoinPushAction;
+		if (activeHandler !== handler) return;
+		activeHandler = undefined;
+		pending = null;
+		if (w.__setjoinPushAction === handler) delete w.__setjoinPushAction;
 	};
 }

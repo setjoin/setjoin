@@ -70,9 +70,9 @@ function setupContactsTest(): ContactsTestHarness {
 	const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input.toString();
 		const reqBody = init?.body ? JSON.parse(init.body as string) : {};
-		const methodCalls: string[][] = reqBody.methodCalls || [];
+		const methodCalls: [string, Record<string, unknown>, string][] = reqBody.methodCalls || [];
 
-		const hasContactSet = methodCalls.some((mc: string[]) => mc[0] === 'ContactCard/set');
+		const hasContactSet = methodCalls.some(([name]) => name === 'ContactCard/set');
 
 		if (hasContactSet) {
 			contactSetRequests.push({ body: reqBody });
@@ -88,7 +88,7 @@ function setupContactsTest(): ContactsTestHarness {
 					downloadUrl: '/blobs',
 					uploadUrl: '/blobs',
 					accounts: { a1: { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
-					primaryAccounts: { 'urn:ietf:params:jmap:contacts': 'a1' },
+					primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1', 'urn:ietf:params:jmap:contacts': 'a1' },
 					username: 'alice@test.local',
 					capabilities: { 'urn:ietf:params:jmap:core': {} },
 				}),
@@ -99,7 +99,7 @@ function setupContactsTest(): ContactsTestHarness {
 		if (url.includes('/jmap') && !url.includes('/jmap/ws')) {
 			const responses: unknown[] = [];
 			for (const mc of methodCalls) {
-				const [name, _args, callId] = mc;
+				const [name, args, callId] = mc;
 				switch (name) {
 					case 'Session':
 						responses.push([
@@ -113,7 +113,7 @@ function setupContactsTest(): ContactsTestHarness {
 						]);
 						break;
 					case 'AddressBook/get':
-						responses.push([name, { list: mockAddressBooks, state: 's1' }, callId]);
+						responses.push([name, { accountId: 'a1', list: mockAddressBooks, state: 's1' }, callId]);
 						break;
 					case 'ContactCard/directoryTree':
 						responses.push([name, { list: [], state: 's1' }, callId]);
@@ -122,6 +122,7 @@ function setupContactsTest(): ContactsTestHarness {
 						responses.push([
 							name,
 							{
+								accountId: 'a1', state: 's1', position: args.position,
 								ids: mockContacts.map((c: { id: string }) => c.id),
 								total: mockContacts.length,
 							},
@@ -129,10 +130,18 @@ function setupContactsTest(): ContactsTestHarness {
 						]);
 						break;
 					case 'ContactCard/get':
-						responses.push([name, { list: mockContacts, state: 's1' }, callId]);
+						responses.push([name, { accountId: 'a1', list: mockContacts, state: 's1' }, callId]);
 						break;
 					case 'ContactCard/galSearch':
-						responses.push([name, { list: mockContacts, state: 's1' }, callId]);
+						responses.push([name, { accountId: 'a1', list: [{
+							id: '980', displayName: 'Alice Carter', email: 'alice@example.com',
+							source: 'directory', visibility: 'org', phone: ' +1 555 0101 ',
+							addresses: [
+								{ email: 'alice@example.com', type: 'primary', isPrimary: true },
+								{ email: 'ac@example.com', type: 'alias', isPrimary: true },
+								{ email: 'carter@corp.local', type: 'upn', isPrimary: false }
+							]
+						}] }, callId]);
 						break;
 					default:
 						responses.push([name, {}, callId]);
@@ -167,6 +176,7 @@ function setupContactsTest(): ContactsTestHarness {
 						[
 							'ContactCard/set',
 							{
+								accountId: 'a1',
 								created: data?.created || { k1: { id: 'c-new' } },
 								updated: data?.updated || [],
 								destroyed: data?.destroyed || [],
@@ -210,6 +220,35 @@ describe('Contacts Page - Loading States', () => {
 		await waitFor(() => {
 			expect(screen.getByText('John Doe')).toBeTruthy();
 		});
+	});
+
+	it('imports the GAL primary, aliases, UPN and work number once into the selected personal book', async () => {
+		const api = setupContactsTest();
+		await renderAsUser(ContactsPage);
+		await screen.findByText('John Doe');
+		await fireEvent.input(screen.getByLabelText('Search contacts'), { target: { value: 'Alice' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Global address list' }));
+		await fireEvent.click(await screen.findByText('Alice Carter'));
+		const dialog = within(screen.getByRole('dialog'));
+		expect(dialog.getByText(/555 0101/)).toBeInTheDocument();
+		const add = dialog.getByRole('button', { name: 'Add to Contacts' });
+		await fireEvent.click(add);
+		expect(add).toBeDisabled();
+		await waitFor(() => expect(api.contactSetRequests).toHaveLength(1));
+		expect(api.contactSetRequests[0].body).toMatchObject({
+			methodCalls: [['ContactCard/set', { accountId: 'a1', create: { k1: {
+				addressbookId: 'ab1', displayName: 'Alice Carter',
+				emails: [
+					{ type: 'work', address: 'alice@example.com', is_primary: true },
+					{ type: 'work', address: 'ac@example.com', is_primary: false },
+					{ type: 'work', address: 'carter@corp.local', is_primary: false }
+				],
+				phones: [{ type: 'work', number: '+1 555 0101' }]
+			} } }, '0']]
+		});
+		api.resolveContactSet();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(api.contactSetRequests).toHaveLength(1);
 	});
 
 	it('disables Submit button and shows Saving text during saveContact', async () => {
@@ -330,17 +369,13 @@ describe('Contacts Page - Loading States', () => {
 	});
 
 	it('disables Add to Contacts button during importFromGAL', async () => {
-		const { isGAL, galResults } = await import('$lib/stores/contacts');
-		isGAL.set(true);
-		galResults.set(mockContacts as any);
-
 		const fetcher = setupContactsTest();
 		await renderAsUser(ContactsPage);
-
-		await waitFor(() => {
-			expect(screen.getByText('John Doe')).toBeTruthy();
-		});
-
+		await screen.findByText('John Doe');
+		await fireEvent.click(screen.getByRole('button', { name: 'Global address list' }));
+		const { galResults } = await import('$lib/stores/contacts');
+		galResults.set(mockContacts);
+		await screen.findByText('John Doe');
 		const contactCard = screen.getByText('John Doe').closest('.contact-card') as HTMLElement;
 		await fireEvent.click(contactCard);
 
@@ -353,6 +388,12 @@ describe('Contacts Page - Loading States', () => {
 
 		await waitFor(() => {
 			expect(screen.getByText('Importing...')).toBeTruthy();
+		});
+		expect(importBtn).toBeDisabled();
+		expect(fetcher.contactSetRequests[0].body).toMatchObject({
+			methodCalls: [['ContactCard/set', { accountId: 'a1', create: { k1: {
+				emails: mockContacts[0].emails, phones: mockContacts[0].phones
+			} } }, '0']]
 		});
 
 		fetcher.resolveContactSet();

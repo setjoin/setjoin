@@ -191,12 +191,20 @@
 	function persistTz2() {
 		localStorage.setItem('sj-cal-tz2', tz2);
 	}
+	function hourText(h: number) {
+		return `${String(h).padStart(2, '0')}:00`;
+	}
+	// Keep 24 wall-clock rows but never offer a skipped hour as a different instant.
+	function localHour(day: Date, h: number) {
+		return readLocalMinute(`${localDayKey(day)}T${hourText(h)}`);
+	}
 	// Label for hour h of the anchor day in tz2, anchored to a real date so the DST offset
 	// is correct. Guarded: an invalid tz yields '' rather than throwing.
 	function formatHourTz(day: Date, h: number, tz: string): string {
 		try {
-			return new Date(day.getFullYear(), day.getMonth(), day.getDate(), h)
-				.toLocaleString(dateLocale, { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+			return localHour(day, h)?.toLocaleString(dateLocale, {
+				timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+			}) ?? '';
 		} catch {
 			return '';
 		}
@@ -373,7 +381,7 @@
 	}
 
 	function hourLabel(hour: number) {
-		return t('calendar.create_at', { time: `${String(hour).padStart(2, '0')}:00` });
+		return t('calendar.create_at', { time: hourText(hour) });
 	}
 
 	let mounted = $state(false);
@@ -1199,6 +1207,22 @@
 		}
 	}
 
+	function seriesPatch(event: CalendarEvent, data: Partial<CalendarEvent>, attach: boolean | null) {
+		const { start, end, ...fields } = data;
+		// Removing recurrence keeps the slot shown in the editor. Absolute
+		// reminders and new Meet schedules also depend on the submitted bounds.
+		if (!start || !end || data.recurrenceRule === null || data.valarm?.length || attach ||
+			!!data.isAllDay !== !!event.isAllDay) return data;
+
+		// A metadata edit must not restart the series at the selected slot.
+		// All-day controls show only local dates. A projected 24-hour slot
+		// can end at 01:00 after the spring transition.
+		const unchanged = (input: string, original: string) => event.isAllDay
+			? localDayKey(new SvelteDate(input)) === localDayKey(new SvelteDate(original))
+			: Date.parse(input) === Date.parse(original);
+		return unchanged(start, event.start) && unchanged(end, event.end ?? event.start) ? fields : data;
+	}
+
 	async function applyScope(scope: 'this' | 'following' | 'series') {
 		const pending = actionStore.scopePending;
 		if (!pending || writeBusy || !showScopePrompt) return;
@@ -1209,7 +1233,10 @@
 		showScopePrompt = false;
 		try {
 			// The store uses its own snapshot for drags and never reads the form on delete.
-			await actionStore.dispatch({ type: 'applyScope', scope, eventData: () => edit?.data ?? buildEventData() });
+			await actionStore.dispatch({ type: 'applyScope', scope, eventData: () => {
+				if (!edit) return buildEventData();
+				return scope === 'series' ? seriesPatch(pending.event, edit.data, edit.attach) : edit.data;
+			} });
 			if (!alive) return;
 			if (edit) await finishEventSave(pending.event.id, edit.data, edit.attach);
 			else closeModal();
@@ -1232,14 +1259,26 @@
 	}
 
 	async function handleRsvp(status: string) {
-		if (!editingEvent || actionStore.responding) return;
+		const opened = editingEvent;
+		if (!opened || actionStore.responding) return;
 		error = '';
+		dialogError = '';
 		try {
-			await actionStore.dispatch({ type: 'rsvp', id: editingEvent.id, status });
-			const updated = eventsStore.events.find((e) => e.id === editingEvent!.id);
+			await actionStore.dispatch({ type: 'rsvp', id: opened.id, status });
+			if (!alive || editingEvent !== opened || modalMode !== 'detail') return;
+			// All projected instances share a master ID. Keep the selected instant
+			// even when the refreshed window starts on the other side of DST.
+			const updated = eventsStore.events.find((event) =>
+				event.calendarId === opened.calendarId && event.id === opened.id &&
+				(!opened.recurrenceRule || Date.parse(event.start) === Date.parse(opened.start))
+			);
 			if (updated) editingEvent = updated;
+			else closeModal();
 		} catch (e) {
-			if (alive) await showDialogError(parseError(e).message);
+			if (!alive) return;
+			const message = parseError(e).message;
+			if (editingEvent === opened && modalMode === 'detail') await showDialogError(message);
+			else error = message;
 		}
 	}
 
@@ -2343,7 +2382,9 @@
 					<IconButton label={t('calendar.next')} onclick={() => shiftPeriod(1)}>
 						<Icon name="ChevronRight" size={16} />
 					</IconButton>
-					<span class="nav-title" aria-live="polite">{formatMonthYear($selectedDate)}</span>
+					<span id={editorId + '-period'} class="nav-title" aria-live="polite">
+						{$viewMode === 'day' ? dateLabel($selectedDate) : formatMonthYear($selectedDate)}
+					</span>
 				</div>
 				<div class="view-toggle">
 					{#each views as view (view.value)}
@@ -2421,20 +2462,24 @@
 					{/each}
 				</div>
 			{:else if $viewMode === 'week' || $viewMode === 'workweek'}
+				{@const weekDays = getWeekDays()}
 				<div class="time-grid week-grid">
 					<div class="time-gutter">
 						{#each HOURS as h (h)}
-							<div class="time-label">{String(h).padStart(2, '0')}:00</div>
+							<div class="time-label">{hourText(h)}</div>
 						{/each}
 					</div>
 					{#if tz2}
+						<!-- A weekend selection is outside Work Week and can have a different UTC offset. -->
+						{@const clockDay = weekDays.find((day) => day.date.toDateString() === $selectedDate.toDateString()) ?? weekDays[0]}
 						<div class="time-gutter">
 							{#each HOURS as h (h)}
-								<div class="time-label">{h === 0 ? '' : formatHourTz($selectedDate, h, tz2)}</div>
+								<div class="time-label">{formatHourTz(clockDay.date, h, tz2)}</div>
 							{/each}
 						</div>
 					{/if}
-					{#each getWeekDays() as day (day.date.getTime())}
+					{#each weekDays as day (day.date.getTime())}
+						{@const dayLabel = dateLabel(day.date)}
 						<div class="day-column" class:today={day.isToday} data-day={localDayKey(day.date)}>
 							<div class="day-column-header">
 								<span class="day-name">{days[day.date.getDay()]}</span>
@@ -2445,7 +2490,8 @@
 									type="button"
 									class="hour-slot"
 									class:off-hours={isOffHours(h)}
-									aria-label={hourLabel(h)}
+									aria-label="{dayLabel} {hourLabel(h)}"
+									disabled={!localHour(day.date, h)}
 									onclick={() => openCreateModal(day.date, h)}
 								></button>
 							{/each}
@@ -2490,23 +2536,27 @@
 				<div class="time-grid day-grid">
 					<div class="time-gutter">
 						{#each HOURS as h (h)}
-							<div class="time-label">{String(h).padStart(2, '0')}:00</div>
+							<div class="time-label">{hourText(h)}</div>
 						{/each}
 					</div>
 					{#if tz2}
 						<div class="time-gutter">
 							{#each HOURS as h (h)}
-								<div class="time-label">{h === 0 ? '' : formatHourTz($selectedDate, h, tz2)}</div>
+								<div class="time-label">{formatHourTz($selectedDate, h, tz2)}</div>
 							{/each}
 						</div>
 					{/if}
-					<div class="day-column today" data-day={localDayKey($selectedDate)}>
+					<div class="day-column"
+						class:today={$selectedDate.toDateString() === new SvelteDate().toDateString()}
+						data-day={localDayKey($selectedDate)}>
 						{#each HOURS as h (h)}
 							<button
 								type="button"
 								class="hour-slot"
 								class:off-hours={isOffHours(h)}
 								aria-label={hourLabel(h)}
+								aria-describedby={editorId + '-period'}
+								disabled={!localHour($selectedDate, h)}
 								onclick={() => openCreateModal($selectedDate, h)}
 							></button>
 						{/each}
@@ -3690,7 +3740,11 @@
 		/* Subtle non-working-hours tint. Declared before :hover so hover feedback still wins. */
 		background: var(--surface-sunken);
 	}
-	.hour-slot:hover {
+	.hour-slot:disabled {
+		cursor: not-allowed;
+		border-bottom-style: dashed;
+	}
+	.hour-slot:enabled:hover {
 		background: var(--surface-hover);
 	}
 	.timed-event {

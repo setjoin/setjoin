@@ -73,6 +73,78 @@ function setup(directory = buildings) {
 }
 
 describe('RoomListHierarchyPicker', () => {
+	it.each([NaN, Infinity, 4.5, 2_147_483_648])('withholds a room with invalid capacity %s', (capacity) => {
+		const { results } = setup([{
+			...buildings[0],
+			floors: [{ ...buildings[0].floors[0], rooms: [{ ...cedar, capacity }] }]
+		}]);
+		expect(results.queryByRole('button')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('No rooms match these filters.');
+	});
+
+	it('withholds malformed room details without losing valid neighbors', async () => {
+		const malformed = [
+			{ bookingPolicy: ['manual'] }, { bookingPolicy: 'other' }, { availability: ['available'] },
+			{ equipment: null }, { equipment: ['other'] }
+		].map((details, index) => ({ ...cedar, id: `invalid-${index}`, ...details })) as unknown as Room[];
+		const { results, onSelect } = setup([{
+			...buildings[0],
+			floors: [{ ...buildings[0].floors[0], rooms: [...malformed, cedar] }]
+		}]);
+		await fireEvent.click(results.getByRole('button'));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(cedar);
+	});
+
+	it('withholds choices until all room lists can be checked for duplicate IDs', async () => {
+		const { results, rerender, onSelect } = setup();
+		for (const site of [null, { floors: null }, { floors: [null] }, { floors: [{ rooms: null }] }]) {
+			await rerender({ buildings: [buildings[0], site] as unknown as RoomBuilding[] });
+			expect(results.queryByRole('button')).toBeNull();
+			expect(screen.getByRole('status')).toHaveTextContent('Could not load rooms.');
+		}
+		await rerender({ buildings });
+		await fireEvent.click(results.getByRole('button', { name: /Cedar/ }));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(cedar);
+	});
+
+	it('omits available rooms without a usable resource ID', () => {
+		const { results } = setup([{
+			...buildings[0],
+			floors: [{ ...buildings[0].floors[0], rooms: [{ ...cedar, id: ' ' }, cedar] }]
+		}]);
+		expect(results.getAllByRole('button')).toHaveLength(1);
+		expect(results.getByRole('button')).toHaveAttribute('data-room-id', cedar.id);
+	});
+
+	it('retires a room when a conflicting copy appears outside the selected building', async () => {
+		const { building, results, rerender } = setup();
+		await fireEvent.change(building, { target: { value: 'north' } });
+		expect(results.getByRole('button', { name: /Cedar/ })).toBeEnabled();
+		await rerender({ buildings: [buildings[0], {
+			...buildings[1],
+			floors: [{ ...buildings[1].floors[0], rooms: [{ ...cedar, availability: 'busy' }] }]
+		}] });
+		expect(results.queryByText('Cedar')).toBeNull();
+		expect(results.getByText('Pine')).toBeVisible();
+		await rerender({ buildings });
+		expect(results.getByRole('button', { name: /Cedar/ })).toBeEnabled();
+	});
+
+	it('withholds ambiguous locations while keeping floor IDs local to each building', async () => {
+		const [north, south] = buildings;
+		const [lobby, terrace] = south.floors;
+		const { building, floor, results } = setup([
+			north, { ...north, floors: [] }, { ...north, id: '', floors: [] },
+			{ ...south, floors: [lobby, { ...lobby, rooms: [] }, terrace] }
+		]);
+		expect(within(building).getAllByRole('option')).toHaveLength(2);
+		expect(results.getAllByRole('button')).toHaveLength(1);
+		expect(results.getByText('Ash')).toBeVisible();
+		await fireEvent.change(building, { target: { value: 'south' } });
+		expect(within(floor).getAllByRole('option')).toHaveLength(2);
+		expect(within(floor).getByText('Terrace')).toBeInTheDocument();
+	});
+
 	it('scopes floors to the current building and resets even a shared floor ID', async () => {
 		const { building, floor, results } = setup();
 		expect(floor).toBeDisabled();

@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 /** Raw input stays textual all the way to BigInt, including the unused side. */
 export interface VoucherLine {
 	readonly account: string;
@@ -27,12 +29,54 @@ interface LineIssue {
 	fields: (keyof VoucherLine)[];
 }
 
+export function isNonblank(value: unknown): value is string {
+	return typeof value === 'string' && /[^\s\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value);
+}
+
+export function validateVoucherHeader(voucher: Voucher) {
+	if (!voucher || !['companyId', 'reference', 'currency', 'date', 'status', 'lines']
+		.every(field => Object.hasOwn(voucher, field))) return null;
+	const { companyId, reference, currency, date } = voucher;
+	if (![companyId, reference, currency].every(isNonblank)) return null;
+	if (typeof date !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date) || date.startsWith('0000')) {
+		return null;
+	}
+	// Date parsing can silently roll an impossible day into the next month.
+	const midnight = date + 'T00:00:00.000Z';
+	const day = new SvelteDate(midnight);
+	return Number.isFinite(day.getTime()) && day.toISOString() === midnight ? day.getTime() : null;
+}
+
+export function hasLineFields(lines: readonly VoucherLine[]) {
+	if (!Array.isArray(lines)) return false;
+	for (let index = 0; index < lines.length; index++) {
+		if (!Object.hasOwn(lines, index)) return false;
+		const line = lines[index];
+		if (!line || !Object.hasOwn(line, 'account') || typeof line.account !== 'string'
+			|| !Object.hasOwn(line, 'debit') || typeof line.debit !== 'string'
+			|| !Object.hasOwn(line, 'credit') || typeof line.credit !== 'string') return false;
+	}
+	return true;
+}
+
+export function snapshotLines(lines: readonly VoucherLine[]) {
+	if (!hasLineFields(lines)) return null;
+	// Only the checked indices belong to the voucher. A supplied map or iterator can return other rows.
+	return Array.from({ length: lines.length }, (_, index) => lines[index]);
+}
+
 function minorUnits(text: string): bigint | null {
 	if (text === '') return 0n;
 	return typeof text === 'string' && /^[0-9]+$/.test(text) ? BigInt(text) : null;
 }
 
 export function validateVoucher(lines: readonly VoucherLine[]) {
+	const rows = snapshotLines(lines);
+	if (!rows) return { valid: false, issues: [], totals: null };
+	return validateRows(rows);
+}
+
+function validateRows(lines: readonly VoucherLine[]) {
 	let debit = 0n;
 	let credit = 0n;
 	let invalidAmount = false;
@@ -48,7 +92,7 @@ export function validateVoucher(lines: readonly VoucherLine[]) {
 		}
 		debit += left;
 		credit += right;
-		if (!account.trim()) return { code: 'missing', fields: ['account'] };
+		if (!isNonblank(account)) return { code: 'missing', fields: ['account'] };
 		if (left > 0n && right > 0n) return { code: 'both', fields: ['debit', 'credit'] };
 		if (left === 0n && right === 0n) return { code: 'empty', fields: ['debit', 'credit'] };
 		return null;
@@ -63,14 +107,17 @@ export function validateVoucher(lines: readonly VoucherLine[]) {
 
 /** Signed red entries are display-only and never accepted as normal draft inputs. */
 export function previewReversal(voucher: Voucher, method: ReversalMethod) {
-	if (voucher.status !== 'posted' || (method !== 'red-storno' && method !== 'credit-note')) {
+	if (voucher?.status !== 'posted' || (method !== 'red-storno' && method !== 'credit-note')) {
 		return null;
 	}
-	const { valid, totals } = validateVoucher(voucher.lines);
+	if (validateVoucherHeader(voucher) === null) return null;
+	const rows = snapshotLines(voucher.lines);
+	if (!rows) return null;
+	const { valid, totals } = validateRows(rows);
 	if (!valid || !totals) return null;
 
 	const red = method === 'red-storno';
-	const lines = voucher.lines.map(({ account, debit, credit }) => ({
+	const lines = rows.map(({ account, debit, credit }) => ({
 		account,
 		debit: String(red ? -BigInt(debit) : BigInt(credit)),
 		credit: String(red ? -BigInt(credit) : BigInt(debit))

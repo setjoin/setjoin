@@ -1,0 +1,149 @@
+-- #2125, RFC 9051. APPEND supplies a civil date and a signed offset.
+BEGIN;
+SELECT plan(36);
+SET LOCAL TIME ZONE 'Pacific/Kiritimati';
+
+INSERT INTO public.domains(name,is_local) VALUES ('internaldate.invalid',true) RETURNING id AS tenant \gset
+INSERT INTO public.users(id,username,domain_id,email,display_name,enabled) VALUES
+    (37212501,'date-owner',:tenant,'owner@internaldate.invalid','Owner',true),
+    (37212502,'date-peer',:tenant,'peer@internaldate.invalid','Peer',true);
+INSERT INTO public.mailboxes(id,user_id,domain_id,email,display_name,type,is_primary)
+SELECT id+10,id,domain_id,email,display_name,'personal',true FROM public.users
+ WHERE domain_id=:tenant AND id IN (37212501,37212502);
+INSERT INTO public.retention_policies(name,domain_id,retain_days,action)
+VALUES ('Internal date fixture',:tenant,13,'delete') RETURNING id AS policy \gset
+SELECT 37212511 AS mb, public.get_tag_id('Inbox',37212511) AS src,
+       public.get_tag_id('Sent',37212511) AS dst \gset
+SELECT imap_uid_next AS uid_next FROM public.tags WHERE mailbox_id=:mb AND id=:dst \gset
+SELECT '2026-06-15 09:00:00.654321+00'::timestamptz AS june_receipt,
+       '2021-01-15 23:59:59.123456+00'::timestamptz AS old_receipt \gset
+
+CREATE TEMP TABLE expected_dates(
+    uid bigint PRIMARY KEY, id bigint, receipt timestamptz, civil timestamp, zone text
+);
+INSERT INTO expected_dates VALUES
+    (1,37212531,:'june_receipt','2000-02-29 23:45:01','-0330'),
+    (2,37212532,:'june_receipt','2000-03-01 03:15:01','+0000'),
+    (3,37212533,:'june_receipt','0001-01-01 00:00:00','+2359'),
+    (4,37212534,:'old_receipt','9999-12-31 23:59:59','-2359'),
+    (5,37212535,:'old_receipt','2000-03-01 03:15:01','-0000'),
+    (6,37212536,:'old_receipt','2000-03-01 03:15:01','-0000'),
+    (7,37212537,:'old_receipt',NULL,NULL);
+SELECT array_agg(id ORDER BY uid) AS ids, array_agg(receipt ORDER BY uid) AS receipts,
+       array_agg(uid ORDER BY uid) AS uids FROM expected_dates \gset
+GRANT SELECT ON expected_dates TO setjoin_app;
+
+SELECT set_config('app.current_user_id','37212501',true),
+       set_config('app.current_mailbox_id',:mb::text,true),
+       set_config('app.current_tenant_id',:tenant::text,true);
+SET LOCAL ROLE setjoin_app;
+INSERT INTO public.messages(id,mailbox_id,folder_id,imap_uid,received_at,message_id,from_addr,
+                            thread_id,raw_ref,size_bytes,has_attachments,imap_internal_date,imap_internal_zone)
+SELECT id,:mb,:src,uid,receipt,'<same@internaldate.invalid>','','same','same-mime',10,uid=1,civil,zone
+  FROM expected_dates;
+INSERT INTO public.message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+SELECT id,receipt,:src,true,uid FROM expected_dates ORDER BY uid;
+INSERT INTO public.messages(id,mailbox_id,folder_id,imap_uid,received_at,message_id,from_addr,
+                            thread_id,raw_ref,size_bytes,imap_internal_date,imap_internal_zone)
+VALUES (37212531,:mb,:src,8,:'old_receipt','<other@internaldate.invalid>','','other','other-mime',
+        10,'1984-01-01','+0100');
+
+SELECT ok(current_setting('TimeZone')='Pacific/Kiritimati'
+          AND (SELECT received_at::date=date '2021-01-16'
+                 AND (received_at AT TIME ZONE 'UTC')::date=date '2021-01-15'
+               FROM public.messages WHERE mailbox_id=:mb AND id=37212537 AND received_at=:'old_receipt'),
+          'the app session sees a different calendar day from the UTC receipt');
+
+SELECT throws_ok(format($sql$
+    UPDATE public.messages SET imap_internal_date=%L, imap_internal_zone=%L
+     WHERE mailbox_id=%s AND id=%s AND received_at=%L
+    $sql$,civil,zone,:mb,loc.id,loc.receipt), '23514', NULL, reason || ' on ' || loc.partition_name)
+FROM (VALUES
+  (NULL,         '+0000','zone without date'),
+  ('2000-01-01', NULL,   'date without zone'),
+  ('-infinity',  '+0000','negative infinity'),
+  ('infinity',   '-0000','positive infinity'),
+  ('0001-01-01 BC','+0000','year before 0001'),
+  ('10000-01-01','+0000','year after 9999'),
+  ('2000-01-01', '+2400','hour 24'),
+  ('2000-01-01', '+1260','minute 60'),
+  ('2000-01-01', '00000','unsigned zone'),
+  ('2000-01-01', '+000', 'short zone'),
+  ('2000-01-01', '+0000 ', 'trailing space'),
+  ('2000-01-01', U&'+\FF10\FF10\FF10\FF10','non-ASCII digits')
+) AS invalid(civil,zone,reason)
+CROSS JOIN (VALUES
+  (37212537,:'old_receipt','default partition'),
+  (37212532,:'june_receipt','June partition')
+) AS loc(id,receipt,partition_name);
+
+RESET ROLE;
+SELECT encode(sha256('date-part'),'hex') AS part_sha \gset
+INSERT INTO public.blobs(sha256,minio_ref,size_bytes,content_type)
+VALUES (:'part_sha',:'part_sha',9,'text/plain');
+INSERT INTO public.message_attachments(message_id,received_at,blob_sha256,filename,content_type,disposition,size_bytes)
+VALUES (37212531,:'june_receipt',:'part_sha','date.txt','text/plain','attachment',9)
+RETURNING id AS part_id \gset
+CREATE TEMP TABLE copied_dates AS
+SELECT * FROM public.imap_batch_copy(:mb,:src,:dst,'{}','{}','{}') WITH NO DATA;
+GRANT INSERT ON copied_dates TO setjoin_app;
+UPDATE public.mailboxes SET used_bytes=80, quota_bytes=149 WHERE id=:mb AND user_id=37212501;
+SELECT format('SELECT * FROM public.imap_batch_copy(%s,%s,%s,%L,%L,%L)',
+              :mb,:src,:dst,:'ids',:'receipts',:'uids') AS copy_batch \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id','37212502',true),set_config('app.current_mailbox_id','37212512',true);
+SELECT is((SELECT count(*) FROM public.messages WHERE mailbox_id=:mb),
+          0::bigint,'a peer cannot read the owner dates via the parent');
+WITH edited AS (
+    UPDATE public.messages SET imap_internal_date=NULL,imap_internal_zone=NULL
+     WHERE mailbox_id=:mb AND id=37212531 AND received_at=:'june_receipt' RETURNING id
+)
+SELECT is((SELECT count(*) FROM edited),0::bigint,'a peer cannot clear the owner date');
+SELECT throws_ok(:'copy_batch','42501','IMAP COPY access denied','foreign selected mailbox cannot copy the batch');
+SELECT set_config('app.current_user_id','37212501',true),set_config('app.current_mailbox_id',:mb::text,true);
+SELECT throws_ok(:'copy_batch','BZ001','IMAP COPY exceeds mailbox quota','dated sources still charge the full batch');
+RESET ROLE;
+SELECT ok((SELECT used_bytes=80 FROM public.mailboxes WHERE id=:mb AND user_id=37212501)
+          AND (SELECT imap_uid_next=:uid_next FROM public.tags WHERE mailbox_id=:mb AND id=:dst)
+          AND NOT EXISTS (SELECT FROM public.messages WHERE mailbox_id=:mb AND folder_id=:dst)
+          AND NOT EXISTS (SELECT FROM public.mailbox_audit_log WHERE mailbox_id=:mb AND action='imap_copy'),
+          'denied batches leave quota, UIDNEXT, destination and audit unchanged');
+UPDATE public.mailboxes SET quota_bytes=150 WHERE id=:mb AND user_id=37212501;
+SET LOCAL ROLE setjoin_app;
+INSERT INTO copied_dates SELECT * FROM public.imap_batch_copy(:mb,:src,:dst,:'ids',:'receipts',:'uids');
+SELECT is(current_setting('TimeZone'),'Pacific/Kiritimati','COPY restores the caller time zone');
+SELECT is((SELECT count(*) FROM public.messages m JOIN expected_dates e
+             ON (m.id,m.received_at)=(e.id,e.receipt)
+            WHERE m.mailbox_id=:mb AND m.folder_id=:src
+              AND (m.imap_internal_date,m.imap_internal_zone) IS NOT DISTINCT FROM (e.civil,e.zone)),
+          7::bigint,'the owner still reads all original pairs at their exact locators');
+RESET ROLE;
+
+SELECT is((SELECT count(*) FROM copied_dates),7::bigint,'one mapping per selected source');
+SELECT ok((
+  SELECT count(DISTINCT m.id)=7 AND count(DISTINCT m.imap_uid)=7
+     AND count(DISTINCT c.ordinal)=7 AND count(DISTINCT m.tableoid)=2
+  FROM copied_dates c JOIN expected_dates e ON e.uid=c.ordinal
+  JOIN public.messages s ON (s.id,s.received_at)=(e.id,e.receipt)
+  JOIN public.messages m ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+  JOIN public.message_tags t ON (t.message_id,t.received_at)=(m.id,m.received_at)
+  JOIN public.message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+ WHERE s.mailbox_id=:mb AND m.mailbox_id=:mb AND m.folder_id=:dst AND t.tag_id=:dst AND t.is_primary
+   AND (c.source_id,c.source_received_at,c.source_uid)=(e.id,e.receipt,e.uid)
+   AND m.id<>ALL(:'ids'::bigint[]) AND m.received_at=e.receipt AND s.tableoid=m.tableoid
+   AND m.imap_uid=c.destination_uid AND t.imap_uid=c.destination_uid AND c.destination_uid=:uid_next+e.uid-1
+   AND m.raw_ref='same-mime' AND r.policy_id=:policy AND r.expires_at=e.receipt+interval '312 hours'
+   AND (m.imap_internal_date,m.imap_internal_zone) IS NOT DISTINCT FROM (e.civil,e.zone)),
+   'fresh IDs and ordered UIDs preserve each pair, receipt partition and 13-day expiry');
+SELECT is((SELECT count(*) FROM copied_dates c
+           JOIN public.messages m ON (m.id,m.received_at)=(c.destination_id,c.destination_received_at)
+           JOIN public.message_attachments a ON (a.message_id,a.received_at)=(m.id,m.received_at)
+           WHERE m.mailbox_id=:mb AND m.folder_id=:dst AND c.ordinal=1 AND m.has_attachments
+             AND a.id<>:part_id AND a.received_at=:'june_receipt' AND a.blob_sha256=:'part_sha'
+             AND a.filename='date.txt' AND a.size_bytes=9),
+          1::bigint,'COPY creates independent attachment metadata at the original receipt');
+SELECT is((SELECT used_bytes FROM public.mailboxes WHERE id=:mb AND user_id=37212501),
+          150::bigint,'successful COPY charges exactly seven messages');
+SELECT * FROM finish();
+ROLLBACK;

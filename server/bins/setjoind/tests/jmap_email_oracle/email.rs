@@ -34,7 +34,7 @@ impl Step<'_> {
                 (
                     "Email/changes",
                     json!({"accountId":account,"oldState":"0","newState":state,
-                    "hasMoreChanges":false,"created":[],"updated":[a.two_labels],"destroyed":[]}),
+                    "hasMoreChanges":false,"created":[],"updated":[first],"destroyed":[]}),
                 )
             }
             "email-changes-state-ahead" => problem(

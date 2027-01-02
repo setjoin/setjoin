@@ -2,12 +2,8 @@
 //! authorize the complete bounded result set before disclosing overflow.
 
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+use setjoin_http_wire::eas_search as wire;
 use setjoin_rules::eas_push_search_scope_guard::MAX_RESULTS;
-
-#[path = "../../../http-wire/src/wbxml.rs"]
-mod wbxml;
-#[path = "../../../http-wire/src/eas_search.rs"]
-mod wire;
 
 // As in eas_push_search_e2e, replace only the database-minted principals.
 // The production guard and mailbox authority still make all decisions.

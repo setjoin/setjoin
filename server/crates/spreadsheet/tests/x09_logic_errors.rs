@@ -97,14 +97,21 @@ fn switch_accepts_at_most_126_pairs_without_a_default() {
 }
 
 #[test]
-fn error_handlers_reject_non_scalar_inputs_before_spill_execution() {
-    for formula in [
-        "=IFERROR({#DIV/0!},99)",
-        "=IFNA({#N/A},99)",
-        "=IFERROR(A1:A2/0,99)",
-        "=IFERROR(A1:A2,99)",
-        "=IFNA(A1:A2,99)",
-        "=IFERROR(A:A,99)",
+fn error_handlers_replace_matching_elements_and_bound_spill_execution() {
+    // X09 replaces only matching elements. C04 keeps 1x1 results scalar,
+    // spills larger arrays, and refuses to materialize a whole column.
+    for (formula, first, second) in [
+        ("=IFERROR({#DIV/0!},99)", Number(99.), None),
+        ("=IFNA({#N/A},99)", Number(99.), None),
+        ("=IFERROR(A1:A2/0,99)", Number(99.), Some(Number(99.))),
+        ("=IFERROR(A1:A2,99)", Number(1.), Some(Number(2.))),
+        ("=IFNA(A1:A2,99)", Number(1.), Some(Number(2.))),
+        (
+            "=IFNA({#N/A;#DIV/0!},99)",
+            Number(99.),
+            Some(error("#DIV/0!")),
+        ),
+        ("=IFERROR(A:A,99)", error("#VALUE!"), None),
     ] {
         let mut workbook = Workbook::new();
         workbook
@@ -116,18 +123,34 @@ fn error_handlers_reject_non_scalar_inputs_before_spill_execution() {
         let anchor = a1("B1");
         workbook.set_formula(0, anchor, formula).expect(formula);
         workbook.recalculate().expect(formula);
-        assert_eq!(
-            workbook.effective_value(0, anchor),
-            Some(&error("#VALUE!")),
-            "{formula}"
-        );
-        assert!(workbook.spill_ranges(0).is_empty(), "{formula}");
-        assert!(workbook.spill_diagnostic(0, anchor).is_none(), "{formula}");
-        assert_eq!(
-            workbook.evaluate_cell(0, anchor).expect(formula),
-            error("#VALUE!"),
-            "{formula}"
-        );
+        let mut reopened =
+            Workbook::from_bytes(&workbook.to_bytes().expect(formula)).expect(formula);
+        reopened.recalculate_incremental().expect(formula);
+        for book in [&workbook, &reopened] {
+            assert_eq!(book.effective_value(0, anchor), Some(&first), "{formula}");
+            assert_eq!(
+                book.evaluate_cell(0, anchor).expect(formula),
+                first,
+                "{formula}"
+            );
+            assert!(book.spill_diagnostic(0, anchor).is_none(), "{formula}");
+            assert_eq!(
+                book.spill_ranges(0).len(),
+                usize::from(second.is_some()),
+                "{formula}"
+            );
+            assert_eq!(
+                book.spill_range(0, anchor).map(|r| r.end),
+                second.as_ref().map(|_| a1("B2")),
+                "{formula}"
+            );
+            assert_eq!(
+                book.spilled_value(0, a1("B2")),
+                second.as_ref(),
+                "{formula}"
+            );
+            assert!(book.cell(0, a1("B2")).is_none(), "{formula}");
+        }
     }
 }
 

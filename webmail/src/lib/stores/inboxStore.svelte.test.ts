@@ -29,7 +29,8 @@ vi.mock('$lib/jmap/client', () => ({
 	emailGetWithState: async (...a: unknown[]) => ({ list: await emailGet(...a), state: '1' }),
 	emailChanges: vi.fn(),
 	mailboxState: vi.fn().mockResolvedValue('1'),
-	isJmapMethodError: () => false,
+	isJmapMethodError: (error: { jmapType?: string } | null, type?: string) =>
+		!!error?.jmapType && (!type || error.jmapType === type),
 	emailSubmissionQuery: (...a: unknown[]) => emailSubmissionQuery(...a),
 	emailSubmissionGet: (...a: unknown[]) => emailSubmissionGet(...a),
 	emailBundles: (...a: unknown[]) => emailBundles(...a),
@@ -193,6 +194,22 @@ describe('InboxStore.loadEmails — standard Email/query path', () => {
 		expect(s.currentPosition).toBe(4);
 	});
 
+	it('restarts pagination when the Inbox search changed before load-more', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['old'], total: 2 })
+			.mockResolvedValueOnce({ ids: ['new'], total: 2 });
+		emailGet.mockResolvedValueOnce([em('old')]).mockResolvedValueOnce([em('new')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		await s.loadEmails();
+		s.rawSearch = 'report';
+		await s.loadEmails(false);
+		expect(emailQuery.mock.calls[1][3]).toBeUndefined();
+		expect(s.emails.map(row => row.id)).toEqual(['new']);
+		expect(s.appliedSearch).toBe('report');
+		expect(s.listConfirmed).toBe(true);
+	});
+
 	it('attaches SearchSnippet/get highlights to matching emails on a text search', async () => {
 		emailQuery.mockResolvedValue({ ids: ['e1', 'e2'], total: 2, position: 0 });
 		emailGet.mockResolvedValue([em('e1'), em('e2')]);
@@ -247,6 +264,56 @@ describe('InboxStore.loadEmails — standard Email/query path', () => {
 });
 
 describe('InboxStore.loadEmails — Scheduled view (B2 EmailSubmission path)', () => {
+	it('drops an unapplied query and does not persist a search or sort for the submissions list', async () => {
+		const s = new InboxStore();
+		s.rawSearch = 'subject:earlier';
+		await s.loadEmails();
+		expect(s.appliedSearch).toBe('subject:earlier');
+		s.rawSearch = 'is:unread';
+		const previousSort = [s.sortProperty, s.sortAsc];
+		s.view = 'scheduled';
+		await s.loadEmails();
+		expect(s.rawSearch).toBe('');
+		expect(s.appliedSearch).toBe('');
+		expect(s.listConfirmed).toBe(true);
+		s.rawSearch = 'late input';
+		s.setSort('subject', !s.sortAsc);
+		await s.saveSearch('Unsupported', 'is:unread');
+		expect(savedSearchSet).not.toHaveBeenCalled();
+		expect([s.sortProperty, s.sortAsc]).toEqual(previousSort);
+		expect(s.rawSearch).toBe('');
+		expect(s.appliedSearch).toBe('');
+		expect(s.listConfirmed).toBe(true);
+		expect(emailSubmissionQuery).toHaveBeenCalledExactlyOnceWith({}, undefined, 50, expect.any(AbortSignal));
+		expect(emailQuery).toHaveBeenCalledOnce();
+	});
+
+	it('discards an earlier search and retires a pending submission read on a mailbox switch', async () => {
+		const search = Promise.withResolvers<{ ids: string[] }>();
+		const submissions = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(search.promise);
+		emailSubmissionQuery.mockReturnValueOnce(submissions.promise);
+		const s = new InboxStore();
+		s.rawSearch = 'report';
+		const old = s.loadEmails();
+		s.selectView('scheduled');
+		expect(s.rawSearch).toBe('');
+		search.resolve({ ids: ['old'] });
+		await old;
+		expect(s.appliedSearch).toBe('');
+		expect(emailGet).not.toHaveBeenCalled();
+		s.accountOverride = 'team';
+		submissions.resolve({ ids: ['personal'] });
+		await submissions.promise;
+		expect(s.view).toBe('inbox');
+		s.selectView('scheduled');
+		expect(s.view).toBe('inbox');
+		expect(s.listConfirmed).toBe(false);
+		expect(emailSubmissionQuery).toHaveBeenCalledOnce();
+		expect(emailSubmissionGet).not.toHaveBeenCalled();
+		expect(s.emails).toEqual([]);
+	});
+
 	it('loads via EmailSubmission APIs and records sendAt in scheduledMap', async () => {
 		emailSubmissionQuery.mockResolvedValue({ ids: ['sub1'], total: 1, position: 0 });
 		emailSubmissionGet.mockResolvedValue([{ id: 'sub1', emailId: 'e9', sendAt: '2026-07-01T10:00:00Z' }]);
@@ -261,6 +328,58 @@ describe('InboxStore.loadEmails — Scheduled view (B2 EmailSubmission path)', (
 		expect(emailQuery).not.toHaveBeenCalled();
 		expect(s.emails.map((e) => e.id)).toEqual(['e9']);
 		expect(s.scheduledMap['e9']).toBe('2026-07-01T10:00:00Z');
+		s.selectTag('mb-finance');
+		await vi.waitFor(() => expect(s.listConfirmed).toBe(true));
+		expect(s.isScheduled).toBe(false);
+		expect(s.scheduledMap).toEqual({});
+		expect(emailQuery.mock.calls[0][0]).toEqual({ inMailbox: 'mb-finance' });
+		s.rawSearch = 'receipt';
+		await s.loadEmails();
+		expect(emailQuery.mock.calls[1][0]).toEqual({ inMailbox: 'mb-finance', text: 'receipt' });
+		expect(s.appliedSearch).toBe('receipt');
+		expect(emailSubmissionQuery).toHaveBeenCalledOnce();
+	});
+
+	it('does not repeat a scheduled page or fetch an ambiguous set of submission IDs', async () => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: [], total: 2 })
+			.mockResolvedValueOnce({ ids: ['sub1', 'sub1'], total: 2 });
+		await s.loadEmails();
+		expect(s.hasMore).toBe(false);
+		await expect(s.loadEmails()).rejects.toThrow('Invalid scheduled query');
+		expect(emailSubmissionGet).not.toHaveBeenCalled();
+	});
+
+	it.each([null, 1, 'sub1', { id: 'other', emailId: 'e1' }, { id: 'sub1', emailId: '' }])(
+		'rejects invalid scheduled submission %j before fetching mail', async (submission) => {
+			const s = new InboxStore();
+			s.view = 'scheduled';
+			emailSubmissionQuery.mockResolvedValueOnce({ ids: ['sub1'], total: 1 });
+			emailSubmissionGet.mockResolvedValueOnce([submission]);
+			await expect(s.loadEmails()).rejects.toThrow('Invalid scheduled submissions');
+			expect(emailGet).not.toHaveBeenCalled();
+			expect(s.listConfirmed).toBe(false);
+			expect(s.emails).toEqual([]);
+			expect(s.scheduledMap).toEqual({});
+		},
+	);
+
+	it('keeps scheduled query order and rejects an unrelated message without committing a partial page', async () => {
+		const s = new InboxStore();
+		s.view = 'scheduled';
+		emailSubmissionQuery.mockResolvedValueOnce({ ids: ['sub1', 'sub2'], total: 3 })
+			.mockResolvedValueOnce({ ids: ['sub3'], position: 2, total: 3 });
+		emailSubmissionGet.mockResolvedValueOnce([{ id: 'sub2', emailId: 'e2' }, { id: 'sub1', emailId: 'e1' }])
+			.mockResolvedValueOnce([{ id: 'sub3', emailId: 'e3', sendAt: '2026-07-01T10:00:00Z' }]);
+		emailGet.mockResolvedValueOnce([em('e2'), em('e1')]).mockResolvedValueOnce([em('other')]);
+		await s.loadEmails();
+		expect(s.emails.map(row => row.id)).toEqual(['e1', 'e2']);
+		await expect(s.loadEmails(false)).rejects.toThrow('Invalid scheduled messages');
+		expect(s.emails.map(row => row.id)).toEqual(['e1', 'e2']);
+		expect(s.scheduledMap).toEqual({});
+		expect(s.currentPosition).toBe(2);
+		expect(s.loadingMore).toBe(false);
 	});
 
 	it('handles empty reset and appends a later scheduled page without sendAt', async () => {
@@ -369,6 +488,19 @@ describe('InboxStore.selectTag', () => {
 });
 
 describe('InboxStore — derived reactivity', () => {
+	it('reacts to the first workspace’s in-place mutation locks', () => {
+		const cleanup = $effect.root(() => {
+			const s = new InboxStore();
+			const busy = $derived(s.mutating.has('thread'));
+			expect(busy).toBe(false);
+			s.mutating.add('thread');
+			expect(busy).toBe(true);
+			s.mutating.delete('thread');
+			expect(busy).toBe(false);
+		});
+		cleanup();
+	});
+
 	it('counts, flatForView, effectiveViewMode, selectedRole, and threadList recompute on state change', () => {
 		const cleanup = $effect.root(() => {
 			const s = new InboxStore();
@@ -402,6 +534,11 @@ describe('InboxStore — derived reactivity', () => {
 			flushSync();
 			expect(s.flatForView).toBe(true);
 			expect(s.selectedRole).toBe('inbox');
+
+			s.mailboxes = [...MAILBOXES, mb('label', { name: 'Archive', role: 'archive', myRights: { mayRename: true } })];
+			s.tagFilter = 'label';
+			flushSync();
+			expect(s.selectedRole).toBe('inbox');
 		});
 		cleanup();
 	});
@@ -429,6 +566,60 @@ describe('InboxStore — derived reactivity', () => {
 });
 
 describe('InboxStore.handleSyncWakeup & teardown', () => {
+	it('does not restore a personal deep link after a shared mailbox has loaded', async () => {
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(query.promise);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.onAfterPushReload = vi.fn();
+		const wakeup = s.handleSyncWakeup({ Email: '2' });
+		s.accountOverride = 'shared-1';
+		s.mailboxes = MAILBOXES;
+		await s.loadEmails();
+		expect(s.listConfirmed).toBe(true);
+		query.resolve({ ids: ['old'] });
+		await wakeup;
+		expect(s.onAfterPushReload).not.toHaveBeenCalled();
+	});
+
+	it('leaves the active read in control when a cancelled wakeup arrives', async () => {
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(query.promise);
+		emailGet.mockResolvedValueOnce([em('current')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.onAfterPushReload = vi.fn();
+		const active = s.loadEmails();
+		const cancelled = new AbortController();
+		cancelled.abort();
+		await s.handleSyncWakeup({ Email: '2' }, { signal: cancelled.signal });
+		expect(emailQuery).toHaveBeenCalledOnce();
+		expect(s.onAfterPushReload).not.toHaveBeenCalled();
+		expect(s.loading).toBe(true);
+		query.resolve({ ids: ['current'] });
+		await active;
+		expect(s.emails.map(row => row.id)).toEqual(['current']);
+		expect(s.loading).toBe(false);
+		expect(s.loadingMore).toBe(false);
+	});
+
+	it('drops a personal reload hook after a shared mailbox has loaded', async () => {
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		emailQuery.mockReturnValueOnce(query.promise).mockResolvedValueOnce({ ids: [] });
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.onAfterPushReload = vi.fn();
+		const wakeup = s.handleSyncWakeup({ Email: '2' });
+		expect(emailQuery).toHaveBeenCalledOnce();
+		s.accountOverride = 'shared-1';
+		s.mailboxes = MAILBOXES;
+		await s.loadEmails();
+		expect(s.listConfirmed).toBe(true);
+		query.resolve({ ids: ['personal'] });
+		await wakeup;
+		expect(s.onAfterPushReload).not.toHaveBeenCalled();
+	});
+
 	it('ignores own-mail wakeups in shared context and runs the post-reload hook otherwise', async () => {
 		emailQuery.mockResolvedValue({ ids: [], total: 0, position: 0 });
 		const s = new InboxStore();
@@ -475,6 +666,39 @@ describe('InboxStore ancillary data and controls', () => {
 		emailBundles.mockRejectedValueOnce(new Error('offline'));
 		await s.loadBundles(true);
 		expect(s.bundles).toEqual([]);
+	});
+
+	it('stops a disabled bundle read during discovery', async () => {
+		const session = Promise.withResolvers<void>();
+		loadSession.mockReturnValueOnce(session.promise);
+		const s = new InboxStore();
+		const read = s.loadBundles(true);
+		await s.loadBundles(false);
+		session.resolve();
+		await read;
+		expect(emailBundles).not.toHaveBeenCalled();
+		expect(s.bundles).toEqual([]);
+	});
+
+	it('ignores a late bundle response after opt-out and a stale failure after refresh', async () => {
+		const first = Promise.withResolvers<{ bundles: { id: string }[] }>();
+		const second = Promise.withResolvers<never>();
+		emailBundles.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+			.mockResolvedValueOnce({ bundles: [{ id: 'latest' }] });
+		const s = new InboxStore();
+		const beforeDisable = s.loadBundles(true);
+		await vi.waitFor(() => expect(emailBundles).toHaveBeenCalledOnce());
+		await s.loadBundles(false);
+		first.resolve({ bundles: [{ id: 'old' }] });
+		await beforeDisable;
+		expect(s.bundles).toEqual([]);
+
+		const beforeRefresh = s.loadBundles(true);
+		await vi.waitFor(() => expect(emailBundles).toHaveBeenCalledTimes(2));
+		await s.loadBundles(true);
+		second.reject(new Error('offline'));
+		await beforeRefresh;
+		expect(s.bundles).toEqual([{ id: 'latest' }]);
 	});
 
 	it('refreshes own and shared mailboxes with fail-closed shared access handling', async () => {
@@ -1127,6 +1351,121 @@ describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
 });
 
 describe('InboxStore follow-up reads', () => {
+	it.each([
+		['snippet', 'forbidden'], ['detail', 'forbidden'], ['write', 'forbidden'],
+		['snippet', 'urn:ietf:params:jmap:error:accountNotFound'],
+		['detail', 'urn:ietf:params:jmap:error:forbidden'],
+		['thread', 'urn:ietf:params:jmap:error:accountNotFound'],
+	])('withdraws shared mail on a current %s denial (%s)', async (source, jmapType) => {
+		const s = new InboxStore();
+		s.accountOverride = 'team';
+		s.mailboxes = MAILBOXES;
+		const row = em('a', { bodyText: 'shared' });
+		s.emails = [row];
+		s.selectedEmail = row;
+		s.threadEmails = [row];
+		const workspace = s.workspaceSignal;
+		const denial = Object.assign(new Error('denied'), { jmapType });
+		if (source === 'snippet') {
+			s.rawSearch = 'report';
+			emailQuery.mockResolvedValueOnce({ ids: ['a'], total: 1, position: 0 });
+			emailGet.mockResolvedValueOnce([row]);
+			searchSnippetGet.mockRejectedValueOnce(denial);
+			await s.loadEmails();
+			expect(searchSnippetGet).toHaveBeenCalledOnce();
+		} else if (source === 'detail') {
+			emailGet.mockRejectedValueOnce(denial);
+			await expect(s.loadSelectedEmail(row, () => true)).rejects.toBe(denial);
+		} else if (source === 'thread') {
+			threadGet.mockRejectedValueOnce(denial);
+			await s.loadThread(row);
+			expect(threadGet).toHaveBeenCalledOnce();
+		} else {
+			emailSet.mockRejectedValueOnce(denial);
+			await expect(new EmailActionStore(s).dispatch({ type: 'star', email: row })).rejects.toBe(denial);
+		}
+		expect(workspace.aborted).toBe(true);
+		expect(s.accessRevoked).toBe(true);
+		expect(s.mailboxes).toEqual([]);
+		expect(s.emails).toEqual([]);
+		expect(s.selectedEmail).toBeNull();
+		expect(s.threadEmails).toEqual([]);
+	});
+
+	it('retires a pending write across a mailbox round trip without blocking the new row', async () => {
+		const s = new InboxStore();
+		s.accountOverride = 'team';
+		const actions = new EmailActionStore(s);
+		const discovery = Promise.withResolvers<void>();
+		loadSession.mockReturnValueOnce(discovery.promise);
+		emailSet.mockReset().mockResolvedValue({ kind: 'online', response: { updated: { a: null } } });
+		const pending = actions.dispatch({ type: 'star', email: em('a') });
+		s.accountOverride = null;
+		s.accountOverride = 'team';
+		s.emails = [em('a')];
+		await actions.dispatch({ type: 'star', email: s.emails[0] });
+		discovery.resolve();
+		await expect(pending).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).toHaveBeenCalledOnce();
+		expect(s.emails[0].keywords?.$flagged).toBe(true);
+	});
+
+	it('retires a superseded detail failure but still reports a current failure', async () => {
+		const s = new InboxStore();
+		const row = em('a');
+		s.selectedEmail = row;
+		const older = Promise.withResolvers<Email[]>();
+		emailGet.mockReturnValueOnce(older.promise).mockRejectedValueOnce(new Error('current'));
+		const pending = s.loadSelectedEmail(row, () => true, '41');
+		await expect(s.loadSelectedEmail(row, () => true, '41')).rejects.toThrow('current');
+		older.reject(new Error('superseded'));
+		await expect(pending).resolves.toBeUndefined();
+	});
+
+	it.each(['thread', 'detail'])('keeps a newer reply address when an earlier %s read finishes last', async first => {
+		const s = new InboxStore();
+		const row = em('a');
+		s.selectedEmail = row;
+		const older = Promise.withResolvers<Email[]>();
+		threadGet.mockResolvedValueOnce([{ id: 'a', emailIds: ['a', 'b'] }]);
+		const other = em('b', { threadId: 'a' });
+		const current = em('a', { replyTo: [{ email: 'current@example.test' }] });
+		const old = em('a', { replyTo: [{ email: 'old@example.test' }] });
+		emailGet.mockReturnValueOnce(older.promise)
+			.mockResolvedValueOnce(first === 'thread' ? [current] : [current, other]);
+		const detail = () => s.loadSelectedEmail(row, () => true, '41');
+		const thread = () => s.loadThread(row, '41');
+		const pending = first === 'thread' ? thread() : detail();
+		await vi.waitFor(() => expect(emailGet).toHaveBeenCalledOnce());
+		await (first === 'thread' ? detail() : thread());
+		older.resolve(first === 'thread' ? [old, other] : [old]);
+		await pending;
+		expect(s.threadEmails.map(card => card.id)).toEqual(['a', 'b']);
+		for (const copy of [s.selectedEmail, s.threadEmails[0], s.replyProjection]) {
+			expect(copy?.replyTo).toEqual([{ email: 'current@example.test' }]);
+		}
+	});
+
+	it.each(['reopen', 'refresh'])('discards older detail and reply data after a same-ID %s', async action => {
+		const s = new InboxStore();
+		const row = em('a');
+		const stale = Promise.withResolvers<Email[]>();
+		emailGet.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([em('a', { bodyText: 'current' })]);
+		s.selectedEmail = row;
+		const pending = s.loadSelectedEmail(row, () => true, '41');
+		if (action === 'reopen') {
+			s.selectedEmail = null;
+			s.selectedEmail = row;
+		} else {
+			await s.loadSelectedEmail(row, () => true, '41');
+		}
+		stale.resolve([em('a', { bodyText: 'stale' })]);
+		await pending;
+		const expected = action === 'reopen' ? undefined : 'current';
+		expect(s.selectedEmail?.bodyText).toBe(expected);
+		expect(s.replyProjection?.bodyText).toBe(expected);
+	});
+
 	it.each([true, false])('keeps an unflag when Email/get finishes before confirmation: %s', async readFirst => {
 		const s = new InboxStore();
 		const actions = new EmailActionStore(s);
@@ -1191,6 +1530,9 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 		{ id: 'wrong', emailIds: ['opened', 'b'] },
 		{ id: 't1', emailIds: ['b'] },
 		{ id: 't1', emailIds: [] },
+		{ id: 't1', emailIds: 'opened' },
+		{ id: 't1', emailIds: ['opened', null] },
+		{ id: 't1', emailIds: ['opened', 'opened'] },
 	])('rejects mismatched Thread/get metadata %j before fetching cards', async (thread) => {
 		threadGet.mockResolvedValue([thread]);
 		const s = new InboxStore();

@@ -7,7 +7,7 @@
 --     - Empty mailbox (`jmap_email_state = 0`) → `HIGHESTMODSEQ 1`.
 --     - First mutation (`jmap_email_state = 1`) → `MODSEQ 2` (`> 1`), so
 --       `FETCH ... (CHANGEDSINCE 1)` never misses the first delivery.
---   * Pure SECURITY INVOKER with pinned search_path = pg_catalog, public: runs
+--   * Pure SECURITY INVOKER with a pinned search_path. Runs
 --     under setjoin_app with fail-closed app.current_mailbox_id GUC verification
 --     (only rolsuper / rolbypassrls roles bypass GUC matching) and explicit R1
 --     mailbox_id predicates on every user-data table.
@@ -55,11 +55,12 @@ CREATE OR REPLACE FUNCTION imap_vanished_uids_since(
   p_use_membership_uid BOOLEAN  DEFAULT FALSE,
   p_known_uids         BIGINT[] DEFAULT NULL
 ) RETURNS JSONB
-LANGUAGE plpgsql STABLE
-SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_scoped_mb       BIGINT;
   v_current         BIGINT;
+  v_recovery_source BOOLEAN;
   v_highest         BIGINT;
   v_since_modseq    BIGINT := GREATEST(COALESCE(p_since_modseq, 0), 0);
   v_since_state     BIGINT := GREATEST(GREATEST(COALESCE(p_since_modseq, 0), 0) - 1, 0);
@@ -90,8 +91,9 @@ BEGIN
   END IF;
 
   -- R1: verify ownership of p_tag_id within p_mailbox_id.
-  SELECT COALESCE(m.jmap_email_state, 0)
-    INTO v_current
+  SELECT COALESCE(m.jmap_email_state, 0),
+         t.exclusive_group = 'location' AND t.name <> 'Inbox'
+    INTO v_current, v_recovery_source
     FROM public.mailboxes m
     JOIN public.tags t ON t.mailbox_id = m.id
    WHERE m.id = p_mailbox_id
@@ -198,108 +200,64 @@ BEGIN
     );
   END IF;
 
-  IF p_use_membership_uid THEN
-    -- Per-folder membership UID mode: vanished UIDs strictly require journal
-    -- state_seq > v_since_state AND l.retired_modseq > v_since_modseq so an
-    -- earlier move-out/move-back membership UID is NEVER re-reported on a later
-    -- expunge.
-    SELECT COALESCE(array_agg(DISTINCT l.imap_uid ORDER BY l.imap_uid), '{}'::BIGINT[])
-      INTO v_vanished
+  -- An Email/recover 'created' row can also retire a location. Match the
+  -- selected tag and entity at that exact MODSEQ. A later flag change or
+  -- move must never lend its legacy UID to an earlier retirement. Old
+  -- recovery rows recorded the destination Inbox instead of the source.
+  WITH candidates AS (
+    SELECT CASE
+             WHEN p_use_membership_uid THEN l.imap_uid
+             WHEN j.op = 'created' THEN j.imap_uid
+             ELSE COALESCE(j.imap_uid, (
+               SELECT m.imap_uid FROM public.messages m
+                WHERE m.id = j.entity_id AND m.mailbox_id = p_mailbox_id
+                LIMIT 1
+             ))
+           END AS uid
       FROM public.jmap_changes_journal j
-      JOIN public.imap_membership_uid_ledger l
+      LEFT JOIN public.imap_membership_uid_ledger l
         ON l.tag_id = p_tag_id
        AND l.message_id = j.entity_id
+       AND l.active = FALSE
+       AND l.retired_modseq > v_since_modseq
+       AND l.retired_modseq = j.state_seq + 1
      WHERE j.mailbox_id = p_mailbox_id
        AND j.datatype = 'email'
-       AND j.state_seq > v_since_state
-       AND j.op IN ('destroyed', 'updated')
-       AND l.imap_uid > 0
-       AND l.active = FALSE
-       AND l.retired_modseq IS NOT NULL
-       AND l.retired_modseq > v_since_modseq
-       AND (p_known_uids IS NULL OR l.imap_uid = ANY(p_known_uids))
-       AND NOT EXISTS (
-         SELECT 1
-           FROM public.messages m
-           JOIN public.message_tags mt
-             ON mt.message_id = m.id
-            AND mt.received_at = m.received_at
-          WHERE m.mailbox_id = p_mailbox_id
-            AND mt.tag_id = p_tag_id
-            AND mt.is_primary = TRUE
-            AND mt.imap_uid = l.imap_uid
-       );
-  ELSE
-    -- Legacy messages.imap_uid mode: recover UID from jmap_changes_journal.imap_uid
-    -- (preserved even after hard DELETE) with fallback to messages.imap_uid.
-    -- Strictly requires j.state_seq > v_since_state and (when correlated via ledger)
-    -- l.retired_modseq > v_since_modseq so earlier moves are never re-reported.
-    SELECT COALESCE(array_agg(DISTINCT cand.uid ORDER BY cand.uid), '{}'::BIGINT[])
-      INTO v_vanished
-      FROM (
-        SELECT COALESCE(
-                 j.imap_uid,
-                 (SELECT m.imap_uid
-                    FROM public.messages m
-                   WHERE m.id = j.entity_id
-                     AND m.mailbox_id = p_mailbox_id
-                   LIMIT 1)
-               ) AS uid,
-               j.entity_id
-          FROM public.jmap_changes_journal j
-         WHERE j.mailbox_id = p_mailbox_id
-           AND j.datatype = 'email'
-           AND j.state_seq > v_since_state
-           AND j.op IN ('destroyed', 'updated')
+       AND j.state_seq > v_since_state AND j.state_seq <= v_current
+       AND (
+         (j.op = 'created' AND v_recovery_source AND l.imap_uid IS NOT NULL
+          AND j.collection_id IN (p_tag_id, public.get_tag_id('Inbox', p_mailbox_id)))
+         OR (
+           j.op IN ('destroyed', 'updated')
            AND (
-             (
-               j.op = 'destroyed'
-               AND (
-                 j.collection_id = p_tag_id
-                 OR j.collection_id IS NULL
-                 OR EXISTS (
-                   SELECT 1
-                     FROM public.imap_membership_uid_ledger l
-                    WHERE l.tag_id = p_tag_id
-                      AND l.message_id = j.entity_id
-                      AND l.active = FALSE
-                      AND l.retired_modseq IS NOT NULL
-                      AND l.retired_modseq > v_since_modseq
-                 )
-               )
-             )
-             OR (
-               j.op = 'updated'
-               AND (
-                 j.collection_id = p_tag_id
-                 OR EXISTS (
-                   SELECT 1
-                     FROM public.imap_membership_uid_ledger l
-                    WHERE l.tag_id = p_tag_id
-                      AND l.message_id = j.entity_id
-                      AND l.active = FALSE
-                      AND l.retired_modseq IS NOT NULL
-                      AND l.retired_modseq > v_since_modseq
-                 )
-               )
-             )
+             l.imap_uid IS NOT NULL
+             -- Preserve direct legacy locators, including pre-ledger
+             -- destroys without a recorded collection. A creation alone
+             -- is never evidence of a removal.
+             OR (p_use_membership_uid IS NOT TRUE AND (
+               j.collection_id = p_tag_id
+               OR (j.op = 'destroyed' AND j.collection_id IS NULL)
+             ))
            )
-      ) cand
-     WHERE cand.uid IS NOT NULL
-       AND cand.uid > 0
-       AND (p_known_uids IS NULL OR cand.uid = ANY(p_known_uids))
-       AND NOT EXISTS (
-         SELECT 1
-           FROM public.messages m
-           JOIN public.message_tags mt
-             ON mt.message_id = m.id
-            AND mt.received_at = m.received_at
-          WHERE m.mailbox_id = p_mailbox_id
-            AND mt.tag_id = p_tag_id
-            AND mt.is_primary = TRUE
-            AND m.imap_uid = cand.uid
-       );
-  END IF;
+         )
+       )
+  )
+  SELECT COALESCE(array_agg(DISTINCT cand.uid ORDER BY cand.uid), '{}'::BIGINT[])
+    INTO v_vanished
+    FROM candidates cand
+   WHERE cand.uid > 0
+     AND (p_known_uids IS NULL OR cand.uid = ANY(p_known_uids))
+     AND NOT EXISTS (
+       SELECT 1
+         FROM public.messages m
+         JOIN public.message_tags mt
+           ON mt.message_id = m.id
+          AND mt.received_at = m.received_at
+        WHERE m.mailbox_id = p_mailbox_id
+          AND mt.tag_id = p_tag_id
+          AND mt.is_primary = TRUE
+          AND (CASE WHEN p_use_membership_uid THEN mt.imap_uid ELSE m.imap_uid END) = cand.uid
+     );
 
   RETURN jsonb_build_object(
     'highestModseq',  v_highest,

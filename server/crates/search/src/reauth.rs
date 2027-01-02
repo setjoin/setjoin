@@ -301,17 +301,20 @@ pub async fn reauthorize_drive_candidates(
 ) -> Result<Vec<AuthorizedDriveHit>, SearchError> {
     let mut ids: Vec<i64> = Vec::with_capacity(candidates.len());
     let mut space_ids: Vec<i64> = Vec::with_capacity(candidates.len());
-    let mut seen_keys: HashSet<(i64, i64)> = HashSet::with_capacity(candidates.len());
+    let mut sub_ids: Vec<i64> = Vec::with_capacity(candidates.len());
     for key in candidates {
-        match key {
-            DocumentKey::Drive { space_id, id } | DocumentKey::DriveFile { space_id, id, .. }
-                if seen_keys.insert((*space_id, *id)) =>
-            {
-                ids.push(*id);
-                space_ids.push(*space_id);
-            }
-            _ => {}
-        }
+        let (space_id, id, sub_id) = match *key {
+            DocumentKey::Drive { space_id, id } => (space_id, id, 0),
+            DocumentKey::DriveFile {
+                space_id,
+                id,
+                sub_id,
+            } if sub_id > 0 => (space_id, id, sub_id),
+            _ => continue,
+        };
+        ids.push(id);
+        space_ids.push(space_id);
+        sub_ids.push(sub_id);
     }
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -320,11 +323,12 @@ pub async fn reauthorize_drive_candidates(
     let user_id = tx.actor().get();
     let sql = "SELECT n.space_id, n.id, n.parent_id, n.kind, n.name, \
                       f.size_bytes, f.content_type, n.created_at \
-                 FROM unnest($2::bigint[], $3::bigint[]) WITH ORDINALITY AS cand(id, space_id, ord) \
+                 FROM unnest($2::bigint[], $3::bigint[], $5::bigint[]) \
+                      WITH ORDINALITY AS cand(id, space_id, sub_id, ord) \
                  JOIN ( \
                    SELECT DISTINCT l.space_id, x.node_id \
                      FROM ( \
-                       SELECT n2.space_id, array_agg(n2.id ORDER BY n2.id) AS node_ids \
+                       SELECT n2.space_id, array_agg(DISTINCT n2.id ORDER BY n2.id) AS node_ids \
                          FROM unnest($2::bigint[], $3::bigint[]) AS c2(id, space_id) \
                          JOIN public.drive_nodes n2 \
                            ON n2.id = c2.id AND n2.space_id = c2.space_id \
@@ -337,13 +341,19 @@ pub async fn reauthorize_drive_candidates(
                  ) r ON r.space_id = cand.space_id AND r.node_id = cand.id \
                  JOIN public.drive_nodes n ON n.space_id = r.space_id AND n.id = r.node_id \
                  LEFT JOIN public.drive_files f ON f.node_id = n.id \
+                WHERE cand.sub_id = 0 OR EXISTS ( \
+                      SELECT 1 FROM public.drive_file_versions dfv \
+                       WHERE dfv.id = cand.sub_id \
+                         AND dfv.file_node_id = n.id \
+                         AND dfv.space_id = n.space_id) \
                 ORDER BY cand.ord";
 
-    let params: [Param<'_>; 4] = [
+    let params: [Param<'_>; 5] = [
         (&user_id, Type::INT8),
         (&ids, Type::INT8_ARRAY),
         (&space_ids, Type::INT8_ARRAY),
         (&space_filter, Type::INT8),
+        (&sub_ids, Type::INT8_ARRAY),
     ];
 
     let rows = tx
@@ -420,6 +430,11 @@ where
     FallbackFut: Future<Output = Result<Vec<T>, SearchError>>,
 {
     let target = usize::from(page_limit.max(1));
+    let tier1_fallback = || async move {
+        let mut items = tier1_fallback().await?;
+        items.truncate(target);
+        Ok::<_, SearchError>(items)
+    };
     if base_query.visibility == SearchVisibility::Live
         && (base_query.metadata_only || base_query.calculate_total)
     {
@@ -464,22 +479,20 @@ where
             }
         };
 
-        if batch.tier == SearchTier::Tier1Pg || batch.degraded {
+        // A truncated batch would skip candidates when following its continuation.
+        let oversized = batch.keys.len() > query.effective_limit();
+        if batch.tier == SearchTier::Tier1Pg || batch.degraded || oversized {
             let items = tier1_fallback().await?;
             return Ok(AuthorizedPage {
                 items,
                 tier: SearchTier::Tier1Pg,
-                degraded: batch.degraded,
+                degraded: batch.degraded || oversized,
                 rounds,
                 inspected_candidates: inspected,
             });
         }
 
-        let allowed = MAX_OVERFETCH_CANDIDATES.saturating_sub(inspected);
-        let mut keys = batch.keys;
-        if keys.len() > allowed {
-            keys.truncate(allowed);
-        }
+        let keys = batch.keys;
         inspected = inspected.saturating_add(keys.len());
         let next_cursor = batch.continuation;
 
@@ -602,31 +615,40 @@ pub async fn reauthorize_admin_mail_candidates(
     candidates: &[DocumentKey],
     filter: &AdminMailReauthFilter,
 ) -> Result<Vec<AuthorizedAdminMailHit>, SearchError> {
+    let mut msg_mailboxes: Vec<i64> = Vec::new();
     let mut msg_ids: Vec<i64> = Vec::new();
     let mut msg_received_ats: Vec<Timestamp> = Vec::new();
     let mut msg_sub_ids: Vec<i64> = Vec::new();
     let mut msg_ords: Vec<i64> = Vec::new();
-    let mut neg_candidates: HashMap<i64, usize> = HashMap::new();
+    let mut neg_candidates: HashMap<DocumentKey, usize> = HashMap::new();
+    let mut fire_times = Vec::new();
 
     for (ord, key) in candidates.iter().enumerate() {
         match key {
             DocumentKey::Mail {
-                id, received_at, ..
+                mailbox_id,
+                id,
+                received_at,
             } if *id > 0 => {
+                msg_mailboxes.push(*mailbox_id);
                 msg_ids.push(*id);
                 msg_received_ats.push(*received_at);
                 msg_sub_ids.push(0);
                 msg_ords.push(i64::try_from(ord).unwrap_or(i64::MAX));
             }
-            DocumentKey::Mail { id, .. } if *id < 0 => {
-                neg_candidates.entry(*id).or_insert(ord);
+            DocumentKey::Mail {
+                id, received_at, ..
+            } if *id < 0 => {
+                neg_candidates.entry(key.clone()).or_insert(ord);
+                fire_times.push(*received_at);
             }
             DocumentKey::MailAttachment {
+                mailbox_id,
                 id,
                 received_at,
                 sub_id,
-                ..
             } if *id > 0 && *sub_id > 0 => {
+                msg_mailboxes.push(*mailbox_id);
                 msg_ids.push(*id);
                 msg_received_ats.push(*received_at);
                 msg_sub_ids.push(*sub_id);
@@ -639,11 +661,6 @@ pub async fn reauthorize_admin_mail_candidates(
     let mut ordered_hits: Vec<(usize, AuthorizedAdminMailHit)> = Vec::new();
 
     if !msg_ids.is_empty() {
-        let mailbox_ids = filter
-            .mailbox_ids
-            .as_ref()
-            .filter(|ids| !ids.is_empty())
-            .cloned();
         let from_pat = filter
             .from_addr
             .as_deref()
@@ -656,10 +673,12 @@ pub async fn reauthorize_admin_mail_candidates(
 
         let sql = "SELECT cand.ord, m.mailbox_id, m.id, m.received_at, \
                           coalesce(m.subject, ''), m.from_addr, m.is_deleted, m.held \
-                     FROM unnest($1::bigint[], $2::timestamptz[], $3::bigint[], $4::bigint[]) \
-                          AS cand(id, received_at, sub_id, ord) \
+                     FROM unnest($1::bigint[], $2::timestamptz[], $3::bigint[], \
+                                 $4::bigint[], $10::bigint[]) \
+                          AS cand(id, received_at, sub_id, ord, mailbox_id) \
                      JOIN public.messages m \
-                       ON m.id = cand.id AND m.received_at = cand.received_at \
+                       ON m.mailbox_id = cand.mailbox_id \
+                      AND m.id = cand.id AND m.received_at = cand.received_at \
                     WHERE ($5::boolean = true OR m.is_deleted = false) \
                       AND (cand.sub_id = 0 OR EXISTS ( \
                             SELECT 1 FROM public.message_attachments ma \
@@ -672,22 +691,23 @@ pub async fn reauthorize_admin_mail_candidates(
                       AND ($9::timestamptz IS NULL OR m.received_at <= $9) \
                     ORDER BY cand.ord";
 
-        let params: [Param<'_>; 9] = [
+        let params: [Param<'_>; 10] = [
             (&msg_ids, Type::INT8_ARRAY),
             (&msg_received_ats, Type::TIMESTAMPTZ_ARRAY),
             (&msg_sub_ids, Type::INT8_ARRAY),
             (&msg_ords, Type::INT8_ARRAY),
             (&include_deleted, Type::BOOL),
-            (&mailbox_ids, Type::INT8_ARRAY),
+            (&filter.mailbox_ids, Type::INT8_ARRAY),
             (&from_pat, Type::TEXT),
             (&date_from, Type::TIMESTAMPTZ),
             (&date_to, Type::TIMESTAMPTZ),
+            (&msg_mailboxes, Type::INT8_ARRAY),
         ];
         let rows = tx.query(sql, &params).await.map_err(|e| {
             SearchError::Database(format!("reauthorize_admin_mail_candidates: {e:?}"))
         })?;
 
-        let mut seen_msgs: HashSet<(i64, i64)> = HashSet::new();
+        let mut seen_msgs = HashSet::new();
         for row in &rows {
             let ord_i64: i64 = row
                 .try_get(0)
@@ -698,12 +718,12 @@ pub async fn reauthorize_admin_mail_candidates(
             let id: i64 = row
                 .try_get(2)
                 .map_err(|e| SearchError::Database(format!("decode admin mail id: {e}")))?;
-            if !seen_msgs.insert((mailbox_id, id)) {
-                continue;
-            }
             let received_at: Timestamp = row.try_get(3).map_err(|e| {
                 SearchError::Database(format!("decode admin mail received_at: {e}"))
             })?;
+            if !seen_msgs.insert((mailbox_id, id, received_at)) {
+                continue;
+            }
             let subject: String = row
                 .try_get(4)
                 .map_err(|e| SearchError::Database(format!("decode admin mail subject: {e}")))?;
@@ -734,23 +754,41 @@ pub async fn reauthorize_admin_mail_candidates(
     }
 
     if !neg_candidates.is_empty() {
-        let mailbox_ids = filter
-            .mailbox_ids
-            .as_ref()
-            .filter(|ids| !ids.is_empty())
-            .cloned();
         let date_from = filter.date_from;
         let date_to = filter.date_to;
-        let sql = "SELECT id::text, action_kind, fire_at, payload::text, mailbox_id \
-                     FROM public.scheduled_actions \
-                    WHERE status IN ('pending', 'enqueued', 'processing', 'failed') \
-                      AND ($1::bigint[] IS NULL OR mailbox_id = ANY($1::bigint[])) \
-                      AND ($2::timestamptz IS NULL OR fire_at >= $2) \
-                      AND ($3::timestamptz IS NULL OR fire_at <= $3)";
-        let params: [Param<'_>; 3] = [
-            (&mailbox_ids, Type::INT8_ARRAY),
+        let sql = "SELECT a.id::text, a.action_kind, a.fire_at, a.payload::text, a.mailbox_id, \
+                          d.subject, d.from_addr \
+                     FROM ( \
+                         SELECT id, action_kind, fire_at, payload, mailbox_id, \
+                                coalesce(payload->>'message_id', payload->>'messageId') AS draft_id, \
+                                coalesce(payload->>'received_at', payload->>'receivedAt') AS draft_ts \
+                           FROM public.scheduled_actions \
+                          WHERE status IN ('pending', 'enqueued', 'processing', 'failed') \
+                            AND fire_at = ANY($5::timestamptz[]) \
+                            AND ($1::bigint[] IS NULL OR mailbox_id = ANY($1::bigint[])) \
+                            AND ($2::timestamptz IS NULL OR fire_at >= $2) \
+                            AND ($3::timestamptz IS NULL OR fire_at <= $3) \
+                     ) a \
+                     LEFT JOIN LATERAL ( \
+                         SELECT m.id, coalesce(m.subject, '') AS subject, m.from_addr, m.is_deleted \
+                           FROM public.messages m \
+                          WHERE a.action_kind = 'send' AND m.mailbox_id = a.mailbox_id \
+                            AND m.id = CASE WHEN a.draft_id ~ '^[[:space:]]*[+]?[0-9]+[[:space:]]*$' \
+                                             AND pg_input_is_valid(a.draft_id, 'bigint') \
+                                            THEN a.draft_id::bigint END \
+                            AND (a.draft_ts IS NULL OR m.received_at = \
+                                 CASE WHEN pg_input_is_valid(a.draft_ts, 'timestamptz') \
+                                      THEN a.draft_ts::timestamptz END) \
+                          ORDER BY m.received_at DESC LIMIT 1 \
+                     ) d ON true \
+                    WHERE a.action_kind <> 'send' OR a.draft_id IS NULL \
+                       OR (d.id IS NOT NULL AND ($4::boolean OR d.is_deleted = false))";
+        let params: [Param<'_>; 5] = [
+            (&filter.mailbox_ids, Type::INT8_ARRAY),
             (&date_from, Type::TIMESTAMPTZ),
             (&date_to, Type::TIMESTAMPTZ),
+            (&filter.include_deleted, Type::BOOL),
+            (&fire_times, Type::TIMESTAMPTZ_ARRAY),
         ];
         let rows = tx.query(sql, &params).await.map_err(|e| {
             SearchError::Database(format!(
@@ -768,34 +806,58 @@ pub async fn reauthorize_admin_mail_candidates(
                 .try_get(0)
                 .map_err(|e| SearchError::Database(format!("decode scheduled id: {e}")))?;
             let doc_id = scheduled_action_doc_id(&action_id);
-            let Some(&ord) = neg_candidates.get(&doc_id) else {
-                continue;
-            };
             let action_kind: String = row
                 .try_get(1)
                 .map_err(|e| SearchError::Database(format!("decode scheduled kind: {e}")))?;
             let fire_at: Timestamp = row
                 .try_get(2)
                 .map_err(|e| SearchError::Database(format!("decode scheduled fire_at: {e}")))?;
-            let payload_text: String = row
-                .try_get(3)
-                .map_err(|e| SearchError::Database(format!("decode scheduled payload: {e}")))?;
             let mb: Option<i64> = row
                 .try_get(4)
                 .map_err(|e| SearchError::Database(format!("decode scheduled mailbox_id: {e}")))?;
+            let Some(mailbox_id) = mb.filter(|id| *id > 0) else {
+                continue;
+            };
+            let Some(&ord) = neg_candidates.get(&DocumentKey::Mail {
+                mailbox_id,
+                id: doc_id,
+                received_at: fire_at,
+            }) else {
+                continue;
+            };
+            let payload_text: String = row
+                .try_get(3)
+                .map_err(|e| SearchError::Database(format!("decode scheduled payload: {e}")))?;
             let payload_json: serde_json::Value =
-                serde_json::from_str(&payload_text).unwrap_or(serde_json::Value::Null);
-            let subject = payload_json
-                .get("subject")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&action_kind)
-                .to_owned();
-            let from_addr = payload_json
-                .get("from")
-                .or_else(|| payload_json.get("from_addr"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+                serde_json::from_str(&payload_text).map_err(|e| {
+                    SearchError::Database(format!("decode scheduled mail payload: {e}"))
+                })?;
+            if action_kind.to_ascii_lowercase().contains("chat")
+                || payload_json.get("channelId").is_some()
+                || payload_json.get("channel_id").is_some()
+            {
+                continue;
+            }
+            let draft_subject: Option<String> = row
+                .try_get(5)
+                .map_err(|e| SearchError::Database(format!("decode draft subject: {e}")))?;
+            let (subject, from_addr) = if let Some(subject) = draft_subject {
+                let from_addr: String = row
+                    .try_get(6)
+                    .map_err(|e| SearchError::Database(format!("decode draft sender: {e}")))?;
+                (subject, from_addr)
+            } else {
+                let subject = payload_json
+                    .get("subject")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&action_kind);
+                let from_addr = payload_json
+                    .get("from")
+                    .or_else(|| payload_json.get("from_addr"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                (subject.to_owned(), from_addr.to_owned())
+            };
             if let Some(ref needle) = from_needle {
                 if !from_addr.to_lowercase().contains(needle) {
                     continue;
@@ -804,7 +866,7 @@ pub async fn reauthorize_admin_mail_candidates(
             ordered_hits.push((
                 ord,
                 AuthorizedAdminMailHit {
-                    mailbox_id: mb.unwrap_or(0),
+                    mailbox_id,
                     id: doc_id,
                     received_at: fire_at,
                     subject,
@@ -833,7 +895,7 @@ pub async fn reauthorize_admin_chat_candidates(
     let mut pos_ids: Vec<i64> = Vec::new();
     let mut pos_channels: Vec<i64> = Vec::new();
     let mut pos_ords: Vec<i64> = Vec::new();
-    let mut neg_candidates: HashMap<i64, usize> = HashMap::new();
+    let mut neg_candidates: HashMap<i64, HashMap<i64, usize>> = HashMap::new();
 
     for (ord, key) in candidates.iter().enumerate() {
         if let DocumentKey::Chat { channel_id, id } = key {
@@ -841,18 +903,23 @@ pub async fn reauthorize_admin_chat_candidates(
                 pos_ids.push(*id);
                 pos_channels.push(*channel_id);
                 pos_ords.push(i64::try_from(ord).unwrap_or(i64::MAX));
-            } else if *id < 0 {
-                neg_candidates.entry(*id).or_insert(ord);
+            } else if *id < 0
+                && *channel_id > 0
+                && filter
+                    .channel_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(channel_id))
+            {
+                neg_candidates
+                    .entry(*id)
+                    .or_default()
+                    .entry(*channel_id)
+                    .or_insert(ord);
             }
         }
     }
 
     let mut ordered_hits: Vec<(usize, AuthorizedAdminChatHit)> = Vec::new();
-    let channel_ids = filter
-        .channel_ids
-        .as_ref()
-        .filter(|ids| !ids.is_empty())
-        .cloned();
     let date_from = filter.date_from;
     let date_to = filter.date_to;
     let include_deleted = filter.include_deleted;
@@ -874,7 +941,7 @@ pub async fn reauthorize_admin_chat_candidates(
             (&pos_channels, Type::INT8_ARRAY),
             (&pos_ords, Type::INT8_ARRAY),
             (&include_deleted, Type::BOOL),
-            (&channel_ids, Type::INT8_ARRAY),
+            (&filter.channel_ids, Type::INT8_ARRAY),
             (&date_from, Type::TIMESTAMPTZ),
             (&date_to, Type::TIMESTAMPTZ),
         ];
@@ -916,13 +983,14 @@ pub async fn reauthorize_admin_chat_candidates(
         let rev_sql = "SELECT r.channel_id, r.message_id, r.prior_body, m.author_id, \
                               (m.deleted_at IS NOT NULL) \
                          FROM public.chat_message_revisions r \
-                         JOIN public.chat_messages m ON m.id = r.message_id \
+                         JOIN public.chat_messages m \
+                           ON m.id = r.message_id AND m.channel_id = r.channel_id \
                         WHERE ($1::bigint[] IS NULL OR r.channel_id = ANY($1::bigint[])) \
                           AND ($2::timestamptz IS NULL OR r.created_at >= $2) \
                           AND ($3::timestamptz IS NULL OR r.created_at <= $3) \
                         ORDER BY r.id ASC";
         let rev_params: [Param<'_>; 3] = [
-            (&channel_ids, Type::INT8_ARRAY),
+            (&filter.channel_ids, Type::INT8_ARRAY),
             (&date_from, Type::TIMESTAMPTZ),
             (&date_to, Type::TIMESTAMPTZ),
         ];
@@ -947,7 +1015,10 @@ pub async fn reauthorize_admin_chat_candidates(
                 .try_get(1)
                 .map_err(|e| SearchError::Database(format!("decode rev message_id: {e}")))?;
             let rev_doc_id = chat_revision_doc_id(msg_id);
-            let Some(&ord) = neg_candidates.get(&rev_doc_id) else {
+            let Some(channels) = neg_candidates.get(&rev_doc_id) else {
+                continue;
+            };
+            let Some(&ord) = channels.get(&ch_id) else {
                 continue;
             };
             let prior_body: String = row
@@ -1007,7 +1078,7 @@ pub async fn reauthorize_admin_chat_candidates(
                 .try_get(0)
                 .map_err(|e| SearchError::Database(format!("decode sched chat id: {e}")))?;
             let doc_id = scheduled_action_doc_id(&action_id);
-            let Some(&ord) = neg_candidates.get(&doc_id) else {
+            let Some(channels) = neg_candidates.get(&doc_id) else {
                 continue;
             };
             let _action_kind: String = row
@@ -1029,11 +1100,9 @@ pub async fn reauthorize_admin_chat_candidates(
                         .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
                 })
                 .unwrap_or(0);
-            if let Some(ref allowed) = channel_ids {
-                if !allowed.contains(&ch_id) {
-                    continue;
-                }
-            }
+            let Some(&ord) = channels.get(&ch_id) else {
+                continue;
+            };
             let body = payload_json
                 .get("body")
                 .or_else(|| payload_json.get("text"))
@@ -1084,7 +1153,7 @@ pub async fn reauthorize_admin_drive_candidates(
                 space_id,
                 id,
                 sub_id,
-            } => {
+            } if *sub_id > 0 => {
                 ids.push(*id);
                 space_ids.push(*space_id);
                 sub_ids.push(*sub_id);
@@ -1096,7 +1165,6 @@ pub async fn reauthorize_admin_drive_candidates(
         return Ok(Vec::new());
     }
 
-    let space_filter = filter.space_ids.as_ref().filter(|v| !v.is_empty()).cloned();
     let date_from = filter.date_from;
     let date_to = filter.date_to;
     let include_trashed = filter.include_trashed;
@@ -1124,7 +1192,7 @@ pub async fn reauthorize_admin_drive_candidates(
         (&space_ids, Type::INT8_ARRAY),
         (&sub_ids, Type::INT8_ARRAY),
         (&include_trashed, Type::BOOL),
-        (&space_filter, Type::INT8_ARRAY),
+        (&filter.space_ids, Type::INT8_ARRAY),
         (&date_from, Type::TIMESTAMPTZ),
         (&date_to, Type::TIMESTAMPTZ),
     ];

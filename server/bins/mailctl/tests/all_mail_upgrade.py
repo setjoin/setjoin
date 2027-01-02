@@ -10,10 +10,15 @@ ROOT = Path(__file__).resolve().parents[4]
 HERE = Path(__file__).resolve().parent
 PREDECESSOR = HERE / "v009_email_query_predecessor.sql"
 MIGRATION = ROOT / "sql/dbschema/V010__all_mail_query.sql"
+V036 = (
+    ROOT
+    / "sql/dbschema/V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql"
+)
 QUERY = "public.jmap_email_query(bigint,jsonb,jsonb,integer,integer)"
 LEGACY = "public.all_mail(bigint)"
 BEFORE = "be3ad99fca7bed4e2a91ab5598e064ca7b546cef420edd2c02c4f9207ef46036"
 AFTER = "2e0bce96b7254435b1ae84794ea25f3ac35192dc84894c8b79343a08be03b27e"
+CURRENT = "c3c629d4ebce9ce8f21ef3ad00b131f06e593d79858e2aa407f95c6c670a7ac9"
 
 
 def require(condition, reason):
@@ -25,8 +30,9 @@ def check_sources():
     """Pin each body independently of the migration's own admission test."""
     for path, expected in (
         (PREDECESSOR, BEFORE),
-        (ROOT / "sql/reducers/jmap_email.sql", AFTER),
         (MIGRATION, AFTER),
+        (ROOT / "sql/reducers/jmap_email.sql", CURRENT),
+        (V036, CURRENT),
     ):
         raw = path.read_text(encoding="utf-8")
         text = raw.replace(
@@ -39,6 +45,26 @@ def check_sources():
             hashlib.sha256(body.encode()).hexdigest() == expected,
             "V010 body mismatch",
         )
+
+
+def replay_pre_v036():
+    """Restore V010's query definition on pre-V036 fixtures after reducer replay."""
+    text = MIGRATION.read_text(encoding="utf-8")
+    marker = "CREATE OR REPLACE FUNCTION public.jmap_email_query("
+    require(text.count(marker) == 1, "V010 missing query definition")
+    start = text.index(marker)
+    end = text.index(";", text.index("$$ LANGUAGE plpgsql", start))
+    return text[start : end + 1]
+
+
+def _expected_body(version, *, historical=False):
+    if historical:
+        return BEFORE
+    return CURRENT if version >= 36 else AFTER
+
+
+def _expected_config(version):
+    return ["search_path=pg_catalog, public, pg_temp"] if version >= 36 else None
 
 
 def before_ledger(oid):
@@ -84,12 +110,15 @@ def snapshot(dsn, *, version, historical=False):
     routines = state["routines"]
     require(set(routines) == {"all_mail", "jmap_email_query"}, "V010 missing reader")
     query = routines["jmap_email_query"]
-    require(query["body"] == (BEFORE if historical else AFTER), "wrong query body")
+    require(
+        query["body"] == _expected_body(version, historical=historical),
+        "wrong query body",
+    )
     require(
         query["language"] == "plpgsql"
         and query["kind"] == "f"
         and query["result"] == "jsonb"
-        and query["config"] is None
+        and query["config"] == _expected_config(version)
         and query["volatile"] == "v"
         and query["parallel"] == "u"
         and not query["strict"],
@@ -113,14 +142,15 @@ def snapshot(dsn, *, version, historical=False):
 
 
 def verify_step(dsn, before, *, historical, applied, latest):
-    after = snapshot(
-        dsn,
-        version=latest if applied else 9,
-        historical=historical and not applied,
-    )
+    version = latest if applied else 9
+    is_historical = historical and not applied
+    after = snapshot(dsn, version=version, historical=is_historical)
     expected = before["routines"] | {
         "jmap_email_query": before["routines"]["jmap_email_query"]
-        | {"body": AFTER if applied or not historical else BEFORE}
+        | {
+            "body": _expected_body(version, historical=is_historical),
+            "config": _expected_config(version),
+        }
     }
     require(
         after["routines"] == expected,

@@ -16,7 +16,8 @@ Earlier license concerns around `aws-lc-sys` no longer apply: modern `aws-lc-sys
 1. **Switch all `server/` TLS transports to `aws-lc-rs` behind a single centralized `setjoin-tls` policy:**
    - Migrate `setjoin-tls` and all server `rustls`, `tokio-rustls`, `rustls-webpki`, `ldap3`, and `tokio-postgres-rustls` dependencies from `ring` to `aws-lc-rs`.
    - Switch `reqwest` across `server/` to `rustls-tls-native-roots-no-provider` and install the centralized `aws-lc-rs` `CryptoProvider` once at binary startup (`setjoin-server`, `setjoind`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`).
-   - Centralize `kx_groups` ordering as `[X25519MLKEM768, X25519, secp256r1]` when PQC is enabled (and `[X25519, secp256r1]` when disabled), while keeping all existing TLS 1.2 suite, P-384 refusal, AES-GCM/ChaCha20 preference, Federation TLS 1.3-only/no-resumption, and `ReloadingPem` invariants.
+   - Order `kx_groups` as `[X25519MLKEM768, secp384r1, X25519, secp256r1]` by default. Disabling PQC removes only the hybrid group. Rustls selects the first compatible group in the client's list.
+   - Order AES-256-GCM before AES-128-GCM in the TLS 1.2 and 1.3 server providers. Keep the four TLS 1.2 ECDHE suites, TLS 1.3 ChaCha20 preference rules, Federation's TLS 1.3 requirement with no resumption, and `ReloadingPem`.
    - Deliberately retain `ring` for non-TLS cryptographic primitives (`mail-auth` 0.9 pinned to avoid `CDLA-Permissive-2.0` in `server/deny.toml`, `russh`, and JWT/HMAC/config-secret helpers) and leave `clients/rust/` (`ureq` cross-compiled for mobile/HarmonyOS) out of scope.
 
 2. **Use a layered break-glass + central DB kill-switch:**
@@ -25,7 +26,7 @@ Earlier license concerns around `aws-lc-sys` no longer apply: modern `aws-lc-sys
 
 3. **Add fail-closed middlebox fallback for outbound SMTP STARTTLS:**
    - Bound the primary outbound PQC `STARTTLS` handshake at 10 seconds (clamped to the remaining command deadline).
-   - If and only if the primary handshake fails with a transport or pre-certificate protocol error (timeout, TCP reset/EOF, or non-certificate TLS alert), retry **once** on a fresh TCP connection with classical `[X25519, secp256r1]`.
+   - If and only if the primary handshake fails with a transport or pre-certificate protocol error (timeout, TCP reset/EOF, or non-certificate TLS alert), retry **once** on a fresh TCP connection with classical `[secp384r1, X25519, secp256r1]`.
    - Never fall back on DANE TLSA mismatch, PKIX certificate verification errors, or post-TLS SMTP 4xx/5xx refusals, and never downgrade to cleartext.
    - Cache MX hosts where PQC fails and classical succeeds in a bounded in-memory cache (24-hour TTL), and record TLS-RPT outcomes from the final result of the MX attempt.
 
@@ -39,5 +40,5 @@ Earlier license concerns around `aws-lc-sys` no longer apply: modern `aws-lc-sys
 ## Consequences
 
 - Server builds (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) require `cmake` and a C toolchain for `aws-lc-sys`.
-- TLS listener policy tests move from classical-only curve assertions to verifying `X25519MLKEM768` preference alongside classical fallback and existing TLS 1.2/P-384/Federation invariants.
+- A hybrid client can need a TLS 1.3 `HelloRetryRequest` to send a P-384 key share to a classical server. This stays on the same connection and does not trigger a second SMTP attempt.
 - Outbound `OutboundWorker` must read `outbound_tls_pqc_enabled` as native JSONB/text rather than `value->>0` (which returns `NULL` for scalar JSONB booleans).

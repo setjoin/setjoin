@@ -175,6 +175,135 @@ fn crc_mismatch_is_rejected_before_any_edit() {
 }
 
 #[test]
+fn imported_table_collections_require_consistent_counts() -> setjoin_spreadsheet::Result<()> {
+    let mut book = Workbook::new();
+    book.add_table(0, "Sales", a1("A1"), a1("B3"), 1, 0, true)?;
+    let base = book.to_bytes()?;
+    let table = "xl/tables/table1.xml";
+    for (part, tag, count) in [
+        (table, "tableColumns", 2),
+        ("xl/worksheets/sheet1.xml", "tableParts", 1),
+    ] {
+        let open = format!(r#"<{tag} count="{count}">"#);
+        for invalid in ["0", "3", "bad"] {
+            let changed = replace_part_text(&base, part, |xml| {
+                xml.replace(&open, &format!(r#"<{tag} count="{invalid}">"#))
+            });
+            assert_invalid(&changed, tag);
+        }
+        let bare = format!("<{tag}>");
+        let omitted = replace_part_text(&base, part, |xml| xml.replace(&open, &bare));
+        assert_eq!(Workbook::from_bytes(&omitted)?.tables(), book.tables());
+    }
+    let duplicate = replace_part_text(&base, table, |xml| {
+        xml.replace("<tableColumns ", "<tableColumns/><tableColumns ")
+    });
+    assert_invalid(&duplicate, "empty first tableColumns");
+    Ok(())
+}
+
+#[test]
+fn imported_table_formulas_must_be_unique_and_valid() -> setjoin_spreadsheet::Result<()> {
+    use setjoin_spreadsheet::TotalsRowFunction;
+
+    let mut book = Workbook::new();
+    book.add_table(0, "Sales", a1("A1"), a1("B3"), 1, 1, true)?;
+    book.set_table_calculated_column_formula("Sales", "Column2", "A2*2")?;
+    book.set_table_totals_function("Sales", "Column2", TotalsRowFunction::Sum)?;
+    let base = book.to_bytes()?;
+    Workbook::from_bytes(&base)?;
+    let part = "xl/tables/table1.xml";
+    for tag in ["calculatedColumnFormula", "totalsRowFormula"] {
+        let open = format!("<{tag}>");
+        let duplicate = replace_part_text(&base, part, |xml| {
+            xml.replace(&open, &format!("{open}42</{tag}>{open}"))
+        });
+        assert_invalid(&duplicate, tag);
+        let with_array = |flag: &str| {
+            replace_part_text(&base, part, |xml| {
+                xml.replace(&open, &format!(r#"<{tag} array="{flag}">"#))
+            })
+        };
+        for flag in ["0", "false"] {
+            let reopened = Workbook::from_bytes(&with_array(flag))?;
+            assert_eq!(reopened.tables(), book.tables());
+        }
+        for flag in ["1", "true"] {
+            assert_unsupported(&with_array(flag), tag);
+        }
+        assert_invalid(&with_array("2"), tag);
+        for replacement in [
+            format!("{open}Missing!A1+"),
+            format!("{open}'[Book.xlsx]Data'!A1+"),
+            format!(r#"<{tag} xmlns="urn:foreign">"#),
+        ] {
+            let changed = replace_part_text(&base, part, |xml| xml.replace(&open, &replacement));
+            assert_unsupported(&changed, tag);
+        }
+    }
+    let foreign = replace_part_text(&base, part, |xml| {
+        xml.replace("<tableColumn ", r#"<tableColumn xmlns="urn:foreign" "#)
+    });
+    assert_unsupported(&foreign, "foreign table column");
+    Ok(())
+}
+
+#[test]
+fn imported_names_are_unique_within_each_unicode_folded_scope() -> setjoin_spreadsheet::Result<()> {
+    let mut book = Workbook::new();
+    book.add_sheet("Second")?;
+    book.add_sheet("Third")?;
+    book.set_defined_name("Résumé", "7")?;
+    book.set_scoped_defined_name("RÉSUMÉ", "11", Some(0))?;
+    book.set_scoped_defined_name("résumé", "13", Some(1))?;
+    for sheet in 0..3 {
+        book.set_formula(sheet, a1("A1"), "Résumé")?;
+    }
+    let bytes = book.to_bytes()?;
+    for duplicate in [
+        r#"<definedName name="Résumé">19</definedName>"#,
+        r#"<definedName name="rÉsumÉ">19</definedName>"#,
+        r#"<definedName localSheetId="00" name="résumé">19</definedName>"#,
+        r#"<definedName name="R&#xC9;SUM&#201;" localSheetId=" 1 ">19</definedName>"#,
+    ] {
+        let bad = replace_part_text(&bytes, "xl/workbook.xml", |xml| {
+            xml.replace("</definedNames>", &format!("{duplicate}</definedNames>"))
+        });
+        assert_invalid(&bad, "duplicate defined name in one scope");
+        assert!(matches!(Workbook::from_bytes(&bad),
+            Err(Error::Invalid(message)) if message.contains("duplicate definedName")));
+    }
+    let mut imported = Workbook::from_bytes(&bytes)?;
+    imported.recalculate_incremental()?;
+    for (sheet, expected) in [(0, 11.), (1, 13.), (2, 7.)] {
+        let resolved = imported
+            .resolve_defined_name("RÉSUMÉ", sheet)?
+            .expect("definition");
+        assert_eq!(resolved.formula, expected.to_string());
+        assert_eq!(
+            imported.effective_value(sheet, a1("A1")),
+            Some(&CellValue::Number(expected))
+        );
+    }
+    imported.move_sheet(1, 0)?;
+    imported.set_scoped_defined_name("Résumé", "17", Some(0))?;
+    imported.recalculate_incremental()?;
+    let mut reopened = Workbook::from_bytes(&imported.to_bytes()?)?;
+    reopened.recalculate()?;
+    for candidate in [&imported, &reopened] {
+        assert_eq!(candidate.all_defined_names()?.len(), 3);
+        assert_eq!(candidate.defined_name("résumé")?.as_deref(), Some("7"));
+        for (sheet, expected) in [(0, 17.), (1, 11.), (2, 7.)] {
+            assert_eq!(
+                candidate.effective_value(sheet, a1("A1")),
+                Some(&CellValue::Number(expected))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn reversed_column_merge_cell_ref_is_invalid() {
     let base = handcrafted();
     let reversed = replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
@@ -525,6 +654,23 @@ fn destination_is_never_overwritten_and_no_temp_file_survives() {
         !names.iter().any(|name| name.ends_with(".tmp")),
         "no temp files left: {names:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn save_new_preserves_a_dangling_destination_symlink() -> setjoin_spreadsheet::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let destination = directory.path().join("output.xlsx");
+    let missing = directory.path().join("missing.xlsx");
+    std::os::unix::fs::symlink(&missing, &destination)?;
+
+    assert!(matches!(
+        Workbook::new().save_new(&destination),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(fs::read_link(&destination)?, missing);
+    assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+    Ok(())
 }
 
 #[test]

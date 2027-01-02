@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { userTags, buildTagTree, snoozePresets, LOCATION_ROLES, stripLocationTags } from './tagHelpers';
+import { userTags, buildTagTree, snoozePresets, LOCATION_ROLES, stripLocationTags, isSystemLocation } from './tagHelpers';
 import type { Mailbox } from '$lib/types/jmap';
 
 const inbox: Mailbox = { id: '1', name: 'Inbox', role: 'inbox' };
@@ -12,6 +12,22 @@ const finance: Mailbox = { id: '7', name: 'Finance', color: '#E74C3C', parentId:
 const family: Mailbox = { id: '8', name: 'Family', color: '#2ECC71' };
 
 describe('userTags', () => {
+	it.each([
+		{ myRights: { mayRename: true } },
+		{ myRights: { mayDelete: true } },
+		{ tagType: 'user', myRights: { mayRename: false, mayDelete: false } },
+	])('preserves a user label even when its name supplies the Archive role (%j)', identity => {
+		const label = { id: 'label', name: 'Archive', role: 'archive', ...identity };
+		const system = { id: 'system', name: 'Archive', role: 'archive', tagType: 'system', myRights: { mayRename: true } };
+		const boxes = [inbox, label, system];
+		expect(isSystemLocation(label)).toBe(false);
+		expect(isSystemLocation(system)).toBe(true);
+		expect(userTags(boxes)).toEqual([label]);
+		const before = { '1': true, label: true, system: true, unknown: true };
+		expect(stripLocationTags(before, boxes)).toEqual({ label: true, unknown: true });
+		expect(before).toEqual({ '1': true, label: true, system: true, unknown: true });
+	});
+
 	it('filters out all system location-group tags', () => {
 		const result = userTags([inbox, sent, drafts, trash, spam, projects, finance, family]);
 		expect(result).toHaveLength(3);
@@ -200,7 +216,7 @@ describe('LOCATION_ROLES + stripLocationTags + isArchivable', () => {
 		expect(result).toEqual({ z: true });
 	});
 
-	it('userTags still excludes LOCATION_ROLES (behavior unchanged)', () => {
+	it('keeps system roles without user metadata out of the label picker', () => {
 		const mailboxes: Mailbox[] = [
 			{ id: '1', name: 'Inbox', role: 'inbox' },
 			{ id: '2', name: 'Archive', role: 'archive' },

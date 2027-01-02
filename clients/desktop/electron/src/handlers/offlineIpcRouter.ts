@@ -41,7 +41,7 @@ function positiveId(value: unknown): boolean {
 }
 
 // Positional primitives only. Never accept an event, account, options bag or channel from IPC.
-const channels: ChannelChecks = {
+export const offlineIpcChecks: ChannelChecks = {
 	offline_mail_enqueue: [clientId, (body) => boundedText(body, MAX_MAIL_BODY_BYTES)],
 	offline_mail_cancel: [clientId],
 	offline_mail_peek: [],
@@ -99,7 +99,7 @@ export function makeOfflineIpcHandlers(
 
 	const map: HandlerMap & { dispose(): Promise<void> } = { dispose };
 	Object.defineProperty(map, "dispose", { enumerable: false });
-	for (const [channel, checks] of Object.entries(channels)) {
+	for (const [channel, checks] of Object.entries(offlineIpcChecks)) {
 		map[channel] = async (...args: unknown[]) => {
 			if (!enabled) throw failure("Offline IPC disabled");
 			if (shutdown || !session) throw failure("Offline session unavailable");

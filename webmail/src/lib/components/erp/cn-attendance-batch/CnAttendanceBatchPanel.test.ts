@@ -197,6 +197,25 @@ describe('CN attendance and distribution preview', () => {
 		expect(onPreview).toHaveBeenCalledTimes(1);
 	});
 
+	it('retries the original allocation even if a failed observer changed its copy', async () => {
+		const onPreview = vi.fn<(intent: PreviewIntent) => void>().mockImplementationOnce((intent) => {
+			if (intent.kind === 'distribution') intent.allocations[0].units = 99;
+			throw new Error('Preview failed');
+		});
+		render(CnAttendanceBatchPanel, { props: { ...props, onPreview } });
+		await openOrder();
+		await fireEvent.input(screen.getByLabelText('Units to allocate'), { target: { value: '7' } });
+		await fireEvent.click(previewButton());
+		expect(status()).toHaveTextContent('Please try again.');
+		await fireEvent.click(previewButton());
+		expect(onPreview).toHaveBeenCalledTimes(2);
+		expect(onPreview).toHaveBeenLastCalledWith({
+			kind: 'distribution', orderId: order.id,
+			allocations: [{ batchId: 'first', units: 3 }, { batchId: 'later', units: 4 }]
+		});
+		expect(status()).toHaveTextContent('No changes were saved.');
+	});
+
 	it('keeps a failed draft for retry without rendering callback errors', async () => {
 		const onPreview = vi.fn().mockRejectedValueOnce(new Error('untrusted detail'));
 		const view = render(CnAttendanceBatchPanel, { props: { ...props, onPreview } });

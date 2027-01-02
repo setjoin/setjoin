@@ -22,13 +22,15 @@
 //! 5. **DPoP & `sif`** (JWT surfaces).
 //! 6. **Device Trust & Lockdown** (all surfaces unless break-glass;
 //!    `device_bound = false` on IMAP/SMTP/LDAP/Basic/Negotiate).
-//! 7. **Conditional Access:** `policy::eval::Engine` using shared
+//! 7. **Conditional Access:** `policy::eval::Engine` for members and live guests using shared
 //!    [`GroupResolver`] + live JIT-filtered `admin_role_assignments`; `step_up`
 //!    rejected on non-HTTP/WS surfaces.
 //! 8. **Entitlements & Mailbox Lifecycle:** `check_user_app_entitlement` +
 //!    `mailbox_lifecycle_access_allowed`.
 //! 9. **Sealed Principal Minting:** [`GateAdmission`] mints [`UserPrincipal`],
 //!    [`MailboxPrincipal`], or [`AdminPrincipal`] via [`TxFactory`].
+
+mod agent_approval;
 
 use crate::{
     auth_chain::Chain,
@@ -50,6 +52,7 @@ use crate::{
     runtime::Proof,
     token::{self, KeySource},
 };
+use agent_approval::AgentApproval;
 use hyper::HeaderMap;
 use serde_json::Value;
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
@@ -398,7 +401,7 @@ pub enum GateCredential<'a> {
     Negotiate { headers: &'a HeaderMap },
     /// Opaque `sja_...` Agent Access personal token (exclusively `ProtocolSurface::Agent`).
     AgentToken(&'a str),
-    /// Short-lived ES256 Agent OAuth 2.1 access JWT bound to an RFC 8707 `resource`
+    /// Short-lived EC Agent OAuth 2.1 access JWT bound to an RFC 8707 `resource`
     /// and RFC 8693 `act` grant (exclusively `ProtocolSurface::Agent`, #720).
     AgentOAuthJwt {
         token: &'a str,
@@ -560,7 +563,7 @@ pub struct AgentAdmissionMeta {
 /// [`Self::mint_user`], [`Self::mint_mailbox`], [`Self::mint_primary_mailbox`],
 /// or [`Self::mint_admin`] together with [`TxFactory`] to obtain capability-gated
 /// principals.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GateAdmission {
     surface: ProtocolSurface,
     auth_kind: AuthKind,
@@ -585,6 +588,17 @@ pub struct GateAdmission {
     permissions: Vec<String>,
     acr: String,
     amr: Vec<String>,
+    agent_approval: Option<Arc<AgentApproval>>,
+}
+
+impl fmt::Debug for GateAdmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GateAdmission")
+            .field("surface", &self.surface)
+            .field("auth_kind", &self.auth_kind)
+            .field("actor", &self.actor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GateAdmission {
@@ -640,6 +654,45 @@ impl GateAdmission {
         &self.device_id
     }
 
+    /// Bind one independently enrolled ActiveSync device to its owner's
+    /// mailbox transaction. The signed device claim is a fingerprint. Only
+    /// the matching owner row may supply the database device identifier.
+    pub async fn bind_eas_device(
+        &self,
+        tx: &mut setjoin_pg::MailboxTx<setjoin_pg::ReadWrite>,
+        tenant: i64,
+        device: i64,
+    ) -> Result<bool, StatementFailure> {
+        use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
+
+        if self.surface != ProtocolSurface::Http
+            || self.auth_kind != AuthKind::JwtBearer
+            || self.is_guest
+            || self.limited_web
+            || self.mailbox_blocked
+            || self.impersonator.is_some()
+            || self.agent.is_some()
+            || self.primary_mailbox != Some(tx.mailbox())
+            || self.actor != tx.actor()
+            || self.device_id.trim().is_empty()
+        {
+            return Ok(false);
+        }
+        let key = AuthorityKey {
+            actor: self.actor,
+            scope: ResourceScope::Mailbox(tx.mailbox()),
+            generation: self.generation,
+        };
+        tx.bind_eas_device(
+            setjoin_pg_mint::AUTHORITY,
+            key,
+            tenant,
+            device,
+            &self.device_id,
+        )
+        .await
+    }
+
     pub const fn impersonator(&self) -> Option<ActorId> {
         self.impersonator
     }
@@ -676,7 +729,7 @@ impl GateAdmission {
 
     /// Mint a sealed mailbox-less [`UserPrincipal`].
     pub async fn mint_user(&self, factory: &TxFactory) -> Result<UserPrincipal, PrincipalError> {
-        factory
+        let user = factory
             .mint_user_principal(
                 self.actor,
                 self.is_guest,
@@ -685,7 +738,8 @@ impl GateAdmission {
                 self.entitlements.clone(),
                 self.audit_meta.clone(),
             )
-            .await
+            .await?;
+        Ok(user.with_agent_grant_id(self.agent_grant_id().map(str::to_owned)))
     }
 
     /// Mint a sealed [`UserPrincipal`] with agent-grant attribution for HTTP
@@ -780,7 +834,7 @@ impl GateAdmission {
         } else {
             None
         };
-        factory
+        let principal = factory
             .mint_mailbox_principal(
                 self.actor,
                 target_mailbox,
@@ -790,7 +844,16 @@ impl GateAdmission {
                 self.audit_meta.clone(),
                 agent_grant_id,
             )
-            .await
+            .await?;
+        if self.surface == ProtocolSurface::Agent
+            && !self.agent_allow_delegated_mailboxes()
+            && !principal.authority().is_owner()
+        {
+            return Err(PrincipalError::Forbidden(
+                "agent grant excludes delegated mailboxes",
+            ));
+        }
+        Ok(principal)
     }
 
     /// Mint a sealed [`MailboxPrincipal`] for the caller's own primary mailbox.
@@ -831,6 +894,9 @@ impl GateAdmission {
         pool: &AppPool,
         resolve_roles: bool,
     ) -> Result<crate::Authorized, GateDenial> {
+        if self.surface == ProtocolSurface::Agent {
+            return Err(GateDenial::InvalidCredential);
+        }
         let state = if self.is_guest {
             crate::gates::SessionState::default()
         } else {
@@ -885,6 +951,7 @@ impl GateAdmission {
             &self.token_id,
             &self.token_family,
             self.impersonator.map(ActorId::get),
+            self.surface == ProtocolSurface::Agent,
         )
     }
 }
@@ -893,6 +960,7 @@ impl GateAdmission {
 // PolicyGate
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(Default))]
 struct RuntimeFlags {
     conditional_access: bool,
     device_trust_enforcement: bool,
@@ -1249,7 +1317,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'_>,
         fallback_tx: Option<&TxFactory>,
-    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+    ) -> Result<GateAdmission, (GateDenial, Option<Box<UserPrincipal>>)> {
         self.admit_inner(req, fallback_tx).await
     }
 
@@ -1257,7 +1325,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'_>,
         denied_tx: Option<&TxFactory>,
-    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+    ) -> Result<GateAdmission, (GateDenial, Option<Box<UserPrincipal>>)> {
         // ── Stage 0: Zero-DB cheap rejection ─────────────────────────────────
         if req.require_tls && !req.tls_active {
             return Err((GateDenial::TlsRequired, None));
@@ -1392,13 +1460,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             .map_err(|e| (e, None))?;
 
         // ── Stage 7: Conditional Access (shared GroupResolver + live JIT) ────
-        let limited_web = if flags.conditional_access && !is_guest {
-            self.check_conditional_access(req, &verified, device_binding, now)
-                .await
-                .map_err(|e| (e, None))?
-        } else {
-            false
-        };
+        let (limited_web, agent_approval) = self
+            .check_conditional_access(req, &verified, &flags, is_guest, device_binding, now)
+            .await
+            .map_err(|e| (e, None))?;
 
         // ── Stage 8: App Entitlements & Mailbox Lifecycle ────────────────────
         let mut entitlements = BTreeSet::new();
@@ -1466,10 +1531,18 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                             )
                             .await
                             .ok()
+                            .map(|user| {
+                                user.with_agent_grant_id(
+                                    verified.agent.as_ref().map(|a| a.grant_id.clone()),
+                                )
+                            })
                     }
                     _ => None,
                 };
-                return Err((GateDenial::EntitlementDenied(app.to_owned()), denied_user));
+                return Err((
+                    GateDenial::EntitlementDenied(app.to_owned()),
+                    denied_user.map(Box::new),
+                ));
             }
             entitlements.insert(app.to_owned());
         }
@@ -1566,6 +1639,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             permissions,
             acr,
             amr,
+            agent_approval,
         })
     }
 
@@ -1916,7 +1990,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
 
             GateCredential::AttachmentToken(raw) => {
-                if req.surface != ProtocolSurface::AttachmentTransfer {
+                if req.surface != ProtocolSurface::AttachmentTransfer
+                    || !is_attachment_transfer_path(req.method, req.path)
+                {
                     return Err(GateDenial::InvalidCredential);
                 }
                 self.verify_attachment_token(raw, now)
@@ -2261,7 +2337,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         }
         let claims = tokio::time::timeout(
             crate::precheck_timeout(),
-            token::decoded_es256_claims(token, &*self.keys),
+            token::decoded_ec_claims(token, &*self.keys),
         )
         .await
         .map_err(|_| GateDenial::Unavailable("jwks verification timed out".into()))?
@@ -2277,9 +2353,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
 
         let aud_ok = claims.get("aud").is_some_and(|aud| {
             aud.as_str() == Some(expected_resource)
-                || aud
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(expected_resource)))
+                || aud.as_array().is_some_and(|a| {
+                    a.iter().all(Value::is_string)
+                        && a.iter().any(|v| v.as_str() == Some(expected_resource))
+                })
         });
         if !aud_ok {
             return Err(GateDenial::InvalidCredential);
@@ -2293,7 +2370,8 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             .get("iat")
             .and_then(Value::as_i64)
             .ok_or(GateDenial::InvalidCredential)?;
-        if exp <= iat || (exp - iat) > 900 || crate::numeric_date::expired(now, exp) {
+        if !matches!(exp.checked_sub(iat), Some(1..=900)) || crate::numeric_date::expired(now, exp)
+        {
             return Err(GateDenial::InvalidCredential);
         }
         if let Some(nbf_val) = claims.get("nbf").filter(|v| !v.is_null()) {
@@ -2329,12 +2407,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             return Err(GateDenial::InvalidCredential);
         }
 
-        let scope_str = str_claim("scope");
-        let token_scopes: Vec<&str> = scope_str
-            .split_whitespace()
-            .filter(|s| !s.is_empty())
-            .collect();
-        if token_scopes.is_empty() {
+        // RFC 6749 §3.3 separates nonempty scope tokens with a single ASCII space.
+        let token_scopes: Vec<&str> = str_claim("scope").split(' ').collect();
+        if token_scopes.iter().any(|scope| {
+            scope.is_empty()
+                || !scope
+                    .bytes()
+                    .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+        }) {
             return Err(GateDenial::InvalidCredential);
         }
 
@@ -2384,13 +2464,11 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         tokio::time::timeout(crate::precheck_timeout(), async {
             match pre_auth {
                 Some(pool) => pool.run_pre_auth_read_pipelined(sql, params).await,
-                None => {
-                    return Err(StatementFailure {
-                        sqlstate: None,
-                        hint: None,
-                        message: "pre-authentication pool unavailable".into(),
-                    })
-                }
+                None => Err(StatementFailure {
+                    sqlstate: None,
+                    hint: None,
+                    message: "pre-authentication pool unavailable".into(),
+                }),
             }
         })
         .await
@@ -2844,25 +2922,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 AuthKind::AgentToken | AuthKind::AgentOAuthJwt
             )
         {
-            let device = &verified.claims["device"];
-            if device.is_null() {
-                return Err(GateDenial::DeviceComplianceFailed {
-                    title: "device_compliance_unverifiable",
-                    detail: "Device compliance could not be verified from this token. Sign in again from your device.",
-                });
-            }
-            if device["wipe_requested"] == true {
-                return Err(GateDenial::DeviceComplianceFailed {
-                    title: "Forbidden",
-                    detail: "Device has been wiped. Contact your administrator.",
-                });
-            }
-            if device["trust_tier"] == "quarantined" {
-                return Err(GateDenial::DeviceComplianceFailed {
-                    title: "Forbidden",
-                    detail: "Device is quarantined. Check compliance status in device settings.",
-                });
-            }
+            check_device_claim(&verified.claims)?;
             if req.surface != ProtocolSurface::WebSocket && !verified.device_id.is_empty() {
                 if let Some(view) = &self.device_revocation {
                     if view
@@ -2895,9 +2955,17 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'_>,
         verified: &VerifiedStep<'_>,
+        flags: &RuntimeFlags,
+        is_guest: bool,
         device_binding: Option<crate::device::Binding>,
         now: f64,
-    ) -> Result<bool, GateDenial> {
+    ) -> Result<(bool, Option<Arc<AgentApproval>>), GateDenial> {
+        let action = agent_approval::confirmation_id(req, verified.auth_kind, is_guest);
+        let Some(mut subject) =
+            conditional_access_subject(flags, verified.user_id, is_guest, action.is_some())
+        else {
+            return Ok((false, None));
+        };
         let auth_method = {
             let m = text(&verified.claims, "auth_method");
             if m.is_empty() {
@@ -2910,24 +2978,45 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             Some(b) => b,
             None => self.resolve_device_binding_for_request(req, verified).await,
         };
+        let mut country = self
+            .geo
+            .as_ref()
+            .map_or_else(String::new, |geo| geo.country(req.client_ip));
+        if action.is_some() {
+            country.make_ascii_uppercase();
+            subject.client_type = crate::policy::http_client_type(req.user_agent).into();
+            subject.completed_factors = Some(
+                agent_approval::completed_factors(verified.claims.get("amr"))
+                    .ok_or(GateDenial::InvalidCredential)?,
+            );
+        }
         let ctx = PolicyContext {
-            user_id: verified.user_id,
             source_ip: req.client_ip.to_string(),
             protocol: req.surface.protocol_name().to_owned(),
             auth_method,
             current_acr: text(&verified.claims, "acr").to_owned(),
             user_agent: req.user_agent.to_owned(),
             device_fp: fingerprint(req.user_agent, req.client_ip),
-            country: self
-                .geo
-                .as_ref()
-                .map_or_else(String::new, |geo| geo.country(req.client_ip)),
+            country,
             risk_level: text(&verified.claims["risk"], "level").to_owned(),
             request_time: Some(now as i64),
             device_bound: binding.bound,
             enroll_state: binding.enroll_state,
-            ..Default::default()
+            ..subject
         };
+        let approval = action.map(|action_id| {
+            Arc::new(AgentApproval {
+                action_id: action_id.to_owned(),
+                request: ctx.clone(),
+                proven_device: binding.bound.then_some(binding.device_id),
+                device_trust_checked: flags.device_trust_enforcement
+                    && self.device_revocation.is_some()
+                    && !verified.device_id.is_empty(),
+            })
+        });
+        if !flags.conditional_access {
+            return Ok((false, approval));
+        }
         let result = self.engine.evaluate(ctx).await;
         match result.decision.as_str() {
             "block" => {
@@ -2951,7 +3040,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     .map_err(|_| GateDenial::Unavailable("terms_of_use lookup timed out".into()))?
                     .map_err(|e| GateDenial::Unavailable(e.message))?;
                     if rows.first().is_some_and(|r| !r.get::<_, bool>(0)) {
-                        return Ok(result.limited_web);
+                        return Ok((result.limited_web, approval));
                     }
                 }
                 Err(GateDenial::PolicyBlocked {
@@ -2976,8 +3065,49 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     })
                 }
             }
-            _ => Ok(result.limited_web),
+            _ => Ok((result.limited_web, approval)),
         }
+    }
+}
+
+fn check_device_claim(claims: &Value) -> Result<(), GateDenial> {
+    let device = &claims["device"];
+    if device.is_null() {
+        return Err(GateDenial::DeviceComplianceFailed {
+            title: "device_compliance_unverifiable",
+            detail: "Device compliance could not be verified from this token. Sign in again from your device.",
+        });
+    }
+    if device["wipe_requested"] == true {
+        return Err(GateDenial::DeviceComplianceFailed {
+            title: "Forbidden",
+            detail: "Device has been wiped. Contact your administrator.",
+        });
+    }
+    if device["trust_tier"] == "quarantined" {
+        return Err(GateDenial::DeviceComplianceFailed {
+            title: "Forbidden",
+            detail: "Device is quarantined. Check compliance status in device settings.",
+        });
+    }
+    Ok(())
+}
+
+// Stage 7 uses the live guest belt result even when the token omits the guest claim.
+fn conditional_access_subject(
+    flags: &RuntimeFlags,
+    user_id: i64,
+    is_guest: bool,
+    capture_approval: bool,
+) -> Option<PolicyContext> {
+    if flags.conditional_access || capture_approval {
+        Some(PolicyContext {
+            user_id,
+            is_guest,
+            ..Default::default()
+        })
+    } else {
+        None
     }
 }
 
@@ -3345,9 +3475,36 @@ fn fingerprint(ua: &str, ip: IpAddr) -> String {
     format!("{ua}|{masked}")
 }
 
+fn is_uuid_syntax(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage7_includes_live_guests_and_members_when_enabled() {
+        let enabled = RuntimeFlags {
+            conditional_access: true,
+            ..Default::default()
+        };
+        for is_guest in [true, false] {
+            let ctx = conditional_access_subject(&enabled, 42, is_guest, false).unwrap();
+            assert_eq!(ctx.user_id, 42);
+            assert_eq!(ctx.is_guest, is_guest);
+            assert!(
+                conditional_access_subject(&RuntimeFlags::default(), 42, is_guest, false).is_none()
+            );
+        }
+    }
 
     #[test]
     fn protocol_surface_matrix_invariants() {
@@ -3660,6 +3817,13 @@ mod tests {
             gate.admit(&req_missing_neg).await,
             Err(GateDenial::MalformedSyntax("missing Negotiate header"))
         ));
+        assert!(matches!(
+            gate.admit_with_denied_user(&req_missing_neg, None).await,
+            Err((
+                GateDenial::MalformedSyntax("missing Negotiate header"),
+                None
+            ))
+        ));
 
         let mut neg_h = HeaderMap::new();
         neg_h.insert(
@@ -3718,15 +3882,4 @@ mod tests {
             Err(GateDenial::EdgeRateLimited)
         ));
     }
-}
-
-fn is_uuid_syntax(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    bytes.iter().enumerate().all(|(i, b)| match i {
-        8 | 13 | 18 | 23 => *b == b'-',
-        _ => b.is_ascii_hexdigit(),
-    })
 }

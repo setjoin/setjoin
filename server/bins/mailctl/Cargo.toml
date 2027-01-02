@@ -43,6 +43,7 @@ libc = "=0.2.191"
 sha2 = "=0.10.9"
 
 [dev-dependencies]
+setjoin-config-secret = { path = "../../crates/config-secret", features = ["artifact-signing"] }
 setjoin-push = { path = "../../crates/push", features = ["test-loopback"] }
 proptest.workspace = true
 

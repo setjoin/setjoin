@@ -74,8 +74,11 @@ function present(value: string | undefined): value is string {
 }
 
 function complete(target: OfficeJsSignoffTarget): boolean {
-	const digest = /^[a-f0-9]{64}$/i;
-	return present(target.host) && present(target.scope) && present(target.referenceBuild) && present(target.candidateBuild)
+	// Setjoin's Office.js sample comparison treats an all-zero SHA-256 as missing.
+	const digest = /^(?!0{64})[a-f0-9]{64}$/i;
+	return ['Word', 'Excel', 'PowerPoint', 'Outlook'].includes(target.host)
+		&& ['local', 'server', 'second-device', 'peripheral', 'license'].includes(target.scope)
+		&& present(target.referenceBuild) && present(target.candidateBuild)
 		&& contextFields.every(key => present(target[key]))
 		&& digest.test(target.sampleSha256 ?? '') && digest.test(target.packageSha256 ?? '');
 }
@@ -110,7 +113,8 @@ function finding(observation: OfficeJsObservation | undefined): Finding {
 		!present(observation.actual)) return 'pending';
 	const { conclusion, reference, actual, difference, approvedDecisionRef } = observation;
 	if (conclusion === 'failed') return 'failed';
-	if (reference !== actual || present(difference) || conclusion === 'intentional') {
+	const reported = typeof difference === 'string' ? difference.trim() !== '' : difference !== undefined;
+	if (reference !== actual || reported || conclusion === 'intentional') {
 		return conclusion === 'intentional' && present(difference) && present(approvedDecisionRef)
 			? 'approved-difference' : 'unexplained-difference';
 	}
@@ -145,7 +149,7 @@ function snapshot(evidence: OfficeJsEvidence): OfficeJsEvidence {
 		reviewer: evidence.reviewer,
 		reference: runSnapshot(evidence.reference),
 		candidate: runSnapshot(evidence.candidate),
-		missingCalls: evidence.missingCalls && Object.freeze([...evidence.missingCalls]),
+		missingCalls: Array.isArray(evidence.missingCalls) ? Object.freeze([...evidence.missingCalls]) : undefined,
 		observations: Object.freeze(observations)
 	});
 }
@@ -159,9 +163,17 @@ export function buildOfficeJsSignoffMatrix(cases: readonly OfficeJsSignoffCase[]
 		const gaps = reviewGaps(target, evidence);
 		// Known missing calls are findings themselves. Keep the corresponding task failures visible.
 		const comparable = gaps.every(gap => gap === 'missing-calls');
-		const checks = criteria.map(criterion => {
-			const result: Finding = comparable ? finding(evidence?.observations?.[criterion]) : 'pending';
-			return Object.freeze({ criterion, finding: result });
+		const findings = criteria.map(criterion => {
+			const observation = evidence?.observations?.[criterion];
+			const result: Finding = comparable ? finding(observation) : 'pending';
+			const decision = result === 'approved-difference' ? observation?.approvedDecisionRef?.trim() : undefined;
+			return { criterion, result, decision };
+		});
+		// A reused decision cannot establish which of the differences was approved.
+		const checks = findings.map(({ criterion, result, decision }) => {
+			const reused = decision && findings.some(other => other.criterion !== criterion && other.decision === decision);
+			const label: Finding = reused ? 'unexplained-difference' : result;
+			return Object.freeze({ criterion, finding: label });
 		});
 		return Object.freeze({ target, evidence, gaps, checks: Object.freeze(checks), status: 'pending' });
 	});

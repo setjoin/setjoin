@@ -20,15 +20,16 @@
 	let selected = $state(0);
 	const tabs = $state<HTMLButtonElement[]>([]);
 	let heading = $state<HTMLHeadingElement>();
-	let focusAfterEdit = $state<'plan' | 'filter' | null>(null);
+	let focusAfterEdit = $state<'plan' | 'filter' | HTMLLIElement | null>(null);
 
 	// Local edits last until the caller supplies a replacement snapshot or withdraws access.
 	let editState = $state.raw<{ base: MyDayPlanner; next: MyDayPlanner }>();
-	let current = $derived(revoked ? null : editState?.base === planner ? editState.next : planner);
-	let accountId = $derived(planner.accountId);
+	let current = $derived(revoked ? null : editState && editState.base === planner ? editState.next : planner);
+	let accountId = $derived(planner?.accountId);
 	let clock = $derived({ accountId, atMs });
 	let day = $derived.by(() => {
-		if (revoked || !accountId.trim()) return null;
+		if (revoked || typeof accountId !== 'string' || !accountId.trim()
+			|| typeof planner.timeZone !== 'string' || !planner.timeZone.trim()) return null;
 		try {
 			return myDayKey(atMs, planner.timeZone);
 		} catch {
@@ -38,11 +39,14 @@
 
 	// Reclassify due dates only when the account calendar or task metadata changes.
 	let details = $derived.by(() => {
-		if (!day) return null;
+		if (!day || !Array.isArray(tasks)) return null;
 		const items = new SvelteMap<string, { title: string; reasons: string[] }>();
 		for (const task of tasks) {
+			if (!task || typeof task.accountId !== 'string' || !task.accountId.trim()) return null;
 			if (task.accountId !== accountId) continue;
-			if (!task.id.trim() || items.has(task.id)) return null;
+			if (typeof task.id !== 'string' || !task.id.trim() || items.has(task.id)
+				|| typeof task.title !== 'string') return null;
+			if (!Number.isInteger(task.priority) || task.priority < 0 || task.priority > 9) return null;
 			const due = myDayDue(task.dueAt, planner.timeZone)?.day;
 			const reasons: string[] = [];
 			if (due && due < day) reasons.push('Overdue');
@@ -54,7 +58,24 @@
 	});
 
 	let view = $derived.by(() => {
-		if (!day || !details || !current || day < current.day) return null;
+		if (!day || !details || !current || typeof current.day !== 'string' || day < current.day) return null;
+		if (!Array.isArray(current.sourceTasks) || !Array.isArray(current.taskIds)) return null;
+		if (myDayDue(current.day, planner.timeZone)?.day !== current.day) return null;
+		// Start fresh removes the displayed members. Never roll over a partially joined plan.
+		const unmatched = new SvelteSet<string>();
+		if (readOnly && details.size !== current.sourceTasks.length) return null;
+		for (const source of current.sourceTasks) {
+			if (!source || typeof source !== 'object'
+				|| ('accountId' in source && source.accountId !== accountId)) return null;
+			const { id, status } = source;
+			if (typeof id !== 'string' || !id.trim() || unmatched.has(id)) return null;
+			if (readOnly && !details.has(id)) return null;
+			if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
+			unmatched.add(id);
+		}
+		for (const id of current.taskIds) {
+			if (!details.has(id) || !unmatched.delete(id)) return null;
+		}
 		const today = day === current.day ? current : updateMyDayPlanner(current, { ...clock, type: 'carry-over' });
 		const members = new SvelteSet(today.taskIds);
 		const rows = today.sourceTasks.flatMap(({ id, status }) => {
@@ -78,15 +99,20 @@
 		return filter === 'Suggested' ? row.reasons.length > 0 : row.reasons.includes(filter);
 	}) ?? []);
 
+	let prevKey: string | null = null;
 	$effect(() => {
-		if (!view || editState?.base !== planner) editState = undefined;
-		if (!view) {
+		if (revoked || editState?.base !== planner) editState = undefined;
+		const key = view ? accountId : null;
+		if (key !== prevKey) {
+			prevKey = key;
 			selected = 0;
 			notice = undefined;
 		} else if (focusAfterEdit === 'plan') {
 			heading?.focus();
 		} else if (focusAfterEdit === 'filter') {
 			tabs[selected]?.focus();
+		} else if (focusAfterEdit && document.activeElement === document.body) {
+			focusAfterEdit.querySelector('input')?.focus();
 		}
 		focusAfterEdit = null;
 	});
@@ -156,6 +182,7 @@
 	}
 </script>
 
+{#key accountId}
 <section class="planner" aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title">
@@ -182,10 +209,12 @@
 		{#if view.rollover}
 			<div class="rollover" role="group" aria-labelledby="{uid}-rollover">
 				<p id="{uid}-rollover">Bring unfinished tasks from {view.yesterday ? 'yesterday' : view.previousDay} into My Day?</p>
-				<div class="actions">
-					<button type="button" class="btn btn--primary" disabled={readOnly} onclick={() => rollover(true)}>Carry over</button>
-					<button type="button" class="btn btn--secondary" disabled={readOnly} onclick={() => rollover(false)}>Start fresh</button>
-				</div>
+				{#key JSON.stringify([view.previousDay, view.today.day, view.today.taskIds])}
+					<div class="actions">
+						<button type="button" class="btn btn--primary" disabled={readOnly} onclick={() => rollover(true)}>Carry over</button>
+						<button type="button" class="btn btn--secondary" disabled={readOnly} onclick={() => rollover(false)}>Start fresh</button>
+					</div>
+				{/key}
 			</div>
 		{/if}
 		<div>
@@ -199,12 +228,18 @@
 				<ol aria-label={view.rollover ? 'Unfinished tasks' : 'Planned tasks'}>
 					{#each view.planned as row, index (row.id)}
 						<li>
-							<label for="{uid}-task-{index}" class:done={row.done}>
-								<input type="checkbox" id="{uid}-task-{index}" checked={row.done} disabled={locked}
-									aria-label="{row.done ? 'Reopen' : 'Complete'} — {row.title}"
-									onchange={() => edit(row.done ? 'reopen' : 'complete', row.id)} />
-								<span>{row.title}</span>
-							</label>
+							{#key row.done}
+								<label for="{uid}-task-{index}" class:done={row.done}>
+									<input type="checkbox" id="{uid}-task-{index}" checked={row.done} disabled={locked}
+										aria-label="{row.done ? 'Reopen' : 'Complete'} — {row.title}"
+										onchange={(event) => {
+											const input = event.currentTarget;
+											if (document.activeElement === input) focusAfterEdit = input.closest('li');
+											edit(row.done ? 'reopen' : 'complete', row.id);
+										}} />
+									<span>{row.title}</span>
+								</label>
+							{/key}
 							<button type="button" class="btn btn--ghost" aria-label="Remove from My Day — {row.title}"
 								disabled={locked} onclick={() => edit('remove', row.id)}>Remove</button>
 						</li>
@@ -254,6 +289,7 @@
 		</div>
 	{/if}
 </section>
+{/key}
 
 <style>
 	.planner {

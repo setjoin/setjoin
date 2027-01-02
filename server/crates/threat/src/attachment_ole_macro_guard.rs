@@ -18,6 +18,10 @@ pub const MAX_BYTES: usize = 32 << 20;
 pub const MAX_RECORDS: usize = 65_536;
 const MAX_NAME: usize = 1_024;
 const RELS: &str = "application/vnd.openxmlformats-package.relationships+xml";
+const OFFICE_DOCUMENT_TYPES: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+];
 
 /// Positive inclusive server limits. Charge each path and content type plus
 /// the larger of the expanded part size and its decoded record bytes.
@@ -233,6 +237,7 @@ pub fn inspect(limits: Limits, file: &Attachment<'_>) -> Result<(), Denial> {
                         let path = target.strip_prefix('/').unwrap_or(target);
                         if root_link
                             || name != "_rels/.rels"
+                            || !OFFICE_DOCUMENT_TYPES.contains(&kind)
                             || !path.eq_ignore_ascii_case(format.main)
                         {
                             return Err(Denial::TypeMismatch);
@@ -720,6 +725,24 @@ mod tests {
             inspect(LIMITS, &docx(&[MANIFEST, ROOT, other])),
             Err(Denial::TypeMismatch)
         );
+    }
+
+    #[test]
+    fn root_relationship_requires_the_full_ooxml_type_uri() {
+        for kind in [
+            "officeDocument",
+            "urn:example:officeDocument",
+            "https://example.org/relationships/officeDocument",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/officedocument",
+        ] {
+            let records = &[Record::Relationship {
+                kind,
+                target_mode: None,
+                target: "word/document.xml",
+            }];
+            let parts = [MANIFEST, Part { records, ..ROOT }, MAIN];
+            assert_eq!(inspect(LIMITS, &docx(&parts)), Err(Denial::TypeMismatch));
+        }
     }
 
     #[test]

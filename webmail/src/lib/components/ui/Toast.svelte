@@ -2,15 +2,23 @@
 
 <script lang="ts">
 	import { getContext } from 'svelte';
-	import { toasts, showToast, dismissToast, pauseToast, resumeToast, TOAST_HOST_CONTEXT } from './toasts.svelte';
+	import { toasts, pendingActions, showToast, dismissToast, pauseToast, resumeToast, TOAST_HOST_CONTEXT } from './toasts.svelte';
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
 	let { host = false }: { host?: boolean } = $props();
 	const rootHostPresent = getContext<boolean | undefined>(TOAST_HOST_CONTEXT) !== undefined;
-	let pendingActions = $state(new Set<number>());
 	let politeToasts = $derived(toasts.filter((item) => item.variant !== 'danger'));
 	let assertiveToasts = $derived(toasts.filter((item) => item.variant === 'danger'));
+
+	function releasePausesOnDestroy(_node: HTMLElement, id: number) {
+		return {
+			destroy() {
+				resumeToast(id, 'hover');
+				resumeToast(id, 'focus');
+			}
+		};
+	}
 
 	function actionErrorMessage(err: unknown): string {
 		if (err instanceof Error || typeof err === 'string') {
@@ -22,19 +30,20 @@
 		return t('toast.action_failed');
 	}
 
-	async function runAction(id: number, onAction?: () => void | Promise<void>) {
+	async function runAction(id: number) {
+		const onAction = toasts.find((item) => item.id === id)?.onAction;
 		if (!onAction || pendingActions.has(id)) return;
-		pendingActions = new Set(pendingActions).add(id);
-		pauseToast(id);
+		pendingActions.add(id);
+		pauseToast(id, 'action');
 		try {
 			await onAction();
 			dismissToast(id);
 		} catch (err) {
-			const next = new Set(pendingActions);
-			next.delete(id);
-			pendingActions = next;
-			resumeToast(id);
+			if (!pendingActions.has(id)) return;
+			resumeToast(id, 'action');
 			showToast(actionErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pendingActions.delete(id);
 		}
 	}
 </script>
@@ -42,13 +51,14 @@
 {#snippet toastCard(toast: (typeof toasts)[number])}
 	<div
 		class="sj-toast"
+		use:releasePausesOnDestroy={toast.id}
 		class:sj-toast--success={toast.variant === 'success'}
 		class:sj-toast--danger={toast.variant === 'danger'}
 		role={toast.variant === 'danger' ? 'alert' : 'status'}
-		onmouseenter={() => pauseToast(toast.id)}
-		onmouseleave={() => { if (!pendingActions.has(toast.id)) resumeToast(toast.id); }}
-		onfocusin={() => pauseToast(toast.id)}
-		onfocusout={() => { if (!pendingActions.has(toast.id)) resumeToast(toast.id); }}
+		onmouseenter={() => pauseToast(toast.id, 'hover')}
+		onmouseleave={() => resumeToast(toast.id, 'hover')}
+		onfocusin={() => pauseToast(toast.id, 'focus')}
+		onfocusout={() => resumeToast(toast.id, 'focus')}
 	>
 		<span class="sj-toast__msg">{toast.message}</span>
 		{#if toast.actionLabel}
@@ -57,7 +67,7 @@
 				class="sj-toast__action"
 				disabled={pendingActions.has(toast.id)}
 				aria-busy={pendingActions.has(toast.id)}
-				onclick={() => runAction(toast.id, toast.onAction)}
+				onclick={() => runAction(toast.id)}
 			>
 				{toast.actionLabel}
 			</button>

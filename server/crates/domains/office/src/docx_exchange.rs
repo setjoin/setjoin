@@ -160,12 +160,9 @@ impl Record {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::docx_fixture as support;
     use setjoin_office_docx::{
         exchange::{Fidelity, Finding, Format, Policy},
         Document,

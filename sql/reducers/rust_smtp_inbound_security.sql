@@ -68,6 +68,11 @@ BEGIN
     END IF;
   END IF;
 
+  -- A condemned message will be quarantined after delivery. Suppress
+  -- backscatter before any member can generate a response.
+  IF coalesce(p_condemned,'')<>'' THEN
+    p_params := p_params || '{"p_suppress_vacation":true}'::jsonb;
+  END IF;
   SELECT * INTO STRICT v_result FROM public.smtp_inbound_deliver_v2(p_params,p_envelope_from,p_envelope_to);
   IF p_moderation AND (v_result.delivery_evidence->>'group_id')::bigint IS DISTINCT FROM v_group_id THEN
     RAISE serialization_failure USING MESSAGE='Moderated delivery target changed';

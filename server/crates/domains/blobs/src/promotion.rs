@@ -8,7 +8,10 @@ use serde_json::Value;
 
 use crate::{
     gc::is_bare_sha256,
-    retention::{BlobPromotePayload, BLOB_STAGING_PREFIX},
+    retention::{
+        BlobPromotePayload, BLOB_STAGING_PREFIX, WORK_KIND_PROMOTE_RECOVER,
+        WORK_KIND_PROMOTE_VERIFY,
+    },
     store::ObjectStore,
 };
 
@@ -41,6 +44,9 @@ pub trait PromotionStore: Send + Sync {
 }
 
 fn decode(kind: &str, payload: &Value) -> Result<BlobPromotePayload, String> {
+    if !matches!(kind, WORK_KIND_PROMOTE_RECOVER | WORK_KIND_PROMOTE_VERIFY) {
+        return Err("unexpected blob promotion job kind".into());
+    }
     if !payload.is_object() {
         return Err(format!("invalid {kind} payload: expected object"));
     }

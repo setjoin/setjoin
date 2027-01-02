@@ -47,15 +47,13 @@ impl Call<'_> {
             body.push_str("N:Owner;Alice;;;\r\nORG:Setjoin\r\nTITLE:Engineer\r\nROLE:Platform\r\nNOTE:first\\nsecond\r\nBDAY:20000229\r\nANNIVERSARY:20200304\r\n");
             body.push_str(PRODUCT);
             if self.label == "typed" {
-                body.push_str("EMAIL;TYPE=work:alice@example.test\r\nTEL;TYPE=work:+15550100\r\nADR;TYPE=home:\\;\\;One\\; Street\\;Paris\\;\\;75001\\;\r\nURL;TYPE=work:https://example.test\r\n");
+                body.push_str("EMAIL;TYPE=work:alice@example.test\r\nTEL;TYPE=work:+15550100\r\nADR;TYPE=home:;;One\\; Street;Paris;;75001;\r\nURL;TYPE=work:https://example.test\r\n");
             } else {
                 // The original stored rows use Type/Value/Street/... instead
                 // of the exact typed keys. Keep their empty fields visible.
-                body.push_str(
-                    "EMAIL;TYPE=:\r\nTEL;TYPE=:\r\nADR;TYPE=:\\;\\;\\;\\;\\;\\;\r\nURL;TYPE=:\r\n",
-                );
+                body.push_str("EMAIL;TYPE=:\r\nTEL;TYPE=:\r\nADR;TYPE=:;;;;;;\r\nURL;TYPE=:\r\n");
             }
-            body.push_str("CATEGORIES:Friends\\,Work\r\n");
+            body.push_str("CATEGORIES:Friends,Work\r\n");
         }
         let timestamp = contact["updated_at"]
             .as_str()

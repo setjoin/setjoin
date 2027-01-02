@@ -47,6 +47,18 @@ describe('/office/grid/calc', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent(en.denied);
 	});
 
+	it('counts separators toward the 255-character limit for inline validation lists', async () => {
+		await renderAsUser(Page, {}, member);
+		const table = within(screen.getByRole('region', { name: en.table }));
+		await fireEvent.change(table.getByLabelText(en.kind), { target: { value: 'list' } });
+		const choices = table.getByLabelText(en.choices);
+		const limit = 'A'.repeat(127) + ',' + 'B'.repeat(127);
+		await fireEvent.input(choices, { target: { value: limit } });
+		expect(table.getByRole('status')).toHaveTextContent(en.validRule);
+		await fireEvent.input(choices, { target: { value: limit + 'B' } });
+		expect(table.getByRole('status')).toHaveTextContent(en.badList);
+	});
+
 	it('replaces successful results immediately when any example becomes invalid', async () => {
 		await renderAsUser(Page, {}, member);
 		const region = (name: string) => within(screen.getByRole('region', { name }));

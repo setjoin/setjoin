@@ -2,11 +2,14 @@
 
 <script lang="ts">
 	import { onDestroy, type ComponentProps } from 'svelte';
-	import type { createV031AccountingClient, JournalCreateRequest } from '$lib/api/erp/v031Accounting';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { AccountingError, type createV031AccountingClient, type JournalCreateRequest } from '$lib/api/erp/v031Accounting';
 	import BankReconciliationPanel from '$lib/components/erp/bank-reconciliation/BankReconciliationPanel.svelte';
 	import { hasScope } from '$lib/components/erp/bank-reconciliation/reconciliation';
+	import { copy as shellCopy } from '$lib/components/erp/shell-gate/copy';
 	import { Button, Card, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { isAccessDenied, ownData as ownValue, routeEnabled, validLiveScope } from '../ownData';
 
 	type Snapshot = Pick<ComponentProps<typeof BankReconciliationPanel>, 'scope' | 'ledger'>;
 	interface BankingData extends Snapshot {
@@ -17,34 +20,34 @@
 
 	let { data = { enabled: false } }: { data?: BankingData } = $props();
 
-	function ownValue<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		if (source == null) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : undefined;
-	}
-
-	const enabled = $derived(ownValue(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? ownValue(data, 'liveClient') : undefined);
 	const snapshot = $derived(enabled ? ownValue(data, 'snapshot') : undefined);
 	const ledger = $derived(enabled ? ownValue(data, 'ledger') ?? ownValue(snapshot, 'ledger') : undefined);
 
 	// A retained preview cannot grant live access or override a withdrawn scope.
 	const scopeFields = ['tenantId', 'companyId', 'identityId', 'capabilityKey', 'accountId'] as const;
+	let scopeRequired = $state(false);
+	$effect.pre(() => {
+		if (enabled && Reflect.ownKeys(data).includes('scope')) scopeRequired = true;
+	});
 	const scope = $derived.by(() => {
 		if (!enabled) return null;
-		const source = client || Object.prototype.hasOwnProperty.call(data, 'scope') ? data : snapshot;
-		const candidate = ownValue(source, 'scope');
+		const direct = ownValue(data, 'scope');
+		const candidate = client || scopeRequired || Object.hasOwn(data, 'scope') ? direct : ownValue(snapshot, 'scope');
 		if (!candidate || typeof candidate !== 'object') return null;
 		// hasScope and the panel read these fields directly.
 		if ('revoked' in candidate && ownValue(candidate, 'revoked') === undefined) return null;
 		if (candidate.revoked) return candidate;
 		return scopeFields.every(key => ownValue(candidate, key) !== undefined) ? candidate : null;
 	});
-	const scopeKey = $derived(hasScope(scope) ? JSON.stringify(scopeFields.map(key => scope[key])) : null);
+	const scopeKey = $derived(hasScope(scope) && validLiveScope(scope.tenantId, scope.companyId)
+		? JSON.stringify(scopeFields.map(key => scope[key])) : null);
+	const denied = new SvelteSet<string>();
+	const journalCreate = $derived(ownValue(client, 'journalCreate'));
 	const live = $derived.by(() => {
-		if (!client || !scopeKey) return null;
-		const journalCreate = ownValue(client, 'journalCreate');
-		return typeof journalCreate === 'function' ? { journalCreate: journalCreate.bind(client), scopeKey } : null;
+		if (!scopeKey || denied.has(scopeKey)) return null;
+		return typeof journalCreate === 'function' ? { journalCreate, scopeKey } : null;
 	});
 
 	const copy = $derived({
@@ -73,8 +76,11 @@
 	let journalId = $state('');
 	let phase = $state<'idle' | 'pending' | 'created' | 'error' | 'stale'>('idle');
 	let pending: AbortController | undefined;
+	let prevKey: typeof live | undefined;
 
 	$effect.pre(() => {
+		if (prevKey === live) return;
+		prevKey = live;
 		phase = live && pending ? 'stale' : 'idle';
 		pending?.abort();
 		pending = undefined;
@@ -84,7 +90,7 @@
 
 	async function createJournal() {
 		const current = live;
-		if (!current || !hasScope(scope) || pending || !code.trim() || !name.trim()) return;
+		if (!current || !client || !hasScope(scope) || pending || !code.trim() || !name.trim()) return;
 		const request: JournalCreateRequest = {
 			tenantId: scope.tenantId, companyId: scope.companyId,
 			code: code.trim(), name: name.trim(), journalKind: 'bank'
@@ -95,13 +101,19 @@
 		const stillCurrent = () => !signal.aborted && pending === controller && current === live;
 		phase = 'pending';
 		try {
-			const id = await current.journalCreate(request, { enabled: true, signal, stillCurrent });
+			const id = await current.journalCreate.call(client, request, { enabled: true, signal, stillCurrent });
 			if (!stillCurrent()) return;
+			if (typeof id !== 'string' || !id.trim()) {
+				phase = 'error';
+				return;
+			}
 			journalId = id;
 			code = name = '';
 			phase = 'created';
-		} catch {
-			if (stillCurrent()) phase = 'error';
+		} catch (error) {
+			if (!stillCurrent()) return;
+			if (isAccessDenied(error instanceof AccountingError ? error.problem : error)) denied.add(current.scopeKey);
+			else phase = 'error';
 		} finally {
 			if (pending === controller) pending = undefined;
 		}
@@ -111,7 +123,9 @@
 {#if enabled}
 	<div class="page">
 		<BankReconciliationPanel enabled {scope} {ledger} />
-		{#if live}
+		{#if client && scopeKey && denied.has(scopeKey)}
+			<p role="status">{shellCopy[$locale].unavailable}</p>
+		{:else if live}
 			<Card title={copy.title}>
 				<div class="journal" lang={$locale}>
 					<Input label={copy.code} bind:value={code} disabled={phase === 'pending'} />

@@ -11,9 +11,9 @@ use setjoin_presentation_format::{
     courseware::MAX_TEXT_BYTES,
     presenter_notes_isolator::{project_audience, ProjectionError, ProjectionRole},
     review::CommentThread,
-    AudienceDisplay, AudienceSlide, DisplayEvent, DisplayId, FocusTarget, KeyboardCommand,
-    OutputLayout, PresenterFrame, SlideId, SlideTransition, SlideshowController, SlideshowDeck,
-    SlideshowError, SlideshowTransition,
+    AudienceContent, AudienceDisplay, AudienceSlide, DisplayEvent, DisplayId, FocusTarget,
+    KeyboardCommand, OutputLayout, PresenterFrame, ShieldReason, SlideId, SlideTransition,
+    SlideshowController, SlideshowDeck, SlideshowError, SlideshowPhase, SlideshowTransition,
 };
 
 use crate::pptx_coauthor_policy::DeckScope;
@@ -166,15 +166,21 @@ impl Playback {
                 self.state = State::Clearing;
                 self.blank()
             }
-            Event::Command(command @ (KeyboardCommand::Escape | KeyboardCommand::Exit))
-                if self.engine.is_presenting() =>
+            Event::Command(command)
+                if self.engine.is_presenting()
+                    && (matches!(self.state, State::Live(_))
+                        || matches!(command, KeyboardCommand::Escape | KeyboardCommand::Exit)) =>
             {
-                let exit = self
+                let change = self
                     .engine
                     .handle_command(command)
                     .map_err(Error::Playback)?;
-                self.state = State::Exiting(exit.focus_restored.ok_or(Error::InvalidState)?);
-                self.blank()
+                // Next on the black end screen also exits fullscreen.
+                if change.phase == SlideshowPhase::Idle {
+                    self.state = State::Exiting(change.focus_restored.ok_or(Error::InvalidState)?);
+                    return self.blank();
+                }
+                self.render(change)
             }
             Event::DisplaysChanged if self.engine.is_presenting() => {
                 self.state = State::Clearing;
@@ -182,13 +188,6 @@ impl Playback {
             }
             Event::DisplaysChanged if matches!(self.state, State::Exiting(_)) => self.blank(),
             Event::Cleared(ticket, screens) => self.cleared(ticket, screens),
-            Event::Command(command) if matches!(self.state, State::Live(_)) => {
-                let change = self
-                    .engine
-                    .handle_command(command)
-                    .map_err(Error::Playback)?;
-                self.render(change)
-            }
             Event::Tick(delta) if matches!(self.state, State::Live(_)) => {
                 if delta > MAX_TICK {
                     return Err(Error::Limit);
@@ -289,10 +288,22 @@ impl Playback {
         let audience = match change.audience_frames.last() {
             None => None,
             Some(frame) => {
+                if frame.destination() != destination {
+                    return Err(Error::InvalidScreens);
+                }
+                if change.phase == SlideshowPhase::EndOfShow {
+                    return match frame.content() {
+                        AudienceContent::Blank(ShieldReason::EndOfShow) => {
+                            self.state = State::Clearing;
+                            self.blank()
+                        }
+                        // The host already cleared both screens before rebinding.
+                        AudienceContent::Blank(ShieldReason::DisplayRebind) => Ok(Plan::Unchanged),
+                        _ => Err(Error::InvalidScreens),
+                    };
+                }
                 let slide = frame.slide().ok_or(Error::InvalidScreens)?;
-                if frame.destination() != destination
-                    || Some(slide.slide_id) != self.engine.current_slide_id()
-                {
+                if Some(slide.slide_id) != self.engine.current_slide_id() {
                     return Err(Error::InvalidScreens);
                 }
                 Some(Audience {
@@ -444,10 +455,7 @@ mod tests {
         assert!(paint(&mut show, key(Key::ArrowLeft), PROJECTOR, 0, "First").is_some());
         let last = paint(&mut show, jump(3), PROJECTOR, 2, "Last").unwrap();
         assert!(last.next_slide_preview().is_none());
-        assert!(matches!(
-            show.apply(scope(), key(Key::Space)),
-            Ok(Plan::Unchanged)
-        ));
+        assert!(paint(&mut show, key(Key::P), PROJECTOR, 1, "Middle").is_some());
 
         let tick = Event::Tick(Duration::from_secs(9));
         let Plan::Render {
@@ -458,13 +466,120 @@ mod tests {
             panic!("timer must update only the presenter");
         };
         assert_eq!(frame.timer().elapsed(), Duration::from_secs(9));
-        assert!(
-            matches!(show.apply(scope(), key(Key::P)), Ok(Plan::Render { audience: None, presenter: Some(p) }) if p.timer().is_paused())
-        );
+        let pause = Event::Command(KeyboardCommand::ToggleTimerPause);
+        assert!(matches!(
+            show.apply(scope(), pause),
+            Ok(Plan::Render { audience: None, presenter: Some(p) }) if p.timer().is_paused()
+        ));
         assert!(matches!(show.apply(scope(), tick), Ok(Plan::Unchanged)));
         assert!(matches!(
             show.apply(scope(), Event::Tick(Duration::MAX)),
             Err(Error::Limit)
+        ));
+    }
+
+    #[test]
+    fn end_of_show_stays_blank_until_previous_on_confirmed_displays() {
+        let mut show = open(deck(), "editor").unwrap();
+        let enter = blank(&mut show, key(Key::F5));
+        let ready = Event::Cleared(enter, DUAL);
+        assert!(paint(&mut show, ready, PROJECTOR, 0, "First").is_some());
+        assert!(paint(&mut show, key(Key::End), PROJECTOR, 2, "Last").is_some());
+        let end = blank(&mut show, key(Key::Space));
+        assert_ne!(end, enter);
+        assert!(show.presenter.is_none());
+        assert_eq!(
+            show.engine.focus_restoration().captured,
+            Some(FocusTarget::new("editor"))
+        );
+        assert!(matches!(
+            show.apply(scope(), key(Key::P)),
+            Err(Error::InvalidState)
+        ));
+        let unplug = blank(&mut show, Event::DisplaysChanged);
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(end, DUAL)),
+            Err(Error::StaleBarrier)
+        ));
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(unplug, Screens::Off)),
+            Ok(Plan::Unchanged)
+        ));
+        assert!(matches!(
+            show.apply(scope(), key(Key::Space)),
+            Err(Error::InvalidState)
+        ));
+        let bad = blank(&mut show, Event::DisplaysChanged);
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(bad, Screens::Single(DisplayId(0)))),
+            Err(Error::InvalidScreens)
+        ));
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(bad, DUAL)),
+            Err(Error::StaleBarrier)
+        ));
+        let swap = blank(&mut show, Event::DisplaysChanged);
+        let reversed = Screens::Extended {
+            presenter: PROJECTOR,
+            audience: LAPTOP,
+        };
+        let confirmed = Event::Cleared(swap, reversed);
+        assert!(matches!(
+            show.apply(scope(), confirmed),
+            Ok(Plan::Unchanged)
+        ));
+        assert!(matches!(
+            show.apply(scope(), confirmed),
+            Err(Error::StaleBarrier)
+        ));
+        assert!(matches!(
+            show.apply(scope(), Event::Tick(MAX_TICK)),
+            Ok(Plan::Unchanged)
+        ));
+        assert!(show.presenter.is_none());
+        let last = paint(&mut show, key(Key::P), LAPTOP, 2, "Last").unwrap();
+        assert_eq!(last.destination().id(), PROJECTOR);
+        assert!(last.next_slide_preview().is_none());
+    }
+
+    #[test]
+    fn next_on_black_requires_a_fresh_exit_clear_before_restoring_focus() {
+        let mut show = open(deck(), "editor").unwrap();
+        let single = Screens::Single(PROJECTOR);
+        let enter = blank(&mut show, key(Key::F5));
+        let ready = Event::Cleared(enter, single);
+        assert!(paint(&mut show, ready, PROJECTOR, 0, "First").is_none());
+        assert!(paint(&mut show, key(Key::End), PROJECTOR, 2, "Last").is_none());
+        let end = blank(&mut show, key(Key::Space));
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(end, single)),
+            Ok(Plan::Unchanged)
+        ));
+        assert!(paint(&mut show, key(Key::P), PROJECTOR, 2, "Last").is_none());
+        let end = blank(&mut show, key(Key::Space));
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(end, single)),
+            Ok(Plan::Unchanged)
+        ));
+        let exit = blank(&mut show, key(Key::PageDown));
+        assert_ne!(exit, end);
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(exit, single)),
+            Err(Error::InvalidState)
+        ));
+        let latest = blank(&mut show, Event::DisplaysChanged);
+        assert!(matches!(
+            show.apply(scope(), Event::Cleared(exit, Screens::Off)),
+            Err(Error::StaleBarrier)
+        ));
+        let finish = Event::Cleared(latest, Screens::Off);
+        assert!(matches!(
+            show.apply(scope(), finish),
+            Ok(Plan::RestoreFocus(f)) if f.as_str() == "editor"
+        ));
+        assert!(matches!(
+            show.apply(scope(), finish),
+            Err(Error::InvalidState)
         ));
     }
 

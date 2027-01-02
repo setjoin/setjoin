@@ -263,17 +263,35 @@ pub fn audit_reason_area(what: Action) -> Option<(&'static str, &'static str)> {
 }
 
 pub fn is_org_wide_only(what: Action) -> bool {
-    matches!(
-        what,
-        Action::AlertList
-            | Action::AlertAck
-            | Action::AlertUnsuppress
-            | Action::AlertConfigGet
-            | Action::AlertConfigSet
-            | Action::AppList
-            | Action::AppRequest
-            | Action::AppRecover
-    )
+    match what {
+        Action::List
+        | Action::Create
+        | Action::Update
+        | Action::Delete
+        | Action::DomainCreate
+        | Action::AlertList
+        | Action::AlertAck
+        | Action::AlertUnsuppress
+        | Action::AlertConfigGet
+        | Action::AlertConfigSet
+        | Action::MonitorLive
+        | Action::ReportsSummary
+        | Action::AppList
+        | Action::AppRequest
+        | Action::AppRecover
+        | Action::PeerList
+        | Action::PeerUpsert
+        | Action::PeerDelete
+        | Action::BrandingGet
+        | Action::BrandingSet => true,
+        Action::DomainList
+        | Action::DomainGet
+        | Action::DomainUpdate
+        | Action::DomainDelete
+        | Action::DnsRecords
+        | Action::DnsVerify
+        | Action::SetupStatus => false,
+    }
 }
 
 pub fn setup_status_response(
@@ -455,6 +473,55 @@ pub async fn handle_authorized(
                 }
                 CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{action, is_org_wide_only};
+    use hyper::Method;
+
+    #[test]
+    fn admin_scope_requires_global_grants_for_org_wide_routes() {
+        for (method, path) in [
+            (Method::HEAD, "/api/admin/federation/peers"),
+            (Method::POST, "/api/admin/federation/peers"),
+            (Method::DELETE, "/api/admin/federation/peers/peer.example"),
+            (Method::GET, "/api/admin/branding"),
+            (Method::POST, "/api/admin/branding"),
+            (Method::GET, "/api/admin/terms-of-use"),
+            (Method::POST, "/api/admin/terms-of-use"),
+            (Method::PUT, "/api/admin/terms-of-use/7"),
+            (Method::DELETE, "/api/admin/terms-of-use/7"),
+            (Method::POST, "/api/admin/domains"),
+            (Method::POST, "/api/admin/alerts/ack"),
+            (Method::GET, "/api/admin/apps"),
+            (Method::GET, "/api/admin/monitor/live"),
+            (Method::GET, "/api/admin/reports/summary"),
+        ] {
+            assert!(
+                action(&method, path).is_some_and(is_org_wide_only),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_scope_preserves_domain_filtered_routes() {
+        for (method, path) in [
+            (Method::GET, "/api/admin/domains"),
+            (Method::GET, "/api/admin/domains/7"),
+            (Method::PUT, "/api/admin/domains/7"),
+            (Method::DELETE, "/api/admin/domains/7"),
+            (Method::GET, "/api/admin/dns/records"),
+            (Method::HEAD, "/api/admin/dns/verify"),
+        ] {
+            assert_eq!(
+                action(&method, path).map(is_org_wide_only),
+                Some(false),
+                "{method} {path}"
+            );
         }
     }
 }

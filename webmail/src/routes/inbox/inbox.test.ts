@@ -1,7 +1,61 @@
 import { describe, it, expect } from 'vitest';
-import { taskFromEmail, computeListFilter, computeCounts, selectionFromUrl, isMonoBody, resendPrefill } from '$lib/stores/inboxModel';
+import { taskFromEmail, computeListFilter, computeCounts, selectionFromUrl, isMonoBody, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
 import { parseSearch } from '$lib/stores/searchQuery';
 import type { Mailbox, Email } from '$lib/types/jmap';
+import { tagChangeConfirmed, type TagChange } from './tagReceipt';
+
+describe('inbox tag changes', () => {
+	const create: TagChange = { create: { newTag: { name: 'Finance' } } };
+	const rename: TagChange = { update: { finance: { name: 'Budget' } } };
+	const remove: TagChange = { destroy: ['finance'] };
+	function confirmed(change: TagChange, result: object) {
+		return tagChangeConfirmed({ methodResponses: [['Mailbox/set', { accountId: 'primary', ...result }, 't1']] }, 'primary', change);
+	}
+
+	it('requires the requested creation key and a new ID', () => {
+		expect(confirmed(create, { created: { newTag: { id: 'finance' } } })).toBe(true);
+		expect(confirmed(create, { created: { other: { id: 'finance' } } })).toBe(false);
+		expect(confirmed(create, { created: { newTag: { id: 'a-_'.repeat(85) } } })).toBe(true);
+		for (const id of ['', ' finance', 'a/b', 'a'.repeat(256)]) {
+			expect(confirmed(create, { created: { newTag: { id } } })).toBe(false);
+		}
+	});
+
+	it('rejects extra operations in a single-tag receipt but allows empty result collections', () => {
+		const created = { newTag: { id: 'other' } };
+		const updated = { finance: null };
+		const destroyed = ['finance'];
+		expect(confirmed(create, { created, updated, destroyed: [] })).toBe(false);
+		expect(confirmed(rename, { updated, destroyed })).toBe(false);
+		expect(confirmed(remove, { destroyed, created })).toBe(false);
+		expect(confirmed(create, { created, updated: {}, destroyed: [] })).toBe(true);
+		expect(confirmed(remove, { destroyed, created: null, updated: {} })).toBe(true);
+	});
+
+	it('accepts null and object update patches only for the exact tag', () => {
+		expect(confirmed(rename, { updated: { finance: null } })).toBe(true);
+		expect(confirmed(rename, { updated: { finance: { name: 'Budget' } } })).toBe(true);
+		expect(confirmed(rename, { updated: { other: null } })).toBe(false);
+		expect(confirmed(rename, { updated: { finance: false } })).toBe(false);
+		expect(confirmed(rename, { updated: { finance: null }, notUpdated: { finance: { type: 'forbidden' } } })).toBe(false);
+	});
+
+	it('rejects missing, conflicting and foreign deletion receipts', () => {
+		expect(confirmed(remove, { destroyed: ['finance'] })).toBe(true);
+		expect(confirmed(remove, { notDestroyed: { finance: { type: 'mailboxHasEmail' } } })).toBe(false);
+		expect(confirmed(remove, { destroyed: ['other'] })).toBe(false);
+		expect(confirmed(remove, { destroyed: ['finance', 'other'] })).toBe(false);
+		expect(confirmed(remove, { accountId: 'shared', destroyed: ['finance'] })).toBe(false);
+	});
+
+	it('rejects method errors, mismatched call IDs and ambiguous envelopes', () => {
+		const result = { accountId: 'primary', destroyed: ['finance'] };
+		const call = ['Mailbox/set', result, 't1'];
+		for (const methodResponses of [[], [['error', { type: 'forbidden' }, 't1']], [['Mailbox/set', result, 't2']], [call, call]]) {
+			expect(tagChangeConfirmed({ methodResponses }, 'primary', remove)).toBe(false);
+		}
+	});
+});
 
 it('keeps shared message IDs out of personal tasks and carries personal follow-up times', () => {
 	const email = {
@@ -226,5 +280,35 @@ describe('resendPrefill (resend after NDR)', () => {
 		expect(opts.body).toBe('plain');
 		expect(opts.cc).toBe('');
 		expect(opts.bcc).toBe('');
+	});
+
+	it.each([
+		{ reason: 'missing', bodyHTML: undefined },
+		{ reason: 'empty', bodyHTML: '' },
+		{ reason: 'removed by sanitization', bodyHTML: '<script>discard()</script>' },
+	])('preserves literal text and line breaks when HTML is $reason', ({ bodyHTML }) => {
+		const bodyText = 'Use <strong> & </strong>\r\none\rtwo\nthree';
+		const opts = resendPrefill({ ...bounced, bodyHTML, bodyText, preview: 'Use…' });
+		expect(opts.body).toBe('Use &lt;strong&gt; &amp; &lt;/strong&gt;<br>one<br>two<br>three');
+	});
+
+	it('prefers sanitized HTML over plain text', () => {
+		const bodyHTML = '<p onclick="discard()">See <strong>report</strong></p>';
+		expect(resendPrefill({ ...bounced, bodyHTML }).body).toBe('<p>See <strong>report</strong></p>');
+	});
+
+	it('uses a preview only when forwarding', () => {
+		const email = { id: 'preview-only', mailboxIds: {}, preview: 'Q3 <draft> & notes\n…' };
+		expect(resendPrefill(email).body).toBe('');
+		expect(forwardPrefill(email).body).toBe('Q3 &lt;draft&gt; &amp; notes<br>…');
+	});
+
+	it.each([
+		{ kind: 'encrypted', fields: { cryptoType: 'smime-encrypted', decryptState: 'decrypted' } },
+		{ kind: 'restricted', fields: { sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] } } },
+	] as const)('leaves the body blank for $kind mail', ({ fields }) => {
+		const email = { ...bounced, ...fields, preview: 'private' };
+		expect(resendPrefill(email)).toMatchObject({ body: '', sensitivity: 'restricted' });
+		expect(forwardPrefill(email).body).toBe('');
 	});
 });

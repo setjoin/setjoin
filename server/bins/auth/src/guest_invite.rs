@@ -127,11 +127,11 @@ impl AuthServer {
         let req = Request::from_parts(parts, body(raw.clone()));
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let ip = self.client_ip(&req).to_string();
         let reply = self.guest_invite_accept(&ip, &raw).await;
@@ -210,7 +210,7 @@ use setjoin_http_wire::query::query_param_bytes as go_query_first;
 /// Go's guestDisclosureLanguage.
 fn language(header: &str) -> &'static str {
     let mut primary = header.trim();
-    if let Some(i) = primary.find(|c| c == ',' || c == ';') {
+    if let Some(i) = primary.find([',', ';']) {
         primary = primary[..i].trim();
     }
     let primary = primary.to_lowercase();

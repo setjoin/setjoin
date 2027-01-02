@@ -2,6 +2,36 @@
 -- Canonical lock order: calendar -> event -> attendee (cascade order).
 -- Take calendar and event row locks in separate statements to enforce it.
 
+-- FOR SHARE also applies the owner-only UPDATE policy. Elevate only the
+-- grant lock, leaving calendar, event and attendee access under caller RLS.
+CREATE OR REPLACE FUNCTION public.calendar_lock_rsvp_grant(
+  p_mailbox_id BIGINT, p_actor_user_id BIGINT
+) RETURNS BOOLEAN
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF NOT public.rls_caller_is_privileged() AND (
+    public.rls_mailbox_in_scope(p_mailbox_id) IS NOT TRUE OR
+    p_actor_user_id IS NULL OR
+    p_actor_user_id IS DISTINCT FROM
+      NULLIF(current_setting('app.current_user_id', true), '')::bigint
+  ) THEN
+    RETURN FALSE;
+  END IF;
+
+  PERFORM 1 FROM public.mailbox_delegates d
+   WHERE d.mailbox_id = p_mailbox_id AND d.user_id = p_actor_user_id
+     AND d.permission IN ('full_access', 'manage_calendar')
+   ORDER BY d.permission FOR SHARE;
+  RETURN FOUND;
+END;
+$$;
+
+ALTER FUNCTION public.calendar_lock_rsvp_grant(bigint,bigint) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.calendar_lock_rsvp_grant(bigint,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_lock_rsvp_grant(bigint,bigint)
+  TO setjoin_app, setjoin_worker, setjoin_owner;
+
 -- jmap_calendar_event_rsvp: update attendee participation status.
 --
 -- p_on_behalf_of (optional): the users.id of a delegate responding on the calendar
@@ -15,7 +45,7 @@ CREATE OR REPLACE FUNCTION jmap_calendar_event_rsvp(
   p_attendee_email TEXT,
   p_status         TEXT,
   p_on_behalf_of   BIGINT DEFAULT NULL
-) RETURNS JSONB AS $$
+) RETURNS JSONB SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_calendar_id BIGINT;
   v_new_state   BIGINT;
@@ -25,7 +55,18 @@ BEGIN
       'description', 'status must be accepted, tentative, or declined');
   END IF;
 
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  PERFORM 1 FROM public.mailboxes
+   WHERE id = p_mailbox_id
+     AND (p_on_behalf_of IS NULL OR (is_primary AND lower(email) = lower(p_attendee_email)))
+   FOR KEY SHARE;
+
+  -- Match the mailbox -> grant -> calendar lock order of delegated edits.
+  IF p_on_behalf_of IS NOT NULL THEN
+    IF NOT FOUND OR public.calendar_lock_rsvp_grant(p_mailbox_id, p_on_behalf_of) IS NOT TRUE THEN
+      RETURN jsonb_build_object('type', 'forbidden',
+        'description', 'Not authorized to respond on behalf of this mailbox');
+    END IF;
+  END IF;
 
   SELECT c.id INTO v_calendar_id
   FROM calendars c
@@ -42,20 +83,6 @@ BEGIN
   IF NOT FOUND THEN
     RETURN jsonb_build_object('type', 'notFound',
       'description', 'Event not found in this account');
-  END IF;
-
-  -- Delegate respond: verify the actor holds a calendar-respond delegation on the
-  -- owner mailbox before flipping the owner's attendee row on their behalf.
-  IF p_on_behalf_of IS NOT NULL THEN
-    PERFORM 1 FROM mailbox_delegates
-    WHERE mailbox_id = p_mailbox_id
-      AND user_id = p_on_behalf_of
-      AND permission IN ('full_access', 'manage_calendar')
-    FOR SHARE;
-    IF NOT FOUND THEN
-      RETURN jsonb_build_object('type', 'forbidden',
-        'description', 'Not authorized to respond on behalf of this mailbox');
-    END IF;
   END IF;
 
   UPDATE event_attendees SET status = p_status

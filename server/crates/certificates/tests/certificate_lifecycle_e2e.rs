@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use setjoin_certificates::{
     acme_challenge_token_guard::{Challenge, ChallengeGuard, ChallengeKind, Denial},
-    acme_renew_cadence_guard as renewal, certificate, first_certificate_dates,
+    acme_renew_cadence_guard as renewal, certificate, first_certificate_dates, first_pem_bytes,
     hybrid_trust::{
         Binding, CertificatePins, MatchedPin, Purpose, Rollover, TrustError, TrustPolicy,
     },
@@ -44,6 +44,18 @@ fn import_accepts_the_last_valid_second_and_checks_the_first_certificate() {
         Err(ChainError::Expired)
     );
     assert_eq!(validate_chain(&new_first, END + 1).unwrap().len(), 2);
+}
+
+#[test]
+fn inline_begin_in_a_pem_header_cannot_hide_an_invalid_first_certificate() {
+    let leaf = issue();
+    let invalid = "-----BEGIN CERTIFICATE-----\nComment: -----BEGIN OTHER-----\n\n\
+                   MAA=\n-----END CERTIFICATE-----\n";
+    for prefix in ["", "preamble\r\n"] {
+        let bundle = format!("{prefix}{invalid}{}", leaf.certificate_pem);
+        assert_eq!(first_pem_bytes(bundle.as_bytes()), Some(vec![0x30, 0x00]));
+        assert_eq!(parse_chain(bundle.as_bytes()), Err(ChainError::Invalid));
+    }
 }
 
 #[test]

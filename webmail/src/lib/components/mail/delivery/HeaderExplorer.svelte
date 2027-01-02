@@ -3,6 +3,7 @@
 	import Input from '$lib/components/ui/Input.svelte';
 	import Table from '$lib/components/ui/Table.svelte';
 	import type { TableColumn } from '$lib/components/ui/table';
+	import { splitRawMessage } from './splitRawMessage';
 
 	let { rawText }: { rawText: string } = $props();
 
@@ -18,19 +19,10 @@
 
 	function parseHeaders(text: string): HeaderRow[] {
 		// Extract the header block (before the first blank line)
-		const blankLineIdx = text.indexOf('\r\n\r\n');
-		const blankLineIdx2 = text.indexOf('\n\n');
-		let headerBlock: string;
-		if (blankLineIdx !== -1) {
-			headerBlock = text.slice(0, blankLineIdx);
-		} else if (blankLineIdx2 !== -1) {
-			headerBlock = text.slice(0, blankLineIdx2);
-		} else {
-			headerBlock = text;
-		}
+		const headerBlock = splitRawMessage(text).headers;
 
 		// Unfold header lines (CRLF/LF followed by whitespace = continuation)
-		const unfolded = headerBlock.replace(/\r?\n([ \t])/g, ' ');
+		const unfolded = headerBlock.replace(/\r?\n(?=[ \t])/g, '');
 
 		const rows: HeaderRow[] = [];
 		for (const line of unfolded.split(/\r?\n/)) {

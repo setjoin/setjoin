@@ -158,6 +158,69 @@ describe('security settings — mutation workflows', () => {
 		expect(calls.filter(call => call.url.endsWith('/.well-known/jmap'))).toHaveLength(2);
 	});
 
+	it.each([0, 1])('rejects a login history page with no progress at offset %i and retries', async offset => {
+		const offsets: string[] = [];
+		installFetch(async url => {
+			if (!url.includes('/api/user/login-history')) return undefined as never;
+			offsets.push(url.split('offset=')[1]);
+			const first = offset === 1 && offsets.length === 1;
+			return json({
+				items: first ? [{ id: 1, success: true }] : [],
+				total: offsets.length > offset + 1 ? 0 : 2,
+				failed_distinct: { count: 0, locations: 0, since: '2026-05-01T10:00:00Z' }
+			});
+		});
+		render(Page, { props: { initialTab: 'history' } });
+		if (offset) await fireEvent.click(await screen.findByTestId('signins-load-more'));
+		const error = await screen.findByTestId('signins-error');
+		expect(screen.queryByTestId('signins-empty')).toBeNull();
+		expect(screen.queryByTestId('signins-load-more')).toBeNull();
+		await fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByTestId('signins-empty')).toBeVisible();
+		expect(offsets).toEqual(offset ? ['0', '1', '0'] : ['0', '0']);
+	});
+
+	it('keeps the failed-only filter removable when the last failure expires', async () => {
+		const filters: boolean[] = [];
+		installFetch(async url => {
+			if (!url.includes('/api/user/login-history')) return undefined as never;
+			const filtered = url.includes('outcome=failed');
+			filters.push(filtered);
+			const count = filters.length === 1 ? 1 : 0;
+			return json({
+				items: filtered ? [] : [{ id: filters.length, success: count === 0 }],
+				total: filtered ? 0 : 1,
+				failed_distinct: { count, locations: count, since: '2026-05-01T10:00:00Z' }
+			});
+		});
+		render(Page, { props: { initialTab: 'history' } });
+		await fireEvent.click(await screen.findByTestId('failed-only-toggle'));
+		await waitFor(() => expect(screen.queryByTestId('failed-summary')).toBeNull());
+		expect(screen.getByTestId('failed-only-toggle')).toBeChecked();
+		await fireEvent.click(screen.getByTestId('failed-only-toggle'));
+		expect(await screen.findByTestId('signin-row-3')).toBeVisible();
+		expect(filters).toEqual([false, true, false]);
+	});
+
+	it('rejects successful sign-ins in a failures-only response and retries with the filter intact', async () => {
+		let filteredReads = 0;
+		installFetch(async url => {
+			if (!url.includes('/api/user/login-history')) return undefined as never;
+			const mismatch = url.includes('outcome=failed') && ++filteredReads === 1;
+			return json({
+				items: [{ id: mismatch ? 2 : 1, success: mismatch }], total: 1,
+				failed_distinct: { count: 1, locations: 1, since: '2026-05-01T10:00:00Z' }
+			});
+		});
+		render(Page, { props: { initialTab: 'history' } });
+		await fireEvent.click(await screen.findByTestId('failed-only-toggle'));
+		const error = await screen.findByTestId('signins-error');
+		expect(screen.queryByTestId('signin-row-2')).toBeNull();
+		await fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByTestId('signin-row-1')).toBeVisible();
+		expect(filteredReads).toBe(2);
+	});
+
 	it('rejects malformed success envelopes and never substitutes an empty list or factor', async () => {
 		installFetch(async (url) => {
 			if (url.endsWith('/api/user/security-score')) return json(null);
@@ -497,8 +560,15 @@ describe('security settings — mutation workflows', () => {
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Invalid code'));
 		await fireEvent.click(screen.getByText('Verify & enable'));
 		await waitFor(() => expect(screen.getByText('Active')).toBeInTheDocument());
+		const codes = Promise.withResolvers<string[]>();
+		mocks.generateBackupCodes.mockReturnValueOnce(codes.promise);
+		await fireEvent.click(screen.getByTestId('recovery-regenerate'));
+		expect(screen.getByText('Disable').closest('button')).toBeDisabled();
+		codes.resolve(['sample-code']);
+		expect(await screen.findByTestId('recovery-codes')).toHaveTextContent('sample-code');
 		await fireEvent.click(screen.getByText('Disable'));
 		await waitFor(() => expect(screen.getByTestId('totp-remove-form')).toBeInTheDocument());
+		expect(screen.getByTestId('recovery-regenerate')).toBeDisabled();
 		// The confirm control stays disabled until password + code + typed REMOVE.
 		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'pw' } });
 		await fireEvent.input(screen.getByLabelText('Authenticator or recovery code'), { target: { value: '123456' } });
@@ -509,12 +579,34 @@ describe('security settings — mutation workflows', () => {
 		await fireEvent.click(screen.getByTestId('totp-remove-confirm'));
 		// Begin failure (e.g. wrong code): recoverable, form stays open.
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Failed to remove TOTP'));
+		expect(screen.getByTestId('recovery-codes')).toHaveTextContent('sample-code');
 		// Second attempt completes the step-up and the typed-confirmation removal.
 		await fireEvent.input(screen.getByLabelText('Authenticator or recovery code'), { target: { value: '654321' } });
 		await fireEvent.click(screen.getByTestId('totp-remove-confirm'));
 		await waitFor(() => expect(mocks.removeTOTP).toHaveBeenCalledWith('tok-1'));
 		await waitFor(() => expect(screen.getByText('Set up authenticator')).toBeInTheDocument());
+		expect(screen.queryByTestId('recovery-codes')).toBeNull();
+		expect(screen.getByTestId('recovery-regenerate')).toBeEnabled();
 		expect(mocks.beginTOTPRemoval).toHaveBeenNthCalledWith(2, 'pw', '654321');
+	});
+
+	it.each([
+		{ path: 'certs', certs: [null] },
+		{ path: 'certs', certs: [{ id: 'one' }, { id: 'one' }] },
+		{ path: 'recipient-certs', certs: [null] },
+		{ path: 'recipient-certs', certs: [{ id: 7 }, { id: 7 }] }
+	])('offers retry for invalid $path rows $certs', async ({ path, certs }) => {
+		let reads = 0;
+		installFetch(async url => {
+			if (!url.endsWith('/auth/me/smime/' + path)) return undefined as never;
+			return json({ certs: ++reads === 1 ? certs : [] });
+		});
+		render(Page);
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(reads).toBe(2));
+		await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
 	});
 
 	it('uploads, defaults, and deletes an S/MIME identity certificate', async () => {

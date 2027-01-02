@@ -1,12 +1,13 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Input, Select } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
 		aggregations, validateGridPivot,
-		type GridPivotConfig, type PivotWorkbook, type ValidationResult
+		type GridPivotConfig, type PivotWorkbook
 	} from './validator';
 
 	let { workbook, config, onApply }: {
@@ -22,19 +23,33 @@
 		source: '', output: '', row: '', column: '', grouping: 'none',
 		filter: '', value: '', aggregation: 'SUM', chartValues: '', chartCategories: ''
 	});
-	let lastConfig: GridPivotConfig | undefined;
+	function configKey(value: GridPivotConfig) {
+		return JSON.stringify([
+			value.source, value.output, value.row, value.column, value.grouping,
+			value.filter, value.value, value.aggregation, value.chartValues, value.chartCategories
+		]);
+	}
+	let prevKey: string | undefined;
+	let prevConfig: GridPivotConfig | undefined;
+	let submission = $state.raw<{
+		binding: string;
+		phase: 'applying' | 'applied' | 'failed';
+	} | null>(null);
 	$effect.pre(() => {
-		if (config === lastConfig) return;
-		lastConfig = config;
+		if (config === prevConfig) return;
+		prevConfig = config;
+		const key = configKey(config);
+		const current = untrack(() => submission);
+		if (current?.binding === key && current.phase === 'failed') submission = null;
+		if (key === prevKey) return;
+		prevKey = key;
+		if (current?.binding !== key) submission = null;
 		draft = { ...config };
 	});
 	const result = $derived(validateGridPivot(workbook, draft));
-	let submission = $state.raw<{
-		result: ValidationResult;
-		phase: 'applying' | 'applied' | 'failed';
-	} | null>(null);
-	const phase = $derived(submission?.result === result ? submission.phase : null);
-	const pending = $derived(phase === 'applying');
+	const binding = $derived(result.ok ? configKey(result.config) : null);
+	const pending = $derived(submission?.phase === 'applying');
+	const phase = $derived(submission && (pending || submission.binding === binding) ? submission.phase : null);
 	const sources = $derived(workbook.sources.map(item => item.range));
 
 	// Keep an orphaned selection visible until the user explicitly replaces it.
@@ -53,13 +68,14 @@
 
 	async function apply() {
 		const checked = result;
-		if (!checked.ok || pending || phase === 'applied') return;
-		submission = { result: checked, phase: 'applying' };
+		if (!checked.ok || !binding || pending || phase === 'applied') return;
+		const request = { binding, phase: 'applying' as const };
+		submission = request;
 		try {
 			await onApply({ ...checked.config });
-			if (result === checked) submission = { result: checked, phase: 'applied' };
+			if (submission === request) submission = { ...request, phase: 'applied' };
 		} catch {
-			if (result === checked) submission = { result: checked, phase: 'failed' };
+			if (submission === request) submission = { ...request, phase: 'failed' };
 		}
 	}
 </script>

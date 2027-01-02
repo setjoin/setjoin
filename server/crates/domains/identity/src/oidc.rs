@@ -1,4 +1,4 @@
-//! OIDC Provider profile. Its RS256 universe is separate from first-party JWTs.
+//! OIDC Provider profile. Its signing key is independent of first-party JWTs.
 use serde_json::json;
 mod keys;
 pub use keys::SigningKey;
@@ -53,17 +53,47 @@ pub struct Client {
     pub grants: Vec<String>,
     pub public: bool,
 }
+
+enum ClientLookupError {
+    Rejected(String),
+    Failed(&'static str),
+}
+
+impl ClientLookupError {
+    fn token_error(self) -> OAuthError {
+        match self {
+            Self::Rejected(_) => OAuthError::new("invalid_client", ""),
+            Self::Failed(message) => OAuthError::new("server_error", message),
+        }
+    }
+}
+
 pub async fn client(exec: &AuthDb, id: &str) -> Result<Client, String> {
+    lookup_client(exec, id).await.map_err(|error| match error {
+        ClientLookupError::Rejected(detail) => detail,
+        ClientLookupError::Failed(message) => message.into(),
+    })
+}
+
+async fn lookup_client(exec: &AuthDb, id: &str) -> Result<Client, ClientLookupError> {
     let rows = exec
         .read_contract(&crate::sql::OIDC_L68, &[(&id, Type::TEXT)])
-        .await
-        .map_err(|e| e.message)?;
+        .await;
+    decode_client(id, rows.as_deref())
+}
+
+fn decode_client(
+    id: &str,
+    rows: Result<&[setjoin_pg::Row], &setjoin_pg::StatementFailure>,
+) -> Result<Client, ClientLookupError> {
+    use ClientLookupError::{Failed, Rejected};
     let r = rows
+        .map_err(|_| Failed("client lookup failed"))?
         .first()
-        .ok_or_else(|| format!("client not found: {id}"))?;
-    let invalid = |_| "invalid client row".to_owned();
+        .ok_or_else(|| Rejected(format!("client not found: {id}")))?;
+    let invalid = |_| Failed("invalid client row");
     if !r.try_get::<_, bool>(5).map_err(invalid)? {
-        return Err(format!("client disabled: {id}"));
+        return Err(Rejected(format!("client disabled: {id}")));
     }
     let mut grants: Vec<String> = r.try_get(3).map_err(invalid)?;
     grants.retain(|g| matches!(g.as_str(), "authorization_code" | "refresh_token"));
@@ -129,6 +159,18 @@ pub async fn create_request(
     .await
 }
 
+fn completion_auth_time(
+    claim: Option<&serde_json::Value>,
+    now: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
+    let Some(claim) = claim else {
+        return Some(now);
+    };
+    let seconds = claim.as_u64()?;
+    let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))?;
+    (seconds > 0 && time <= now).then_some(time)
+}
+
 /// The session is the only source of user and authentication context. An
 /// unbound request capability can be claimed once; nobody may replace a bind.
 pub async fn complete_request(
@@ -140,13 +182,10 @@ pub async fn complete_request(
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(session.user()) else {
         return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
     };
-    let time = session
-        .claims()
-        .get("auth_time")
-        .and_then(serde_json::Value::as_i64)
-        .filter(|n| *n > 0)
-        .map(|n| std::time::UNIX_EPOCH + std::time::Duration::from_secs(n as u64))
-        .unwrap_or_else(std::time::SystemTime::now);
+    let now = std::time::SystemTime::now();
+    let Some(time) = completion_auth_time(session.claims().get("auth_time"), now) else {
+        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
+    };
     let acr = if session.text("acr").is_empty() {
         "aal1"
     } else {
@@ -274,10 +313,13 @@ pub fn metadata(hostname: &str) -> String {
     ]) + "\n"
 }
 
-pub fn discovery(hostname: &str) -> String {
-    discovery_values(hostname).to_string()
+impl SigningKey {
+    pub fn discovery(&self, hostname: &str) -> String {
+        discovery_values(hostname, self.algorithm()).to_string()
+    }
 }
-fn discovery_values(hostname: &str) -> serde_json::Value {
+
+fn discovery_values(hostname: &str, signing_algorithm: &str) -> serde_json::Value {
     let base = format!("https://{hostname}");
     // Go's discovery wrapper serializes a sorted map, without a newline.
     json!({
@@ -287,7 +329,7 @@ fn discovery_values(hostname: &str) -> serde_json::Value {
         "code_challenge_methods_supported":["S256"],
         "end_session_endpoint":format!("{base}/end_session"),
         "grant_types_supported":["authorization_code","refresh_token"],
-        "id_token_signing_alg_values_supported":["RS256"],
+        "id_token_signing_alg_values_supported":[signing_algorithm],
         "introspection_endpoint":format!("{base}/oauth/introspect"),
         "introspection_endpoint_auth_methods_supported":["client_secret_basic"],
         "introspection_endpoint_auth_signing_alg_values_supported":["RS256"],
@@ -312,9 +354,18 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
     const MISSING:&str="The requested redirect_uri is missing in the client configuration. If you have any questions, you may contact the administrator of the application.";
     const HTTP:&str="This client's redirect_uri is http and is not allowed. If you have any questions, you may contact the administrator of the application.";
     const CUSTOM:&str="This client's redirect_uri is using a custom schema and is not allowed. If you have any questions, you may contact the administrator of the application.";
-    fn loopback(uri: &str) -> Option<url::Url> {
+    fn loopback_target(uri: &str) -> Option<&str> {
         let u = url::Url::parse(uri).ok()?;
-        if !matches!(u.scheme(), "http" | "https") {
+        if u.fragment().is_some() || !matches!(u.scheme(), "http" | "https") {
+            return None;
+        }
+        let (scheme, rest) = uri.split_once("://")?;
+        let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        if !scheme.eq_ignore_ascii_case(u.scheme())
+            || authority.is_empty()
+            || authority.contains(['@', '\\'])
+            || uri.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             return None;
         }
         let host = u.host_str()?.trim_matches(['[', ']']);
@@ -322,24 +373,24 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback()))
-        .then_some(u)
+        .then_some(target)
+    }
+    if uri.contains('#') {
+        return Some("The requested redirect_uri must not contain a fragment.");
+    }
+    if uri.contains('\\') || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Some(MISSING);
     }
     let registered = client.redirects.iter().any(|s| s == uri);
-    if client.public {
-        let parsed = loopback(uri);
-        if registered {
-            return if parsed.is_some() || !uri.starts_with("http://") {
-                None
-            } else {
-                Some(HTTP)
-            };
-        }
-        let Some(parsed) = parsed else {
+    if client.public && !registered {
+        let Some(target) = loopback_target(uri) else {
             return Some(MISSING);
         };
-        return if client.redirects.iter().any(|s| {
-            loopback(s).is_some_and(|u| u.path() == parsed.path() && u.query() == parsed.query())
-        }) {
+        return if client
+            .redirects
+            .iter()
+            .any(|s| loopback_target(s) == Some(target))
+        {
             None
         } else {
             Some(MISSING)
@@ -348,11 +399,217 @@ pub fn redirect_error(client: &Client, uri: &str, response_type: &str) -> Option
     if !registered {
         return Some(MISSING);
     }
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return Some(MISSING);
+    };
+    if matches!(parsed.scheme(), "http" | "https")
+        && !uri.split_once("://").is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case(parsed.scheme()) && !rest.starts_with('/')
+        })
+    {
+        return Some(MISSING);
+    }
+    if client.public {
+        return (parsed.scheme() == "http" && loopback_target(uri).is_none()).then_some(HTTP);
+    }
     if uri.starts_with("https://") || (uri.starts_with("http://") && response_type == "code") {
         None
     } else if uri.starts_with("http://") {
         Some(HTTP)
     } else {
         Some(CUSTOM)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{completion_auth_time, decode_client};
+    use serde_json::json;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn exact_redirects_require_absolute_uris_and_apply_http_policy_regardless_of_case() {
+        use super::{redirect_error, Client};
+
+        let check = |public, uri: &str| {
+            let client = Client {
+                id: "client".into(),
+                redirects: vec![uri.into()],
+                scopes: vec![],
+                grants: vec![],
+                public,
+            };
+            redirect_error(&client, uri, "code")
+        };
+        for public in [false, true] {
+            assert_eq!(check(public, "https://rp.example/cb"), None);
+            for uri in [
+                "/cb",
+                "//rp.example/cb",
+                "https:///rp.example/cb",
+                "https://rp.example/cb ",
+                "https://rp.example/\\cb",
+            ] {
+                assert!(check(public, uri).is_some(), "{uri}");
+            }
+        }
+        assert!(check(true, "HtTp://rp.example/cb").is_some());
+        assert_eq!(check(true, "HtTp://localhost:3456/cb"), None);
+        assert_eq!(check(true, "com.example.app:/cb"), None);
+    }
+
+    #[test]
+    fn redirect_uris_reject_fragments_even_on_exact_and_loopback_matches() {
+        use super::{redirect_error, Client};
+
+        let registered = |public, uri: &str| Client {
+            id: "client".into(),
+            redirects: vec![uri.into()],
+            scopes: vec![],
+            grants: vec![],
+            public,
+        };
+        for public in [false, true] {
+            for suffix in ["#", "#section"] {
+                let uri = format!("https://rp.example/cb{suffix}");
+                assert!(redirect_error(&registered(public, &uri), &uri, "code").is_some());
+            }
+        }
+
+        let callback = "http://localhost:3456/cb?tag=%23";
+        let client = registered(true, "http://localhost/cb?tag=%23");
+        assert_eq!(redirect_error(&client, callback, "code"), None);
+        assert!(redirect_error(&client, &format!("{callback}#section"), "code").is_some());
+        let client = registered(true, "http://localhost/cb?tag=%23#section");
+        assert!(redirect_error(&client, callback, "code").is_some());
+    }
+
+    #[test]
+    fn pathless_loopback_redirects_reject_trailing_spaces() {
+        use super::{redirect_error, Client};
+
+        let registered = |uri: &str| Client {
+            id: "native".into(),
+            redirects: vec![uri.into()],
+            scopes: vec![],
+            grants: vec![],
+            public: true,
+        };
+        let client = registered("http://localhost");
+        let callback = "http://localhost:3456";
+        assert_eq!(redirect_error(&client, callback, "code"), None);
+        assert!(redirect_error(&client, "http://localhost:3456 ", "code").is_some());
+        assert!(redirect_error(&registered("http://localhost "), callback, "code").is_some());
+    }
+
+    #[test]
+    fn loopback_redirects_compare_the_original_path_and_query() {
+        use super::{redirect_error, Client};
+
+        let client = Client {
+            id: "native".into(),
+            redirects: vec!["http://localhost/cb?tag=%27".into()],
+            scopes: vec![],
+            grants: vec![],
+            public: true,
+        };
+        let callback = "http://localhost:3456/cb?tag=%27";
+        assert_eq!(redirect_error(&client, callback, "code"), None);
+        for uri in [
+            "http://localhost:3456/other/../cb?tag=%27",
+            "http://localhost:3456/cb?tag='",
+            "http://localhost:3456/cb?tag=%27 ",
+            "http://user@localhost:3456/cb?tag=%27",
+            "http://localhost:3456\\other/cb?tag=%27",
+            "http://local\thost:3456/cb?tag=%27",
+        ] {
+            assert!(redirect_error(&client, uri, "code").is_some(), "{uri}");
+        }
+        let client = Client {
+            redirects: vec!["http://localhost/a\\b".into()],
+            ..client
+        };
+        assert!(redirect_error(&client, "http://localhost:3456/a\\b", "code").is_some());
+    }
+
+    #[test]
+    fn code_exchange_and_revocation_preserve_client_lookup_errors() {
+        use super::ClientLookupError::{Failed, Rejected};
+
+        let disabled = Rejected("client disabled: example".into()).token_error();
+        assert_eq!(disabled.status(), 401);
+        assert_eq!(disabled.wire(), "{\"error\":\"invalid_client\"}\n");
+        let malformed = Failed("invalid client row").token_error();
+        assert_eq!(malformed.status(), 500);
+        assert_eq!(
+            malformed.wire(),
+            "{\"error\":\"server_error\",\"error_description\":\"invalid client row\"}\n"
+        );
+
+        for (source, entry) in [
+            (
+                include_str!("oidc/grants.rs"),
+                "pub async fn code_exchange(",
+            ),
+            (include_str!("oidc/consumers.rs"), "pub async fn revoke("),
+        ] {
+            let (_, body) = source.split_once(entry).unwrap();
+            let (body, _) = body.split_once("\n}").unwrap();
+            assert!(
+                body.split(';').any(|statement| {
+                    statement.contains("lookup_client(")
+                        && statement.contains(".map_err(ClientLookupError::token_error)")
+                }),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_client_rejection_is_distinct_from_lookup_failure() -> Result<(), &'static str> {
+        let missing = decode_client("example", Ok(&[]))
+            .err()
+            .ok_or("missing client accepted")?
+            .token_error();
+        assert_eq!(missing.status(), 401);
+        assert_eq!(missing.wire(), "{\"error\":\"invalid_client\"}\n");
+
+        let failure = setjoin_pg::StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "database diagnostic".into(),
+        };
+        let error = decode_client("example", Err(&failure))
+            .err()
+            .ok_or("failed lookup accepted")?
+            .token_error();
+        assert_eq!(error.status(), 500);
+        assert_eq!(
+            error.wire(),
+            "{\"error\":\"server_error\",\"error_description\":\"client lookup failed\"}\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_only_defaults_absent_auth_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(completion_auth_time(None, now), Some(now));
+        assert_eq!(completion_auth_time(Some(&json!(100)), now), Some(now));
+        assert_eq!(
+            completion_auth_time(Some(&json!(42)), now),
+            Some(UNIX_EPOCH + Duration::from_secs(42))
+        );
+        for invalid in [
+            json!(null),
+            json!("42"),
+            json!(-1),
+            json!(0),
+            json!(101),
+            json!(i64::MAX),
+            json!(u64::MAX),
+        ] {
+            assert_eq!(completion_auth_time(Some(&invalid), now), None);
+        }
     }
 }

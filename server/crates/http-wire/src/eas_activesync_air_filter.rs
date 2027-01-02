@@ -191,10 +191,42 @@ impl Conflict {
     }
 }
 
+/// Carry completeness with the rendition so ItemOperations can forward it
+/// alongside TruncationSize even when no explicit byte cap was requested.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BodyType {
     PlainText,
     Mime,
+    CompletePlainText,
+    CompleteMime,
+}
+
+impl BodyType {
+    pub fn all_or_none(self) -> bool {
+        matches!(self, Self::CompletePlainText | Self::CompleteMime)
+    }
+
+    pub fn is_mime(self) -> bool {
+        matches!(self, Self::Mime | Self::CompleteMime)
+    }
+
+    /// Byte ceiling for one authorized Sync or Fetch rendition. Text prefixes
+    /// must additionally end on a UTF-8 boundary.
+    pub fn transfer_limit(
+        self,
+        size: usize,
+        truncation_size: Option<u32>,
+        budget: usize,
+    ) -> Result<usize, Error> {
+        let limit = usize::try_from(truncation_size.unwrap_or(u32::MAX))
+            .map_err(|_| Error::InvalidBudget)?
+            .min(budget);
+        Ok(if self.all_or_none() && size > limit {
+            0
+        } else {
+            size.min(limit)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -379,20 +411,20 @@ impl SyncOptions {
                     _ => return Err(Error::InvalidMimeSupport),
                 };
             }
-            let selected = preferences
-                .plain
-                .or(preferences.html)
-                .map(|p| (BodyType::PlainText, p))
-                .or_else(|| preferences.mime.map(|p| (BodyType::Mime, p)));
-            if let Some((kind, preference)) = selected {
-                out.body_type = Some(kind);
-                // Both response paths enforce a prefix cap. Without a per-item
-                // completeness check, only zero guarantees no partial payload.
-                out.truncation_size = if preference.all_or_none {
-                    Some(0)
+            if let Some(preference) = preferences.plain.or(preferences.html) {
+                out.body_type = Some(if preference.all_or_none {
+                    BodyType::CompletePlainText
                 } else {
-                    preference.truncation_size
-                };
+                    BodyType::PlainText
+                });
+                out.truncation_size = preference.truncation_size;
+            } else if let Some(preference) = preferences.mime {
+                out.body_type = Some(if preference.all_or_none {
+                    BodyType::CompleteMime
+                } else {
+                    BodyType::Mime
+                });
+                out.truncation_size = preference.truncation_size;
             }
         }
         Ok(out)
@@ -449,25 +481,21 @@ impl<'a> Change<'a> {
         options: SyncOptions,
         budget: usize,
     ) -> Result<PlannedChange<'a>, Error> {
-        let limit = usize::try_from(options.truncation_size.unwrap_or(u32::MAX))
-            .map_err(|_| Error::InvalidBudget)?
-            .min(budget);
-        let mime = self.mime.filter(|_| {
-            options.body_type != Some(BodyType::PlainText)
-                && options.mime_support.allows(self.is_smime)
-        });
-        let (body, size) = if let Some(bytes) = mime {
-            let prefix = bytes
-                .get(..limit.min(bytes.len()))
-                .ok_or(Error::InvalidBody)?;
-            (Body::Mime(prefix), bytes.len())
+        let kind = options.body_type.unwrap_or(BodyType::Mime);
+        let mime = self
+            .mime
+            .filter(|_| kind.is_mime() && options.mime_support.allows(self.is_smime));
+        let size = mime.map_or(self.text.len(), <[u8]>::len);
+        let limit = kind.transfer_limit(size, options.truncation_size, budget)?;
+        let body = if let Some(bytes) = mime {
+            Body::Mime(bytes.get(..limit).ok_or(Error::InvalidBody)?)
         } else {
             let end = self.text.floor_char_boundary(limit);
             let prefix = self.text.get(..end).ok_or(Error::InvalidBody)?;
             if prefix.contains('\0') {
                 return Err(Error::InvalidBody);
             }
-            (Body::PlainText(prefix), self.text.len())
+            Body::PlainText(prefix)
         };
         Ok(PlannedChange {
             index,
@@ -512,8 +540,8 @@ impl Page<'_> {
 
 /// Plan a page in caller order. Reserve WBXML framing and metadata separately
 /// before supplying the page's aggregate body byte budget. A body larger than
-/// that budget is truncated, while one that fits a fresh page is deferred
-/// intact if the current page lacks room.
+/// that budget is truncated (empty for AllOrNone), while one that fits a
+/// fresh page is deferred intact if the current page lacks room.
 pub fn plan_sync<'a>(
     changes: &'a [Change<'a>],
     options: SyncOptions,
@@ -729,6 +757,81 @@ mod tests {
     }
 
     #[test]
+    fn all_or_none_checks_each_text_body_and_defers_a_fresh_page_fit() {
+        let doc = wbxml::decode(&[3, 1, 106, 0, 0x0f]).unwrap();
+        let html = node(
+            BODY_PREFERENCE,
+            vec![
+                scalar(TYPE, "2"),
+                scalar(TRUNCATION_SIZE, "4"),
+                scalar(ALL_OR_NONE, "1"),
+            ],
+        );
+        let nodes = [node(OPTIONS, vec![scalar(MIME_SUPPORT, "2"), html])];
+        let options = SyncOptions::from_wbxml(&doc, &nodes).unwrap();
+        assert_eq!(options.truncation_size, Some(4));
+        assert_eq!(options.body_type, Some(BodyType::CompletePlainText));
+        assert_eq!(options.mime_support, MimeSupport::All);
+        let now = utc(2026, 1, 1);
+        let items = [
+            Change {
+                text: "a🌍",
+                mime: Some(b"raw"),
+                ..change(now)
+            },
+            change(now),
+            Change {
+                text: "ok",
+                ..change(now)
+            },
+        ];
+        let page = plan_sync(&items, options, now, 5).unwrap();
+        assert_eq!(page.changes.len(), 2);
+        assert_eq!(page.changes[0].body, Body::PlainText(""));
+        assert_eq!(page.changes[0].estimated_data_size, 5);
+        assert!(page.changes[0].truncated);
+        assert_eq!(page.changes[1].body, Body::PlainText("mail"));
+        assert!(!page.changes[1].truncated);
+        let next = page.next_cursor.unwrap().page().unwrap();
+        assert_eq!(next.changes[0].body, Body::PlainText("ok"));
+        assert!(!next.changes[0].truncated);
+    }
+
+    #[test]
+    fn all_or_none_without_a_cap_uses_the_transfer_budget_for_mime_and_fallback() {
+        let doc = wbxml::decode(&[3, 1, 106, 0, 0x0f]).unwrap();
+        let mime = node(
+            BODY_PREFERENCE,
+            vec![scalar(TYPE, "4"), scalar(ALL_OR_NONE, "1")],
+        );
+        let nodes = [node(OPTIONS, vec![scalar(MIME_SUPPORT, "2"), mime])];
+        let options = SyncOptions::from_wbxml(&doc, &nodes).unwrap();
+        assert_eq!(options.truncation_size, None);
+        let kind = options.body_type.unwrap();
+        assert_eq!(kind, BodyType::CompleteMime);
+        assert_eq!(kind.transfer_limit(3, Some(0), 3), Ok(0));
+        assert_eq!(kind.transfer_limit(3, Some(2), 3), Ok(0));
+        assert_eq!(kind.transfer_limit(3, Some(3), 3), Ok(3));
+        let now = utc(2026, 1, 1);
+        let items = [
+            Change {
+                mime: Some(b"\xff\0x"),
+                ..change(now)
+            },
+            change(now),
+        ];
+        let page = plan_sync(&items, options, now, 3).unwrap();
+        assert_eq!(page.changes[0].body, Body::Mime(b"\xff\0x"));
+        assert!(!page.changes[0].truncated);
+        assert_eq!(page.changes[1].body, Body::PlainText(""));
+        assert!(page.changes[1].truncated);
+        let smaller = plan_sync(&items, options, now, 2).unwrap();
+        assert_eq!(smaller.changes[0].body, Body::Mime(b""));
+        assert_eq!(smaller.changes[0].estimated_data_size, 3);
+        assert!(smaller.changes[0].truncated);
+    }
+
+    #[test]
     fn multiple_preferences_keep_the_selected_types_own_limit() {
         let doc = wbxml::decode(&[3, 1, 106, 0, 0x0f]).unwrap();
         let parse = |children| SyncOptions::from_wbxml(&doc, &[node(OPTIONS, children)]).unwrap();
@@ -754,6 +857,8 @@ mod tests {
 
         let now = utc(2026, 1, 1);
         let items = [change(now)];
+        let page = plan_sync(&items, options, now, 8).unwrap();
+        assert_eq!(page.changes[0].body, Body::PlainText("ma"));
         let page = plan_sync(&items, parse(vec![html]), now, 8).unwrap();
         assert_eq!(page.changes[0].body, Body::PlainText(""));
         assert!(page.changes[0].truncated);

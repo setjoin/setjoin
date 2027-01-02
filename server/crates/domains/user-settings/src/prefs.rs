@@ -68,6 +68,25 @@ pub struct NotificationPut {
     pub chat_notifications: String,
 }
 
+fn notification_payload(b: &NotificationPut) -> String {
+    serde_json::json!([
+        "notification.put",
+        b.fingerprint,
+        b.push_enabled,
+        b.push_sound,
+        b.stop_push_when_desktop_online,
+        b.dnd_start,
+        b.dnd_end,
+        b.dnd_days,
+        b.mail_notifications,
+        b.calendar_reminders,
+        b.task_reminders,
+        b.read_receipt_policy,
+        b.chat_notifications,
+    ])
+    .to_string()
+}
+
 pub async fn notification_put(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -75,11 +94,7 @@ pub async fn notification_put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
-    let payload = format!(
-        "notification.put:{:?}:{}:{}:{:?}:{:?}:{}",
-        b.fingerprint, b.push_enabled, b.push_sound, b.dnd_start, b.dnd_end, b.dnd_days
-    );
-    let env = user_envelope(user, operation, &payload);
+    let env = user_envelope(user, operation, &notification_payload(b));
     factory
         .run_user_write_contract_pipelined(
             user,
@@ -229,6 +244,22 @@ pub fn valid_external_audience(v: &str) -> bool {
     matches!(v, "all" | "contacts" | "none")
 }
 
+fn vacation_payload(b: &VacationPut) -> String {
+    serde_json::json!([
+        "vacation.put",
+        b.enabled,
+        b.subject,
+        b.body_internal,
+        b.body_internal_html,
+        b.body_external,
+        b.body_external_html,
+        b.start_date,
+        b.end_date,
+        b.external_audience,
+    ])
+    .to_string()
+}
+
 /// Save automatic replies under the primary mailbox capability.
 pub async fn vacation_put(
     factory: &TxFactory,
@@ -237,11 +268,7 @@ pub async fn vacation_put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let mb = cap.mailbox().get();
-    let payload = format!(
-        "vacation.put:{}:{}:{:?}:{:?}:{}",
-        b.enabled, b.subject, b.start_date, b.end_date, b.external_audience
-    );
-    let env = mailbox_envelope(cap, operation, &payload);
+    let env = mailbox_envelope(cap, operation, &vacation_payload(b));
     factory
         .run_mailbox_write_contract_pipelined(
             cap,
@@ -312,4 +339,60 @@ pub async fn delegation_put(
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_payload_binds_delivery_and_receipt_choices() {
+        let prefs = || NotificationPut {
+            mail_notifications: "all".into(),
+            read_receipt_policy: "always".into(),
+            chat_notifications: "all".into(),
+            ..NotificationPut::default()
+        };
+        let original = notification_payload(&prefs());
+        let edits: [fn(&mut NotificationPut); 6] = [
+            |b| b.stop_push_when_desktop_online = true,
+            |b| b.mail_notifications = "none".into(),
+            |b| b.calendar_reminders = true,
+            |b| b.task_reminders = true,
+            |b| b.read_receipt_policy = "never".into(),
+            |b| b.chat_notifications = "mentions".into(),
+        ];
+        for edit in edits {
+            let mut changed = prefs();
+            edit(&mut changed);
+            assert_ne!(notification_payload(&changed), original);
+        }
+    }
+
+    #[test]
+    fn vacation_payload_binds_each_reply_body() {
+        let prefs = || VacationPut {
+            enabled: true,
+            subject: "Away".into(),
+            body_internal: "Internal".into(),
+            body_internal_html: "<p>Internal</p>".into(),
+            body_external: "External".into(),
+            body_external_html: "<p>External</p>".into(),
+            start_date: None,
+            end_date: None,
+            external_audience: "all".into(),
+        };
+        let original = vacation_payload(&prefs());
+        let edits: [fn(&mut VacationPut); 4] = [
+            |b| b.body_internal.push('!'),
+            |b| b.body_internal_html.push('!'),
+            |b| b.body_external.push('!'),
+            |b| b.body_external_html.push('!'),
+        ];
+        for edit in edits {
+            let mut changed = prefs();
+            edit(&mut changed);
+            assert_ne!(vacation_payload(&changed), original);
+        }
+    }
 }

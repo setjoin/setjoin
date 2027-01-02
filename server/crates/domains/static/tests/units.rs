@@ -84,6 +84,14 @@ fn metrics_auth_matches_the_three_go_postures() {
 }
 
 #[test]
+fn transition_count_and_age_exclude_the_same_terminal_states() {
+    let sql = setjoin_static::sql::METRICS_IDENTITY.sql;
+    let predicate =
+        "FROM identity_transitions WHERE state NOT IN ('completed','rolled_back','cancelled','expired')";
+    assert_eq!(sql.matches(predicate).count(), 2);
+}
+
+#[test]
 fn discovery_quotes_json_without_html_escaping_or_reordering() {
     let config = wellknown::SetJoinConfig {
         crypto_profile: "自定义\"\\\n".into(),
@@ -122,6 +130,9 @@ fn autoconfig_domain_is_the_lowercase_host_without_port() {
         ("MAIL.test:8443", "mail.test"),
         ("[::1]:80", "::1"),
         ("[::1]", "[::1]"),
+        ("[Mail.Test]:443]", "[mail.test]:443]"),
+        ("[Mail.Test]:[443", "[mail.test]:[443"),
+        ("[[Mail.Test]:443", "[[mail.test]:443"),
         ("a:b:c", "a:b:c"),
     ] {
         assert_eq!(wellknown::autoconfig_domain(host), want, "{host}");
@@ -131,11 +142,63 @@ fn autoconfig_domain_is_the_lowercase_host_without_port() {
 #[test]
 fn autoconfig_escapes_like_html_template() {
     let xml = wellknown::autoconfig_xml("a+b&\"c'.test", true);
-    assert!(
-        xml.starts_with("&lt;?xml version"),
-        "html/template escapes the prolog"
-    );
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
     assert!(xml.contains("id=\"a&#43;b&amp;&#34;c&#39;.test\""));
+}
+
+#[test]
+fn gzip_alias_respects_explicit_weights_before_wildcards_and_ranges() {
+    use setjoin_static::website::{choose, Asset, Sidecar};
+
+    let gzip = Sidecar {
+        path: "/app.js.gz".into(),
+        ..Default::default()
+    };
+    let asset = Asset {
+        path: "/app.js".into(),
+        representations: Some([("gzip".into(), gzip)].into()),
+        ..Default::default()
+    };
+    let coding = |header: &str, range| choose(&asset, header, range).map(|r| r.coding);
+    assert_eq!(coding("x-gzip;q=0, *;q=1", false), Some("identity"));
+    assert_eq!(coding("X-GZip, identity;q=0", false), Some("gzip"));
+    assert_eq!(coding("X-GZip, identity;q=0", true), None);
+    let weighted = "gzip;q=.4, identity;q=.3";
+    assert_eq!(coding(weighted, false), Some("gzip"));
+    assert_eq!(coding(weighted, true), Some("identity"));
+    assert_eq!(coding("gzip;q=.3, identity;q=.4", false), Some("identity"));
+    assert_eq!(coding("x-gzip;q=0;q=1, *;q=1", false), Some("identity"));
+}
+
+#[test]
+fn malformed_weights_cannot_enable_identity_even_for_ranges() {
+    use setjoin_static::website::{choose, Asset};
+
+    let asset = Asset {
+        path: "/app.js".into(),
+        ..Default::default()
+    };
+    for range in [false, true] {
+        for header in [
+            "identity;q=0;q=1",
+            "identity;q",
+            "identity;q =1",
+            "identity;q=\t1",
+            "identity;q=1e-1",
+            "identity;q=+1",
+            "identity;q=0.0001",
+            "*;q=0;q=1",
+        ] {
+            assert!(choose(&asset, header, range).is_none(), "{header}, {range}");
+        }
+        for header in [
+            "identity;q=0.001",
+            "identity;Q=1.000",
+            "identity; \tQ=.4 \t",
+        ] {
+            assert!(choose(&asset, header, range).is_some(), "{header}, {range}");
+        }
+    }
 }
 
 #[test]
@@ -169,6 +232,70 @@ fn public_reference_has_a_named_document_and_embedded_asset_links() {
     assert!(DOCS_HTML.contains(r#"src="/api/redoc.standalone.js""#));
     for weight in ["400", "500"] {
         assert!(DOCS_HTML.contains(&format!("/api/fonts/ibm-plex-sans-{weight}.woff2")));
+    }
+}
+
+#[test]
+fn published_specs_report_assist_stream_as_unimplemented() {
+    use setjoin_static::openapi::{FULL_JSON, FULL_YAML, PUBLIC_JSON, PUBLIC_YAML};
+
+    let summary = "Assist streaming (not implemented)";
+    let description = "Streaming is not implemented. Use POST /api/assist/complete instead.";
+    for (name, bytes) in [("public JSON", PUBLIC_JSON), ("full JSON", FULL_JSON)] {
+        let spec: serde_json::Value = serde_json::from_slice(bytes).expect("OpenAPI JSON");
+        let post = &spec["paths"]["/api/assist/stream"]["post"];
+        assert_eq!(post["summary"], summary, "{name}");
+        assert_eq!(
+            post["responses"],
+            serde_json::json!({
+                "401": {"description": "Not authenticated"},
+                "501": {
+                    "content": {"application/problem+json": {
+                        "schema": {"$ref": "#/components/schemas/Problem"}
+                    }},
+                    "description": description
+                }
+            }),
+            "{name}"
+        );
+    }
+
+    // Scope the snapshot to this path in each YAML indentation style.
+    for (name, bytes, indent) in [
+        ("public YAML", PUBLIC_YAML, "    "),
+        ("full YAML", FULL_YAML, "  "),
+    ] {
+        let spec = std::str::from_utf8(bytes).expect("UTF-8 OpenAPI");
+        let (_, path) = spec
+            .split_once(&format!("\n{indent}/api/assist/stream:\n"))
+            .expect("Assist stream path");
+        let child = indent.repeat(2);
+        let mut operation = path.lines().take_while(|line| line.starts_with(&child));
+        let method = format!("{child}post:");
+        assert!(operation.any(|line| line == method), "{name}");
+        let field = indent.repeat(3);
+        let mut post = operation.take_while(|line| line.starts_with(&field));
+        assert!(post.clone().any(|line| line.contains(summary)), "{name}");
+        assert!(post.any(|line| line.trim() == "responses:"), "{name}");
+        let status_indent = indent.repeat(4);
+        let lines: Vec<_> = post
+            .take_while(|line| line.starts_with(&status_indent))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "\"401\":",
+                "description: Not authenticated",
+                "\"501\":",
+                "content:",
+                "application/problem+json:",
+                "schema:",
+                "$ref: '#/components/schemas/Problem'",
+                &format!("description: {description}"),
+            ],
+            "{name}"
+        );
     }
 }
 

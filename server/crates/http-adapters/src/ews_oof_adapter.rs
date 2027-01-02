@@ -2,7 +2,7 @@
 //! authorizes every requested target before reading or changing its data.
 #![forbid(unsafe_code)]
 
-use crate::{Body, RequestContext};
+use crate::{ews_handler::decode_xml_reference, Body, RequestContext};
 use hyper::header::{self, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use quick_xml::events::Event;
@@ -10,7 +10,7 @@ use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
 use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_http_wire::{
-    ews_availability, ews_conversation, ews_create_item, ews_oof_settings,
+    ews_availability, ews_conversation, ews_create_item, ews_dispatch, ews_oof_settings,
     ews_soap::{self, SoapError},
     ews_subscription, input, response,
 };
@@ -176,13 +176,16 @@ const MAX_FOLDERS: usize = 100;
 
 fn decode<'a>(body: &'a [u8], replies: &'a mut [String; 2]) -> Result<EwsRequest<'a>, StatusCode> {
     use ews_soap::Operation::*;
-    let operation = match ews_soap::classify_request(body) {
+    let operation = match ews_dispatch::classify(body) {
         Ok(operation) => operation,
-        Err(SoapError::UnsupportedOperation) => return Err(StatusCode::NOT_IMPLEMENTED),
-        Err(SoapError::TooLarge) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(ews_dispatch::Error::Soap(SoapError::UnsupportedOperation)) => {
+            return Err(StatusCode::NOT_IMPLEMENTED)
+        }
+        Err(ews_dispatch::Error::Soap(SoapError::TooLarge)) => {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE)
+        }
         Err(_) => return Err(BAD),
     };
-    let mut xml = Soap::body(std::str::from_utf8(body).map_err(|_| BAD)?)?;
     match operation {
         GetUserOofSettings | SetUserOofSettings => {
             ews_oof_settings::decode_request_with_buffers(body, replies)
@@ -199,6 +202,7 @@ fn decode<'a>(body: &'a [u8], replies: &'a mut [String; 2]) -> Result<EwsRequest
             .map(EwsRequest::CreateItem)
             .map_err(|_| BAD),
         Subscribe | Unsubscribe | GetEvents | GetStreamingEvents => {
+            let mut xml = Soap::body(std::str::from_utf8(body).map_err(|_| BAD)?)?;
             xml.subscription().map(EwsRequest::Subscription)
         }
         _ => Err(StatusCode::NOT_IMPLEMENTED),
@@ -293,11 +297,16 @@ impl<'a> Soap<'a> {
         Ok(value)
     }
 
-    fn open(&mut self, ns: &[u8], name: &[u8]) -> Result<(), StatusCode> {
+    fn check_start(&self, ns: &[u8], name: &[u8]) -> Result<(), StatusCode> {
         if self.name(ns) != Some(name) {
             return Err(BAD);
         }
         self.attribute(b"")?;
+        Ok(())
+    }
+
+    fn open(&mut self, ns: &[u8], name: &[u8]) -> Result<(), StatusCode> {
+        self.check_start(ns, name)?;
         self.advance()
     }
 
@@ -326,6 +335,31 @@ impl<'a> Soap<'a> {
         self.advance()?;
         self.close()?;
         Ok(value)
+    }
+
+    fn push_callback_url(&mut self) -> Result<String, StatusCode> {
+        self.check_start(TYPES, b"URL")?;
+        let mut url = String::new();
+        loop {
+            // Indentation skipping would erase whitespace between references.
+            self.event = self.reader.read_event().map_err(|_| BAD)?;
+            let mut utf8 = [0; 4];
+            let part: &str = match &self.event {
+                Event::Text(text) => std::str::from_utf8(text).map_err(|_| BAD)?,
+                Event::GeneralRef(reference) => {
+                    decode_xml_reference(reference)?.encode_utf8(&mut utf8)
+                }
+                Event::End(_) => break,
+                _ => return Err(BAD),
+            };
+            if part.len() > ews_subscription::MAX_CALLBACK_URL_BYTES - url.len() {
+                return Err(BAD);
+            }
+            url.push_str(part);
+        }
+        self.close()?;
+        ews_subscription::validate_push_callback_url(&url).map_err(|_| BAD)?;
+        Ok(url)
     }
 
     fn minutes(&mut self, ns: &[u8], name: &[u8], max: u16) -> Result<u16, StatusCode> {
@@ -446,8 +480,7 @@ impl<'a> Soap<'a> {
             },
             Kind::Push => {
                 let status_frequency_minutes = self.minutes(TYPES, b"StatusFrequency", 1440)?;
-                let callback_url = self.field(TYPES, b"URL")?;
-                ews_subscription::validate_push_callback_url(&callback_url).map_err(|_| BAD)?;
+                let callback_url = self.push_callback_url()?;
                 Delivery::Push {
                     callback_url,
                     status_frequency_minutes,
@@ -708,6 +741,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_oof_headers_preserve_mailbox_framing_and_subscription_rules() {
+        let header = "<s:Header><t:RequestServerVersion Version='Exchange2016'/>\
+            <t:MailboxCulture>en-US</t:MailboxCulture></s:Header><s:Body>";
+        let xml = set_oof("Away", "Back").replace("<s:Body>", header);
+        let reply = authenticated(
+            post(xml.clone()),
+            &context(),
+            REQUEST_ID,
+            async |operation| {
+                assert!(matches!(
+                    operation,
+                    EwsRequest::Oof(ews_oof_settings::Request::SetUserOofSettings {
+                        mailbox: "a@example.org",
+                        ..
+                    })
+                ));
+                Ok(ews_oof_settings::encode_set_response())
+            },
+        )
+        .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        for invalid in [
+            xml.replace("Exchange2016", "Exchange9999"),
+            xml.replace(" Version=", " s:mustUnderstand='true' Version="),
+            xml.replace("<t:MailboxCulture>", "<t:MailboxCulture s:mustUnderstand='1'>"),
+            xml.replace("</s:Header>", "<t:Unknown s:actor='https://[broken]' s:mustUnderstand='1'/></s:Header>"),
+            xml.replace("</s:Header>", "<t:Unknown s:actor='urn:bad%1' s:mustUnderstand='0'/></s:Header>"),
+            xml.replace("</s:Header>", "<t:Unknown s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/></s:Header>"),
+            xml.replace("</s:Header>", "<t:ExchangeImpersonation/></s:Header>"),
+            xml.replace("t:Mailbox>", "m:Mailbox>"),
+            xml.replace("m:SetUserOofSettingsRequest", "t:SetUserOofSettingsRequest"),
+            envelope(UNSUBSCRIBE).replace("<s:Body>", header),
+        ] {
+            refused(post(invalid), BAD).await;
+        }
+        refused(
+            post(envelope("<m:Unsupported/>").replace("<s:Body>", header)),
+            StatusCode::NOT_IMPLEMENTED,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn dispatches_both_oof_replies_decoded_once_at_the_utf8_limit() {
         let external = "&#x1F600;".repeat(ews_oof_settings::MAX_REPLY_BYTES / 4);
         let xml = set_oof(
@@ -824,16 +900,77 @@ mod tests {
         assert_eq!(watermark, "YWJjZA==");
     }
 
-    #[test]
-    fn checks_subscription_scope_callback_and_timeouts() {
-        let mut replies = Default::default();
-        let push = envelope(
+    fn push_request(url: &str) -> String {
+        envelope(&format!(
             "<m:Subscribe><m:PushSubscriptionRequest>\
             <t:FolderIds><t:DistinguishedFolderId Id='inbox'/></t:FolderIds>\
             <t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
-            <t:StatusFrequency>5</t:StatusFrequency><t:URL>https://example.org/events</t:URL>\
-            </m:PushSubscriptionRequest></m:Subscribe>",
-        );
+            <t:StatusFrequency>5</t:StatusFrequency><t:URL>{url}</t:URL>\
+            </m:PushSubscriptionRequest></m:Subscribe>"
+        ))
+    }
+
+    #[tokio::test]
+    async fn push_url_decodes_references_once_and_validates_the_complete_value() {
+        let prefix = "https://example.org/events?a=1";
+        let tail = "x".repeat(2048 - prefix.len() - 1);
+        let full = format!("{prefix}&amp;{tail}");
+        for (encoded, expected) in [
+            (full.clone(), format!("{prefix}&{tail}")),
+            (
+                format!("{prefix}&amp;b=2&#38;c=3&#x26;d=&apos;yes&apos;&amp;amp;"),
+                format!("{prefix}&b=2&c=3&d='yes'&amp;"),
+            ),
+        ] {
+            let request = post(push_request(&encoded));
+            let reply = authenticated(request, &context(), REQUEST_ID, async |operation| {
+                let EwsRequest::Subscription(SubscriptionRequest::Subscribe {
+                    delivery: Delivery::Push { callback_url, .. },
+                    ..
+                }) = operation
+                else {
+                    panic!("expected push subscription")
+                };
+                assert_eq!(callback_url, expected);
+                Ok(envelope(
+                    "<m:SubscribeResponse><m:ResponseCode>NoError</m:ResponseCode>\
+                     </m:SubscribeResponse>",
+                ))
+            })
+            .await;
+            assert_eq!(reply.status(), StatusCode::OK);
+        }
+        for url in [
+            "",
+            &format!("{full}&#120;"),
+            "https://example.org/?a=1&unknown;b=2",
+            "https://example.org/?a=1&amp",
+            "https://example.org/?a=1&#xD800;",
+            "https://example.org/?a=1&#xA;",
+            "https://example.org/?a=1&amp; &#98;=2",
+            "https://example.org/?a=1<t:URL/>",
+            "https://example.org/?a=1&#35;fragment",
+            "https://example.org/&#37;0D",
+            "https://example.org/&#x5C;",
+            "htt&#112;://example.org/events",
+            "https://127&#46;0.0.1/events",
+            "https://user&#64;example.org/events",
+        ] {
+            refused(post(push_request(url)), BAD).await;
+        }
+        for invalid in [
+            push_request(prefix).replace("t:URL", "m:URL"),
+            push_request(prefix).replace("NewMailEvent", "NewMail&#69;vent"),
+            envelope(UNSUBSCRIBE).replace("opaque", "a&amp;b"),
+        ] {
+            refused(post(invalid), BAD).await;
+        }
+    }
+
+    #[test]
+    fn checks_subscription_scope_callback_and_timeouts() {
+        let mut replies = Default::default();
+        let push = push_request("https://example.org/events");
         assert!(
             matches!(decode(push.as_bytes(), &mut replies), Ok(EwsRequest::Subscription(
             SubscriptionRequest::Subscribe { folders: Folders::Selected(ids),

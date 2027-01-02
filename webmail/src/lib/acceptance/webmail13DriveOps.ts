@@ -4,6 +4,8 @@ import type {
 	DriveLockRow, DriveNodeAccess, DrivePreset,
 } from '../drive/api';
 import { effectiveAudience, type ShareRef, type ShareSnapshot } from '../drive/shareAudience';
+import { hasMissingEntry } from './evidenceBounds';
+import { compareInstants } from './evidenceTime';
 
 export const webmail13 = Object.freeze({ enabled: false } as const);
 
@@ -76,10 +78,12 @@ function rows<T extends object>(items: readonly T[]) {
 
 function snapshot(target: DriveTarget, result: Result): Result | null {
 	if (target.kind !== result.kind || !target.accountId.trim()) return null;
+	if ('rows' in result && hasMissingEntry(result.rows)) return null;
 	switch (result.kind) {
 		case 'access': {
 			const a = result.access;
-			if (target.kind !== 'access' || !sameNode(target, a) || !a.epoch.trim() || a.traverseOnly) return null;
+			if ([a.grants, a.sources, a.capabilities, a.presets].some(hasMissingEntry)) return null;
+			if (target.kind !== 'access' || !sameNode(target, a) || !a.epoch.trim() || a.traverseOnly !== false) return null;
 			const grants = a.grants.map(g => Object.freeze({
 				grantId: g.grantId, subjectKind: g.subjectKind, subjectId: g.subjectId, subjectLabel: g.subjectLabel,
 				preset: g.preset, relation: g.relation, anchorNodeId: g.anchorNodeId,
@@ -99,7 +103,7 @@ function snapshot(target: DriveTarget, result: Result): Result | null {
 			}) });
 		}
 		case 'versions':
-			if (target.kind !== 'versions' || !sameNode(target, result)) return null;
+			if (target.kind !== 'versions' || !sameNode(target, result) || hasMissingEntry(result.versionIds)) return null;
 			return Object.freeze({ ...result, versionIds: Object.freeze([...result.versionIds]) });
 		case 'folder':
 			if (target.kind !== 'folder' || !sameNode(target, result) ||
@@ -142,7 +146,7 @@ export function finishDriveRead(
 export function nodeAccessDrawer(view: DriveView) {
 	if (view.data?.kind !== 'access') return null;
 	const access = view.data.access;
-	const canManage = access.canManage && access.writesEnabled && access.capabilities.includes('manage_acl');
+	const canManage = access.canManage === true && access.writesEnabled === true && access.capabilities.includes('manage_acl');
 	const self = access.capabilities.length
 		? Object.freeze({ capabilities: access.capabilities, sources: access.sources }) : null;
 	return Object.freeze({
@@ -168,7 +172,7 @@ export function grantPicker(
 	const expanded = search !== null && search.target === view.target && nodeAccessDrawer(view)?.canManage === true;
 	const current = reply?.request === search ? reply : null;
 	const status = !expanded ? 'closed' : [...search.query].length < 2 ? 'too-short' : !current ? 'loading'
-		: !current.candidates ? 'failed' : current.candidates.length ? 'matches' : 'empty';
+		: !current.candidates || hasMissingEntry(current.candidates) ? 'failed' : current.candidates.length ? 'matches' : 'empty';
 	return Object.freeze({
 		search: expanded ? search : null, expanded, focus: expanded ? 'input' : 'trigger', minimum: 2, status,
 		candidates: rows(status === 'matches' ? current?.candidates ?? [] : []),
@@ -180,6 +184,7 @@ export function reviewGrant(
 	preset: DrivePreset, scope: 'self' | 'subtree',
 ) {
 	if (view.data?.kind !== 'access' || picker.search?.target !== view.target || !picker.candidates.includes(subject) ||
+		picker.candidates.some(row => row !== subject && row.kind === subject.kind && row.id === subject.id) ||
 		(scope === 'subtree' && view.data.access.nodeKind === 'file') ||
 		!subject.id.trim() || !view.data.access.presets.includes(preset) || !nodeAccessDrawer(view)?.canManage) return null;
 	return Object.freeze({
@@ -206,7 +211,7 @@ export function reviewInheritance(
 	const a = view.data.access;
 	if (typeof preview === 'string' || !sameNode(a, preview) || preview.epoch !== a.epoch ||
 		preview.requestedBreak !== requestedBreak || preview.currentBreak !== a.inheritanceBroken ||
-		!preview.changed || requestedBreak === a.inheritanceBroken ||
+		preview.changed !== true || requestedBreak === a.inheritanceBroken ||
 		![preview.affectedNodeCount, preview.affectedPrincipalCount].every(n => Number.isSafeInteger(n) && n >= 0)) {
 		return Object.freeze({
 			target: null, retry: requestedBreak, reason: typeof preview === 'string' ? preview : 'stale-preview',
@@ -227,7 +232,7 @@ export function downloadRequest(view: DriveView, reason: string) {
 	if (view.status !== 'ready' || view.data.kind !== 'access' ||
 		view.target.kind !== 'access' || !view.target.userId.trim()) return null;
 	const a = view.data.access;
-	if (a.nodeKind !== 'file' || !a.governanceEnabled) return null;
+	if (a.nodeKind !== 'file' || a.governanceEnabled !== true) return null;
 	const trimmed = reason.trim();
 	return Object.freeze({
 		target: view.target, nodeName: a.nodeName, subjectKind: 'user', subjectId: view.target.userId,
@@ -259,7 +264,8 @@ export function shareRecipients(view: DriveView, current: ShareSnapshot, expecte
 
 export function selectAuditMember(view: DriveView, selected: Person) {
 	if (view.status !== 'ready' || view.data.kind !== 'members' || !selected.email.trim() || !Number.isSafeInteger(selected.id) ||
-		selected.id <= 0 || !view.data.rows.includes(selected)) return null;
+		selected.id <= 0 || !view.data.rows.includes(selected) ||
+		view.data.rows.some(row => row !== selected && row.id === selected.id)) return null;
 	return startDriveRead({
 		kind: 'audit', accountId: view.target.accountId, userId: selected.id, email: selected.email,
 	});
@@ -277,10 +283,10 @@ export function removalStatus(
 	reread?: Readonly<{ target: DriveTarget; removed: boolean; effective: string | null }>,
 ) {
 	if (view.status !== 'ready' || view.target.kind !== 'default' || view.data.kind !== 'default' ||
-		!canManage || decision === 'cancel') return null;
+		canManage !== true || decision === 'cancel') return null;
 	const fallback = view.data.fallback;
 	const confirmed = decision === 'confirm';
-	const verified = confirmed && reread?.target === view.target && reread.removed && reread.effective === fallback;
+	const verified = confirmed && reread?.target === view.target && reread.removed === true && reread.effective === fallback;
 	return Object.freeze({
 		rule: view.target, fallback, submit: confirmed && !reread,
 		status: !confirmed ? 'review' : verified ? 'verified' : 'needs-reread',
@@ -288,9 +294,11 @@ export function removalStatus(
 }
 
 export function verifiedLock(view: DriveView, selection: Lock, canBreak: boolean, now: number) {
-	if (!canBreak || view.data?.kind !== 'locks' || !view.data.rows.includes(selection) ||
+	if (canBreak !== true || !Number.isSafeInteger(now) || view.data?.kind !== 'locks' || !view.data.rows.includes(selection) ||
+		view.data.rows.some(row => row !== selection && row.nodeId === selection.nodeId) ||
 		!Number.isSafeInteger(selection.nodeId) || selection.nodeId <= 0 ||
-		!(Date.parse(selection.acquiredAt) <= now && now < Date.parse(selection.expiresAt))) return null;
+		!Number.isSafeInteger(selection.holderId) || selection.holderId <= 0 ||
+		!(compareInstants(selection.acquiredAt, now) <= 0 && compareInstants(selection.expiresAt, now) > 0)) return null;
 	return Object.freeze({ spaceId: view.data.spaceId, nodeId: selection.nodeId, holderId: selection.holderId });
 }
 
@@ -310,18 +318,22 @@ type Dialog = Readonly<{
 
 /** permitted includes the existing action-specific capability and retention decision. */
 export function reviewOperation(view: DriveView, operation: Operation, permitted: boolean): Dialog | null {
-	if (!permitted || view.status !== 'ready') return null;
+	if (permitted !== true || view.status !== 'ready') return null;
 	const { action } = operation;
+	if ('item' in operation && 'name' in operation) return null;
 	const item = 'item' in operation ? operation.item : null;
-	const name = 'name' in operation ? operation.name : operation.item.name;
-	if (!name.trim()) return null;
+	const name = 'name' in operation ? operation.name : item?.name;
+	if (typeof name !== 'string' || !name.trim()) return null;
 	if (action === 'create-space') {
-		if (view.data.kind !== 'spaces') return null;
+		if (item || view.data.kind !== 'spaces') return null;
 	} else if (item) {
+		if (action !== 'trash' && action !== 'restore' && action !== 'permanent-delete') return null;
 		if (view.data.kind !== 'folder' && view.data.kind !== 'trash') return null;
 		if ((action === 'trash') !== (view.data.kind === 'folder') ||
-			!view.data.rows.includes(item) || !item.nodeId.trim()) return null;
-	} else if (view.data.kind !== 'folder' || !view.data.writable) return null;
+			!view.data.rows.includes(item) || !item.nodeId.trim() ||
+			view.data.rows.some(row => row !== item && row.nodeId === item.nodeId)) return null;
+	} else if ((action !== 'create-folder' && action !== 'upload') ||
+		view.data.kind !== 'folder' || view.data.writable !== true) return null;
 	return Object.freeze({
 		target: view.target, action, name, nodeId: item?.nodeId ?? null,
 		irreversible: action === 'permanent-delete', includesDescendants: item?.kind === 'folder',
@@ -330,7 +342,7 @@ export function reviewOperation(view: DriveView, operation: Operation, permitted
 }
 
 export function submitOperation(view: DriveView, dialog: Dialog, decision: 'confirm' | 'cancel'): Dialog | null {
-	if (view.status !== 'ready' || dialog.target !== view.target || decision === 'cancel' ||
+	if (view.status !== 'ready' || dialog.target !== view.target || decision !== 'confirm' ||
 		(dialog.status !== 'review' && dialog.status !== 'failed')) return null;
 	return Object.freeze({ ...dialog, status: 'pending', error: null });
 }

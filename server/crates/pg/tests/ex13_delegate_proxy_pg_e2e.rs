@@ -236,26 +236,29 @@ async fn with_accounts(
     }
 }
 
+fn envelope(scope: &VerifiedMailbox) -> CommandEnvelope<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&scope.mailbox().get().to_be_bytes());
+    id[8..].copy_from_slice(&SEQ.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    CommandEnvelope {
+        operation: OperationId(id),
+        authority: scope.authority(),
+        binding: accepted_contract(),
+        payload_digest: Digest([0x13; 32]),
+        command: (),
+    }
+}
+
 async fn write(
     app: &AppPool,
     scope: &VerifiedMailbox,
     sql: &'static str,
     params: &[Param<'_>],
 ) -> Result<Row, StatementFailure> {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let mut id = [0; 16];
-    id[..8].copy_from_slice(&scope.mailbox().get().to_be_bytes());
-    id[8..].copy_from_slice(&SEQ.fetch_add(1, Ordering::Relaxed).to_be_bytes());
-    let envelope = CommandEnvelope {
-        operation: OperationId(id),
-        authority: scope.authority(),
-        binding: accepted_contract(),
-        payload_digest: Digest([0x13; 32]),
-        command: (),
-    };
     match app
         .run_mailbox_write_pipelined(
-            &envelope,
+            &envelope(scope),
             scope,
             Instant::now() + Duration::from_secs(10),
             sql,
@@ -289,7 +292,10 @@ async fn grant(app: &AppPool, owner: &Account, delegate: &Account, permission: &
     .unwrap();
 }
 
-async fn rights(app: &AppPool, scope: &VerifiedMailbox) -> Result<(bool, bool), StatementFailure> {
+async fn rights(
+    app: &AppPool,
+    scope: &VerifiedMailbox,
+) -> Result<(bool, bool, bool), StatementFailure> {
     let rows = app
         .run_mailbox_read_pipelined(
             scope,
@@ -300,8 +306,7 @@ async fn rights(app: &AppPool, scope: &VerifiedMailbox) -> Result<(bool, bool), 
             &[(&scope.mailbox().get(), Type::INT8)],
         )
         .await?;
-    assert!(rows[0].get::<_, bool>(0));
-    Ok((rows[0].get(1), rows[0].get(2)))
+    Ok((rows[0].get(0), rows[0].get(1), rows[0].get(2)))
 }
 
 // The app cannot call the locked submission resolver. Exercise the actual
@@ -335,6 +340,37 @@ async fn worker_client(test: &str) -> Option<Client> {
 }
 
 #[tokio::test]
+async fn mailbox_prelock_allows_full_access_to_a_personal_mailbox() {
+    with_accounts(
+        "ex13_delegate_prelock",
+        [None, None],
+        async |app, owner, delegate| {
+            grant(app, owner, delegate, "full_access").await;
+            let scope = delegate.select(owner);
+            let out = app
+                .run_mailbox_effect_write(
+                    &envelope(&scope),
+                    &scope,
+                    Instant::now() + Duration::from_secs(10),
+                    async |tx| {
+                        tx.prelock_mailbox_hierarchy().await?;
+                        let mailbox = tx.mailbox().get();
+                        tx.execute(
+                            "UPDATE public.mailboxes SET jmap_email_state = jmap_email_state + 1
+                             WHERE id = $1",
+                            &[(&mailbox, Type::INT8)],
+                        )
+                        .await
+                    },
+                )
+                .await;
+            assert!(matches!(out, CommandOutcome::Committed(1)), "{out:?}");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn full_access_requires_explicit_send_as_and_revoke_invalidates_both() {
     let Some(worker) = worker_client("ex13_delegate").await else {
         return;
@@ -345,12 +381,12 @@ async fn full_access_requires_explicit_send_as_and_revoke_invalidates_both() {
         async |app, owner, delegate| {
             let scope = delegate.select(owner);
             grant(app, owner, delegate, "full_access").await;
-            assert_eq!(rights(app, &scope).await.unwrap(), (true, false));
+            assert_eq!(rights(app, &scope).await.unwrap(), (true, true, false));
             let denied = send_as(&worker, owner, delegate).await.unwrap_err();
             assert_eq!(denied.code().unwrap().code(), "BZ003");
 
             grant(app, owner, delegate, "send_as").await;
-            assert_eq!(rights(app, &scope).await.unwrap(), (true, true));
+            assert_eq!(rights(app, &scope).await.unwrap(), (true, true, true));
             assert_eq!(send_as(&worker, owner, delegate).await.unwrap(), "send_as");
 
             write(
@@ -373,7 +409,7 @@ async fn full_access_requires_explicit_send_as_and_revoke_invalidates_both() {
             assert_eq!(revoked.code().unwrap().code(), "BZ003");
 
             grant(app, owner, delegate, "send_as").await;
-            assert_eq!(rights(app, &scope).await.unwrap(), (false, true));
+            assert_eq!(rights(app, &scope).await.unwrap(), (false, false, true));
             assert_eq!(send_as(&worker, owner, delegate).await.unwrap(), "send_as");
         },
     )
@@ -385,18 +421,23 @@ async fn check_placement(app: &AppPool, target: &Account, sent_as: bool, behalf:
         .run_mailbox_read_pipelined(
             &target.select(target),
             "SELECT message_copy_for_sent_as_enabled, message_copy_for_send_on_behalf_enabled,
-                    public.mail_sent_policy(m, 'send_as'), public.mail_sent_policy(m, 'send_on_behalf')
+                    public.mail_sent_policy(m, 'send_as'), public.mail_sent_policy(m, 'send_on_behalf'),
+                    public.mail_sent_policy(m, 'owner'), delegated_sent_policy, is_primary
              FROM public.mailboxes m WHERE id = $1 AND user_id = $2",
             &[(&target.mailbox, Type::INT8), (&target.user, Type::INT8)],
         )
         .await
         .unwrap();
+    assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert_eq!(row.get::<_, bool>(0), sent_as);
     assert_eq!(row.get::<_, bool>(1), behalf);
     let expected = |enabled| if enabled { "both" } else { "delegate_only" };
     assert_eq!(row.get::<_, String>(2), expected(sent_as));
     assert_eq!(row.get::<_, String>(3), expected(behalf));
+    assert_eq!(row.get::<_, String>(4), "shared_only");
+    assert_eq!(row.get::<_, String>(5), "both");
+    assert!(row.get::<_, bool>(6));
 }
 
 #[tokio::test]
@@ -408,18 +449,23 @@ async fn sent_copy_flags_persist_independently_across_transactions() {
         "ex13_sent_copy",
         [Some("sharing.manage"), None],
         async |app, target, other| {
-            check_placement(app, target, true, true).await;
+            // V035 and the mailboxes DOX specify sender-only defaults for new rows.
+            // Both fixtures are bound primaries. Neither provisions a shared mailbox.
+            check_placement(app, target, false, false).await;
+            check_placement(app, other, false, false).await;
             let denied = write(
                 app,
                 &target.select(target),
-                "UPDATE public.mailboxes SET message_copy_for_sent_as_enabled = false
+                "UPDATE public.mailboxes SET message_copy_for_sent_as_enabled = true
                  WHERE id = $1 AND user_id = $2 RETURNING id",
                 &[(&target.mailbox, Type::INT8), (&target.user, Type::INT8)],
             )
             .await
             .unwrap_err();
             assert_eq!(denied.sqlstate.as_deref(), Some("42501"));
-            for (sent_as, behalf) in [(false, true), (false, false), (true, false)] {
+            check_placement(app, target, false, false).await;
+            check_placement(app, other, false, false).await;
+            for (sent_as, behalf) in [(true, false), (true, true), (false, true), (false, false)] {
                 // V025 protects both columns with mail_policy_write_guard. Mirror
                 // the authorized policy transaction in ex13_05_delegate_send_copy.pg.
                 let tx = worker.transaction().await.unwrap();
@@ -443,7 +489,7 @@ async fn sent_copy_flags_persist_independently_across_transactions() {
                 assert_eq!(changed, 1);
                 tx.commit().await.unwrap();
                 check_placement(app, target, sent_as, behalf).await;
-                check_placement(app, other, true, true).await;
+                check_placement(app, other, false, false).await;
             }
         },
     )

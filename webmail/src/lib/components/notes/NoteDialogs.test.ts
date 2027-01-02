@@ -103,6 +103,109 @@ describe('Copy to shared notebook', () => {
 		expect(props.onCopy).not.toHaveBeenCalled();
 	});
 
+	it('keeps approval across equivalent reads but requires confirmation for a changed audience', async () => {
+		const props = copyProps();
+		const { rerender } = render(NoteCopyToSharedDialog, props);
+		await chooseSection();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await rerender({ source: structuredClone(source), destinations: structuredClone(props.destinations) });
+		expect(screen.getByRole('checkbox')).toBeChecked();
+		expect(button('Copy page')).toBeEnabled();
+
+		await rerender({ destinations: [{ ...book, members: [{ ...book.members[0], displayName: 'Kim' }] }] });
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		await rerender({ destinations: props.destinations });
+		await fireEvent.click(button('Copy page'));
+		expect(props.onCopy).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await rerender({ destinations: [structuredClone(book)] });
+		await fireEvent.click(button('Copy page'));
+		expect(props.onCopy).toHaveBeenCalledOnce();
+	});
+
+	it.each(['notebook', 'section'])('revokes approval when a refresh duplicates the selected %s ID', async kind => {
+		const props = copyProps();
+		const { rerender } = render(NoteCopyToSharedDialog, props);
+		await chooseSection();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		expect(button('Copy page')).toBeEnabled();
+
+		await rerender({ destinations: kind === 'notebook'
+			? [book, { ...book, title: 'Other team', members: [{ ...book.members[0], userId: 'kim' }] }]
+			: [{ ...book, sections: [...book.sections, { id: 'minutes', title: 'Other minutes' }] }] });
+		expect(screen.queryByRole('checkbox')).toBeNull();
+		expect(screen.getByRole('dialog')).not.toHaveTextContent(/Opening|Closing/);
+		expect(button('Copy page')).toBeDisabled();
+		await fireEvent.click(button('Copy page'));
+		expect(props.onCopy).not.toHaveBeenCalled();
+
+		await rerender({ destinations: props.destinations });
+		expect(button('Copy page')).toBeDisabled();
+	});
+
+	it('distinguishes missing shared notebooks from duplicate IDs and recovers on refresh', async () => {
+		const privateBook = { ...book, notebookId: 'private', isShared: false };
+		const duplicates = [book, { ...book, title: 'Other team' }];
+		const { rerender } = render(NoteCopyToSharedDialog, { ...copyProps(), destinations: [] });
+		const picker = screen.getByRole('combobox', { name: 'Shared notebook' });
+		const empty = 'No shared notebooks are available.';
+		expect(screen.getByText(empty)).toBeVisible();
+		await rerender({ destinations: [privateBook] });
+		expect(screen.getByText(empty)).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
+
+		await rerender({ destinations: [privateBook, ...duplicates] });
+		expect(screen.queryByText(empty)).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('All shared notebook IDs are duplicated');
+		expect(picker).toBeDisabled();
+		expect(button('Copy page')).toBeDisabled();
+
+		await rerender({ destinations: [...duplicates, { ...book, notebookId: 'new', title: 'New' }] });
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(picker).toBeEnabled();
+		expect(within(picker).queryByRole('option', { name: /team/i })).toBeNull();
+		await select('Shared notebook', 'new');
+		await select('Section', 'minutes');
+		expect(screen.getByRole('checkbox', { name: /New.*Minutes/ })).not.toBeChecked();
+	});
+
+	it('explains when duplicate IDs leave no selectable section and recovers on refresh', async () => {
+		const duplicates = [book.sections[0], { id: 'minutes', title: 'Other minutes' }];
+		const { rerender } = render(NoteCopyToSharedDialog, {
+			...copyProps(), destinations: [{ ...book, sections: duplicates }]
+		});
+		await select('Shared notebook', 'team');
+		expect(screen.getByRole('combobox', { name: 'Section' })).toBeDisabled();
+		expect(screen.getByRole('alert')).toHaveTextContent('All section IDs are duplicated');
+		expect(button('Copy page')).toBeDisabled();
+
+		await rerender({ destinations: [{ ...book, sections: [...duplicates, book.sections[1]] }] });
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('combobox', { name: 'Section' })).toBeEnabled();
+		expect(screen.queryByRole('option', { name: /minutes/i })).toBeNull();
+		await select('Section', 'ideas');
+		expect(screen.getByRole('checkbox', { name: /Team.*Ideas/ })).not.toBeChecked();
+	});
+
+	it('keeps a pending and submitted copy locked across equivalent refreshes', async () => {
+		const props = copyProps();
+		const copy = Promise.withResolvers<void>();
+		props.onCopy.mockReturnValueOnce(copy.promise);
+		const { rerender } = render(NoteCopyToSharedDialog, props);
+		await chooseSection();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Copy page'));
+		await rerender({ destinations: structuredClone(props.destinations) });
+		expect(button('Cancel')).toBeDisabled();
+		expect(screen.getByRole('checkbox')).toBeDisabled();
+		copy.resolve();
+		await tick();
+		await rerender({ source: structuredClone(source) });
+		expect(screen.getByRole('status')).toHaveTextContent('Copy submitted.');
+		expect(screen.getByRole('checkbox')).toBeDisabled();
+		expect(props.onCopy).toHaveBeenCalledOnce();
+	});
+
 	it.each(lateSettlements)('ignores a late copy $outcome after $change', async ({ change, outcome }) => {
 		const props = copyProps();
 		const copy = Promise.withResolvers<void>();
@@ -257,6 +360,24 @@ describe('Offline note conflicts', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent(/access/);
 		expect(screen.queryByRole('tablist')).toBeNull();
 		expect(props.onResolve).not.toHaveBeenCalled();
+	});
+
+	it('keeps the reviewed conflict locked across equivalent reads before and after submission', async () => {
+		const props = conflictProps();
+		const choice = Promise.withResolvers<void>();
+		props.onResolve.mockReturnValueOnce(choice.promise);
+		const { rerender } = render(NoteConflictResolverModal, props);
+		await fireEvent.click(button('Keep both'));
+		await rerender({ check: structuredClone(check) });
+		expect(button('Cancel')).toBeDisabled();
+		expect(button('Use server')).toBeDisabled();
+		await fireEvent.click(button('Use server'));
+		choice.resolve();
+		await tick();
+		await rerender({ page: structuredClone(page) });
+		expect(screen.getByRole('status')).toHaveTextContent('Choice submitted.');
+		expect(button('Use local')).toBeDisabled();
+		expect(props.onResolve).toHaveBeenCalledOnce();
 	});
 
 	it.each(lateSettlements)('ignores a late choice $outcome after $change', async ({ change, outcome }) => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-	validateTravel, visibleSnapshot,
+	eligibleCharges, validateTravel, visibleSnapshot,
 	type CardCharge, type ExpenseSnapshot, type TravelDraft
 } from './validator';
 
@@ -30,10 +30,23 @@ describe('CompanyTx preview boundary', () => {
 		for (const key of ['tenantId', 'companyId', 'identityId'] as const) {
 			expect(visibleSnapshot(true, true, { ...scope, [key]: 'other' }, snapshot)).toBeNull();
 			expect(visibleSnapshot(true, true, { ...scope, [key]: ' ' }, { ...snapshot, [key]: ' ' })).toBeNull();
+			expect(visibleSnapshot(true, true, { ...scope, [key]: 42 }, snapshot)).toBeNull();
 		}
 		expect(visibleSnapshot(true, true, scope, { kind: 'revoked' })).toBeNull();
 		expect(validateTravel(draft, { kind: 'revoked' })).toEqual({ ok: false, issue: 'unavailable' });
 		expect(validateTravel(draft, null)).toEqual({ ok: false, issue: 'unavailable' });
+	});
+
+	it('requires actual history and charge lists even for a personally paid receipt', () => {
+		const claim = { ...draft, lines: [personal] };
+		for (const change of [{ usedFapiao: '' }, { usedFapiao: null }, { charges: {} }, { charges: null }]) {
+			const incomplete = { ...snapshot, ...change } as unknown as ExpenseSnapshot;
+			expect(visibleSnapshot(true, true, scope, incomplete)).toBeNull();
+			expect(validateTravel(claim, incomplete)).toEqual({ ok: false, issue: 'unavailable' });
+		}
+		expect(validateTravel(claim, { ...snapshot, usedFapiao: [], charges: [] })).toMatchObject({
+			ok: true, preview: { reimbursementFen: 24009n }
+		});
 	});
 });
 
@@ -81,9 +94,19 @@ describe('travel dates, per diem and exact CNY amounts', () => {
 		expect(claim('90071992547399.88')).toEqual({ ok: false, issue: 'overflow' });
 	});
 
-	it('blocks one fen above the cap, bad policies and unsafe totals', () => {
+	it('enforces a zero cap without rounding fractional fen into an allowed amount', () => {
+		const policy = { ...snapshot, dailyLimitFen: 0 };
+		const claim = (dailyRate: string) => validateTravel({ ...draft, dailyRate }, policy);
+		expect(claim('0.00')).toMatchObject({
+			ok: true, preview: { allowanceFen: 0n, cardFen: 1001n, reimbursementFen: 9n }
+		});
+		expect(claim('0.01')).toEqual({ ok: false, issue: 'limit' });
+		expect(claim('0.004')).toEqual({ ok: false, issue: 'rate' });
+	});
+
+	it('blocks one fen above the cap, bad policies and overflowing totals', () => {
 		expect(validateTravel({ ...draft, dailyRate: '80.01' }, snapshot)).toEqual({ ok: false, issue: 'limit' });
-		for (const dailyLimitFen of [-1, 0.5, NaN, Infinity]) {
+		for (const dailyLimitFen of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
 			expect(validateTravel(draft, { ...snapshot, dailyLimitFen })).toEqual({ ok: false, issue: 'unavailable' });
 		}
 		expect(validateTravel(
@@ -96,7 +119,7 @@ describe('travel dates, per diem and exact CNY amounts', () => {
 	});
 
 	it.each(['', '-1', '+1', '1.111', '1e3', '1,000.00', 'NaN', 'Infinity', '90071992547409.92'])(
-		'rejects malformed or unsafe monetary input %s',
+		'rejects malformed or out-of-range monetary input %s',
 		(value) => {
 			expect(validateTravel({ ...draft, dailyRate: value }, snapshot)).toEqual({ ok: false, issue: 'rate' });
 			expect(validateTravel({ ...draft, lines: [{ ...personal, amount: value }] }, snapshot))
@@ -130,6 +153,18 @@ describe('receipt and corporate card controls', () => {
 		}
 		expect(validateTravel(draft, { ...snapshot, usedFapiao: ['invalid'] }))
 			.toEqual({ ok: false, issue: 'unavailable' });
+		const malformed = { ...snapshot, usedFapiao: [null] } as unknown as ExpenseSnapshot;
+		expect(validateTravel(draft, malformed)).toEqual({ ok: false, issue: 'unavailable' });
+	});
+
+	it('excludes unrenderable card options without losing other charges', () => {
+		const other = { ...charge, id: 'charge-b' };
+		for (const change of [{ transactionDate: [charge.transactionDate] }, { reference: { toString: null } }]) {
+			const malformed = { ...charge, ...change } as unknown as CardCharge;
+			const charges = [malformed, other];
+			expect(eligibleCharges(charges)).toEqual([other]);
+			expect(validateTravel(draft, { ...snapshot, charges })).toEqual({ ok: false, issue: 'charge', line: 0 });
+		}
 	});
 
 	it('requires one unambiguous, posted, unreconciled CNY charge', () => {
@@ -142,6 +177,27 @@ describe('receipt and corporate card controls', () => {
 			expect(validateTravel(draft, { ...snapshot, charges }))
 				.toEqual({ ok: false, issue: 'charge', line: 0 });
 		}
+	});
+
+	it('rejects padded IDs and blocks both copies of a conflicting statement ID in either order', () => {
+		const padded = { ...charge, id: ' ' + charge.id + '\t' };
+		const other = { ...charge, id: 'charge-b' };
+		expect(eligibleCharges([padded])).toEqual([]);
+		for (const charges of [[charge, padded, other], [other, padded, charge]]) {
+			expect(eligibleCharges(charges)).toEqual([other]);
+			expect(validateTravel(draft, { ...snapshot, charges }))
+				.toEqual({ ok: false, issue: 'charge', line: 0 });
+		}
+	});
+
+	it('never converts foreign charges or rounds a receipt into a card match', () => {
+		for (const currency of ['USD', 'JPY', 'KWD']) {
+			const foreign = { ...charge, currency };
+			expect(validateTravel(draft, { ...snapshot, charges: [foreign] }))
+				.toEqual({ ok: false, issue: 'charge', line: 0 });
+		}
+		expect(validateTravel({ ...draft, lines: [{ ...receipt, amount: '10.009' }] }, snapshot))
+			.toEqual({ ok: false, issue: 'amount', line: 0 });
 	});
 
 	it('rejects a one-fen mismatch, out-of-trip activity and double allocation', () => {

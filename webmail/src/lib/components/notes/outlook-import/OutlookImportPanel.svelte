@@ -41,12 +41,18 @@
 	// Equivalent reads and language changes preserve choices. A different review
 	// resets draft state and bumps generation so late callbacks cannot apply.
 	const scope = $derived(JSON.stringify(review));
+	const batchScope = $derived(review && JSON.stringify({ ...review, rows: null }));
 	let lastScope = '';
+	let lastBatchScope: string | null = null;
 	let draft = $state<DraftState>(emptyDraft());
 	$effect.pre(() => {
 		const next = scope;
+		// A partial read hides the controls without releasing pending or accepted choices.
+		if (review?.verification === 'verified' && batch.invalidCount > 0 && !review.rows
+			&& batchScope === lastBatchScope) return;
 		if (next !== lastScope) {
 			lastScope = next;
+			lastBatchScope = batchScope;
 			draft = emptyDraft();
 		}
 	});

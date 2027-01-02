@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
+import { render, within } from '@testing-library/svelte/svelte5';
 import { CAPABILITIES } from '$lib/admin/capabilityCatalog';
+import { setLocale, t } from '$lib/i18n';
+import { tick } from 'svelte';
 
 // ── fetch mock helpers ────────────────────────────────────────────────────────
 //
@@ -88,6 +90,52 @@ describe('AccessPreview', () => {
 		// a11y: never color-alone — each mark has a non-empty aria-label
 		expect(marks.every((m) => (m.getAttribute('aria-label') ?? '').length > 0)).toBe(true);
 		vi.unstubAllGlobals();
+	});
+
+	it('groups and translates device and backup reads without granting write access', async () => {
+		const permissions = ['mam.read', 'backup.read'];
+		vi.stubGlobal('fetch', mockFetch({
+			permissions,
+			domainScope: null,
+			consoles: ['mail', 'system'],
+			sources: [{ roleGroupId: 3, roleName: 'Reviewer', permissions }]
+		}));
+		const { container, unmount } = render(AccessPreview, { props: { userId: 7 } });
+		try {
+			await within(container).findByText('View backup and recovery status');
+			for (const language of ['en', 'zh', 'de'] as const) {
+				if (language !== 'en') {
+					setLocale(language);
+					await tick();
+				}
+				// The request reads localized defaults, so a language change can
+				// refresh permissions. Wait for the loaded summary in this preview.
+				await within(container).findByText(t('admin.access_preview.counts', {
+					consoles: 2, caps: permissions.length, total: CAPABILITIES.length
+				}));
+				const rows = [...container.querySelectorAll('.sj-ap-row')];
+				expect(rows).toHaveLength(CAPABILITIES.length);
+				const granted = rows.filter((row) => {
+					const mark = row.querySelector('.sj-ap-mark');
+					const allowed = mark?.textContent?.trim() === '✓';
+					expect(mark?.getAttribute('aria-label')).toBe(t(allowed ? 'admin.access_preview.can' : 'admin.access_preview.cannot'));
+					if (!allowed) expect(mark?.textContent?.trim()).toBe('✗');
+					return allowed;
+				}).map((row) => [
+					row.closest('.sj-ap-group')?.querySelector('h4')?.textContent,
+					row.querySelector('.sj-ap-perm')?.textContent,
+					row.querySelector('.sj-ap-label')?.textContent
+				]);
+				expect(granted).toEqual([
+					[t('admin.console.mail'), 'mam.read', t('admin.access_preview.mam_read')],
+					[t('admin.console.system'), 'backup.read', t('admin.access_preview.backup_read')]
+				]);
+			}
+		} finally {
+			unmount();
+			setLocale('en');
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it('mixed user: granted cap shows "via User Admin" inline; denied cap shows "not granted"', async () => {

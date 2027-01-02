@@ -10,6 +10,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { SvelteSet, SvelteMap } from 'svelte/reactivity';
+	import { parseAdminId } from '../../adminId';
 	import { page } from '$app/stores';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Table, Button, Dialog, ListSkeleton, Spinner, showToast } from '$lib/components/ui';
@@ -44,6 +45,10 @@
 
 	let canManage = $derived(hasPermission($adminPermissions, 'scope_sets.manage'));
 
+	$effect(() => {
+		if (!canManage) deleteTarget = null;
+	});
+
 	const COLUMNS: TableColumn[] = [
 		{ key: 'name', label: t('admin.scope_sets.col_name') },
 		{ key: 'reach', label: t('admin.scope_sets.col_reach') },
@@ -53,9 +58,9 @@
 	onMount(async () => {
 		await load();
 		// Deep link from the member-list "Scope set: …" chip → open that set.
-		const id = $page.url.searchParams.get('id');
-		if (id && Number.isFinite(Number(id))) {
-			const target = sets.find((s) => s.id === Number(id));
+		const id = parseAdminId($page.url.searchParams.get('id'));
+		if (id !== null) {
+			const target = sets.find((s) => s.id === id);
 			if (target && canManage) openEdit(target);
 		}
 	});
@@ -130,7 +135,7 @@
 	}
 
 	async function confirmDelete() {
-		if (!deleteTarget) return;
+		if (!deleteTarget || deleting || !canManage) return;
 		deleting = true;
 		deleteError = '';
 		try {
@@ -241,13 +246,13 @@
 {/if}
 
 {#if deleteTarget}
-	<Dialog open title={t('admin.scope_sets.delete_title')} onClose={() => (deleteTarget = null)}>
+	<Dialog open title={t('admin.scope_sets.delete_title')} onClose={deleting ? undefined : () => (deleteTarget = null)}>
 		{#snippet children()}
 			<p>{t('admin.scope_sets.delete_body', { name: deleteTarget!.name })}</p>
 			{#if deleteError}<div class="sj-alert-danger" role="alert">{deleteError}</div>{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="ghost" onclick={() => (deleteTarget = null)}>{t('common.cancel')}</Button>
+			<Button variant="ghost" disabled={deleting} onclick={() => (deleteTarget = null)}>{t('common.cancel')}</Button>
 			<Button variant="danger" disabled={deleting} onclick={() => void confirmDelete()}>
 				{#if deleting}<Spinner size={16} label={t('common.loading')} />{/if}
 				{t('common.delete')}

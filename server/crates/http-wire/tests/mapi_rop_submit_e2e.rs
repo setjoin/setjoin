@@ -43,7 +43,7 @@ fn open_folder_round_trips_at_the_exact_execute_output_budget() {
     let records = codec::encode_requests(&requests).unwrap();
     assert_eq!(records, OPEN);
     let input = frame(&records, &SLOTS);
-    let output = frame(OPEN_REPLY, &[42, 43]);
+    let output = frame(OPEN_REPLY, &SLOTS);
     let budget = u32::try_from(output.len()).unwrap();
     let chain = preflight_rgb_in(&input, budget).unwrap();
     assert_eq!(chain.input().rops[0].opcode, RopCode::OpenFolder);
@@ -73,7 +73,17 @@ fn open_folder_round_trips_at_the_exact_execute_output_budget() {
         Err(BoundsError::OutputLimit)
     );
     assert_eq!(
-        chain.preflight_rgb_out(&frame(OPEN_REPLY, &SLOTS)),
+        chain.preflight_rgb_out(&frame(OPEN_REPLY, &[42, 43])),
+        Err(BoundsError::HandleMismatch)
+    );
+    let local = [2, 1, 0, 0, 0, 0, 1, 0];
+    let local_reply = chain
+        .preflight_rgb_out(&frame(&local, &[42, 43]))
+        .unwrap()
+        .handles;
+    assert_eq!(local_reply, [42, 43]);
+    assert_eq!(
+        chain.preflight_rgb_out(&frame(&local, &SLOTS)),
         Err(BoundsError::HandleMismatch)
     );
 }
@@ -136,7 +146,7 @@ fn logon_string_budget_excludes_only_the_wire_terminator() {
 fn truncated_records_cannot_consume_handle_bytes() {
     let requests = codec::decode_requests(OPEN).unwrap();
     let input = frame(OPEN, &SLOTS);
-    let output = frame(OPEN_REPLY, &[42, 43]);
+    let output = frame(OPEN_REPLY, &SLOTS);
     let chain = preflight_rgb_in(&input, 256).unwrap();
     for end in 0..input.len() {
         assert!(preflight_rgb_in(&input[..end], 256).is_err(), "input {end}");
@@ -164,7 +174,7 @@ fn truncated_records_cannot_consume_handle_bytes() {
             Err(CodecError::Truncated)
         );
         assert_eq!(
-            chain.preflight_rgb_out(&frame(short, &[42, 43])),
+            chain.preflight_rgb_out(&frame(short, &SLOTS)),
             Err(BoundsError::Wire(RopError::Truncated))
         );
     }
@@ -200,6 +210,24 @@ fn malformed_counts_and_mismatched_response_slots_fail_both_readers() {
     let chain = preflight_rgb_in(&input, 256).unwrap();
     for (offset, value, typed, framed) in [
         (
+            6,
+            2,
+            CodecError::InvalidField,
+            BoundsError::Wire(RopError::InvalidPayload),
+        ),
+        (
+            7,
+            2,
+            CodecError::InvalidField,
+            BoundsError::Wire(RopError::InvalidPayload),
+        ),
+        (
+            12,
+            0x80,
+            CodecError::InvalidString,
+            BoundsError::Wire(RopError::InvalidPayload),
+        ),
+        (
             10,
             3,
             CodecError::InvalidField,
@@ -215,9 +243,32 @@ fn malformed_counts_and_mismatched_response_slots_fail_both_readers() {
         let mut reply = OPEN_REPLY.to_vec();
         reply[offset] = value;
         assert_eq!(codec::decode_responses(&reply, &requests), Err(typed));
+        assert_eq!(chain.preflight_rgb_out(&frame(&reply, &SLOTS)), Err(framed));
+    }
+}
+
+#[test]
+fn open_folder_referrals_share_server_count_and_name_limits() {
+    let requests = codec::decode_requests(OPEN).unwrap();
+    let input = frame(OPEN, &SLOTS);
+    let chain = preflight_rgb_in(&input, 8192).unwrap();
+    for (count, len, error) in [
+        (256u16, 1, None),
+        (257, 1, Some(CodecError::InvalidField)),
+        (1, 4096, None),
+        (1, 4097, Some(CodecError::StringTooLong)),
+    ] {
+        let mut reply = OPEN_REPLY[..8].to_vec();
+        reply.extend(count.to_le_bytes());
+        reply.extend([0, 0]);
+        for _ in 0..count {
+            reply.resize(reply.len() + len, b'a');
+            reply.push(0);
+        }
+        assert_eq!(codec::decode_responses(&reply, &requests).err(), error);
         assert_eq!(
-            chain.preflight_rgb_out(&frame(&reply, &[42, 43])),
-            Err(framed)
+            chain.preflight_rgb_out(&frame(&reply, &SLOTS)).err(),
+            error.map(|_| BoundsError::Wire(RopError::InvalidPayload))
         );
     }
 }

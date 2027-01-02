@@ -35,6 +35,12 @@ function sessionWith(apps: Partial<Record<string, boolean>>): JmapSession {
   } as JmapSession;
 }
 
+function guestSession(apps: Partial<Record<string, boolean>>): JmapSession {
+  const doc = { ...sessionWith(apps), isGuest: true };
+  Reflect.deleteProperty(doc, 'username');
+  return doc;
+}
+
 describe('apps launcher gating', () => {
   beforeEach(() => {
     sessionResolved.set(false);
@@ -254,12 +260,64 @@ describe('apps launcher gating', () => {
 
   it('uses the guest discovery shape without a username and never adds admin', () => {
     user.update((u) => u && { ...u, accountType: 'guest', isAdmin: true });
-    const doc = { ...sessionWith({ chat: true, mail: true }), isGuest: true };
-    Reflect.deleteProperty(doc, 'username');
-    jmapSession.set(doc);
+    jmapSession.set(guestSession({ chat: true, mail: true }));
     render(AppsPage);
     expect(screen.getAllByRole('link')).toHaveLength(1);
     expect(screen.getByRole('link')).toHaveAttribute('href', '/chat');
+  });
+
+  it.each(['true', 1, null])('rejects a malformed isGuest flag (%j) even for a matching admin username', (flag) => {
+    user.update((u) => u && { ...u, isAdmin: true });
+    const doc = sessionWith({ mail: true });
+    Object.assign(doc, { isGuest: flag });
+    jmapSession.set(doc);
+    render(AppsPage);
+    expect(screen.getByRole('alert')).toHaveTextContent(/apps/i);
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('No apps available')).toBeNull();
+  });
+
+  it('retires a username-less guest document and its branding when the guest changes', async () => {
+    user.update((u) => u && { ...u, accountType: 'guest' });
+    const doc = guestSession({ chat: true });
+    doc.branding = { name: 'First workspace', logoUrl: '' };
+    jmapSession.set(doc);
+    sessionResolved.set(true);
+    render(AppsPage);
+    expect(screen.getByRole('link')).toHaveAttribute('href', '/chat');
+    expect(screen.getByText('First workspace')).toBeVisible();
+
+    user.update((u) => u && { ...u, email: 'next@example.test' });
+    await tick();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('First workspace')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+
+    jmapSession.set(guestSession({ meet: true }));
+    await tick();
+    expect(screen.getByRole('link')).toHaveAttribute('href', '/meet');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('rejects a username-less reply to the previous guest’s retry', async () => {
+    const previous = Promise.withResolvers<Response>();
+    const read = vi.fn().mockReturnValueOnce(previous.promise);
+    vi.stubGlobal('fetch', read);
+    user.update((u) => u && { ...u, accountType: 'guest' });
+    sessionResolved.set(true);
+    render(AppsPage);
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    user.update((u) => u && { ...u, email: 'next@example.test' });
+    sessionResolved.set(false);
+    await tick();
+    expect(screen.getByRole('status')).toHaveTextContent(/loading/i);
+    previous.resolve(Response.json(guestSession({ chat: true })));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/apps/i);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it('localizes sign out without changing the configured brand', () => {

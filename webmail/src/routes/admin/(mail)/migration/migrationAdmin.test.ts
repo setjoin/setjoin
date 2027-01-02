@@ -139,7 +139,10 @@ describe('T54 pure receipt validation', () => {
 			[{ ...good, error_log: 'nope' }],
 			[{ ...good, error_log: ['ok', 4] }],
 			[{ ...good, started_at: 'not-a-date' }],
+			[{ ...good, started_at: '2026-04-31T00:00:00Z' }],
+			[{ ...good, completed_at: '2026-12-23T24:00:00Z' }],
 			[{ ...good, completed_at: 5 }],
+			[{ ...good, created_at: '1' }],
 			[{ ...good, created_at: 'not-a-date' }],
 			[{ ...good, created_at: null }],
 			[good, { ...good }],
@@ -490,6 +493,19 @@ describe('T54 source reads and save receipts', () => {
 		expect(mocks.startMigration).not.toHaveBeenCalled();
 	});
 
+	it('does not coerce an array into an explicit plaintext IMAP mode', async () => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.source.test', port: 143, tls_mode: ['none'] });
+		await admin.loadSource('imap');
+		addTargets(admin, 1);
+		expect(admin.imapTlsModeValid).toBe(false);
+		expect(admin.canStart).toBe(false);
+		await admin.saveSource('imap');
+		await admin.startMigration();
+		expect(mocks.saveImap).not.toHaveBeenCalled();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+	});
+
 	it('saves and starts tls with canonical tls and only sends none when none is selected', async () => {
 		const { admin, mocks } = makeHarness();
 		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.tls.test', port: 993, tls_mode: 'tls' });
@@ -706,6 +722,24 @@ describe('T54 source reads and save receipts', () => {
 		// Editing one field revokes the Saved receipt for that revision.
 		admin.forms.imap.host = 'imap.other.test';
 		expect(admin.receiptFor('imap').phase).toBe('idle');
+	});
+
+	it('keeps M365 edits made during a save out of the post-save reload', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		admin.forms.m365.clientSecret = 'fixture';
+		const pending = deferred<void>();
+		mocks.saveM365.mockReturnValueOnce(pending.promise);
+		const save = admin.saveSource('m365');
+		expect(admin.receiptFor('m365').phase).toBe('saving');
+		admin.forms.m365.clientId = 'next-client';
+		pending.resolve();
+		await save;
+		await flush();
+		expect(admin.forms.m365.clientId).toBe('next-client');
+		expect(admin.receiptFor('m365').phase).toBe('idle');
+		expect(mocks.getSourceConfig).toHaveBeenCalledTimes(1);
 	});
 
 	it('S1: EWS and M365 save with their own payloads and keep Saved per source', async () => {
@@ -1010,6 +1044,86 @@ describe('T54 M365 disconnect and recheck', () => {
 		expect(admin.forms.m365.clientSecret).toBe('');
 	});
 
+	async function failedDisconnect() {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		mocks.deleteSource.mockRejectedValueOnce(statusError(503));
+		await admin.disconnectM365();
+		return { admin, mocks };
+	}
+
+	it('keeps edits made while a disconnect recheck waits for a 404', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const recheck = admin.recheckM365();
+		admin.forms.m365.clientId = 'next-client';
+		pending.resolve(null);
+		await recheck;
+
+		expect(admin.forms.m365.clientId).toBe('next-client');
+		expect(admin.disconnect).toMatchObject({ phase: 'failed', errorKey: 'disconnect.recheck_failed' });
+		expect(admin.disconnectBusy).toBe(false);
+		await admin.recheckM365();
+		expect(admin.disconnect.phase).toBe('still_connected');
+	});
+
+	it('ignores an older recheck even if a newer M365 read confirms the same draft', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const recheck = admin.recheckM365();
+		admin.switchSource('imap');
+		admin.switchSource('m365');
+		await flush();
+		expect(admin.sourceRead.phase).toBe('loaded');
+
+		pending.resolve({ ...sourceConfigs.m365, tenant_id: 'older-tenant' });
+		await recheck;
+		expect(admin.forms.m365.tenantId).toBe('tenant-id');
+		expect(admin.disconnect.phase).toBe('failed');
+	});
+
+	it('retires a pending M365 tab read when a newer recheck confirms the connection', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const load = admin.loadSource();
+		await admin.recheckM365();
+		pending.resolve({ ...sourceConfigs.m365, tenant_id: 'older-tenant' });
+		await load;
+
+		expect(admin.forms.m365.tenantId).toBe('tenant-id');
+		expect(admin.disconnect.phase).toBe('still_connected');
+		expect(admin.sourceRead.phase).not.toBe('loading');
+	});
+
+	it('cannot confirm a disconnect from a recheck overlapping a save of the same draft', async () => {
+		const { admin, mocks } = await failedDisconnect();
+		admin.forms.m365.clientSecret = 'fixture';
+		const pending = deferred<unknown>();
+		const saving = deferred<void>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		mocks.saveM365.mockReturnValueOnce(saving.promise);
+		const recheck = admin.recheckM365();
+		const save = admin.saveSource();
+		pending.resolve(null);
+		await recheck;
+		expect(admin.disconnect.phase).toBe('failed');
+		expect(admin.forms.m365.tenantId).toBe('tenant-id');
+		expect(admin.saveReceipt.phase).toBe('saving');
+
+		mocks.getSourceConfig.mockClear();
+		await admin.recheckM365();
+		expect(mocks.getSourceConfig).not.toHaveBeenCalled();
+		saving.resolve();
+		await save;
+		await flush();
+		expect(admin.saveReceipt.phase).toBe('saved');
+		expect(admin.m365Connected).toBe(true);
+	});
+
 	it('D1: retry DELETE clears only after the 2xx arrives', async () => {
 		const { admin, mocks } = connected();
 		mocks.deleteSource.mockRejectedValueOnce(new TypeError('network down'));
@@ -1027,6 +1141,28 @@ describe('T54 M365 disconnect and recheck', () => {
 		expect(admin.disconnect.phase).toBe('disconnected');
 		expect(admin.m365Connected).toBe(false);
 		expect(admin.forms.m365.tenantId).toBe('');
+	});
+
+	it('D2: a late M365 cloud recheck preserves credentials entered after switching to IMAP', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		mocks.deleteSource.mockRejectedValueOnce(statusError(503));
+		await admin.disconnectM365();
+		const pending = deferred<unknown>();
+		mocks.getSourceConfig.mockReturnValueOnce(pending.promise);
+		const recheck = admin.recheckM365();
+		admin.switchSource('imap');
+		await flush();
+		addTargets(admin, 1);
+		mocks.onCredentialsCleared.mockClear();
+
+		pending.resolve({ ...sourceConfigs.m365, cloud: 'china' });
+		await recheck;
+		expect(admin.forms.m365.cloud).toBe('china');
+		expect(admin.sourceKey).toBe('imap');
+		expect(mocks.onCredentialsCleared).not.toHaveBeenCalled();
+		expect(admin.canStart).toBe(true);
 	});
 
 	it('D2: a disconnect settled while on another tab stays in the M365 slot and never touches that tab', async () => {
@@ -1231,6 +1367,41 @@ describe('T54 start command state machine', () => {
 		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ status: 200, ids: ['11'] },
+		{ status: 202, ids: ['11'] },
+		{ status: 201, ids: ['11', '12'] },
+	])('St3: keeps one target unconfirmed for HTTP $status with ids $ids', async ({ status, ids }) => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 1);
+		mocks.startMigration.mockResolvedValueOnce(response({ status: 'pending', ids }, status));
+		await admin.startMigration();
+		expect(admin.start).toMatchObject({ phase: 'unconfirmed', errorKey: 'start.receipt_invalid' });
+		expect(admin.lastAccepted).toBeNull();
+		expect(admin.targets).toHaveLength(1);
+		expect(admin.canStart).toBe(false);
+		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
+	});
+
+	it('St3: a task check started before a retry cannot reconcile that retry', async () => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 1);
+		mocks.startMigration.mockRejectedValue(statusError(503));
+		await admin.startMigration();
+		const pending = deferred<Response>();
+		mocks.readJobs.mockReturnValueOnce(pending.promise);
+		const firstCheck = admin.checkTasks();
+		admin.setRetryArmed(true);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledTimes(2);
+		pending.resolve(response([job(77)]));
+		await firstCheck;
+		expect(admin.start).toMatchObject({ phase: 'unconfirmed', checked: false, checkFailed: false, foundIds: [] });
+		mocks.readJobs.mockResolvedValueOnce(response([job(78)]));
+		await admin.checkTasks();
+		expect(admin.start).toMatchObject({ checked: true, foundIds: ['78'] });
+	});
+
 	it('St3: Check tasks reports a failed read without sending a POST, and an explicit confirmation still gates retry', async () => {
 		const { admin, mocks } = makeHarness();
 		addTargets(admin, 1);
@@ -1285,6 +1456,54 @@ describe('T54 start command state machine', () => {
 		expect(mocks.onAcceptedAll).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		{ kind: 'returned', gate: 'partial' },
+		{ kind: 'thrown', gate: 'partial' },
+		{ kind: 'thrown', gate: 'unconfirmed' },
+	])('requires fresh confirmation after a $kind rejection of a $gate retry', async ({ kind, gate }) => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 2);
+		mocks.startMigration.mockResolvedValueOnce(response({ status: 'pending', ids: ['11'] }, gate === 'partial' ? 201 : 202));
+		await admin.startMigration();
+		expect(admin.retryGate).toBe(gate);
+		admin.setRetryArmed(true);
+		if (kind === 'returned') mocks.startMigration.mockResolvedValueOnce(response({}, 409));
+		else mocks.startMigration.mockRejectedValueOnce(statusError(409));
+		await admin.startMigration();
+
+		expect(admin.start.phase).toBe('rejected');
+		expect(admin.lastAccepted).toEqual(gate === 'partial' ? { ids: ['11'], expected: 2, partial: true } : null);
+		expect(admin.retryGate).toBe(gate);
+		expect(admin.retryArmed).toBe(false);
+		expect(admin.canStart).toBe(false);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ status: 202, ids: ['11', '12'] },
+		{ status: 201, ids: ['11', '11'] },
+		{ status: 201, ids: ['11'] },
+	])('blocks replay after a target edit and late HTTP $status with ids $ids', async ({ status, ids }) => {
+		const { admin, mocks } = makeHarness();
+		addTargets(admin, 2);
+		const pending = deferred<Response>();
+		mocks.startMigration.mockReturnValueOnce(pending.promise);
+		const run = admin.startMigration();
+		admin.removeTarget(1);
+		pending.resolve(response({ status: 'pending', ids }, status));
+		await run;
+
+		expect(admin.start).toMatchObject({ phase: 'unconfirmed', expected: 2 });
+		expect(admin.lastAccepted).toBeNull();
+		expect(admin.targets).toHaveLength(1);
+		expect(admin.retryGate).toBe('unconfirmed');
+		expect(admin.canStart).toBe(false);
+		expect(mocks.readJobs).toHaveBeenCalledOnce();
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledOnce();
+	});
+
 	it('St5: editing the target list while Start waits discards the late 201 receipt and keeps the new list', async () => {
 		const { admin, mocks } = makeHarness();
 		addTargets(admin, 2);
@@ -1325,6 +1544,27 @@ describe('T54 start command state machine', () => {
 		expect(admin.targets).toHaveLength(2);
 		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
 		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
+	});
+
+	it('St5: a tenant-only M365 reload retires a pending Start receipt without clearing targets', async () => {
+		const { admin, mocks } = makeHarness();
+		admin.switchSource('m365');
+		await flush();
+		admin.addTarget({ sourceEmail: 'source@test', targetEmail: 'target@test' });
+		const pending = deferred<Response>();
+		mocks.startMigration.mockReturnValueOnce(pending.promise);
+		const run = admin.startMigration();
+		mocks.getSourceConfig.mockResolvedValueOnce({ ...sourceConfigs.m365, tenant_id: 'next-tenant' });
+		await admin.loadSource();
+		expect(admin.forms.m365.tenantId).toBe('next-tenant');
+
+		pending.resolve(response({ status: 'pending', ids: ['11'] }, 201));
+		await run;
+		expect(admin.start.phase).toBe('idle');
+		expect(admin.lastAccepted).toBeNull();
+		expect(admin.targets).toHaveLength(1);
+		expect(mocks.onAcceptedAll).not.toHaveBeenCalled();
+		expect(mocks.readJobs).toHaveBeenCalledOnce();
 	});
 
 	it('St5: changing source settings while Start waits discards a late rejection and does not bind its receipt to the new draft', async () => {

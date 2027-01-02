@@ -126,9 +126,16 @@ enum Pending {
 #[derive(Debug)]
 pub struct Connection(Arc<u64>);
 
+/// Identifies the connection that produced a frame without keeping it open.
+pub struct ConnectionId(Weak<u64>);
+
 impl Connection {
     pub fn deadline_secs(&self) -> u64 {
         *self.0
+    }
+
+    pub fn id(&self) -> ConnectionId {
+        ConnectionId(Arc::downgrade(&self.0))
     }
 }
 
@@ -217,6 +224,17 @@ impl StreamingSubscription {
         Ok(())
     }
 
+    /// Recheck a nonterminal frame after an asynchronous host check. The
+    /// original deadline already includes the subscription expiry. Inspect
+    /// the identity without polling or advancing a replacement's cursor.
+    pub fn can_deliver(&self, id: &ConnectionId, now_secs: u64) -> bool {
+        self.connection.ptr_eq(&id.0)
+            && id
+                .0
+                .upgrade()
+                .is_some_and(|end| self.now_secs.max(now_secs) < *end)
+    }
+
     /// The expected watermark is the host's last delivered cursor, never a
     /// client-selected offset. Opening a connection does not renew the lease.
     pub fn open(
@@ -269,27 +287,50 @@ impl StreamingSubscription {
         now_secs: u64,
         event: Event<Change<'_>>,
     ) -> Result<(), Error> {
+        self.enqueue_batch(mailbox_id, now_secs, &[event])
+    }
+
+    /// Validate and encode the whole journal interval before publishing any
+    /// change. A rejected suffix cannot replace existing events with a resync.
+    pub fn enqueue_batch(
+        &mut self,
+        mailbox_id: i64,
+        now_secs: u64,
+        events: &[Event<Change<'_>>],
+    ) -> Result<(), Error> {
         self.active(mailbox_id, now_secs)?;
-        let watermark = event.watermark;
-        let tail = self
+        if events.len() > MAX_QUEUE_CAPACITY {
+            return Err(Error::InvalidCapacity);
+        }
+        let mut tail = self
             .pending
             .back()
             .map_or(self.cursor.watermark(), |e| e.watermark);
-        if watermark <= tail {
-            return Err(Error::InvalidWatermark);
+        let mut staged = Vec::with_capacity(events.len());
+        for event in events {
+            if event.watermark <= tail {
+                return Err(Error::InvalidWatermark);
+            }
+            tail = event.watermark;
+            staged.push(Event {
+                watermark: tail,
+                payload: Pending::Change(encode_change(event)?),
+            });
         }
-        let xml = encode_change(event)?;
-        let payload = if self.pending.len() == self.capacity
+        if self.pending.len() + staged.len() > self.capacity
             || matches!(
                 self.pending.front().map(|e| &e.payload),
                 Some(Pending::Missed)
-            ) {
+            )
+        {
             self.pending.clear();
-            Pending::Missed
+            self.pending.push_back(Event {
+                watermark: tail,
+                payload: Pending::Missed,
+            });
         } else {
-            Pending::Change(xml)
-        };
-        self.pending.push_back(Event { watermark, payload });
+            self.pending.extend(staged);
+        }
         Ok(())
     }
 
@@ -416,7 +457,7 @@ fn append_item(xml: &mut String, item: Item<'_>, prefix: &str) -> Result<(), Err
     Ok(())
 }
 
-fn encode_change(event: Event<Change<'_>>) -> Result<String, Error> {
+fn encode_change(event: &Event<Change<'_>>) -> Result<String, Error> {
     let Change {
         kind,
         item,
@@ -826,6 +867,34 @@ mod tests {
     }
 
     #[test]
+    fn delivery_recheck_requires_the_original_live_connection_without_pinning_it(
+    ) -> Result<(), Error> {
+        let mut sub = StreamingSubscription::new(OWNER, ID, 4, 0, 120, 1)?;
+        let first = sub.open(OWNER, request(1), 4, 0)?;
+        let id = first.id();
+        let mut other = subscription(1)?;
+        let foreign = other.open(OWNER, request(1), 4, 0)?;
+        assert_eq!(foreign.deadline_secs(), first.deadline_secs());
+        assert!(!sub.can_deliver(&foreign.id(), 59));
+        sub.enqueue(OWNER, 59, change(5))?;
+        assert_eq!(sub.poll(OWNER, &first, 4, 59)?.unwrap().watermark, 5);
+        assert!(sub.can_deliver(&id, 59));
+        assert!(!sub.can_deliver(&id, 60));
+
+        let replacement = sub.open(OWNER, request(1), 5, 60)?;
+        let current = replacement.id();
+        assert!(!sub.can_deliver(&id, 59));
+        assert!(sub.can_deliver(&current, 60));
+        drop(replacement);
+        assert!(!sub.can_deliver(&current, 60));
+        let retry = sub.open(OWNER, request(1), 5, 60)?;
+        assert!(sub.can_deliver(&retry.id(), 60));
+        sub.revoke(OWNER)?;
+        assert!(!sub.can_deliver(&retry.id(), 60));
+        Ok(())
+    }
+
+    #[test]
     fn timeout_closes_once_without_consuming_pending_data() -> Result<(), Error> {
         let mut sub = subscription(2)?;
         for minutes in [0, 31, u16::MAX] {
@@ -908,6 +977,42 @@ mod tests {
         assert!(!data.xml.contains("StatusEvent"));
         assert_eq!(sub.poll(OWNER, &live, 9, 89)?, None);
         assert_eq!(sub.poll(OWNER, &live, 9, 90)?.unwrap().watermark, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn journal_batch_is_atomic_even_when_a_prefix_would_overflow() -> Result<(), Error> {
+        let mut sub = subscription(2)?;
+        let connection = sub.open(OWNER, request(1), 4, 0)?;
+        sub.enqueue(OWNER, 1, change(5))?;
+        let mut invalid = change(8);
+        invalid.payload.timestamp = "bad";
+        assert_eq!(
+            sub.enqueue_batch(OWNER, 1, &[change(6), change(7), invalid]),
+            Err(Error::InvalidChange)
+        );
+        assert_eq!(
+            sub.enqueue_batch(OWNER, 1, &[change(6), change(6)]),
+            Err(Error::InvalidWatermark)
+        );
+        let oversized: Vec<_> = (6..).map(change).take(MAX_QUEUE_CAPACITY + 1).collect();
+        assert_eq!(
+            sub.enqueue_batch(OWNER, 1, &oversized),
+            Err(Error::InvalidCapacity)
+        );
+        let first = sub.poll(OWNER, &connection, 4, 1)?.unwrap();
+        assert_eq!((first.kind, first.watermark), (FrameKind::Events, 5));
+        assert!(!first.more_events);
+        sub.enqueue_batch(OWNER, 2, &[change(6), change(7)])?;
+        let both = sub.poll(OWNER, &connection, 5, 2)?.unwrap();
+        assert_eq!(both.xml.matches("<t:NewMailEvent>").count(), 2);
+        assert_eq!(both.watermark, 7);
+        sub.enqueue_batch(OWNER, 3, &[change(8), change(9), change(10)])?;
+        let missed = sub.poll(OWNER, &connection, 7, 3)?.unwrap();
+        assert_eq!(
+            (missed.kind, missed.watermark),
+            (FrameKind::Status(StatusEvent::Missed), 10)
+        );
         Ok(())
     }
 

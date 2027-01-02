@@ -99,6 +99,143 @@ fn cell_edit_splits_the_row_and_repeats_only_the_visual_header_after_reopen() ->
 }
 
 #[test]
+fn kept_merged_row_uses_its_page_top_height_below_repeated_headers() -> TestResult {
+    let fonts = FontMetricsTable::synthetic();
+    let config = LayoutConfig::default();
+    let page = section();
+    // The 840-twip body has 525 left after the header and A. The next
+    // row needs its 250-twip gap here, but loses it on a fresh page.
+    for (text, minimum, height, repeat) in [
+        ("B\nC", 0, 420, true),
+        ("B\nC\nD", 0, 630, true),
+        ("B\nC", 630, 630, true),
+        ("B\nC", 631, 631, false),
+    ] {
+        let lines = text.replace('\n', "</w:t><w:br/><w:t>");
+        let grid = table(&format!(
+            "<w:tr><w:trPr><w:tblHeader/></w:trPr>
+               <w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc></w:tr>
+             <w:tr><w:tc><w:tcPr><w:vMerge w:val='restart'/></w:tcPr>
+               <w:p><w:pPr><w:spacing w:lineRule='exact' w:line='105' w:after='250'/></w:pPr>
+                 <w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>{lines}</w:t></w:r></w:p></w:tc></w:tr>
+             <w:tr><w:trPr><w:cantSplit/><w:trHeight w:val='{minimum}'/></w:trPr>
+               <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>"
+        ));
+        let input = support::package_with_body(&format!(
+            "{grid}<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p>
+             <w:p><w:r><w:t>End</w:t></w:r></w:p><w:sectPr/>"
+        ));
+        let mut doc = FlowDocument::open(&input)?;
+        doc.set_text(1, 0, "Next")?;
+        let layout = doc.layout(&page, &fonts, &config)?;
+        let [first, second, last] = layout.pages.as_slice() else {
+            panic!("expected the table on two pages followed by the kept paragraphs");
+        };
+        let [Fragment::Row(head), Fragment::Row(start)] = first.fragments.as_slice() else {
+            panic!("kept row started on the previous page");
+        };
+        assert_eq!(start.cells[0].lines[0].text, "A");
+        let kept = match second.fragments.as_slice() {
+            [Fragment::Row(copy), Fragment::Row(row)] if repeat => {
+                assert!(copy.repeated);
+                assert_eq!(copy.cells, head.cells);
+                row
+            }
+            [Fragment::Row(row)] if !repeat => row,
+            _ => panic!("expected the header only when the complete row fits below it"),
+        };
+        assert_eq!(kept.row, 2);
+        assert!(!kept.continued && !kept.continues);
+        let lines = &kept.cells[0].lines;
+        assert_eq!(lines[0].rect.y_twips, kept.rect.y_twips);
+        assert!(lines.iter().map(|l| l.text.as_str()).eq(text.lines()));
+        assert_eq!(kept.rect.height_twips, height);
+        let [Fragment::Text { line: title, .. }, Fragment::Text { line: end, .. }] =
+            last.fragments.as_slice()
+        else {
+            panic!("expected the heading to stay with the next paragraph");
+        };
+        assert_eq!((title.text.as_str(), end.text.as_str()), ("Next", "End"));
+        let reopened = FlowDocument::open(&doc.save()?)?;
+        assert_eq!(reopened.xml().matches("Item").count(), 1);
+        assert_eq!(reopened.layout(&page, &fonts, &config)?, layout);
+    }
+    Ok(())
+}
+
+#[test]
+fn original_header_does_not_take_an_extra_page_before_a_kept_merge() -> TestResult {
+    let grid = table(
+        "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:vMerge w:val='restart'/></w:tcPr>
+           <w:p><w:pPr><w:spacing w:after='100'/></w:pPr><w:r><w:t>A</w:t></w:r></w:p>
+           <w:p><w:r><w:t>B</w:t><w:br/><w:t>C</w:t><w:br/><w:t>D</w:t></w:r></w:p></w:tc></w:tr>
+         <w:tr><w:trPr><w:cantSplit/></w:trPr>
+           <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>",
+    );
+    let input = support::package_with_body(&format!(
+        "<w:p><w:r><w:t>Draft</w:t></w:r></w:p>{grid}<w:sectPr/>"
+    ));
+    let mut doc = FlowDocument::open(&input)?;
+    doc.set_text(0, 0, "Intro")?;
+    let fonts = FontMetricsTable::synthetic();
+    let config = LayoutConfig::default();
+    let page = section();
+    // A plus B/C/D needs 940 twips including the gap. Only the repeated
+    // header and the gap-free row fit together in the 840-twip body.
+    let layout = doc.layout(&page, &fonts, &config)?;
+    let [first, second] = layout.pages.as_slice() else {
+        panic!("expected two pages without a header-only page");
+    };
+    let [Fragment::Text { line, .. }, Fragment::Row(head)] = first.fragments.as_slice() else {
+        panic!("expected the original header below the introduction");
+    };
+    assert_eq!(line.text, "Intro");
+    assert_eq!(head.cells[0].lines[0].text, "A");
+    assert!(!head.repeated);
+    let [Fragment::Row(copy), Fragment::Row(row)] = second.fragments.as_slice() else {
+        panic!("expected the repeated header and intact row");
+    };
+    assert!(copy.repeated);
+    assert_eq!(copy.cells[0].lines[0].text, "A");
+    assert!(!row.continued && !row.continues);
+    assert_eq!(row.rect.height_twips, 630);
+    let lines = &row.cells[0].lines;
+    assert!(lines.iter().map(|l| l.text.as_str()).eq(["B", "C", "D"]));
+    let reopened = FlowDocument::open(&doc.save()?)?;
+    assert_eq!(reopened.xml().matches("<w:tblHeader/>").count(), 1);
+    assert_eq!(reopened.layout(&page, &fonts, &config)?, layout);
+
+    // At 940 twips the whole table can move intact, retaining the gap.
+    let roomy = page.clone().with_header_footer_heights(370, 370);
+    let intact = reopened.layout(&roomy, &fonts, &config)?;
+    assert_eq!(intact.pages.len(), 2);
+    let [Fragment::Row(head), Fragment::Row(whole)] = intact.pages[1].fragments.as_slice() else {
+        panic!("expected the original header and kept row together");
+    };
+    assert!(!head.repeated);
+    assert_eq!(whole.rect.height_twips, 730);
+    let first_y = whole.rect.y_twips + 100;
+    assert_eq!(whole.cells[0].lines[0].rect.y_twips, first_y);
+
+    // With only 520 twips even the gap-free row is oversized. Each page
+    // of the table can still fit its header and one source line.
+    let compact = page.with_header_footer_heights(580, 580);
+    let split = reopened.layout(&compact, &fonts, &config)?;
+    assert_eq!(split.pages.len(), 4);
+    for (index, text) in ["B", "C", "D"].into_iter().enumerate() {
+        let fragments = &split.pages[index + 1].fragments;
+        let [Fragment::Row(header), Fragment::Row(part)] = fragments.as_slice() else {
+            panic!("expected a header and one row fragment");
+        };
+        assert_eq!(header.repeated, index > 0);
+        assert_eq!((part.continued, part.continues), (index > 0, index < 2));
+        assert_eq!(part.cells[0].lines.len(), 1);
+        assert_eq!(part.cells[0].lines[0].text, text);
+    }
+    Ok(())
+}
+
+#[test]
 fn resolved_page_slots_and_table_fragments_follow_the_same_restarted_pages() -> TestResult {
     const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let paragraphs = (1..=9)

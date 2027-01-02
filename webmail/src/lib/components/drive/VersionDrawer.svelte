@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 	import type { VersionStatus } from '$lib/drive/versionSave.svelte';
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import type { DriveNode, DriveVersion, DriveBranch } from '$lib/drive/api';
 	import * as api from '$lib/drive/api';
 	import { contentUrl } from '$lib/drive/api';
@@ -79,10 +79,13 @@
 	// A save belongs to the version controls. Other failures describe only
 	// the action that failed, even when several editors are offered.
 	let notice = $state<VersionStatus & { action?: string }>();
+	// Opening an editor cannot settle a save or dismiss its conflict warning.
+	let launchError = $state<{ action: string; message: string }>();
 	const message = $derived(notice ? t(notice.message) : '');
 	$effect(() => {
 		void fileId;
 		notice = versionStatus;
+		launchError = undefined;
 	});
 
 	// Overlay focus and Escape belong to the shared trap. Wide drawers are non-modal.
@@ -110,17 +113,25 @@
 			hint && uid + '-' + hint,
 			node.lock && uid + '-presence',
 			notice && (notice.action ?? 'save') === action && uid + '-notice',
+			launchError?.action === action && uid + '-launch-error',
 		].filter(Boolean).join(' ');
 	}
 	let officeRequestSeq = 0;
+	let previousOfficeKey: string | undefined;
+	onDestroy(() => { officeRequestSeq++; });
 
 	$effect(() => {
 		const nodeId = fileId;
+		const key = JSON.stringify([spaceId, nodeId, open, canWrite]);
+		if (previousOfficeKey === key) return;
+		previousOfficeKey = key;
 		const reqId = ++officeRequestSeq;
-		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		officeChoices = [];
 		localOfficeChoices = [];
 		officeLoading = false;
+		launchError = undefined;
+		if (!open || !canWrite) return;
+		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		void api.officeChoices(nodeId, native ? 'electron' : 'web').then(async (result) => {
 			if (reqId !== officeRequestSeq || node?.id !== nodeId) return;
 			officeChoices = result.choices.filter((choice) => choice.available);
@@ -133,21 +144,20 @@
 			// Provider discovery is progressive enhancement: OFF/older servers keep
 			// the existing preview/download/version actions without a warning.
 		});
-		return () => { officeRequestSeq++; };
 	});
 
 	async function openOnline(choice: api.OfficeChoice): Promise<void> {
-		if (!node.headVersionId || officeLoading) return;
+		if (!open || !canWrite || !node.headVersionId || officeLoading) return;
 		officeLoading = true;
-		const request = officeRequestSeq;
+		const request = { seq: officeRequestSeq, baseVersionId: node.headVersionId };
 		try {
 			const launch = await api.officeLaunch(node.id, {
-				baseVersionId: node.headVersionId,
+				baseVersionId: request.baseVersionId,
 				providerId: choice.providerId,
 				deviceId: crypto.randomUUID(),
 				cohortKey: `file-${node.id}`,
 			});
-			if (request !== officeRequestSeq || !canWrite) return;
+			if (request.seq !== officeRequestSeq || request.baseVersionId !== node.headVersionId || !open || !canWrite) return;
 			const form = document.createElement('form');
 			form.method = 'POST';
 			form.action = launch.editorUrl;
@@ -162,28 +172,32 @@
 			document.body.append(form);
 			try {
 				form.submit();
-				notice = undefined;
+				launchError = undefined;
 			} finally {
 				form.remove();
 			}
 		} catch (e) {
-			if (request === officeRequestSeq) reject('online-' + choice.providerId, e);
+			if (request.seq === officeRequestSeq && request.baseVersionId === node.headVersionId) {
+				launchError = { action: 'online-' + choice.providerId, message: editorErrorKey(e) };
+			}
 		} finally {
-			if (request === officeRequestSeq) officeLoading = false;
+			if (request.seq === officeRequestSeq) officeLoading = false;
 		}
 	}
 
 	async function openLocal(appId: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'): Promise<void> {
-		if (officeLoading) return;
+		if (!open || !canWrite || officeLoading) return;
 		const request = officeRequestSeq;
 		officeLoading = true;
 		try {
 			const mirror = getNative().driveMirror;
 			if (spaceId <= 0 || !mirror) throw new Error();
 			await mirror.openOffice(spaceId, node.id, appId);
-			if (request === officeRequestSeq) notice = undefined;
+			if (request === officeRequestSeq) launchError = undefined;
 		} catch (e) {
-			if (request === officeRequestSeq) reject('local-' + appId, e, 'drive.office.open_failed');
+			if (request === officeRequestSeq) {
+				launchError = { action: 'local-' + appId, message: editorErrorKey(e, 'drive.office.open_failed') };
+			}
 		} finally {
 			if (request === officeRequestSeq) officeLoading = false;
 		}
@@ -213,10 +227,7 @@
 	// mergedFromVersionId, so that lineage isn't reachable from this read yet.
 	let branches = $state<DriveBranch[]>([]);
 	let branchesRequestSeq = 0;
-	$effect(() => {
-		if (loading) return;
-		const nodeId = fileId;
-		void versions;
+	function loadBranches(nodeId: number) {
 		const reqId = ++branchesRequestSeq;
 		branches = [];
 		api
@@ -229,8 +240,7 @@
 				if (reqId !== branchesRequestSeq || node?.id !== nodeId) return;
 				branches = [];
 			});
-		return () => { branchesRequestSeq++; };
-	});
+	}
 
 	interface Lane {
 		branchId: number | null;
@@ -262,6 +272,18 @@
 	let addingLabelFor = $state<number | null>(null);
 	let labelValue = $state('');
 	let labelBusy = $state(false);
+	let labelGeneration = 0;
+	let previousLabelKey: string | undefined;
+	$effect(() => {
+		const key = JSON.stringify([fileId, open, canWrite]);
+		if (previousLabelKey === key) return;
+		previousLabelKey = key;
+		labelGeneration++;
+		addingLabelFor = null;
+		labelValue = '';
+		labelBusy = false;
+	});
+	$effect(() => () => { labelGeneration++; });
 
 	// ── H0: normalized file history ──────────────────────────────────────────
 	// History is deliberately additive.  The existing version/branch actions
@@ -409,16 +431,16 @@
 			if (isHistoryNotFound(e)) {
 				historyStatus = 'not-found';
 				historyError = '';
-			} else {
+			} else if (isUnauthorizedError(e) || isAccessLostError(e)) {
 				historyStatus = 'error';
-				if (isUnauthorizedError(e) || isAccessLostError(e)) {
-					historyItems = [];
-					historyError = t(editorErrorKey(e));
-					if (isUnauthorizedError(e)) onSessionExpired?.();
-					else onAccessLost?.(e);
-				} else {
-					historyError = t(editorErrorKey(e, 'drive.history.loadFailed'));
-				}
+				historyItems = [];
+				historyError = t(editorErrorKey(e));
+				if (isUnauthorizedError(e)) onSessionExpired?.();
+				else onAccessLost?.(e);
+			} else {
+				const status = (e as { status?: number } | null)?.status;
+				if (reset || (status != null && status >= 400 && status < 500)) historyStatus = 'error';
+				historyError = t(editorErrorKey(e, 'drive.history.loadFailed'));
 			}
 		} finally {
 			if (requestId === historyRequestId) historyLoadingMore = false;
@@ -434,18 +456,16 @@
 		void loadHistory(false);
 	}
 
+	const readKey = $derived(open && !loading ? { spaceId, fileId, versions } : null);
+	let prevKey: typeof readKey | undefined;
 	$effect(() => {
-		void fileId;
-		historyTab = 'current';
-		compareTarget = null;
-	});
-
-	$effect(() => {
-		if (loading) return;
-		void versions;
+		if (prevKey === readKey) return;
+		prevKey = readKey;
+		if (!readKey) return;
+		loadBranches(readKey.fileId);
 		void loadHistory(true);
 		return () => {
-			// Invalidate an in-flight response when the drawer switches files.
+			branchesRequestSeq++;
 			historyRequestId += 1;
 		};
 	});
@@ -522,41 +542,60 @@
 	}
 
 	async function submitLabel(versionId: number): Promise<void> {
-		const target = node.id;
+		const generation = labelGeneration;
 		const label = labelValue.trim();
 		if (!label || labelBusy) return;
 		labelBusy = true;
 		try {
 			await api.setLabel(versionId, label);
-			if (target !== node.id) return;
+			if (generation !== labelGeneration) return;
 			if (addingLabelFor === versionId) await finishLabel();
+			if (generation !== labelGeneration) return;
 			notice = { action: 'label', message: 'drive.office.labelSaved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			if (target === node.id) reject('label-' + versionId, e);
+			if (generation === labelGeneration) reject('label-' + versionId, e);
 		} finally {
-			labelBusy = false;
+			if (generation === labelGeneration) labelBusy = false;
 		}
 	}
 
 	async function removeVersionLabel(versionId: number, label: string, trigger: HTMLButtonElement): Promise<void> {
-		const target = node.id;
+		if (labelBusy) return;
+		const generation = labelGeneration;
+		labelBusy = true;
 		try {
 			await api.removeLabel(versionId, label);
-			if (target !== node.id) return;
+			if (generation !== labelGeneration) return;
 			if (document.activeElement === trigger) {
 				trigger.closest('.vd__labels')?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
 			}
 			notice = { action: 'label', message: 'drive.office.labelRemoved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			if (target === node.id) reject('label-' + versionId, e);
+			if (generation === labelGeneration) reject('label-' + versionId, e);
+		} finally {
+			if (generation === labelGeneration) labelBusy = false;
 		}
 	}
 
 	// ── P4: compare (Task 13) ────────────────────────────────────────────────
 	let currentVersion = $derived(versions.find((v) => v.id === node.headVersionId));
-	let compareTarget = $state<DriveVersion | null>(null);
+	let compareTargetId = $state<number | null>(null);
+	const compareTarget = $derived(open && currentVersion && compareTargetId !== null && compareTargetId !== currentVersion.id
+		? versions.find((v) => v.id === compareTargetId) : undefined);
+	let previousHistoryKey: string | undefined;
+	$effect.pre(() => {
+		const key = JSON.stringify([spaceId, fileId, open]);
+		const invalidComparison = compareTargetId !== null && !compareTarget;
+		if (previousHistoryKey !== key) {
+			previousHistoryKey = key;
+			historyTab = 'current';
+			compareTargetId = null;
+		} else if (invalidComparison) {
+			compareTargetId = null;
+		}
+	});
 
 	// ── P4 Task 14: soft auto-checkout on edit-open + explicit check-out ────
 	// Opening this drawer for an office-edit file type (with write access) IS
@@ -571,7 +610,7 @@
 	// re-triggers itself → effect_update_depth_exceeded. This effect must
 	// depend only on node/canWrite, never on driveLocks' internals.
 	// Keep the checkout through listing and head refreshes of the same file.
-	const checkoutId = $derived(canWrite ? fileId : null);
+	const checkoutId = $derived(open && canWrite ? fileId : null);
 	let checkoutBusy = $state(false);
 	let lockRequestSeq = 0;
 	$effect(() => {
@@ -614,14 +653,23 @@
 	// this drawer, the FileList quick-toggle, or the SubscriptionsSheet all
 	// stay in sync — no more private per-component cache.
 	let watching = $derived(driveWatches.isWatched(node.id));
+	let watchRequestSeq = 0;
+	let previousWatchKey: string | undefined;
+	$effect(() => {
+		const key = JSON.stringify([spaceId, fileId, open]);
+		if (previousWatchKey === key) return;
+		previousWatchKey = key;
+		watchRequestSeq++;
+	});
 	$effect(() => {
 		void driveWatches.load();
 	});
 	async function toggleWatch() {
+		const request = ++watchRequestSeq;
 		try {
 			await driveWatches.toggle(node.id);
 		} catch (e) {
-			reject('watch', e);
+			if (request === watchRequestSeq) reject('watch', e);
 		}
 	}
 </script>
@@ -715,6 +763,9 @@
 			</Button>
 		</div>
 	{/if}
+	{#if launchError}
+		<div class="vd__error" id={uid + '-launch-error'} role="alert">{t(launchError.message)}</div>
+	{/if}
 	<div id={uid + '-notice'}>
 		<div role="status" aria-live="polite" aria-atomic="true">{!notice?.urgent && !notice?.saving ? message : ''}</div>
 		{#if notice?.urgent}
@@ -737,6 +788,16 @@
 		{/if}
 
 		{#if historyStatus === 'ready'}
+			{#snippet historyPagination()}
+				{#if historyHasMore}
+					<Button variant="ghost" size="sm" onclick={loadMoreHistory} disabled={historyLoadingMore}>
+						{historyLoadingMore ? t('drive.history.loadingMore') : t('drive.history.loadMore')}
+					</Button>
+				{/if}
+				{#if historyError}
+					<p class="vd__history-error" role="alert">{historyError}</p>
+				{/if}
+			{/snippet}
 			<Tabs
 				items={historyTabs}
 				active={historyTab}
@@ -810,14 +871,7 @@
 						</ol>
 					{/if}
 
-					{#if historyHasMore}
-						<Button variant="ghost" size="sm" onclick={loadMoreHistory} disabled={historyLoadingMore}>
-							{historyLoadingMore ? t('drive.history.loadingMore') : t('drive.history.loadMore')}
-						</Button>
-					{/if}
-					{#if historyError}
-						<p class="vd__history-error" role="alert">{historyError}</p>
-					{/if}
+					{@render historyPagination()}
 				</section>
 			{:else}
 				<section class="vd__details" aria-label={t('drive.history.details.label')}>
@@ -858,6 +912,7 @@
 							{/each}
 						</ul>
 					{/if}
+					{@render historyPagination()}
 				</section>
 			{/if}
 		{:else if historyStatus === 'error'}
@@ -922,6 +977,7 @@
 												<button
 													type="button"
 													class="vd__label-remove"
+													aria-disabled={labelBusy}
 													aria-label={t('drive.label.remove', { label })}
 													aria-describedby={description('label-' + version.id)}
 													onclick={(event) => removeVersionLabel(version.id, label, event.currentTarget)}
@@ -992,7 +1048,7 @@
 									<ExportRequestButton versionId={version.id} action="print" {classification} />
 								{/if}
 								{#if !isCurrent && currentVersion}
-									<Button variant="ghost" size="sm" onclick={() => (compareTarget = version)}>
+									<Button variant="ghost" size="sm" onclick={() => (compareTargetId = version.id)}>
 										{t('drive.compare.action')}
 									</Button>
 								{/if}
@@ -1012,9 +1068,9 @@
 </Drawer>
 
 {#if compareTarget && currentVersion}
-	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTarget = null)} wide>
+	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTargetId = null)} wide>
 		<svelte:boundary>
-			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} {onSessionExpired} />
+			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} {classification} {onSessionExpired} />
 			{#snippet failed(error, reset)}
 				<ErrorFallback
 					{error}

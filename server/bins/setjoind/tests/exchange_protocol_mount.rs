@@ -6,6 +6,7 @@ mod exchange_auth;
 mod exchange_nspi;
 mod exchange_tls;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use exchange_nspi::PATH as NSPI;
 use hyper::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, WWW_AUTHENTICATE};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
@@ -18,7 +19,8 @@ use setjoin_contracts::ids::{ActorId, Generation, MailboxId, SpaceId};
 use setjoin_http_adapters::drive_git_handler::{RepositoryAccess, LFS_MEDIA_TYPE};
 use setjoin_http_adapters::eas_handler::MailboxCommand;
 use setjoin_http_adapters::exchange_protocol_router::{
-    EasSession, Endpoint, ExchangeAuth, GitRepository, ProtocolHost, ProtocolSurfaceFlags,
+    EasSession, Endpoint, ExchangeAuth, ExchangeProtocolRouter, GitRepository, ProtocolHost,
+    ProtocolSurfaceFlags,
 };
 use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_http_adapters::mapi_dispatch as mapi;
@@ -31,7 +33,7 @@ use setjoin_http_wire::mapi_http::RequestType::{Connect, Disconnect, Execute};
 use setjoin_http_wire::oab_binpatch::Scope;
 use setjoin_http_wire::oab_manifest_verifier::CachedBook;
 use setjoin_http_wire::{ews_soap, mapi_http, mapi_nspi, mapi_rop, response, wbxml};
-use setjoin_identity::exchange_auth_profile::ExchangeProtocol;
+use setjoin_identity::exchange_auth_profile::{AuthMechanism, ExchangeProtocol};
 use setjoin_mailboxes::oab_v4::{generate_revision, AddressList, Download, GeneratedRevision};
 use setjoind::{
     parse_exchange_protocols, Config, ExchangeDenial, ExchangeHostProvider, ExchangeSession,
@@ -39,7 +41,7 @@ use setjoind::{
 };
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -263,8 +265,7 @@ async fn plaintext_cannot_enable_exchange_even_with_a_forwarded_scheme() {
 fn challenge(path: &str) -> &'static str {
     match path {
         REFS | LFS => "Basic realm=\"setjoin-drive-git\"",
-        EAS => "Basic realm=\"mailserver\"",
-        _ => "Negotiate, Bearer realm=\"mailserver\"",
+        _ => "Bearer realm=\"mailserver\"",
     }
 }
 
@@ -280,6 +281,7 @@ async fn no_credentials_invalid_credentials_and_cookies_always_challenge() {
             request().bearer_auth(token()),
             request().basic_auth("a@example.org", Some(token())),
             request().header(AUTHORIZATION, format!("Negotiate {}", token())),
+            request().header(AUTHORIZATION, format!("NTLM {}", token())),
             server.request(Method::DELETE, path),
         ] {
             denied(path, req, 401).await;
@@ -615,6 +617,9 @@ struct Provider {
     principal: MailboxPrincipal,
     session: Arc<Mutex<mapi::Session<'static>>>,
     generation: AtomicU64,
+    legacy: Option<(&'static str, AuthMechanism)>,
+    revoked: AtomicBool,
+    evictions: Arc<AtomicU64>,
     override_keys: Option<(AuthorityKey, AuthorityKey)>,
 }
 
@@ -624,6 +629,9 @@ impl Provider {
         Self {
             token: token(),
             generation: AtomicU64::new(principal.generation().0),
+            legacy: None,
+            revoked: AtomicBool::new(false),
+            evictions: Arc::default(),
             session: Arc::new(Mutex::new(session)),
             principal,
             override_keys: None,
@@ -643,6 +651,12 @@ impl Provider {
 }
 
 impl ExchangeHostProvider for Provider {
+    fn legacy_auth(&self, path: &str, ctx: &RequestContext) -> Option<AuthMechanism> {
+        assert_eq!(ctx.identity.proto, "https");
+        let (route, mechanism) = self.legacy?;
+        (path == route).then_some(mechanism)
+    }
+
     fn authenticate<'a>(
         &'a self,
         endpoint: Endpoint<'a>,
@@ -652,9 +666,34 @@ impl ExchangeHostProvider for Provider {
         Box::pin(async move {
             assert!(!headers.contains_key(COOKIE));
             let generation = self.generation.load(Ordering::SeqCst);
-            if generation == 0 || headers[AUTHORIZATION] != format!("Bearer {}", self.token) {
+            if generation == 0 {
                 return Err(ExchangeDenial::Unauthorized);
             }
+            let mechanism = if headers[AUTHORIZATION] == format!("Bearer {}", self.token) {
+                AuthMechanism::OAuth2Bearer
+            } else if let Some((route, mechanism)) = self.legacy {
+                let expected = match mechanism {
+                    AuthMechanism::BasicOverTls => {
+                        format!(
+                            "Basic {}",
+                            STANDARD.encode(format!("a@example.org:{}", self.token))
+                        )
+                    }
+                    // The fixture recognizes one opaque ticket, without a live domain.
+                    AuthMechanism::NegotiateNtlm => format!("NTLM {}", self.token),
+                    AuthMechanism::OAuth2Bearer => unreachable!(),
+                };
+                if ExchangeProtocolRouter::recognize(route) != Some(endpoint)
+                    || headers[AUTHORIZATION] != expected
+                {
+                    // A backend-wide hint cannot override the raw path checked
+                    // by legacy_auth, even for the two MAPI endpoints.
+                    return Err(ExchangeDenial::UnauthorizedWithLegacyAuth(mechanism));
+                }
+                mechanism
+            } else {
+                return Err(ExchangeDenial::Unauthorized);
+            };
             let scope = match endpoint {
                 Endpoint::InfoRefs(_) | Endpoint::LfsBatch(_) => {
                     ResourceScope::Drive(SpaceId::new(3).unwrap())
@@ -679,6 +718,9 @@ impl ExchangeHostProvider for Provider {
                     session: self.session.clone(),
                     key: authenticated,
                     current,
+                    mechanism,
+                    revoked: self.revoked.load(Ordering::SeqCst),
+                    evictions: self.evictions.clone(),
                     device: DeviceState::default(),
                     book: OabHandler::new(true, book()),
                 }),
@@ -735,18 +777,35 @@ struct Host {
     session: Arc<Mutex<mapi::Session<'static>>>,
     key: AuthorityKey,
     current: AuthorityKey,
+    mechanism: AuthMechanism,
+    revoked: bool,
+    evictions: Arc<AtomicU64>,
     device: DeviceState,
     book: OabHandler<'static>,
 }
 
 impl ProtocolHost for Host {
     fn exchange_auth(&mut self, protocol: ExchangeProtocol) -> Option<ExchangeAuth<'_>> {
-        Some(exchange_auth::bearer(
-            protocol,
-            1,
-            self.current,
-            "tcp-session",
-        ))
+        let mut auth = exchange_auth::bearer(protocol, 1, self.current, "tcp-session");
+        auth.session.as_mut()?.mechanism = self.mechanism;
+        match self.mechanism {
+            AuthMechanism::OAuth2Bearer => {}
+            AuthMechanism::BasicOverTls => {
+                auth.profile.allow_legacy_basic = true;
+                auth.profile.basic_over_tls = Some(Default::default());
+            }
+            AuthMechanism::NegotiateNtlm => {
+                auth.profile.negotiate_ntlm = Some(Default::default());
+            }
+        }
+        if self.revoked {
+            auth.live.as_mut()?.0.session_revoked_at = Some(101);
+            let evictions = self.evictions.clone();
+            auth.evict = Box::new(move || {
+                evictions.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        Some(auth)
     }
 
     fn mailbox(&self) -> Option<&MailboxPrincipal> {
@@ -945,6 +1004,10 @@ fn mapi_request(req: RequestBuilder, kind: mapi_http::RequestType) -> RequestBui
 }
 
 async fn denied(path: &str, req: RequestBuilder, status: u16) {
+    check_denial(path, req, status, (status == 401).then(|| challenge(path))).await;
+}
+
+async fn check_denial(path: &str, req: RequestBuilder, status: u16, expected: Option<&str>) {
     let reply = req
         .header("x-request-id", "exchange-denied")
         .send()
@@ -956,15 +1019,102 @@ async fn denied(path: &str, req: RequestBuilder, status: u16) {
     assert!(!reply.headers().contains_key(ALLOW));
     assert!(!reply.headers().contains_key(CONTENT_TYPE));
     assert!(!reply.headers().contains_key(hyper::header::ETAG));
-    if status == 401 {
-        assert_eq!(reply.headers()[WWW_AUTHENTICATE], challenge(path));
-    } else {
-        assert!(!reply.headers().contains_key(WWW_AUTHENTICATE));
+    let challenges = reply
+        .headers()
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(challenges, expected.as_slice(), "{path}");
+    for name in ["x-soap-enabled", "x-oauth-enabled"] {
+        assert_eq!(
+            reply.headers().get(name).map(|value| value.as_bytes()),
+            (status == 401 && matches!(path, POX | SOAP | JSON | JSON_PATH))
+                .then_some(b"True".as_slice()),
+            "{path}"
+        );
     }
     if matches!(path, MAPI | NSPI) {
         assert_eq!(reply.headers()["x-responsecode"], "1");
     }
     assert!(reply.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_challenges_follow_the_exact_verified_route_through_session_revocation() {
+    use AuthMechanism::{BasicOverTls, NegotiateNtlm};
+    const BOTH: &str = r#"Basic realm="mailserver", Bearer realm="mailserver""#;
+    let principal = mailbox_principal().await;
+    for (path, mechanism, expected) in [
+        (POX, BasicOverTls, BOTH),
+        (SOAP, BasicOverTls, BOTH),
+        (JSON, BasicOverTls, BOTH),
+        (JSON_PATH, BasicOverTls, BOTH),
+        (EWS, BasicOverTls, BOTH),
+        (EAS, BasicOverTls, r#"Basic realm="mailserver""#),
+        (MAPI, NegotiateNtlm, "NTLM"),
+        (NSPI, NegotiateNtlm, "NTLM"),
+        (OAB, NegotiateNtlm, "NTLM"),
+    ] {
+        let mut fixture = Provider::new(principal.clone());
+        fixture.legacy = Some((path.split('?').next().unwrap(), mechanism));
+        let (provider, server) = fixture.mount().await;
+        let credential = |req: RequestBuilder, token: &str| match mechanism {
+            BasicOverTls => req.basic_auth("a@example.org", Some(token)),
+            NegotiateNtlm => req.header(AUTHORIZATION, format!("NTLM {token}")),
+            AuthMechanism::OAuth2Bearer => unreachable!(),
+        };
+        let request = || server.request(method(path), path);
+        for req in [request(), credential(request(), &token())] {
+            check_denial(path, req, 401, Some(expected)).await;
+        }
+        // A verifier for one raw path cannot advertise support on a sibling,
+        // even when the router groups both endpoints under the same protocol.
+        for sibling in PATHS {
+            if sibling != path {
+                let request = || server.request(method(sibling), sibling);
+                denied(sibling, request(), 401).await;
+                denied(sibling, request().bearer_auth(token()), 401).await;
+                if matches!(path, POX | SOAP | JSON | JSON_PATH)
+                    && matches!(sibling, POX | SOAP | JSON | JSON_PATH)
+                {
+                    // The fixture accepts this exact password for the shared
+                    // Autodiscover endpoint. Only the raw route may release it.
+                    denied(sibling, credential(request(), &provider.token), 401).await;
+                    denied(
+                        sibling,
+                        credential(server.request(Method::DELETE, sibling), &provider.token),
+                        401,
+                    )
+                    .await;
+                    let bearer = server
+                        .request(Method::DELETE, sibling)
+                        .bearer_auth(&provider.token)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(bearer.status(), 405, "{sibling}");
+                    assert_eq!(bearer.headers()[ALLOW], method(sibling).as_str());
+                }
+            }
+        }
+        // The router discloses methods only after verifying the credential and
+        // authorizing the live session. Revoke it and replay that same request.
+        let replay = credential(server.request(Method::DELETE, path), &provider.token);
+        let live = replay.try_clone().unwrap().send().await.unwrap();
+        assert_eq!(live.status(), 405, "{path}");
+        assert_eq!(live.headers()[ALLOW], method(path).as_str());
+        assert!(!live.headers().contains_key(WWW_AUTHENTICATE));
+        let generation = provider.principal.generation().0;
+        provider.generation.store(generation + 1, Ordering::SeqCst);
+        denied(path, replay.try_clone().unwrap(), 403).await;
+        provider.generation.store(generation, Ordering::SeqCst);
+        assert_eq!(provider.evictions.load(Ordering::SeqCst), 0);
+        provider.revoked.store(true, Ordering::SeqCst);
+        check_denial(path, replay, 401, Some(expected)).await;
+        assert_eq!(provider.evictions.load(Ordering::SeqCst), 1, "{path}");
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -1115,7 +1265,7 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
             .bearer_auth(token())
             .header(COOKIE, &cookie),
     ] {
-        assert_eq!(invalid.send().await.unwrap().status(), 401);
+        denied(EWS, invalid, 401).await;
     }
     // Replay the same valid entities, headers and credential after each change.
     let mut replay = Vec::new();
@@ -1257,6 +1407,16 @@ async fn authenticated_tcp_round_trips_and_live_revocation() {
             denied(path, req.try_clone().unwrap(), status).await;
         }
     }
+    // Keep the original authority current so only the router's independent
+    // session check can deny each authenticated Exchange operation.
+    provider.generation.store(generation, Ordering::SeqCst);
+    provider.revoked.store(true, Ordering::SeqCst);
+    for (path, req) in &replay {
+        if !matches!(*path, REFS | LFS) {
+            denied(path, req.try_clone().unwrap(), 401).await;
+            assert_eq!(provider.evictions.swap(0, Ordering::SeqCst), 1, "{path}");
+        }
+    }
     server.shutdown().await;
 }
 
@@ -1301,30 +1461,35 @@ async fn authority_rechecks_bearer_and_never_mints_grants_from_active_status() {
             .with_auth_authority(Arc::new(authority)),
     )
     .await;
-    for req in [
-        server
-            .request(Method::POST, EWS)
-            .header(COOKIE, format!("access_token={bearer}")),
-        server
-            .request(Method::POST, EAS)
-            .basic_auth("a@example.org", Some(token())),
-        server
-            .request(Method::POST, EWS)
-            .header(AUTHORIZATION, format!("Negotiate {}", token())),
+    for (path, req) in [
+        (
+            EWS,
+            server
+                .request(Method::POST, EWS)
+                .header(COOKIE, format!("access_token={bearer}")),
+        ),
+        (
+            EAS,
+            server
+                .request(Method::POST, EAS)
+                .basic_auth("a@example.org", Some(token())),
+        ),
+        (
+            EWS,
+            server
+                .request(Method::POST, EWS)
+                .header(AUTHORIZATION, format!("Negotiate {}", token())),
+        ),
     ] {
-        assert_eq!(req.send().await.unwrap().status(), 401);
+        denied(path, req, 401).await;
     }
     for status in [403, 401] {
-        let reply = server
-            .request(Method::POST, EWS)
-            .bearer_auth(&bearer)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(reply.status(), status);
-        if status == 401 {
-            assert_eq!(reply.headers()[WWW_AUTHENTICATE], challenge(EWS));
-        }
+        denied(
+            EWS,
+            server.request(Method::POST, EWS).bearer_auth(&bearer),
+            status,
+        )
+        .await;
     }
     tokio::time::timeout(Duration::from_secs(5), peer)
         .await

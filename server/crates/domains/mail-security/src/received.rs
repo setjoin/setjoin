@@ -255,7 +255,7 @@ fn parse_time_zone(value: &[u8]) -> Option<usize> {
         });
     }
     if matches!(value[0], b'+' | b'-') {
-        return Some(signed_offset(value)).filter(|n| *n > 0);
+        return (value == b"+00").then_some(3);
     }
     let upper = value
         .iter()
@@ -398,26 +398,16 @@ fn parse_date(text: &[u8]) -> Option<Instant> {
     let trim_sp =
         |s: &[u8]| -> usize { s.iter().take_while(|c| **c == b' ' || **c == b'\t').count() };
     p = &p[trim_sp(p)..];
-    let mut date = text.clone();
-    let zone_at = p.iter().position(|c| *c == b'+' || *c == b'-');
-    match zone_at {
-        Some(ind) if p.len() >= ind + 5 => {
-            date = p[..ind + 5].to_vec();
-            p = &p[ind + 5..];
+    let comment = p.iter().position(|c| *c == b'(').unwrap_or(p.len());
+    let mut date = trim_ws(&p[..comment]);
+    let zone_at = date.iter().position(|c| *c == b'+' || *c == b'-');
+    if let Some(ind) = zone_at.filter(|&i| date.len() >= i + 5) {
+        if is_digit(date, ind + 5) {
+            return None;
         }
-        _ => {
-            let mut ind = p.iter().position(|c| *c == b'T');
-            if ind == Some(0) {
-                ind = p[1..].iter().position(|c| *c == b'T').map(|i| i + 1);
-            }
-            if let Some(i) = ind {
-                if p.len() >= i + 5 {
-                    date = p[..i + 1].to_vec();
-                    p = &p[i + 1..];
-                }
-            }
-        }
+        date = &date[..ind + 5];
     }
+    p = &p[date.len()..];
     // Reject an unterminated comment, including nested comments.
     p = &p[trim_sp(p)..];
     while p.first() == Some(&b'(') {
@@ -438,7 +428,7 @@ fn parse_date(text: &[u8]) -> Option<Instant> {
         }
         p = &p[trim_sp(p)..];
     }
-    layouts().iter().find_map(|l| parse_with(l, &date))
+    layouts().iter().find_map(|l| parse_with(l, date))
 }
 fn replace_crlf(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
@@ -497,8 +487,11 @@ fn patterns() -> &'static Patterns {
         }
     })
 }
-fn capture<'a>(re: &Regex, body: &'a str) -> Option<&'a str> {
-    let token = re.captures(body)?.get(1)?;
+fn capture<'a>(re: &Regex, body: &'a str, valid_start: impl Fn(usize) -> bool) -> Option<&'a str> {
+    let token = re
+        .captures_iter(body)
+        .find(|m| m.get(0).is_some_and(|m| valid_start(m.start())))?
+        .get(1)?;
     // A non-ASCII letter must not turn a Unicode name into a shorter
     // ASCII host or a misleading TLS protocol hint.
     if body[token.end()..]
@@ -511,21 +504,52 @@ fn capture<'a>(re: &Regex, body: &'a str) -> Option<&'a str> {
     Some(token.as_str())
 }
 
+fn split_received_date(line: &str) -> (&str, &str, Vec<bool>) {
+    let mut top_level = vec![false; line.len()];
+    let mut comments = 0;
+    let mut closing = None;
+    let mut chars = line.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' if comments > 0 || closing.is_some() => {
+                chars.next();
+            }
+            _ if closing == Some(ch) => closing = None,
+            _ if closing.is_some() => {}
+            '(' => comments += 1,
+            ')' if comments > 0 => comments -= 1,
+            _ if comments > 0 => {}
+            '"' => closing = Some('"'),
+            '[' => closing = Some(']'),
+            ';' => return (&line[..index], &line[index + 1..], top_level),
+            _ => top_level[index] = true,
+        }
+    }
+    (line, "", top_level)
+}
+
 fn parse_line(index: usize, line: &str) -> Hop {
     let line = &line[..line.floor_char_boundary(MAX_LINE_LEN)];
     let p = patterns();
-    let (body, ts) = line.split_once(';').unwrap_or((line, ""));
-    let from_host = capture(&p.from, body)
+    let (body, ts, top_level) = split_received_date(line);
+    let clause = |re: &Regex| capture(re, body, |i| top_level[i]);
+    let from_host = clause(&p.from)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let by_host = capture(&p.by, body)
+    let by_host = clause(&p.by)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let with_protocol = capture(&p.with, body).unwrap_or_default().to_owned();
-    let upper = with_protocol.to_ascii_uppercase();
+    let with_protocol = clause(&p.with).unwrap_or_default().to_owned();
+    let upper = with_protocol
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     let tls_active = upper.contains("ESMTPS") || upper.contains("TLS");
-    let ip = capture(&p.ip, body).unwrap_or_default().to_owned();
-    let rdns = capture(&p.rdns, body)
+    let ip = capture(&p.ip, body, |_| true)
+        .unwrap_or_default()
+        .to_owned();
+    let rdns = clause(&p.rdns)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let timestamp = parse_date(ts.trim().as_bytes());

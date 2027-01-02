@@ -758,12 +758,23 @@ async fn patch_space_bad_quota_state() -> Result<(), BoxError> {
 
 #[tokio::test]
 async fn patch_node_move_failure_state() -> Result<(), BoxError> {
+    run("patch_node", "negative-parent-state").await
+}
+
+#[tokio::test]
+async fn patch_node_missing_parent_rolls_back_rename() -> Result<(), BoxError> {
     run("patch_node", "move-failure-state").await
 }
 
 #[tokio::test]
 async fn put_chunk_bound_state() -> Result<(), BoxError> {
     run("put_chunk", "bound-state").await
+}
+
+// The mounted PUT must copy and register in the scope selected after the tree wait.
+#[tokio::test]
+async fn put_chunk_bound_rechecks_scope_after_tree_wait() -> Result<(), BoxError> {
+    run("put_chunk", "bound-upgrade-state").await
 }
 
 #[tokio::test]
@@ -789,6 +800,11 @@ async fn list_spaces_permission_failure_state() -> Result<(), BoxError> {
 #[tokio::test]
 async fn list_spaces_worm_failure_state() -> Result<(), BoxError> {
     run("list_spaces", "worm-failure-state").await
+}
+
+#[tokio::test]
+async fn list_spaces_worm_failure_cannot_hide_governed_counts() -> Result<(), BoxError> {
+    run("list_spaces", "worm-gxp-failure-state").await
 }
 
 #[tokio::test]
@@ -853,11 +869,145 @@ async fn delegated_folder_grant() -> Result<(), BoxError> {
 async fn delegated_folder_revoke() -> Result<(), BoxError> {
     run("revoke_member", "delegated-folder").await
 }
+
+async fn reclassify_during_upload(
+    db: &Db,
+    observer: &tokio_postgres::Client,
+    fixture: &expect::Core<'_>,
+    io: &std::sync::Mutex<Vec<Value>>,
+    request: impl std::future::Future<Output = Response<hyper::body::Incoming>>,
+) -> Result<Response<hyper::body::Incoming>, BoxError> {
+    let mut editor = db.connect().await?;
+    let tx = editor.transaction().await?;
+    let pid: i32 = tx
+        .query_one(
+            "SELECT drive_tree_lock(id), pg_backend_pid() FROM drive_spaces
+             WHERE id=$1 AND owner_user_id=$2 AND classification='regular' AND acl_mode='acl'",
+            &[&fixture.space, &fixture.owner],
+        )
+        .await?
+        .try_get(1)?;
+    // The editor holds just this space's tree key. Observe a blocked request
+    // on that same key before changing the classification in the holder.
+    let blocked = async {
+        loop {
+            let waiter = observer
+                .query_opt(
+                    "SELECT w.pid FROM pg_catalog.pg_locks h
+                     JOIN pg_catalog.pg_locks w USING (locktype,database,classid,objid,objsubid)
+                     JOIN pg_catalog.pg_stat_activity a ON a.pid=w.pid
+                     WHERE h.pid=$1 AND h.locktype='advisory' AND h.granted AND NOT w.granted
+                       AND a.datname=current_database() AND a.usename='setjoin_app'
+                       AND h.pid=ANY(pg_catalog.pg_blocking_pids(w.pid))",
+                    &[&pid],
+                )
+                .await?;
+            if waiter.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let calls = io.lock().map_err(|_| "storage observation failed")?;
+            let [start, part, finish] = calls.as_slice() else {
+                return Err("expected completed staging only while the tree is locked".into());
+            };
+            if start["method"] != "POST"
+                || start["query"] != "uploads"
+                || part["method"] != "PUT"
+                || part["query"] != "partNumber=1&uploadId=drive2-upload"
+                || part["key"] != start["key"]
+                || part["body"]["sha256"] != chunk_sha()
+                || part["body"]["length"] != CHUNK.len()
+                || part["copy_source"] != ""
+                || finish["method"] != "POST"
+                || finish["key"] != start["key"]
+                || finish["query"] != "uploadId=drive2-upload"
+            {
+                return Err("unexpected staging sequence while the tree is locked".into());
+            }
+        }
+        Ok::<_, BoxError>(())
+    };
+    tokio::pin!(request);
+    let proof = tokio::select! {
+        biased;
+        early = &mut request => {
+            tx.rollback().await?;
+            return Err(format!("upload returned {} before the tree wait", early.status()).into());
+        }
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), blocked) => {
+            result.unwrap_or_else(|_| Err("upload never waited for the tree lock".into()))
+        }
+    };
+    let change = async {
+        proof?;
+        tx.query_one(
+            "SELECT drive_space_set_classification($1,$2,'secure')",
+            &[&fixture.owner, &fixture.space],
+        )
+        .await?;
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    let released = match change {
+        Ok(()) => tx.commit().await.map_err(BoxError::from),
+        Err(error) => tx.rollback().await.map_err(BoxError::from).and(Err(error)),
+    };
+    // Drain the request after releasing the lock even if the check failed.
+    let response = request.await;
+    released?;
+    Ok(response)
+}
+
+fn check_upgraded_upload(
+    fixture: &expect::Core<'_>,
+    before: &Value,
+    after: &Value,
+    calls: &[Value],
+) -> Result<(), BoxError> {
+    let [start, _, _, copy, delete] = calls else {
+        return Err("expected one stage, one promotion and one cleanup".into());
+    };
+    let stage = start["key"].as_str().ok_or("missing upload stage")?;
+    assert!(stage.starts_with("/mailblobs/tmp/upload/"));
+    let scope = format!("s{}", fixture.space);
+    let sha = chunk_sha();
+    let key = format!("drive/{scope}/{sha}");
+    assert_eq!(copy["method"], "PUT");
+    assert_eq!(copy["query"], "");
+    assert_eq!(copy["copy_source"], stage.trim_start_matches('/'));
+    assert_eq!(copy["key"], format!("/mailblobs/{key}"));
+    assert_eq!(delete["method"], "DELETE");
+    assert_eq!(delete["key"], stage);
+    assert_eq!(delete["query"], "");
+
+    // The concurrent classifier has its own audit and change effects.
+    let space = one(after, "spaces", |r| r["id"] == fixture.space)?;
+    assert_eq!(space["classification"], "secure");
+    let generation = one(before, "generations", |r| r["space_id"] == fixture.space)?;
+    // Match across scopes so a second, global claim or binding also fails.
+    let uploaded = |r: &Value| r["user_id"] == fixture.owner && r["sha256"] == sha;
+    let claim = one(after, "claims", uploaded)?;
+    let binding = one(after, "authorizations", uploaded)?;
+    let chunk = one(after, "chunks", |_| true)?;
+    for row in [claim, binding, chunk] {
+        assert_eq!(row["scope_key"], scope);
+        assert_eq!(row["sha256"], sha);
+    }
+    assert_eq!(binding["space_id"], fixture.space);
+    assert_eq!(binding["target_node_id"], fixture.node);
+    assert_eq!(binding["acl_epoch"], generation["epoch"]);
+    assert_eq!(chunk["storage_ref"], key);
+    assert_eq!(chunk["size_bytes"], CHUNK.len());
+    Ok(())
+}
+
 async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let case = case.trim_end_matches("-state-v2");
     let db = Db::for_case("drive2").ok_or("Drive requires a disposable database")?;
-    let c = db.connect().await?;
+    let mut c = db.connect().await?;
     let a = fixture::account(&c, "drive2-owner").await?;
     let b = fixture::account(&c, "drive2-foreign").await?;
     let outsider = if route == "revoke_member" && case == "outsider" {
@@ -899,7 +1049,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             c.query_one("SELECT drive_node_trash($1,$2)", &[&a.user, &node])
                 .await?;
         }
-        let chunk_sha = chunk_sha();
+        // Regular spaces deduplicate globally. A seeded chunk would retain its original
+        // created_at when PUT creates a new claim, even for a different user.
+        let chunk_sha = if route == "put_chunk" {
+            chunk_sha()
+        } else {
+            use sha2::{Digest, Sha256};
+            let mut seed = [0; CHUNK.len()];
+            seed[..8].copy_from_slice(&space.to_be_bytes());
+            format!("{:x}", Sha256::digest(seed))
+        };
         if route == "head_chunk" {
             c.query_one(
                 "SELECT drive_chunk_register($1,$2,$3,$4)",
@@ -1259,7 +1418,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 )
                 .await?;
             }
-            "bound-state" => {
+            "bound-state" | "bound-upgrade-state" => {
                 c.execute(
                     "UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",
                     &[&space, &a.user],
@@ -1280,7 +1439,15 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             }
             "quota-admin-state" => body = json!({"quotaBytes":1000000}).to_string(),
             "bad-quota-state" => body = json!({"quotaBytes":"bad"}).to_string(),
-            "move-failure-state" => body = json!({"newName":"Must roll back","newParentId":-1}).to_string(),
+            "negative-parent-state" => {
+                body = json!({"newName":"Invalid parent","newParentId":-1}).to_string()
+            }
+            "move-failure-state" => {
+                // A positive, trashed parent reaches the move reducer after the rename.
+                c.query_one("SELECT drive_node_trash($1,$2)", &[&a.user, &destination])
+                    .await?;
+                body = json!({"newName":"Must roll back","newParentId":destination}).to_string()
+            }
             "utf8-id-state" => path = "/api/drive/nodes/%F0%90%80".into(),
             "policy-state" => {
                 body =
@@ -1293,11 +1460,14 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             | "worker-query-failure-state"
             | "worker-row-failure-state"
             | "permission-failure-state"
-            | "worm-failure-state" => path.push_str("?admin=1"),
+            | "worm-failure-state" | "worm-gxp-failure-state" => path.push_str("?admin=1"),
             "range-state" | "bad-range-state" => {}
             "encoded-id-state" => path = path.replace(&node.to_string(), &format!("{node}%2Fignored")),
             "too-many-state" => path = format!("/api/drive/nodes?ids={}", vec![node.to_string(); 501].join(",")),
-            "overflow-state" => body = json!({"name":"Overflow","retentionDays":2147483648i64}).to_string(),
+            "overflow-state" => {
+                let days = i64::from(i32::MAX) + 1;
+                body = json!({"name":"Overflow","retentionDays":days}).to_string()
+            }
             "json-trailer-state" => body.push_str(&" ".repeat(20000)),
             "json-oversize-state" => body = json!({"spaceId":space,"kind":"file","name":"x".repeat(20000)}).to_string(),
             "locale-state" => body = "{".into(),
@@ -1321,6 +1491,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 | "worker-row-failure-state"
                 | "permission-failure-state"
                 | "worm-failure-state"
+                | "worm-gxp-failure-state"
         ) {
             let role: i64 = c
                 .query_one(
@@ -1354,9 +1525,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         if case == "audit-failure-state" {
             c.batch_execute(&format!("CREATE FUNCTION drive2_audit_{0}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'drive2-audit-fault'; END; $$; CREATE TRIGGER drive2_audit_{0} BEFORE INSERT ON drive_audit_log FOR EACH ROW WHEN (NEW.space_id={1} AND NEW.action='preview') EXECUTE FUNCTION drive2_audit_{0}()", a.user, space)).await?;
         }
+        if case == "worm-gxp-failure-state" {
+            c.execute("UPDATE drive_spaces SET classification='gxp',retention_days=30,worm_mode='compliance'
+                       WHERE id=$1 AND owner_user_id=$2", &[&space,&a.user]).await?;
+        }
         if matches!(
             case,
-            "permission-failure-state" | "worm-failure-state" | "request-failure-state"
+            "permission-failure-state"
+                | "worm-failure-state"
+                | "worm-gxp-failure-state"
+                | "request-failure-state"
         ) {
             let name = if case == "permission-failure-state" {
                 "drive_has_admin_perm(bigint,text)"
@@ -1390,52 +1568,43 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         }
         let mut notifications = db.listen("drive").await?;
         let send_request = || {
-            common::send(
-                address,
-                Request::builder()
-                    .method(method)
-                    .uri(&path)
-                    .header("host", "mail.test")
-                    .header("origin", "http://mail.test")
-                    .header(
-                        "authorization",
-                        format!(
-                            "Bearer {}",
-                            token(if case == "outsider" {
-                                outsider.as_ref().unwrap().user
-                            } else if matches!(
-                                case,
-                                "foreign" | "revoked-audit-state" | "second-account"
-                            ) {
-                                b.user
-                            } else {
-                                a.user
-                            })
-                        ),
-                    )
-                    .header("content-type", "application/json")
-                    .header("x-request-id", "drive2-core")
-                    .header(
-                        "accept-language",
-                        if case == "locale-state" {
-                            "zh-CN"
+            let mut req = Request::builder()
+                .method(method)
+                .uri(&path)
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        token(if case == "outsider" {
+                            outsider.as_ref().unwrap().user
+                        } else if matches!(
+                            case,
+                            "foreign" | "revoked-audit-state" | "second-account"
+                        ) {
+                            b.user
                         } else {
-                            "en"
-                        },
-                    )
-                    .header(
-                        "range",
-                        if case == "range-state" {
-                            "bytes=2-8"
-                        } else if case == "bad-range-state" {
-                            "bytes=-4"
-                        } else {
-                            ""
-                        },
-                    )
-                    .body(common::full(body.clone()))
-                    .unwrap(),
-            )
+                            a.user
+                        })
+                    ),
+                )
+                .header("content-type", "application/json")
+                .header("x-request-id", "drive2-core")
+                .header(
+                    "accept-language",
+                    if case == "locale-state" {
+                        "zh-CN"
+                    } else {
+                        "en"
+                    },
+                );
+            if case == "range-state" {
+                req = req.header("range", "bytes=2-8");
+            } else if case == "bad-range-state" {
+                req = req.header("range", "bytes=-4");
+            }
+            common::send(address, req.body(common::full(body.clone())).unwrap())
         };
         let mut access = db.listen("drive_access").await?;
         let mut stages = std::collections::HashSet::new();
@@ -1466,7 +1635,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             let before = snapshot(&c, a.user, b.user).await?;
             let start = clock(&c).await?;
             let receipts = crate::common::operation_receipts(&c).await?;
-            let response = send_request().await;
+            let response = if case == "bound-upgrade-state" {
+                reclassify_during_upload(&db, &c, &fixture, &io, send_request()).await?
+            } else {
+                send_request().await
+            };
             let headers = response.headers().clone();
             let actual = response.status().as_u16();
             let bytes = common::body_bytes(response).await;
@@ -1478,6 +1651,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             }
             assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             let after = snapshot(&c, a.user, b.user).await?;
+            if case == "bound-upgrade-state" {
+                fixture.reply(&(201, Value::Null), actual, &headers, &bytes)?;
+                let calls = io.lock().map_err(|_| "storage observation failed")?;
+                check_upgraded_upload(&fixture, &before, &after, &calls)?;
+                let fallback = forwarded
+                    .lock()
+                    .map_err(|_| "fallback observation failed")?;
+                assert!(fallback.is_empty(), "unexpected fallback");
+                continue;
+            }
             let mut effects = Effects::new(
                 &before,
                 &after,
@@ -1486,7 +1669,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                     end: clock(&c).await?,
                 },
             );
-            let reply = fixture.expected(&mut effects, attempt)?;
+            let reply = match (route, case) {
+                ("create_space", "overflow-state") | ("patch_node", "negative-parent-state") => {
+                    // BZ252 is rejected before the write, but PATCH already took a rate slot.
+                    if route == "patch_node" {
+                        effects.rate(&format!("drive:name-mutation:{}", a.user))?;
+                    }
+                    (400, check::problem(400, &actual_path, "invalidArguments"))
+                }
+                _ => fixture.expected(&mut effects, attempt)?,
+            };
             fixture.reply(&reply, actual, &headers, &bytes)?;
             same_rows(&effects.wanted, &after)?;
             check::same(
@@ -1542,7 +1734,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     }
     if matches!(
         case,
-        "permission-failure-state" | "worm-failure-state" | "request-failure-state"
+        "permission-failure-state"
+            | "worm-failure-state"
+            | "worm-gxp-failure-state"
+            | "request-failure-state"
     ) {
         let (args, name) = if case == "permission-failure-state" {
             ("bigint,text", "drive_has_admin_perm")
@@ -1592,18 +1787,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             &[&a.user, &b.user],
         )
         .await?;
-    for user in [a.user, b.user] {
-        c.execute(
-            "DELETE FROM drive_nodes WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
-            &[&user],
-        )
-        .await?;
-    }
-    c.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id IN({0},{1})) OR user_id IN({0},{1}); DELETE FROM admin_audit_log WHERE user_id IN({0},{1}); COMMIT;", a.user, b.user)).await?;
-    for user in [a.user, b.user] {
-        c.execute("DELETE FROM drive_spaces WHERE owner_user_id=$1", &[&user])
-            .await?;
-    }
+    remove_spaces(&mut c, &[a.user, b.user]).await?;
     c.execute(
         "DELETE FROM drive_upload_authorizations WHERE user_id IN($1,$2)",
         &[&a.user, &b.user],
@@ -1657,6 +1841,53 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         Err(p) => std::panic::resume_unwind(p),
     }
 }
+
+async fn remove_spaces(c: &mut tokio_postgres::Client, owners: &[i64]) -> Result<(), BoxError> {
+    let tx = c.transaction().await?;
+    // Release checkouts, then cascade version deletes while WORM can still read each node.
+    tx.execute(
+        "DELETE FROM drive_file_locks WHERE space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM drive_files WHERE space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM drive_nodes WHERE space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
+    // Only the fixture's append-only audit rows need triggers suspended.
+    tx.batch_execute("SET LOCAL session_replication_role=replica")
+        .await?;
+    tx.execute(
+        "DELETE FROM drive_audit_log WHERE user_id = ANY($1) OR space_id IN
+         (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
+        &[&owners],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM admin_audit_log WHERE user_id = ANY($1)",
+        &[&owners],
+    )
+    .await?;
+    tx.batch_execute("SET LOCAL session_replication_role=origin")
+        .await?;
+    tx.execute(
+        "DELETE FROM drive_spaces WHERE owner_user_id = ANY($1)",
+        &[&owners],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 fn token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B, Engine};
     use p256::ecdsa::{signature::Signer, SigningKey};
@@ -1768,7 +1999,7 @@ async fn snapshot(c: &tokio_postgres::Client, a: i64, b: i64) -> Result<Value, B
     assert_eq!(invalid, 0, "invalid core audit chain");
     Ok(v)
 }
-const CHUNK: &[u8] = b"drive2 chunk";
+const CHUNK: &[u8] = b"drive core recorded PUT";
 fn chunk_sha() -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(CHUNK))
@@ -1866,10 +2097,8 @@ const PREVIEW: &[u8] = b"%PDF-1.7\nDrive2 preview\n%%EOF\n";
 #[tokio::test]
 async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("drive2-paging") else {
-        return Ok(());
-    };
-    let c = db.connect().await?;
+    let db = Db::for_case("drive2-paging").ok_or("Drive requires a disposable database")?;
+    let mut c = db.connect().await?;
     let a = fixture::account(&c, "drive2-paging-owner").await?;
     let prev_toggle: bool = c
         .query_one(
@@ -1878,6 +2107,7 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
         )
         .await?
         .get(0);
+    let mut server = None;
     let res = std::panic::AssertUnwindSafe(async {
         c.execute(
             "UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'",
@@ -1927,7 +2157,7 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let srv = tokio::spawn(gateway.serve(listener));
+        server = Some(tokio::spawn(gateway.serve(listener)));
         let tok = common::recovery_token(a.user);
 
         for (uri, expect_status) in [
@@ -1990,24 +2220,24 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
                 }
             }
         }
-        srv.abort();
-        let _ = srv.await;
         Ok::<_, BoxError>(())
     })
+    .catch_unwind()
     .await;
 
-    let _ = c
-        .execute(
-            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
-            &[&prev_toggle],
-        )
-        .await;
-    let _ = c
-        .execute(
-            "DELETE FROM drive_spaces WHERE owner_user_id=$1",
-            &[&a.user],
-        )
-        .await;
-    let _ = fixture::remove(&c, &a).await;
-    res
+    if let Some(task) = server {
+        task.abort();
+        let _ = task.await;
+    }
+    c.execute(
+        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
+        &[&prev_toggle],
+    )
+    .await?;
+    remove_spaces(&mut c, &[a.user]).await?;
+    fixture::remove(&c, &a).await?;
+    match res {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

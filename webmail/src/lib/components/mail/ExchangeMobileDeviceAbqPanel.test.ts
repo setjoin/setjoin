@@ -202,6 +202,21 @@ describe('ExchangeMobileDeviceAbqPanel', () => {
 		expect(props.onWipe).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ ...phone, state: 'WipePending' },
+		{ ...phone, deviceId: 'replacement-A123' }
+	] as const)('rechecks the device at wipe confirmation after an in-place change to %j', async replacement => {
+		const devices = [phone];
+		const { props } = mountPanel(devices);
+		await fireEvent.click(wipe());
+		const confirm = button('Wipe device');
+		devices[0] = replacement;
+		await fireEvent.click(confirm);
+		expect(props.onWipe).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not confirm');
+	});
+
 	it('prevents duplicate commands and hides callback failure details', async () => {
 		const { props } = mountPanel();
 		const pending = Promise.withResolvers<void>();
@@ -224,6 +239,29 @@ describe('ExchangeMobileDeviceAbqPanel', () => {
 		await fireEvent.click(wipe());
 		expect(screen.getByRole('dialog')).toBeVisible();
 		expect(props.onWipe).toHaveBeenCalledOnce();
+	});
+
+	it('keeps a wipe locked until a new device snapshot even if other callbacks change', async () => {
+		const { props, rerender } = mountPanel();
+		const pending = Promise.withResolvers<void>();
+		props.onWipe.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(wipe());
+		await fireEvent.click(button('Wipe device'));
+		await rerender({ onAllow: vi.fn() });
+		expect(wipe()).toBeDisabled();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Request sent');
+		await rerender({ onBlock: vi.fn() });
+		expect(button('Block')).toBeDisabled();
+		expect(wipe()).toBeDisabled();
+		await fireEvent.click(wipe());
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(props.onWipe).toHaveBeenCalledOnce();
+		await rerender({ devices: [{ ...phone, state: 'Wiped' }] });
+		expect(screen.getByText('Wiped')).toBeVisible();
+		expect(screen.queryByRole('status')).toBeNull();
 	});
 
 	it('keeps an in-flight device locked across refresh and ignores stale errors', async () => {

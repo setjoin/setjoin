@@ -127,7 +127,7 @@ pub fn plan_multiappend<'a>(
             }
         }
         if let Some(date) = entry.internal_date {
-            validate_internal_date(date)?;
+            parse_internal_date(date)?;
         }
     }
     let count = u64::try_from(entries.len()).map_err(|_| Error::Overflow)?;
@@ -211,54 +211,46 @@ fn validate_flags(mut flags: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
-fn decimal(field: &str, width: usize) -> Result<u16, Error> {
-    if field.len() != width || !field.bytes().all(|b| b.is_ascii_digit()) {
+fn two_digits(field: &str) -> Result<u16, Error> {
+    if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::InvalidInternalDate);
     }
     field.parse().map_err(|_| Error::InvalidInternalDate)
 }
 
-fn validate_internal_date(value: &str) -> Result<(), Error> {
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct InternalDate<'a> {
+    pub(crate) local: String,
+    pub(crate) zone: &'a str,
+}
+
+pub(crate) fn parse_internal_date(value: &str) -> Result<InternalDate<'_>, Error> {
     let invalid = Error::InvalidInternalDate;
     // Fixed-width " 7-Feb-2024 09:08:07 -0330" or "07-Feb-2024 09:08:07 -0330".
     if value.len() != 26 {
         return Err(invalid);
     }
-    let (day, rest) = value.split_once('-').ok_or(invalid)?;
-    let (month, rest) = rest.split_once('-').ok_or(invalid)?;
-    let (year, rest) = rest.split_once(' ').ok_or(invalid)?;
+    let (date, rest) = value.split_at_checked(11).ok_or(invalid)?;
+    let date = crate::messages::parse_imap_date(date.strip_prefix(' ').unwrap_or(date), 1)
+        .ok_or(invalid)?;
+    let rest = rest.strip_prefix(' ').ok_or(invalid)?;
     let (clock, zone) = rest.split_once(' ').ok_or(invalid)?;
-    let day = match day.strip_prefix(' ') {
-        Some(digit) => decimal(digit, 1)?,
-        None => decimal(day, 2)?,
-    };
-    let year = decimal(year, 4)?;
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let mut month: [u8; 3] = month.as_bytes().try_into().map_err(|_| invalid)?;
-    month.make_ascii_lowercase();
-    let days = match &month {
-        b"feb" if leap => 29,
-        b"feb" => 28,
-        b"apr" | b"jun" | b"sep" | b"nov" => 30,
-        b"jan" | b"mar" | b"may" | b"jul" | b"aug" | b"oct" | b"dec" => 31,
-        _ => return Err(invalid),
-    };
-    if year == 0 || day == 0 || day > days {
-        return Err(invalid);
-    }
     let (hour, rest) = clock.split_once(':').ok_or(invalid)?;
     let (minute, second) = rest.split_once(':').ok_or(invalid)?;
     let offset = zone.strip_prefix(['+', '-']).ok_or(invalid)?;
     let (zh, zm) = offset.split_at_checked(2).ok_or(invalid)?;
-    if decimal(hour, 2)? > 23
-        || decimal(minute, 2)? > 59
-        || decimal(second, 2)? > 59
-        || decimal(zh, 2)? > 23
-        || decimal(zm, 2)? > 59
+    if two_digits(hour)? > 23
+        || two_digits(minute)? > 59
+        || two_digits(second)? > 59
+        || two_digits(zh)? > 23
+        || two_digits(zm)? > 59
     {
         return Err(invalid);
     }
-    Ok(())
+    Ok(InternalDate {
+        local: format!("{date} {clock}"),
+        zone,
+    })
 }
 
 #[cfg(test)]
@@ -602,8 +594,19 @@ mod tests {
     fn internal_date_requires_a_real_calendar_date_and_fixed_time_and_zone() {
         let rights = evaluate(DelegateRole::Author.grant(), "");
         let dest = snapshot(&rights);
-        for date in [" 1-Jan-0001 00:00:00 +0000", "31-Dec-9999 23:59:59 +2359"] {
-            assert_eq!(validate_internal_date(date), Ok(()));
+        for (wire, local, zone) in [
+            (" 1-Jan-0001 00:00:00 +0000", "0001-01-01 00:00:00", "+0000"),
+            ("29-fEB-2000 23:59:59 -0000", "2000-02-29 23:59:59", "-0000"),
+            ("31-Dec-9999 23:59:59 +2359", "9999-12-31 23:59:59", "+2359"),
+            ("01-Jan-0001 00:00:00 -2359", "0001-01-01 00:00:00", "-2359"),
+        ] {
+            assert_eq!(
+                parse_internal_date(wire),
+                Ok(InternalDate {
+                    local: local.into(),
+                    zone,
+                })
+            );
         }
         for date in [
             "1-Jan-2024 00:00:00 +0000",

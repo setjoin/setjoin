@@ -6,6 +6,7 @@ use super::cmd::{
     one_i64, one_text, one_void, read_text, run_audited, run_checked_audited, PolicyLock,
 };
 use super::policies::compact;
+use super::policy::eval::Context;
 use super::{done, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
@@ -114,6 +115,43 @@ pub async fn set_break_glass(
     .await
 }
 
+#[derive(Debug)]
+pub enum SimulationSigninError {
+    Forbidden,
+    Invalid,
+}
+
+/// A revoked grant yields no rows. The left join keeps a missing event distinct.
+pub async fn simulation_signin(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    id: i64,
+) -> Result<Context, SimulationSigninError> {
+    use SimulationSigninError::{Forbidden, Invalid};
+
+    let actor = admin.actor().get();
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SIMULATION_SIGNIN, &[&actor, &id])
+        .await
+        .map_err(|_| Invalid)?;
+    let row = match rows.as_slice() {
+        [] => return Err(Forbidden),
+        [row] => row,
+        _ => return Err(Invalid),
+    };
+    if row.try_get::<_, Option<i64>>(0).map_err(|_| Invalid)? != Some(id) {
+        return Err(Invalid);
+    }
+    Ok(Context {
+        user_id: row.try_get(1).map_err(|_| Invalid)?,
+        source_ip: row.try_get(2).map_err(|_| Invalid)?,
+        protocol: row.try_get(3).map_err(|_| Invalid)?,
+        client_type: row.try_get(4).map_err(|_| Invalid)?,
+        country: row.try_get(5).map_err(|_| Invalid)?,
+        ..Context::default()
+    })
+}
+
 fn signin_row(r: &setjoin_pg::Row) -> Result<String, StatementFailure> {
     let text = |index: usize| -> Result<String, StatementFailure> {
         Ok(r.try_get::<_, Option<String>>(index)
@@ -176,6 +214,16 @@ pub enum Why {
     Found(String),
 }
 
+// SELECT EXISTS always returns one boolean, even for an unknown account.
+fn why_user_exists(
+    result: Result<Vec<setjoin_pg::Row>, StatementFailure>,
+) -> Result<bool, StatementFailure> {
+    match result?.as_slice() {
+        [row] => row.try_get(0).map_err(bad),
+        _ => Err(invalid()),
+    }
+}
+
 /// `GET .../why-lookup`: resolves the user (numeric id first, then lower-cased email) and reads
 /// the window's rows.
 pub async fn why(
@@ -188,12 +236,11 @@ pub async fn why(
     let mut user_id = 0i64;
     if !user.is_empty() {
         if let Ok(id) = user.parse::<i64>() {
-            let found = factory
-                .run_admin_read_contract(admin, &sql::USER_EXISTS, &[&id])
-                .await
-                .ok()
-                .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-                .unwrap_or(false);
+            let found = why_user_exists(
+                factory
+                    .run_admin_read_contract(admin, &sql::USER_EXISTS, &[&id])
+                    .await,
+            )?;
             if !found {
                 return Ok(Why::NotFound);
             }
@@ -373,16 +420,19 @@ pub async fn impact(
     policy: i64,
     window: &str,
     list: Option<&str>,
-) -> Result<String, StatementFailure> {
-    let user = admin.actor().get();
-    let open_flag = false;
-    read_text(
-        factory,
-        admin,
-        &sql::POLICY_IMPACT,
-        &[&policy, &window, &list, &user, &open_flag],
-    )
-    .await
+) -> Result<Option<String>, StatementFailure> {
+    let actor = admin.actor().get();
+    let rows = factory
+        .run_admin_read_contract(
+            admin,
+            &sql::POLICY_IMPACT,
+            &[&policy, &window, &list, &actor],
+        )
+        .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    one_text(&rows).map(Some)
 }
 
 /// `POST .../import?mode=`: `rust_ca_policy_import(actor, doc, mode)` summary, jsonb text verbatim.
@@ -535,4 +585,20 @@ async fn time_to_first_policy(
         .map(|r| r.try_get::<_, Option<i64>>(0).map_err(bad))
         .transpose()
         .map(Option::flatten)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_why_lookup_preserves_read_errors_and_rejects_missing_results() {
+        let failure = StatementFailure {
+            sqlstate: Some("57014".into()),
+            ..invalid()
+        };
+        let error = why_user_exists(Err(failure)).unwrap_err();
+        assert_eq!(error.sqlstate.as_deref(), Some("57014"));
+        assert!(why_user_exists(Ok(Vec::new())).is_err());
+    }
 }

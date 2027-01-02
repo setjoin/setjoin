@@ -25,54 +25,95 @@ impl Seed {
     }
 }
 
-impl Scenario<'_>{
-    async fn envelope(&self,owner:i64,id:i64,expected:&str)->Result<(),Err>{
+impl Scenario<'_> {
+    async fn envelope(&self, owner: i64, id: i64, expected: &str) -> Result<(), Err> {
         let row=self.c.query_one("SELECT hmac_secret_enc FROM devices WHERE user_id=$1 AND id=$2 AND hmac_secret_key_id='v1'",&[&owner,&id]).await?;
-        let sealed:Vec<u8>=row.get(0);
-        let keys:Value=serde_json::from_str(include_str!("../../../../tests/conformance/identity-login/keys.json"))?;
-        let plain=setjoin_config_secret::open_column(&sealed,keys["secret"].as_str().unwrap().as_bytes())?;
-        if plain!=expected.as_bytes(){return Err("device secret and sealed envelope disagree".into());}
+        let sealed: Vec<u8> = row.get(0);
+        let keys: Value = serde_json::from_str(include_str!(
+            "../../../../tests/conformance/identity-login/keys.json"
+        ))?;
+        let plain = setjoin_config_secret::open_column(
+            &sealed,
+            keys["secret"].as_str().unwrap().as_bytes(),
+        )?;
+        if plain != expected.as_bytes() {
+            return Err("device secret and sealed envelope disagree".into());
+        }
         Ok(())
     }
 
-    pub(super) async fn bootstrap(&self,step:usize,raw:&str,wanted:&mut Value,after:&Value)->Result<Expected,Err>{
-        let other=self.seed.b.user;
-        let foreign=check::row_mut(&mut wanted["desktop"],"user_id",&json!(other))?;
-        self.envelope(other,foreign["id"].as_i64().ok_or("no other device")?,FOREIGN_SECRET).await?;
-        match self.kind{
-            "cookie"|"revoked"|"bound"=>return Ok(factors::unauthorized()),
-            "unauthenticated"=>return Ok(problem(401,"","Unauthorized")),
-            "invalid-input"=>return Ok(problem(400,self.path,"fingerprint and platform are required")),
-            "field-type"|"malformed"|"null"|"trailing"|"oversized"|"unicode-surrogate"=>return Ok(problem(400,self.path,"Invalid request body")),
-            "short-fingerprint"|"long-fingerprint"|"fault"=>return Ok(problem(500,self.path,"Device registration failed")),
-            "cross-tenant"|"repeat"|"success"=>{}
-            _=>unreachable!()
+    pub(super) async fn bootstrap(
+        &self,
+        step: usize,
+        raw: &str,
+        wanted: &mut Value,
+        after: &Value,
+    ) -> Result<Expected, Err> {
+        let other = self.seed.b.user;
+        let foreign = check::row_mut(&mut wanted["desktop"], "user_id", &json!(other))?;
+        self.envelope(
+            other,
+            foreign["id"].as_i64().ok_or("no other device")?,
+            FOREIGN_SECRET,
+        )
+        .await?;
+        match self.kind {
+            "cookie" | "revoked" | "bound" => return Ok(factors::unauthorized()),
+            "unauthenticated" => return Ok(problem(401, "", "Unauthorized")),
+            "invalid-input" => {
+                return Ok(problem(
+                    400,
+                    self.path,
+                    "fingerprint and platform are required",
+                ))
+            }
+            "field-type" | "malformed" | "null" | "trailing" | "oversized"
+            | "unicode-surrogate" => return Ok(problem(400, self.path, "Invalid request body")),
+            "short-fingerprint" | "long-fingerprint" | "fault" => {
+                return Ok(problem(500, self.path, "Device registration failed"))
+            }
+            "cross-tenant" | "repeat" | "success" => {}
+            _ => unreachable!(),
         }
-        let body:Value=serde_json::from_str(raw)?;
-        let secret=body["hmac_secret"].as_str().ok_or("missing device registration field")?;
-        let registered=timestamp(&body["registered_at"],self.started)?;
-        let owner=self.seed.a.user;
-        let mut rows=after["desktop"].clone();
-        let actual=check::row_mut(&mut rows,"user_id",&json!(owner))?;
-        let last_seen=&actual["last_seen"];
-        let seen=timestamp(last_seen,self.started)?;
-        if registered<seen{return Err("registration predates the stored device".into())}
-        let id=if step==0{
-            if secret.len()!=64||!secret.bytes().all(|b|b.is_ascii_hexdigit())||secret==FOREIGN_SECRET{
+        let body: Value = serde_json::from_str(raw)?;
+        let secret = body["hmac_secret"]
+            .as_str()
+            .ok_or("missing device registration field")?;
+        let registered = timestamp(&body["registered_at"], self.started)?;
+        let owner = self.seed.a.user;
+        let mut rows = after["desktop"].clone();
+        let actual = check::row_mut(&mut rows, "user_id", &json!(owner))?;
+        let last_seen = &actual["last_seen"];
+        let seen = timestamp(last_seen, self.started)?;
+        if registered < seen {
+            return Err("registration predates the stored device".into());
+        }
+        let id = if step == 0 {
+            if secret.len() != 64
+                || !secret.bytes().all(|b| b.is_ascii_hexdigit())
+                || secret == FOREIGN_SECRET
+            {
                 return Err("invalid generated device secret".into());
             }
             let id = self.created_device(actual, wanted)?;
-            self.envelope(owner,id,secret).await?;
+            self.envelope(owner, id, secret).await?;
             id
-        }else{
-            if !secret.is_empty(){return Err("registration repeated the device secret".into())}
-            let device=check::row_mut(&mut wanted["desktop"],"user_id",&json!(owner))?;
-            if device["last_seen"]==*last_seen{return Err("repeat did not advance last_seen".into())}
-            device["last_seen"]=last_seen.clone();
+        } else {
+            if !secret.is_empty() {
+                return Err("registration repeated the device secret".into());
+            }
+            let device = check::row_mut(&mut wanted["desktop"], "user_id", &json!(owner))?;
+            if device["last_seen"] == *last_seen {
+                return Err("repeat did not advance last_seen".into());
+            }
+            device["last_seen"] = last_seen.clone();
             device["id"].as_i64().unwrap()
         };
-        self.registration_event(id,last_seen,wanted,after)?;
-        Ok(outcome::wire(201,json!({"device_id":id,"hmac_secret":secret,"registered_at":body["registered_at"]})))
+        self.registration_event(id, last_seen, wanted, after)?;
+        Ok(outcome::wire(
+            201,
+            json!({"device_id":id,"hmac_secret":secret,"registered_at":body["registered_at"]}),
+        ))
     }
 
     fn created_device(&self, actual: &Value, wanted: &mut Value) -> Result<i64, Err> {

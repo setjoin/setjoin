@@ -153,9 +153,10 @@ export async function adminQueryAgentAudit(
 export async function adminExportAgentAuditText(
 	params: AdminAgentAuditFilter & { format: 'json' | 'csv'; reason?: string }
 ): Promise<string> {
+	const headerSafe = /^[\x20-\x7e]*$/.test(params.reason ?? '');
 	const { data, error, response } = await adminEdgeClient.GET('/api/admin/agent/audit/export', {
 		params: { query: params },
-		headers: reasonHeaders(params.reason),
+		headers: headerSafe ? reasonHeaders(params.reason) : undefined,
 		parseAs: 'text'
 	});
 	if (!response.ok || error !== undefined || typeof data !== 'string') {

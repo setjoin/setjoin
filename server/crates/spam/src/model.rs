@@ -11,6 +11,7 @@ mod go_exp;
 mod unicode15;
 
 pub const SIZE: usize = 1 << 20;
+const MAX_COEFFICIENT: f64 = f64::MAX / SIZE as f64;
 const WORD: &str = r"[a-zA-Z][a-zA-Z0-9]{2,}";
 static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(WORD).unwrap());
 static EMAIL: LazyLock<Regex> =
@@ -80,15 +81,15 @@ fn feature_index(key: u32, token: &[u8]) -> usize {
 }
 
 fn headers(raw: &[u8]) -> (HashMap<Vec<u8>, Vec<u8>>, &[u8]) {
-    let separator = [(b"\r\n\r\n".as_slice(), 4), (b"\n\n".as_slice(), 2)]
-        .into_iter()
-        .filter_map(|(sep, len)| raw.windows(len).position(|w| w == sep).map(|at| (at, len)))
-        .min_by_key(|x| x.0);
-    let (head, body) = separator.map_or((raw, &[][..]), |(at, len)| (&raw[..at], &raw[at + len..]));
+    let mut body = raw;
     let mut out: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     let mut last = Vec::new();
-    for line in head.split(|b| *b == b'\n') {
-        let line = line.trim_ascii_end_cr();
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        body = &body[line.len()..];
+        if matches!(line, b"\n" | b"\r\n") {
+            break;
+        }
+        let line = line.strip_suffix(b"\n").unwrap_or(line).trim_ascii_end_cr();
         if line.is_empty() {
             continue;
         }
@@ -104,6 +105,15 @@ fn headers(raw: &[u8]) -> (HashMap<Vec<u8>, Vec<u8>>, &[u8]) {
             continue;
         };
         let name = to_lower(trim_space(&line[..at]));
+        // Only these fields feed the model. Retaining arbitrary names also
+        // rehashes an unbounded key for every continuation of that field.
+        if !matches!(
+            name.as_slice(),
+            b"from" | b"subject" | b"content-type" | b"message-id" | b"date"
+        ) {
+            last.clear();
+            continue;
+        }
         if out.contains_key(&name) {
             // Duplicate header is ignored; do not let its continuation lines mutate
             // the first retained header (#320).
@@ -301,11 +311,11 @@ fn features(raw: &[u8], key: u32) -> Vec<usize> {
     }
     for url in URL.find_iter(raw) {
         if let Some((host, path)) = url_parts(url.as_bytes()) {
-            let parts: Vec<_> = host.split(|b| *b == b'.').collect();
-            if parts.len() >= 2 {
-                let mut s = parts[parts.len() - 2].to_vec();
+            let mut labels = host.rsplit(|b| *b == b'.');
+            if let (Some(last), Some(previous)) = (labels.next(), labels.next()) {
+                let mut s = previous.to_vec();
                 s.push(b'.');
-                s.extend_from_slice(parts[parts.len() - 1]);
+                s.extend_from_slice(last);
                 token(b"url:", &s);
             }
             for part in path.split(|b| *b == b'/').filter(|s| !s.is_empty()) {
@@ -392,7 +402,9 @@ impl Model {
         {
             for v in table.iter_mut() {
                 *v = f64::from_le_bytes(*chunks.next().unwrap());
-                if !v.is_finite() || (i == 2 && *v < 0.) {
+                // A prediction can sum SIZE distinct weights. Leave the
+                // same headroom for z, which feeds the next weight update.
+                if !v.is_finite() || (i < 2 && v.abs() > MAX_COEFFICIENT) || (i == 2 && *v < 0.) {
                     return Err("invalid spam model numeric state");
                 }
             }
@@ -424,15 +436,26 @@ impl Model {
             self.predict(&f)
         }
     }
+    fn updated_z(&self, i: usize, g: f64) -> f64 {
+        let sigma = ((self.n[i] + g * g).sqrt() - self.n[i].sqrt()) / 0.1;
+        self.z[i] + (g - sigma * self.w[i])
+    }
     pub fn train(&mut self, raw: &[u8], spam: bool) {
         let f = features(raw, feature_key(self.user));
         if f.is_empty() {
             return;
         }
         let g = self.predict(&f) - if spam { 1. } else { 0. };
+        // Features are unique. Check the whole update before changing any
+        // table so a large sigma cannot make the saved model unreadable.
+        if !f
+            .iter()
+            .all(|&i| self.updated_z(i, g).abs() <= MAX_COEFFICIENT)
+        {
+            return;
+        }
         for i in f {
-            let sigma = ((self.n[i] + g * g).sqrt() - self.n[i].sqrt()) / 0.1;
-            self.z[i] += g - sigma * self.w[i];
+            self.z[i] = self.updated_z(i, g);
             self.n[i] += g * g;
             self.w[i] = if self.z[i].abs() <= 0.01 {
                 0.
@@ -447,6 +470,70 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_model_rejects_finite_coefficients_that_overflow_training() {
+        let mut sealed = Model::new(8).save();
+        let weight = 16 + 8 * feature_index(feature_key(8), b"miss:mid");
+        // At n = 0 a unit gradient multiplies the weight by ten.
+        for (offset, value) in [(weight, f64::MAX), (weight + 8 * SIZE, -f64::MAX)] {
+            sealed[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                Model::load(8, &sealed).err(),
+                Some("invalid spam model numeric state")
+            );
+            sealed[offset..offset + 8].fill(0);
+        }
+        assert!(Model::load(8, &sealed).is_ok());
+    }
+
+    #[test]
+    fn training_preserves_the_entire_model_if_a_late_update_exceeds_the_load_bound() {
+        let mut sealed = Model::new(8).save();
+        let weight = 16 + 8 * feature_index(feature_key(8), b"miss:date");
+        sealed[weight..weight + 8].copy_from_slice(&MAX_COEFFICIENT.to_le_bytes());
+        let mut model = Model::load(8, &sealed).unwrap();
+        // miss:mid precedes miss:date, where g = 1 and sigma = 10.
+        model.train(b"", false);
+        assert!(model.save() == sealed);
+    }
+
+    #[test]
+    fn scoring_retains_only_feature_headers_and_scans_urls_in_ignored_fields() {
+        let key = feature_key(8);
+        let fields = "From: a@example.org\r\nSubject: First\r\nContent-Type: text/plain\r\n\
+                      Message-ID: <a@example.org>\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\n";
+        let extra = format!(
+            "X-{}: https://{}example.org/path\r\n{}",
+            "a".repeat(900),
+            "a.".repeat(256),
+            "\tcontinued\r\n".repeat(128)
+        );
+        let raw = format!("{fields}{extra}\r\nhello");
+        let (retained, body) = headers(raw.as_bytes());
+        assert_eq!(retained.len(), 5);
+        assert_eq!(retained, headers(fields.as_bytes()).0);
+        assert_eq!(body, b"hello");
+        let expected = format!("{fields}X-Link: https://example.org/path\r\n\r\nhello");
+        let actual = features(raw.as_bytes(), key);
+        assert_eq!(actual, features(expected.as_bytes(), key));
+        assert!(actual.contains(&feature_index(key, b"url:example.org")));
+    }
+
+    #[test]
+    fn first_empty_line_keeps_header_like_body_text_out_of_scoring_headers() {
+        let body = "Subject: First\r\nDate: today\r\n\r\nhello";
+        let key = feature_key(8);
+        let reference = format!("X: a\r\n\r\n{body}");
+        let expected = features(reference.as_bytes(), key);
+        for prefix in ["\r\n", "\n", "X: a\n\n", "X: a\n\r\n", "X: a\r\n\n"] {
+            let raw = format!("{prefix}{body}");
+            let (retained, remaining) = headers(raw.as_bytes());
+            assert!(retained.is_empty());
+            assert_eq!(remaining, body.as_bytes());
+            assert_eq!(features(raw.as_bytes(), key), expected);
+        }
+    }
 
     #[test]
     fn duplicate_header_continuation_does_not_mutate_first_header() {

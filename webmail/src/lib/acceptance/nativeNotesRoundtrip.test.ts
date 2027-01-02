@@ -19,21 +19,24 @@ const otherObjects = [
 
 function fixture(source: keyof NativeNotesRoundtripInput['access'] = 'privateOriginal') {
 	const sample = { source, sampleId: 'synthetic-2024-06-15', sha256: 'a'.repeat(64) };
+	const context = {
+		...sample, environmentId: 'lab-1', notebookId: 'book-1',
+		authorizationId: 'permit-1', reviewerId: 'reviewer-1', role: 'editor',
+		language: 'zh', region: 'CN', configurationId: 'config-1', stepsSha256,
+		cloudApprovalId: 'permit-2', cloudEnvironmentId: 'cloud-lab'
+	};
 	return {
 		access: { [source]: true },
 		original: { ...sample, objects: [ink, ...otherObjects] },
-		approval: {
-			...sample, isolatedSynthetic: true, environmentId: 'lab-1', notebookId: 'book-1',
-			authorizationId: 'permit-1', reviewerId: 'reviewer-1', role: 'editor',
-			language: 'zh', region: 'CN', configurationId: 'config-1', stepsSha256,
-			cloudApprovalId: 'permit-2', cloudEnvironmentId: 'cloud-lab'
-		},
+		approval: { ...context, isolatedSynthetic: true },
 		run: {
 			reference: { ...sample, stepsSha256, copyId: 'copy-1', build: 'OneNote-16.0' },
 			candidate: { ...sample, stepsSha256, copyId: 'copy-2', build: 'candidate-1' },
 			savedSha256,
 			evidence: {
-				...sample, stepsSha256, savedSha256, reviewId: 'review-1', reviewAccepted: true,
+				...context, savedSha256, reviewId: 'review-1', reviewAccepted: true,
+				referenceCopyId: 'copy-1', referenceBuild: 'OneNote-16.0',
+				candidateCopyId: 'copy-2', candidateBuild: 'candidate-1',
 				importEditSave: true, reopen: true, reedit: true, nativeSync: true,
 				unknownObjectsPreserved: true, permissionsPreserved: true,
 				objects: [...otherObjects, ink]
@@ -68,7 +71,8 @@ describe('E12 native notes synthetic round trip', () => {
 		});
 		expect(report.binding).toMatchObject({
 			sha256: original.sha256, stepsSha256, savedSha256, reviewId: evidence.reviewId,
-			referenceBuild: run.reference.build, candidateBuild: candidate.build
+			referenceBuild: run.reference.build, candidateBuild: candidate.build,
+			authorizationId: approval.authorizationId, reviewerId: approval.reviewerId
 		});
 		for (const item of [nativeNotesFidelity, report, report.steps, report.originalLookup, report.binding,
 			report.blockers, report.fidelity, ...report.fidelity]) {
@@ -105,6 +109,16 @@ describe('E12 native notes synthetic round trip', () => {
 		}
 	);
 
+	it.each(['sharedCopy', 'mailReference'] as const)(
+		'does not return a %s as the original when private access is also granted', (source) => {
+			const scoped = fixture(source);
+			const report = assess({ ...scoped, access: { ...scoped.access, privateOriginal: true } });
+			expect(report.blockers).toEqual([]);
+			expect(report.binding?.source).toBe(source);
+			expect(report.originalLookup).toBeNull();
+		}
+	);
+
 	it('requires an isolated approved notebook, operator context and reviewer bound to the sample', () => {
 		for (const patch of [
 			{ isolatedSynthetic: false }, { environmentId: '' }, { notebookId: '' }, { reviewerId: ' ' },
@@ -119,6 +133,16 @@ describe('E12 native notes synthetic round trip', () => {
 		expect(observe({ reviewAccepted: false }).blockers).toContain('review-rejected');
 	});
 
+	it('withholds private lookup without access evidence and discards runs missing either copy', () => {
+		const denied = assess({ ...input, access: null as unknown as NativeNotesRoundtripInput['access'] });
+		expect(denied).toMatchObject({ blockers: ['source-denied'], originalLookup: null, binding: null });
+		for (const key of ['reference', 'candidate'] as const) {
+			const report = assess({ ...input, run: { ...run, [key]: null } });
+			expect(report).toMatchObject({ blockers: ['invalid-copies'], binding: null });
+			expect(Object.values(report.steps).every(step => step === 'unverified')).toBe(true);
+		}
+	});
+
 	it('requires independent copies with builds, the same input and the approved operations', () => {
 		for (const patch of [
 			{ copyId: run.reference.copyId }, { build: '' }, { sampleId: 'other' },
@@ -127,6 +151,28 @@ describe('E12 native notes synthetic round trip', () => {
 			const report = assess({ ...input, run: { ...run, candidate: { ...candidate, ...patch } } });
 			expect(report.blockers).toEqual(['invalid-copies']);
 			expect(report.steps.reedit).toBe('unverified');
+		}
+	});
+
+	it('discards observations when a copy, build or approved review context changes', () => {
+		const { reference } = run;
+		const changes = [
+			{ environmentId: 'lab-2' }, { notebookId: 'book-2' }, { authorizationId: 'permit-3' },
+			{ reviewerId: 'reviewer-2' }, { role: 'owner' }, { language: 'en' }, { region: 'US' },
+			{ configurationId: 'config-2' }
+		];
+		for (const report of [
+			assess({ ...input, run: { ...run, reference: { ...reference, copyId: 'copy-3' } } }),
+			assess({ ...input, run: { ...run, reference: { ...reference, build: 'OneNote-16.1' } } }),
+			assess({ ...input, run: { ...run, candidate: { ...candidate, copyId: 'copy-3' } } }),
+			assess({ ...input, run: { ...run, candidate: { ...candidate, build: 'candidate-2' } } }),
+			...changes.map((patch) => assess({ ...input, approval: { ...approval, ...patch } }))
+		]) {
+			expect(report.blockers).toEqual(['unbound-evidence']);
+			expect(report.binding).toBeNull();
+			expect(report.fidelity.every((row) => row.observedSha256 === null)).toBe(true);
+			expect(Object.values(report.steps).every((step) => step === 'unverified')).toBe(true);
+			expect(report.overwriteAllowed).toBe(false);
 		}
 	});
 
@@ -157,6 +203,29 @@ describe('E12 native notes synthetic round trip', () => {
 		expect(report.steps).toMatchObject({ reopen: 'recorded', reedit: 'failed', nativeSync: 'unverified' });
 		expect(report.blockers).toEqual(['missing-cloud-approval', 'incomplete-roundtrip']);
 		expect(observe({ nativeSync: false }).steps.nativeSync).toBe('failed');
+	});
+
+	it('keeps local observations but discards sync evidence from a different cloud approval or environment', () => {
+		for (const patch of [{ cloudApprovalId: 'permit-3' }, { cloudEnvironmentId: 'new-cloud' }]) {
+			const report = assess({ ...input, approval: { ...approval, ...patch } });
+			expect(report.steps).toMatchObject({ reopen: 'recorded', reedit: 'recorded', nativeSync: 'unverified' });
+			expect(report.blockers).toEqual(['missing-cloud-approval', 'incomplete-roundtrip']);
+		}
+	});
+
+	it('blocks fidelity for a malformed reference or observed object list', () => {
+		const objects = {} as unknown as typeof original.objects;
+		for (const report of [observe({ objects }), assess({ ...input, original: { ...original, objects } })]) {
+			expect(report.blockers).toContain('fidelity');
+			expect(report.fidelity.some(row => row.result === 'match')).toBe(false);
+		}
+	});
+
+	it('blocks an empty object slot even when all identifiable objects match', () => {
+		const objects = [...original.objects];
+		objects.length += 1;
+		expect(observe({ objects }).blockers).toEqual(['unknown-objects']);
+		expect(assess({ ...input, original: { ...original, objects } }).blockers).toEqual(['unknown-objects']);
 	});
 
 	it('never infers a missing stroke from its sibling or accepts duplicate and extra objects', () => {
@@ -192,11 +261,50 @@ describe('E12 native notes synthetic round trip', () => {
 		expect(report.originalLookup?.sha256).toBe(original.sha256);
 	});
 
+	it.each([
+		{ field: 'unknownObjectsPreserved', value: false, blocker: 'unknown-objects' },
+		{ field: 'unknownObjectsPreserved', value: 'missing', blocker: 'unknown-objects' },
+		{ field: 'permissionsPreserved', value: false, blocker: 'permissions' },
+		{ field: 'permissionsPreserved', value: 'missing', blocker: 'permissions' }
+	] as const)(
+		'blocks each preservation loss independently and keeps the private original ($field = $value)',
+		({ field, value, blocker }) => {
+			const baseline = fixture('privateOriginal');
+			const baselineBefore = structuredClone(baseline);
+			const { source, sampleId, sha256 } = baselineBefore.original;
+			const lookup = { source, sampleId, sha256 };
+			const { [field]: preserved, ...rest } = baseline.run.evidence;
+			expect(preserved).toBe(true);
+			const partial = value === 'missing' ? rest : { ...rest, [field]: value };
+			const loss = { ...baseline, run: { ...baseline.run, evidence: partial } };
+			const lossBefore = structuredClone(loss);
+
+			const report = assess(loss);
+			expect(report.blockers).toStrictEqual([blocker]);
+			expect(report.fidelity).toHaveLength(6);
+			expect(report.fidelity.every((row) => row.result === 'match')).toBe(true);
+			expect(report.steps).toStrictEqual({
+				importEditSave: 'recorded', reopen: 'recorded', reedit: 'recorded', nativeSync: 'recorded'
+			});
+			expect(report.status).toBe('unverified');
+			expect(report.overwriteAllowed).toBe(false);
+			expect(report.originalLookup).toStrictEqual(lookup);
+			expect(loss).toStrictEqual(lossBefore);
+			expect(baseline).toStrictEqual(baselineBefore);
+
+			const retry = assess(baseline);
+			expect(retry.blockers).toStrictEqual([]);
+			expect(retry.originalLookup).toStrictEqual(lookup);
+			expect(retry.overwriteAllowed).toBe(false);
+			expect(report.blockers).toStrictEqual([blocker]);
+			expect(baseline).toStrictEqual(baselineBefore);
+			expect(loss).toStrictEqual(lossBefore);
+		}
+	);
+
 	it('requires explicit preservation evidence even with matching object digests', () => {
-		const partial = {
-			...original, stepsSha256, savedSha256, reviewId: 'review-2', reviewAccepted: true,
-			importEditSave: true, reopen: true, reedit: true, nativeSync: true
-		};
+		const { unknownObjectsPreserved, permissionsPreserved, ...partial } = evidence;
+		expect([unknownObjectsPreserved, permissionsPreserved]).toEqual([true, true]);
 		const report = assess({ ...input, run: { ...run, evidence: partial } });
 		expect(report.blockers).toEqual(['unknown-objects', 'permissions']);
 		expect(report.overwriteAllowed).toBe(false);

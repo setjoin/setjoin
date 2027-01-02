@@ -1,12 +1,12 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { Badge, Button, Dialog, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { messages } from './copy';
 	import {
-		canSubmit, confirmationWord, posture, reconcile, transition,
+		canSubmit, confirmationWord, openWipePanel, posture,
 		type EasDevice, type RequestWipe, type WipeResult
 	} from './partnership';
 
@@ -17,23 +17,32 @@
 	} = $props();
 
 	const uid = $props.id();
+	const confirmationId = `${uid}-confirmation`;
 	const copy = $derived(messages[$locale]);
-	const source = $derived({ devices, request: onRequestWipe });
-	let model = $state.raw(untrack(() => reconcile(source.devices)));
+	const { reconcile, transition } = openWipePanel();
+	let model = $state.raw(untrack(() => reconcile(devices)));
+	let canRequest = $state(untrack(() => typeof onRequestWipe === 'function'));
+	let prevKey: RequestWipe | undefined;
 	let controller: AbortController | undefined;
 	let heading: HTMLHeadingElement;
 	const reviewing = $derived(model.flow.phase === 'confirming' ? model.flow : null);
-	const canRequest = $derived(typeof source.request === 'function');
 
-	$effect.pre(() => {
+	function syncDevices() {
+		const current = devices;
+		const request = onRequestWipe;
 		const previous = untrack(() => model);
-		model = reconcile(source.devices, previous);
+		const next = reconcile(current, previous, prevKey === request);
+		prevKey = request;
+		canRequest = typeof request === 'function';
+		model = next;
+		if (next.flow === previous.flow) return;
+		controller?.abort();
+		controller = undefined;
 		if (previous.flow.phase === 'confirming') void restoreFocus();
-		return () => {
-			controller?.abort();
-			controller = undefined;
-		};
-	});
+	}
+
+	$effect.pre(syncDevices);
+	onDestroy(() => controller?.abort());
 
 	async function restoreFocus() {
 		await tick();
@@ -50,8 +59,13 @@
 	}
 
 	async function submit() {
-		const send = source.request;
+		// The host can replace the grant or handler before the pending pre-effect runs.
+		syncDevices();
+		const send = prevKey;
 		if (typeof send !== 'function' || !canSubmit(model)) return;
+		// A reset can change the field without dispatching an input event.
+		const field = document.getElementById(confirmationId);
+		model = transition(model, { type: 'input', value: field instanceof HTMLInputElement ? field.value : '' });
 		model = transition(model, { type: 'submit' });
 		const request = model.flow;
 		if (request.phase !== 'sending') return;
@@ -66,6 +80,9 @@
 		} catch {
 			result = 'uncertain';
 		}
+		if (signal.aborted) return;
+		// A queued result can run before the pre-effect retires a replaced request.
+		syncDevices();
 		if (signal.aborted) return;
 		controller = undefined;
 		model = transition(model, { type: 'result', request, result });
@@ -128,7 +145,7 @@
 			{#snippet children()}
 				<!-- The reducer must receive the actual input and recheck it at submit time. -->
 				<p class="warning" id="{uid}-warning">{copy.warning(draft.device.deviceId)}</p>
-				<Input mono label={copy.instruction(confirmationWord(draft.device))}
+				<Input id={confirmationId} mono label={copy.instruction(confirmationWord(draft.device))}
 					aria-describedby="{uid}-warning" autocomplete="off" autocapitalize="off" spellcheck={false}
 					value={draft.typed}
 					oninput={(event) => {

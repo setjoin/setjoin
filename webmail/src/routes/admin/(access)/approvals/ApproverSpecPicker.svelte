@@ -9,6 +9,7 @@
 <script lang="ts">
 	import { t } from '$lib/i18n';
 	import type { ApproverSpec, ApproverFallbackStep, ApproverKind } from '$lib/admin/client';
+	import { parseAdminId } from '../../adminId';
 
 	interface Props {
 		value: ApproverSpec;
@@ -95,7 +96,7 @@
 				required
 				class="spec-picker__input"
 				value={value.userId ?? ''}
-				oninput={(e) => emit({ userId: Number((e.target as HTMLInputElement).value) || undefined })}
+				oninput={(e) => emit({ userId: parseAdminId(e.currentTarget.value) ?? undefined })}
 			/>
 		</div>
 	{/if}
@@ -114,7 +115,7 @@
 				class="spec-picker__input"
 				value={value.roleGroupId ?? ''}
 				oninput={(e) =>
-					emit({ roleGroupId: Number((e.target as HTMLInputElement).value) || undefined })}
+					emit({ roleGroupId: parseAdminId(e.currentTarget.value) ?? undefined })}
 			/>
 		</div>
 	{/if}
@@ -151,7 +152,7 @@
 							value={step.userId ?? ''}
 							oninput={(e) =>
 								updateFallback(i, {
-									userId: Number((e.target as HTMLInputElement).value) || undefined
+									userId: parseAdminId(e.currentTarget.value) ?? undefined
 								})}
 						/>
 					{/if}

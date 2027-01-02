@@ -160,6 +160,9 @@ describe('ChatFederationPolicyPanel', () => {
 		expect(trigger()).toHaveFocus();
 		expect(trigger()).toHaveAttribute('aria-disabled', 'true');
 		expect(screen.getByRole('status')).toHaveTextContent('Requesting shutdown');
+		await rerender({ policy: { ...policy } });
+		expect(trigger()).toHaveAttribute('aria-disabled', 'true');
+		expect(screen.getByRole('status')).toHaveTextContent('Requesting shutdown');
 		await fireEvent.click(trigger());
 		expect(screen.queryByRole('dialog')).toBeNull();
 		finish();

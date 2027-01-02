@@ -36,12 +36,13 @@ run_guard() {
 }
 
 expect_fire() {
-  local label="$1" needle="$2" out=""
-  if out="$(run_guard 2>&1)"; then
-    echo "selftest FAIL: guard passed on planted mutant ($label)" >&2
+  local label="$1" needle="$2" out="" status=0
+  out="$(run_guard 2>&1)" || status=$?
+  if [[ "$status" != 1 ]]; then
+    echo "selftest FAIL: expected exit 1 for $label, got $status" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$out" | grep -Fq -- "$needle"; then
+  if ! grep -Fq -- "$needle" <<<"$out"; then
     echo "selftest FAIL ($label): missing expected diagnostic '$needle' in:" >&2
     printf '%s\n' "$out" >&2
     exit 1
@@ -50,6 +51,18 @@ expect_fire() {
 
 # Baseline on clean copy must pass.
 run_guard >/dev/null
+
+# A failed recursive search must not be mistaken for zero matches.
+(
+  grep() {
+    if [[ "$1" == -rn ]]; then
+      return 2
+    fi
+    command grep "$@"
+  }
+  export -f grep
+  expect_fire "entrypoint scan error" "production entrypoint scan for WarnReleaseN failed (grep exit 2)"
+)
 
 # Mutant 1: a production entry point opts out of enforcement.
 printf 'let _ = EnforcementMode::WarnReleaseN;\n' >>"$tmp/server/bins/setjoind/src/main.rs"
@@ -78,7 +91,10 @@ mv "$tmp/install.orig" "$tmp/install.sh"
 
 # Mutant 4: upgrade.sh exit-2 advisory branch planted.
 cp "$tmp/upgrade.sh" "$tmp/upgrade.orig"
-printf 'if [ "$_preflight_rc" -eq 2 ]; then echo warn; fi\n' >>"$tmp/upgrade.sh"
+printf 'if [ "${_preflight_rc}" -eq 20 ]; then echo warn; fi\n' >>"$tmp/upgrade.sh"
+printf 'if [ "$_preflight_rc" -eq 20 ]; then echo warn; fi\n' >>"$tmp/upgrade.sh"
+run_guard >/dev/null
+printf 'if [ "${_preflight_rc}" -eq 2 ]; then echo warn; fi\n' >>"$tmp/upgrade.sh"
 expect_fire "upgrade.sh exit-2 advisory" "upgrade.sh still treats mailctl schema preflight exit 2 as advisory"
 mv "$tmp/upgrade.orig" "$tmp/upgrade.sh"
 
@@ -98,4 +114,4 @@ mv "$tmp/parallel-lane.orig" "$tmp/parallel-lane.sh"
 
 # Real repository HEAD must pass.
 bash "$GUARD" >/dev/null
-printf 'check-rls-fail-closed selftest: PASS (all 10 planted mutants caught + HEAD clean).\n'
+printf 'check-rls-fail-closed selftest: PASS (all planted mutants caught + HEAD clean).\n'

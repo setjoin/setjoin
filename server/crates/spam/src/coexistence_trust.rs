@@ -8,7 +8,7 @@
 //! This grants no SMTP permission, spam exemption or DMARC override.
 
 use crate::{
-    auth_results_spoof_guard::{AuthResultsSpoofGuard, Headers},
+    auth_results_spoof_guard::{validate_arc_payload, AuthResultsSpoofGuard, Headers},
     received_hop_trust_guard::{self as trace, ReceivedHopTrustGuard, TrustedRelay},
     spam_arc_cv_fail_reject_guard::{Decision as ArcDecision, MAX_ARC_I},
     spam_spf_helo_align_guard::{Binding, Spf},
@@ -209,6 +209,7 @@ struct Claims<'a> {
     hop: Option<usize>,
     report: bool,
     arc_instances: [u64; 3],
+    original_spf_pass: bool,
 }
 
 const ARC_FIELDS: [&str; 3] = [
@@ -247,11 +248,12 @@ impl<'a> Claims<'a> {
                     .iter()
                     .position(|field| name.eq_ignore_ascii_case(field))
                     .ok_or(InvalidArc)?;
-                let bit = arc_instance(name, value)?;
+                let (bit, spf_pass) = arc_instance(name, value)?;
                 if claims.arc_instances[index] & bit != 0 {
                     return Err(InvalidArc);
                 }
                 claims.arc_instances[index] |= bit;
+                claims.original_spf_pass |= bit == 1 && spf_pass;
             } else if name.eq_ignore_ascii_case("X-MS-Journal-Report") {
                 if claims.report || !body.is_empty() {
                     return Err(UnverifiedReport);
@@ -297,7 +299,8 @@ impl<'a> Claims<'a> {
                 && self.arc_instances == [(1_u64 << sets) - 1; 3] =>
             {
                 let eligible = decision == ArcDecision::OverrideEligible;
-                if eligible && sets < 2 {
+                if (eligible && sets < 2) || (original_spf_aligned_pass && !self.original_spf_pass)
+                {
                     return Err(Denial::InvalidArc);
                 }
                 Ok(eligible && original_spf_aligned_pass)
@@ -309,28 +312,54 @@ impl<'a> Claims<'a> {
 
 // One bit per RFC 8617 instance (1..=50). Cross-check the seal's cv against
 // the verifier's success. The first AAR tag precedes the authserv-id.
-fn arc_instance(name: &str, value: &str) -> Result<u64, Denial> {
+fn arc_instance(name: &str, value: &str) -> Result<(u64, bool), Denial> {
     use Denial::InvalidArc;
     let (first, rest) = value.split_once(';').ok_or(InvalidArc)?;
     if rest.trim_ascii().is_empty() {
         return Err(InvalidArc);
     }
-    let tags = if name.eq_ignore_ascii_case("ARC-Authentication-Results") {
-        first
+    let aar = name.eq_ignore_ascii_case("ARC-Authentication-Results");
+    let (tags, spf_pass) = if aar {
+        (first, validate_arc_payload(rest).map_err(|_| InvalidArc)?)
     } else {
-        value
+        (value, false)
     };
     let mut instance = None;
     let mut cv = None;
+    let mut signed_from = false;
+    let mut seen = std::collections::HashSet::new();
     for tag in tags.split_terminator(';') {
         let (key, body) = tag.split_once('=').ok_or(InvalidArc)?;
         let key = key.trim_ascii();
         let body = body.trim_ascii();
-        if key.is_empty() || body.is_empty() {
+        // RFC 6376 §3.2 requires unique tag names even for extension tags.
+        if !key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || body.is_empty()
+            || !seen.insert(key)
+        {
             return Err(InvalidArc);
         }
-        if key.eq_ignore_ascii_case("i") {
-            if instance.is_some()
+        if key.eq_ignore_ascii_case("h") {
+            // RFC 8617 forbids h= on a seal, even when the verifier reports success.
+            if key != "h" || name.eq_ignore_ascii_case("ARC-Seal") {
+                return Err(InvalidArc);
+            }
+            // Each AMS inherits RFC 6376's From requirement, including older
+            // instances for which only the seal chain was verified.
+            for field in body.split(':') {
+                let field = field.trim_matches([' ', '\t']);
+                if field.is_empty()
+                    || !field.bytes().all(|b| b.is_ascii_graphic())
+                    || ARC_FIELDS.iter().any(|arc| field.eq_ignore_ascii_case(arc))
+                {
+                    return Err(InvalidArc);
+                }
+                signed_from |= field.eq_ignore_ascii_case("From");
+            }
+        } else if key.eq_ignore_ascii_case("i") {
+            if (!aar && key != "i")
+                || instance.is_some()
                 || body.starts_with('0')
                 || !body.bytes().all(|b| b.is_ascii_digit())
             {
@@ -341,7 +370,7 @@ fn arc_instance(name: &str, value: &str) -> Result<u64, Denial> {
                 return Err(InvalidArc);
             }
             instance = Some(i);
-        } else if key.eq_ignore_ascii_case("cv") && cv.replace(body).is_some() {
+        } else if key.eq_ignore_ascii_case("cv") && (key != "cv" || cv.replace(body).is_some()) {
             return Err(InvalidArc);
         }
     }
@@ -351,10 +380,10 @@ fn arc_instance(name: &str, value: &str) -> Result<u64, Denial> {
         if !cv.ok_or(InvalidArc)?.eq_ignore_ascii_case(expected) {
             return Err(InvalidArc);
         }
-    } else if cv.is_some() {
+    } else if cv.is_some() || (!aar && !signed_from) {
         return Err(InvalidArc);
     }
-    Ok(1_u64 << (i - 1))
+    Ok((1_u64 << (i - 1), spf_pass))
 }
 
 #[cfg(test)]
@@ -767,8 +796,58 @@ mod tests {
     }
 
     #[test]
+    fn arc_forwarding_requires_a_matching_original_spf_result() {
+        for (result, expected) in [
+            ("none", Err(InvalidArc)),
+            ("spf=fail (spf=pass)", Err(InvalidArc)),
+            ("dkim=pass reason=\"spf=pass\"", Err(InvalidArc)),
+            ("x-spf=pass", Err(InvalidArc)),
+            ("SpF/1=PaSs; dkim=fail", Ok(Trust::InternalRelayArc)),
+        ] {
+            let original = arc_set(1).replace("spf=pass", result);
+            let raw = format!("{RECEIVED}{}{original}{FROM}\r\n", arc_set(2));
+            let proof = Evidence {
+                spf: Spf::Fail,
+                arc: verified(2),
+                ..evidence(&raw)
+            };
+            assert_eq!(decide(proof).map(|d| d.trust), expected);
+        }
+    }
+
+    #[test]
+    fn every_arc_message_signature_requires_a_complete_list_covering_from() {
+        for (signed, expected) in [
+            ("s=mail", Err(InvalidArc)),
+            ("h=subject:x-from", Err(InvalidArc)),
+            ("h=from::subject", Err(InvalidArc)),
+            ("H=subject; h=from", Err(InvalidArc)),
+            ("h=from : aRc-SeAl", Err(InvalidArc)),
+            ("h=ARC-Message-Signature:from", Err(InvalidArc)),
+            ("h=from:ARC-Authentication-Results:date", Err(InvalidArc)),
+            ("h=from:x-arc-seal", Ok(Trust::InternalRelayArc)),
+            ("h=subject : FrOm : date", Ok(Trust::InternalRelayArc)),
+        ] {
+            let original = arc_set(1).replace("h=from", signed);
+            let raw = format!("{RECEIVED}{}{original}{FROM}\r\n", arc_set(2));
+            let proof = Evidence {
+                spf: Spf::Fail,
+                arc: verified(2),
+                ..evidence(&raw)
+            };
+            assert_eq!(decide(proof).map(|d| d.trust), expected);
+        }
+    }
+
+    #[test]
     fn arc_inconsistencies_reject_even_with_local_spf_pass() {
         let raw = format!("{RECEIVED}{}{}{FROM}\r\n", arc_set(2), arc_set(1));
+        let no_methods = raw.replacen("spf=pass", "(no checks; upstream) none", 1);
+        let proof = Evidence {
+            arc: verified(2),
+            ..evidence(&no_methods)
+        };
+        assert_eq!(decide(proof).map(|d| d.trust), Ok(Trust::InternalRelaySpf));
         for arc in [
             ArcEvidence::Absent,
             ArcEvidence::Failed,
@@ -791,11 +870,25 @@ mod tests {
             arc_set(1),
             arc_set(3),
             arc_set(2).replace("i=2;", "i=2; i=2;"),
+            arc_set(2).replace("ARC-Seal: i=2", "ARC-Seal: I=2"),
+            arc_set(2).replace("i=2; h=from", "I=2; h=from"),
+            arc_set(2).replace("cv=pass;", "CV=pass;"),
             arc_set(2).replace("i=2;", "i=+2;"),
             arc_set(2).replace("i=2;", "i=256;"),
             arc_set(2).replace("cv=pass;", "cv=fail;"),
             arc_set(2).replace("cv=pass;", "cv=pass; cv=pass;"),
+            arc_set(2).replace("cv=pass;", "cv=pass; h=from;"),
+            arc_set(2).replace("cv=pass;", "cv=pass; d=other.example;"),
+            arc_set(2).replace("h=from", "h=from:arc-seal"),
+            arc_set(2).replace("h=from", "h=from; h = subject"),
+            arc_set(2).replace("h=from", "h=from; H = subject"),
+            arc_set(2).replace("h=from", "h=from; bad key=value"),
             arc_set(2).replace("cv=pass;", ""),
+            arc_set(2).replace("relay.example; spf=pass", "relay.example"),
+            arc_set(2).replace("relay.example; spf=pass", "; spf=pass"),
+            arc_set(2).replace("relay.example; spf=pass", "i=2; relay.example; spf=pass"),
+            arc_set(2).replace("spf=pass", "(missing result)"),
+            arc_set(2).replace("spf=pass", "spf=pass; dkim="),
             arc_set(2).replace("ARC-Seal:", "ARC-Unknown:"),
             arc_set(2).replace("ARC-Seal:", "Other:"),
         ] {

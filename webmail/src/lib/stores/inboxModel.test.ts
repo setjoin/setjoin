@@ -4,6 +4,7 @@ import {
 	computeCounts,
 	resolveViewMailbox,
 	selectionFromUrl,
+	replyRecipients,
 	replyAllRecipients,
 } from './inboxModel';
 import type { Email, Mailbox } from '$lib/types/jmap';
@@ -26,6 +27,16 @@ const FIXTURE: Mailbox[] = [
 ];
 
 describe('resolveViewMailbox', () => {
+	it.each(['inbox', 'sent', 'drafts', 'trash'] as const)('ignores a user label with the %s role', (view) => {
+		const label = makeMailbox('label', { role: view, myRights: { mayRename: true } });
+		const folder = makeMailbox('system', { role: view });
+		expect(resolveViewMailbox(view, [label, folder])).toBe(folder);
+		expect(resolveViewMailbox(view, [label])).toBeNull();
+		expect(computeListFilter({
+			view, mailboxes: [label], tagFilter: null, searchFilter: {},
+		})).toEqual({ inMailbox: '__no_match__' });
+	});
+
 	it('maps inbox to role=inbox mailbox', () => {
 		const mb = resolveViewMailbox('inbox', FIXTURE);
 		expect(mb?.id).toBe('mb1');
@@ -224,8 +235,10 @@ describe('computeListFilter', () => {
 			name: 'Archive',
 			role: 'archive',
 			myRights: { mayRename: true, mayDelete: true },
+			totalEmails: 12,
 		});
 		const mailboxes = [...FIXTURE, userArchive];
+		expect(computeCounts(mailboxes).tagCounts.mb11).toBe(12);
 		expect(computeListFilter({
 			view: 'all', tagFilter: null, mailboxes,
 			searchFilter: parseSearch('in:Archive Harbor', mailboxes),
@@ -315,6 +328,14 @@ describe('computeListFilter', () => {
 });
 
 describe('computeCounts', () => {
+	it('counts a user label with the Inbox role separately from Inbox unread mail', () => {
+		const label = makeMailbox('label', { role: 'inbox', tagType: 'user', unreadEmails: 9, totalEmails: 12 });
+		const folder = makeMailbox('system', { role: 'inbox', unreadEmails: 2 });
+		expect(computeCounts([label, folder])).toEqual({
+			inboxUnread: 2, snoozedTotal: 0, tagCounts: { label: 12 },
+		});
+	});
+
 	it('inboxUnread from Inbox mailbox unreadEmails', () => {
 		const mailboxes: Mailbox[] = [
 			makeMailbox('mb-inbox', { role: 'inbox', name: 'Inbox', unreadEmails: 7 }),
@@ -458,6 +479,36 @@ describe('replyAllRecipients (A2)', () => {
 	it('returns empty To when there is no sender', () => {
 		const r = replyAllRecipients({ ...base, from: [] }, 'me@example.com');
 		expect(r.to).toEqual([]);
+	});
+
+	it('keeps all Reply-To addresses in order and removes duplicates, the actor and shared identities', () => {
+		const message = {
+			...base,
+			replyTo: [
+				{ email: ' ' }, { email: ' Alice+desk@example.com ' }, { email: 'me@example.com' },
+				{ email: 'bob@example.com' }, { email: 'ALICE+desk@example.com' },
+			],
+			cc: [{ email: 'SHARED@example.com' }, { email: ' Alias@example.com ' }, { email: 'carol@example.com' }],
+			bcc: [{ email: 'blind@example.com' }],
+		};
+		const aliases = ['shared@example.com', 'alias@example.com'];
+		const to = ['Alice+desk@example.com', 'bob@example.com'];
+		expect(replyRecipients(message, ' ME@example.com ', aliases)).toEqual({ to, cc: [] });
+		expect(replyAllRecipients(message, 'me@example.com', aliases)).toEqual({ to, cc: ['carol@example.com'] });
+		expect(message.from).toBe(base.from);
+	});
+
+	it('falls back only for absent or blank Reply-To, never for self or an ambiguous recipient', () => {
+		const actor = 'me@example.com';
+		expect(replyRecipients({ ...base, replyTo: [{ email: ' ' }] }, actor).to).toEqual(['alice@example.com']);
+		for (const bad of ['ME@example.com', 'a@example.com,b@example.com', 'a@example.com\r\nCc: b@example.com']) {
+			expect(replyRecipients({ ...base, replyTo: [{ email: bad }] }, actor).to).toEqual([]);
+		}
+		const oversized = Array.from({ length: 1001 }, (_, i) => ({ email: i + '@example.com' }));
+		expect(replyAllRecipients({ ...base, cc: oversized }, actor)).toEqual({ to: [], cc: [] });
+		expect(replyAllRecipients({ ...base, from: [{ email: actor }] }, actor)).toEqual({
+			to: ['bob@example.com'], cc: ['carol@example.com'],
+		});
 	});
 });
 

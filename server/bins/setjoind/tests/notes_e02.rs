@@ -88,6 +88,7 @@ async fn notes_e02_outlook_import() {
         assert_eq!(detail["status"],"cancelled");
         let (_,replay) = call_json(&route,Method::POST,&run,token,Some(&op_key(2)),Some(&first)).await;
         assert_eq!(replay,ran);
+        check_imported_list_search(&route, token).await;
 
         let large = json!({"targetMode":"quick_notes","items":vec![json!({"title":"x".repeat(190000)});3]});
         assert_eq!(call_json(&route,Method::POST,path,token,Some(&op_key(8)),Some(&large)).await.0,201);
@@ -100,4 +101,53 @@ async fn notes_e02_outlook_import() {
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+async fn check_imported_list_search(route: &NotesRoute<TestKeys>, token: Option<&str>) {
+    let task = json!({"type":"taskItem","content":[
+        {"type":"paragraph","content":[]},
+        {"type":"text","text":"Cup\t"},
+        {"type":"text","text":"4"}
+    ]});
+    let row = json!({"type":"listItem","content":[
+        {"type":"text","text":"Tea\t2"},
+        {"type":"paragraph","content":[{"type":"text","text":"Total"}]},
+        {"type":"taskList","content":[task,task]}
+    ]});
+    let record = json!({
+        "sourceAccountKey":"private","sourceItemId":"supplies","title":"Supplies",
+        "content":{"type":"doc","content":[{"type":"bulletList","content":[row]}]}
+    });
+    let package = json!({"targetMode":"quick_notes","items":[record]});
+    let path = "/api/notes/imports";
+    let (status, created) = call_json(
+        route,
+        Method::POST,
+        path,
+        token,
+        Some(&op_key(11)),
+        Some(&package),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let run = format!("{path}/{}/run", created["batchId"].as_str().unwrap());
+    let revision = json!({"expectedRevision":1});
+    let (status, ran) = call_json(
+        route,
+        Method::POST,
+        &run,
+        token,
+        Some(&op_key(12)),
+        Some(&revision),
+    )
+    .await;
+    assert_eq!(status, 200, "{ran}");
+    assert_eq!(ran["status"], "completed");
+
+    let query = "/api/notes/search?q=2%20Total";
+    let (status, hits) = call_json(route, Method::GET, query, token, None, None).await;
+    assert_eq!(status, 200, "{hits}");
+    assert_eq!(hits["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(hits["items"][0]["title"], "Supplies");
+    assert_eq!(hits["items"][0]["snippet"], "Tea 2 Total Cup 4 Cup 4");
 }

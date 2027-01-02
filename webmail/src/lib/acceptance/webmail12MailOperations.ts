@@ -1,5 +1,7 @@
 /** W12 (#902). Pure Stage-0 transitions over synthetic snapshots and normalized receipts. */
+import { SvelteSet } from 'svelte/reactivity';
 import { LOCATION_ROLES, type LocationRole } from '../stores/tagHelpers';
+import { canIncrement, hasGrant, hasMissingEntry } from './evidenceBounds';
 
 export const webmail12 = Object.freeze({
 	enabled: false,
@@ -56,17 +58,18 @@ export function updateDraft(draft: Draft, event: DraftEvent): Draft {
 			return next({ view: 'open' });
 		case 'save':
 		case 'retry':
-			return draft.save === (event === 'save' ? 'dirty' : 'failed')
+			return canIncrement(draft.attempt) && draft.save === (event === 'save' ? 'dirty' : 'failed')
 				? next({ save: 'pending', attempt: draft.attempt + 1 }) : next({});
 	}
 	if (event.kind === 'edit') {
-		if (draft.view !== 'open' || draft[event.field] === event.value) return next({});
+		if ((event.field !== 'subject' && event.field !== 'body') || typeof event.value !== 'string') return next({});
+		if (draft.view !== 'open' || draft[event.field] === event.value || !canIncrement(draft.revision)) return next({});
 		return next({ [event.field]: event.value, revision: draft.revision + 1, save: 'dirty' });
 	}
-	if (draft.save !== 'pending' || event.accountId !== draft.accountId ||
+	if (event.kind !== 'receipt' || draft.save !== 'pending' || event.accountId !== draft.accountId ||
 		event.windowId !== draft.windowId || event.revision !== draft.revision ||
 		event.attempt !== draft.attempt) return next({});
-	if (!event.savedId?.trim()) return next({ save: 'failed' });
+	if (typeof event.savedId !== 'string' || !event.savedId.trim()) return next({ save: 'failed' });
 	return next({
 		save: 'clean', draftId: event.savedId,
 		view: draft.view === 'confirm-exit' ? 'closed' : draft.view,
@@ -99,14 +102,15 @@ export function updateSearch(
 	if (dialog.status === 'saved' || dialog.status === 'cancelled') return next({});
 	if (typeof event === 'string') {
 		if (event === 'cancel' || event === 'escape') return next({ status: 'cancelled' });
+		if (event !== 'save' && event !== 'enter' && event !== 'retry') return next({});
 		if (dialog.status !== (event === 'retry' ? 'failed' : 'editing') ||
-			!dialog.name.trim() || !dialog.query.trim()) return next({});
+			!dialog.name.trim() || !dialog.query.trim() || !canIncrement(dialog.attempt)) return next({});
 		return next({ status: 'saving', attempt: dialog.attempt + 1 });
 	}
 	if (dialog.status !== 'saving' || event.accountId !== dialog.accountId ||
 		event.dialogId !== dialog.dialogId || event.attempt !== dialog.attempt) return next({});
 	const row = event.created;
-	return row?.id.trim() && row.name === dialog.name && row.query === dialog.query
+	return typeof row?.id === 'string' && row.id.trim() && row.name === dialog.name && row.query === dialog.query
 		? next({ status: 'saved', savedId: row.id }) : next({ status: 'failed' });
 }
 
@@ -123,7 +127,7 @@ export function selectMailView(
 		Object.freeze({ navigation, pane: 'list', kind: destination.kind, accountId, scope, current, query });
 	switch (destination.kind) {
 		case 'shared':
-			return allowedShared.includes(destination.accountId)
+			return hasGrant(allowedShared, destination.accountId)
 				? list(destination.accountId, 'inbox', destination.accountId) : null;
 		case 'saved': {
 			const search = destination.search;
@@ -161,7 +165,7 @@ function separate(a: Rect, b: Rect): boolean {
 
 /** Synthetic CSS-pixel measurements for Skip and the visible quick filters. */
 export function usableTouchTargets(width: number, skip: Rect, filters: readonly Rect[]): boolean {
-	if (!nonNegative(width) || filters.length === 0) return false;
+	if (!nonNegative(width) || filters.length === 0 || hasMissingEntry(filters)) return false;
 	const targets = [skip, ...filters];
 	return targets.every((a, i) =>
 		validRect(a) && a.width >= 44 && a.height >= 44 && a.x + a.width <= width &&
@@ -214,7 +218,7 @@ function location(tag: MailTag): boolean {
 }
 
 export function validMailTags(tags: readonly MailTag[]): boolean {
-	return tags.every(tag => tag.id.trim() !== '') && new Set(tags.map(tag => tag.id)).size === tags.length &&
+	return [...tags].every(tag => !!tag?.id.trim()) && new SvelteSet(tags.map(tag => tag.id)).size === tags.length &&
 		tags.filter(location).length <= 1 &&
 		tags.filter(tag => tag.role === 'scheduled' || tag.role === 'snoozed').length <= 1;
 }
@@ -224,7 +228,7 @@ function sameTarget(a: Target, b: Target): boolean {
 }
 
 function snapshot(items: readonly MailItem[]) {
-	return Object.freeze(items.map(item => Object.freeze({
+	return Object.freeze(items.map(item => item && Object.freeze({
 		...item, tags: Object.freeze(item.tags.map(tag => Object.freeze({ ...tag }))),
 	})));
 }
@@ -241,6 +245,7 @@ function move(
 	items: readonly MailItem[], target: Target, destination: MailTag | null,
 	receipt: MailReceipt | null, fallback: string | null,
 ) {
+	if (hasMissingEntry(items)) return report(items, 'invalid', null, fallback);
 	const [item, duplicate] = items.filter(row => sameTarget(row, target));
 	if (!item) return report(items, 'missing', null, fallback);
 	if (!target.accountId.trim() || !target.messageId.trim() || duplicate || !validMailTags(item.tags)) {
@@ -267,8 +272,9 @@ export function moveToTrash(
 	items: readonly MailItem[], target: Target, writable: boolean,
 	trashIds: readonly string[], receipt: MailReceipt | null,
 ) {
+	if (writable !== true || !Array.isArray(trashIds) || trashIds.length !== 1) return report(items, 'hidden');
 	const [id] = trashIds;
-	if (!writable || trashIds.length !== 1 || !id?.trim()) return report(items, 'hidden');
+	if (typeof id !== 'string' || !id.trim()) return report(items, 'hidden');
 	return move(items, target, { id, role: 'trash' }, receipt, null);
 }
 
@@ -294,18 +300,23 @@ export function notificationClick(
 ) {
 	const id = click.messageId;
 	const focusId = id?.trim() ?? '';
-	const link = (value: string) => `/inbox?t=${encodeURIComponent(value)}`;
+	const focus = click.action === 'archive' && focusId ? focusId : click.threadId ?? focusId;
+	// In Unicode mode this range matches only unpaired surrogates, which cannot be URI encoded.
+	if (/[\uD800-\uDFFF]/u.test(focus)) return report(items, 'invalid', null, '/inbox?t=');
+	const link = `/inbox?t=${encodeURIComponent(focus)}`;
 	if (click.action !== 'archive' || !id || !focusId) {
-		return report(items, 'focus', null, link(click.threadId ?? focusId));
+		return report(items, 'focus', null, link);
 	}
 	if (inFlight.includes(id)) return report(items, 'in-flight');
+	if (hasMissingEntry(inFlight)) return report(items, 'invalid', null, link);
 	const accountId = discovery?.primaryAccounts?.[MAIL];
-	const account = accountId && discovery?.accounts?.[accountId];
+	const account = typeof accountId === 'string' ? discovery?.accounts?.[accountId] : undefined;
+	const mail = account?.accountCapabilities?.[MAIL];
 	if (!discovery || discovery.path !== webmail12.discovery || discovery.redirected !== false ||
 		(discovery.apiUrl !== '/jmap' && discovery.apiUrl !== origin + '/jmap') ||
-		!accountId || !/^[1-9]\d{0,18}$/.test(accountId) ||
+		typeof accountId !== 'string' || !/^[1-9]\d{0,18}$/.test(accountId) ||
 		(accountId.length === 19 && accountId > '9223372036854775807') ||
 		!account || account.isPersonal !== true || account.isReadOnly !== false ||
-		!account.accountCapabilities?.[MAIL]) return report(items, 'session-failed', null, link(focusId));
-	return move(items, { accountId, messageId: id }, null, receipt, link(focusId));
+		!mail || typeof mail !== 'object' || Array.isArray(mail)) return report(items, 'session-failed', null, link);
+	return move(items, { accountId, messageId: id }, null, receipt, link);
 }

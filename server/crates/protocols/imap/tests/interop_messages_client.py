@@ -17,8 +17,10 @@ def text(items):
     ]
 
 
-def esearch(c):
-    return text(c.response("ESEARCH")[1])
+def search_result(reply):
+    # Ordinary imaplib callers receive bytes directly, including b"" for no hits.
+    typ, data = reply
+    return [typ] + [item.decode() for item in data]
 
 
 out["login"] = c.login("alice@imap2.test", "imap2-app-token-alice")[0]
@@ -27,17 +29,19 @@ typ, data = c.fetch("1:2", "(FLAGS)")
 out["fetch"] = [typ] + text(data)
 typ, data = c.uid("FETCH", "11", "(UID)")
 out["uid_fetch"] = [typ] + text(data)
-out["search_unseen"] = [c.search(None, "UNSEEN")[0]] + esearch(c)
-out["uid_search_from"] = [c.uid("SEARCH", "FROM", "example.org")[0]] + esearch(c)
-out["search_subject"] = [c.search(None, "SUBJECT", '"needle"')[0]] + esearch(c)
+out["search_unseen"] = search_result(c.search(None, "UNSEEN"))
+out["uid_search_from"] = search_result(c.uid("SEARCH", "FROM", "example.org"))
+out["search_subject"] = search_result(c.search(None, "SUBJECT", '"needle"'))
+out["search_empty"] = search_result(c.search(None, "SUBJECT", '"Bob private"'))
+out["uid_search_empty"] = search_result(c.uid("SEARCH", "SUBJECT", '"Bob private"'))
 typ, data = c.store("1", "+FLAGS", "(\\Flagged)")
 out["store_add"] = [typ] + text(data)
 typ, data = c.uid("STORE", "5", "FLAGS", "(\\Seen \\Answered)")
 out["uid_store_replace"] = [typ] + text(data)
 typ, data = c.store("3", "+FLAGS.SILENT", "(\\Deleted)")
 out["store_silent"] = [typ] + text(data)
-out["search_deleted_now"] = [c.search(None, "DELETED")[0]] + esearch(c)
-out["search_undeleted"] = [c.uid("SEARCH", "UNDELETED")[0]] + esearch(c)
+out["search_deleted_now"] = search_result(c.search(None, "DELETED"))
+out["search_undeleted"] = search_result(c.uid("SEARCH", "UNDELETED"))
 out["fetch_missing"] = [c.fetch("99", "(FLAGS)")[0]]
 out["store_bad"] = None
 try:

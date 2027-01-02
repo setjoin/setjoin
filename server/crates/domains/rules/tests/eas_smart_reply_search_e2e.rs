@@ -1,13 +1,8 @@
 //! ActiveSync mailbox Search through disclosure and subsequent smart mail admission.
 
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+use setjoin_http_wire::eas_search as wire;
 use setjoin_rules::eas_push_search_scope_guard::MAX_RESULTS;
-
-// Exercise the production codecs without adding HTTP dependencies to the domain.
-#[path = "../../../http-wire/src/wbxml.rs"]
-mod wbxml;
-#[path = "../../../http-wire/src/eas_search.rs"]
-mod wire;
 
 // As in eas_push_search_e2e, substitute only the database-minted identities.
 // The guard still calls the real mailbox authority methods.

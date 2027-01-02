@@ -199,12 +199,21 @@ impl UrlDetonationQuotaGuard {
         }
     }
 
+    // Even a rejected operation observes time for other outstanding attempts.
+    fn observe_time(&mut self, now_ms: i64) {
+        if !self.tenants.is_empty() && now_ms.checked_add(DAY_MS).is_some() {
+            self.last_ms = self.last_ms.max(now_ms);
+        }
+    }
+
     pub fn admit(
         &mut self,
         policy: TenantPolicy,
         url: &str,
         now_ms: i64,
     ) -> Result<Attempt, Denial> {
+        // Preserve elapsed time for outstanding attempts even on early rejection.
+        self.observe_time(now_ms);
         let tenant = policy.tenant_id;
         if tenant <= 0 {
             return Err(Denial::InvalidTenant);
@@ -232,8 +241,7 @@ impl UrlDetonationQuotaGuard {
         chain.try_reserve(slots).map_err(|_| Denial::AtCapacity)?;
         chain.push(hash);
 
-        // Even a quota denial observes a valid clock tick. A subsequent
-        // rollback must not extend an outstanding attempt.
+        // Establish the clock on the first charge, too.
         self.last_ms = now_ms;
         if let Some(bucket) = self.tenants.get_mut(&tenant) {
             bucket.charge(policy.max_per_day, now_ms, expiry)?;
@@ -254,7 +262,8 @@ impl UrlDetonationQuotaGuard {
         })
     }
 
-    fn check_chain(&self, attempt: &mut Attempt) -> Result<(), Denial> {
+    fn check_chain(&mut self, attempt: &mut Attempt, now_ms: i64) -> Result<(), Denial> {
+        self.observe_time(now_ms);
         if !Arc::ptr_eq(&self.identity, &attempt.issuer) {
             return Err(Denial::InvalidState);
         }
@@ -272,27 +281,25 @@ impl UrlDetonationQuotaGuard {
     }
 
     fn remaining(
-        &mut self,
+        &self,
         attempt: &mut Attempt,
         now_ms: i64,
         phase: Phase,
     ) -> Result<Duration, Denial> {
-        if self.last_ms >= attempt.deadline_ms {
-            attempt.timeout();
-            return Err(Denial::TimedOut);
-        }
         if now_ms < 0 || now_ms < self.last_ms || now_ms.checked_add(DAY_MS).is_none() {
+            if self.last_ms >= attempt.deadline_ms {
+                attempt.timeout();
+                return Err(Denial::TimedOut);
+            }
             return Err(Denial::InvalidTime);
         }
         if now_ms >= attempt.deadline_ms {
-            self.last_ms = now_ms;
             attempt.timeout();
             return Err(Denial::TimedOut);
         }
         if attempt.phase != phase || !self.tenants.contains_key(&attempt.tenant_id) {
             return Err(Denial::InvalidState);
         }
-        self.last_ms = now_ms;
         Ok(Duration::from_millis(attempt.deadline_ms.abs_diff(now_ms)))
     }
 
@@ -303,7 +310,7 @@ impl UrlDetonationQuotaGuard {
         answers: &[IpAddr],
         now_ms: i64,
     ) -> Result<(SocketAddr, Duration), Denial> {
-        self.check_chain(attempt)?;
+        self.check_chain(attempt, now_ms)?;
         let remaining = self.remaining(attempt, now_ms, Phase::AwaitingDns)?;
         let Some(&peer) = answers.first().filter(|_| {
             answers.len() <= MAX_DNS_ANSWERS && answers.iter().copied().all(public_address)
@@ -322,7 +329,7 @@ impl UrlDetonationQuotaGuard {
         url: &str,
         now_ms: i64,
     ) -> Result<(), Denial> {
-        self.check_chain(attempt)?;
+        self.check_chain(attempt, now_ms)?;
         let next = target(url);
         if let Ok((hash, _)) = &next {
             self.check_hash(attempt.tenant_id, hash)
@@ -343,7 +350,7 @@ impl UrlDetonationQuotaGuard {
 
     /// A late successful response is still a terminal timeout.
     pub fn finish(&mut self, attempt: &mut Attempt, now_ms: i64) -> Result<(), Denial> {
-        self.check_chain(attempt)?;
+        self.check_chain(attempt, now_ms)?;
         self.remaining(attempt, now_ms, Phase::InFlight)?;
         attempt.phase = Phase::Finished;
         Ok(())
@@ -899,6 +906,98 @@ mod tests {
             guard.admit(other, URL, DAY_MS).err(),
             Some(Denial::AtCapacity)
         );
+    }
+
+    #[test]
+    fn late_completion_advances_the_clock_for_other_attempts() {
+        let mut guard = UrlDetonationQuotaGuard::default();
+        let mut first = guard.admit(POLICY, URL, 0).unwrap();
+        guard.dispatch(&mut first, &[PUBLIC], 0).unwrap();
+        let mut second = guard.admit(POLICY, NEXT, 50).unwrap();
+        guard.dispatch(&mut second, &[PUBLIC], 100).unwrap();
+
+        assert_eq!(guard.finish(&mut first, 150), Err(Denial::TimedOut));
+        assert_eq!(guard.finish(&mut second, 149), Err(Denial::TimedOut));
+        assert_eq!(guard.finish(&mut second, 150), Err(Denial::TimedOut));
+    }
+
+    #[test]
+    fn rejected_transitions_preserve_other_attempts_deadlines() {
+        let mut guard = UrlDetonationQuotaGuard::default();
+        let mut first = guard.admit(POLICY, URL, 0).unwrap();
+        guard.dispatch(&mut first, &[PUBLIC], 0).unwrap();
+        let mut second = guard.admit(POLICY, NEXT, 10).unwrap();
+
+        assert_eq!(guard.finish(&mut second, 100), Err(Denial::InvalidState));
+        assert_eq!(guard.finish(&mut first, 99), Err(Denial::TimedOut));
+        guard.dispatch(&mut second, &[PUBLIC], 100).unwrap();
+        assert_eq!(guard.finish(&mut first, 110), Err(Denial::TimedOut));
+        assert_eq!(guard.finish(&mut second, 109), Err(Denial::TimedOut));
+    }
+
+    #[test]
+    fn rejected_foreign_attempt_preserves_local_deadlines() {
+        let mut guard = UrlDetonationQuotaGuard::default();
+        let mut local = guard.admit(POLICY, URL, 0).unwrap();
+        guard.dispatch(&mut local, &[PUBLIC], 0).unwrap();
+        let mut issuer = UrlDetonationQuotaGuard::default();
+        let mut foreign = issuer.admit(POLICY, NEXT, 10).unwrap();
+        issuer.dispatch(&mut foreign, &[PUBLIC], 10).unwrap();
+
+        assert_eq!(guard.finish(&mut foreign, 100), Err(Denial::InvalidState));
+        assert_eq!(guard.finish(&mut local, 99), Err(Denial::TimedOut));
+        assert_eq!(issuer.finish(&mut foreign, 100), Ok(()));
+        assert!(guard.admit(POLICY, NEXT, 100).is_ok());
+    }
+
+    #[test]
+    fn verdict_denials_preserve_the_clock_for_other_attempts() {
+        let mut guard = UrlDetonationQuotaGuard::default();
+        let mut first = guard.admit(POLICY, URL, 0).unwrap();
+        let mut second = guard.admit(POLICY, NEXT, 10).unwrap();
+        guard.dispatch(&mut first, &[PUBLIC], 10).unwrap();
+        guard.mark_malicious(1, URL).unwrap();
+
+        assert_eq!(
+            guard.admit(POLICY, URL, i64::MAX).err(),
+            Some(Denial::Malicious)
+        );
+        assert_eq!(guard.admit(POLICY, URL, 20).err(), Some(Denial::Malicious));
+        assert_eq!(
+            guard.dispatch(&mut second, &[PUBLIC], 19),
+            Err(Denial::InvalidTime)
+        );
+        guard.dispatch(&mut second, &[PUBLIC], 20).unwrap();
+        assert_eq!(guard.finish(&mut first, 110), Err(Denial::Malicious));
+        assert_eq!(guard.finish(&mut second, 109), Err(Denial::TimedOut));
+    }
+
+    #[test]
+    fn rejected_admissions_preserve_deadlines_without_charging() {
+        let invalid_tenant = TenantPolicy {
+            tenant_id: 0,
+            ..POLICY
+        };
+        let invalid_policy = TenantPolicy {
+            max_per_day: 0,
+            ..POLICY
+        };
+        for (policy, url, reason) in [
+            (invalid_tenant, NEXT, Denial::InvalidTenant),
+            (POLICY, "", Denial::InvalidUrl),
+            (invalid_policy, NEXT, Denial::InvalidPolicy),
+        ] {
+            let mut guard = UrlDetonationQuotaGuard::default();
+            let mut attempt = guard.admit(POLICY, URL, 0).unwrap();
+            guard.dispatch(&mut attempt, &[PUBLIC], 1).unwrap();
+            assert_eq!(guard.admit(policy, url, 100).err(), Some(reason));
+            assert_eq!(guard.finish(&mut attempt, 99), Err(Denial::TimedOut));
+            assert!(guard.admit(POLICY, NEXT, 100).is_ok());
+            assert_eq!(
+                guard.admit(POLICY, NEXT, 100).err(),
+                Some(Denial::QuotaExceeded)
+            );
+        }
     }
 
     #[test]

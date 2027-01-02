@@ -36,6 +36,19 @@ fn shape_bounds(reg: &ObjectRegistry, id: ObjectId) -> Bounds {
         .expect("shape bounds")
 }
 
+fn transformed_group(
+    reg: &mut ObjectRegistry,
+    children: &[ObjectId],
+    transform: GroupTransform,
+) -> Result<ObjectId, ObjectError> {
+    let id = reg.group_objects(children)?;
+    let Some(SlideObject::Group(group)) = reg.get_mut(id) else {
+        return Err(ObjectError::NotAGroup(id));
+    };
+    group.transform = transform;
+    Ok(id)
+}
+
 #[test]
 fn nested_groups_ungroup_and_cycle_depth_rejections() {
     let slide = SlideId(256);
@@ -323,6 +336,64 @@ fn move_propagation_align_modes_and_checked_overflow() {
             degrees: 500
         }
     );
+}
+
+#[test]
+fn connector_group_moves_require_the_entire_requested_box() -> Result<(), ObjectError> {
+    let slide = SlideId(261);
+    let mut reg = ObjectRegistry::new(slide);
+    let top = insert_shape(&mut reg, "Top", bounds(100, 0, 20, 20));
+    let bottom = insert_shape(&mut reg, "Bottom", bounds(100, 100, 20, 20));
+    let link = insert_connector(&mut reg, "Pinned");
+    reg.connect_objects(
+        link,
+        ConnectorEndpoint::object(slide, top, 3),
+        ConnectorEndpoint::object(slide, bottom, 3),
+    )?;
+    let group = reg.group_objects(&[link])?;
+    let outer = reg.group_objects(&[group])?;
+    let before = reg.clone();
+    reg.move_by(group, 0, 0)?;
+    reg.move_object(outer, 100, 10)?;
+    reg.align_objects(&[group], AlignMode::Left, AlignReference::SelectionBounds)?;
+    assert_eq!(reg, before);
+
+    let constrained = ObjectError::GroupBoundsMismatch { group };
+    assert_eq!(reg.move_by(group, 5, 0), Err(constrained.clone()));
+    assert_eq!(reg, before);
+    assert_eq!(
+        reg.move_object(outer, 100, 11),
+        Err(ObjectError::GroupBoundsMismatch { group: outer })
+    );
+    assert_eq!(reg, before);
+
+    // Moving only the top target puts the left edge at 40 but stretches
+    // the vertical link. Both edits must roll back, in either input order.
+    let reference = AlignReference::Bounds(bounds(40, 0, 200, 200));
+    for ids in [[top, group], [group, top]] {
+        assert_eq!(
+            reg.align_objects(&ids, AlignMode::Left, reference),
+            Err(constrained.clone())
+        );
+        assert_eq!(reg, before);
+    }
+
+    // The link can move if both targets move in the same alignment.
+    reg.align_objects(&[group, top, bottom], AlignMode::Left, reference)?;
+    assert_eq!(shape_bounds(&reg, group), bounds(40, 10, 0, 100));
+    assert_eq!(shape_bounds(&reg, outer), bounds(40, 10, 0, 100));
+    assert_eq!(shape_bounds(&reg, top).x, 40);
+    assert_eq!(shape_bounds(&reg, bottom).x, 40);
+
+    reg.connect_objects(
+        link,
+        ConnectorEndpoint::object(slide, top, 3),
+        ConnectorEndpoint::free(Point::new(200, 110)),
+    )?;
+    let mixed = reg.clone();
+    assert_eq!(reg.move_by(group, -20, 0), Err(constrained));
+    assert_eq!(reg, mixed);
+    reg.validate()
 }
 
 #[test]
@@ -889,6 +960,197 @@ fn copy_and_duplicate_preserve_hierarchy_metadata_and_remap_connectors() {
     duplicate_registry
         .validate()
         .expect("valid single duplicate");
+}
+
+#[test]
+fn partial_copies_compose_omitted_groups_once_before_detaching() -> Result<(), ObjectError> {
+    let slide = SlideId(282);
+    let mut source = ObjectRegistry::new(slide);
+    let shape = insert_shape(&mut source, "Panel", bounds(0, 0, 20, 20));
+    let child = source.group_objects(&[shape])?;
+    let inside = insert_connector(&mut source, "Internal link");
+    source.connect_objects(
+        inside,
+        ConnectorEndpoint::object(slide, shape, 1),
+        ConnectorEndpoint::free(Point::new(20, 10)),
+    )?;
+    let panel = transformed_group(
+        &mut source,
+        &[child, inside],
+        GroupTransform {
+            rotation_deg: 30,
+            ..GroupTransform::default()
+        },
+    )?;
+    let omitted = insert_shape(&mut source, "Omitted", bounds(80, 0, 20, 20));
+    let link = insert_connector(&mut source, "External link");
+    source.connect_objects(
+        link,
+        ConnectorEndpoint::object(slide, omitted, 0),
+        ConnectorEndpoint::free(Point::new(20, 10)),
+    )?;
+    let turn = transformed_group(
+        &mut source,
+        &[panel, omitted, link],
+        GroupTransform {
+            rotation_deg: 90,
+            ..GroupTransform::default()
+        },
+    )?;
+    let extent = insert_shape(&mut source, "Extent", bounds(180, 80, 20, 20));
+    transformed_group(
+        &mut source,
+        &[turn, extent],
+        GroupTransform {
+            flip_horizontal: true,
+            ..GroupTransform::default()
+        },
+    )?;
+    let before = source.clone();
+    let mut target = ObjectRegistry::new(SlideId(283));
+    // Selecting the shape explicitly as well must not promote it twice.
+    let copy = source.copy_selection_to(&[shape, link, panel], &mut target)?;
+    assert_eq!(source, before);
+    let copied_panel = copy.id_map[&panel];
+    let copied_link = copy.id_map[&link];
+    let copied_shape = copy.id_map[&shape];
+    assert_eq!(copy.copied_roots, [copied_panel, copied_link]);
+    // The center (10,10) rotates about (50,10) to (50,-30), then
+    // reflects about x=100 to (150,-30). The mirror reverses both turns.
+    let placed = bounds(140, -40, 20, 20);
+    let orientation = GroupTransform {
+        rotation_deg: -120,
+        flip_horizontal: true,
+        flip_vertical: false,
+    };
+    for id in [copied_panel, copy.id_map[&child], copied_shape] {
+        assert_eq!(shape_bounds(&target, id), placed);
+    }
+    assert_eq!(
+        target.get(copied_panel).map(SlideObject::transform),
+        Some(orientation)
+    );
+    assert_eq!(
+        target.get(copied_shape).map(SlideObject::transform),
+        Some(GroupTransform::default())
+    );
+    assert!(
+        matches!(target.get(copy.id_map[&inside]), Some(SlideObject::Connector(c))
+        if c.start == Some(ConnectorAnchor::Object { object: copied_shape, site_index: 1 })
+        && c.end == Some(ConnectorAnchor::Free(Point::new(160, -30))))
+    );
+
+    // The retained free end crosses the two omitted transforms. The other
+    // end is already absolute when it is detached from the omitted shape.
+    let detached = Point::new(140, 50);
+    assert_eq!(copy.diagnostics.len(), 1);
+    assert_eq!(copy.diagnostics[0].copied_connector, copied_link);
+    assert_eq!(copy.diagnostics[0].detached_to, detached);
+    assert!(
+        matches!(target.get(copied_link), Some(SlideObject::Connector(c))
+        if c.start == Some(ConnectorAnchor::Free(detached))
+        && c.end == Some(ConnectorAnchor::Free(Point::new(150, -20))))
+    );
+    target.validate()?;
+
+    // Promoting the leaf directly in the same slide produces the same
+    // geometry as ungrouping the retained hierarchy on the target.
+    let duplicate = duplicate_slide_objects(&mut source, &[shape, link])?;
+    let promoted = duplicate.id_map[&shape];
+    assert_eq!(shape_bounds(&source, promoted), placed);
+    assert_eq!(
+        source.get(promoted).map(SlideObject::transform),
+        Some(orientation)
+    );
+    assert_eq!(duplicate.diagnostics[0].detached_to, detached);
+    target.ungroup_object(copied_panel)?;
+    target.ungroup_object(copy.id_map[&child])?;
+    assert_eq!(shape_bounds(&target, copied_shape), placed);
+    assert_eq!(
+        target.get(copied_shape).map(SlideObject::transform),
+        Some(orientation)
+    );
+    for id in before.reading_order_sequence()? {
+        assert_eq!(source.get(id), before.get(id));
+    }
+    source.validate()?;
+    target.validate()
+}
+
+#[test]
+fn promotion_overflow_rolls_back_both_copy_modes() -> Result<(), ObjectError> {
+    let mut source = ObjectRegistry::new(SlideId(284));
+    let x = i64::MAX - 100;
+    let first = insert_shape(&mut source, "First", bounds(x, 0, 100, 100));
+    let last = insert_shape(&mut source, "Last", bounds(x, 400, 100, 100));
+    transformed_group(
+        &mut source,
+        &[first, last],
+        GroupTransform {
+            rotation_deg: -90,
+            ..GroupTransform::default()
+        },
+    )?;
+    let mut target = ObjectRegistry::new(SlideId(285));
+    insert_shape(&mut target, "Existing", bounds(0, 0, 10, 10));
+    let original = source.clone();
+    let existing = target.clone();
+    let overflow = ObjectError::Geometry {
+        object: Some(last),
+        error: GeometryError::Overflow,
+    };
+    assert_eq!(
+        source.copy_selection_to(&[first, last], &mut target),
+        Err(overflow.clone())
+    );
+    assert_eq!(target, existing);
+    assert_eq!(source, original);
+    assert_eq!(
+        duplicate_slide_objects(&mut source, &[first, last]),
+        Err(overflow)
+    );
+    assert_eq!(source, original);
+    Ok(())
+}
+
+#[test]
+fn split_validates_coverage_before_trusting_the_origin() -> Result<(), TableError> {
+    let mut table = EditableTable::new(
+        ObjectMeta::new(ObjectId(2), "Labels"),
+        bounds(0, 0, 300, 20),
+        1,
+        3,
+    )?;
+    table.edit_cell_text(0, 0, "Heading")?;
+    table.edit_cell_text(0, 1, "Subtitle")?;
+    table.edit_cell_text(0, 2, "Independent text")?;
+    table.merge_cells(TableRange::new(0, 0, 0, 1)?)?;
+
+    // A forged span claims a neighboring origin without marking it covered.
+    table.cells[0].col_span = 3;
+    let before = table.clone();
+    for col in [0, 1, 2] {
+        assert_eq!(
+            table.split_cell(0, col),
+            Err(TableError::Overlap { row: 0, col: 2 })
+        );
+        assert_eq!(table, before);
+    }
+    table.cells[0].col_span = 2;
+    table.cells[1].text = "Hidden text".into();
+    let hidden = table.clone();
+    assert_eq!(
+        table.split_cell(0, 1),
+        Err(TableError::CoveredCellHasText { row: 0, col: 1 })
+    );
+    assert_eq!(table, hidden);
+
+    table.cells[1].text.clear();
+    table.split_cell(0, 1)?;
+    assert_eq!(table.cell_text(0, 0)?, "Heading\nSubtitle");
+    assert_eq!(table.cell_text(0, 1)?, "");
+    assert_eq!(table.cell_text(0, 2)?, "Independent text");
+    table.validate()
 }
 
 #[test]

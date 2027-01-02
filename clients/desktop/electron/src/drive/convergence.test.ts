@@ -43,7 +43,7 @@ async function makeInstance(server: FakeDriveServer, deviceLabel: string, root: 
 	// that later reassigns `server.fetch` (e.g. test 9's PUT-counting spy)
 	// still takes effect for instances already constructed.
 	const http = new DriveHttp((input, init) => server.fetch(input, init), '');
-	const mirror = new FolderMirror({ root, spaceId: SPACE, http, index });
+	const mirror = new FolderMirror({ root, spaceId: SPACE, aclMode: 'acl', http, index });
 	const engine = new SyncEngine({
 		http,
 		index,
@@ -315,7 +315,7 @@ describe('two-instance convergence (fakeDriveServer)', () => {
 		// db + root (the cursor persisted in dc_meta survives).
 		server.changesCalls = [];
 		const http2 = new DriveHttp((input, init) => server.fetch(input, init), '');
-		const mirror2 = new FolderMirror({ root: rootB, spaceId: SPACE, http: http2, index: b.index });
+		const mirror2 = new FolderMirror({ root: rootB, spaceId: SPACE, aclMode: 'acl', http: http2, index: b.index });
 		const engine2 = new SyncEngine({
 			http: http2,
 			index: b.index,

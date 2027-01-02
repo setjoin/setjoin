@@ -264,6 +264,31 @@ fn con02_lookup_cross_actor_scope_and_drift_denied() {
     );
 }
 #[test]
+fn con02_user_scope_must_identify_the_actor_even_on_matching_lookup() {
+    let mut request = envelope();
+    request.authority.scope = ResourceScope::User(request.authority.actor);
+    let mut record = OperationRecord {
+        operation: request.operation,
+        authority: request.authority,
+        payload_digest: request.payload_digest,
+        result: OperationResult::Accepted(77),
+    };
+    assert_eq!(
+        record.lookup(&request, request.authority, binding()),
+        Ok(&OperationResult::Accepted(77))
+    );
+    request.authority.scope = ResourceScope::User(actor(8));
+    record.authority = request.authority;
+    assert_eq!(
+        request.validate(request.authority, binding()),
+        Err(ContractError::ActorMismatch)
+    );
+    assert_eq!(
+        record.lookup(&request, request.authority, binding()),
+        Err(ContractError::ActorMismatch)
+    );
+}
+#[test]
 fn con02_required_atomic_participants_and_effects() {
     assert_eq!(MARK_SEEN.owner, TransactionOwner::MailEmailSet);
     assert_eq!(MARK_SEEN.savepoints, SavepointPolicy::ItemFailureOnly);
@@ -481,6 +506,27 @@ fn c02_repeat_attach_detach_shared_count() {
     );
     assert_eq!(
         detached.plan(Generation(3), ReferenceIntent::Detach),
+        Ok(ReferenceDecision::NoChange)
+    );
+}
+#[test]
+fn c02_replayed_attach_requires_a_counted_reference() {
+    let state = ReferenceState {
+        revision: Generation(1),
+        attached: true,
+        shared_count: 0,
+        held: false,
+    };
+    assert_eq!(
+        state.plan(state.revision, ReferenceIntent::Attach),
+        Err(ContractError::InvalidState)
+    );
+    let detached = ReferenceState {
+        attached: false,
+        ..state
+    };
+    assert_eq!(
+        detached.plan(detached.revision, ReferenceIntent::Detach),
         Ok(ReferenceDecision::NoChange)
     );
 }

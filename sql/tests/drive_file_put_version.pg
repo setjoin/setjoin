@@ -1,7 +1,6 @@
--- mailserver/sql/tests/drive_file_put_version.pg — clean path, manifest shape,
--- idempotency, + P4 per-ref branch-save cases (Task 4)
+-- Drive version saves, scoped manifest lengths, ancestry and conflict replay.
 BEGIN;
-SELECT plan(18);
+SELECT plan(40);
 SELECT set_config('app.capture_notify', 'on', true);
 SELECT mk_account('dpv') AS mb \gset
 SELECT user_id AS u FROM mailboxes WHERE id = :mb \gset
@@ -9,6 +8,33 @@ SELECT drive_space_create(:u, 'V', 'regular') AS sid \gset
 SELECT drive_node_create(:u, :sid, NULL, 'file', 'doc.bin') AS nid \gset
 SELECT drive_chunk_register(:u, :sid, repeat('1',64), 4194304);
 SELECT drive_chunk_register(:u, :sid, repeat('2',64), 100);
+
+-- The declared total and chunk layout are valid, but the repeated digest
+-- cannot be shorter on its second occurrence.
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 4194404, NULL, NULL,
+  '[{"sha256":"%s","size":4194304},{"sha256":"%s","size":100}]', NULL, 'test') $$,
+  :u, :nid, repeat('f',64), repeat('1',64), repeat('1',64)),
+  'BZ141', NULL, 'each occurrence must match its registered length');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 4194304, NULL, NULL,
+  '[{"sha256":"%s","size":4194304},{"sha256":"%s"}]', NULL, 'test') $$,
+  :u, :nid, repeat('f',64), repeat('1',64), repeat('2',64)),
+  'BZ141', NULL, 'a missing final length cannot be hidden by the manifest sum');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 100, NULL, NULL,
+  '[{"sha256":"%s","size":null}]', NULL, 'test') $$, :u, :nid, repeat('f',64), repeat('2',64)),
+  'BZ141', NULL, 'a null length fails even when the chunk count is correct');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 100, NULL, NULL,
+  '[{"sha256":"%s","size":9223372036854775808}]', NULL, 'test') $$, :u, :nid, repeat('f',64), repeat('2',64)),
+  'BZ141', NULL, 'oversized chunk lengths return a manifest error');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 100, NULL, NULL,
+  '[{"sha256":null,"size":100}]', NULL, 'test') $$, :u, :nid, repeat('f',64)),
+  'BZ141', NULL, 'a null digest is a malformed chunk');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, NULL, 0, NULL, NULL,
+  '[]', NULL, 'test') $$, :u, :nid),
+  'BZ141', NULL, 'a null content digest fails before version creation');
+SELECT is((SELECT count(*) FROM drive_upload_claims WHERE user_id=:u AND scope_key='g'),
+  2::bigint, 'length mismatch preserves claims');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), 0::bigint,
+  'length mismatch charges no quota');
 
 SELECT drive_file_put_version(:u, :nid, repeat('f',64), 4194404, 'application/octet-stream', NULL,
   format('[{"sha256":"%s","size":4194304},{"sha256":"%s","size":100}]', repeat('1',64), repeat('2',64))::jsonb,
@@ -26,6 +52,12 @@ SELECT is((drive_file_put_version(:u, :nid, repeat('f',64), 4194404, 'applicatio
   format('[{"sha256":"%s","size":4194304},{"sha256":"%s","size":100}]', repeat('1',64), repeat('2',64))::jsonb,
   'v1', 'test')->>'versionId')::bigint, (:'r1'::jsonb->>'versionId')::bigint, 'idempotent re-POST');
 SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), 4194404::bigint, 'no double quota charge');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 101, NULL, NULL,
+  '[{"sha256":"%s","size":101}]', NULL, 'test') $$, :u, :nid, repeat('d',64), repeat('2',64)),
+  'BZ141', NULL, 'readable chunks also reject inflated lengths after claim consumption');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 1, NULL, NULL,
+  '[{"sha256":"%s","size":1}]', NULL, 'test') $$, :u, :nid, repeat('d',64), repeat('0',64)),
+  'BZ144', NULL, 'unproven chunks fail possession proof before length lookup');
 -- manifest shape errors
 SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 200, NULL, NULL,
   '[{"sha256":"%s","size":100}]', NULL, 'test') $$, :u, :nid, repeat('d',64), repeat('2',64)),
@@ -39,8 +71,26 @@ SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 1, NULL, NU
   '[{"sha256":"%s","size":1}]', NULL, 'test', 999999) $$, :u, :nid, repeat('d',64), repeat('2',64)),
   'BZ150', NULL, 'unknown p_branch_id → BZ150');
 
--- P4 per-ref branch save: create a branch off v1, save onto it via p_branch_id
-SELECT drive_branch_create(:u, :nid, 'wip', (:'r1'::jsonb->>'versionId')::bigint) AS bid \gset
+SELECT (:'r1'::jsonb->>'versionId')::bigint AS base \gset
+SELECT drive_branch_create(:u, :nid, 'wip', :base) AS bid \gset
+SELECT drive_node_create(:u, :sid, NULL, 'file', 'other.bin') AS other \gset
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 0, NULL, %s,
+  '[]', NULL, 'test') $$, :u, :other, repeat('a',64), :base),
+  'BZ141', NULL, 'main cannot fork from another file in the same space');
+
+-- Deliberately register the same test digest with a different scoped length.
+SELECT drive_space_create(:u, 'Private', 'secure') AS secure \gset
+SELECT drive_node_create(:u, :secure, NULL, 'file', 'secure.bin') AS snid \gset
+SELECT drive_chunk_register(:u, :secure, repeat('2',64), 99);
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 100, NULL, NULL,
+  '[{"sha256":"%s","size":100}]', NULL, 'test') $$, :u, :snid, repeat('2',64), repeat('2',64)),
+  'BZ141', NULL, 'a matching global length cannot satisfy a secure manifest');
+SELECT (drive_file_put_version(:u, :snid, repeat('2',64), 99, NULL, NULL,
+  format('[{"sha256":"%s","size":99}]', repeat('2',64))::jsonb, NULL, 'test')->>'versionId')::bigint AS foreign_base \gset
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 0, NULL, %s,
+  '[]', NULL, 'test', %s) $$, :u, :nid, repeat('a',64), :foreign_base, :bid),
+  'BZ141', NULL, 'named branch rejects a visible base from another space');
+
 SELECT drive_chunk_register(:u, :sid, repeat('3',64), 50);
 SELECT drive_file_put_version(:u, :nid, repeat('e',64), 50, NULL,
   (:'r1'::jsonb->>'versionId')::bigint,
@@ -52,12 +102,49 @@ SELECT is((SELECT head_version_id FROM drive_file_branches WHERE id = :bid),
 SELECT is((SELECT head_version_id FROM drive_files WHERE node_id = :nid),
   (:'r1'::jsonb->>'versionId')::bigint, 'main head UNCHANGED by a branch save');
 
--- p_branch_id of a MERGED branch → BZ150
+-- A discarded branch is closed to new saves.
 SELECT drive_branch_resolve(:u, :bid, 'discard');
 SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 50, NULL,
   (SELECT head_version_id FROM drive_file_branches WHERE id = %s),
   '[{"sha256":"%s","size":50}]', NULL, 'test', %s) $$,
   :u, :nid, repeat('f',64), :bid, repeat('3',64), :bid),
   'BZ150', NULL, 'save onto a discarded branch → BZ150');
+
+-- Fork from v1 against a newer main head, then advance both refs. Prune
+-- can now remove the former main head but must leave the receipt usable.
+SELECT format('[{"sha256":"%s","size":100}]', repeat('2',64)) AS m100,
+       format('[{"sha256":"%s","size":50}]', repeat('3',64)) AS m50 \gset
+SELECT (drive_file_put_version(:u, :nid, repeat('2',64), 100, NULL, :base,
+  :'m100'::jsonb, NULL, 'test')->>'versionId')::bigint AS former \gset
+SELECT drive_file_put_version(:u, :nid, repeat('3',64), 50, NULL, :base,
+  :'m50'::jsonb, NULL, 'test') AS fork \gset
+SELECT (:'fork'::jsonb->>'branchId')::bigint AS auto_bid,
+       (:'fork'::jsonb->>'versionId')::bigint AS fork_vid \gset
+SELECT drive_file_put_version(:u, :nid, repeat('2',64), 100, NULL, :fork_vid,
+  :'m100'::jsonb, NULL, 'test', :auto_bid) AS followup \gset
+SELECT (drive_file_put_version(:u, :nid, repeat('4',64), 0, NULL, :former,
+  '[]', NULL, 'test')->>'versionId')::bigint AS current_head \gset
+SELECT is(drive_version_prune(:sid, 1), 1, 'prune removes only the former main head');
+SELECT ok((SELECT conflict_of IS NULL FROM drive_file_versions WHERE id=:fork_vid),
+  'prune cleared the conflict link on the surviving save');
+SELECT throws_ok(format($$ SELECT drive_file_put_version(%s, %s, %L, 0, NULL, %s,
+  '[]', NULL, 'test') $$, :u, :nid, repeat('4',64), :former),
+  'BZ141', NULL, 'a pruned explicit base cannot become a new parent');
+SELECT used_bytes AS used, change_seq AS seq FROM drive_spaces WHERE id=:sid \gset
+SELECT count(*) AS audits FROM drive_audit_log WHERE space_id=:sid \gset
+SELECT :'fork'::jsonb || jsonb_build_object('replayed', true, 'conflict', true,
+  'headVersionId', :current_head::bigint) AS expected \gset
+SELECT is(drive_file_put_version(:u, :nid, repeat('3',64), 50, NULL, :base,
+  :'m50'::jsonb, NULL, 'test'), :'expected'::jsonb, 'source retry returns the original conflict');
+SELECT is(drive_file_put_version(:u, :nid, repeat('3',64), 50, NULL, :base,
+  :'m50'::jsonb, NULL, 'test', :auto_bid), :'expected'::jsonb, 'result ref retry retains conflict status');
+SELECT is(drive_file_put_version(:u, :nid, repeat('2',64), 100, NULL, :fork_vid,
+  :'m100'::jsonb, NULL, 'test', :auto_bid), :'followup'::jsonb || jsonb_build_object(
+  'replayed', true, 'conflict', false, 'headVersionId', :current_head::bigint),
+  'a later save on the automatic branch stays clean');
+SELECT is((SELECT used_bytes FROM drive_spaces WHERE id=:sid), :used::bigint, 'retries charge no quota');
+SELECT is((SELECT change_seq FROM drive_spaces WHERE id=:sid), :seq::bigint, 'retries emit no change');
+SELECT is((SELECT count(*) FROM drive_audit_log WHERE space_id=:sid), :audits::bigint,
+  'retries append no audit records');
 SELECT * FROM finish();
 ROLLBACK;

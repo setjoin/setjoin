@@ -380,7 +380,13 @@ fn move_patch(mailbox: i64, message: i64, inbox: i64, label: i64) -> Value {
 fn ordinary_update(mailbox: i64, message: i64, patch: Value) -> String {
     let args = json!({"accountId": mailbox.to_string(), "update": {(message.to_string()): patch}})
         .to_string();
-    assert!(seen::classify_call("Email/set", &args, "sync").is_none());
+    let seen_only = (patch == json!({"keywords/$seen": null})).then(|| seen::SeenRequest {
+        account_id: mailbox,
+        message_id: message,
+        seen: seen::SeenValue::Flag(false),
+        client_id: "sync".to_owned(),
+    });
+    assert_eq!(seen::classify_call("Email/set", &args, "sync"), seen_only);
     let set::SetArgs::Valid {
         raw_account_id,
         ordinary_update: Some(update),
@@ -493,10 +499,11 @@ async fn check_persisted_changes(
             json!({
                 "accountId": mailbox.to_string(), "oldState": before.email_state.to_string(),
                 "newState": state.to_string(), "hasMoreChanges": false,
-                "created": [], "updated": [message], "destroyed": []
+                "created": [], "updated": [message.to_string()], "destroyed": []
             })
         );
-        let ids: Vec<i64> = serde_json::from_value(changes["updated"].clone())?;
+        let [updated]: [String; 1] = serde_json::from_value(changes["updated"].clone())?;
+        let ids = vec![updated.parse::<i64>()?];
         let row = tx
             .query_typed_one(
                 sql::EMAIL_GET.sql,

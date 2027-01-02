@@ -6,16 +6,16 @@
 //! Authentication post-checks, principal minting (`UserPrincipal`,
 //! `MailboxPrincipal` -> `SubmitCapability`), sender authorization, and
 //! user/mailbox reads run on `TxFactory` (`AppPool` / `setjoin_app`,
-//! `NOBYPASSRLS`). Only the cross-mailbox `smtp_submission_send` reducer
-//! (which is explicitly `REVOKE ALL FROM setjoin_app; GRANT EXECUTE TO
-//! setjoin_worker` for cross-mailbox local recipient delivery) and pre-auth
+//! `NOBYPASSRLS`). Cross-mailbox submission, EWS evidence and pre-auth
 //! credential/rate-limit bookkeeping run on `WorkerPool`.
 pub use crate::oauth::{OAuthIdentity, OAuthVerifier};
 use crate::{
+    delivery::Failure,
     envelope::Envelope,
     framing, message,
     oauth::{Bearer, BearerMechanism},
     reducer_reply,
+    submission_fence::SubmissionScope,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
@@ -83,6 +83,7 @@ enum Credential<'a> {
 }
 
 pub struct Submission {
+    ews_keys: Option<Arc<dyn crate::EwsApproverKeys>>,
     oauth: Option<Arc<dyn OAuthVerifier>>,
     db: WorkerPool,
     tx_factory: Option<TxFactory>,
@@ -105,6 +106,7 @@ impl Submission {
     pub fn new(db: WorkerPool) -> Self {
         Self {
             db,
+            ews_keys: None,
             tx_factory: None,
             oauth: None,
             gate: None,
@@ -118,6 +120,12 @@ impl Submission {
             registry: None,
             passwords: setjoin_authz::basic::PasswordCache::new(),
         }
+    }
+    /// Resolve role-bound keys independently of the database evidence.
+    /// Without a resolver, submissions touching protected targets defer.
+    pub fn with_ews_approver_keys(mut self, keys: Arc<dyn crate::EwsApproverKeys>) -> Self {
+        self.ews_keys = Some(keys);
+        self
     }
     /// Attach a shared capability-gated [`TxFactory`] backed by `AppPool`
     /// (`setjoin_app`, `NOBYPASSRLS`) and encapsulated `AdminWorkerPool`
@@ -278,11 +286,17 @@ impl Submission {
                             c.reply(501, "Syntax error").await?;
                             return Ok(());
                         }
-                        Ok(framing::Line::TooLong) => {
+                        Ok(framing::Line::TooLong { auth }) => {
+                            if auth {
+                                c.clear_auth();
+                            }
                             c.reply(500, "5.5.2 Line too long").await?;
                             continue;
                         }
-                        Ok(framing::Line::Invalid) => {
+                        Ok(framing::Line::Invalid { auth }) => {
+                            if auth {
+                                c.clear_auth();
+                            }
                             c.reply(500, "5.5.2 Invalid command line").await?;
                             continue;
                         }
@@ -291,6 +305,15 @@ impl Submission {
                 };
             let (command, arg) = line.split_once(' ').unwrap_or((&line, ""));
             match command.to_ascii_uppercase().as_str() {
+                "EHLO"
+                    if arg.is_empty()
+                        || arg.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+                {
+                    c.reply(501, "Syntax error").await?;
+                }
+                "STARTTLS" | "RSET" | "DATA" | "QUIT" if command.len() != line.len() => {
+                    c.reply(501, "Syntax error").await?;
+                }
                 "EHLO" => {
                     c.reset();
                     let auth = framing::AuthCapabilities::submission(c.tls, self.oauth.is_some());
@@ -368,22 +391,16 @@ impl Submission {
     // ---- AUTH ----------------------------------------------------------
 
     async fn auth(&self, c: &mut State, arg: &str) -> io::Result<()> {
-        let mut fields = arg.split_ascii_whitespace();
-        let Some(mech) = fields.next() else {
-            return c.reply(501, "Syntax error").await;
-        };
-        let response = fields.next();
-        if fields.next().is_some() {
+        let mut fields = arg.split(' ');
+        let mech = fields.next().unwrap_or_default();
+        let response = fields.next().filter(|s| !s.is_empty());
+        if mech.is_empty() || fields.next().is_some() || arg.chars().any(char::is_control) {
             return c.reply(501, "Syntax error").await;
         }
         match mech.to_ascii_uppercase().as_str() {
-            mechanism @ ("XOAUTH2" | "OAUTHBEARER") => {
-                let encoded = match response {
-                    Some(text) => Some(text.to_owned()),
-                    None => c.continuation("").await?,
-                };
-                let Some(data) = encoded.and_then(|s| STANDARD.decode(s).ok()) else {
-                    return c.reply(501, "Invalid base64").await;
+            mechanism @ ("XOAUTH2" | "OAUTHBEARER") if self.oauth.is_some() => {
+                let Some(data) = c.initial_response(response).await? else {
+                    return Ok(());
                 };
                 let Some(bearer) = Bearer::parse(mechanism, &data) else {
                     return c.reply(501, "Invalid bearer response").await;
@@ -403,12 +420,8 @@ impl Submission {
     }
 
     async fn auth_plain(&self, c: &mut State, response: Option<&str>) -> io::Result<()> {
-        let encoded = match response {
-            Some(text) => Some(text.to_string()),
-            None => c.continuation("").await?,
-        };
-        let Some(data) = encoded.and_then(|s| STANDARD.decode(s).ok()) else {
-            return c.reply(501, "Invalid base64").await;
+        let Some(data) = c.initial_response(response).await? else {
+            return Ok(());
         };
         // RFC 4616: optional authzid, non-empty authcid and non-empty password.
         let Ok(data) = std::str::from_utf8(&data) else {
@@ -432,10 +445,10 @@ impl Submission {
 
     async fn auth_login(&self, c: &mut State) -> io::Result<()> {
         let Some(username) = c.login_field("VXNlcm5hbWU6").await? else {
-            return c.reply(501, "Invalid LOGIN response").await;
+            return Ok(());
         };
         let Some(password) = c.login_field("UGFzc3dvcmQ6").await? else {
-            return c.reply(501, "Invalid LOGIN response").await;
+            return Ok(());
         };
         self.authenticate(c, &username, Credential::Password(&password))
             .await
@@ -509,14 +522,15 @@ impl Submission {
             protocol: "smtp".into(),
             ..ConnectionMeta::default()
         };
-        const TOO_MANY: &str = "Too many authentication attempts \u{2014} try again later";
+        const TOO_MANY: &str = "4.7.0 Too many authentication attempts, try again later";
+        const UNAVAILABLE: &str = "4.7.0 Authentication temporarily unavailable";
         if let Some(gate) = self.gate.clone() {
             let (action, delay) = gate.intercept(&meta).await;
             match action {
                 ThreatAction::Reject => {
                     self.log_event(c, None, "login_failed", "threat", email, &ip)
                         .await;
-                    return c.reply(421, "Authentication temporarily unavailable").await;
+                    return c.reply(454, UNAVAILABLE).await;
                 }
                 ThreatAction::Tarpitted => {
                     if !delay.is_zero() {
@@ -524,12 +538,12 @@ impl Submission {
                     }
                     self.log_event(c, None, "login_failed", "threat", email, &ip)
                         .await;
-                    return c.reply(421, "Authentication temporarily unavailable").await;
+                    return c.reply(454, UNAVAILABLE).await;
                 }
                 ThreatAction::RateLimited => {
                     self.log_event(c, None, "login_failed", "rate_limit", email, &ip)
                         .await;
-                    return c.reply(421, TOO_MANY).await;
+                    return c.reply(454, TOO_MANY).await;
                 }
                 ThreatAction::Allow => {}
             }
@@ -547,11 +561,11 @@ impl Submission {
             return c.reply(454, "4.7.0 Temporary authentication failure").await;
         };
         if !matches!(rows.as_slice(), [row] if row.try_get::<_, bool>(0).ok() == Some(true)) {
-            return c.reply(421, TOO_MANY).await;
+            return c.reply(454, TOO_MANY).await;
         }
 
         if !email.is_empty() && !self.account_allowed(c, email).await {
-            return c.reply(421, TOO_MANY).await;
+            return c.reply(454, TOO_MANY).await;
         }
 
         let oauth = match credential {
@@ -580,7 +594,7 @@ impl Submission {
                     && (!self.account_allowed(c, &meta.username).await
                         || gate.check_account_lockout(&meta).await.0 != ThreatAction::Allow)
                 {
-                    return c.reply(421, TOO_MANY).await;
+                    return c.reply(454, TOO_MANY).await;
                 }
                 id.user_id
             }
@@ -902,7 +916,12 @@ impl Submission {
             c.write(error.as_bytes()).await?;
             return Ok(true);
         }
-        let result = self.submit(c, body.bytes).await?;
+        let result = self
+            .submit(c, body.bytes, |bytes| {
+                use ring::rand::SecureRandom;
+                ring::rand::SystemRandom::new().fill(bytes)
+            })
+            .await?;
         c.reset();
         if result {
             c.reply(250, "OK").await?;
@@ -910,28 +929,76 @@ impl Submission {
         Ok(true)
     }
 
-    /// True only when the send reducer committed; every failure replies itself.
-    async fn submit(&self, c: &mut State, data: Vec<u8>) -> io::Result<bool> {
+    async fn submission_settings(
+        &self,
+        tx: &mut setjoin_pg::WorkerTx,
+        attachments: Option<&str>,
+        suppress_vacation: bool,
+    ) -> Result<(), Failure> {
+        for (key, guc) in [
+            ("feature.dlp", WorkerSkipGuc::Dlp),
+            ("feature.journaling", WorkerSkipGuc::Journaling),
+            ("feature.retention", WorkerSkipGuc::Retention),
+        ] {
+            tx.set_skip_guc(guc, !self.feature(key))
+                .await
+                .map_err(Failure::FenceDatabase)?;
+        }
+        tx.set_skip_guc(WorkerSkipGuc::Fts, false)
+            .await
+            .map_err(Failure::FenceDatabase)?;
+        if suppress_vacation {
+            tx.set_skip_guc(WorkerSkipGuc::Vacation, true)
+                .await
+                .map_err(Failure::FenceDatabase)?;
+        }
+        if let Some(json) = attachments {
+            tx.set_smtp_dlp_attachments(json)
+                .await
+                .map_err(Failure::FenceDatabase)?;
+        }
+        Ok(())
+    }
+
+    /// True only when the send reducer committed. Every failure replies itself.
+    async fn submit(
+        &self,
+        c: &mut State,
+        data: Vec<u8>,
+        fill_message_id: fn(&mut [u8]) -> Result<(), ring::error::Unspecified>,
+    ) -> io::Result<bool> {
         let mut msg = data;
         let Some(headers) = message::Headers::parse(&msg) else {
             c.reply(554, "5.6.0 Invalid message headers").await?;
             return Ok(false);
         };
+        // Check the original wire headers for RFC 6531, not decoded words.
+        // BINARYMIME permits arbitrary body octets but does not imply SMTPUTF8.
+        if !c.envelope.smtp_utf8
+            && msg
+                .split_inclusive(|&b| b == b'\n')
+                .take_while(|line| *line != b"\r\n" && *line != b"\n")
+                .any(|line| !line.is_ascii())
+        {
+            c.reply(554, "5.6.9 SMTPUTF8 required for UTF-8 headers")
+                .await?;
+            return Ok(false);
+        }
         let subject = headers.subject;
-        let mut message_id = headers.message_id;
         let mut from_addr = headers.from;
         let Some(sender) = message::submission_sender(&msg).filter(|_| !from_addr.is_empty())
         else {
             c.reply(554, "5.6.0 Invalid message headers").await?;
             return Ok(false);
         };
-        if message_id.is_empty() {
-            use ring::rand::SecureRandom;
-            let mut id = [0u8; 8];
-            let _ = ring::rand::SystemRandom::new().fill(&mut id);
-            let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-            message_id = format!("<{hex}@{}>", local_hostname());
-        }
+        let suppress_vacation = crate::delivery::suppress_vacation(&msg);
+        let message_id = match ensure_message_id(&mut msg, headers.message_id, fill_message_id) {
+            Ok(id) => id,
+            Err(reply) => {
+                c.write(reply.as_bytes()).await?;
+                return Ok(false);
+            }
+        };
         if mime::extract_header(&msg, "Date").is_empty() {
             let date = jiff::Timestamp::now()
                 .to_zoned(jiff::tz::TimeZone::system())
@@ -1023,126 +1090,139 @@ impl Submission {
                 return Ok(false);
             }
         }
-        let Ok(mut tx) = self
-            .db
-            .begin_read_write_bounded(Duration::from_secs(30))
-            .await
-        else {
-            c.reply(554, "5.3.0 Internal error").await?;
-            return Ok(false);
-        };
-        // Lock-safe raw_ref publish protocol (#551): take a shared advisory lock so
-        // concurrent publishers of the same raw_ref do not serialize on each other
-        // while still mutually excluding the orphan cleaner's exclusive lock.
-        if tx
-            .query(
-                "SELECT pg_catalog.pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
-                &[(&raw_ref, Type::TEXT)],
-            )
-            .await
-            .is_err()
-        {
-            let _ = tx.rollback().await;
-            c.reply(554, "5.3.0 Internal error").await?;
-            return Ok(false);
-        }
-        for (key, guc) in [
-            ("feature.dlp", WorkerSkipGuc::Dlp),
-            ("feature.journaling", WorkerSkipGuc::Journaling),
-            ("feature.retention", WorkerSkipGuc::Retention),
-        ] {
-            if !self.feature(key) {
-                let _ = tx.set_skip_guc(guc, true).await;
-            }
-        }
-        let _ = tx.set_skip_guc(WorkerSkipGuc::Fts, false).await;
-        if !dlp_attachments.is_empty() {
-            let attachments_json = Value::Array(dlp_attachments).to_string();
-            if tx
-                .set_smtp_dlp_attachments(&attachments_json)
-                .await
-                .is_err()
-            {
-                let _ = tx.rollback().await;
-                c.reply(554, "5.3.0 Internal error").await?;
-                return Ok(false);
-            }
-        }
+        let attachments =
+            (!dlp_attachments.is_empty()).then(|| Value::Array(dlp_attachments).to_string());
+        let requires_binarymime = c.envelope.binary();
         let envelope = Value::from(c.envelope.to.clone()).to_string();
         let (body_text, body_html) = message::body(&msg);
         let size = msg.len() as i64;
         let none: Option<&str> = None;
-        let rows = if delegated {
-            tx.query(
-                "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
-                 FROM smtp_submit_resolved($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::text::jsonb,$16,$17,$18,$19)",
-                &[
-                    (&user, Type::INT8),
-                    (&mailbox, Type::INT8),
-                    (&raw_ref, Type::TEXT),
-                    (&message_id, Type::TEXT),
-                    (&from_addr, Type::TEXT),
-                    (&to_addrs, Type::TEXT),
-                    (&cc_addrs, Type::TEXT),
-                    (&subject, Type::TEXT),
-                    (&in_reply_to, Type::TEXT),
-                    (&references, Type::TEXT),
-                    (&body_text, Type::TEXT),
-                    (&body_html, Type::TEXT),
-                    (&size, Type::INT8),
-                    (&has_attachments, Type::BOOL),
-                    (&envelope, Type::TEXT),
-                    (&mode, Type::TEXT),
-                    (&header_from, Type::TEXT),
-                    (&auth_email, Type::TEXT),
-                    (&c.mail_grant, Type::TEXT),
-                ],
-            )
-            .await
-        } else {
-            tx.query(
-                "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
-                 FROM smtp_submission_send($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8::text::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::text::timestamptz,$17::text::jsonb)",
-                &[
-                    (&user, Type::INT8),
-                    (&mailbox, Type::INT8),
-                    (&raw_ref, Type::TEXT),
-                    (&message_id, Type::TEXT),
-                    (&from_addr, Type::TEXT),
-                    (&to_addrs, Type::TEXT),
-                    (&cc_addrs, Type::TEXT),
-                    (&bcc_addrs, Type::TEXT),
-                    (&subject, Type::TEXT),
-                    (&in_reply_to, Type::TEXT),
-                    (&references, Type::TEXT),
-                    (&body_text, Type::TEXT),
-                    (&body_html, Type::TEXT),
-                    (&size, Type::INT8),
-                    (&has_attachments, Type::BOOL),
-                    (&none, Type::TEXT),
-                    (&envelope, Type::TEXT),
-                ],
-            )
-            .await
+        let scope = SubmissionScope {
+            actor: user,
+            primary: submit_cap.mailbox().get(),
+            mailbox,
+            selector: &from_addr,
+            mode: &mode,
+            envelope: &envelope,
+            raw_ref: &raw_ref,
         };
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(error) => {
-                let _ = tx.rollback().await;
-                let reply = reducer_reply::submission(&error);
-                c.write(reply.as_bytes()).await?;
+        let mut retried = false;
+        let (tx, result) = loop {
+            if retried {
+                // Re-mint on the app pool only after releasing the failed
+                // worker transaction. Never rewrite MIME under a new grant.
+                let fresh = tx_factory
+                    .mint_mailbox_from_authorized(authorized, target, &c.ip)
+                    .await
+                    .ok()
+                    .and_then(|mb| submission_capability(&mb, &mode));
+                if fresh.as_ref() != Some(&cap) {
+                    c.write(reducer_reply::TEMPORARY.as_bytes()).await?;
+                    return Ok(false);
+                }
+            }
+            let Ok(mut tx) = self
+                .db
+                .begin_read_committed_write_bounded_with(
+                    Duration::from_secs(30),
+                    Some(Duration::from_secs(30)),
+                    Some(Duration::from_secs(3)),
+                )
+                .await
+            else {
+                c.reply(554, "5.3.0 Internal error").await?;
                 return Ok(false);
+            };
+            let attempt = async {
+                self.submission_settings(&mut tx, attachments.as_deref(), suppress_vacation)
+                    .await?;
+                // Recheck the live actor, selector, grants and all routing on
+                // each attempt before either send wrapper can lock its sender.
+                let reservation = scope.reserve(&mut tx, self.ews_keys.as_deref()).await?;
+                tx.set_smtp_submission_transfer(&raw_ref, &message_id, requires_binarymime)
+                    .await
+                    .map_err(Failure::FenceDatabase)?;
+                let rows = if delegated {
+                    tx.query(
+                        "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
+                         FROM public.smtp_submit_resolved($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::text::jsonb,$16,$17,$18,$19)",
+                        &[
+                            (&user, Type::INT8),
+                            (&mailbox, Type::INT8),
+                            (&raw_ref, Type::TEXT),
+                            (&message_id, Type::TEXT),
+                            (&from_addr, Type::TEXT),
+                            (&to_addrs, Type::TEXT),
+                            (&cc_addrs, Type::TEXT),
+                            (&subject, Type::TEXT),
+                            (&in_reply_to, Type::TEXT),
+                            (&references, Type::TEXT),
+                            (&body_text, Type::TEXT),
+                            (&body_html, Type::TEXT),
+                            (&size, Type::INT8),
+                            (&has_attachments, Type::BOOL),
+                            (&envelope, Type::TEXT),
+                            (&mode, Type::TEXT),
+                            (&header_from, Type::TEXT),
+                            (&auth_email, Type::TEXT),
+                            (&c.mail_grant, Type::TEXT),
+                        ],
+                    )
+                    .await
+                } else {
+                    tx.query(
+                        "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
+                         FROM public.smtp_submission_send($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8::text::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::text::timestamptz,$17::text::jsonb)",
+                        &[
+                            (&user, Type::INT8),
+                            (&mailbox, Type::INT8),
+                            (&raw_ref, Type::TEXT),
+                            (&message_id, Type::TEXT),
+                            (&from_addr, Type::TEXT),
+                            (&to_addrs, Type::TEXT),
+                            (&cc_addrs, Type::TEXT),
+                            (&bcc_addrs, Type::TEXT),
+                            (&subject, Type::TEXT),
+                            (&in_reply_to, Type::TEXT),
+                            (&references, Type::TEXT),
+                            (&body_text, Type::TEXT),
+                            (&body_html, Type::TEXT),
+                            (&size, Type::INT8),
+                            (&has_attachments, Type::BOOL),
+                            (&none, Type::TEXT),
+                            (&envelope, Type::TEXT),
+                        ],
+                    )
+                    .await
+                }
+                .map_err(Failure::Database)?;
+                let [row] = rows.as_slice() else {
+                    return Err(Failure::Other);
+                };
+                let result = crate::DataResult::decode(row).ok_or(Failure::Other)?;
+                reservation.finish(&mut tx, &scope, &result).await?;
+                Ok(result)
+            }
+            .await;
+            match attempt {
+                Ok(result) => break (tx, result),
+                Err(error) => {
+                    let rolled_back = tx.rollback().await.is_ok();
+                    if retry_submission(&error, rolled_back, retried) {
+                        retried = true;
+                        continue;
+                    }
+                    let reply = match error {
+                        Failure::Database(error) => reducer_reply::submission(&error),
+                        Failure::Other => "554 5.3.0 Internal error\r\n",
+                        _ => reducer_reply::TEMPORARY,
+                    };
+                    c.write(reply.as_bytes()).await?;
+                    return Ok(false);
+                }
             }
         };
-        let result = match rows.as_slice() {
-            [row] => crate::DataResult::decode(row),
-            _ => None,
-        };
-        let Some(result) = result else {
-            let _ = tx.rollback().await;
-            c.reply(554, "5.3.0 Internal error").await?;
-            return Ok(false);
-        };
+        // A receipt failure or either side of a lost COMMIT is never replayed.
         if crate::accept_data(tx, setjoin_pg::MailEffect::SmtpSubmission)
             .await
             .is_err()
@@ -1174,6 +1254,17 @@ impl Submission {
         }
         Ok(true)
     }
+}
+
+fn retry_submission(error: &Failure, rolled_back: bool, retried: bool) -> bool {
+    rolled_back
+        && !retried
+        && match error {
+            Failure::Changed => true,
+            Failure::Database(e) => matches!(e.sqlstate.as_deref(), Some("40P01" | "40001")),
+            Failure::FenceDatabase(e) => e.sqlstate.as_deref() == Some("40P01"),
+            _ => false,
+        }
 }
 
 trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -1290,36 +1381,77 @@ impl State {
             };
             // RFC 7628 and XOAUTH2 finish the failed SASL exchange with one
             // client response. Never dispatch that line as an SMTP command.
-            match self.continuation(&STANDARD.encode(json)).await?.as_deref() {
-                Some("AQ==" | "") => {}
-                Some("*") => return self.reply(501, "Authentication cancelled").await,
+            let Some(ack) = self
+                .continuation(&STANDARD.encode(json), "Invalid bearer acknowledgement")
+                .await?
+            else {
+                return Ok(());
+            };
+            match (mechanism, ack.as_str()) {
+                (BearerMechanism::OAuthBearer, "AQ==") | (BearerMechanism::XOAuth2, "") => {}
+                (_, "*") => return self.reply(501, "Authentication cancelled").await,
                 _ => return self.reply(501, "Invalid bearer acknowledgement").await,
             }
+        }
+        // Policy diagnostics must fit one RFC 5321 reply line, including CRLF.
+        if reason.len() > 512 - b"535 \r\n".len()
+            || !reason.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
+        {
+            return self.reply(535, "Authentication failed").await;
         }
         self.reply(535, reason).await
     }
 
-    /// Continuations use the same command bound and framing as AUTH.
-    async fn continuation(&mut self, challenge: &str) -> io::Result<Option<String>> {
+    /// None means the exchange already received its final error reply.
+    async fn continuation(&mut self, challenge: &str, invalid: &str) -> io::Result<Option<String>> {
         self.reply(334, challenge).await?;
         match tokio::time::timeout(COMMAND_TIMEOUT, framing::command(&mut self.io)).await {
-            Ok(Ok(framing::Line::Command(line))) => Ok(Some(line)),
-            Ok(Ok(
-                framing::Line::TooLong | framing::Line::Invalid | framing::Line::InvalidBdat,
-            )) => Ok(None),
-            Ok(Ok(framing::Line::Eof)) => Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+            Ok(Ok(framing::Line::Command(line))) => return Ok(Some(line)),
+            Ok(Ok(framing::Line::TooLong { .. })) => {
+                self.reply(500, "5.5.6 Authentication exchange line is too long")
+                    .await?;
+            }
+            Ok(Ok(framing::Line::Invalid { .. } | framing::Line::InvalidBdat)) => {
+                self.reply(501, invalid).await?;
+            }
+            Ok(Ok(framing::Line::Eof)) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
         }
+        Ok(None)
+    }
+
+    async fn initial_response(&mut self, response: Option<&str>) -> io::Result<Option<Vec<u8>>> {
+        let encoded = match response {
+            Some(text) => text.to_owned(),
+            None => match self.continuation("", "Invalid base64").await? {
+                Some(line) => line,
+                None => return Ok(None),
+            },
+        };
+        let Ok(data) = STANDARD.decode(encoded) else {
+            self.reply(501, "Invalid base64").await?;
+            return Ok(None);
+        };
+        Ok(Some(data))
     }
 
     async fn login_field(&mut self, challenge: &str) -> io::Result<Option<String>> {
-        Ok(self
-            .continuation(challenge)
+        let Some(line) = self
+            .continuation(challenge, "Invalid LOGIN response")
             .await?
-            .and_then(|s| STANDARD.decode(s).ok())
+        else {
+            return Ok(None);
+        };
+        let field = STANDARD
+            .decode(line)
+            .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .filter(|s| !s.is_empty() && !s.contains('\0')))
+            .filter(|s| !s.is_empty() && !s.contains('\0'));
+        if field.is_none() {
+            self.reply(501, "Invalid LOGIN response").await?;
+        }
+        Ok(field)
     }
 
     /// Worker-pool query helper for pre-auth and submission bookkeeping.
@@ -1333,22 +1465,186 @@ impl State {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The MIME decoder returns the first unfolded value and treats a blank
+/// field like a missing one. Track its complete wire span so a replacement
+/// never leaves a second field or a continuation attached to another header.
+fn ensure_message_id(
+    raw: &mut Vec<u8>,
+    supplied: String,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), ring::error::Unspecified>,
+) -> Result<String, &'static str> {
+    const INVALID: &str = "554 5.6.0 Invalid message headers\r\n";
+    let mut field: Option<std::ops::Range<usize>> = None;
+    let mut start = 0;
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if line == b"\n" || line == b"\r\n" {
+            break;
+        }
+        let end = start + line.len();
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            if start == 0 {
+                return Err(INVALID);
+            }
+            if let Some(span) = field.as_mut().filter(|span| span.end == start) {
+                span.end = end;
+            }
+        } else if line
+            .get(..b"Message-ID:".len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"Message-ID:"))
+        {
+            if field.is_some() {
+                return Err(INVALID);
+            }
+            field = Some(start..end);
+        }
+        start = end;
+    }
+    if !supplied.trim_ascii().is_empty() {
+        return field.map(|_| supplied).ok_or(INVALID);
+    }
+    let mut token = [0u8; 8];
+    fill(&mut token).map_err(|_| reducer_reply::TEMPORARY)?;
+    let id = format!("<{}@{}>", hex(&token), local_hostname());
+    let header = format!("Message-ID: {id}\r\n");
+    let span = field.unwrap_or(0..0);
+    raw.try_reserve_exact(header.len().saturating_sub(span.len()))
+        .map_err(|_| reducer_reply::TEMPORARY)?;
+    raw.splice(span, header.bytes());
+    Ok(id)
 }
 
 fn local_hostname() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
+        .filter(|h| !h.ends_with('.') && rustls_pki_types::DnsName::try_from(h.as_str()).is_ok())
         .unwrap_or_else(|| "localhost".into())
 }
 
 #[cfg(test)]
+#[path = "submission_wire_tests.rs"]
+mod submission_wire_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncBufReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    fn authenticated_stream() -> (Submission, State, tokio::io::DuplexStream) {
+        let pool = WorkerPool::from_dsn("application_name=setjoin-smtp-test", 1).unwrap();
+        let (peer, stream) = tokio::io::duplex(1024);
+        let mut state = State::new(
+            String::new(),
+            Box::new(stream),
+            Arc::new(watch::channel(false).0),
+        );
+        state.authed = true;
+        state.tls = true;
+        (Submission::new(pool), state, peer)
+    }
+
+    #[tokio::test]
+    async fn malformed_commands_preserve_the_chunked_transaction() {
+        let (server, mut state, mut peer) = authenticated_stream();
+        state.envelope = Envelope::mail("FROM:<a@example.test> BODY=BINARYMIME").unwrap();
+        state.partial = Some(framing::Body::default());
+        let commands = [
+            "EHLO",
+            "EHLO a b",
+            "EHLO a\x01b",
+            "RSET extra",
+            "DATA ",
+            "STARTTLS extra",
+            "QUIT extra",
+        ];
+        for command in commands {
+            peer.write_all(format!("{command}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        peer.write_all(b"NOOP\r\nQUIT\r\n").await.unwrap();
+        peer.shutdown().await.unwrap();
+        server.commands(&mut state).await.unwrap();
+        assert!(state.partial.is_some());
+        assert!(state.envelope.binary());
+        assert_eq!(state.envelope.from, "a@example.test");
+        drop(state);
+        let mut replies = String::new();
+        peer.read_to_string(&mut replies).await.unwrap();
+        assert_eq!(
+            replies,
+            format!(
+                "220 mailserver ESMTP submission ready\r\n{}250 OK\r\n221 Bye\r\n",
+                "501 Syntax error\r\n".repeat(commands.len())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_utf8_headers_require_smtputf8_for_data_and_binary_bdat() {
+        let raw = "From: a@example.test\r\nSubject: folded\r\n\tcafé\r\n\r\nbody\r\n";
+        for (verb, options) in [("DATA", "BODY=8BITMIME"), ("BDAT", "BODY=BINARYMIME")] {
+            let (server, mut state, mut peer) = authenticated_stream();
+            state.envelope = Envelope::mail(&format!("FROM:<a@example.test> {options}")).unwrap();
+            let rcpt = state.envelope.rcpt("TO:<b@example.test>").unwrap();
+            state.envelope.accept(rcpt);
+            peer.write_all(raw.as_bytes()).await.unwrap();
+            let arg = if verb == "DATA" {
+                peer.write_all(b".\r\n").await.unwrap();
+                String::new()
+            } else {
+                format!("{} LAST", raw.len())
+            };
+            peer.shutdown().await.unwrap();
+            assert!(server.data(&mut state, verb, &arg).await.unwrap());
+            assert!(state.envelope.from.is_empty() && state.envelope.to.is_empty());
+            assert!(state.partial.is_none() && state.authed);
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            let rejection = "554 5.6.9 SMTPUTF8 required for UTF-8 headers\r\n";
+            if verb == "DATA" {
+                assert_eq!(
+                    replies,
+                    format!("354 Start mail input; end with <CRLF>.<CRLF>\r\n{rejection}")
+                );
+            } else {
+                assert_eq!(replies, rejection);
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_replay_after_confirmed_rollback_and_never_for_a_head_conflict() {
+        let error = |code: &str| setjoin_pg::StatementFailure {
+            sqlstate: Some(code.into()),
+            message: String::new(),
+            hint: None,
+        };
+        for failure in [
+            Failure::Changed,
+            Failure::Database(error("40P01")),
+            Failure::Database(error("40001")),
+            Failure::FenceDatabase(error("40P01")),
+        ] {
+            assert!(retry_submission(&failure, true, false));
+            assert!(!retry_submission(&failure, false, false));
+            assert!(!retry_submission(&failure, true, true));
+        }
+        for failure in [
+            Failure::Fence,
+            Failure::FenceDatabase(error("40001")),
+            Failure::Database(error("55P03")),
+            Failure::Database(error("BZ003")),
+            Failure::Other,
+        ] {
+            assert!(!retry_submission(&failure, true, false));
+        }
+    }
 
     #[tokio::test]
     async fn full_access_never_supplies_smtp_send_as() {
@@ -1430,18 +1726,34 @@ mod tests {
 
     #[tokio::test]
     async fn bearer_failure_waits_for_one_ack_before_535() {
-        for (mechanism, frame, status, ack) in [
+        for (mechanism, frame, status, ack, expected) in [
             (
                 "OAUTHBEARER",
                 "n,,\x01auth=Bearer refused\x01\x01",
                 "invalid_token",
                 "AQ==",
+                "535 Authentication failed\r\n",
             ),
             (
                 "XOAUTH2",
                 "user=u\x01auth=Bearer refused\x01\x01",
                 "401",
                 "",
+                "535 Authentication failed\r\n",
+            ),
+            (
+                "OAUTHBEARER",
+                "n,,\x01auth=Bearer refused\x01\x01",
+                "invalid_token",
+                "",
+                "501 Invalid bearer acknowledgement\r\n",
+            ),
+            (
+                "XOAUTH2",
+                "user=u\x01auth=Bearer refused\x01\x01",
+                "401",
+                "AQ==",
+                "501 Invalid bearer acknowledgement\r\n",
             ),
         ] {
             let bearer = Bearer::parse(mechanism, frame.as_bytes()).unwrap();
@@ -1479,10 +1791,106 @@ mod tests {
             }
             let mut line = String::new();
             peer.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "535 Authentication failed\r\n");
+            assert_eq!(line, expected);
             assert!(matches!(framing::command(&mut state.io).await.unwrap(),
                 framing::Line::Command(command) if command == "NOOP"));
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_auth_lines_clear_the_login_and_pending_chunks() {
+        let oversized = format!("AUTH PLAIN {}\r\n", "A".repeat(4096));
+        for (line, reason) in [
+            (b"aUtH PLAIN \xff\r\n".as_slice(), "Invalid command line"),
+            (b"AUTH LOGIN\n".as_slice(), "Invalid command line"),
+            (b"AUTH\n".as_slice(), "Invalid command line"),
+            (b"AUTH\r\r\n".as_slice(), "Invalid command line"),
+            (oversized.as_bytes(), "Line too long"),
+        ] {
+            let (server, mut state, mut peer) = authenticated_stream();
+            state.envelope = Envelope::mail("FROM:<a@example.test>").unwrap();
+            state.partial = Some(framing::Body::default());
+            let input = [line, b"RCPT TO:<b@example.test>\r\nNOOP\r\nQUIT\r\n"].concat();
+            let (result, sent) = tokio::join!(server.commands(&mut state), peer.write_all(&input));
+            sent.unwrap();
+            result.unwrap();
+            assert!(!state.authed && state.partial.is_none() && state.envelope.from.is_empty());
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(
+                replies,
+                format!(
+                    "220 mailserver ESMTP submission ready\r\n500 5.5.2 {reason}\r\n\
+                     530 Authentication required\r\n250 OK\r\n221 Bye\r\n"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_auth_continuations_reject_once_and_preserve_noop() {
+        for (auth, challenges, invalid) in [
+            ("AUTH PLAIN\r\n", "334 \r\n", "Invalid base64"),
+            (
+                "AUTH LOGIN\r\n",
+                "334 VXNlcm5hbWU6\r\n",
+                "Invalid LOGIN response",
+            ),
+            (
+                "AUTH LOGIN\r\ndQ==\r\n",
+                "334 VXNlcm5hbWU6\r\n334 UGFzc3dvcmQ6\r\n",
+                "Invalid LOGIN response",
+            ),
+        ] {
+            let (server, mut state, mut peer) = authenticated_stream();
+            let input = format!(
+                "{auth}{}\r\n{auth}{}\r\nNOOP\r\nQUIT\r\n",
+                "!".repeat(4096),
+                "A".repeat(4097)
+            );
+            let (result, sent) = tokio::join!(
+                server.commands(&mut state),
+                peer.write_all(input.as_bytes())
+            );
+            sent.unwrap();
+            result.unwrap();
+            assert!(!state.authed);
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(
+                replies,
+                format!(
+                    "220 mailserver ESMTP submission ready\r\n{challenges}501 {invalid}\r\n\
+                     {challenges}500 5.5.6 Authentication exchange line is too long\r\n\
+                     250 OK\r\n221 Bye\r\n"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_bearer_ack_ends_the_exchange_without_a_second_reply() {
+        let (_, mut state, mut peer) = authenticated_stream();
+        let input = format!("{}\r\nNOOP\r\n", "A".repeat(4097));
+        let (result, sent) = tokio::join!(
+            state.reject_auth(Some(BearerMechanism::OAuthBearer), "Authentication failed"),
+            peer.write_all(input.as_bytes())
+        );
+        sent.unwrap();
+        result.unwrap();
+        assert!(matches!(framing::command(&mut state.io).await.unwrap(),
+            framing::Line::Command(command) if command == "NOOP"));
+        drop(state);
+        let mut replies = String::new();
+        peer.read_to_string(&mut replies).await.unwrap();
+        let (challenge, reply) = replies.split_once("\r\n").unwrap();
+        assert!(challenge.starts_with("334 "));
+        assert_eq!(
+            reply,
+            "500 5.5.6 Authentication exchange line is too long\r\n"
+        );
     }
 
     #[tokio::test]
@@ -1504,6 +1912,47 @@ mod tests {
         assert_eq!(line, "535 Authentication failed\r\n");
         assert!(matches!(framing::command(&mut state.io).await.unwrap(),
             framing::Line::Command(command) if command == "NOOP"));
+    }
+
+    #[tokio::test]
+    async fn auth_failure_keeps_policy_diagnostics_within_one_reply_line() {
+        let max = "x".repeat(506);
+        let oversized = "x".repeat(507);
+        for (reason, expected) in [
+            (max.as_str(), max.as_str()),
+            (oversized.as_str(), "Authentication failed"),
+            ("blocked\r\nextra", "Authentication failed"),
+            ("blocked\0", "Authentication failed"),
+        ] {
+            let (_, mut state, mut peer) = authenticated_stream();
+            state.reject_auth(None, reason).await.unwrap();
+            drop(state);
+            let mut replies = String::new();
+            peer.read_to_string(&mut replies).await.unwrap();
+            assert_eq!(replies, format!("535 {expected}\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_bearer_mechanisms_do_not_consume_the_next_command() {
+        for mechanism in ["XOAUTH2", "OAUTHBEARER"] {
+            for response in ["", " ="] {
+                let (server, mut state, mut peer) = authenticated_stream();
+                let commands = format!("AUTH {mechanism}{response}\r\nNOOP\r\nQUIT\r\n");
+                peer.write_all(commands.as_bytes()).await.unwrap();
+                peer.shutdown().await.unwrap();
+                server.commands(&mut state).await.unwrap();
+                assert!(!state.authed);
+                drop(state);
+                let mut replies = String::new();
+                peer.read_to_string(&mut replies).await.unwrap();
+                assert_eq!(
+                    replies,
+                    "220 mailserver ESMTP submission ready\r\n\
+                     504 Mechanism not supported\r\n250 OK\r\n221 Bye\r\n"
+                );
+            }
+        }
     }
 
     #[tokio::test]

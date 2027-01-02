@@ -69,7 +69,8 @@
 	);
 
 	// Overrides are an independent draft. A fresh rules prop replaces the local ordering.
-	let draft = $derived([...rules]);
+	const sourceRules = $derived(rules);
+	let draft = $derived([...sourceRules]);
 	let editing = $state(false);
 	let client = $state('');
 	let version = $state('');

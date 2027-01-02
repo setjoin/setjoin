@@ -256,10 +256,7 @@ fn sanitize(raw: &str) -> Result<String, Denial> {
         }
     }
     name.truncate(name.trim_end().len());
-    if name
-        .chars()
-        .all(|ch| ch.is_whitespace() || matches!(ch, '\u{200c}' | '\u{200d}'))
-    {
+    if !crate::has_visible_text(&name) {
         return Err(Denial::InvalidName);
     }
     Ok(name)
@@ -533,6 +530,7 @@ mod tests {
             &controls,
             bidi,
             "\u{200b}\u{200d} \u{200c}",
+            "\u{fe0f}",
             &"a".repeat(MAX_NAME_BYTES + 1),
         ] {
             assert_eq!(

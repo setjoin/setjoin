@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "artifact-signing")]
+pub mod artifact_signing;
 pub mod bank_journal_secret_policy;
 mod envelope;
 pub mod pdf_envelope;
@@ -25,6 +27,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as RAW_URL, Engine};
 use serde_json::Value;
 use setjoin_contracts::json::{parse_json, Object};
 use std::collections::BTreeMap;
+use std::env::VarError;
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -43,7 +46,7 @@ pub enum ConfigSecretError {
     NotEnvelope { config_key: String, detail: String },
     /// `format` or `version` is not the supported one.
     UnsupportedFormat { config_key: String },
-    /// `sourceKey` does not match the source derived from the config key.
+    /// The config key cannot be bound or its derived source differs from `sourceKey`.
     SourceMismatch { config_key: String },
     /// The record names a key version that is neither active nor retiring.
     UnavailableKeyVersion { config_key: String, version: u32 },
@@ -207,13 +210,25 @@ pub fn keyring_from_lookup(
     deployment_id: &str,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<ConfigSecretKeyring, ConfigSecretError> {
-    let profile = match get("CRYPTO_ALGORITHM_PROFILE").as_deref() {
+    load_keyring(deployment_id, |name| get(name).ok_or(VarError::NotPresent))
+}
+
+fn load_keyring(
+    deployment_id: &str,
+    lookup: impl Fn(&str) -> Result<String, VarError>,
+) -> Result<ConfigSecretKeyring, ConfigSecretError> {
+    let get = |name: &str| match lookup(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => keyring_err(format!("{name} must be valid Unicode")),
+    };
+    let profile = match get("CRYPTO_ALGORITHM_PROFILE")?.as_deref() {
         None | Some("") | Some("standard") => CryptoProfile::Standard,
         Some("smx") => CryptoProfile::Smx,
         Some("hybrid") => CryptoProfile::Hybrid,
         Some(_) => return keyring_err("CRYPTO_ALGORITHM_PROFILE must be standard, smx, or hybrid"),
     };
-    let version = match get("IDENTITY_CONFIG_SECRET_KEY_VERSION") {
+    let version = match get("IDENTITY_CONFIG_SECRET_KEY_VERSION")? {
         None => Some(1),
         Some(raw) => {
             let digits = raw.strip_prefix('+').unwrap_or(&raw);
@@ -226,12 +241,12 @@ pub fn keyring_from_lookup(
     let Some(version) = version.filter(|v| *v != 0) else {
         return keyring_err("identity connector secret key version must be positive");
     };
-    let mut active = get("IDENTITY_CONFIG_SECRET_KEY").unwrap_or_default();
+    let mut active = get("IDENTITY_CONFIG_SECRET_KEY")?.unwrap_or_default();
     if active.is_empty() {
-        active = get("DB_ENCRYPTION_KEY").unwrap_or_default();
+        active = get("DB_ENCRYPTION_KEY")?.unwrap_or_default();
     }
     let retiring =
-        parse_retiring_keys(&get("IDENTITY_CONFIG_SECRET_RETIRING_KEYS").unwrap_or_default())
+        parse_retiring_keys(&get("IDENTITY_CONFIG_SECRET_RETIRING_KEYS")?.unwrap_or_default())
             .map_err(|e| {
                 ConfigSecretError::Keyring(format!(
                     "parse identity connector retiring keyring: {e}"
@@ -248,7 +263,7 @@ pub fn keyring_from_lookup(
 
 /// [`keyring_from_lookup`] over the process environment.
 pub fn keyring_from_env(deployment_id: &str) -> Result<ConfigSecretKeyring, ConfigSecretError> {
-    keyring_from_lookup(deployment_id, |name| std::env::var(name).ok())
+    load_keyring(deployment_id, |name| std::env::var(name))
 }
 
 /// Seal an EK01 column value without associated data. The caller stores its key version.
@@ -268,8 +283,57 @@ pub fn open_column(envelope: &[u8], master: &[u8]) -> Result<Vec<u8>, EnvelopeEr
 /// Identify the record before decoding it. A malformed payload with the correct
 /// discriminator must still go through decryption, never the plain-value path.
 pub fn is_config_secret_envelope(value: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(value)
-        .is_ok_and(|v| v["format"] == ENVELOPE_FORMAT && v["version"] == ENVELOPE_VERSION)
+    use serde::de::IgnoredAny;
+
+    fn skip_space(mut input: &[u8]) -> &[u8] {
+        while let [b' ' | b'\t' | b'\n' | b'\r', rest @ ..] = input {
+            input = rest;
+        }
+        input
+    }
+
+    // Delimit each value before decoding it. A number outside the range of
+    // f64 must not abort the scan before a later matching discriminator.
+    fn split_value(input: &[u8]) -> Option<(&[u8], &[u8])> {
+        let mut values = serde_json::Deserializer::from_slice(input).into_iter::<IgnoredAny>();
+        values.next()?.ok()?;
+        let (raw, rest) = input.split_at(values.byte_offset());
+        Some((raw, skip_space(rest)))
+    }
+
+    fn field(input: &[u8]) -> Option<(&str, &[u8], &[u8])> {
+        // An unpaired surrogate escape in an unrelated name must not stop routing.
+        let input = skip_space(input);
+        if input.first() != Some(&b'"') {
+            return None;
+        }
+        let (name, rest) = split_value(input)?;
+        let (raw, rest) = split_value(rest.strip_prefix(b":")?)?;
+        Some((std::str::from_utf8(name).ok()?, raw, rest))
+    }
+
+    let Some(mut input) = skip_space(value).strip_prefix(b"{") else {
+        return false;
+    };
+    let mut format = false;
+    let mut version = false;
+    while let Some((name, raw, rest)) = field(input) {
+        match serde_json::from_str::<String>(name).as_deref() {
+            Ok("format") if !format => {
+                format = serde_json::from_slice::<String>(raw).is_ok_and(|s| s == ENVELOPE_FORMAT);
+            }
+            Ok("version") if !version => {
+                version = serde_json::from_slice::<i64>(raw).is_ok_and(|n| n == ENVELOPE_VERSION);
+            }
+            _ => {}
+        }
+        match rest {
+            [b',', next @ ..] => input = next,
+            [b'}', tail @ ..] => return format && version && skip_space(tail).is_empty(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(serde::Deserialize)]
@@ -297,12 +361,24 @@ pub fn source_key(config_key: &str) -> String {
     }
 }
 
+fn checked_source_key(config_key: &str) -> Result<String, ConfigSecretError> {
+    if config_key.contains('\0') {
+        return Err(ConfigSecretError::SourceMismatch {
+            config_key: "[REDACTED]".into(),
+        });
+    }
+    Ok(source_key(config_key))
+}
+
 impl ConfigSecretCodec {
     /// Validate the deployment and key versions before sealing or opening records.
     pub fn new(keyring: ConfigSecretKeyring) -> Result<Self, ConfigSecretError> {
         let deployment_id = keyring.deployment_id.trim().to_owned();
         if deployment_id.is_empty() || deployment_id.len() > 255 {
             return keyring_err("config secret deployment ID must be 1..255 characters");
+        }
+        if deployment_id.contains('\0') {
+            return keyring_err("config secret deployment ID must not contain NUL");
         }
         if keyring.active_version == 0 {
             return keyring_err("config secret active key version must be non-zero");
@@ -360,7 +436,7 @@ impl ConfigSecretCodec {
         config_key: &str,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, ConfigSecretError> {
-        let source = source_key(config_key);
+        let source = checked_source_key(config_key)?;
         let aad = self.aad(&source, config_key, self.active_version);
         let sealed = envelope::seal(self.active_profile, &self.active_key, plaintext, &aad)
             .map_err(|cause| ConfigSecretError::Encrypt {
@@ -383,6 +459,7 @@ impl ConfigSecretCodec {
     }
 
     pub fn decrypt(&self, config_key: &str, stored: &[u8]) -> Result<Vec<u8>, ConfigSecretError> {
+        let source = checked_source_key(config_key)?;
         let owned = || config_key.to_owned();
         let Object(record) =
             parse_json::<Object<Record>>(stored).map_err(|_| ConfigSecretError::NotEnvelope {
@@ -394,7 +471,7 @@ impl ConfigSecretCodec {
                 config_key: owned(),
             });
         }
-        if record.source_key != source_key(config_key) {
+        if record.source_key != source {
             return Err(ConfigSecretError::SourceMismatch {
                 config_key: owned(),
             });
@@ -409,10 +486,10 @@ impl ConfigSecretCodec {
                 version: record.key_version,
             });
         };
-        let sealed = RAW_URL.decode(record.ciphertext.as_bytes()).map_err(|e| {
+        let sealed = RAW_URL.decode(record.ciphertext.as_bytes()).map_err(|_| {
             ConfigSecretError::InvalidCiphertextEncoding {
                 config_key: owned(),
-                detail: e.to_string(),
+                detail: "expected unpadded base64url".into(),
             }
         })?;
         let aad = self.aad(&record.source_key, config_key, record.key_version);
@@ -421,7 +498,7 @@ impl ConfigSecretCodec {
                 config_key: owned(),
                 cause,
             })?;
-        if serde_json::from_slice::<Value>(&plaintext).is_err() {
+        if parse_json::<Value>(&plaintext).is_err() {
             return Err(ConfigSecretError::InvalidPlaintext {
                 config_key: owned(),
             });

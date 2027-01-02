@@ -3,6 +3,8 @@ import type {
 	IdentityConflictDetail, IdentitySourcePlan, IdentityTransitionDetail, IdentityTransitionPreview,
 	IdentityV2Event, IdentityV2Source
 } from '../admin/client';
+import { hasMissingEntry } from './evidenceBounds';
+import { compareInstants, instant } from './evidenceTime';
 
 export const identityStage0 = Object.freeze({
 	masterEnabled: false, normalizedReadsEnabled: false, transitionsEnabled: false
@@ -16,12 +18,12 @@ export function identityList(
 ) {
 	const applied = filter.trim();
 	const status = Number.isSafeInteger(loaded) && loaded > 0 ? 'rows'
-		: loaded !== 0 || !complete ? 'incomplete'
+		: loaded !== 0 || complete !== true ? 'incomplete'
 		: applied ? 'no-match' : 'empty';
 	return Object.freeze({
 		section, applied, status, canClear: !!applied,
-		canAdd: section === 'sources' && canWrite,
-		showSetup: section === 'sources' && canWrite && status === 'empty'
+		canAdd: section === 'sources' && canWrite === true,
+		showSetup: section === 'sources' && canWrite === true && status === 'empty'
 	});
 }
 
@@ -67,6 +69,7 @@ export function receiveIdentity(
 		return Object.freeze<IdentityReview>({ ...current, status: 'missing', detail: null });
 	}
 	if (reply === 'unavailable' || reply.section !== current.section || !current.id.trim() ||
+		hasMissingEntry(reply.section === 'people' ? reply.purposes : reply.allowedDecisions) ||
 		(reply.section === 'people' ? reply.userId : reply.id) !== current.id) {
 		return Object.freeze<IdentityReview>({ ...current, status: 'unavailable' });
 	}
@@ -116,7 +119,7 @@ export function assessDisposition(
 	approval?: MergeApproval
 ) {
 	const conflict = review.detail;
-	if (!canWrite) return 'read-only';
+	if (canWrite !== true) return 'read-only';
 	if (review.section !== 'conflicts' || review.status !== 'ready' || conflict?.section !== 'conflicts' ||
 		conflict.id !== review.id || conflict.state !== 'pending' || !conflict.generation.trim() ||
 		!conflict.sourceKey.trim() || !conflict.evidenceDigest.trim() ||
@@ -126,7 +129,7 @@ export function assessDisposition(
 
 	const upn = normalized(conflict.upn);
 	const email = normalized(conflict.email);
-	if (!directory.complete || !upn || !email) return 'incomplete-directory';
+	if (directory.complete !== true || !upn || !email || hasMissingEntry(directory.people)) return 'incomplete-directory';
 	const target = decision === 'link' ? conflict.candidateId : null;
 	const candidates = directory.people.filter(person => person.userId === target);
 	if (decision === 'link' && (!target?.trim() || candidates.length !== 1)) return 'unknown-target';
@@ -149,6 +152,7 @@ export function assessDisposition(
 type Difference = Readonly<{ id: string; local: string | null; directory: string | null }>;
 
 export function bulkReview(direction: 'directory' | 'local', differences: readonly Difference[]) {
+	if (hasMissingEntry(differences)) return Object.freeze({ direction, affected: null, rows: Object.freeze([]) });
 	const rows = differences.map(({ id, local, directory }) => Object.freeze({
 		id, local, directory, proposed: direction === 'directory' ? directory : local
 	}));
@@ -164,14 +168,15 @@ export function auditScope(
 ) {
 	const localAction = action.trim();
 	const localPerson = userId.trim();
-	const rows = events.filter(event => (!localPerson || event.userId === localPerson) &&
+	const incomplete = hasMissingEntry(events) || events.some(event => !Number.isFinite(instant(event.occurredAt)));
+	const rows = (incomplete ? [] : events).filter(event => (!localPerson || event.userId === localPerson) &&
 		normalized(event.action).includes(normalized(localAction))
 	).map(({ id, action, userId, occurredAt, result }) => Object.freeze({
 		id, action, userId, occurredAt, ...(result?.trim() ? { result } : {})
 	}));
 	return Object.freeze({
-		applied: applied.trim(), needsQuery: applied.trim() !== draft.trim(), localAction, localPerson,
-		loaded: events.length, rows: Object.freeze(rows), exportIds: Object.freeze(rows.map(row => row.id))
+		applied: applied.trim(), needsQuery: incomplete || applied.trim() !== draft.trim(), localAction, localPerson,
+		loaded: incomplete ? null : events.length, rows: Object.freeze(rows), exportIds: Object.freeze(rows.map(row => row.id))
 	});
 }
 
@@ -209,9 +214,9 @@ type Plan = Readonly<Pick<IdentitySourcePlan, 'sourceKey' | 'create' | 'currentG
 export function sourcePlanReview(editor: Editor, plan: Plan | null, reason: string, canWrite: boolean) {
 	const generation = nonblank(plan?.currentGeneration) ? plan.currentGeneration : null;
 	const current = plan !== null && editor.issue === null && plan.request === editor &&
-		editor.sourceKey === plan.sourceKey && (plan.create || generation !== null);
+		editor.sourceKey === plan.sourceKey && (plan.create === true || (plan.create === false && generation !== null));
 	return Object.freeze({
-		current, canSave: canWrite && current && nonblank(reason),
+		current, canSave: canWrite === true && current && nonblank(reason),
 		generation: current ? generation : null
 	});
 }
@@ -228,7 +233,7 @@ export function retirementConfirmed(
 	current: Source, review: ReturnType<typeof retirementReview> | null,
 	confirmation: 'cancel' | 'pause' | 'resume' | 'retire', reason: string, canWrite: boolean
 ) {
-	return canWrite && confirmation === 'retire' && review !== null &&
+	return canWrite === true && confirmation === 'retire' && review !== null &&
 		[reason, review.sourceKey, review.generation, review.displayName, review.impact, review.recovery]
 			.every(nonblank) &&
 		['draft', 'validated', 'paused'].includes(current.state) && review.state === current.state &&
@@ -241,14 +246,15 @@ export function transitionInput(
 	visible: readonly DirectoryPerson[], userId: string, reason: string,
 	target: Readonly<{ sourceKey: string; linkId: string }> | null = null
 ) {
+	if (hasMissingEntry(visible)) return null;
 	const matches = visible.filter(person => person.userId === userId);
 	const person = matches.length === 1 ? matches[0] : undefined;
+	const to = target?.sourceKey ?? 'local';
 	if (!person || !nonblank(userId) || !nonblank(person.sourceKey) || !nonblank(reason) ||
-		(target && (!nonblank(target.sourceKey) || !nonblank(target.linkId) ||
-			target.sourceKey === person.sourceKey))) return null;
+		to === person.sourceKey || (target && (!nonblank(target.sourceKey) || !nonblank(target.linkId)))) return null;
 	return Object.freeze({
 		userId, displayName: person.displayName, reason, from: person.sourceKey,
-		to: target?.sourceKey ?? 'local', targetLinkId: target?.linkId ?? null
+		to, targetLinkId: target?.linkId ?? null
 	});
 }
 
@@ -267,21 +273,16 @@ type Handoff = 'blocked' | 'pending' | Readonly<{
 }>;
 
 function isFutureUtc(value: string, now: number) {
-	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) {
-		return false;
-	}
-	const expiry = new Date(value);
-	// Round-trip through seconds to reject normalized dates and 24:00:00.
-	return expiry.getTime() > now && expiry.toISOString().slice(0, 19) === value.slice(0, 19);
+	return typeof value === 'string' && value.endsWith('Z') && compareInstants(value, now) > 0;
 }
 
 /** A return from the browser alone cannot authorize a transition request. */
 export function transitionReview(
 	input: TransitionInput, preview: Preview | null, handoff: Handoff, canWrite: boolean, now: number
 ) {
-	if (!canWrite) return 'read-only';
+	if (canWrite !== true) return 'read-only';
 	if (!input || !preview || preview.request !== input || preview.state !== 'previewed' ||
-		preview.targetLinkId !== input.targetLinkId || !Number.isFinite(now) ||
+		preview.targetLinkId !== input.targetLinkId || !Number.isSafeInteger(now) ||
 		!isFutureUtc(preview.previewExpiresAt, now) ||
 		![preview.transitionId, preview.transitionGeneration, preview.previewDigest, preview.impact]
 			.every(nonblank)) return 'preview-required';

@@ -4,16 +4,18 @@ use http_body_util::BodyExt;
 use hyper::Response;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-async fn connect(address: std::net::SocketAddr, user: i64) -> Result<Socket, BoxError> {
+fn upgrade_request(
+    address: std::net::SocketAddr,
+    token: &str,
+) -> Result<hyper::Request<()>, BoxError> {
     let mut request = format!("ws://{address}/jmap/ws").into_client_request()?;
-    request.headers_mut().insert(
-        "cookie",
-        format!(
-            "access_token={}",
-            common::recovery_token_with(user, json!({}))
-        )
-        .parse()?,
-    );
+    request
+        .headers_mut()
+        .insert("cookie", format!("access_token={token}").parse()?);
+    Ok(request)
+}
+async fn connect(address: std::net::SocketAddr, user: i64) -> Result<Socket, BoxError> {
+    let request = upgrade_request(address, &common::recovery_token(user))?;
     let mut socket = tokio_tungstenite::connect_async(request).await?.0;
     ready(&mut socket).await?;
     Ok(socket)
@@ -385,7 +387,28 @@ let mut process=Process(command.spawn_boot()?);
             if tokio::time::Instant::now()>=deadline{return Err("native gateway never listened".into())}
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let mut socket=connect(address,a.user).await?;
+        // The executable binds the upgrade to the user's live refresh generation.
+        let row = owner
+            .query_one(
+                "INSERT INTO oauth_tokens (user_id, token_type, token_hash, family_id, expires_at)
+                 VALUES ($1, 'refresh', sha256(uuid_send(gen_random_uuid())), gen_random_uuid(),
+                         now() + interval '1 hour')
+                 RETURNING family_id::text, left(encode(sha256(token_hash), 'hex'), 32)",
+                &[&a.user],
+            )
+            .await?;
+        let family: &str = row.try_get(0)?;
+        let jti: &str = row.try_get(1)?;
+        let request = |id: &str| {
+            let token = common::recovery_token_with(a.user, json!({"fam": family, "jti": id}));
+            upgrade_request(address, &token)
+        };
+        match tokio_tungstenite::connect_async(request("wrong")?).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(reply)) if reply.status() == 403 => {}
+            _ => return Err("expected HTTP 403 for a mismatched WebSocket JTI".into()),
+        }
+        let (mut socket, _) = tokio_tungstenite::connect_async(request(jti)?).await?;
+        ready(&mut socket).await?;
         if !super::online::presence(address,a.user).await?{return Err("executable presence did not share the websocket registry".into())}
         let response=common::send(address,hyper::Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
         let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;

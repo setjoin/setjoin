@@ -2,10 +2,11 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { SvelteDate } from 'svelte/reactivity';
+	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import { Button, Checkbox, Input, Select, Textarea } from '$lib/components/ui';
+	import { quickCategory } from '$lib/notes/categories';
 	import type { NotesStore } from '$lib/notes/store.svelte';
-	import { draftDocument, hasRichText, linksValid, MAX_NOTE_NODES, nodeCount, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
+	import { draftDocument, hasRichText, linksValid, MAX_NOTE_NODES, nodeCount, noteDisplayBlocks, noteText, plainDocument, validLink, type NoteNode } from '$lib/notes/types';
 	import { localeCode, t } from '$lib/i18n';
 	import { outline, parentOptions } from '$lib/notes/outline';
 	import MoveNotePage from './MoveNotePage.svelte';
@@ -17,12 +18,26 @@
 	const quick = untrack(() => store.draftQuick || page?.containerKind === 'quick_notes');
 	const initialCategories = page?.categories.join('\n') ?? '';
 	let categories = $state(initialCategories);
+	const categoryInput = $derived.by(() => {
+		const values: string[] = [];
+		if (!quick) return { values };
+		// Count the submitted lines before the server deduplicates by case.
+		for (const [line] of categories.matchAll(/[^\n]+/g)) {
+			const { value, error } = quickCategory(line);
+			if (!value) continue;
+			if (values.length >= 20) return { error: t('notes.tooManyCategories') };
+			if (error) return { error };
+			values.push(value);
+		}
+		return { values };
+	});
 	let color = $state(page?.color ?? '');
 	const colors = ['yellow', 'green', 'blue', 'pink', 'purple', 'white'];
 	const date = new Intl.DateTimeFormat(localeCode(), { dateStyle: 'medium', timeStyle: 'medium', hour12: false });
 	const original = noteText(page?.content);
 	const draft = draftDocument(page?.content ?? plainDocument(''));
 	const initial = JSON.stringify(draft);
+	const emptyBeforeFormat = new SvelteMap<NoteNode, NoteNode>();
 	let doc = $state(draft);
 	let rich = $state(!!page && hasRichText(page));
 	let parent = $state('');
@@ -37,14 +52,20 @@
 		book.isShared && book.role === 'owner' && book.id !== page?.notebookId));
 
 	$effect(() => {
-		store.dirty = title !== (page?.title ?? '') || text !== original || files.length > 0
+		store.dirty = title !== (page?.title ?? '') || files.length > 0
 			|| categories !== initialCategories || color !== (page?.color ?? '')
-			|| !!parent || (rich && JSON.stringify(doc) !== initial);
+			|| !!parent || (rich ? JSON.stringify(doc) !== initial : text !== original);
 	});
 
 	function format() {
 		if (!rich) {
 			doc = draftDocument(plainDocument(text));
+			if (text !== original) {
+				doc.content?.forEach((node, i) => {
+					const before = draft.content?.[i];
+					if (before && !before.content?.length && node.content?.length) emptyBeforeFormat.set(node, before);
+				});
+			}
 			rich = true;
 		}
 	}
@@ -69,10 +90,24 @@
 		}
 	}
 
-	function editableLeaf(paragraph: NoteNode, index: number) {
-		paragraph.content ??= [];
-		paragraph.content[index] ??= { type: 'text', text: '' };
-		return paragraph.content[index];
+	function leafEditor(node: NoteNode, initialLeaf: NoteNode | undefined) {
+		const originalContent = (emptyBeforeFormat.get(node) ?? node).content;
+		const originalMarks = initialLeaf?.marks;
+		const originalLink = originalMarks?.find(mark => mark.type === 'link')?.attrs?.href ?? '';
+		return (leaf: NoteNode | undefined, field: 'text' | 'link', value: string) => {
+			if (!leaf) {
+				node.content = [{ type: 'text', text: '' }];
+				leaf = node.content[0];
+			}
+			if (field === 'text') leaf.text = value;
+			else if (value !== originalLink) setLink(leaf, value);
+			else if (originalMarks) leaf.marks = originalMarks;
+			else delete leaf.marks;
+			if (node.type === 'paragraph' && !originalContent?.length && !leaf.text && !leaf.marks?.length) {
+				if (originalContent) node.content = originalContent;
+				else delete node.content;
+			}
+		};
 	}
 
 	function setLink(node: NoteNode, href: string) {
@@ -83,12 +118,12 @@
 	}
 
 	function save() {
-		if (remaining < 0) return;
+		if (remaining < 0 || !categoryInput.values) return;
 		const content = rich ? (page && JSON.stringify(doc) === initial ? page.content : $state.snapshot(doc))
 			: page && original === text ? page.content : plainDocument(text);
 		const body = { title, content, ...(parent ? { parentPageId: parent } : {}) };
 		const metadata = quick
-			? { categories: categories.split('\n').map(item => item.trim()).filter(Boolean), color: color || null }
+			? { categories: categoryInput.values, color: color || null }
 			: { categories: page?.categories ?? [], color: page?.color ?? null };
 		const sectionId = store.draftSection;
 		const selected = files;
@@ -102,14 +137,15 @@
 	{#if node.type === 'paragraph' || node.type === 'text'}
 		{@const leaves = node.type === 'text' ? [node] : node.content}
 		{#each leaves?.length ? leaves : [undefined] as leaf, i (i)}
+			{@const edit = untrack(() => leafEditor(node, leaf))}
 			{@const disabled = store.blocked || (!leaf && remaining <= 0)}
 			{@const href = leaf?.marks?.find(mark => mark.type === 'link')?.attrs?.href ?? ''}
 			{#if canEdit}
 				<Textarea label={t('notes.body')} rows={2} value={leaf?.text ?? ''}
-					oninput={e => { if (!disabled) (leaf ?? editableLeaf(node, i)).text = e.currentTarget.value; }} {disabled} />
+					oninput={e => { if (!disabled) edit(leaf, 'text', e.currentTarget.value); }} {disabled} />
 				<Input label={t('notes.link')} value={href} maxlength={2048} {disabled}
 					error={href && !validLink(href) ? t('notes.invalidLink') : undefined}
-					oninput={e => { if (!disabled) setLink(leaf ?? editableLeaf(node, i), e.currentTarget.value); }} />
+					oninput={e => { if (!disabled) edit(leaf, 'link', e.currentTarget.value); }} />
 			{:else if validLink(href)}
 				<a {href} rel="noreferrer noopener" target="_blank">{leaf?.text}</a>
 			{:else}
@@ -118,11 +154,19 @@
 		{/each}
 	{:else}
 		{#if node.type === 'taskItem'}
+			{@const initialAttrs = untrack(() => node.attrs)}
 			<Checkbox label={t('notes.done')} disabled={!canEdit || store.blocked}
 				checked={node.attrs?.checked ?? false}
-				onchange={e => { node.attrs = { checked: e.currentTarget.checked }; }} />
+				onchange={e => {
+					const checked = e.currentTarget.checked;
+					if (checked !== (initialAttrs?.checked ?? false)) node.attrs = { ...initialAttrs, checked };
+					else if (initialAttrs) node.attrs = initialAttrs;
+					else delete node.attrs;
+				}} />
 		{/if}
-		{#each node.content ?? [] as child, i (child)}
+		{@const children = node.content ?? []}
+		{@const blocks = canEdit ? children : noteDisplayBlocks(node.type, children)}
+		{#each blocks as child, i (child)}
 			{@const item = child.type === 'listItem' || child.type === 'taskItem'}
 			<div class="block">
 				{#if node.type === 'orderedList'}{(node.attrs?.start ?? 1) + i}.
@@ -172,7 +216,8 @@
 			options={parentOptions(outline(section), t('notes.root'))} />
 	{/if}
 	{#if quick}
-		<Textarea label={t('notes.categories')} bind:value={categories} rows={2} disabled={store.blocked}/>
+		<Textarea label={t('notes.categories')} bind:value={categories} rows={2}
+			error={categoryInput.error} disabled={store.blocked}/>
 		<Select label={t('notes.color')} bind:value={color} disabled={store.blocked}
 			options={[{ value: '', label: t('notes.noColor') },
 				...colors.map(value => ({ value, label: t('notes.color.' + value) }))]}/>
@@ -185,7 +230,8 @@
 		</label>
 	{/if}
 	<div>
-		<Button disabled={store.blocked || (!quick && !title.trim()) || !store.dirty || remaining < 0 || (rich && !linksValid(doc))}
+		<Button disabled={store.blocked || (!quick && !title.trim()) || !store.dirty || !categoryInput.values
+			|| remaining < 0 || (rich && !linksValid(doc))}
 			onclick={save}>{t('common.save')}</Button>
 		<Button variant="secondary" disabled={store.blocked}
 			onclick={() => store.load(quick ? undefined : store.tree?.notebook.id, page?.id)}>{t('common.cancel')}</Button>

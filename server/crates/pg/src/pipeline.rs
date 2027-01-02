@@ -510,27 +510,30 @@ pub(crate) async fn execute_read_pipeline(
     } else {
         "BEGIN READ ONLY"
     };
-    let overall_deadline = Instant::now() + pool.timeouts.statement * 2;
+    let overall_deadline = tokio::time::Instant::now() + pool.timeouts.statement * 2;
 
     for attempt in 0..2 {
-        let remaining = overall_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if tokio::time::Instant::now() >= overall_deadline {
             return Err(StatementFailure::refused("read timed out"));
         }
-        let mut lease = pool
-            .get()
+        let mut lease = tokio::time::timeout_at(overall_deadline, pool.get())
             .await
+            .map_err(|_| StatementFailure::refused("read timed out"))?
             .map_err(|_| StatementFailure::refused("pool unavailable"))?;
 
         // Clear any statement cached on a previous connection before retry.
         preamble_step.prepared = None;
         query_step.prepared = None;
-        if let Err(err) = prepare_steps_before_begin(
-            lease.managed_mut(),
-            pool.prepared_mode,
-            &mut [&mut preamble_step, &mut query_step],
+        if let Err(err) = tokio::time::timeout_at(
+            overall_deadline,
+            prepare_steps_before_begin(
+                lease.managed_mut(),
+                pool.prepared_mode,
+                &mut [&mut preamble_step, &mut query_step],
+            ),
         )
         .await
+        .map_err(|_| StatementFailure::refused("read preparation timed out"))?
         {
             if attempt == 0 && err.is_transport() {
                 lease.quarantine();
@@ -547,7 +550,7 @@ pub(crate) async fn execute_read_pipeline(
         let begin_sql =
             build_begin_sql(begin_clause, pool.timeouts.statement, pool.plan_cache_hint);
         let client = lease.client();
-        let piped = tokio::time::timeout(remaining, async {
+        let piped = tokio::time::timeout_at(overall_deadline, async {
             tokio::join!(
                 biased;
                 client.batch_execute(&begin_sql),
@@ -810,9 +813,10 @@ where
     if let Err(e) = envelope.validate(authority, accepted_contract()) {
         return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(e)));
     }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::DeadlineElapsed));
+    let expired =
+        || CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::DeadlineElapsed));
+    if Instant::now() >= deadline {
+        return expired();
     }
 
     // 2. Encode preamble before pool checkout.
@@ -822,9 +826,10 @@ where
     };
 
     // 3. Checkout connection (RecyclingMethod::Fast — 0 RTT).
-    let mut lease: ManagedLease = match pool.get().await {
-        Ok(l) => l,
-        Err(_) => return CommandOutcome::RolledBack(Rejection::Unavailable),
+    let mut lease: ManagedLease = match tokio::time::timeout_at(deadline.into(), pool.get()).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(_)) => return CommandOutcome::RolledBack(Rejection::Unavailable),
+        Err(_) => return expired(),
     };
 
     // 4. In OptIn prepared mode, prepare + evict LRU strictly BEFORE BEGIN.
@@ -833,10 +838,15 @@ where
         if let Some(a) = audit.as_mut() {
             to_prepare.push(a);
         }
-        if let Err(err) =
-            prepare_steps_before_begin(lease.managed_mut(), pool.prepared_mode, &mut to_prepare)
-                .await
-        {
+        let prepared = tokio::time::timeout_at(
+            deadline.into(),
+            prepare_steps_before_begin(lease.managed_mut(), pool.prepared_mode, &mut to_prepare),
+        )
+        .await;
+        let Ok(prepared) = prepared else {
+            return expired();
+        };
+        if let Err(err) = prepared {
             if err.is_transport() || lease.is_closed() {
                 lease.quarantine();
             } else {
@@ -849,7 +859,7 @@ where
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         lease.keep();
-        return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::DeadlineElapsed));
+        return expired();
     }
 
     let begin_sql = build_begin_sql("BEGIN READ WRITE", remaining, pool.plan_cache_hint);

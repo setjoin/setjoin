@@ -6,7 +6,7 @@ import { registerEscapeLayer } from '$lib/actions/focusTrap';
 import { SentCopy } from '$lib/mail/sentCopy.svelte';
 import { stubFetchRoutes } from '$lib/test-utils';
 import { switchLocale, t } from '$lib/i18n';
-import { clearToasts } from '$lib/components/ui';
+import { clearToasts, toasts } from '$lib/components/ui';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { removeRecipient, suggestRecipients } from '$lib/utils/contactRanking';
 import { emailSubmissionCancel, getDelegatedAccounts, jmapCall, loadSession, mailboxGet } from '$lib/jmap/client';
@@ -234,11 +234,13 @@ describe('Sent copy picker in Compose', () => {
 	});
 
 	it('localizes known roles while preserving user folder names', async () => {
+		const label = { ...target, id: 'user-archive', name: 'Archive', role: 'archive', myRights: { ...rights, mayDelete: true } };
 		folders = [
 			{ ...sent, name: 'Server Sent' },
 			{ ...sent, id: 'inbox', role: 'inbox', name: 'Server Inbox' },
 			{ ...sent, id: 'archive', role: 'archive', name: 'Server Archive' },
 			{ ...target, name: 'Inbox' },
+			label,
 		];
 		render(SentCopyPicker, { props: { copy: new SentCopy(null) } });
 		await screen.findByRole('option', { name: t('compose.sentCopyDefault', { name: t('tags.Sent') }) });
@@ -250,6 +252,7 @@ describe('Sent copy picker in Compose', () => {
 				expect(screen.getByRole('option', { name: t('tags.Inbox') })).toHaveValue('inbox');
 				expect(screen.getByRole('option', { name: t('tags.Archive') })).toHaveValue('archive');
 				expect(screen.getByRole('option', { name: 'Inbox' })).toHaveValue(target.id);
+				expect(screen.getByRole('option', { name: 'Archive' })).toHaveValue(label.id);
 			}
 		} finally {
 			await switchLocale('en');
@@ -305,24 +308,67 @@ describe('Sent copy picker in Compose', () => {
 		expect(screen.queryByTestId('compose-screen')).toBeNull();
 	});
 
-	it.each([{ cancelled: false }, {}])('keeps copy-only recovery after unconfirmed Undo, case %#', async result => {
+	async function undoAfterReselectingSent() {
 		await mount();
+		await fireEvent.change(picker(), { target: { value: sent.id } });
+		expect(picker()).toHaveValue(sent.id);
+		vi.mocked(emailSubmissionSet).mockImplementationOnce(async create => {
+			const { sendAt } = create['sub-1'] as { sendAt: string };
+			const receipt = { id: 'draft', emailId: 'draft', undoStatus: 'pending', sendAt };
+			return { kind: 'online', response: { accountId: 'owner', created: { 'sub-1': receipt } } };
+		});
+		await fireEvent.click(send());
+		const undo = await screen.findByRole('button', { name: t('compose.undo') });
+		const cancel = toasts.find(toast => toast.actionLabel === t('compose.cancel'))?.onAction;
+		expect(cancel).toBeTypeOf('function');
+		await fireEvent.click(undo);
+		await cancel?.();
+		expect(emailSubmissionCancel).toHaveBeenCalledOnce();
+		expect(emailSubmissionCancel).toHaveBeenCalledWith('draft', 'owner');
+		expect(emailSubmissionSet).toHaveBeenCalledOnce();
+		expect(emailSet).toHaveBeenCalledOnce();
+		expect(screen.queryByRole('button', { name: t('compose.sentCopyRetry') })).toBeNull();
+	}
+
+	it.each([{ cancelled: false }, {}])('does not restore a draft after unconfirmed Undo, case %#', async result => {
 		vi.mocked(emailSubmissionCancel).mockResolvedValueOnce(result);
+		await undoAfterReselectingSent();
+		const failure = await screen.findByText(t('mail.cancel_failed'));
+		expect(failure).toBeVisible();
+		expect(failure).toHaveAttribute('role', 'alert');
+		expect(get(composeStore).sessions).toHaveLength(1);
+		expect(get(composeStore).sessions[0].opts.restored).toBeUndefined();
+		expect(screen.queryByRole('button', { name: t('compose.undo') })).toBeNull();
+	});
+
+	it('restores only the staged draft after confirmed Undo with Sent reselected', async () => {
+		await undoAfterReselectingSent();
+		await waitFor(() => expect(get(composeStore).sessions).toHaveLength(2));
+		expect(get(composeStore).sessions[1].opts).toEqual({ draftId: 'draft', restored: true });
+	});
+
+	it('sends immediately without Undo and retries only the failed filing', async () => {
+		await mount();
 		await fireEvent.click(send());
 		await screen.findByText(t('compose.sentCopyFailed'));
-		await fireEvent.click(screen.getByRole('button', { name: t('compose.undo') }));
-		expect(await screen.findByText(t('mail.cancel_failed'))).toBeVisible();
+		expect(emailSubmissionSet).toHaveBeenCalledWith({ 'sub-1': { emailId: 'draft', onSendUndoWindowSeconds: 0 } },
+			'owner', { onlineOnly: true, current: expect.any(Function) });
+		expect(vi.mocked(emailSubmissionSet).mock.calls[0][0]['sub-1']).not.toHaveProperty('sendAt');
+		expect(screen.queryByRole('button', { name: t('compose.undo') })).toBeNull();
+		expect(toasts.some(toast => toast.actionLabel === t('compose.cancel'))).toBe(false);
 		expect(get(composeStore).sessions).toHaveLength(1);
 		expect(retry()).toBeEnabled();
 		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { copy: null } } });
 		await fireEvent.click(retry());
 		await waitFor(() => expect(get(composeStore).sessions).toHaveLength(0));
+		expect(emailSet).toHaveBeenCalledTimes(3);
 		expect(emailSet).toHaveBeenLastCalledWith(null, { copy: { 'mailboxIds/1': null, 'mailboxIds/2': true } },
 			null, 'owner', { onlineOnly: true, current: expect.any(Function) });
+		expect(emailSubmissionCancel).not.toHaveBeenCalled();
 		expect(emailSubmissionSet).toHaveBeenCalledOnce();
 	});
 
-	it('detects a mid-flight deletion and invalidates recovery on successful cancellation', async () => {
+	it('detects a mid-flight deletion and invalidates a pending retry when the window closes', async () => {
 		await mount();
 		vi.mocked(emailSubmissionSet).mockImplementationOnce(async () => {
 			folders = [sent, replacement];
@@ -330,15 +376,30 @@ describe('Sent copy picker in Compose', () => {
 		});
 		await fireEvent.click(send());
 		await screen.findByText(t('compose.sentCopyFailed'));
+		expect(picker()).toHaveValue('');
+		expect(screen.queryByRole('option', { name: target.name })).toBeNull();
 		expect(retry()).toBeDisabled();
 		expect(emailSet).toHaveBeenCalledOnce();
 		await fireEvent.change(picker(), { target: { value: replacement.id } });
 		const staleRetry = retry();
-		await fireEvent.click(screen.getByRole('button', { name: t('compose.undo') }));
-		await waitFor(() => expect(emailSubmissionCancel).toHaveBeenCalledOnce());
+		expect(staleRetry).toBeEnabled();
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof mailboxGet>>>();
+		const recheck = vi.fn<typeof mailboxGet>(() => pending.promise);
+		vi.mocked(mailboxGet).mockImplementationOnce(recheck);
+		await fireEvent.click(staleRetry);
+		await waitFor(() => expect(recheck).toHaveBeenCalledOnce());
+		const options = recheck.mock.calls[0][1];
+		const current = typeof options === 'object' ? options?.stillCurrent : undefined;
+		expect(current?.()).toBe(true);
+		await fireEvent.click(screen.getByRole('button', { name: t('compose.close') }));
+		expect(get(composeStore).sessions).toHaveLength(0);
+		expect(current?.()).toBe(false);
+		pending.resolve(folders.map(folder => ({ ...folder, accountId: 'owner' })));
+		await pending.promise;
 		staleRetry.click();
 		await tick();
 		expect(screen.queryByText(t('compose.sentCopyFailed'))).toBeNull();
+		expect(emailSubmissionCancel).not.toHaveBeenCalled();
 		expect(emailSet).toHaveBeenCalledOnce();
 		expect(emailSubmissionSet).toHaveBeenCalledOnce();
 	});

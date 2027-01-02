@@ -142,6 +142,38 @@ describe('FilterBar', () => {
 		expect(document.activeElement?.tagName).not.toBe('BODY');
 	});
 
+	it.each(['Remove tag Risk: High', 'Clear all'])('keeps focus in the region after %s removes the last control', async (name) => {
+		const clear = () => { void view.rerender({ chips: [] }); };
+		const view = render(FilterBar, {
+			chips: CHIPS.slice(0, 1), ariaLabel: 'File filters', onRemoveChip: clear, onClearAll: clear,
+		});
+		const button = screen.getByRole('button', { name });
+		button.focus();
+		await fireEvent.click(button);
+		await tick();
+		expect(button).not.toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'File filters' })).toHaveFocus();
+	});
+
+	it('returns focus to the trigger when the preferred fallback is disabled', async () => {
+		const fallback = document.createElement('input');
+		fallback.disabled = true;
+		document.body.appendChild(fallback);
+		try {
+			const view = render(FilterBar, {
+				chips: CHIPS, focusFallbackEl: fallback, onOpenFilters: vi.fn(),
+				onClearAll: () => { void view.rerender({ chips: [] }); },
+			});
+			const clear = screen.getByRole('button', { name: 'Clear all' });
+			clear.focus();
+			await fireEvent.click(clear);
+			await tick();
+			expect(screen.getByRole('button', { name: 'Filters' })).toHaveFocus();
+		} finally {
+			fallback.remove();
+		}
+	});
+
 	it('announces updated result counts in a polite ARIA live region', async () => {
 		const view = render(FilterBar, {
 			chips: [],

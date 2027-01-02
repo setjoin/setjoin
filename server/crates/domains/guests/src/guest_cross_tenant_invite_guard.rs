@@ -53,6 +53,14 @@ pub struct Live<'a> {
     pub policy: Option<Policy<'a>>,
 }
 
+impl<'a> Live<'a> {
+    fn validated_policy(self) -> Result<Policy<'a>, Denial> {
+        let policy = self.policy.ok_or(Denial::InvalidPolicy)?;
+        policy.validate(self.binding.tenant_id)?;
+        Ok(policy)
+    }
+}
+
 /// Resolve the external tenant from the verified address independently of
 /// request claims. Compute SHA-256 server-side over the issued or presented
 /// credential. Never accept a client-supplied digest in lieu of a token.
@@ -215,28 +223,15 @@ impl Policy<'_> {
     }
 
     fn recipient(&self, invitee: Invitee<'_>) -> Result<Recipient, Denial> {
-        let Invitee {
-            tenant_id,
-            email,
-            token_digest,
-        } = invitee;
-        if email.len() > 254 {
-            return Err(Forbidden);
-        }
-        let (local, domain) = email.split_once('@').ok_or(Forbidden)?;
-        if local.len() > 64
-            || local.split('.').any(|part| {
-                part.is_empty()
-                    || !part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
-            })
-            || !valid_domain(domain)
-            || domain.eq_ignore_ascii_case(self.home_domain)
-        {
-            return Err(Forbidden);
-        }
+        let (recipient, domain) = invitee.pin()?;
+        self.check_domain(domain)?;
+        Ok(recipient)
+    }
 
+    fn check_domain(&self, domain: &str) -> Result<(), Denial> {
+        if domain.eq_ignore_ascii_case(self.home_domain) {
+            return Err(Forbidden);
+        }
         // A policy match denies just this destination. Only committed
         // lifecycle evidence can permanently close an inviter generation.
         let mut suffix = domain;
@@ -260,16 +255,43 @@ impl Policy<'_> {
         {
             return Err(Forbidden);
         }
+        Ok(())
+    }
+}
+
+impl<'a> Invitee<'a> {
+    fn pin(self) -> Result<(Recipient, &'a str), Denial> {
+        let Invitee {
+            tenant_id,
+            email,
+            token_digest,
+        } = self;
+        if email.len() > 254 {
+            return Err(Forbidden);
+        }
+        let (local, domain) = email.split_once('@').ok_or(Forbidden)?;
+        if local.len() > 64
+            || local.split('.').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
+            })
+            || !valid_domain(domain)
+        {
+            return Err(Forbidden);
+        }
 
         let mut hash = Sha256::new();
         for byte in email.bytes() {
             hash.update([byte.to_ascii_lowercase()]);
         }
-        Ok(Recipient {
+        let recipient = Recipient {
             tenant_id,
             mailbox: nonzero(hash.finalize().into())?,
             token: nonzero(token_digest)?,
-        })
+        };
+        Ok((recipient, domain))
     }
 }
 
@@ -332,6 +354,14 @@ impl GuestCrossTenantInviteGuard {
     /// Also call on lifecycle notifications without a request. A terminal
     /// observation records the fence and returns its refusal immediately.
     pub fn observe(&mut self, binding: Binding, state: State) -> Result<(), Denial> {
+        self.observe_terminal(binding, state)?;
+        if matches!(state, State::Quarantined) {
+            return Err(Forbidden);
+        }
+        Ok(())
+    }
+
+    fn observe_terminal(&mut self, binding: Binding, state: State) -> Result<(), Denial> {
         if binding != self.binding {
             return Err(Forbidden);
         }
@@ -339,8 +369,7 @@ impl GuestCrossTenantInviteGuard {
             return Err(reason);
         }
         let reason = match state {
-            State::Active => return Ok(()),
-            State::Quarantined => return Err(Forbidden),
+            State::Active | State::Quarantined => return Ok(()),
             State::Revoked => Denial::Revoked,
             State::DomainBlocked => Denial::DomainBlocked,
         };
@@ -348,14 +377,7 @@ impl GuestCrossTenantInviteGuard {
         Err(reason)
     }
 
-    fn check<'a>(
-        &mut self,
-        ledger: &TenantInvites,
-        live: Live<'a>,
-        partner: i64,
-        now: i64,
-    ) -> Result<Policy<'a>, Denial> {
-        self.observe(live.binding, live.state)?;
+    fn check_context(&self, ledger: &TenantInvites, partner: i64, now: i64) -> Result<(), Denial> {
         if ledger.tenant_id != self.binding.tenant_id
             || partner <= 0
             || partner == self.binding.tenant_id
@@ -365,9 +387,7 @@ impl GuestCrossTenantInviteGuard {
         if !(0..=MAX_UTC_SECS).contains(&now) || now < ledger.last_now {
             return Err(Denial::InvalidTime);
         }
-        let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
-        policy.validate(self.binding.tenant_id)?;
-        Ok(policy)
+        Ok(())
     }
 
     /// Issue once with a fresh, never reused server credential. Returns the
@@ -406,7 +426,9 @@ impl GuestCrossTenantInviteGuard {
         now: i64,
         authorize: impl FnOnce(Binding) -> Result<(), Denial>,
     ) -> Result<i64, Denial> {
-        let policy = self.check(ledger, live, request.invitee.tenant_id, now)?;
+        self.observe(live.binding, live.state)?;
+        self.check_context(ledger, request.invitee.tenant_id, now)?;
+        let policy = live.validated_policy()?;
         let ttl_secs = request.ttl_secs;
         if !(1..=policy.max_ttl_secs).contains(&ttl_secs) {
             return Err(Denial::InvalidTtl);
@@ -462,8 +484,20 @@ impl GuestCrossTenantInviteGuard {
         invitee: Invitee<'_>,
         now: i64,
     ) -> Result<(), Denial> {
-        let policy = self.check(ledger, live, invitee.tenant_id, now)?;
-        let recipient = policy.recipient(invitee)?;
+        self.observe_terminal(live.binding, live.state)?;
+        let active = matches!(live.state, State::Active)
+            .then_some(())
+            .ok_or(Forbidden);
+        if let Err(reason) = self.check_context(ledger, invitee.tenant_id, now) {
+            return active.and(Err(reason));
+        }
+        let policy = live.validated_policy();
+        let admission = active.and(policy);
+        let (recipient, domain) = match invitee.pin() {
+            Ok(pin) => pin,
+            Err(reason) => return admission.and(Err(reason)),
+        };
+        let permitted = admission.and_then(|p| p.check_domain(domain));
         let mut matched = None;
         for entry in &mut ledger.entries {
             let matches = (entry.recipient.token == recipient.token)
@@ -475,9 +509,14 @@ impl GuestCrossTenantInviteGuard {
             }
         }
         // A mismatched or replayed credential cannot move the tenant clock.
-        let entry = matched.filter(|e| !e.spent).ok_or(Forbidden)?;
-        entry.spent = true;
-        let expired = now >= entry.expires_at || entry.ttl_secs > policy.max_ttl_secs;
+        let Some(entry) = matched.filter(|e| !e.spent) else {
+            permitted?;
+            return Err(Forbidden);
+        };
+        let expired =
+            now >= entry.expires_at || policy.is_ok_and(|p| entry.ttl_secs > p.max_ttl_secs);
+        entry.spent = expired || permitted.is_ok();
+        permitted?;
         ledger.advance(now);
         if expired {
             return Err(Denial::Expired);
@@ -828,6 +867,7 @@ mod tests {
             g.redeem(&mut ledger, blocked, REQUEST.invitee, 3),
             Err(Denial::DomainBlocked)
         );
+        assert_eq!(g.redeem(&mut ledger, current, REQUEST.invitee, 4), Ok(()));
     }
 
     #[test]
@@ -1083,6 +1123,121 @@ mod tests {
         assert_eq!(
             g.redeem(&mut ledger, current, request(2).invitee, 59),
             Err(Denial::InvalidTime)
+        );
+    }
+
+    #[test]
+    fn domain_denial_preserves_expiry_and_tightening_only_for_the_matching_pin() {
+        let current = live(1, 2);
+        for (max_ttl_secs, now) in [(59, 1), (60, 60)] {
+            let mut g = guard(current);
+            let mut ledger = ledger();
+            for key in [1, 2] {
+                assert_eq!(
+                    g.issue_with(&mut ledger, current, request(key), 0, allowed),
+                    Ok(60)
+                );
+            }
+            let blocked = Live {
+                policy: Some(Policy {
+                    blocked_domains: &["partner.example"],
+                    max_ttl_secs,
+                    ..POLICY
+                }),
+                ..current
+            };
+            assert_eq!(
+                g.redeem(&mut ledger, blocked, REQUEST.invitee, now),
+                Err(Denial::DomainBlocked)
+            );
+            assert_eq!(ledger.last_now, 0);
+            assert_eq!(
+                g.redeem(&mut ledger, current, REQUEST.invitee, 59),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                g.redeem(&mut ledger, current, request(2).invitee, 59),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_preserves_expiry_and_tightening_only_for_the_matching_pin() {
+        let current = live(1, 2);
+        let short = Policy {
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        for (policy, now) in [(None, 60), (Some(short), 1)] {
+            let mut g = guard(current);
+            let mut ledger = ledger();
+            for key in [1, 2] {
+                assert_eq!(
+                    g.issue_with(&mut ledger, current, request(key), 0, allowed),
+                    Ok(60)
+                );
+            }
+            let quarantine = Live {
+                state: State::Quarantined,
+                policy,
+                ..current
+            };
+            assert_eq!(
+                g.redeem(&mut ledger, quarantine, REQUEST.invitee, now),
+                Err(Forbidden)
+            );
+            assert_eq!(ledger.last_now, 0);
+            assert_eq!(
+                g.redeem(&mut ledger, current, REQUEST.invitee, 59),
+                Err(Forbidden)
+            );
+            let transient = Live {
+                policy: Some(POLICY),
+                ..quarantine
+            };
+            assert_eq!(
+                g.redeem(&mut ledger, quarantine, request(2).invitee, i64::MAX),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                g.redeem(&mut ledger, transient, request(2).invitee, 59),
+                Err(Forbidden)
+            );
+            assert_eq!(
+                g.redeem(&mut ledger, current, request(2).invitee, 59),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn missing_policy_at_expiry_retires_only_the_matching_pin_without_moving_time() {
+        let current = live(1, 2);
+        let mut g = guard(current);
+        let mut ledger = ledger();
+        for key in [1, 2] {
+            assert_eq!(
+                g.issue_with(&mut ledger, current, request(key), 0, allowed),
+                Ok(60)
+            );
+        }
+        let unavailable = Live {
+            policy: None,
+            ..current
+        };
+        assert_eq!(
+            g.redeem(&mut ledger, unavailable, REQUEST.invitee, 60),
+            Err(Denial::InvalidPolicy)
+        );
+        assert_eq!(ledger.last_now, 0);
+        assert_eq!(
+            g.redeem(&mut ledger, current, REQUEST.invitee, 59),
+            Err(Forbidden)
+        );
+        assert_eq!(
+            g.redeem(&mut ledger, current, request(2).invitee, 59),
+            Ok(())
         );
     }
 

@@ -1,4 +1,6 @@
 //! Exercise the compiled routes and fail closed on invalid listener settings.
+#[path = "common/drive_b_isolation.rs"]
+mod isolation;
 use crate::common;
 use crate::common::boot::CommandBootExt;
 use crate::common::boot::{Child, HttpStartup};
@@ -7,8 +9,9 @@ use common::BoxError;
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
+use isolation::ledger;
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
+use setjoin_conformance::fixture;
 use std::{
     process::{Command, Stdio},
     sync::{
@@ -35,10 +38,11 @@ async fn invalid_proxy_configuration_refuses_startup() -> Result<(), BoxError> {
 struct Owned(Child);
 impl Drop for Owned {
     fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            unsafe {
-                libc::kill(self.0.id() as i32, libc::SIGTERM);
-            }
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = Command::new("/bin/kill")
+                .arg("-TERM")
+                .arg(self.0.id().to_string())
+                .status();
             for _ in 0..50 {
                 if self.0.try_wait().ok().flatten().is_some() {
                     return;
@@ -72,19 +76,13 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     use sha2::{Digest, Sha256};
     use std::os::unix::process::CommandExt;
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("drive2-executable") else {
-        return Ok(());
+    let db = match isolation::dispatch()? {
+        isolation::Execution::Here(db) => db,
+        isolation::Execution::Reaped => return Ok(()),
     };
     let c = db.connect().await?;
     let a = fixture::account(&c, "drive2-exec-owner").await?;
     let b = fixture::account(&c, "drive2-exec-grantee").await?;
-    let enabled: bool = c
-        .query_one(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.drive'",
-            &[],
-        )
-        .await?
-        .get(0);
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../../test-results/{}",
         std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-drive2".into())
@@ -92,7 +90,7 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     std::fs::create_dir_all(&directory)?;
 
     let result = std::panic::AssertUnwindSafe(async {
-        c.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'", &[]).await?;
+        assert_eq!(c.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'", &[]).await?, 1);
         let space: i64 = c.query_one("SELECT drive_space_create($1,'Executable project','regular')", &[&a.user]).await?.get(0);
         let node: i64 = c.query_one("SELECT drive_node_create($1,$2,NULL,'folder','Documents')", &[&a.user, &space]).await?.get(0);
         let file: i64 = c.query_one("SELECT drive_node_create($1,$2,NULL,'file','Preview.docx')", &[&a.user, &space]).await?.get(0);
@@ -253,8 +251,8 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
             ("GET", "/drive/spaces", "/api/drive/spaces".to_owned(), String::new(), 200),
             ("POST", "/drive/spaces", "/api/drive/spaces".to_owned(), json!({"name":"Created through executable"}).to_string(), 201),
             ("PATCH", "/drive/spaces/{id}", format!("/api/drive/spaces/{space}"), json!({"classification":"regular"}).to_string(), 204),
-            ("GET", "/drive/spaces/{id}/members", format!("/api/drive/spaces/{space}/members"), String::new(), 200),
             ("POST", "/drive/spaces/{id}/members", format!("/api/drive/spaces/{space}/members"), json!({"userId":b.user,"role":"viewer"}).to_string(), 200),
+            ("GET", "/drive/spaces/{id}/members", format!("/api/drive/spaces/{space}/members"), String::new(), 200),
             ("DELETE", "/drive/spaces/{id}/members/{userId}", format!("/api/drive/spaces/{space}/members/{}", b.user), String::new(), 204),
             ("GET", "/drive/spaces/{id}/tree", format!("/api/drive/spaces/{space}/tree"), String::new(), 200),
             ("GET", "/drive/changes", format!("/api/drive/changes?space={space}&since=0"), String::new(), 200),
@@ -300,7 +298,7 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
                 "{method} {path}"
             );
         }
-        for (index, (method, _, path, body, status)) in requests.iter().enumerate() {
+        for (index, (method, route, path, body, status)) in requests.iter().enumerate() {
             let uri = format!("{path}{}probe={index}", if path.contains('?') { "&" } else { "?" });
             let response = common::send(
                 address,
@@ -320,6 +318,54 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
             if got != *status {
                 return Err(format!("native {method} {uri}: {got}: {}", String::from_utf8_lossy(&bytes)).into());
             }
+            if *method == "GET" && *route == "/drive/spaces/{id}/members" {
+                let members: Vec<Value> = serde_json::from_slice(&bytes)?;
+                assert_eq!(
+                    members.len(),
+                    2,
+                    "manager must see both members under users RLS"
+                );
+                assert_eq!(members[0]["userId"], a.user);
+                let grant = c
+                    .query_one(
+                        r#"SELECT u.email,
+                                  to_char(m.granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                           FROM drive_space_members m JOIN users u ON u.id = m.user_id
+                           WHERE m.space_id = $1 AND m.user_id = $2"#,
+                        &[&space, &b.user],
+                    )
+                    .await?;
+                assert_eq!(
+                    members[1],
+                    json!({
+                        "userId": b.user,
+                        "role": "viewer",
+                        "email": grant.get::<_, String>(0),
+                        "displayName": "drive2-exec-grantee",
+                        "grantedAt": grant.get::<_, String>(1),
+                    })
+                );
+
+                let viewer = common::send(
+                    address,
+                    Request::get(path.as_str())
+                        .header("host", "mail.test")
+                        .header("authorization", format!("Bearer {}", token(b.user)))
+                        .header("x-drive-probe", "viewer")
+                        .body(common::full(""))?,
+                )
+                .await;
+                assert_eq!(viewer.status(), 404, "viewers cannot list space members");
+                let denial: Value = serde_json::from_slice(&common::body_bytes(viewer).await)?;
+                assert_eq!(
+                    denial,
+                    setjoin_conformance::check::problem(
+                        404,
+                        &format!("/drive/spaces/{space}/members"),
+                        "space not found",
+                    )
+                );
+            }
         }
         let response = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
         assert_eq!(response.status(), 200);
@@ -334,66 +380,8 @@ async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     })
     .catch_unwind()
     .await;
-    let chunks = c.query("SELECT scope_key,sha256 FROM drive_chunks t WHERE EXISTS(SELECT 1 FROM drive_upload_claims c WHERE c.scope_key=t.scope_key AND c.sha256=t.sha256 AND c.user_id=$1) OR EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id JOIN drive_spaces s ON s.id=v.space_id WHERE vc.scope_key=t.scope_key AND vc.chunk_sha256=t.sha256 AND s.owner_user_id=$1)", &[&a.user]).await?;
-    c.execute(
-        "DELETE FROM drive_nodes WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id=$1)",
-        &[&a.user],
-    )
-    .await?;
-    c.batch_execute(&format!(
-        "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id={0}); DELETE FROM admin_audit_log WHERE user_id IN({0},{1}); COMMIT;",
-        a.user, b.user
-    ))
-    .await?;
-    c.execute(
-        "DELETE FROM drive_spaces WHERE owner_user_id=$1",
-        &[&a.user],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_upload_claims WHERE user_id=$1",
-        &[&a.user],
-    )
-    .await?;
-    for row in chunks {
-        let scope: String = row.get(0);
-        let sha: String = row.get(1);
-        c.execute(
-            "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
-            &[&scope, &sha],
-        )
-        .await?;
-        c.execute(
-            "DELETE FROM drive_chunks WHERE scope_key=$1 AND sha256=$2 AND ref_count=0 AND NOT EXISTS(SELECT 1 FROM drive_upload_claims c WHERE c.scope_key=$1 AND c.sha256=$2)",
-            &[&scope, &sha],
-        )
-        .await?;
-    }
-    c.execute(
-        "DELETE FROM rate_limit_counters WHERE key='drive:name-mutation:'||$1::bigint::text",
-        &[&a.user],
-    )
-    .await?;
-    c.execute(
-        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
-        &[&enabled],
-    )
-    .await?;
-    fixture::remove(&c, &a).await?;
-    fixture::remove(&c, &b).await?;
-
     match result {
         Ok(r) => r,
         Err(p) => std::panic::resume_unwind(p),
     }
-}
-fn ledger(line: &str) -> Result<(), BoxError> {
-    use std::io::Write;
-    if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(path)?,
-            "{line}"
-        )?;
-    }
-    Ok(())
 }

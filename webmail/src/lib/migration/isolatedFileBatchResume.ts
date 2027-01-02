@@ -305,6 +305,10 @@ function drift(source: FileVersion, observed: FileVersion): ItemState | null {
 function transition(batch: FileBatchCheckpoint, item: FileBatchItem, event: FileBatchEvent): ItemState | null {
 	const { status } = item.state;
 	if (status === 'committed' || status === 'quarantined') return null;
+	// Another lookup may have claimed this key after our last confirmed miss.
+	if (batch.bindings.some(binding => binding.key === item.key && binding.conflicted)) {
+		return { status: 'quarantined', reason: 'receipt-conflict' };
+	}
 	if (status === 'recheck') {
 		if (event.type !== 'recheck' || drift(item.source, event.current)) return null;
 		return { status: 'lookup' };

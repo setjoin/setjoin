@@ -111,6 +111,17 @@ pub(super) async fn empty_mailboxes(owner: &Client) {
     }
 }
 
+async fn inbound_reducer_definition(owner: &Client) -> String {
+    owner
+        .query_one(
+            "SELECT pg_get_functiondef('public.smtp_inbound_deliver_v2(jsonb,text,text)'::regprocedure)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
 pub(super) async fn conversation(case: &Value, script: Vec<Vec<Reply>>) {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("smtp-replies").expect("test database");
@@ -119,7 +130,7 @@ pub(super) async fn conversation(case: &Value, script: Vec<Vec<Reply>>) {
     owner.batch_execute(SEED).await.unwrap();
     let before = crate::smtp_receipts(&owner, "inbound").await;
     let restore = if case["restore_reducer"] == true {
-        Some(owner.query_one("SELECT pg_get_functiondef('public.smtp_inbound_deliver(jsonb,text,text)'::regprocedure)",&[]).await.unwrap().get::<_,String>(0))
+        Some(inbound_reducer_definition(&owner).await)
     } else {
         None
     };
@@ -213,6 +224,7 @@ pub(super) async fn conversation(case: &Value, script: Vec<Vec<Reply>>) {
     let joined = task.await;
     if let Some(sql) = restore {
         owner.batch_execute(&sql).await.unwrap();
+        assert_eq!(inbound_reducer_definition(&owner).await, sql);
     }
     if let Some(sql) = case["teardown_sql"].as_str() {
         owner.batch_execute(sql).await.unwrap();

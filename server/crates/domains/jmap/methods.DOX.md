@@ -22,13 +22,26 @@ requires a live personal contact and a verified upload by the same user.
 
 ## Mail command contracts
 
-For `Email/set`, `set_message_seen` uses the `MARK_SEEN` statement in
-[src/set_seen.rs](src/set_seen.rs). Its scoped transaction calls
-`jmap_email_set_update` and writes the actor's `email_set` audit row in one
-statement. A per-item reducer error can commit with a `notUpdated`
-entry. A repeated read writes only the audit row. An unknown commit returns
-the operation ID in `details.operation`. Use `lookup_set_seen` with the
-same actor and mailbox to resolve it.
+HTTP and WebSocket share the [Seen classifier](src/http/seen.rs) after
+reference resolution. Owners and delegates with `read` or `full_access`
+may use `Email/set` for one to 128 canonical message IDs when every patch
+contains only a boolean `keywords.$seen` or `keywords/$seen`. A null path
+value clears Seen. A null value inside the keywords object, a malformed
+flag, another property or another mutation stays on the general write
+path. A mixed method never applies just the Seen portion.
+
+The [sealed capability](../../authz/DOX.md#wave-14-shared-groupresolver-sealed-principals-and-unified-policygate-542)
+binds a single [reducer](../../../../sql/reducers/jmap_email_set_seen.sql).
+After taking the mailbox lock shared with revocation, the reducer rechecks
+the enabled actor, mailbox lifecycle and grant before comparing any
+`ifInState` token exactly. It invokes `jmap_email_set_update` once for the
+batch. Foreign messages return `notUpdated` with `notFound`. Each accepted
+call writes one actor-scoped `email_set` audit row with `details.operation`,
+including a no-op. Only actual changes advance state, journal and notify.
+An unknown commit returns the operation ID in the error detail. Use
+[`lookup_set_seen`](src/set_seen.rs) with the same actor, mailbox and live
+read access. Test both transports, cancellation and a revoke holding the
+lock in [jmap_batch_delegate](../../../bins/setjoind/tests/jmap_batch_delegate.rs).
 
 `query_email_list` and general `Email/query` use `jmap_email_query` in a
 read-only mailbox transaction. Preserve the JSON type of `inAllMail` through
@@ -37,8 +50,16 @@ when the request includes an Inbox tag. The [V010 filter](../../../../sql/DOX.md
 applies archive, trash, spam and quarantine rules before computing total and
 page IDs. The exact Inbox shortcut remains limited to its supported shape.
 
-`Email/changes` uses
-`jmap_email_changes` for journal collapse and the change limit. SQLSTATE
+Pinned messages sort first. Within each group, break `receivedAt` ties by
+message ID in the same sort direction across pages. `Email/query` reports
+`canCalculateChanges` as false. The separate [query changes guard](src/jmap_query_changes_cap_guard.rs)
+counts removals and additions against one limit and requires increasing
+absolute insertion indexes. Oversized or misordered pages leave the cursor
+unchanged.
+
+`Email/changes` and the shared entity changes reducer return decimal ID
+strings. Each ID consumes a slot on its first appearance. Page at whole
+state boundaries before collapsing the selected changes. SQLSTATE
 `BZ011` and `BZ006` map to `ChangesError`. Other failures map to `Other`.
 These reads produce no audit row, state bump, journal entry or push.
 
@@ -47,12 +68,35 @@ with null details through `run_mailbox_audited_read_contract`. It creates no
 receipt. [Decrypt-on-read](src/http/smime_decrypt.rs) runs afterwards for
 `smime-encrypted` mail and audits `email_decrypt_read`.
 
-A single update or destroy uses `run_mailbox_write_contract_pipelined`.
-`email_set_batch` executes create, ordinary update and destroy in order in
-`run_mailbox_locked_tx` with one `email_set` audit row. The worker checks
+HTTP and WebSocket dispatch general `Email/set` through `execute_locked`
+with owner or `full_access` authority. Compare a non-null `ifInState` exactly
+under the mailbox lock before any write. A mismatch returns `stateMismatch`
+without an audit, state bump, journal entry or scheduled action.
+Snooze, create, ordinary update and destroy share one transaction and one
+`email_set` audit row. Return the original state and the final phase's
+state, including successful snoozes. The worker checks
 `owned_blob_set` against `blob_uploaded_by` for both first and deduplicated
-uploads or readable message attachments on an owned mailbox or the verified source account. Each snooze calls
-`message_snooze`. Map deterministic reducer errors through `failure::classify`.
+uploads or readable message attachments on an owned mailbox or the verified source account.
+Limit snoozes to 128 per call before taking locks. Each
+`jmap_email_set_snooze` call isolates `message_snooze` in a PostgreSQL
+exception block. Missing messages and past dates become `notUpdated` entries.
+A missing system tag or unexpected database failure aborts the batch.
+Map deterministic reducer errors through `failure::classify`.
+
+For ordinary updates the [handler](src/http/set.rs) excludes keys outside
+PostgreSQL `bigint` syntax or range before the reducer sorts IDs. After the
+state check, each rejected key gets `invalidArguments` in `notUpdated` under
+its original spelling. Valid siblings proceed. Malformed dates still fail
+the method. A call with only these rejected updates returns an empty `updated`
+object and equal states. It writes one audit row without a journal entry or push.
+
+Archive an Inbox message by setting `mailboxIds/<Inbox ID>` to null. A
+surviving label can become primary. Undo sets the same path to true,
+restoring Inbox as the primary IMAP folder while keeping intervening label
+edits. [Repeating either patch](../../../../sql/tests/jmap_email_noop_update.pg)
+on unchanged membership still returns the ID in `updated`. It preserves IMAP
+UIDs and state and emits no journal entry or push. If a whole-map Archive
+left no primary, a repeated removal leaves that label arrangement intact.
 
 `Email/recover` and `Email/purge` each use one reducer statement with the
 matching mailbox audit and `details.operation`. Use `read_paged` for

@@ -1,4 +1,5 @@
 import type { ScopeRevokedEvent, StepOutcome, SyncBudget, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
+import { isValidSeq } from '../../core/validate.js';
 
 export interface DriveChangesPage {
 	changed: readonly unknown[];
@@ -38,7 +39,9 @@ export function createDriveOnlineSyncAdapter<Node>(options: DriveOnlineSyncAdapt
 				const since = scanned ?? options.getSinceSeq();
 				const page = await options.fetchChanges(spaceId, since, ctx.budget, ctx.signal);
 				check();
-				if (page.newState < since || (page.hasMore && page.newState === since)) throw new Error('Invalid Drive change cursor');
+				if (!isValidSeq(page.newState) || page.newState < since || (page.hasMore && page.newState === since)) {
+					throw new Error('Invalid Drive change cursor');
+				}
 				scanned = page.newState;
 				needsListing ||= page.changed.length > 0 || ctx.trigger === 'reconnect';
 				const recordsProcessed = page.hasMore ? ctx.budget.maxRecords : Math.min(ctx.budget.maxRecords, Math.max(page.changed.length, page.newState - since));
@@ -58,6 +61,7 @@ export function createDriveOnlineSyncAdapter<Node>(options: DriveOnlineSyncAdapt
 			const batch = snapshot;
 			const page = await options.fetchTree(batch.nodes.length, ctx.budget, ctx.signal);
 			check();
+			if (!isValidSeq(page.head)) throw new Error('Invalid Drive folder cursor');
 			const progress = { recordsProcessed: page.nodes.length, bytesProcessed: page.bytes };
 			if (view !== options.viewKey() || (batch.head !== undefined && batch.head !== page.head)) {
 				// Folder navigation or journal churn invalidates positional pagination.

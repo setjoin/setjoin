@@ -1,10 +1,10 @@
 //! Stateless Streamable HTTP MCP JSON-RPC shell (`ProtocolSurface::Agent` ONLY).
 use crate::{
     actions,
-    calendar::{self, AgentCalendarMutateOutcome, CalendarListQuery},
+    calendar::{self, AgentCalendarMutateOutcome, CalendarGetQuery, CalendarListQuery},
     chat::{self, ChatChannelListQuery, ChatReadMessagesQuery},
     drive::{self, DriveBlobReader, DriveBlobWriter},
-    mail, record_agent_audit, AgentError,
+    mail, record_agent_audit, AgentError, AuditTarget,
 };
 use serde_json::{json, Value};
 use setjoin_authz::{
@@ -26,6 +26,30 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub enum McpDispatch {
     JsonResponse(Value),
     Accepted,
+}
+
+fn request_id(req: &Value) -> Result<Option<Value>, McpDispatch> {
+    match req.get("id") {
+        None => Ok(None),
+        Some(id) if id.is_string() || id.is_i64() || id.is_u64() => Ok(Some(id.clone())),
+        Some(_) => Err(McpDispatch::JsonResponse(rpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request",
+        ))),
+    }
+}
+
+fn request_params<'a>(req: &'a Value, id: &Value) -> Result<&'a Value, McpDispatch> {
+    match req.get("params") {
+        None => Ok(&Value::Null),
+        Some(params @ Value::Object(_)) => Ok(params),
+        Some(_) => Err(McpDispatch::JsonResponse(rpc_error(
+            id.clone(),
+            -32602,
+            "Invalid params",
+        ))),
+    }
 }
 
 pub fn agent_me(agent: &AgentPrincipal) -> AgentMeResponse {
@@ -55,8 +79,7 @@ pub async fn handle_jsonrpc(
             tx,
             agent,
             "mcp.parse",
-            None,
-            &[],
+            AuditTarget(None, &[]),
             "error",
             &json!({"code": -32700}),
             client_ip,
@@ -65,31 +88,33 @@ pub async fn handle_jsonrpc(
         return McpDispatch::JsonResponse(rpc_error(Value::Null, -32700, "Parse error"));
     };
 
+    let id = match request_id(&req) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
     if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return McpDispatch::JsonResponse(rpc_error(
-            req.get("id").cloned().unwrap_or(Value::Null),
+            id.unwrap_or(Value::Null),
             -32600,
             "Invalid Request",
         ));
     }
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return McpDispatch::JsonResponse(rpc_error(
-            req.get("id").cloned().unwrap_or(Value::Null),
+            id.unwrap_or(Value::Null),
             -32600,
             "Invalid Request",
         ));
     };
-    let id = req.get("id").cloned();
 
     // JSON-RPC notifications omit `id`.
-    if id.is_none() || id == Some(Value::Null) && method.starts_with("notifications/") {
+    let Some(rpc_id) = id else {
         if method == "notifications/initialized" {
             let _ = record_agent_audit(
                 tx,
                 agent,
                 "notifications/initialized",
-                None,
-                &[],
+                AuditTarget(None, &[]),
                 "ok",
                 &json!({}),
                 client_ip,
@@ -97,9 +122,11 @@ pub async fn handle_jsonrpc(
             .await;
         }
         return McpDispatch::Accepted;
-    }
-    let rpc_id = id.unwrap_or(Value::Null);
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    };
+    let params = match request_params(&req, &rpc_id) {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
 
     match method {
         "initialize" => {
@@ -111,8 +138,7 @@ pub async fn handle_jsonrpc(
                 tx,
                 agent,
                 "initialize",
-                Some("agent_grant"),
-                &[agent.grant_id().to_owned()],
+                AuditTarget(Some("agent_grant"), &[agent.grant_id().to_owned()]),
                 "ok",
                 &json!({"protocol_version": client_version}),
                 client_ip,
@@ -135,8 +161,16 @@ pub async fn handle_jsonrpc(
             ))
         }
         "ping" => {
-            let _ =
-                record_agent_audit(tx, agent, "ping", None, &[], "ok", &json!({}), client_ip).await;
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "ping",
+                AuditTarget(None, &[]),
+                "ok",
+                &json!({}),
+                client_ip,
+            )
+            .await;
             McpDispatch::JsonResponse(rpc_ok(rpc_id, json!({})))
         }
         "tools/list" => {
@@ -145,8 +179,7 @@ pub async fn handle_jsonrpc(
                 tx,
                 agent,
                 "tools/list",
-                Some("agent_grant"),
-                &[agent.grant_id().to_owned()],
+                AuditTarget(Some("agent_grant"), &[agent.grant_id().to_owned()]),
                 "ok",
                 &json!({"tool_count": tools.len()}),
                 client_ip,
@@ -186,8 +219,7 @@ pub async fn handle_jsonrpc(
                 tx,
                 agent,
                 "mcp.unknown_method",
-                None,
-                &[other.chars().take(64).collect()],
+                AuditTarget(None, &[other.chars().take(64).collect()]),
                 "error",
                 &json!({"code": -32601}),
                 client_ip,
@@ -218,8 +250,7 @@ async fn dispatch_tool_call(
                 tx,
                 agent,
                 "tools/call",
-                Some("tool"),
-                &[tool_name.to_owned()],
+                AuditTarget(Some("tool"), &[tool_name.to_owned()]),
                 "ok",
                 &json!({"tool": tool_name}),
                 client_ip,
@@ -258,9 +289,11 @@ async fn dispatch_tool_call(
                 agent,
                 client_ip,
                 "mcp",
-                &event_id,
-                owner_email.as_deref(),
-                mailbox_id,
+                CalendarGetQuery {
+                    event_id: &event_id,
+                    owner_email: owner_email.as_deref(),
+                    mailbox_id,
+                },
             )
             .await
             {
@@ -380,8 +413,7 @@ async fn dispatch_tool_call(
                 tx,
                 agent,
                 "tools/call",
-                Some("tool"),
-                &[tool_name.to_owned()],
+                AuditTarget(Some("tool"), &[tool_name.to_owned()]),
                 "error",
                 &json!({"tool": tool_name, "reason": "tool_not_found"}),
                 client_ip,
@@ -583,7 +615,7 @@ fn parse_tool_call(
                 remove_tags: args.optional(&["removeTags", "remove_tags"], typed)?,
                 move_to_folder: args.optional(&["moveToFolder", "move_to_folder"], typed)?,
                 archive: args.optional(&["archive"], typed)?,
-                snooze_until: args.optional(&["snoozeUntil", "snooze_until"], typed)?,
+                snooze_until: args.optional(&["snoozeUntil", "snooze_until"], date_time)?,
             })
         }
         "calendar_propose_mutate" => {
@@ -786,6 +818,9 @@ fn emails(value: Value) -> Option<Vec<String>> {
 }
 
 fn object_list<T: serde::de::DeserializeOwned>(value: Value) -> Option<Vec<T>> {
+    if value.as_array()?.len() > 100 {
+        return None;
+    }
     let rows: Vec<Object<T>> = typed(value)?;
     Some(rows.into_iter().map(|row| row.0).collect())
 }
@@ -1009,9 +1044,9 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                 "properties": {
                     "draft_id": { "type": ["string", "integer"] },
                     "mailbox_id": { "type": "integer" },
-                    "to": { "type": "array", "items": { "type": "object" } },
-                    "cc": { "type": "array", "items": { "type": "object" } },
-                    "bcc": { "type": "array", "items": { "type": "object" } },
+                    "to": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "cc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "bcc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
                     "subject": { "type": "string" },
                     "body_text": { "type": "string" },
                     "in_reply_to": { "type": "string" },
@@ -1044,7 +1079,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "remove_tags": { "type": "array", "items": { "type": "string" } },
                     "move_to_folder": { "type": "string" },
                     "archive": { "type": "boolean" },
-                    "snooze_until": { "type": "string" }
+                    "snooze_until": { "type": "string", "format": "date-time" }
                 },
                 "additionalProperties": false
             },
@@ -1076,7 +1111,7 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "free_busy_status": { "type": "string" },
                     "privacy": { "type": "string" },
                     "recurrence_rule": { "type": "string" },
-                    "attendees": { "type": "array", "items": { "type": "object" } },
+                    "attendees": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
                     "ttl_seconds": { "type": "integer" }
                 },
                 "additionalProperties": false
@@ -1096,9 +1131,9 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "draft_id": { "type": ["string", "integer"] },
                     "mailbox_id": { "type": "integer" },
                     "from_email": { "type": "string" },
-                    "to": { "type": "array", "items": { "type": "object" } },
-                    "cc": { "type": "array", "items": { "type": "object" } },
-                    "bcc": { "type": "array", "items": { "type": "object" } },
+                    "to": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "cc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+                    "bcc": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
                     "subject": { "type": "string" },
                     "body_text": { "type": "string" },
                     "in_reply_to": { "type": "string" },
@@ -1298,6 +1333,47 @@ mod tests {
     }
 
     #[test]
+    fn invalid_mcp_request_ids_are_rejected_before_tool_dispatch() {
+        let mut req = json!({"jsonrpc": "2.0", "method": "tools/call"});
+        assert_eq!(request_id(&req), Ok(None));
+        for id in [json!("r1"), json!(0), json!(-1), json!(u64::MAX)] {
+            req["id"] = id.clone();
+            assert_eq!(request_id(&req), Ok(Some(id)));
+        }
+        for id in [Value::Null, json!(false), json!(1.5), json!([]), json!({})] {
+            req["id"] = id;
+            assert_eq!(
+                request_id(&req),
+                Err(McpDispatch::JsonResponse(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_request_params_must_be_named_when_supplied() {
+        let id = json!("r1");
+        let mut req = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+        assert!(request_params(&req, &id).is_ok());
+        req["params"] = json!({"_meta":{"trace":"ok"}});
+        assert_eq!(request_params(&req, &id), Ok(&req["params"]));
+        for params in [Value::Null, json!(false), json!(1), json!(""), json!([])] {
+            req["params"] = params;
+            assert_eq!(
+                request_params(&req, &id),
+                Err(McpDispatch::JsonResponse(rpc_error(
+                    id.clone(),
+                    -32602,
+                    "Invalid params"
+                )))
+            );
+        }
+    }
+
+    #[test]
     fn all_advertised_tools_reject_extra_arguments() {
         for tool in tool_definitions(&[]) {
             let name = tool["name"].as_str().unwrap();
@@ -1334,6 +1410,11 @@ mod tests {
         for (tool, keys, base) in [
             ("mail_search", &["after", "before"][..], json!({})),
             (
+                "mail_organize",
+                &["snooze_until", "snoozeUntil"][..],
+                json!({"message_ids":[1]}),
+            ),
+            (
                 "calendar_list",
                 &["after", "before", "start", "end"][..],
                 json!({}),
@@ -1367,6 +1448,34 @@ mod tests {
                         Err(AgentError::InvalidArgument(_))
                     ));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn recipient_and_attendee_limits_apply_before_dispatch() {
+        let tools = tool_definitions(&[]);
+        for (name, fields, base) in [
+            ("mail_send", &["to", "cc", "bcc"][..], json!({})),
+            ("mail_upsert_draft", &["to", "cc", "bcc"][..], json!({})),
+            (
+                "calendar_propose_mutate",
+                &["attendees"][..],
+                json!({"action":"create"}),
+            ),
+        ] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            for &field in fields {
+                assert_eq!(tool["inputSchema"]["properties"][field]["maxItems"], 100);
+                let mut args = base.clone();
+                let address = json!({"email":"user@example.test"});
+                args[field] = Value::Array(vec![address.clone(); 100]);
+                assert!(parse(name, args.clone()).is_ok());
+                args[field].as_array_mut().unwrap().push(address);
+                assert!(matches!(
+                    parse(name, args),
+                    Err(AgentError::InvalidArgument(_))
+                ));
             }
         }
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # V030 must deliver the same protected tables and reducers on install and replay.
 set -euo pipefail
-if (( $# > 1 )) || [[ $# == 1 && $1 != --self-test ]]; then
+if (($# > 1)) || [[ $# == 1 && $1 != --self-test ]]; then
   echo "Usage: $0 [--self-test]" >&2
   exit 2
 fi
@@ -35,7 +35,10 @@ check_protections() {
   done < <(sed -n 's/^ALTER FUNCTION \(public\.erp_.*\) OWNER TO setjoin_worker;$/\1/p' <<<"$ddl")
 }
 
-check_protections "$(<"$migration")" || { echo 'V030 missing RLS or privilege restrictions' >&2; exit 1; }
+check_protections "$(<"$migration")" || {
+  echo 'V030 missing RLS or privilege restrictions' >&2
+  exit 1
+}
 if grep -Ei 'SET[[:space:]]+ROLE|apply_worker_ownership[[:space:]]*\(|to_regprocedure[[:space:]]*\(|INSERT INTO (public\.)?admin_audit_log' "$migration"; then
   echo 'V030 forbidden role, lookup or direct audit write' >&2
   exit 1
@@ -44,9 +47,11 @@ grep -Fq "IS DISTINCT FROM ARRAY[$(seq -s, 1 29)]" "$migration"
 grep -Fxq 'INSERT INTO public.schema_migrations (version) VALUES (30);' "$migration"
 grep -Fxq "SELECT plan($(grep -Ec '^SELECT (is|ok|throws_ok|lives_ok)\(' "$test_file"));" "$test_file"
 diff -u "$reducer" <(sed -n '/^-- ERP M0 (#1935)\./,/^GRANT EXECUTE ON FUNCTION public.erp_group_consolidation_assert_readonly/p' "$migration")
-diff -u <(sed -n '/^REVOKE ALL ON TABLE public.erp_tenant_settings/,/^GRANT USAGE ON SEQUENCE public.erp_companies_company_id_seq/p' "$migration"
-          sed -n '/^REVOKE ALL ON FUNCTION public.erp_current_company_roles/,$p' "$reducer") \
-        <(sed -n '/^    REVOKE ALL ON TABLE public.erp_tenant_settings/,/^    GRANT EXECUTE ON FUNCTION public.erp_group_consolidation_assert_readonly/p' scripts/provision-roles.sql | sed 's/^    //')
+diff -u <(
+  sed -n '/^REVOKE ALL ON TABLE public.erp_tenant_settings/,/^GRANT USAGE ON SEQUENCE public.erp_companies_company_id_seq/p' "$migration"
+  sed -n '/^REVOKE ALL ON FUNCTION public.erp_current_company_roles/,$p' "$reducer"
+) \
+  <(sed -n '/^    REVOKE ALL ON TABLE public.erp_tenant_settings/,/^    GRANT EXECUTE ON FUNCTION public.erp_group_consolidation_assert_readonly/p' scripts/provision-roles.sql | sed 's/^    //')
 echo 'V030 policies, reducer delivery, provisioning and pgTAP plan agree.'
 
 if [[ ${1:-} == --self-test ]]; then

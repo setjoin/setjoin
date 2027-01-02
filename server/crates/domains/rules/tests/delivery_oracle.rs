@@ -537,17 +537,42 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
         "deliver_internal wrapper must delegate to public.mail_deliver_attributed"
     );
     let deliver_raw = read_repo("sql/reducers/mail_deliver_attributed.sql");
-    let deliver = normalize_sql(&deliver_raw);
+    let body = function_body(&deliver_raw, "mail_deliver_attributed_v3");
+    let deliver = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
     let lock = "PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE;";
-    let rules = "IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, v_mailbox.id, 'server'); END IF;";
+    let rules = normalize_sql(
+        r#"
+        IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+          IF v_smtp AND NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL THEN
+            v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+          END IF;
+          IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+            PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+              'rule_target',jsonb_build_array(v_mailbox.id,v_message_id,v_received_at)))::text,true);
+          END IF;
+          v_discard_rule_id := public.apply_rules_result(
+            v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL);
+          IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+            PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+          END IF;
+        END IF;
+        "#,
+    );
+    assert_eq!(deliver.matches("apply_rules_result(").count(), 1);
     let insert = "INSERT INTO messages (";
-    let vacation = "IF current_setting('app.skip_vacation', true) IS DISTINCT FROM 'true' THEN SELECT * INTO v_vacation FROM vacation_settings WHERE mailbox_id = v_mailbox.id AND enabled = TRUE";
+    let vacation =
+        "v_vacation := public.mail_vacation_reply(v_mailbox.id,p_reverse_path,p_message_id);";
     let lock_at = deliver.find(lock).expect("deliver_internal mailbox lock");
     let insert_at = deliver
         .find(insert)
         .expect("deliver_internal message insert");
     let rules_at = deliver
-        .find(rules)
+        .find(&rules)
         .expect("deliver_internal server rule step");
     let vacation_at = deliver
         .find(vacation)
@@ -556,13 +581,26 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
         lock_at < insert_at && insert_at < rules_at && rules_at < vacation_at,
         "delivery must lock the mailbox, store the message, apply server rules, then vacation"
     );
-    assert!(
-        !deliver.contains("apply_rules(v_message_id, now()::TIMESTAMPTZ, v_mailbox.id, 'client')")
-    );
+    assert!(!deliver_raw.contains("'client'"));
 
     let smtp_raw = read_repo("sql/reducers/smtp_inbound_deliver.sql");
     let smtp = normalize_sql(&smtp_raw);
-    assert!(smtp.contains("v_message_id := deliver_json(p_params);"));
+    assert!(smtp.contains("delivery_evidence := public.deliver_internal_v3(p_params,p_envelope_to,NULL,p_envelope_from);"));
+    assert!(smtp.contains("RETURN public.mail_deliver_attributed_v3(p_held_group, NULL,"));
+    assert!(smtp.contains(
+        "CASE WHEN p_params->'p_suppress_vacation'='false'::jsonb THEN p_reverse_path END"
+    ));
+    for signature in [
+        "smtp_inbound_deliver_v2(jsonb,text,text)",
+        "deliver_internal_v3(jsonb,text,bigint,text)",
+    ] {
+        assert!(smtp.contains(&format!(
+            "REVOKE ALL ON FUNCTION public.{signature} FROM PUBLIC, setjoin_app, setjoin_owner;"
+        )));
+        assert!(smtp.contains(&format!(
+            "GRANT EXECUTE ON FUNCTION public.{signature} TO setjoin_worker;"
+        )));
+    }
     assert!(smtp.contains(
         "GRANT EXECUTE ON FUNCTION smtp_inbound_deliver(jsonb,text,text) TO setjoin_worker;"
     ));
@@ -608,7 +646,8 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
         "SMTP flags branch boundary"
     );
     let delivery_rs = read_repo("server/crates/protocols/smtp/src/delivery.rs");
-    assert!(delivery_rs.contains("smtp_inbound_deliver($1::jsonb,$2,$3)"));
+    assert!(delivery_rs.contains("smtp_inbound_deliver_v2($1::jsonb,$2,$3)"));
+    assert!(delivery_rs.contains("suppress_vacation(data)"));
     assert!(delivery_rs.contains("pub(crate) fn skip_guc_updates"));
     assert!(delivery_rs.contains("WorkerSkipGuc::Rules"));
     assert!(delivery_rs.contains("WorkerSkipGuc::Vacation"));
@@ -775,7 +814,7 @@ fn rule_actions_and_sql_validator_match_rust_whitelists() {
         "SELECT id INTO v_folder_id FROM tags WHERE mailbox_id = p_mailbox_id",
         "UPDATE messages SET is_flagged = TRUE WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;",
         "UPDATE messages SET is_read = TRUE WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;",
-        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links)",
+        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links, requires_binarymime)",
         "FROM messages WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id",
         "UPDATE messages SET to_addrs = jsonb_build_array(jsonb_build_object('email', lower(v_params->>'address'))), cc_addrs = '[]'::JSONB, bcc_addrs = '[]'::JSONB WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;",
         "PERFORM delete_draft_message(p_message_id, p_received_at, p_mailbox_id);",
@@ -1311,7 +1350,7 @@ fn a07_delivery_vacation_and_apply_sql_contracts() {
     );
     assert_sql_contract(
         &apply,
-        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links) SELECT message_id,",
+        "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links, requires_binarymime) SELECT message_id,",
     );
     assert_sql_contract(
         &apply,
@@ -1333,98 +1372,21 @@ fn a07_delivery_vacation_and_apply_sql_contracts() {
     assert_sql_contract(
         &deliver,
         r#"
-        SELECT * INTO v_vacation FROM vacation_settings
-        WHERE mailbox_id = v_mailbox.id
-          AND enabled = TRUE
-          AND (start_date IS NULL OR start_date <= CURRENT_DATE)
-          AND (end_date IS NULL OR end_date >= CURRENT_DATE);
-        "#,
-    );
-    assert_sql_contract(
-        &deliver,
-        r#"
-        IF v_vacation.mailbox_id IS NOT NULL
-           AND v_folder_id IS DISTINCT FROM v_spam_tag_id
-           AND NOT (p_spam_score IS NOT NULL AND p_spam_score >= v_spam_threshold)
-           AND p_list_id IS NULL
-           AND p_from_addr IS NOT NULL AND p_from_addr <> '' THEN
-        "#,
-    );
-    assert_sql_contract(
-        &deliver,
-        r#"
-        IF NOT EXISTS (
-          SELECT 1 FROM vacation_replies
-          WHERE sender_email = lower(p_from_addr)
-            AND mailbox_id = v_mailbox.id
-            AND replied_at > now() - interval '1 day'
-        ) THEN
-        "#,
-    );
-    assert_sql_contract(
-        &deliver,
-        r#"
-        SELECT EXISTS(SELECT 1 FROM mailboxes WHERE email = lower(p_from_addr))
-            OR EXISTS(SELECT 1 FROM domains WHERE lower(name) = v_domain AND is_local)
-          INTO v_sender_is_internal;
-        "#,
-    );
-    assert_sql_contract(
-        &deliver,
-        "IF v_vacation.only_contacts AND NOT v_sender_is_internal THEN v_send_reply := FALSE; END IF;",
-    );
-    assert_sql_contract(
-        &deliver,
-        r#"
-        IF v_send_reply AND NOT v_sender_is_internal THEN
-          IF v_vacation.external_audience = 'none' THEN
-            v_send_reply := FALSE;
-          ELSIF v_vacation.external_audience = 'contacts' THEN
-            v_send_reply := EXISTS (
-              SELECT 1
-              FROM contacts c
-              JOIN addressbooks ab ON ab.id = c.addressbook_id
-              WHERE ab.mailbox_id = v_mailbox.id
-                AND EXISTS (
-                  SELECT 1 FROM jsonb_array_elements(c.emails) e
-                  WHERE lower(e->>'address') = lower(p_from_addr)
-                )
-            );
-          END IF;
-        "#,
-    );
-    assert_sql_contract(
-        &deliver,
-        r#"
-        IF v_sender_is_internal OR v_vacation.body_external IS NULL THEN
-          v_reply_text := COALESCE(v_vacation.body_text, '');
-          v_reply_html := COALESCE(v_vacation.body_html, v_vacation.body_text);
-        ELSE
-          v_reply_text := COALESCE(v_vacation.body_external, '');
-          v_reply_html := COALESCE(v_vacation.body_external_html, v_vacation.body_external);
+        IF current_setting('app.skip_vacation', true) IS DISTINCT FROM 'true'
+           AND NULLIF(p_reverse_path, '') IS NOT NULL AND p_list_id IS NULL
+           AND v_discard_rule_id IS NULL AND v_folder_id IS DISTINCT FROM v_spam_tag_id
+           AND (p_spam_score IS NULL OR p_spam_score < v_spam_threshold)
+           AND NOT EXISTS (
+             SELECT 1 FROM public.message_tags mt JOIN public.tags t ON t.id=mt.tag_id
+             WHERE t.mailbox_id=v_mailbox.id AND t.name IN ('Spam','Quarantined')
+               AND mt.message_id=v_message_id AND mt.received_at=v_received_at
+           ) THEN
+          v_vacation := public.mail_vacation_reply(v_mailbox.id,p_reverse_path,p_message_id);
         END IF;
         "#,
     );
-    assert_eq!(
-        deliver.matches("PERFORM send(").count(),
-        1,
-        "vacation emits at most one outbound send call site"
-    );
-    let send_reply_at = deliver
-        .find("IF v_send_reply THEN")
-        .expect("send reply gate");
-    let send_at = deliver.find("PERFORM send(").expect("vacation send");
-    assert!(send_reply_at < send_at);
-    assert_sql_contract(
-        &deliver,
-        r#"
-        INSERT INTO vacation_replies (sender_email, mailbox_id, vacation_start, replied_at)
-        VALUES (lower(p_from_addr), v_mailbox.id, COALESCE(v_vacation.start_date, CURRENT_DATE), now())
-        ON CONFLICT (sender_email, mailbox_id, vacation_start) DO UPDATE SET replied_at = now();
-        "#,
-    );
     let rules_at = deliver
-        .find("PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, v_mailbox.id, 'server');")
+        .find("v_discard_rule_id := public.apply_rules_result(")
         .expect("server rule step");
     assert!(
         rules_at
@@ -1432,6 +1394,92 @@ fn a07_delivery_vacation_and_apply_sql_contracts() {
                 .find("IF current_setting('app.skip_vacation'")
                 .expect("vacation step")
     );
+    assert_eq!(deliver.matches("public.mail_vacation_reply(").count(), 1);
+    assert!(deliver.contains("p_reverse_path => p_reverse_path"));
+
+    let vacation = normalize_sql(&read_repo("sql/reducers/mail_vacation_reply.sql"));
+    assert!(!vacation.contains("p_from_addr") && !vacation.contains("p_sender_addr"));
+    assert_sql_contract(
+        &vacation,
+        r#"
+        SELECT * INTO v_vacation FROM public.vacation_settings v
+         WHERE v.mailbox_id=p_mailbox_id AND v.enabled
+           AND (v.start_date IS NULL OR v.start_date<=CURRENT_DATE)
+           AND (v.end_date IS NULL OR v.end_date>=CURRENT_DATE)
+         FOR SHARE;
+        IF NOT FOUND OR EXISTS (
+          SELECT 1 FROM public.vacation_replies r
+           WHERE r.mailbox_id=p_mailbox_id AND r.sender_email=lower(p_reverse_path)
+             AND r.replied_at>now()-interval '24 hours'
+        ) THEN
+          RETURN NULL;
+        END IF;
+        "#,
+    );
+    assert_sql_contract(
+        &vacation,
+        r#"
+        v_internal := EXISTS (SELECT 1 FROM public.domains d
+          WHERE d.is_local AND lower(d.name)=lower(split_part(p_reverse_path,'@',2)));
+        IF NOT v_internal THEN
+          IF v_vacation.only_contacts OR v_vacation.external_audience='none'
+             OR (v_vacation.external_audience='contacts' AND NOT EXISTS (
+               SELECT 1 FROM public.contacts c
+                 JOIN public.addressbooks ab ON ab.id=c.addressbook_id
+                 CROSS JOIN LATERAL jsonb_array_elements(c.emails) e
+               WHERE ab.mailbox_id=p_mailbox_id AND lower(e->>'address')=lower(p_reverse_path)
+             )) THEN
+            RETURN NULL;
+          END IF;
+        END IF;
+        "#,
+    );
+    assert_sql_contract(
+        &vacation,
+        r#"
+        IF v_internal OR (v_vacation.body_external IS NULL AND v_vacation.body_external_html IS NULL) THEN
+          v_text := v_vacation.body_text;
+          v_html := v_vacation.body_html;
+        ELSE
+          v_text := COALESCE(v_vacation.body_external,'');
+          v_html := v_vacation.body_external_html;
+        END IF;
+        "#,
+    );
+    assert_eq!(
+        vacation.matches("public.send(").count(),
+        1,
+        "one vacation dispatch site"
+    );
+    let lock = vacation.find("FOR UPDATE;").expect("recipient lock");
+    let window = vacation
+        .find("FROM public.vacation_replies")
+        .expect("rolling window");
+    let audience = vacation
+        .find("IF NOT v_internal THEN")
+        .expect("external gate");
+    let claim = vacation
+        .find("INSERT INTO public.vacation_replies")
+        .expect("reply claim");
+    let send = vacation.find("v_sent := public.send(").expect("reply send");
+    assert!(lock < window && window < audience && audience < claim && claim < send);
+    assert_sql_contract(
+        &vacation,
+        r#"
+        INSERT INTO public.vacation_replies AS r (sender_email,mailbox_id,vacation_start,replied_at)
+        VALUES (lower(p_reverse_path),p_mailbox_id,COALESCE(v_vacation.start_date,CURRENT_DATE),now())
+        ON CONFLICT (sender_email,mailbox_id,vacation_start) DO UPDATE SET replied_at=EXCLUDED.replied_at
+         WHERE r.mailbox_id=p_mailbox_id AND r.replied_at<=EXCLUDED.replied_at-interval '24 hours';
+        IF NOT FOUND THEN
+          RETURN NULL;
+        END IF;
+        v_sent := public.send(NULL,p_mailbox_id,v_raw,v_id,v_from,
+          jsonb_build_array(jsonb_build_object('email',p_reverse_path)),'[]','[]',
+          v_subject,v_parent,'',v_text,v_html,octet_length(v_raw),false,NULL);
+        "#,
+    );
+    assert!(vacation.contains("Auto-Submitted: auto-replied"));
+    assert!(!vacation.contains("internal://"));
 
     let baseline = read_repo("sql/dbschema/V001__baseline.sql");
     let run_on_check =

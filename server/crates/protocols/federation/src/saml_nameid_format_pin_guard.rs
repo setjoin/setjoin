@@ -379,6 +379,18 @@ impl<'a, P: NameIdProvider> SamlNameIdFormatPinGuard<'a, P> {
         })
     }
 
+    fn refresh(&mut self, policy: Policy<'_>, now: i64) -> Result<Floor, Denial> {
+        let floor = self.held_floor.intersect(policy)?;
+        if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
+            return Err(Denial::InvalidTime);
+        }
+        self.held_floor = floor;
+        self.last_now = now;
+        self.spent
+            .retain(|entry| entry.valid_at(now, floor.max_age_seconds));
+        Ok(floor)
+    }
+
     /// Sample trusted Unix seconds under the registration lock. Commit a
     /// valid tightening even if the accompanying assertion is later refused.
     pub fn consume(
@@ -394,17 +406,11 @@ impl<'a, P: NameIdProvider> SamlNameIdFormatPinGuard<'a, P> {
         }
         self.observe(live.binding, live.state)?;
         authorize(&self.provider, user, admin, self.binding.tenant_id)?;
+        let floor = self.refresh(live.policy, now);
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
-        let floor = self.held_floor.intersect(live.policy)?;
-        if !(self.last_now..=MAX_UNIX_SECONDS).contains(&now) {
-            return Err(Denial::InvalidTime);
-        }
-        self.held_floor = floor;
-        self.last_now = now;
-        self.spent
-            .retain(|entry| entry.valid_at(now, floor.max_age_seconds));
+        let floor = floor?;
 
         let p = &self.provider;
         let digest = request.assertion_sha256;
@@ -1080,6 +1086,17 @@ mod tests {
             assert!(g.spent.is_empty());
         }
         assert_eq!(consume(&mut g, LIVE, FIRST, 0), Ok(()));
+    }
+
+    #[test]
+    fn quarantine_preserves_immutable_subject_requirement() {
+        let mut g = guard();
+        let mut paused = LIVE;
+        paused.state = State::Quarantined;
+        paused.policy.require_immutable = true;
+        assert_eq!(consume(&mut g, paused, FIRST, 0), Err(Denial::Quarantined));
+        assert_eq!(subject(&mut g, EMAIL), Err(Denial::InvalidNameId));
+        assert_eq!(subject(&mut g, ID), Ok(()));
     }
 
     #[test]

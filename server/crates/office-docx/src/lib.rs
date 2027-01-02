@@ -30,6 +30,8 @@
 //! * `w:pPr` and `w:rPr` are preserved as raw validated XML fragments, so
 //!   paragraph style ids, run style ids, bold/italic/underline/colour/size,
 //!   font slots and properties this crate does not interpret survive edits.
+//!   Direct and inherited `w:vanish` keep edited text in the DOCX while excluding it from
+//!   run and paragraph text, pagination and PDF export.
 //! * Structure can be edited as well as text: [`Document::insert_paragraph`] /
 //!   [`Document::delete_paragraph`], [`Document::insert_run`] /
 //!   [`Document::delete_run`], and [`Document::set_paragraph_runs`] for
@@ -239,7 +241,8 @@ pub struct Limits {
     /// Maximum summed declared uncompressed size of all entries; also the
     /// shared budget for actual decompressed bytes read while inspecting parts.
     pub max_total_uncompressed_bytes: usize,
-    /// Maximum size of `word/document.xml`, read or rendered.
+    /// Per-part limit for reading the document and its optional style sheet.
+    /// The rendered `word/document.xml` must fit this limit as well.
     pub max_document_xml_bytes: usize,
 }
 
@@ -290,7 +293,8 @@ impl Document {
             .ok_or_else(|| OpenError::MissingPart(DOCUMENT_PART.to_string()))?;
         let text = std::str::from_utf8(&document_xml).map_err(|_| OpenError::DocumentXmlNotUtf8)?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let parsed = wordml::parse_document_xml(text)?;
+        let visibility = style_cascade::Visibility::parse(inspection.styles_xml.as_deref());
+        let parsed = wordml::parse_document_xml(text, visibility)?;
         if !parsed.reasons.is_empty() {
             return Ok(Self {
                 original: bytes.to_vec(),
@@ -349,21 +353,16 @@ impl Document {
         run: usize,
         text: &str,
     ) -> Result<(), EditError> {
-        self.ensure_editable()?;
+        let editable = self.editable_mut()?;
         let items = parse_edit_text(text)?;
-        let Some(editable) = self.editable.as_mut() else {
-            return Err(EditError::ReadOnly {
-                reasons: self.reasons.clone(),
-            });
-        };
-        let paragraph_count = editable.paragraphs.len();
+        let count = editable.paragraphs.len();
         let target =
             editable
                 .paragraphs
                 .get_mut(paragraph)
                 .ok_or(EditError::ParagraphOutOfRange {
                     index: paragraph,
-                    count: paragraph_count,
+                    count,
                 })?;
         let run_count = target.runs.len();
         let target_run = target.runs.get_mut(run).ok_or(EditError::RunOutOfRange {
@@ -382,9 +381,9 @@ impl Document {
     ///
     /// * An empty paragraph gains one unstyled run.
     /// * A one-run paragraph updates that run and keeps its `w:rPr`.
-    /// * A paragraph whose runs all carry byte-identical raw `w:rPr` is
-    ///   collapsed into its first run with that formatting (visually
-    ///   identical).
+    /// * Runs with byte-identical raw `w:rPr` (including any run-local namespace
+    ///   declarations for those properties) and matching visibility collapse
+    ///   into the first run with that formatting.
     /// * A paragraph with differently formatted runs returns
     ///   [`EditError::MixedRunStyles`] and is left unchanged; edit those runs
     ///   individually with [`Document::set_run_text`] so no style is silently
@@ -392,58 +391,31 @@ impl Document {
     ///
     /// The edit is atomic: every error returns with the model unchanged.
     pub fn set_paragraph_text(&mut self, paragraph: usize, text: &str) -> Result<(), EditError> {
-        self.ensure_editable()?;
+        let editable = self.editable_mut()?;
         let items = parse_edit_text(text)?;
-        let Some(editable) = self.editable.as_mut() else {
-            return Err(EditError::ReadOnly {
-                reasons: self.reasons.clone(),
+        let count = editable.paragraphs.len();
+        let Some(target) = editable.paragraphs.get_mut(paragraph) else {
+            return Err(EditError::ParagraphOutOfRange {
+                index: paragraph,
+                count,
             });
         };
-        let w_prefix = editable.w_prefix.clone();
-        let paragraph_count = editable.paragraphs.len();
-        let target =
-            editable
-                .paragraphs
-                .get_mut(paragraph)
-                .ok_or(EditError::ParagraphOutOfRange {
-                    index: paragraph,
-                    count: paragraph_count,
-                })?;
-        match target.runs.len() {
-            0 => {
-                target.runs.push(Run::new_unstyled(&w_prefix, items));
-                target.dirty = true;
-            }
-            1 => {
-                let target_run = target
-                    .runs
-                    .first_mut()
-                    .ok_or(EditError::MixedRunStyles { paragraph })?;
-                target_run.items = items;
-                target_run.dirty = true;
-                target.dirty = true;
-            }
-            _ => {
-                let first_rpr = target
-                    .runs
-                    .first()
-                    .map(|run| run.rpr_raw.clone())
-                    .ok_or(EditError::MixedRunStyles { paragraph })?;
-                if target.runs.iter().any(|run| run.rpr_raw != first_rpr) {
-                    return Err(EditError::MixedRunStyles { paragraph });
-                }
-                let mut first = target
-                    .runs
-                    .first()
-                    .cloned()
-                    .ok_or(EditError::MixedRunStyles { paragraph })?;
-                first.items = items;
-                first.dirty = true;
-                target.runs.clear();
-                target.runs.push(first);
-                target.dirty = true;
+        for pair in target.runs.windows(2) {
+            if !pair[0].can_collapse_with(&pair[1])? {
+                return Err(EditError::MixedRunStyles { paragraph });
             }
         }
+        if let Some(first) = target.runs.first_mut() {
+            first.items = items;
+            first.dirty = true;
+            target.runs.truncate(1);
+        } else {
+            let mut run = Run::new_unstyled(&editable.w_prefix, items);
+            run.hidden =
+                model::inherited_hidden(editable.visibility.as_deref(), target.style_id(), None)?;
+            target.runs.push(run);
+        }
+        target.dirty = true;
         editable.changed = true;
         Ok(())
     }
@@ -535,7 +507,8 @@ impl Document {
     ///
     /// A document with no edits returns the exact input bytes. A read-only
     /// document cannot be saved. Edited output is rejected if its rendered
-    /// `word/document.xml` or final package exceeds the configured limits.
+    /// `word/document.xml` exceeds the parser's node budget or if the XML or
+    /// final package exceeds the configured byte limits.
     /// This method never mutates the input or any file.
     pub fn save(&self) -> Result<Vec<u8>, SaveError> {
         let Some(editable) = self.editable.as_ref() else {
@@ -546,13 +519,9 @@ impl Document {
         if !editable.changed {
             return Ok(self.original.clone());
         }
-        let document_xml = editable.render();
-        if document_xml.len() > self.limits.max_document_xml_bytes {
-            return Err(SaveError::DocumentTooLarge {
-                bytes: document_xml.len(),
-                limit: self.limits.max_document_xml_bytes,
-            });
-        }
+        let document_xml = editable.render(self.limits.max_document_xml_bytes)?;
+        package::parse_xml(DOCUMENT_PART, &document_xml)
+            .map_err(|error| SaveError::Package(error.to_string()))?;
         save::rewrite_package(&self.original, document_xml.as_bytes(), &self.limits)
     }
 
@@ -566,15 +535,6 @@ impl Document {
         save::save_as_new_file(self, destination)
     }
 
-    fn ensure_editable(&self) -> Result<(), EditError> {
-        if self.editable.is_none() {
-            return Err(EditError::ReadOnly {
-                reasons: self.reasons.clone(),
-            });
-        }
-        Ok(())
-    }
-
     fn editable_mut(&mut self) -> Result<&mut EditableDocument, EditError> {
         match self.editable.as_mut() {
             Some(editable) => Ok(editable),
@@ -582,5 +542,146 @@ impl Document {
                 reasons: self.reasons.clone(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+    use crate::package::WML_NS;
+    use crate::pagination::LayoutDocument;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn open_body(body: &str) -> TestResult<Document> {
+        let types = format!(
+            "<Types xmlns='{}'><Override PartName='/{DOCUMENT_PART}' ContentType='{}'/></Types>",
+            package::CONTENT_TYPES_NS,
+            package::NORMAL_DOCUMENT_TYPE,
+        );
+        let rels = format!(
+            "<Relationships xmlns='{}'>\
+             <Relationship Id='r1' Type='{}' Target='{DOCUMENT_PART}'/></Relationships>",
+            package::PACKAGE_RELS_NS,
+            package::OFFICE_DOCUMENT_REL,
+        );
+        let xml = format!("<w:document xmlns:w='{WML_NS}'><w:body>{body}</w:body></w:document>");
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, part) in [
+            (package::CONTENT_TYPES_PART, types),
+            (package::PACKAGE_RELS_PART, rels),
+            (DOCUMENT_PART, xml),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(part.as_bytes())?;
+        }
+        Ok(Document::open(&zip.finish()?.into_inner())?)
+    }
+
+    #[test]
+    fn hidden_run_edits_and_kept_drafts_stay_out_of_layout_and_clean_pdf() -> TestResult {
+        let mut doc = open_body(&format!(
+            "<w:p><w:r><w:t>Public</w:t></w:r>\
+             <w:r xmlns:x='{WML_NS}'><w:rPr><x:vanish/></w:rPr></w:r></w:p>"
+        ))?;
+        let options = PdfExportOptions::default();
+        let expected = export_document_pdf(&doc, &options)?;
+        doc.set_run_text(0, 1, "first\tedit\nline")?;
+        assert_eq!(export_document_pdf(&doc, &options)?, expected);
+        doc.insert_run(0, 0, &RunDraft::keep("inserted", 1))?;
+        assert_eq!(doc.paragraphs().ok_or("editable")?[0].text(), "Public");
+        let copy = Document::open(&doc.save()?)?;
+        let runs = copy.paragraphs().ok_or("editable copy")?[0].runs();
+        assert!(runs[0].raw.contains("inserted"));
+        assert!(runs[2].raw.contains("first"));
+        assert!(runs[2].raw.contains("<w:tab/>"));
+        assert!(runs[2].raw.contains("<w:br/>"));
+
+        doc.set_paragraph_runs(
+            0,
+            &[
+                RunDraft::plain("Public"),
+                RunDraft::keep("second", 0),
+                RunDraft::keep("third", 0),
+            ],
+        )?;
+        let reopened = Document::open(&doc.save()?)?;
+        let runs = reopened.paragraphs().ok_or("editable rewrite")?[0].runs();
+        assert!(runs[1].raw.contains("second"));
+        assert!(runs[2].raw.contains("third"));
+        assert_eq!(
+            LayoutDocument::from_document(&doc, options.section.clone())?,
+            LayoutDocument::from_document(&reopened, options.section.clone())?
+        );
+        assert_eq!(export_document_pdf(&doc, &options)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn paragraph_replacement_preserves_hidden_text_through_collapse_and_reedit() -> TestResult {
+        let hidden = "<w:r><w:rPr><w:vanish/></w:rPr><w:t>old</w:t></w:r>";
+        let mut doc = open_body(&format!("<w:p>{hidden}{hidden}</w:p>"))?;
+        for text in ["collapsed", "replaced"] {
+            doc.set_paragraph_text(0, text)?;
+            let runs = doc.paragraphs().ok_or("editable")?[0].runs();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].text(), "");
+            let reopened = Document::open(&doc.save()?)?;
+            let paragraph = &reopened.paragraphs().ok_or("editable copy")?[0];
+            assert_eq!(paragraph.text(), "");
+            assert!(paragraph.runs()[0].raw.contains(text));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vanish_uses_scoped_names_and_explicit_off_values() -> TestResult {
+        let mut doc = open_body(&format!(
+            "<w:p xmlns:x='{WML_NS}'>\
+             <w:r xmlns:x='urn:other'><w:rPr><x:vanish/></w:rPr></w:r>\
+             <w:r><w:rPr><x:vanish/></w:rPr></w:r></w:p>\
+             <w:p><w:r><w:rPr><w:vanish w:val='off'/></w:rPr></w:r></w:p>"
+        ))?;
+        assert_eq!(
+            doc.set_paragraph_text(0, "mixed"),
+            Err(EditError::MixedRunStyles { paragraph: 0 })
+        );
+        assert!(!doc.is_modified());
+        doc.set_run_text(0, 0, "visible")?;
+        doc.set_run_text(0, 1, "hidden")?;
+        doc.set_paragraph_text(1, "shown")?;
+        doc.insert_run(1, 1, &RunDraft::keep(" too", 0))?;
+        let reopened = Document::open(&doc.save()?)?;
+        for current in [&doc, &reopened] {
+            let paragraphs = current.paragraphs().ok_or("editable")?;
+            assert_eq!(paragraphs[0].text(), "visible");
+            assert_eq!(paragraphs[1].text(), "shown too");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn save_rejects_breaks_over_the_xml_node_limit_and_allows_retry() -> TestResult {
+        let mut doc = open_body("<w:p><w:r/></w:p>")?;
+        doc.set_run_text(0, 0, &"\n".repeat(1_000_000))?;
+        assert!(matches!(
+            doc.save(),
+            Err(SaveError::Package(detail)) if detail.contains(DOCUMENT_PART)
+        ));
+        assert_eq!(
+            doc.paragraphs().ok_or("editable")?[0].text().len(),
+            1_000_000
+        );
+        doc.set_run_text(0, 0, "retry\nok")?;
+        let reopened = Document::open(&doc.save()?)?;
+        assert_eq!(
+            reopened.paragraphs().ok_or("editable copy")?[0].text(),
+            "retry\nok"
+        );
+        Ok(())
     }
 }

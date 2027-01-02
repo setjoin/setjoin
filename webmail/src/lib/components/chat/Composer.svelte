@@ -17,6 +17,8 @@
 	// draft cache. Add one if switching channels mid-draft turns out to lose
 	// work users care about.
 	import { tick, onMount } from 'svelte';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+	import { authGeneration } from '$lib/stores/auth';
 	import { chatStore, pendingKey, chatErrorMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import { COMMON_EMOJI } from './MessageRow.svelte';
@@ -85,7 +87,8 @@
 	}
 
 	let value = $state('');
-	let mentions = $state<{ userId: number; displayName: string }[]>([]);
+	let mentions = $state<{ userId: number; start: number; end: number }[]>([]);
+	const mentionIds = $derived([...new SvelteSet(mentions.map((m) => m.userId))]);
 	let broadcast = $state<'channel' | 'all' | null>(null);
 	let emojiOpen = $state(false);
 	let taEl = $state<HTMLTextAreaElement | undefined>();
@@ -101,9 +104,10 @@
 	// internally (Design H8: survives a channel switch and back; ThreadPane's
 	// composer is the SAME store, a different parentId).
 	let pendingKeyStr = $derived(pendingKey(channelId, parentId));
+	const draftKey = $derived(`${$authGeneration}:${pendingKeyStr}`);
 	let pending = $derived(chatStore.pendingAttachments[pendingKeyStr] ?? []);
-	let uploading = $derived(pending.some((p) => p.status === 'hashing' || p.status === 'uploading'));
-	let hasReadyAttachment = $derived(pending.some((p) => p.status === 'ready'));
+	let uploading = $derived(chatStore.attachmentsEnabled && pending.some((p) => p.status === 'hashing' || p.status === 'uploading'));
+	let hasReadyAttachment = $derived(chatStore.attachmentsEnabled && pending.some((p) => p.status === 'ready'));
 	let uploadAnnouncement = $derived.by(() => {
 		if (!uploading) return '';
 		const total = pending.length;
@@ -116,6 +120,7 @@
 	}
 
 	function handleFileInputChange(e: Event & { currentTarget: HTMLInputElement }): void {
+		if (e.currentTarget !== fileInputEl) return;
 		const files = Array.from(e.currentTarget.files ?? []);
 		addFiles(files);
 		// M16: reset so picking the SAME file again re-fires change (mobile camera
@@ -130,7 +135,7 @@
 	// disabled state was the only place this was previously enforced, so
 	// paste/drop still silently dead-ended in the BZ212 toast at send time.
 	function addFiles(files: File[]): void {
-		if (files.length === 0 || !chatStore.attachmentsEnabled) return;
+		if (disabled || files.length === 0 || !chatStore.attachmentsEnabled) return;
 		if (noAttachments) {
 			showToast(t('chat.federation.attachDisabled'));
 			return;
@@ -163,7 +168,7 @@
 		const files = Array.from(e.clipboardData?.files ?? []);
 		if (files.length === 0) return;
 		e.preventDefault();
-		const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+		const stamp = new SvelteDate().toISOString().replace(/[:.]/g, '-');
 		const renamed = files.map(
 			(f, i) => new File([f], `image-${stamp}${i > 0 ? '-' + i : ''}.png`, { type: f.type || 'image/png' }),
 		);
@@ -215,14 +220,16 @@
 
 	// ── voice recording (A3 QoL Task 15) — the recorded clip rides the SAME
 	// composer attachment/pending-list machinery above (one audio/* file
-	// through addAttachments), so the chunk-upload rail, cap, and chip UI
-	// are all reused verbatim; only the eventual send differs (sendVoice,
-	// not send) — voiceClientId/voiceDurationMs is how submit() tells them
-	// apart. ────────────────────────────────────────────────────────────
+	// through addAttachments). Only a recording needs a ready chip to send.
+	// A failed ordinary file still permits a text-only message.
 	let recording = $state(false);
 	let recordingElapsedMs = $state(0);
-	let voiceDurationMs = $state<number | null>(null);
-	let voiceClientId = $state<string | null>(null);
+	let voiceClip = $derived(chatStore.attachmentsEnabled ? pending.find((p) => p.voiceDurationMs != null) : undefined);
+	let submitting = $state(false);
+	let micPending = $state(false);
+	let sendDisabled = $derived(disabled || submitting || uploading || recording || micPending || voiceClip?.status === 'failed'
+		|| (noAttachments && hasReadyAttachment));
+	let micRequest = 0;
 	let mediaRecorder: MediaRecorder | null = null;
 	let mediaStream: MediaStream | null = null;
 	let recordedChunks: BlobPart[] = [];
@@ -230,31 +237,56 @@
 	let recordingTimer: ReturnType<typeof setInterval> | null = null;
 	let recordingStartedAt = 0;
 
+	// Permission and final audio events can arrive after a switch or teardown.
+	let prevRecordingKey: string | undefined;
+	$effect.pre(() => {
+		const key = JSON.stringify([draftKey, disabled, noAttachments, chatStore.attachmentsEnabled]);
+		if (prevRecordingKey !== undefined && key !== prevRecordingKey) cancelRecording();
+		prevRecordingKey = key;
+	});
+
 	function pickMimeType(): string {
 		if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported?.('audio/webm;codecs=opus')) return 'audio/webm;codecs=opus';
 		return 'audio/mp4'; // Safari
 	}
 
 	async function toggleRecording(): Promise<void> {
+		if (disabled || noAttachments || !chatStore.attachmentsEnabled || micPending) return;
 		if (recording) {
 			stopRecording();
 			return;
 		}
-		let stream: MediaStream;
+		if (pending.length >= MAX_ATTACHMENTS) return;
+		const request = ++micRequest;
+		micPending = true;
 		try {
-			stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+			const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+			if (request !== micRequest) {
+				stream.getTracks().forEach((track) => track.stop());
+				return;
+			}
+			mediaStream = stream;
+			recordedMimeType = pickMimeType();
+			recordedChunks = [];
+			mediaRecorder = new MediaRecorder(stream, { mimeType: recordedMimeType });
+			mediaRecorder.ondataavailable = (e: BlobEvent) => {
+				if (request === micRequest && e.data.size > 0) recordedChunks.push(e.data);
+			};
+			mediaRecorder.onstop = () => {
+				if (request !== micRequest) return;
+				mediaRecorder = null;
+				cancelRecording();
+			};
+			mediaRecorder.start();
 		} catch {
+			if (request !== micRequest) return;
+			mediaRecorder = null;
+			stopMediaTracks();
 			showToast(t('chat.voice.micDenied'), { variant: 'danger' });
 			return;
+		} finally {
+			if (request === micRequest) micPending = false;
 		}
-		mediaStream = stream;
-		recordedMimeType = pickMimeType();
-		recordedChunks = [];
-		mediaRecorder = new MediaRecorder(stream, { mimeType: recordedMimeType });
-		mediaRecorder.ondataavailable = (e: BlobEvent) => {
-			if (e.data.size > 0) recordedChunks.push(e.data);
-		};
-		mediaRecorder.start();
 		recording = true;
 		recordingStartedAt = Date.now();
 		recordingElapsedMs = 0;
@@ -277,42 +309,45 @@
 			recordingTimer = null;
 		}
 		recording = false;
-		const durationMs = recordingElapsedMs;
+		micPending = true;
+		const request = micRequest;
+		const durationMs = Math.max(1, Math.min(VOICE_CAP_MS, Date.now() - recordingStartedAt));
 		mediaRecorder.onstop = () => {
-			stopMediaTracks();
+			if (request !== micRequest) return;
+			micPending = false;
 			finalizeRecording(durationMs);
+			recordedChunks = [];
 		};
 		mediaRecorder.stop();
 		mediaRecorder = null;
+		stopMediaTracks();
 	}
 
 	/** Cancel affordance — discards the in-progress recording, never attaches it. */
 	function cancelRecording(): void {
-		if (!recording || !mediaRecorder) return;
+		micRequest++;
+		micPending = false;
 		if (recordingTimer) {
 			clearInterval(recordingTimer);
 			recordingTimer = null;
 		}
 		recording = false;
-		mediaRecorder.onstop = () => {
-			stopMediaTracks();
-			recordedChunks = [];
-		};
-		mediaRecorder.stop();
+		mediaRecorder?.stop();
 		mediaRecorder = null;
+		stopMediaTracks();
+		recordedChunks = [];
 	}
 
 	function finalizeRecording(durationMs: number): void {
+		if (disabled || noAttachments || !chatStore.attachmentsEnabled || !recordedChunks.length) return;
+		if (pending.length >= MAX_ATTACHMENTS) {
+			flashCapNotice();
+			return;
+		}
 		const blob = new Blob(recordedChunks, { type: recordedMimeType });
 		const ext = recordedMimeType.includes('webm') ? 'webm' : 'm4a';
-		const file = new File([blob], `voice-${new Date().toISOString().replace(/[:.]/g, '-')}.${ext}`, { type: recordedMimeType });
-		chatStore.addAttachments(channelId, parentId, [file]);
-		// addAttachments pushes its new chip synchronously (before any await),
-		// so the just-added entry is reliably the last row for this key.
-		const rows = chatStore.pendingAttachments[pendingKeyStr] ?? [];
-		const added = rows[rows.length - 1];
-		voiceClientId = added?.clientId ?? null;
-		voiceDurationMs = durationMs;
+		const file = new File([blob], `voice-${new SvelteDate().toISOString().replace(/[:.]/g, '-')}.${ext}`, { type: recordedMimeType });
+		chatStore.addAttachments(channelId, parentId, [file], { durationMs });
 	}
 
 	function formatElapsed(ms: number): string {
@@ -328,12 +363,15 @@
 	let pollQuestion = $state('');
 	let pollOptions = $state<string[]>(['', '']);
 	let pollMulti = $state(false);
-	let canSubmitPoll = $derived(pollQuestion.trim().length > 0 && pollOptions.filter((o) => o.trim().length > 0).length >= 2);
+	let creatingPoll = $state(false);
+	const canCreatePoll = $derived(parentId == null && !disabled && !noAttachments && !creatingPoll);
+	let canSubmitPoll = $derived(canCreatePoll && pollQuestion.trim().length > 0 && pollOptions.filter((o) => o.trim().length > 0).length >= 2);
 
 	/** Exported (Meet B3 Task 8) so MeetChatPanel can bind:this this
 	 *  Composer and open the SAME poll dialog from the meet ControlsBar's
 	 *  Poll button — never a duplicated dialog. */
 	export function openPollDialog(): void {
+		if (!canCreatePoll) return;
 		plusOpen = false;
 		pollQuestion = '';
 		pollOptions = ['', ''];
@@ -343,20 +381,26 @@
 
 	async function submitPoll(): Promise<void> {
 		if (!canSubmitPoll) return;
+		const cid = channelId;
+		const owner = draftScope;
 		const opts = pollOptions.map((o) => o.trim()).filter((o) => o.length > 0);
+		creatingPoll = true;
 		try {
-			await chatApi.createPoll(channelId, pollQuestion.trim(), opts, pollMulti);
+			await chatApi.createPoll(cid, pollQuestion.trim(), opts, pollMulti);
+			if (owner !== draftScope) return;
 			pollDialogOpen = false;
 			// The poll message arrives via the normal WS push (chat_poll_create
 			// posts through chat_message_send, Task 6's seam) — this is a
 			// snappy own-echo for the acting user, not a substitute for that push.
-			await chatStore.backfillSince(channelId);
+			await chatStore.backfillSince(cid);
 		} catch (err) {
 			// [UX #8, pipeline review] had no catch at all — a rejection left the
 			// dialog open with zero signal and the question/options untouched
 			// (which is fine — this leaves the dialog open, unlike doSchedule's
 			// value-clearing bug — but the failure was otherwise silent).
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (owner === draftScope) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			if (owner === draftScope) creatingPoll = false;
 		}
 	}
 
@@ -372,34 +416,45 @@
 
 	onMount(() => {
 		void chatStore.loadScheduled();
+		return () => {
+			draftScope++;
+			cancelRecording();
+		};
 	});
 
 	async function doSchedule(fireAtIso: string): Promise<void> {
-		const body = value.trim();
-		if (!body) return;
-		const mentionIds = mentions.map((m) => m.userId);
+		const draft = value;
+		const body = draft.trim();
+		if (!body || sendDisabled) return;
+		const owner = draftScope;
+		const revision = draftRevision;
 		const bc = broadcast;
+		submitting = true;
 		try {
 			// [UX #8, pipeline review] used to clear value/mentions/broadcast
 			// BEFORE awaiting scheduleSend — a rejection lost the typed message
 			// with no way to recover it. Clear only after the call succeeds.
 			await chatStore.scheduleSend(channelId, body, fireAtIso, parentId ?? null, mentionIds, bc);
+			if (owner !== draftScope || revision !== draftRevision || bc !== broadcast) return;
 			value = '';
 			mentions = [];
 			broadcast = null;
+			closeMentions();
 		} catch (err) {
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (owner === draftScope) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			if (owner === draftScope) submitting = false;
 		}
 	}
 
 	async function scheduleIn1h(): Promise<void> {
 		scheduleMenuOpen = false;
-		await doSchedule(new Date(Date.now() + 3_600_000).toISOString());
+		await doSchedule(new SvelteDate(Date.now() + 3_600_000).toISOString());
 	}
 
 	async function scheduleTomorrowMorning(): Promise<void> {
 		scheduleMenuOpen = false;
-		const d = new Date();
+		const d = new SvelteDate(Date.now());
 		d.setDate(d.getDate() + 1);
 		d.setHours(9, 0, 0, 0);
 		await doSchedule(d.toISOString());
@@ -413,31 +468,59 @@
 
 	async function confirmCustomSchedule(): Promise<void> {
 		if (!customFireAt) return;
-		const iso = new Date(customFireAt).toISOString();
+		const when = new SvelteDate(customFireAt);
+		if (!Number.isFinite(when.getTime())) return;
+		const iso = when.toISOString();
 		customScheduleOpen = false;
 		await doSchedule(iso);
 	}
 
 	let mentionOpen = $state(false);
 	let mentionStart = $state(0);
+	let mentionEnd = 0;
 	let mentionIndex = $state(0);
 	let mentionCandidates = $state<MentionCandidate[]>([]);
 	let mentionRequestId = 0;
 
-	// Plain instance fields (not $state) — one-shot bookkeeping, not UI state,
-	// mirroring MessageList's frozenForChannelId latch (Task 14).
+	// A reused composer starts a fresh draft for each channel and thread.
 	let lastTypingAt = 0;
-	let lastChannelId: number | null = null;
+	let draftScope = 0;
+	let draftRevision = 0;
+	let prevDraftKey: string | undefined;
 
-	$effect(() => {
-		const cid = channelId;
-		if (lastChannelId === cid) return;
-		lastChannelId = cid;
+	$effect.pre(() => {
+		const key = draftKey;
+		if (key === prevDraftKey) return;
+		prevDraftKey = key;
+		draftScope++;
+		lastTypingAt = 0;
 		value = '';
 		mentions = [];
 		broadcast = null;
-		mentionOpen = false;
+		closeMentions();
+		submitting = false;
+		creatingPoll = false;
+		pollDialogOpen = false;
+		scheduleMenuOpen = false;
+		customScheduleOpen = false;
+		queueOpen = false;
 		void tick().then(() => taEl?.focus());
+	});
+
+	function closeMentions(): void {
+		mentionRequestId++;
+		mentionOpen = false;
+		mentionCandidates = [];
+	}
+
+	let prevCanBroadcast: boolean | undefined;
+	$effect.pre(() => {
+		if (canBroadcast === prevCanBroadcast) return;
+		prevCanBroadcast = canBroadcast;
+		if (!canBroadcast) {
+			broadcast = null;
+			closeMentions();
+		}
 	});
 
 	function currentMentionToken(text: string, cursor: number): { start: number; query: string } | null {
@@ -502,31 +585,53 @@
 		void chatApi.sendTyping(channelId);
 	}
 
+	function updateDraft(next: string, cursor: number, editStart = cursor): void {
+		draftRevision++;
+		// Keep only selected spans in the unchanged prefix or suffix of the edit.
+		if (mentions.length) {
+			const delta = next.length - value.length;
+			const oldEnd = cursor - delta;
+			let prefix = 0;
+			while (prefix < editStart && prefix < oldEnd && value[prefix] === next[prefix]) prefix++;
+			const sameSuffix = oldEnd >= 0 && value.slice(oldEnd) === next.slice(cursor);
+			mentions = mentions.flatMap((m) => {
+				if (m.end <= prefix) return [m];
+				if (sameSuffix && m.start >= oldEnd) {
+					return [{ ...m, start: m.start + delta, end: m.end + delta }];
+				}
+				return [];
+			});
+		}
+		value = next;
+		closeMentions();
+	}
+
 	function handleInput(e: Event & { currentTarget: HTMLTextAreaElement }): void {
-		value = e.currentTarget.value;
+		const cursor = e.currentTarget.selectionStart;
+		updateDraft(e.currentTarget.value, cursor);
 		throttledTyping();
-		const cursor = e.currentTarget.selectionStart ?? value.length;
 		const token = currentMentionToken(value, cursor);
 		if (token) {
 			mentionStart = token.start;
+			mentionEnd = cursor;
 			void searchMentions(token.query);
-		} else {
-			mentionOpen = false;
 		}
 	}
 
 	function selectMention(cand: MentionCandidate | undefined): void {
 		if (!cand) return;
-		const cursor = taEl?.selectionStart ?? value.length;
+		if (taEl?.selectionStart !== mentionEnd || taEl.selectionEnd !== mentionEnd) {
+			closeMentions();
+			return;
+		}
 		const before = value.slice(0, mentionStart);
-		const after = value.slice(cursor);
+		const after = value.slice(mentionEnd);
 		const inserted = `@${cand.insertText} `;
-		value = before + inserted + after;
 		const newPos = (before + inserted).length;
-		mentionOpen = false;
+		updateDraft(before + inserted + after, newPos, mentionStart);
 		if (cand.isBroadcast) broadcast = cand.isBroadcast;
-		else if (cand.userId != null && !mentions.some((m) => m.userId === cand.userId)) {
-			mentions = [...mentions, { userId: cand.userId, displayName: cand.insertText }];
+		else if (cand.userId != null) {
+			mentions = [...mentions, { userId: cand.userId, start: mentionStart, end: newPos - 1 }];
 		}
 		void tick().then(() => {
 			taEl?.focus();
@@ -537,7 +642,7 @@
 	function insertEmoji(emoji: string): void {
 		const start = taEl?.selectionStart ?? value.length;
 		const end = taEl?.selectionEnd ?? value.length;
-		value = value.slice(0, start) + emoji + value.slice(end);
+		updateDraft(value.slice(0, start) + emoji + value.slice(end), start + emoji.length, start);
 		emojiOpen = false;
 		const newPos = start + emoji.length;
 		void tick().then(() => {
@@ -547,30 +652,33 @@
 	}
 
 	async function submit(): Promise<void> {
-		if (uploading || recording) return; // send-while-uploading/recording is disabled at the button too
-		// A3 QoL Task 15: a recorded voice clip takes over the send entirely —
-		// voice messages are attachment-only (empty body, msgType='voice'),
-		// same shape as an attachment-only text send but routed through
-		// sendVoice so the store stamps msgType/payload correctly.
-		if (voiceDurationMs != null) {
-			const durationMs = voiceDurationMs;
-			voiceDurationMs = null;
-			voiceClientId = null;
-			await chatStore.sendVoice(durationMs, parentId ?? null);
-			void tick().then(() => taEl?.focus());
-			return;
-		}
+		if (sendDisabled || chatStore.activeChannelId !== channelId) return;
 		const body = value.trim();
-		// Design C2 (Grill decision 9): attachment-only messages are legal — an
-		// empty body sends fine as long as at least one attachment is ready.
 		if (!body && !hasReadyAttachment) return;
-		const mentionIds = mentions.map((m) => m.userId);
-		const bc = broadcast;
-		value = '';
-		mentions = [];
-		broadcast = null;
-		await chatStore.send(body, parentId ?? null, mentionIds, bc);
-		void tick().then(() => taEl?.focus());
+		const owner = draftScope;
+		submitting = true;
+		try {
+			if (voiceClip?.voiceDurationMs != null) {
+				// A voice message owns just its recording. Keep the typed draft
+				// and any other queued attachments for the next send.
+				await chatStore.sendVoice(voiceClip.voiceDurationMs, parentId, voiceClip.clientId);
+			} else {
+				const selectedIds = mentionIds;
+				const bc = broadcast;
+				value = '';
+				mentions = [];
+				broadcast = null;
+				closeMentions();
+				await chatStore.send(body, parentId, selectedIds, bc);
+			}
+		} catch {
+			// The failed optimistic row owns the submitted content and Retry.
+		} finally {
+			if (owner === draftScope) {
+				submitting = false;
+				void tick().then(() => taEl?.focus());
+			}
+		}
 	}
 
 	function handleKeydown(e: KeyboardEvent): void {
@@ -660,14 +768,16 @@
 				{/each}
 			</ul>
 		{/if}
-		{#if chatStore.attachmentsEnabled && pending.length > 0}
+		{#if pending.length > 0}
 			<ul class="composer__attachments" role="list" aria-label={t('chat.attach.list')}>
 				{#each pending as p (p.clientId)}
 					<li class="composer__attachment" class:composer__attachment--failed={p.status === 'failed'}>
 						<Icon name="FileText" size={16} />
 						<span class="composer__attachment-name">{p.name}</span>
 						<span class="composer__attachment-size">{formatBytes(p.size)}</span>
-						{#if p.status === 'failed'}
+						{#if !chatStore.attachmentsEnabled || noAttachments}
+							<span class="composer__attachment-error">{t('chat.attach.unavailable')}</span>
+						{:else if p.status === 'failed'}
 							<span class="composer__attachment-error">{p.error}</span>
 							<button
 								type="button"
@@ -678,22 +788,18 @@
 								<Icon name="RotateCcw" size={14} />
 							</button>
 						{:else if p.status !== 'ready'}
-							<Progress value={p.progress} max={p.size} label={t('chat.attach.uploading', { done: String(p.progress), total: String(p.size) })} />
+							<Progress
+								value={p.progress}
+								max={p.size}
+								indeterminate={p.status === 'hashing'}
+								label={t('compose.uploadProgressOf', { name: p.name })}
+							/>
 						{/if}
 						<button
 							type="button"
 							class="composer__attachment-btn"
 							aria-label={t('chat.attach.remove', { name: p.name })}
-							onclick={() => {
-								// A3 QoL Task 15: removing the voice chip specifically must
-								// also drop the pending voice-send intent, or Send would
-								// route into sendVoice() for an attachment that no longer exists.
-								if (p.clientId === voiceClientId) {
-									voiceClientId = null;
-									voiceDurationMs = null;
-								}
-								chatStore.removeAttachment(channelId, parentId, p.clientId);
-							}}
+							onclick={() => chatStore.removeAttachment(channelId, parentId, p.clientId)}
 						>
 							<Icon name="X" size={14} />
 						</button>
@@ -736,14 +842,16 @@
 				onpaste={handlePaste}
 			></textarea>
 			{#if chatStore.attachmentsEnabled}
-				<input
-					type="file"
-					multiple
-					hidden
-					bind:this={fileInputEl}
-					onchange={handleFileInputChange}
-					data-testid="composer-file-input"
-				/>
+				{#key draftKey}
+					<input
+						type="file"
+						multiple
+						hidden
+						bind:this={fileInputEl}
+						onchange={handleFileInputChange}
+						data-testid="composer-file-input"
+					/>
+				{/key}
 				<Tooltip text={noAttachments ? t('chat.federation.attachDisabled') : ''}>
 					<button
 						type="button"
@@ -761,7 +869,7 @@
 						class="composer__icon-btn"
 						aria-label={recording ? t('chat.voice.stop') : t('chat.voice.record')}
 						aria-pressed={recording}
-						disabled={noAttachments}
+						disabled={noAttachments || micPending || (!recording && pending.length >= MAX_ATTACHMENTS)}
 						onclick={() => void toggleRecording()}
 					>
 						<Icon name={recording ? 'Square' : 'Mic'} size={16} />
@@ -786,7 +894,7 @@
 								type="button"
 								class="composer__menu-item"
 								role="menuitem"
-								disabled={noAttachments}
+								disabled={!canCreatePoll}
 								onclick={openPollDialog}
 							>
 								{t('chat.poll.create')}
@@ -812,8 +920,8 @@
 					type="button"
 					class="composer__send"
 					aria-label={uploading ? uploadAnnouncement : t('chat.composer.send')}
-					disabled={uploading || recording}
-					aria-disabled={uploading || recording}
+					disabled={sendDisabled}
+					aria-disabled={sendDisabled}
 					onclick={() => void submit()}
 				>
 					<Icon name="Send" size={16} />
@@ -824,7 +932,7 @@
 					aria-label={t('chat.schedule.sendLater')}
 					aria-haspopup="menu"
 					aria-expanded={scheduleMenuOpen}
-					disabled={uploading || recording}
+					disabled={sendDisabled}
 					onclick={() => (scheduleMenuOpen = !scheduleMenuOpen)}
 				>
 					<Icon name="ChevronDown" size={12} />
@@ -907,7 +1015,7 @@
 								<span class="composer__queue-reason">{scheduleFailureReason(s.failureCode)}</span>
 							{/if}
 							<p class="composer__queue-body">{s.body}</p>
-							<span class="composer__queue-time">{new Date(s.fireAt).toLocaleString()}</span>
+							<span class="composer__queue-time">{new SvelteDate(s.fireAt).toLocaleString()}</span>
 							<button
 								type="button"
 								class="composer__attachment-btn"

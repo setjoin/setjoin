@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 export type BlockKind = 'heading' | 'paragraph' | 'quote' | 'list';
 export type InlineStyle = 'bold' | 'italic' | 'underline';
 export type DocxRun = { text: string } & Partial<Record<InlineStyle, boolean>>;
@@ -90,6 +92,7 @@ function blockText(block: DocxBlock) {
 
 export function createDocxEditorStore(source: DocxDocument, editable: () => boolean) {
 	const { nodeId, versionId: originalVersionId } = source;
+	const confirmedVersions = new SvelteSet([originalVersionId]);
 	const initial = copySections(source.sections.length ? source.sections : [{ title: '', blocks: [] }]);
 	let saved = $state.raw<readonly DocxSection[]>(initial);
 	let current = $state.raw<Snapshot>({ sections: initial, section: 0, block: 0 });
@@ -152,7 +155,8 @@ export function createDocxEditorStore(source: DocxDocument, editable: () => bool
 	}
 
 	function toggle(style: InlineStyle, start: number, end: number) {
-		if (!writable) return;
+		if (!writable || !Number.isInteger(start) || !Number.isInteger(end) ||
+			start < 0 || start > end || end > text.length) return;
 		const selected = selection(start, end);
 		const enabled = !selected.every(run => run[style]);
 		const changed = selected.map(run => ({ ...run, [style]: enabled }));
@@ -175,10 +179,11 @@ export function createDocxEditorStore(source: DocxDocument, editable: () => bool
 			const { versionId: next } = await onSave({
 				nodeId, baseVersionId: versionId, sections: copySections(submitted)
 			});
-			if (!Number.isSafeInteger(next) || next <= 0 || next === versionId || next === originalVersionId) {
+			if (!Number.isSafeInteger(next) || next <= 0 || confirmedVersions.has(next)) {
 				error = 'No new version was confirmed. Check version history.';
 				return;
 			}
+			confirmedVersions.add(next);
 			versionId = next;
 			saved = submitted;
 		} catch {

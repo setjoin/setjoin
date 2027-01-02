@@ -113,6 +113,14 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
     };
     match action {
         "monitor-live" => {
+            // The harness compares this snapshot before and after the request. Include
+            // the entire 24-hour population, even mail outside the two test accounts.
+            c.effects = "SELECT jsonb_build_object( \
+                'trace', (SELECT jsonb_agg(t ORDER BY message_id) FROM message_trace t), \
+                'sizes', (SELECT jsonb_object_agg(mailbox_id, sizes) FROM ( \
+                    SELECT mailbox_id, array_agg(size_bytes ORDER BY id, received_at) AS sizes \
+                    FROM messages WHERE received_at >= now() - interval '24 hours' \
+                    GROUP BY mailbox_id) AS mail))::text";
             if label != "empty-db" {
                 c.seed = live_seeds();
             }
@@ -195,6 +203,39 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
         _ => return None,
     }
     Some(c)
+}
+
+fn volume(sizes: &Value, mailboxes: [i64; 2], sent: i64) -> Result<Value, BoxError> {
+    let sizes = sizes.as_object().ok_or("missing volume snapshot")?;
+    for mailbox in mailboxes {
+        if sizes.get(&mailbox.to_string()) != Some(&json!([10, 10])) {
+            return Err("unexpected monitor fixture messages".into());
+        }
+    }
+    let mut received = 0;
+    let mut bytes = 0i64;
+    for mailbox in sizes.values() {
+        let messages = mailbox.as_array().ok_or("invalid mailbox sizes")?;
+        received += messages.len();
+        for size in messages {
+            bytes = bytes
+                .checked_add(size.as_i64().ok_or("invalid message size")?)
+                .ok_or("volume overflow")?;
+        }
+    }
+    Ok(json!({"received24h":received,"sent24h":sent,"bytes24h":bytes}))
+}
+
+#[test]
+fn volume_counts_other_mail_without_masking_missing_fixture_mail() -> Result<(), BoxError> {
+    let mut sizes = json!({"1":[10,10],"2":[10,10],"3":[17]});
+    assert_eq!(
+        volume(&sizes, [1, 2], 4)?,
+        json!({"received24h":5,"sent24h":4,"bytes24h":57})
+    );
+    sizes["2"] = json!([20]);
+    assert!(volume(&sizes, [1, 2], 4).is_err());
+    Ok(())
 }
 
 impl RequestCheck<'_> {
@@ -296,7 +337,11 @@ impl RequestCheck<'_> {
                 "queue" => json!({"pending":2,"deferred":1,"bounced":2}),
                 "quarantine" if empty => json!({"active":0,"today":0,"released":0}),
                 "quarantine" => json!({"active":3,"today":1,"released":1}),
-                "volume" => json!({"received24h":4,"sent24h":if empty {0}else{4},"bytes24h":40}),
+                "volume" => volume(
+                    &self.after[0]["sizes"],
+                    [self.actor.a_mailbox, self.actor.b_mailbox],
+                    if empty { 0 } else { 4 },
+                )?,
                 "threats" if empty => json!({"authFailures":0,"rblBlocks":0,"topVirusNames":null}),
                 "threats" => {
                     json!({"authFailures":0,"rblBlocks":0,"topVirusNames":[{"name":"EICAR","count":2},{"name":"Worm.A","count":1}]})

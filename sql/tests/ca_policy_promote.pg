@@ -1,18 +1,19 @@
 -- pgTAP: ca_policy_promote.pg — CA-1 C5: promote report_only→on,
 -- BZ080 lockout guard, would-block snapshot in audit, F2 notify.
 BEGIN;
-SELECT plan(10);
+SELECT plan(36);
+SET LOCAL TIME ZONE 'UTC';
 SET app.capture_notify = 'on';
 
 SELECT ok(
   strpos(regexp_replace(
            pg_get_functiondef('ca_policy_promote(bigint,bigint)'::regprocedure),
            '--[^\n]*', '', 'g'),
-         'PERFORM ca_reachability_fence()') > 0
+         'PERFORM public.ca_reachability_fence()') > 0
   AND strpos(regexp_replace(
                pg_get_functiondef('ca_policy_promote(bigint,bigint)'::regprocedure),
                '--[^\n]*', '', 'g'),
-             'PERFORM ca_reachability_fence()')
+             'PERFORM public.ca_reachability_fence()')
       < strpos(regexp_replace(
                  pg_get_functiondef('ca_policy_promote(bigint,bigint)'::regprocedure),
                  '--[^\n]*', '', 'g'),
@@ -23,86 +24,188 @@ INSERT INTO domains (id, name, is_local) VALUES (98100, 'pp.test', TRUE) ON CONF
 INSERT INTO users (id, username, domain_id, email, display_name, enabled)
   VALUES (85001, 'pp_actor', 98100, 'actor@pp.test', 'Actor', TRUE),
          (85002, 'pp_user1', 98100, 'user1@pp.test', 'User1', TRUE),
-         (85003, 'pp_user2', 98100, 'user2@pp.test', 'User2', TRUE);
+         (85003, 'pp_user2', 98100, 'user2@pp.test', 'User2', TRUE),
+         (85004, 'pp_user3', 98100, 'user3@pp.test', 'User3', TRUE);
 
--- Make actor an admin so the lockout guard always finds a reachable admin
--- (guard fires for on+global+block; actor is excluded via exclude_users below).
 INSERT INTO admin_role_groups (id, name, sod_class) VALUES (93001, 'pp-rg', NULL) ON CONFLICT DO NOTHING;
-INSERT INTO admin_role_assignments (user_id, role_group_id, expires_at) VALUES (85001, 93001, NULL);
+INSERT INTO admin_role_assignments (user_id, role_group_id, expires_at) VALUES
+  (85001, 93001, NULL), (85002, 93001, NULL);
 
--- Insert a report_only global block policy (safe to promote — actor excluded).
 INSERT INTO conditional_access_policies
     (id, priority, name, state, scope_type, conditions, actions, exclude_users)
   VALUES (910001, 300, 'pp-block', 'report_only', 'global',
-          '{}', '{"operator":"all","grants":[{"action":"block"}]}',
-          '[85001]'::jsonb);
+          '{}', '{"operator":"all","grants":[{"action":"block"}]}', '[85001]'),
+         (910002, 400, 'pp-lockout', 'report_only', 'global',
+          '{}', '{"operator":"all","grants":[{"action":"block"}]}', '[]'),
+         (910003, 500, 'pp-off', 'off', 'global',
+          '{}', '{"operator":"all","grants":[{"action":"block"}]}', '[85001]');
 
--- Seed 2 sign-in log rows so ca_policy_impact returns would_block=2.
-INSERT INTO ca_signin_log (user_id, source_ip, matched_policy_id, decision, would_decision, report_only, evaluated)
-  VALUES
-  (85002, '10.0.0.2'::inet, 910001, 'allow', 'block', TRUE, '[]'),
-  (85003, '10.0.0.3'::inet, 910001, 'allow', 'block', TRUE, '[]');
+INSERT INTO conditional_access_policies
+  (id, priority, name, state, scope_type, scope_target, exclude_groups, conditions, actions, deleted_at)
+VALUES
+  (910005, 200, 'pp-scoped', 'on', 'user', '85004', '[53001]',
+   '{"client_type":"imap"}', '{"action":"block"}', NULL),
+  (910006, 100, 'pp-deleted', 'on', 'global', '', '[]', '{}', '{"action":"allow"}', now()),
+  (910007, 150, 'pp-deleted-preview', 'report_only', 'global', '', '[]', '{}', '{"action":"allow"}', now());
 
--- 1. Promote succeeds: report_only → on (actor is in exclude_users, guard passes).
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '85004';
+SELECT results_eq(
+  $$ SELECT id, name, priority, state, scope_type, scope_target, exclude_users, exclude_groups,
+            conditions, actions FROM public.ca_runtime_policies
+     WHERE id BETWEEN 910001 AND 910007 ORDER BY priority ASC $$,
+  $$ VALUES
+    (910005::bigint, 'pp-scoped', 200, 'on', 'user', '85004', '[]'::jsonb, '[53001]'::jsonb,
+      '{"client_type":"imap"}'::jsonb, '{"action":"block"}'::jsonb),
+    (910001, 'pp-block', 300, 'report_only', 'global', '', '[85001]', '[]',
+      '{}', '{"operator":"all","grants":[{"action":"block"}]}'),
+    (910002, 'pp-lockout', 400, 'report_only', 'global', '', '[]', '[]',
+      '{}', '{"operator":"all","grants":[{"action":"block"}]}') $$,
+  'the app reads only live on and report-only rules with evaluator inputs in priority order');
+SELECT throws_ok($$ SELECT actions FROM conditional_access_policies WHERE id=910001 $$,
+  '42501', NULL, 'the app cannot read even projected columns on the raw policy table');
+SELECT throws_ok($$ UPDATE conditional_access_policies SET state='on' WHERE id=910001 $$,
+  '42501', NULL, 'the app cannot publish a policy directly');
+SELECT throws_ok($$ INSERT INTO conditional_access_policies(name) VALUES ('pp-app') $$,
+  '42501', NULL, 'the app cannot create a policy directly');
+SELECT throws_ok($$ DELETE FROM conditional_access_policies WHERE id=910001 $$,
+  '42501', NULL, 'the app cannot delete a policy directly');
+SELECT throws_ok($$ SELECT nextval('public.conditional_access_policies_id_seq') $$,
+  '42501', NULL, 'the app cannot advance the policy sequence');
+SELECT throws_ok($$ UPDATE public.ca_runtime_policies SET state='on' WHERE id=910001 $$,
+  '55000', NULL, 'the evaluator projection is not updatable');
+SELECT throws_ok($$ INSERT INTO public.ca_runtime_policies(name) VALUES ('pp-app') $$,
+  '55000', NULL, 'the evaluator projection rejects inserts');
+SELECT throws_ok($$ DELETE FROM public.ca_runtime_policies WHERE id=910001 $$,
+  '55000', NULL, 'the evaluator projection rejects deletes');
+SELECT throws_ok($$ SELECT ca_policy_promote(910001, 85001) $$,
+  '42501', NULL, 'the app cannot promote as another admin');
+SELECT throws_ok($$ SELECT rust_ca_policy_promote(85001, 910001) $$,
+  '42501', NULL, 'the app cannot publish through the worker wrapper');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+
+-- CA-1 C5. Four blocked sign-ins by two people, plus a third person who
+-- only needs step-up. The audit retains events and the receipt counts people.
+INSERT INTO ca_signin_log (user_id, matched_policy_id, decision, would_decision, report_only, occurred_at)
+VALUES
+  (85002, 910001, 'allow', 'block', TRUE, now()),
+  (85002, 910001, 'allow', 'block', TRUE, now() - interval '1 day');
+
+SELECT is(ca_policy_impact(910001, '7d', 'blocked_users')->'total', '1'::jsonb,
+          'the preview sees one person before the second person signs in');
+
+INSERT INTO ca_signin_log (user_id, matched_policy_id, decision, would_decision, report_only, occurred_at)
+VALUES
+  (85003, 910001, 'allow', 'block', TRUE, now() - interval '7 days'),
+  (85003, 910001, 'allow', 'block', TRUE, now() - interval '7 days'),
+  (85004, 910001, 'allow', 'step_up', TRUE, now()),
+  (85001, 910001, 'allow', 'block', TRUE, now() - interval '7 days 1 microsecond'),
+  (85004, 910002, 'allow', 'block', TRUE, now());
+
 SELECT lives_ok(
-  $$ SELECT ca_policy_promote(910001, 85001) $$,
+  $$ CREATE TEMP TABLE first_promotion AS SELECT ca_policy_promote(910001, 85001) AS receipt $$,
   'ca_policy_promote succeeds (actor excluded, guard passes)');
 
--- 2. State flipped to on.
 SELECT is(
   (SELECT state FROM conditional_access_policies WHERE id = 910001),
   'on',
   'state is now on after promote');
 
--- 3. Return shape carries promoted_from.
 SELECT is(
-  (SELECT ca_policy_promote(910001, 85001)->>'promoted_from'),
+  (SELECT receipt->>'promoted_from' FROM first_promotion),
   'report_only',
   'result carries promoted_from=report_only');
 
--- 4. Return shape carries would_block_users (integer ≥ 0).
-SELECT ok(
-  (SELECT (ca_policy_promote(910001, 85001)->>'would_block_users')::int >= 0),
-  'result carries would_block_users count');
+SELECT is(
+  (SELECT receipt->'would_block_users' FROM first_promotion),
+  '2'::jsonb,
+  'first promotion counts each blocked user once, including the exact seven-day cutoff');
 
--- 5. Audit row written with action=ca_policy_promote.
 SELECT is(
   (SELECT action FROM admin_audit_log
-   WHERE target_type='conditional_access_policy' AND target_id=910001
-   ORDER BY id DESC LIMIT 1),
+   WHERE target_type='conditional_access_policy' AND target_id=910001),
   'ca_policy_promote',
-  'promote writes ca_policy_promote audit row');
+  'promote writes one ca_policy_promote audit row');
 
--- 6. Audit after_state carries would_block_snapshot.
-SELECT ok(
-  (SELECT (after_state ? 'would_block_snapshot') FROM admin_audit_log
-   WHERE target_type='conditional_access_policy' AND target_id=910001
-   ORDER BY id DESC LIMIT 1),
-  'audit after_state carries would_block_snapshot');
+SELECT is(
+  (SELECT after_state->'would_block_snapshot' FROM admin_audit_log
+   WHERE target_type='conditional_access_policy' AND target_id=910001 AND user_id=85001),
+  '4'::jsonb,
+  'audit snapshot counts blocked events in this policy and window');
 
--- 7. F2 notify fired.
-SELECT ok(
-  EXISTS (SELECT 1 FROM _test_notify_log WHERE channel = 'conditional_access'),
-  'promote fires ca_notify_policy_change → conditional_access channel');
+SELECT is(notify_count('conditional_access'), 1, 'promotion notifies exactly once');
+SELECT is(last_notify_payload('conditional_access')::jsonb->>'reason', 'ca_policy_promote',
+          'the notification identifies the promotion');
 
--- 8. Promote on already-on policy is a no-op (does not error).
 SELECT lives_ok(
-  $$ SELECT ca_policy_promote(910001, 85001) $$,
+  $$ CREATE TEMP TABLE retry_promotion AS SELECT ca_policy_promote(910001, 85001) AS receipt $$,
   'promote on already-on policy is a no-op');
 
--- 9. on+global+block with NO reachable admin → BZ080 (lockout guard).
--- Insert a second policy: global block, no exclusions, not the actor (actor is excluded above,
--- but we need a policy where NO admin is in exclude_users).
-INSERT INTO conditional_access_policies
-    (id, priority, name, state, scope_type, conditions, actions, exclude_users)
-  VALUES (910002, 400, 'pp-lockout', 'report_only', 'global',
-          '{}', '{"operator":"all","grants":[{"action":"block"}]}',
-          '[]'::jsonb);
+SELECT is(
+  (SELECT receipt FROM retry_promotion),
+  '{"id":910001,"state":"on","promoted_from":"report_only","would_block_users":0}'::jsonb,
+  'retry returns the already-on receipt with zero new impact');
+
+SELECT is(
+  (SELECT count(*) FROM admin_audit_log
+   WHERE target_type='conditional_access_policy' AND target_id=910001),
+  1::bigint, 'retry writes no second audit row');
+SELECT is(notify_count('conditional_access'), 1, 'retry sends no second notification');
 
 SELECT throws_ok(
   $$ SELECT ca_policy_promote(910002, 85001) $$,
   'BZ080', NULL,
   'global-block promote with no reachable admin raises BZ080');
+SELECT throws_ok(
+  $$ SELECT ca_policy_promote(910003, 85001) $$,
+  'BZ081', NULL, 'off policy cannot report a successful promotion');
+SELECT throws_ok(
+  $$ SELECT ca_policy_promote(910004, 85001) $$,
+  'BZ081', NULL, 'missing policy cannot be promoted');
+
+SELECT is(
+  (SELECT array_agg(state ORDER BY id) FROM conditional_access_policies
+   WHERE id IN (910001, 910002, 910003, 910004)),
+  ARRAY['on','report_only','off'], 'retry and failed promotions leave policy states intact');
+SELECT is(
+  (SELECT count(*) FROM admin_audit_log
+   WHERE target_type='conditional_access_policy' AND target_id IN (910002, 910003, 910004)),
+  0::bigint, 'failed promotions write no audit rows');
+SELECT is(notify_count('conditional_access'), 1, 'failed promotions send no notifications');
+
+RESET ROLE;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT state FROM ca_runtime_policies WHERE id=910001), 'on',
+  'the app sees the published policy through the same projection');
+RESET ROLE;
+
+INSERT INTO domains(id,name,is_local) VALUES(98101,'pp-other.test',true);
+INSERT INTO users(id,username,domain_id,email,display_name,enabled)
+VALUES (85005,'pp_foreign',98101,'foreign@pp-other.test','Foreign',true);
+INSERT INTO admin_role_assignments(user_id,role_group_id) VALUES(85005,93001);
+INSERT INTO user_group_members(user_id,group_id) VALUES(85005,53005);
+UPDATE system_config SET value='[]' WHERE key='ca_break_glass_user_ids';
+INSERT INTO conditional_access_policies
+  (id,priority,name,state,scope_type,actions,exclude_users,exclude_groups)
+VALUES
+  (910008, 600, 'pp-direct', 'report_only', 'global', '{"action":"block"}', '[85005]', '[]'),
+  (910009, 700, 'pp-group', 'report_only', 'global',
+   '{"operator":"all","grants":[{"type":"step_up"}]}', '[]', '[53005]'),
+  (910010, 800, 'pp-break-glass', 'report_only', 'global', '{"action":"block"}', '[]', '[]');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is(ca_policy_promote(910008,85001)->>'state', 'on',
+  'worker can promote a global block excluding only a permanent admin in another domain');
+SELECT is(ca_policy_promote(910009,85001)->>'state', 'on',
+  'worker can promote nested step-up with only the foreign admin user group excluded');
+SELECT throws_ok($$ SELECT ca_policy_promote(910010,85001) $$,
+  'BZ080', NULL, 'a foreign admin without an exclusion cannot prevent lockout');
+UPDATE system_config SET value='[85005]' WHERE key='ca_break_glass_user_ids';
+SELECT is(ca_policy_promote(910010,85001)->>'state', 'on',
+  'the same policy succeeds with only the foreign break-glass admin');
+SET CONSTRAINTS ALL IMMEDIATE;
+RESET ROLE;
 
 SELECT finish();
 ROLLBACK;

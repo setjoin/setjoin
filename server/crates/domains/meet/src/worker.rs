@@ -1,6 +1,5 @@
-//! `meet-reconcile` (#410): the Meet reconcile sweep, mirroring frozen Go's
-//! `meet.Worker` (`mailserver/internal/meet/worker*.go`) leg for leg on the
-//! worker credential. Every tick runs, in Go's order:
+//! `meet-reconcile` (#410) runs the Meet sweep on the worker credential.
+//! Each tick follows the original worker order:
 //!
 //! 1. the unconditional drain legs (never gated on a feature flag): recording
 //!    reconcile (DB-only legs, then the ListEgress legs when Egress is
@@ -12,20 +11,20 @@
 //!    `DeleteRoom` retries, breakout presence healing, the lost-webhook GC and
 //!    the captions healer.
 //!
-//! Writes are the same single statements or reducer calls Go issues; the one
-//! multi-statement transaction (recording ingest) is Go's own. The semantic
+//! Stale meetings and crashed caption sessions require conditional reducers.
+//! Observe candidates before polling their respective services. The semantic
 //! export composer is nil in production Go, so a claimed export always
 //! completes failed with Go's fixed reason. The grace map of breakout absences
 //! is process-local. The host supplies typed worker and object storage operations.
 
-use crate::livekit::LiveKit;
+use crate::livekit::{LiveKit, LiveKitError};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const NAME: &str = "meet-reconcile";
@@ -38,10 +37,11 @@ pub const STALE_WINDOW_SECS: i64 = 600;
 const CAPTIONS_GRACE: f64 = 60.0;
 pub const BATCH: i64 = 16;
 const CHUNK: u64 = 4 * 1024 * 1024;
+const RECORDING_BYTES: std::ops::RangeInclusive<u64> = 1..=i64::MAX as u64;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ReconcileRecording {
     pub id: i64,
     pub state: String,
@@ -87,11 +87,19 @@ pub struct OpenBreakout {
     pub main_room_name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BreakoutAssignment {
     pub meeting_id: i64,
     pub identity: String,
     pub breakout_id: Option<i64>,
+    /// Opaque participant tuple version for the two-observation absence check.
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MainRoomParticipant {
+    pub room_name: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +112,8 @@ pub struct StaleLiveMeeting {
 pub struct CaptionsMeeting {
     pub id: i64,
     pub room_name: String,
+    /// Exact stored JSON string. Only the preliminary grace check uses epoch seconds.
+    pub observed_since: Option<String>,
     pub since: Option<f64>,
 }
 
@@ -248,23 +258,34 @@ pub trait MeetWorkerStore: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<BreakoutAssignment>, String>>;
     fn mark_participant_left<'a>(
         &'a self,
-        meeting_id: i64,
-        identity: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
-    fn meeting_room_name(&self, meeting_id: i64) -> BoxFuture<'_, Result<Option<String>, String>>;
+        observed: &'a BreakoutAssignment,
+    ) -> BoxFuture<'a, Result<bool, String>>;
+    fn main_room_participant<'a>(
+        &'a self,
+        observed: &'a BreakoutAssignment,
+    ) -> BoxFuture<'a, Result<Option<MainRoomParticipant>, String>>;
     fn list_stale_live_meetings(
         &self,
         stale_window_secs: i32,
     ) -> BoxFuture<'_, Result<Vec<StaleLiveMeeting>, String>>;
-    fn emit_room_finished<'a>(&'a self, room: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    /// In one reducer, serialize with joins and recheck the meeting ID, room,
+    /// live state, absence of active participants or leases and inactivity since the
+    /// latest creation, join or departure. Return false without terminal
+    /// effects if any check fails. A synthetic webhook cannot provide this.
+    fn finish_meeting_if_stale<'a>(
+        &'a self,
+        observed: &'a StaleLiveMeeting,
+        stale_window_secs: i32,
+    ) -> BoxFuture<'a, Result<bool, String>>;
     fn list_meetings_with_captions_on(&self)
         -> BoxFuture<'_, Result<Vec<CaptionsMeeting>, String>>;
-    fn clear_captions_flag(&self, meeting_id: i64) -> BoxFuture<'_, Result<(), String>>;
-    fn notify_captions_off<'a>(
+    /// One reducer must match the meeting, captionsOn and observed captionsSince
+    /// (including NULL), then clear and notify in the same transaction. A
+    /// mismatch returns false without changing the flag or emitting a push.
+    fn clear_captions_if_unchanged<'a>(
         &'a self,
-        meeting_id: i64,
-        bot_identity: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
+        observed: &'a CaptionsMeeting,
+    ) -> BoxFuture<'a, Result<bool, String>>;
     fn list_orphaned_captions_sessions<'a>(
         &'a self,
         rooms: &'a [String],
@@ -275,7 +296,9 @@ pub struct MeetReconcileRunner<DB, S> {
     pub db: DB,
     pub livekit: LiveKit,
     pub store: Option<S>,
-    absent: Mutex<HashMap<String, (i64, String)>>,
+    absent: Mutex<HashMap<String, BreakoutAssignment>>,
+    untimed_egress: Mutex<HashMap<String, Instant>>,
+    empty_staging: Mutex<HashMap<ReconcileRecording, Instant>>,
 }
 
 fn warn(what: &str, error: impl std::fmt::Display) {
@@ -309,7 +332,7 @@ struct BreakoutPresence {
 }
 
 impl BreakoutPresence {
-    fn observe(&mut self, room: &str, participants: Result<Vec<String>, ()>) {
+    fn observe(&mut self, room: &str, participants: Result<Vec<String>, LiveKitError>) {
         match participants {
             Ok(ids) => {
                 for id in ids {
@@ -319,7 +342,7 @@ impl BreakoutPresence {
                         .push(room.to_owned());
                 }
             }
-            Err(()) => {
+            Err(_) => {
                 self.incomplete = true;
                 warn("breakout ListParticipants failed", room);
             }
@@ -343,6 +366,8 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             livekit,
             store,
             absent: Mutex::new(HashMap::new()),
+            untimed_egress: Mutex::new(HashMap::new()),
+            empty_staging: Mutex::new(HashMap::new()),
         }
     }
 
@@ -376,9 +401,19 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         if let Err(e) = self.db.expire_lobby_requests().await {
             warn("lobby expiry failed", e);
         }
+        // A scheduled room can go live during ListRooms. Its absence from
+        // that response says nothing about the newly started meeting.
+        let window = STALE_WINDOW_SECS as i32;
+        let stale = match self.db.list_stale_live_meetings(window).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn("lost-webhook query failed", e);
+                Vec::new()
+            }
+        };
         let live: HashSet<String> = match self.livekit.list_rooms().await {
             Ok(rooms) => rooms.into_iter().collect(),
-            Err(()) => return warn("ListRooms failed", "twirp"),
+            Err(_) => return warn("ListRooms failed", "twirp"),
         };
         self.retry_delete(
             &live,
@@ -393,7 +428,10 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         )
         .await;
         self.reconcile_breakout_presence().await;
-        self.gc_lost_webhooks(&live).await;
+        finish_missing_meetings(&stale, &live, window, |row, age| {
+            self.db.finish_meeting_if_stale(row, age)
+        })
+        .await;
         self.reconcile_captions().await;
     }
 
@@ -431,7 +469,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             .list_stale_requested_recordings(REQUESTED_GRACE as i32)
             .await
         {
-            Err(e) => return warn("stale-requested query failed", e),
+            Err(e) => warn("stale-requested query failed", e),
             Ok(ids) => {
                 for id in ids {
                     if let Err(e) = self
@@ -453,10 +491,18 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 
     async fn reconcile_egress(&self) {
+        // Only consecutive, confirmed empty observations carry grace forward.
+        let previous_empty =
+            std::mem::take(&mut *self.empty_staging.lock().unwrap_or_else(|e| e.into_inner()));
         let live = match self.livekit.list_egress().await {
             Ok(l) => l,
-            Err(()) => return warn("ListEgress failed", "twirp"),
+            Err(_) => return warn("ListEgress failed", "twirp"),
         };
+        // Time spent processing other recordings cannot age this snapshot.
+        let observed = Instant::now();
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
         let active: HashSet<&str> = live.iter().filter(|e| e.1).map(|e| e.0.as_str()).collect();
         let rows = match self
             .db
@@ -467,6 +513,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             Err(e) => return warn("reconcile query failed", e),
         };
         let mut known = HashSet::new();
+        let mut empty = HashMap::new();
         for row in &rows {
             known.insert(row.egress_id.clone());
             if row.state == "stopping" && active.contains(row.egress_id.as_str()) {
@@ -488,6 +535,18 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                     }
                 };
                 let info = match size {
+                    Some(0) => {
+                        let Some(failure) =
+                            empty_staging_failure(row, &previous_empty, &mut empty, observed)
+                        else {
+                            continue;
+                        };
+                        failure
+                    }
+                    Some(n) if !RECORDING_BYTES.contains(&n) => {
+                        warn("invalid staging recording size", row.id);
+                        continue;
+                    }
                     Some(n) => format!(
                         r#"{{"status":"EGRESS_COMPLETE","fileResults":[{{"size":"{n}"}}]}}"#
                     ),
@@ -505,16 +564,18 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                 }
             }
         }
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as i64);
-        for (id, is_active, started) in &live {
-            if !is_active || known.contains(id) {
-                continue;
-            }
-            if *started != 0 && now_ns - started < REQUESTED_GRACE * 1_000_000_000 {
-                continue;
-            }
+        *self.empty_staging.lock().unwrap_or_else(|e| e.into_inner()) = empty;
+        let orphans = overdue_egress(
+            &live,
+            &known,
+            &mut self
+                .untimed_egress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            observed,
+            now_ns,
+        );
+        for id in orphans {
             if self.livekit.stop_egress(id).await.is_err() {
                 warn("belt StopEgress failed", id);
             }
@@ -567,11 +628,14 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         started_micros: i64,
     ) -> Result<(), String> {
         let store = self.store.as_ref().ok_or("no object store")?;
-        let space = self.db.ensure_meeting_space(meeting).await?;
         let size = store
             .stat_size(key)
             .await?
             .ok_or_else(|| "The specified key does not exist.".to_owned())?;
+        if !RECORDING_BYTES.contains(&size) {
+            return Err("invalid staging recording size".into());
+        }
+        let space = self.db.ensure_meeting_space(meeting).await?;
         let mut whole = Sha256::new();
         let mut manifest: Vec<(String, u64)> = Vec::new();
         let mut total = 0u64;
@@ -599,15 +663,11 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             total += block.len() as u64;
             manifest.push((sha, block.len() as u64));
         }
-        let manifest_json = if manifest.is_empty() {
-            "null".to_owned()
-        } else {
-            let items: Vec<String> = manifest
-                .iter()
-                .map(|(s, n)| format!(r#"{{"sha256":"{s}","size":{n}}}"#))
-                .collect();
-            format!("[{}]", items.join(","))
-        };
+        let items: Vec<String> = manifest
+            .iter()
+            .map(|(s, n)| format!(r#"{{"sha256":"{s}","size":{n}}}"#))
+            .collect();
+        let manifest_json = format!("[{}]", items.join(","));
         let started = jiff::Timestamp::from_microsecond(started_micros)
             .map_err(|_| "bad start time")?
             .to_zoned(jiff::tz::TimeZone::system());
@@ -763,13 +823,13 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         };
         let mut main_room: HashMap<i64, String> = HashMap::new();
         let mut kids: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut room_by_id: HashMap<i64, String> = HashMap::new();
+        let mut room_by_id = HashMap::new();
         for r in &children {
             main_room.insert(r.meeting_id, r.main_room_name.clone());
             kids.entry(r.meeting_id)
                 .or_default()
                 .push(r.room_name.clone());
-            room_by_id.insert(r.id, r.room_name.clone());
+            room_by_id.insert((r.meeting_id, r.id), r.room_name.clone());
         }
         let mut presence = HashMap::new();
         let mut meetings: Vec<_> = main_room.iter().collect();
@@ -783,10 +843,11 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             }
             presence.insert(*meeting, p);
         }
-        for a in assignments {
+        let mut removals = Vec::new();
+        for a in &assignments {
             let assigned = match a.breakout_id {
                 None => main_room.get(&a.meeting_id),
-                Some(b) => room_by_id.get(&b),
+                Some(b) => room_by_id.get(&(a.meeting_id, b)),
             };
             let Some(assigned) = assigned else { continue };
             let Some(rooms) = presence
@@ -797,8 +858,7 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
             };
             let key = format!("{}/{}", a.meeting_id, a.identity);
             if rooms.is_empty() {
-                self.mark_absent_or_stamp(key, a.meeting_id, a.identity)
-                    .await;
+                self.mark_absent_or_stamp(key, a.clone()).await;
                 continue;
             }
             self.absent
@@ -806,34 +866,43 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
             for room in rooms {
-                if room != assigned
-                    && self
-                        .livekit
-                        .remove_participant(room, &a.identity)
-                        .await
-                        .is_err()
-                {
-                    warn("breakout presence-heal RemoveParticipant failed", room);
+                if room != assigned {
+                    removals.push((room, a));
                 }
+            }
+        }
+        if removals.is_empty() {
+            return;
+        }
+        // A move or rejoin during ListParticipants can make a stale room the
+        // current destination. Only evict against an unchanged participant row.
+        let current: HashSet<_> = match self.db.list_active_breakout_assignments().await {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => return warn("breakout assignment recheck failed", e),
+        };
+        for (room, a) in removals {
+            if current.contains(a)
+                && self
+                    .livekit
+                    .remove_participant(room, &a.identity)
+                    .await
+                    .is_err()
+            {
+                warn("breakout presence-heal RemoveParticipant failed", room);
             }
         }
     }
 
-    async fn mark_absent_or_stamp(&self, key: String, meeting: i64, identity: String) {
-        let seen = self
-            .absent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&key);
-        if !seen {
-            self.absent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, (meeting, identity));
-            return;
+    async fn mark_absent_or_stamp(&self, key: String, observed: BreakoutAssignment) {
+        {
+            let mut absent = self.absent.lock().unwrap_or_else(|e| e.into_inner());
+            if absent.get(&key) != Some(&observed) {
+                absent.insert(key, observed);
+                return;
+            }
         }
-        match self.db.mark_participant_left(meeting, &identity).await {
-            Ok(()) => {
+        match self.db.mark_participant_left(&observed).await {
+            Ok(_) => {
                 self.absent
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -844,16 +913,16 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 
     async fn sweep_stale_absent(&self, candidates: &HashSet<i64>) {
-        let stale: Vec<(String, (i64, String))> = self
+        let stale: Vec<_> = self
             .absent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(_, (meeting, _))| !candidates.contains(meeting))
+            .filter(|(_, a)| !candidates.contains(&a.meeting_id))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        for (key, (meeting, identity)) in stale {
-            let main = match self.db.meeting_room_name(meeting).await {
+        for (key, mut observed) in stale {
+            let main = match self.db.main_room_participant(&observed).await {
                 Ok(Some(r)) => r,
                 Ok(None) => {
                     self.absent
@@ -870,18 +939,29 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
                     continue;
                 }
             };
-            let present = match self.livekit.list_participants(&main).await {
+            let present = match self.livekit.list_participants(&main.room_name).await {
                 Ok(p) => p,
-                Err(()) => {
+                Err(_) => {
                     warn(
                         "absent-sweep ListParticipants failed, retaining entry for retry",
-                        &main,
+                        &main.room_name,
                     );
                     continue;
                 }
             };
-            if !present.contains(&identity) {
-                if let Err(e) = self.db.mark_participant_left(meeting, &identity).await {
+            if !present.contains(&observed.identity) {
+                // Closing a breakout also rewrites its assignments. Start
+                // the two-observation check again on the new main-room row.
+                if main.version != observed.version {
+                    observed.version = main.version;
+                    observed.breakout_id = None;
+                    self.absent
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, observed);
+                    continue;
+                }
+                if let Err(e) = self.db.mark_participant_left(&observed).await {
                     warn(
                         "absent-sweep left_at stamp failed, retaining entry for retry",
                         e,
@@ -896,57 +976,25 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
         }
     }
 
-    async fn gc_lost_webhooks(&self, live: &HashSet<String>) {
-        let rows = match self
-            .db
-            .list_stale_live_meetings(STALE_WINDOW_SECS as i32)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("lost-webhook query failed", e),
-        };
-        for row in rows {
-            if live.contains(&row.room_name) {
-                continue;
-            }
-            if let Err(e) = self.db.emit_room_finished(&row.room_name).await {
-                warn("room_finished ingest failed", e);
-            }
-        }
-    }
-
     async fn reconcile_captions(&self) {
-        let sessions = if self.livekit.captions_configured() {
-            match self.livekit.captions_status().await {
-                Ok(s) => s,
-                Err(()) => return warn("captions Status failed", "asrbot"),
-            }
-        } else {
-            Vec::new()
-        };
-        let live: HashSet<&String> = sessions.iter().collect();
+        if !self.livekit.captions_configured() {
+            return;
+        }
+        // Observe the generation before polling ASR. A restart during or after
+        // that poll must never be mistaken for the session we saw missing.
         let rows = match self.db.list_meetings_with_captions_on().await {
             Ok(r) => r,
             Err(e) => return warn("captions crashed-session query failed", e),
         };
         let now = now_secs();
-        let mut stale = Vec::new();
-        for row in &rows {
-            if !live.contains(&row.room_name) && row.since.is_none_or(|s| now - s > CAPTIONS_GRACE)
-            {
-                stale.push(row.id);
-            }
-        }
-        for id in stale {
-            if let Err(e) = self.db.clear_captions_flag(id).await {
-                warn("captions crashed-session flag-off failed", e);
-                continue;
-            }
-            let bot = format!("cc:{id}");
-            if let Err(e) = self.db.notify_captions_off(id, &bot).await {
-                warn("captions crashed-session push failed", e);
-            }
-        }
+        let sessions = match self.livekit.captions_status().await {
+            Ok(s) => s,
+            Err(_) => return warn("captions Status failed", "asrbot"),
+        };
+        clear_missing_captions(&rows, &sessions, now, |row| {
+            self.db.clear_captions_if_unchanged(row)
+        })
+        .await;
         if sessions.is_empty() {
             return;
         }
@@ -971,6 +1019,89 @@ impl<DB: MeetWorkerStore, S: MeetObjectStore> MeetReconcileRunner<DB, S> {
     }
 }
 
+fn empty_staging_failure(
+    row: &ReconcileRecording,
+    previous: &HashMap<ReconcileRecording, Instant>,
+    empty: &mut HashMap<ReconcileRecording, Instant>,
+    observed: Instant,
+) -> Option<String> {
+    // Start at the first empty HEAD, but require a fresh ListEgress after grace.
+    let first = previous.get(row).copied();
+    empty.insert(row.clone(), first.unwrap_or_else(Instant::now));
+    if observed.duration_since(first?) < Duration::from_secs(REQUESTED_GRACE as u64) {
+        return None;
+    }
+    Some(
+        r#"{"status":"EGRESS_FAILED","error":"staging object remained empty after egress ended"}"#
+            .to_owned(),
+    )
+}
+
+fn overdue_egress<'a>(
+    live: &'a [(String, bool, i64)],
+    known: &HashSet<String>,
+    untimed: &mut HashMap<String, Instant>,
+    now: Instant,
+    now_ns: i64,
+) -> Vec<&'a str> {
+    // ListEgress falls back to updatedAt when startedAt is absent. Updates
+    // must not extend the binding grace beyond first sight of an unbound job.
+    let mut pending = HashMap::new();
+    let mut overdue = Vec::new();
+    for (id, active, started) in live {
+        if !active || known.contains(id) {
+            continue;
+        }
+        let first = untimed.get(id).copied().unwrap_or(now);
+        pending.insert(id.clone(), first);
+        if (*started > 0 && now_ns - started >= REQUESTED_GRACE * 1_000_000_000)
+            || now.duration_since(first) >= Duration::from_secs(REQUESTED_GRACE as u64)
+        {
+            overdue.push(id.as_str());
+        }
+    }
+    *untimed = pending;
+    overdue
+}
+
+async fn finish_missing_meetings<'a>(
+    rows: &'a [StaleLiveMeeting],
+    live: &HashSet<String>,
+    window: i32,
+    mut finish: impl FnMut(&'a StaleLiveMeeting, i32) -> BoxFuture<'a, Result<bool, String>>,
+) {
+    for row in rows {
+        if live.contains(&row.room_name) {
+            continue;
+        }
+        if let Err(e) = finish(row, window).await {
+            warn("conditional stale meeting cleanup failed", e);
+        }
+    }
+}
+
+async fn clear_missing_captions<'a>(
+    rows: &'a [CaptionsMeeting],
+    sessions: &[String],
+    now: f64,
+    mut clear: impl FnMut(&'a CaptionsMeeting) -> BoxFuture<'a, Result<bool, String>>,
+) {
+    let live: HashSet<_> = sessions.iter().collect();
+    for row in rows {
+        let overdue = match (&row.observed_since, row.since) {
+            (None, None) => true,
+            (Some(_), Some(s)) => s.is_finite() && now - s > CAPTIONS_GRACE,
+            _ => false,
+        };
+        if !overdue || live.contains(&row.room_name) {
+            continue;
+        }
+        if let Err(e) = clear(row).await {
+            warn("conditional caption cleanup failed", e);
+        }
+    }
+}
+
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -984,6 +1115,153 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_empty_staging_fails_only_after_grace_for_the_same_recording() {
+        let row = ReconcileRecording {
+            id: 42,
+            state: "stopping".into(),
+            egress_id: "EG_recording".into(),
+            staging_key: Some("meet-egress/42-room.mp4".into()),
+            room_name: "room".into(),
+        };
+        let mut empty = HashMap::new();
+        let previous = HashMap::new();
+        assert!(empty_staging_failure(&row, &previous, &mut empty, Instant::now()).is_none());
+        let deadline = empty[&row] + Duration::from_secs(120);
+        let previous = std::mem::take(&mut empty);
+        let before = deadline - Duration::from_nanos(1);
+        assert!(empty_staging_failure(&row, &previous, &mut empty, before).is_none());
+
+        let previous = std::mem::take(&mut empty);
+        let mut rebound = row.clone();
+        rebound.egress_id = "EG_replacement".into();
+        assert!(empty_staging_failure(&rebound, &previous, &mut empty, deadline).is_none());
+        let failure = empty_staging_failure(&row, &previous, &mut empty, deadline).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&failure).unwrap();
+        assert_eq!(event["status"], "EGRESS_FAILED");
+        assert!(event.get("fileResults").is_none());
+    }
+
+    #[test]
+    fn refreshing_egress_timestamps_cannot_extend_binding_grace() {
+        let first = Instant::now();
+        let grace = Duration::from_secs(REQUESTED_GRACE as u64);
+        let mut pending = HashMap::new();
+        let mut known = HashSet::new();
+        for elapsed in [Duration::ZERO, grace - Duration::from_nanos(1), grace] {
+            let now_ns = 1 + elapsed.as_nanos() as i64;
+            let live = [
+                ("orphan".to_owned(), true, now_ns),
+                ("binding".to_owned(), true, now_ns),
+            ];
+            if elapsed == grace {
+                known.insert("binding".to_owned());
+            }
+            let due = overdue_egress(&live, &known, &mut pending, first + elapsed, now_ns);
+            if elapsed < grace {
+                assert!(due.is_empty());
+            } else {
+                assert_eq!(due, ["orphan"]);
+            }
+        }
+    }
+
+    #[test]
+    fn untimed_egress_gets_binding_grace_and_only_persistent_orphans_are_stopped() {
+        let first = Instant::now();
+        let deadline = first + Duration::from_secs(REQUESTED_GRACE as u64);
+        let mut untimed = HashMap::new();
+        let live = [
+            ("binding".to_owned(), true, 0),
+            ("orphan".to_owned(), true, 0),
+            ("old".to_owned(), true, 1),
+            ("finished".to_owned(), false, 0),
+        ];
+        let now_ns = REQUESTED_GRACE * 1_000_000_000 + 1;
+        let mut known = HashSet::new();
+        assert_eq!(
+            overdue_egress(&live, &known, &mut untimed, first, now_ns),
+            ["old"]
+        );
+        known.insert("binding".into());
+        let before = deadline - Duration::from_nanos(1);
+        assert_eq!(
+            overdue_egress(&live, &known, &mut untimed, before, now_ns),
+            ["old"]
+        );
+        assert_eq!(
+            overdue_egress(&live, &known, &mut untimed, deadline, now_ns),
+            ["orphan", "old"]
+        );
+        assert_eq!(
+            untimed,
+            HashMap::from([("orphan".into(), first), ("old".into(), first)])
+        );
+        assert!(overdue_egress(&[], &known, &mut untimed, deadline, now_ns).is_empty());
+        assert!(untimed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_meetings_keep_the_room_and_window_for_the_final_recheck() {
+        let meeting = |id, room: &str| StaleLiveMeeting {
+            id,
+            room_name: room.into(),
+        };
+        let rows = [
+            meeting(1, "live"),
+            meeting(2, "rejoined"),
+            meeting(3, "unavailable"),
+            meeting(4, "idle"),
+        ];
+        let live = HashSet::from(["live".to_owned()]);
+        let mut calls = Vec::new();
+        finish_missing_meetings(&rows, &live, 600, |row, window| {
+            calls.push((row.id, row.room_name.as_str(), window));
+            Box::pin(async move {
+                match row.id {
+                    2 => Ok(false), // Rejoined since selection.
+                    3 => Err("retry".into()),
+                    _ => Ok(true),
+                }
+            })
+        })
+        .await;
+        assert_eq!(
+            calls,
+            [
+                (2, "rejoined", 600),
+                (3, "unavailable", 600),
+                (4, "idle", 600)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn caption_cleanup_preserves_the_observed_generation_even_on_a_restart() {
+        let caption = |id, room: &str, since: Option<f64>| CaptionsMeeting {
+            id,
+            room_name: room.into(),
+            observed_since: since.map(|s| s.to_string()),
+            since,
+        };
+        let rows = [
+            caption(1, "live", Some(1.0)),
+            caption(2, "starting", Some(40.0)),
+            caption(3, "restarted", Some(12.125)),
+            caption(4, "legacy", None),
+            caption(5, "invalid", Some(f64::NEG_INFINITY)),
+        ];
+        let mut calls = Vec::new();
+        clear_missing_captions(&rows, &["live".into()], 100.0, |row| {
+            calls.push((row.id, row.since));
+            // The restarted session has a different generation at write time.
+            let current = if row.id == 3 { Some(99.0) } else { None };
+            Box::pin(async move { Ok(row.since == current) })
+        })
+        .await;
+        assert_eq!(calls, [(3, Some(12.125)), (4, None)]);
+    }
 
     #[test]
     fn recording_filename_replaces_slashes_and_preserves_valid_titles() {
@@ -1012,7 +1290,14 @@ mod tests {
         for failed in ["main", "child", "sibling"] {
             let mut presence = BreakoutPresence::default();
             for room in ["main", "child", "sibling"] {
-                presence.observe(room, if room == failed { Err(()) } else { Ok(vec![]) });
+                presence.observe(
+                    room,
+                    if room == failed {
+                        Err(LiveKitError)
+                    } else {
+                        Ok(vec![])
+                    },
+                );
             }
             assert!(presence.rooms_for("alex").is_none());
         }
@@ -1028,7 +1313,7 @@ mod tests {
     #[test]
     fn partial_sweep_still_reports_confirmed_presence() {
         let mut presence = BreakoutPresence::default();
-        presence.observe("main", Err(()));
+        presence.observe("main", Err(LiveKitError));
         presence.observe("child", Ok(vec!["alex".into()]));
         assert_eq!(
             presence.rooms_for("alex"),

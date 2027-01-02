@@ -348,10 +348,10 @@ impl Check<'_> {
             Answer::Hosts(hosts) if !hosts.is_empty() => hosts,
             _ => return Err(InvalidRecord),
         };
-        if hosts.len() > 10 {
+        if kind == DnsTerm::Mx && hosts.len() > 10 {
             return Err(EvalError::AddressLimit.into());
         }
-        for host in hosts {
+        for host in hosts.iter().take(10) {
             let host = canonical(host, "")?;
             self.eval.begin_address(&host)?;
             let answer = self.response(lookup(Query::Address {

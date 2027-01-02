@@ -8,10 +8,7 @@ impl Drop for Listener {
     }
 }
 fn relevant(key: &str) -> bool {
-    if matches!(key, "auth_methods" | "saml_sp") {
-        return true;
-    }
-    false
+    matches!(key, "auth_methods" | "saml_sp")
 }
 impl Registry {
     async fn reconcile(&self, epoch: u64) -> Result<(), String> {

@@ -9,6 +9,7 @@
 	// EVERY other empty-vs-absent surface in this codebase). Duration is
 	// computed CLIENT-side from the existing webhook-fed joined_at/left_at —
 	// zero new schema (spec §9).
+	import { SvelteDate } from 'svelte/reactivity';
 	import type { AttendanceRow } from '$lib/meet/api';
 	import { Badge, Button } from '$lib/components/ui';
 	import { formatDateTime, t } from '$lib/i18n';
@@ -18,9 +19,9 @@
 	// B2 retro F9: localized instead of a hardcoded "Xh Ym" — de/zh get their
 	// own unit words via the existing `t()` param-substitution path.
 	function durationLabel(row: AttendanceRow): string {
-		if (!row.joinedAt) return '—';
-		const start = new Date(row.joinedAt).getTime();
-		const end = row.leftAt ? new Date(row.leftAt).getTime() : Date.now();
+		if (!row.joinedAt || !row.leftAt) return '—';
+		const start = new SvelteDate(row.joinedAt).getTime();
+		const end = new SvelteDate(row.leftAt).getTime();
 		const ms = end - start;
 		if (!(ms > 0)) return '—';
 		const totalMinutes = Math.round(ms / 60000);
@@ -32,7 +33,8 @@
 	}
 
 	function csvField(value: string): string {
-		return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+		const text = /^\s*[=+@-]/.test(value) ? "'" + value : value;
+		return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 	}
 
 	function exportCsv(): void {

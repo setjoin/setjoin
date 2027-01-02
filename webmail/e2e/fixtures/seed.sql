@@ -114,7 +114,17 @@ SELECT
   TRUE
 FROM users u
 CROSS JOIN domains d
-WHERE d.name = 'test.local' AND u.email LIKE '%@test.local';
+WHERE d.name = 'test.local' AND u.email LIKE '%@test.local'
+  AND u.email NOT LIKE 'e2e-w_@test.local';
+
+-- A fresh stack can allocate identical user and mailbox IDs. Keep the
+-- parallel workers distinct so owner and mailbox checks catch swapped IDs.
+SELECT setval('mailboxes_id_seq', GREATEST(nextval('mailboxes_id_seq'), max(id)))
+FROM users WHERE email LIKE 'e2e-w_@test.local';
+
+INSERT INTO mailboxes (user_id, domain_id, email, display_name, type, is_primary)
+SELECT id, domain_id, email, display_name, 'personal', TRUE
+FROM users WHERE email LIKE 'e2e-w_@test.local';
 
 -- Moderated mail uses an isolated static group and a hidden recipient.
 -- Neither has a login or shares a mailbox with a behavioral or visual spec.

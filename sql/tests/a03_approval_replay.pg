@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(9);
+SELECT plan(28);
 \ir _a03_shared.sql
 
 UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
@@ -8,10 +8,23 @@ VALUES('mail.external_send','A03 approval',1,'{"external":true,"recipient_domain
   true,jsonb_build_object('kind','named','user_id',:reviewer));
 SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))
   #>>'{created,x,heldForApproval}','true','external message held');
-SELECT id AS req FROM approval_requests WHERE requester_user_id=:actor AND status='pending' \gset
+SELECT id AS req, floor(extract(epoch FROM expires_at))::bigint AS signed_exp
+  FROM approval_requests WHERE requester_user_id=:actor AND status='pending' \gset
 SELECT mail_delegation_admin_revoke(:reviewer,:s,:actor,'remove permission');
 SELECT mail_delegation_admin_grant(:reviewer,:s,:'personal','send_as','new grant');
+SAVEPOINT signed_revoked_send;
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','reviewed',:signed_exp),'apply_failed',
+  'a signed approval cannot restore the revoked grant');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id=:req AND user_id=:reviewer),
+  ARRAY['approval_approved','approval_apply_failed'], 'signed approval records one failed application and no release');
+ROLLBACK TO signed_revoked_send;
 SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','reviewed'),'apply_failed','decision survives revoked replay');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''approve'',NULL)',:req,:reviewer),
+  'BZ108',NULL,'failed application does not reopen a request');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id=:req AND user_id=:reviewer),
+  ARRAY['approval_approved','approval_apply_failed'], 'member approval records one failed application despite replay');
 SELECT is((SELECT status FROM approval_requests WHERE id=:req),'apply_failed','failure stored');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r),0::bigint,'no local release');
 SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:s),0::bigint,'no external release');
@@ -20,6 +33,9 @@ SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('denial',:'item'::
 SELECT id AS denied_req,payload->>'p_source_message_id' AS denied_stage FROM approval_requests
  WHERE requester_user_id=:actor AND status='pending' \gset
 SELECT is(mail_external_approval_decide(:denied_req,:reviewer,'deny','test'),'denied','inline denial completes');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id=:denied_req AND user_id=:reviewer),
+  ARRAY['approval_denied'], 'member external send denial records only the denial');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s AND id=:denied_stage),0::bigint,
   'denial retires the exact inline stage');
 
@@ -29,8 +45,74 @@ UPDATE approval_requests SET expires_at=now()-interval '1 second'
  RETURNING id AS expired_req,payload->>'p_source_message_id' AS expired_stage \gset
 SELECT approval_expire_due();
 SELECT is((SELECT status FROM approval_requests WHERE id=:expired_req),'expired','inline hold expired');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id=:expired_req AND user_id IS NULL),
+  ARRAY['approval_expired'], 'the worker records one expiry without a reviewer');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s AND id=:expired_stage),0::bigint,
   'expiry retires the exact inline stage');
+
+-- RFC 8621 §7 fixes the selector at creation. An approval may outlive
+-- the directory row without granting any new sending authority.
+INSERT INTO aliases(mailbox_id,domain_id,email)
+VALUES (:d,:domain,'held-alias@mk.test') RETURNING id AS original_alias \gset
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,to_addrs,cc_addrs,bcc_addrs,
+                     subject,thread_id,raw_ref,size_bytes,is_draft,submission_handed_off)
+VALUES (:d,get_tag_id('Drafts',:d),'<held-original@mk.test>','held-alias@mk.test',
+        '[{"email":"approval@outside.example"}]','[]','[]','Held alias','held-original',
+        'raw-original',12,true,false) RETURNING id AS original_draft \gset
+SELECT jmap_email_submission_set(:d,:actor,jsonb_build_object('h',jsonb_build_object(
+  'emailId',:'original_draft','identityId','a'||:'original_alias','sendAt',now()+interval '2 hours'
+))) AS held_owner \gset
+SELECT is(:'held_owner'::jsonb#>>'{created,h,heldForApproval}','true','future alias submission is held');
+SELECT id AS owner_request, payload AS owner_payload FROM approval_requests
+ WHERE requester_user_id=:actor AND consumer_type='mail.external_send' AND status='pending'
+   AND payload->>'p_source_message_id'=:'original_draft' \gset
+SELECT is(:'owner_payload'::jsonb#>>'{evidence,jmap_identity_id}','a'||:'original_alias',
+  'the held identity is separate from the live sender authority');
+SELECT throws_ok(format($q$UPDATE approval_requests SET payload=payload #- '{evidence,jmap_identity_id}'
+  WHERE requester_user_id=%s AND id=%s$q$,:actor,:owner_request),
+  '42501',NULL,'the held binding is immutable');
+DELETE FROM aliases WHERE id=:original_alias AND mailbox_id=:d;
+INSERT INTO aliases(mailbox_id,domain_id,email)
+VALUES (:d,:domain,'held-alias@mk.test') RETURNING id AS new_alias \gset
+SELECT isnt(:new_alias::bigint,:original_alias::bigint,'address reuse has a distinct Identity/get ID');
+SELECT is(mail_external_approval_decide(:owner_request,:reviewer,'approve','reviewed'),'applied',
+  'the unchanged authorized address still passes live approval replay');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id=:owner_request AND user_id=:reviewer),
+  ARRAY['approval_approved','approval_applied'], 'member external send records one approval and one release');
+SELECT is((SELECT payload->>'jmap_identity_id' FROM scheduled_actions
+  WHERE mailbox_id=:d AND action_kind='send' AND payload->>'message_id'=:'original_draft'),
+  'a'||:'original_alias','replay schedules the original binding');
+SELECT is(jmap_email_submission_get(:d,ARRAY[:original_draft]::bigint[])#>>'{list,0,identityId}',
+  'a'||:'original_alias','get reports the original identity after approval');
+SELECT is(jmap_email_submission_query(:d,jsonb_build_object('identityIds',jsonb_build_array(
+  'a'||:'original_alias')))->'ids',jsonb_build_array(:'original_draft'),
+  'query matches the original alias only');
+SELECT is(jmap_email_submission_query(:d,jsonb_build_object('identityIds',jsonb_build_array(
+  'a'||:'new_alias')))->>'total','0','the replacement cannot claim an approved action');
+
+-- Removing the replacement without another live sender must still deny release.
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,to_addrs,cc_addrs,bcc_addrs,
+                     subject,thread_id,raw_ref,size_bytes,is_draft,submission_handed_off)
+VALUES (:d,get_tag_id('Drafts',:d),'<held-retired@mk.test>','held-alias@mk.test',
+        '[{"email":"approval@outside.example"}]','[]','[]','Retired alias','held-retired',
+        'raw-retired',11,true,false) RETURNING id AS retired_draft \gset
+SELECT is(jmap_email_submission_set(:d,:actor,jsonb_build_object('retire',jsonb_build_object(
+  'emailId',:'retired_draft','sendAt',now()+interval '3 hours')) )#>>'{created,retire,heldForApproval}',
+  'true','an omitted identity is bound before the hold');
+SELECT id AS retired_request FROM approval_requests
+ WHERE requester_user_id=:actor AND consumer_type='mail.external_send' AND status='pending'
+   AND payload->>'p_source_message_id'=:'retired_draft'
+   AND payload#>>'{evidence,jmap_identity_id}'='a'||:'new_alias' \gset
+DELETE FROM aliases WHERE id=:new_alias AND mailbox_id=:d;
+SELECT is(mail_external_approval_decide(:retired_request,:reviewer,'approve','reviewed'),'apply_failed',
+  'a stored identity never authorizes a retired sender');
+SELECT ok(NOT EXISTS (SELECT FROM scheduled_actions WHERE mailbox_id=:d AND action_kind='send'
+    AND payload->>'message_id'=:'retired_draft')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND message_id='<held-retired@mk.test>')
+  AND NOT EXISTS (SELECT FROM outbound_queue WHERE mailbox_id=:d AND message_id='<held-retired@mk.test>'),
+  'denied replay leaves no pending action or handoff');
 
 SELECT * FROM finish();
 ROLLBACK;

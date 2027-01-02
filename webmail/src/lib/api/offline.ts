@@ -32,7 +32,7 @@ async function offlineResponse<T>(request: Promise<OfflineResult<T>>, message: s
 
 async function offlineData<T>(request: Promise<OfflineResult<T>>, message: string): Promise<T> {
 	const { data, response } = await offlineResponse(request, message);
-	if (data === undefined) throw problemFromPayload(null, response, message);
+	if (response.status !== 200 || data == null) throw problemFromPayload(null, response, message);
 	return data;
 }
 
@@ -47,8 +47,8 @@ export function getMailboxQuota(): Promise<{ usedBytes: number; quotaBytes: numb
 async function getViewPreferences() {
 	const message = 'Failed to load view preferences';
 	const { data, response } = await offlineResponse(offlineEdge.GET('/api/settings/view'), message);
-	// PUT replaces the entire document, so only merge a JSON object.
-	if (!data || typeof data !== 'object' || Array.isArray(data)) {
+	// PUT replaces the entire document, so never merge a partial response.
+	if (response.status !== 200 || !data || typeof data !== 'object' || Array.isArray(data)) {
 		throw problemFromPayload(null, response, message);
 	}
 	return data;
@@ -60,10 +60,23 @@ export async function getOfflineWindow(): Promise<OfflineWindow> {
 }
 
 export async function saveOfflineWindow(w: OfflineWindow, current: () => boolean): Promise<void> {
-	const prefs = await getViewPreferences();
-	if (!current()) throw new DOMException('Offline preference request expired', 'AbortError');
-	await offlineResponse(
-		offlineEdge.PUT('/api/settings/view', { body: { ...prefs, offlineWindow: w }, parseAs: 'text' }),
-		'Failed to save offline window'
-	);
+	if (!isOfflineWindow(w)) throw new TypeError('Invalid offline window');
+	function requireCurrent() {
+		if (current() !== true) throw new DOMException('Offline preference request expired', 'AbortError');
+	}
+	requireCurrent();
+	try {
+		const prefs = await getViewPreferences();
+		requireCurrent();
+		const message = 'Failed to save offline window';
+		const { response } = await offlineResponse(
+			offlineEdge.PUT('/api/settings/view', { body: { ...prefs, offlineWindow: w }, parseAs: 'text' }),
+			message
+		);
+		if (![200, 201, 204].includes(response.status)) throw problemFromPayload(null, response, message);
+	} catch (err) {
+		requireCurrent();
+		throw err;
+	}
+	requireCurrent();
 }

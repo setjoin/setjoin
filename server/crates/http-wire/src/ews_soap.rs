@@ -109,6 +109,7 @@ pub fn validate_response(body: &[u8], operation: Operation) -> Result<(), SoapEr
 pub(crate) struct Envelope<'a> {
     pub local: &'a str,
     pub identity_override: bool,
+    pub unsupported_mandatory_header: bool,
     has_response_code: bool,
 }
 
@@ -147,27 +148,109 @@ fn space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
-fn valid_references(value: &str) -> bool {
-    value.split('&').skip(1).all(|part| {
-        let Some((reference, _)) = part.split_once(';') else {
+// Actors are literal identifiers. Validate the original spelling within the
+// envelope budget, without repairing a URL or resolving a host.
+fn valid_oof_actor(actor: &str) -> bool {
+    let Some((scheme, rest)) = actor.split_once(':') else {
+        return false;
+    };
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        || rest.is_empty()
+    {
+        return false;
+    }
+    let path_query = if let Some(hierarchical) = rest.strip_prefix("//") {
+        let end = hierarchical.find(['/', '?']).unwrap_or(hierarchical.len());
+        let (authority, tail) = hierarchical.split_at(end);
+        if !valid_actor_authority(authority) {
+            return false;
+        }
+        tail
+    } else {
+        if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || rest.starts_with('?')
+        {
+            return false;
+        }
+        rest
+    };
+    let mut bytes = path_query.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            let (Some(hi), Some(lo)) = (bytes.next().and_then(digit), bytes.next().and_then(digit))
+            else {
+                return false;
+            };
+            let escaped = (hi * 16 + lo) as u8;
+            if escaped.is_ascii_control() || escaped == b'\\' {
+                return false;
+            }
+        } else if !b.is_ascii_alphanumeric() && !b"-._~!$'()*+,;=:@/?".contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_actor_authority(authority: &str) -> bool {
+    let suffix = if let Some(literal) = authority.strip_prefix('[') {
+        let Some((address, suffix)) = literal.split_once(']') else {
             return false;
         };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        suffix
+    } else {
+        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~!$'()*+,;=".contains(&b))
+        {
+            return false;
+        }
+        suffix
+    };
+    suffix.is_empty()
+        || suffix.strip_prefix(':').is_some_and(|port| {
+            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n != 0)
+        })
+}
+
+// Validate every reference and report whether the decoded text is nonblank.
+fn nonblank_text(value: &str) -> Result<bool, SoapError> {
+    let mut parts = value.split('&');
+    let mut nonblank = parts.next().is_some_and(|s| !s.trim().is_empty());
+    for part in parts {
+        let (reference, tail) = part.split_once(';').ok_or(SoapError::InvalidXml)?;
         if matches!(reference, "amp" | "lt" | "gt" | "quot" | "apos") {
-            return true;
+            nonblank = true;
+            continue;
         }
         let (digits, radix) = if let Some(hex) = reference.strip_prefix("#x") {
             (hex, 16)
         } else if let Some(decimal) = reference.strip_prefix('#') {
             (decimal, 10)
         } else {
-            return false;
+            return Err(SoapError::InvalidXml);
         };
-        !digits.starts_with('+')
-            && u32::from_str_radix(digits, radix)
-                .ok()
-                .and_then(char::from_u32)
-                .is_some_and(xml_char)
-    })
+        if digits.starts_with('+') {
+            return Err(SoapError::InvalidXml);
+        }
+        let ch = u32::from_str_radix(digits, radix)
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|&c| xml_char(c))
+            .ok_or(SoapError::InvalidXml)?;
+        nonblank |= !ch.is_whitespace() || !tail.trim().is_empty();
+    }
+    Ok(nonblank)
 }
 
 struct Tag<'a> {
@@ -180,6 +263,8 @@ struct StartTag<'a> {
     local: &'a str,
     empty: bool,
     version: Option<&'a str>,
+    valid_oof_header: bool,
+    unsupported_mandatory: bool,
 }
 
 struct Reader<'a> {
@@ -210,11 +295,14 @@ impl<'a> Reader<'a> {
         let mut body = false;
         let mut request_version = None;
         let mut duplicate_version = false;
+        let mut valid_oof_headers = true;
+        let mut unsupported_mandatory_header = false;
         let mut impersonation = false;
         let mut operation = None;
         let mut has_response_code = false;
         self.whitespace();
         loop {
+            let mut response_code = false;
             if self.consume("</") {
                 let tag = self.stack.pop().ok_or(SoapError::InvalidXml)?;
                 if self.name()? != tag.name {
@@ -229,7 +317,13 @@ impl<'a> Reader<'a> {
                     local,
                     empty,
                     version,
+                    valid_oof_header,
+                    unsupported_mandatory,
                 } = self.start_tag()?;
+                if !body && self.stack.len() == 3 {
+                    valid_oof_headers &= valid_oof_header;
+                    unsupported_mandatory_header |= unsupported_mandatory;
+                }
                 self.identity_override |= identity_selector(local);
                 match (self.stack.len(), ns, local) {
                     (1, SOAP, "Envelope") => {}
@@ -260,10 +354,7 @@ impl<'a> Reader<'a> {
                     }
                     (3, _, _) if body => return Err(SoapError::InvalidEnvelope),
                     (_, MESSAGES, "ResponseCode") if body && !empty => {
-                        has_response_code |=
-                            self.rest.split_once('<').is_some_and(|(code, tail)| {
-                                !code.trim().is_empty() && tail.starts_with('/')
-                            });
+                        response_code = true;
                     }
                     _ => {}
                 }
@@ -277,6 +368,14 @@ impl<'a> Reader<'a> {
                     return Err(SoapError::InvalidXml);
                 }
                 let local = operation.ok_or(SoapError::InvalidEnvelope)?;
+                if (!valid_oof_headers || unsupported_mandatory_header)
+                    && matches!(
+                        Operation::from_element(local),
+                        Ok(Operation::GetUserOofSettings | Operation::SetUserOofSettings)
+                    )
+                {
+                    return Err(SoapError::InvalidEnvelope);
+                }
                 if let Some(schema) = request_version {
                     // Mailbox dispatch rejects identity overrides outright. The
                     // impersonation profile owns duplicate-header errors there.
@@ -289,13 +388,16 @@ impl<'a> Reader<'a> {
                 return Ok(Envelope {
                     local,
                     identity_override: self.identity_override,
+                    unsupported_mandatory_header,
                     has_response_code,
                 });
             }
             let text = self.take_until(|c| c == '<');
-            if text.contains("]]>") || !valid_references(text) {
+            if text.contains("]]>") {
                 return Err(SoapError::InvalidXml);
             }
+            let nonblank = nonblank_text(text)?;
+            has_response_code |= response_code && nonblank && self.rest.starts_with("</");
             if self.stack.len() <= 2 && !text.chars().all(space) {
                 return Err(SoapError::InvalidEnvelope);
             }
@@ -337,7 +439,7 @@ impl<'a> Reader<'a> {
                 if key == "Version" {
                     version = Some(value);
                 }
-                attributes.push(key);
+                attributes.push((key, value));
                 continue;
             };
             if prefix == "xmlns"
@@ -357,7 +459,10 @@ impl<'a> Reader<'a> {
         self.stack.push(tag);
         let (ns, local) = self.expand(name)?;
         let mut seen = BTreeSet::new();
-        for key in attributes {
+        let mut valid_oof_header = true;
+        let mut mandatory = false;
+        let mut targeted = true;
+        for (key, value) in attributes {
             let expanded = if key.contains(':') {
                 self.expand(key)?
             } else {
@@ -370,12 +475,27 @@ impl<'a> Reader<'a> {
             if local == "RequestServerVersion" && expanded.1 == "Version" && key != "Version" {
                 return Err(SoapError::InvalidServerVersion);
             }
+            // SOAP 1.1 controls apply to immediate Header children. A
+            // different namespace must not disguise a required local block.
+            match (expanded, value) {
+                ((SOAP, "mustUnderstand"), "1") => mandatory = true,
+                ((SOAP, "mustUnderstand"), "0") => {}
+                ((SOAP, "actor"), actor) if valid_oof_actor(actor) => {
+                    targeted = actor == "http://schemas.xmlsoap.org/soap/actor/next";
+                }
+                ((_, "actor" | "mustUnderstand"), _) => valid_oof_header = false,
+                _ => {}
+            }
         }
         Ok(StartTag {
             ns,
             local,
             empty,
             version,
+            valid_oof_header,
+            unsupported_mandatory: mandatory
+                && targeted
+                && (ns, local) != (TYPES, "RequestServerVersion"),
         })
     }
 
@@ -429,9 +549,10 @@ impl<'a> Reader<'a> {
             "'"
         };
         let (value, rest) = self.rest.split_once(quote).ok_or(SoapError::InvalidXml)?;
-        if value.contains('<') || !valid_references(value) {
+        if value.contains('<') {
             return Err(SoapError::InvalidXml);
         }
+        nonblank_text(value)?;
         self.rest = rest;
         Ok((key, value))
     }
@@ -495,6 +616,9 @@ pub fn response_envelope(
     if response_code.len().saturating_add(message.len()) > MAX_BODY_BYTES {
         return Err(SoapError::TooLarge);
     }
+    if response_code.trim().is_empty() {
+        return Err(SoapError::InvalidEnvelope);
+    }
     let class = if response_code == "NoError" {
         "Success"
     } else {
@@ -545,6 +669,102 @@ mod tests {
         envelope(&format!(
             "<s:Header xmlns:t='{TYPES}'>{header}</s:Header><s:Body><m:{operation}/></s:Body>"
         ))
+    }
+
+    #[test]
+    fn oof_actor_requires_a_complete_absolute_uri_before_skipping_a_header() {
+        for actor in [
+            "urn:other",
+            "urn:example:relay%2Fone",
+            "https://relay.test",
+            "HTTPS://relay.test:65535/a%20b/%23?x=%2f",
+            "http://192.0.2.5:1/path",
+            "https://[2001:db8::1]:443/a%2Fb",
+            "http://[::ffff:192.0.2.1]?q=%E2%82%AC",
+            "x+y.v-2:relay@domain.test",
+        ] {
+            assert!(valid_oof_actor(actor), "{actor:?}");
+        }
+        for actor in [
+            "",
+            "relative",
+            "/some/path",
+            "//authority",
+            ":path",
+            "0scheme:path",
+            "bad_scheme:value",
+            "urn:",
+            "urn:?x",
+            "http:relay",
+            "HtTpS:/relay",
+            "http://",
+            "http://?query",
+            "https:///path",
+            "https://:443",
+            "https://user@host",
+            "https://a@b@c",
+            "https://host:",
+            "http://host:+80",
+            "http://host:0",
+            "http://host:65536",
+            "https://host:80:443",
+            "https://host:abc",
+            "https://[]",
+            "https://[::",
+            "https://[::1]tail",
+            "https://host]",
+            "https://[::1]:",
+            "https://[::1]:65536",
+            "https://[192.0.2.1]",
+            "https://[2001:db8:::1]/",
+            "http://2001:db8::1/",
+            "http://host%xy",
+            "https://relay.test/a%",
+            "https://relay.test/a%2",
+            "urn:bad%GG",
+            "https://relay.test/x?q=%2g",
+            "urn:bad%00",
+            "urn:bad%0D",
+            "urn:bad%7f",
+            "urn:bad%5c",
+            "urn:bad\\path",
+            "urn:bad#fragment",
+            "https://relay.test/#",
+            "urn:bad value",
+            "urn:bad\tvalue",
+            "urn:bad\u{7f}",
+            "urn:bad\u{a0}",
+            "urn:bad{value}",
+            "urn:bad|value",
+            "urn:bad[value]",
+            "urn:bad&amp;value",
+        ] {
+            assert!(!valid_oof_actor(actor), "{actor:?}");
+        }
+
+        // The actor is bounded by the original XML entity. Even a malformed
+        // final escape after a long valid prefix must prevent dispatch.
+        let xml = with_header(
+            "<t:Remote s:actor='urn:%2F' s:mustUnderstand='1'/>",
+            "GetUserOofSettings",
+        );
+        let exact = xml.replace(
+            "%2F",
+            &format!("{}%2F", "a".repeat(MAX_BODY_BYTES - xml.len())),
+        );
+        assert_eq!(exact.len(), MAX_BODY_BYTES);
+        assert_eq!(
+            classify_request(exact.as_bytes()),
+            Ok(Operation::GetUserOofSettings)
+        );
+        assert_eq!(
+            classify_request(exact.replace("%2F", "%2").as_bytes()),
+            Err(SoapError::InvalidEnvelope)
+        );
+        assert_eq!(
+            classify_request(format!("{exact} ").as_bytes()),
+            Err(SoapError::TooLarge)
+        );
     }
 
     #[test]
@@ -749,6 +969,30 @@ mod tests {
             response_envelope(Operation::DeleteItem, "NoError", None),
             Err(SoapError::UnsupportedOperation)
         );
+    }
+
+    #[test]
+    fn response_codes_require_nonblank_decoded_text() {
+        let op = Operation::GetItem;
+        let xml = response_envelope(op, "NoError", None).unwrap();
+        for blank in ["", " \t\n", "\u{a0}"] {
+            assert_eq!(
+                response_envelope(op, blank, None),
+                Err(SoapError::InvalidEnvelope)
+            );
+        }
+        for blank in ["&#32;", " &#x09;&#10;", "&#xA0;"] {
+            assert_eq!(
+                validate_response(xml.replace("NoError", blank).as_bytes(), op),
+                Err(SoapError::InvalidEnvelope)
+            );
+        }
+        for code in ["&#78;oError", "&#32;NoError", "NoError&#x20;"] {
+            assert_eq!(
+                validate_response(xml.replace("NoError", code).as_bytes(), op),
+                Ok(())
+            );
+        }
     }
 
     #[test]

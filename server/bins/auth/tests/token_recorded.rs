@@ -24,9 +24,8 @@ async fn discovery_uses_the_request_host() {
     assert_eq!(r.into_body().collect().await.unwrap().to_bytes().as_ref(),b"{\"client_version\":\"https://auth.idlogin3.test/api/v1/version\",\"clients_base\":\"https://auth.idlogin3.test/clients\",\"jmap_session\":\"https://auth.idlogin3.test/jmap/session\",\"version\":\"2.5.0\"}\n");
 }
 
-// Frozen authserver installs the same startup + 30s revocation mirror on
-// session and token routes (main.go's bearerAuth/requireAuth registrations).
-// #332's logout-repeat recording also pins this positive-cache window.
+// Both routes must reject the revoked token immediately, even while the
+// startup snapshot is stale, and continue rejecting it after reload.
 #[tokio::test]
 async fn token_and_session_routes_share_the_process_revocation_snapshot() {
     use serde_json::json;
@@ -107,5 +106,5 @@ async fn token_and_session_routes_share_the_process_revocation_snapshot() {
     .await
     .unwrap();
     fixture::remove(&c, &a).await.unwrap();
-    assert_eq!(statuses, [200, 200, 401, 401]);
+    assert_eq!(statuses, [401, 401, 401, 401]);
 }

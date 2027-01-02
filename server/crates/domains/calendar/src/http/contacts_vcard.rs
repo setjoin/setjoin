@@ -11,10 +11,13 @@ pub struct Value {
     pub value: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Address {
+    #[serde(rename = "type")]
     pub kind: String,
+    #[serde(rename = "pobox")]
     pub po_box: String,
+    #[serde(rename = "extaddr")]
     pub ext: String,
     pub street: String,
     pub city: String,
@@ -27,6 +30,7 @@ pub struct Address {
 pub struct VCard {
     pub uid: String,
     pub fn_: String,
+    /// Structured N stays escaped until the family and given names are separated.
     pub n: String,
     pub org: String,
     pub title: String,
@@ -45,18 +49,44 @@ pub struct VCard {
 }
 
 pub fn unescape(s: &str) -> String {
-    s.replace("\\n", "\n")
-        .replace("\\r", "\r")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(ch @ ('\\' | ',' | ';')) => out.push(ch),
+            other => {
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    out
+}
+
+/// A pair of backslashes encodes one literal slash. Only an odd run
+/// immediately before a separator quotes that separator.
+fn components(value: &str, separator: char) -> impl Iterator<Item = String> + '_ {
+    let mut quoted = false;
+    value
+        .split(move |ch| {
+            if quoted {
+                quoted = false;
+                return false;
+            }
+            quoted = ch == '\\';
+            ch == separator
+        })
+        .map(unescape)
 }
 
 pub fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-        .replace('\n', "\\n")
+    crate::ical_wire::escape_text(s)
 }
 
 /// vCard property and parameter names use ASCII case insensitivity.
@@ -67,10 +97,10 @@ fn upper(s: &str) -> String {
 fn unfold(data: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in data.split('\n') {
-        let line = line.trim_end_matches('\r');
-        if line.starts_with([' ', '\t']) {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(continuation) = line.strip_prefix([' ', '\t']) {
             if let Some(last) = out.last_mut() {
-                last.push_str(line.trim_start_matches([' ', '\t']));
+                last.push_str(continuation);
             }
         } else {
             out.push(line.to_owned());
@@ -79,8 +109,18 @@ fn unfold(data: &str) -> Vec<String> {
     out
 }
 
+fn unquoted(delimiter: char) -> impl FnMut(char) -> bool {
+    let mut quoted = false;
+    move |ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && ch == delimiter
+    }
+}
+
 fn param_type(prop: &str) -> String {
-    for part in prop.split(';') {
+    for part in prop.split(unquoted(';')) {
         if upper(part).starts_with("TYPE=") {
             if let Some((_, val)) = part.split_once('=') {
                 return val.to_lowercase();
@@ -90,37 +130,41 @@ fn param_type(prop: &str) -> String {
     String::new()
 }
 
-fn param_value(line: &str) -> Option<Value> {
-    let end = line.find(':')?;
-    let mut kind = param_type(&line[..end]);
+fn param_value(line: &str) -> Result<Value, String> {
+    let (property, value) = line
+        .split_once(unquoted(':'))
+        .ok_or("missing property value")?;
+    let mut kind = param_type(property);
     if kind.is_empty() {
         kind = "other".into();
     }
-    Some(Value {
+    Ok(Value {
         kind,
-        value: unescape(&line[end + 1..]),
+        value: unescape(value),
     })
 }
 
-fn address(line: &str) -> Option<Address> {
-    let end = line.find(':')?;
-    let mut kind = param_type(&line[..end]);
+fn address(line: &str) -> Result<Address, String> {
+    let (property, value) = line.split_once(unquoted(':')).ok_or("missing ADR value")?;
+    let mut kind = param_type(property);
     if kind.is_empty() {
         kind = "other".into();
     }
-    let value = unescape(&line[end + 1..]);
-    let parts: Vec<&str> = value.split(';').collect();
-    let at = |i: usize| parts.get(i).copied().unwrap_or("").to_owned();
-    Some(Address {
+    let mut parts = components(value, ';');
+    let address = Address {
         kind,
-        po_box: at(0),
-        ext: at(1),
-        street: at(2),
-        city: at(3),
-        region: at(4),
-        code: at(5),
-        country: at(6),
-    })
+        po_box: parts.next().unwrap_or_default(),
+        ext: parts.next().unwrap_or_default(),
+        street: parts.next().unwrap_or_default(),
+        city: parts.next().unwrap_or_default(),
+        region: parts.next().unwrap_or_default(),
+        code: parts.next().unwrap_or_default(),
+        country: parts.next().unwrap_or_default(),
+    };
+    if parts.next().is_some() {
+        return Err("too many ADR components".into());
+    }
+    Ok(address)
 }
 
 /// Go's `time.Parse("20060102", s)` rendered `YYYY-MM-DD`.
@@ -140,20 +184,85 @@ fn day(s: &str) -> Option<String> {
 
 /// Go's `parseVCard`; `Err` carries the error text.
 pub fn parse(data: &str) -> Result<VCard, String> {
+    parse_for_import(data, false)
+}
+
+fn is_birthday_property(upper_line: &str) -> bool {
+    let name = upper_line.split([';', ':']).next().unwrap_or_default();
+    name.rsplit('.').next() == Some("BDAY")
+}
+
+/// On overwrite an ignored birthday would erase the previously stored date.
+pub(super) fn parse_for_import(data: &str, overwrite: bool) -> Result<VCard, String> {
+    parse_lines(unfold(data), overwrite)
+}
+
+#[derive(PartialEq, Eq)]
+enum Boundary {
+    Begin,
+    End,
+}
+
+/// RFC 2426 §4 permits an independent optional group on each v3 boundary.
+fn boundary(line: &str) -> Option<Boundary> {
+    let (name, value) = line.split_once(':')?;
+    if !value.eq_ignore_ascii_case("VCARD") {
+        return None;
+    }
+    let name = if let Some((group, name)) = name.split_once('.') {
+        if group.is_empty()
+            || !group
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        name
+    } else {
+        name
+    };
+    if name.eq_ignore_ascii_case("BEGIN") {
+        Some(Boundary::Begin)
+    } else if name.eq_ignore_ascii_case("END") {
+        Some(Boundary::End)
+    } else {
+        None
+    }
+}
+
+/// RFC 6352 §5.1 permits exactly one vCard per address object. Check logical
+/// lines so a folded NOTE containing a component marker stays part of the note.
+pub(super) fn parse_resource(data: &str) -> Result<VCard, String> {
+    let mut lines = unfold(data);
+    lines.retain(|line| !line.is_empty());
+    let mut lines = lines.into_iter();
+    if lines.next().as_deref().and_then(boundary) != Some(Boundary::Begin)
+        || lines.next_back().as_deref().and_then(boundary) != Some(Boundary::End)
+        || lines.as_slice().iter().any(|line| boundary(line).is_some())
+    {
+        return Err("expected one complete vCard".into());
+    }
+    // Only the fields remain. A group named EMAIL or TEL is not a property.
+    parse_lines(lines, false)
+}
+
+fn parse_lines(lines: impl IntoIterator<Item = String>, overwrite: bool) -> Result<VCard, String> {
     let mut vc = VCard::default();
-    for line in unfold(data) {
-        let line = line.trim();
+    let mut unsupported_birthday = false;
+    for line in lines {
+        let line = line.as_str();
         let up = upper(line);
         if up == "BEGIN:VCARD" || up == "END:VCARD" {
             continue;
         }
+        let property = up.split([';', ':']).next().unwrap_or_default();
         let after_colon = || line.split_once(':').map(|(_, v)| v).unwrap_or("");
         if up.starts_with("UID:") {
             vc.uid = unescape(after_colon());
         } else if up.starts_with("FN:") {
             vc.fn_ = unescape(after_colon());
         } else if up.starts_with("N:") {
-            vc.n = unescape(after_colon());
+            vc.n = after_colon().to_owned();
         } else if up.starts_with("ORG:") {
             vc.org = unescape(after_colon());
         } else if up.starts_with("TITLE:") {
@@ -165,7 +274,12 @@ pub fn parse(data: &str) -> Result<VCard, String> {
         } else if up.starts_with("BDAY:") {
             if let Some(d) = day(after_colon()) {
                 vc.birthday = Some(d);
+            } else if overwrite {
+                unsupported_birthday = true;
             }
+        } else if overwrite && is_birthday_property(&up) {
+            // Grouped or parameterized properties are not read by this importer.
+            unsupported_birthday = true;
         } else if up.starts_with("ANNIVERSARY:") {
             if let Some(d) = day(after_colon()) {
                 vc.anniversary = Some(d);
@@ -175,35 +289,23 @@ pub fn parse(data: &str) -> Result<VCard, String> {
             || up.starts_with("KIND:")
             || up.starts_with("PRODID:")
         {
-        } else if up.starts_with("X-IMPP") || up.starts_with("IMPP") {
-            if let Some(v) = param_value(line) {
-                vc.impps.push(v);
-            }
-        } else if up.starts_with("EMAIL") {
-            if let Some(v) = param_value(line) {
-                vc.emails.push(v);
-            }
-        } else if up.starts_with("TEL") {
-            if let Some(v) = param_value(line) {
-                vc.phones.push(v);
-            }
-        } else if up.starts_with("ADR") {
-            if let Some(a) = address(line) {
-                vc.addresses.push(a);
-            }
-        } else if up.starts_with("URL") {
-            if let Some(v) = param_value(line) {
-                vc.urls.push(v);
-            }
+        } else if matches!(property, "X-IMPP" | "IMPP") {
+            vc.impps.push(param_value(line)?);
+        } else if property == "EMAIL" {
+            vc.emails.push(param_value(line)?);
+        } else if property == "TEL" {
+            vc.phones.push(param_value(line)?);
+        } else if up.starts_with("ADR:") || up.starts_with("ADR;") {
+            vc.addresses.push(address(line)?);
+        } else if property == "URL" {
+            vc.urls.push(param_value(line)?);
         }
-        if up.starts_with("CATEGORIES:") {
-            vc.categories = unescape(after_colon())
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .collect();
-        } else if up.starts_with("PHOTO") && line.contains("/blobs/") {
+        if up.starts_with("CATEGORIES:") || up.starts_with("CATEGORIES;") {
+            let (_, value) = line
+                .split_once(unquoted(':'))
+                .ok_or("missing CATEGORIES value")?;
+            vc.categories.extend(components(value, ','));
+        } else if property == "PHOTO" && line.contains("/blobs/") {
             let parts = line.split("/blobs/").collect::<Vec<_>>();
             if parts.len() == 2 {
                 vc.photo_uri = parts[1].trim().into();
@@ -212,15 +314,17 @@ pub fn parse(data: &str) -> Result<VCard, String> {
         // The importer intentionally does not store these three CardDAV fields.
     }
     if vc.fn_.is_empty() && !vc.n.is_empty() {
-        let parts: Vec<&str> = vc.n.split(';').collect();
-        vc.fn_ = if parts.len() >= 2 {
-            format!("{} {}", parts[1], parts[0]).trim().to_owned()
-        } else {
-            parts[0].trim().to_owned()
-        };
+        let (family, given) = name_parts(&vc.n);
+        vc.fn_ = format!("{given} {family}").trim().to_owned();
     }
     if vc.uid.is_empty() {
         return Err("missing UID".into());
+    }
+    if unsupported_birthday {
+        return Err(format!(
+            "contact {}: unsupported birthday (use BDAY:YYYYMMDD)",
+            vc.uid
+        ));
     }
     Ok(vc)
 }
@@ -228,22 +332,35 @@ pub fn parse(data: &str) -> Result<VCard, String> {
 /// Go's `splitVCF`: raw text of each `BEGIN:VCARD` .. `END:VCARD` block.
 pub fn split(data: &str) -> Vec<String> {
     let mut blocks = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0i32;
-    for line in data.split_inclusive('\n') {
-        let up = upper(line.trim());
-        if up.starts_with("BEGIN:VCARD") {
-            current.clear();
-            depth += 1;
+    let mut current = None;
+    let mut depth = 0usize;
+    let mut lines = data.split_inclusive('\n').peekable();
+    let mut offset = 0;
+    while let Some(line) = lines.next() {
+        let start = offset;
+        offset += line.len();
+        while let Some(next) = lines.next_if(|s| s.starts_with([' ', '\t'])) {
+            offset += next.len();
         }
-        if depth > 0 {
-            current.push_str(line);
-        }
-        if up.starts_with("END:VCARD") {
-            if !current.is_empty() {
-                blocks.push(current.clone());
+        let marker = if offset - start == line.len() {
+            boundary(line.trim_end_matches(['\r', '\n']))
+        } else {
+            unfold(&data[start..offset])
+                .first()
+                .and_then(|s| boundary(s))
+        };
+        match marker {
+            Some(Boundary::Begin) => {
+                current = (depth == 0).then_some(start);
+                depth += 1;
             }
-            depth -= 1;
+            Some(Boundary::End) => {
+                depth = depth.saturating_sub(1);
+                if let Some(begin) = current.take() {
+                    blocks.push(data[begin..offset].to_owned());
+                }
+            }
+            None => {}
         }
     }
     blocks
@@ -266,42 +383,31 @@ pub fn values_json(values: &[Value], key: &str) -> String {
 }
 
 pub fn addresses_json(values: &[Address]) -> String {
-    let items: Vec<String> = values
-        .iter()
-        .map(|a| {
-            format!(
-                "{{\"type\":{},\"street\":{},\"city\":{},\"region\":{},\"code\":{},\"country\":{}}}",
-                json_string(&a.kind),
-                json_string(&a.street),
-                json_string(&a.city),
-                json_string(&a.region),
-                json_string(&a.code),
-                json_string(&a.country)
-            )
-        })
-        .collect();
-    format!("[{}]", items.join(","))
+    serde_json::json!(values).to_string()
 }
 
 use setjoin_http_wire::json_string;
 
-/// Go's `parseFirstName`: the Given part of `Family;Given;..`, trimmed.
+pub(super) fn name_parts(n: &str) -> (String, String) {
+    let mut parts = components(n, ';');
+    (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    )
+}
+
 pub fn first_name(n: &str) -> String {
-    let parts: Vec<&str> = n.splitn(3, ';').collect();
-    if parts.len() >= 2 {
-        return parts[1].trim().to_owned();
-    }
-    String::new()
+    name_parts(n).1.trim().to_owned()
 }
 
 pub fn last_name(n: &str) -> String {
-    n.split(';').next().unwrap_or("").trim().to_owned()
+    name_parts(n).0.trim().to_owned()
 }
 
 // ---- export ----
 
 /// Go's JSON decoding of a jsonb array into `[]T` where `T` has the given string
-/// fields (matched case-insensitively, other keys ignored). `None` is Go's
+/// fields (exact names only, other keys ignored). `None` is Go's
 /// scan error.
 pub fn decode_objects(text: &str, fields: &[&str]) -> Option<Vec<Vec<String>>> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -429,20 +535,21 @@ pub fn render(c: &crate::contacts::ContactRow) -> Option<String> {
     }
     for a in &addresses {
         let code = if !a[6].is_empty() { &a[6] } else { &a[7] };
-        let adr = format!(
-            "{};{};{};{};{};{};{}",
-            a[1], a[2], a[3], a[4], a[5], code, a[8]
-        );
-        line2(&mut b, format!("ADR;TYPE={}:{}", a[0], escape(&adr)));
+        let adr = [&a[1], &a[2], &a[3], &a[4], &a[5], code, &a[8]]
+            .map(|field| crate::ical_wire::escape_text(field))
+            .join(";");
+        line2(&mut b, format!("ADR;TYPE={}:{}", a[0], adr));
     }
     for (kind, val) in &urls {
         line2(&mut b, format!("URL;TYPE={kind}:{}", escape(val)));
     }
     if !categories.is_empty() {
-        line2(
-            &mut b,
-            format!("CATEGORIES:{}", escape(&categories.join(","))),
-        );
+        let values = categories
+            .iter()
+            .map(|category| crate::ical_wire::escape_text(category))
+            .collect::<Vec<_>>()
+            .join(",");
+        line2(&mut b, format!("CATEGORIES:{values}"));
     }
     b.push_str(&format!("REV:{}\r\nEND:VCARD\r\n", c.updated_at));
     Some(b)
@@ -505,6 +612,63 @@ mod tests {
     }
 
     #[test]
+    fn vcard_group_names_do_not_create_contact_fields() {
+        let card = parse_resource(concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Lee\r\nN:Lee;;;;\r\n",
+            "EMAIL.NOTE:label\r\nTEL.X-Label:desk\r\nURL.X-Label:site\r\n",
+            "IMPP.X-Label:work\r\nX-IMPP.X-Label:home\r\nPHOTO.X-Label:/blobs/label\r\n",
+            "email;TYPE=WORK:lee@example.test\r\nTEL:123\r\nEND:VCARD\r\n"
+        ))
+        .unwrap();
+        assert_eq!(card.emails.len(), 1);
+        assert_eq!(card.emails[0].value, "lee@example.test");
+        assert_eq!(card.phones.len(), 1);
+        assert_eq!(card.phones[0].value, "123");
+        assert!(card.urls.is_empty());
+        assert!(card.impps.is_empty());
+        assert!(card.photo_uri.is_empty());
+    }
+
+    #[test]
+    fn overwrite_rejects_explicit_birthdays_the_importer_would_drop() {
+        for property in [
+            "BDAY:--0229",
+            "bDa\r\n y:--02\r\n\t29",
+            "BDAY;VALUE=date:--0229",
+            "item1.BDAY:--0229",
+            "item2.bday;VALUE=text:February 29",
+            "BDAY;VALUE=date:20000229",
+            "BDAY:19000229",
+            "BDAY:",
+        ] {
+            let wire = format!("BEGIN:VCARD\r\n{property}\r\nUID:one\r\nFN:Lee\r\nEND:VCARD\r\n");
+            assert_eq!(parse(&wire).unwrap().birthday, None, "{property}");
+            assert_eq!(
+                parse_for_import(&wire, true).unwrap_err(),
+                "contact one: unsupported birthday (use BDAY:YYYYMMDD)",
+                "{property}"
+            );
+        }
+        for properties in [
+            "BDAY:20000229\r\nBDAY:--0229",
+            "BDAY:--0229\r\nBDAY:20000229",
+        ] {
+            let wire = format!("UID:one\r\n{properties}");
+            assert!(parse_for_import(&wire, true).is_err());
+        }
+    }
+
+    #[test]
+    fn overwrite_accepts_supported_or_absent_birthdays() {
+        let card = parse_for_import("UID:one\r\nbDaY:2000\r\n 0229", true).unwrap();
+        assert_eq!(card.birthday.as_deref(), Some("2000-02-29"));
+        let other = "UID:two\r\nX-BDAY:--0229\r\nNOTE:BDAY:--0229\r\nANNIVERSARY:19920304";
+        let card = parse_for_import(other, true).unwrap();
+        assert_eq!(card.birthday, None);
+        assert_eq!(card.anniversary.as_deref(), Some("1992-03-04"));
+    }
+
+    #[test]
     fn render_preserves_canonical_keys_and_single_role_note() {
         let row = crate::contacts::ContactRow {
             uid: "u-canon".into(),
@@ -531,11 +695,197 @@ mod tests {
         assert!(out.contains("TEL;TYPE=work:+15550100\r\n"), "{out}");
         assert!(out.contains("URL;TYPE=work:https://seed.test\r\n"), "{out}");
         assert!(
-            out.contains("ADR;TYPE=home:\\;\\;1 Main\\;Paris\\;IDF\\;75001\\;FR\r\n"),
+            out.contains("ADR;TYPE=home:;;1 Main;Paris;IDF;75001;FR\r\n"),
             "{out}"
         );
         assert_eq!(out.matches("ROLE:").count(), 1, "ROLE duplicated: {out}");
         assert_eq!(out.matches("NOTE:").count(), 1, "NOTE duplicated: {out}");
+    }
+
+    #[test]
+    fn quoted_parameters_do_not_split_contact_values_or_supply_types() {
+        let body = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Lee\r\nN:Lee;;;;\r\n",
+            "ADR;X-LABEL=\"Office: west; desk\";TYPE=WORK:;;Main;Paris;;75001;FR\r\n",
+            "EMAIL;X-LABEL=\"Main;TYPE=home: west\";TYPE=WORK:lee@example.test\r\n",
+            "CATEGORIES;X-LABEL=\"Tags: a,b\":Blue,Red\r\nEND:VCARD\r\n"
+        );
+        let card = parse_resource(body).unwrap();
+        assert_eq!(card.addresses[0].kind, "work");
+        assert_eq!(card.addresses[0].street, "Main");
+        assert_eq!(card.emails[0].kind, "work");
+        assert_eq!(card.emails[0].value, "lee@example.test");
+        assert_eq!(card.categories, ["Blue", "Red"]);
+        assert!(parse_resource(&body.replace("75001;FR", "75001;FR;extra")).is_err());
+        let unclosed = body.replace("home: west\"", "home: west");
+        assert!(parse_resource(&unclosed).is_err());
+    }
+
+    #[test]
+    fn structured_text_keeps_escaped_separators_and_empty_slots() {
+        let body = concat!(
+            "BEGIN:VCARD\r\nUID:structured\r\nN:Van\\;Dyke;Jo\\,Ann;;;\r\n",
+            "ADR;TYPE=WORK:Box\\\\;Suite\\;3;A\\,B\\\\\\;C;City;;123;\r\n",
+            "ADR:;;;;;;\r\nCATEGORIES:Blue\\,Red,,A\\\\,B\\;C,\r\n",
+            "CATEGORIES;LANGUAGE=en:Blue\\,Red,\\\\n,one\\Ntwo\r\nEND:VCARD\r\n"
+        );
+        let vc = parse(body).unwrap();
+        assert_eq!(vc.fn_, "Jo,Ann Van;Dyke");
+        assert_eq!(first_name(&vc.n), "Jo,Ann");
+        assert_eq!(last_name(&vc.n), "Van;Dyke");
+        assert_eq!(
+            vc.categories,
+            ["Blue,Red", "", "A\\", "B;C", "", "Blue,Red", "\\n", "one\ntwo"]
+        );
+        let addresses: serde_json::Value =
+            serde_json::from_str(&addresses_json(&vc.addresses)).unwrap();
+        assert_eq!(
+            addresses,
+            serde_json::json!([
+                {"type":"work","pobox":"Box\\","extaddr":"Suite;3","street":"A,B\\;C","city":"City","region":"","code":"123","country":""},
+                {"type":"other","pobox":"","extaddr":"","street":"","city":"","region":"","code":"","country":""}
+            ])
+        );
+        assert!(parse("UID:bad\nADR:one;two;three;four;five;six;seven;eight").is_err());
+    }
+
+    #[test]
+    fn escaped_text_preserves_carriage_returns_without_raw_line_breaks() {
+        let note = "one\r\ntwo\rthree\\r";
+        let escaped = escape(note);
+        assert_eq!(escaped, r"one\r\ntwo\rthree\\r");
+        let wire = format!("BEGIN:VCARD\r\nUID:u\r\nNOTE:{escaped}\r\nEND:VCARD\r\n");
+        assert_eq!(parse_resource(&wire).unwrap().note, note);
+    }
+
+    #[test]
+    fn unfolding_consumes_only_the_continuation_marker() {
+        let card = "BEGIN:VCARD\r\nUID:folded\r\nNOTE:one\r\n  two\r\n\t\tthree \r\n END:VCARD\r\nEND:VCARD\r\n";
+        assert_eq!(split(card), [card]);
+        assert_eq!(parse(card).unwrap().note, "one two\tthree END:VCARD");
+        let prefix = "x".repeat(64);
+        let folded = escape_line(&format!("CATEGORIES:{prefix}   next,\tlast "));
+        assert_eq!(folded, format!("CATEGORIES:{prefix}\r\n    next,\tlast "));
+        assert_eq!(
+            parse(&format!("UID:u\r\n{folded}\r\n")).unwrap().categories,
+            [format!("{prefix}   next"), "\tlast ".to_owned()]
+        );
+    }
+
+    #[test]
+    fn carddav_resource_keeps_import_and_single_card_folding_distinct() {
+        let first = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Renée\r\n",
+            "NOTE:literal \r\n END:VCARD\r\nEMAIL:one@example.test\r\nEND:VCARD\r\n"
+        );
+        let second = concat!(
+            "beGin:vCaRd\nversion:4.0\nuid:old\nUID:two\nFN:Renée\n",
+            "EMAIL:two@example.test\nenD:VcaRd\n"
+        );
+        let card = parse_resource(&format!("\r\n{first}\r\n")).unwrap();
+        assert_eq!(card.note, "literal END:VCARD");
+        assert_eq!(parse_resource(second).unwrap().uid, "two");
+
+        let batch = format!("{first}{second}");
+        assert!(parse_resource(&batch).is_err());
+        assert!(parse_resource(&first.repeat(2)).is_err());
+        let blocks = split(&batch);
+        assert_eq!(blocks, [first, second]);
+        for (block, uid) in blocks.iter().zip(["one", "two"]) {
+            let imported = parse(block).unwrap();
+            assert_eq!(imported.uid, uid);
+            assert_eq!(imported.fn_, "Renée");
+            assert_eq!(imported.emails.len(), 1);
+            assert_eq!(imported.emails[0].value, format!("{uid}@example.test"));
+        }
+    }
+
+    #[test]
+    fn carddav_resource_checks_independent_v3_groups_on_all_boundaries() {
+        // RFC 2426 §4 permits a separate optional group on each marker.
+        let one = concat!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nEMAIL:one@example.test\r\na.END:VCARD\r\n"
+        );
+        let two = concat!(
+            "b.BEGIN:VCARD\r\nVERSION:3.0\r\nUID:two\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nEMAIL:two@example.test\r\nEND:VCARD\r\n"
+        );
+        assert!(parse_resource(&format!("{one}{two}")).is_err());
+        assert_eq!(parse_resource(one).unwrap().uid, "one");
+        assert_eq!(parse_resource(two).unwrap().uid, "two");
+        let grouped = parse_resource(&two.replace("END:VCARD", "b.END:VCARD")).unwrap();
+        assert_eq!(grouped.emails.len(), 1);
+        assert_eq!(grouped.emails[0].value, "two@example.test");
+
+        let card = parse_resource(concat!(
+            "EMAIL.BEGIN:VCARD\r\nVERSION:3.0\r\nUID:three\r\nFN:Jane Doe\r\n",
+            "N:Doe;Jane;;;\r\nNOTE:see \r\n a.END:VCARD\r\nTEL.END:VCARD\r\n"
+        ))
+        .unwrap();
+        assert_eq!(card.note, "see a.END:VCARD");
+        assert!(card.emails.is_empty());
+        assert!(card.phones.is_empty());
+        let folded = "x-1.bEg\r\n in:VCARD\r\nUID:folded\r\ny-2.eNd:vCaRd\r\n";
+        assert_eq!(parse_resource(folded).unwrap().uid, "folded");
+        for marker in ["a.END:VCARD", "b.BEGIN:VCARD", "x-3.BeG\r\n iN:VCARD"] {
+            let nested = format!("BEGIN:VCARD\r\nUID:u\r\n{marker}\r\nEND:VCARD");
+            assert!(parse_resource(&nested).is_err(), "{marker:?}");
+        }
+        for prefix in [".", "a.b.", "a_b.", "é."] {
+            let start = format!("{prefix}BEGIN:VCARD\nUID:u\nEND:VCARD");
+            let end = format!("BEGIN:VCARD\nUID:u\n{prefix}END:VCARD");
+            assert!(parse_resource(&start).is_err(), "{prefix:?}");
+            assert!(parse_resource(&end).is_err(), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn carddav_resource_rejects_incomplete_nested_and_unframed_data() {
+        assert_eq!(parse("UID:legacy").unwrap().uid, "legacy");
+        for input in [
+            "",
+            "\r\n\r\n",
+            "UID:legacy",
+            "UID:one\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one",
+            "BEGIN:VCARD\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one\nbegin:vcard\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one\nend:vcard\nEND:VCARD",
+            "BEGIN:VCARD\nBEGIN:VCARD\nUID:one\nEND:VCARD\nEND:VCARD",
+            "EMAIL:other@example.test\nBEGIN:VCARD\nUID:one\nEND:VCARD",
+            "BEGIN:VCARD\nUID:one\nEND:VCARD\nEMAIL:other@example.test",
+        ] {
+            assert!(parse_resource(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn bulk_import_keeps_contacts_separate_across_grouped_and_folded_boundaries() {
+        for (end, begin) in [("a.END", "b.BEGIN"), ("E\r\n ND", "BE\r\n\tGIN")] {
+            let first = format!("BEGIN:VCARD\r\nUID:a\r\nEMAIL:a@example.test\r\n{end}:VCARD\r\n");
+            let second =
+                format!("{begin}:VCARD\r\nUID:b\r\nNOTE:see \r\n a.END:VCARD\r\nEND:VCARD");
+            let blocks = split(&format!("{first}{second}"));
+            assert_eq!(blocks, [first, second]);
+            let a = parse_for_import(&blocks[0], true).unwrap();
+            let b = parse_for_import(&blocks[1], true).unwrap();
+            assert_eq!(a.uid, "a");
+            assert_eq!(a.emails[0].value, "a@example.test");
+            assert_eq!(b.uid, "b");
+            assert!(b.emails.is_empty());
+            assert_eq!(b.note, "see a.END:VCARD");
+        }
+    }
+
+    #[test]
+    fn stray_and_nested_boundaries_never_replay_or_merge_imports() {
+        let first = "BEGIN:VCARD\nUID:a\nEND:VCARD\n";
+        let second = "BEGIN:VCARD\nUID:b\nEND:VCARD\n";
+        let batch = format!("{first}END:VCARD\n{second}");
+        assert_eq!(split(&batch), [first, second]);
+        let nested = format!("BEGIN:VCARD\nUID:outer\n{first}END:VCARD\n{second}");
+        assert_eq!(split(&nested), [second]);
     }
 
     #[test]

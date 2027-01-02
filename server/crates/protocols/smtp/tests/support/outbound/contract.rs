@@ -98,6 +98,23 @@ pub(super) async fn observe(owner: &Client, case: &Value) -> Value {
         .unwrap()
         .get(0);
     observed["settlements"] = json!(receipts);
+    if case["name"]
+        .as_str()
+        .is_some_and(|n| n.starts_with("unwrap-"))
+    {
+        // A refusal before MAIL has no wire body to compare. The exact
+        // original MIME or object key must still be available for retry.
+        let source: String = owner
+            .query_one(
+                "SELECT raw_ref FROM public.outbound_queue
+             WHERE id=9350011 AND mailbox_id=9348021 AND message_pk=9350001",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        observed["forward_source"] = Value::String(source);
+    }
     observed
 }
 
@@ -222,19 +239,14 @@ impl Plan {
         let total = job.to.len();
         let failures = remaining.len();
         if let Some((address, host)) = first {
-            if name == "receipt-commit-refused" {
-                self.failed(
-                    job,
-                    &job.to,
-                    "failed to mark delivered: db error (SQLSTATE 23514)",
-                );
-                return;
-            }
             if matches!(
                 name,
-                "trace-connection-lost" | "delivered-update-connection-lost"
+                "trace-connection-lost"
+                    | "delivered-update-connection-lost"
+                    | "receipt-commit-refused"
             ) {
-                self.failed(job, &job.to, "failed to mark delivered: ");
+                self.queue.push(json!({"id":job.id,"status":"sending","rcpt_addrs":job.to,
+                    "attempt_count":job.attempts,"last_error":null,"delivered":false,"backoff_minutes":null}));
                 return;
             }
             self.traces.push(json!({"message_id":job.message_id,"from_addr":job.from,"event":"delivered","rcpt_addr":address,"remote_host":host,
@@ -248,6 +260,11 @@ impl Plan {
                     &format!("partial delivery ({failures}/{total} failed): {reason}"),
                 );
             }
+        } else if name == "timeout-final" {
+            self.queue.push(json!({"id":job.id,"status":"uncertain","rcpt_addrs":job.to,
+                "attempt_count":job.attempts+1,
+                "last_error":"SMTP delivery uncertain at remaining recipient 1. Manual reconciliation required.",
+                "delivered":false,"backoff_minutes":null}));
         } else {
             self.failed(job, &job.to, &format!("all recipients failed: {reason}"));
         }
@@ -403,6 +420,12 @@ impl Plan {
     ) {
         wire::compare(name, wire, self.sessions);
         assert_eq!(objects, self.objects, "{name}: object-store I/O");
+        if name.starts_with("unwrap-") {
+            assert_eq!(
+                observed["forward_source"], self.prior["forward_source"],
+                "{name}: forwarding must preserve the queued source"
+            );
+        }
         if name == "future-backlog-alert" {
             assert_eq!(alerts.len(), 1);
             assert_eq!(
@@ -458,8 +481,6 @@ impl Plan {
                     | "unwrap-unknown-inert"
                     | "unwrap-unknown-markup"
                     | "sending-connection-lost"
-                    | "trace-connection-lost"
-                    | "delivered-update-connection-lost"
             ) {
                 let error = row.as_object_mut().unwrap().remove("last_error").unwrap();
                 let prefix = expected
@@ -516,7 +537,39 @@ fn send(
     tls: bool,
 ) -> Receipt {
     let rcpt = format!("RCPT TO:<{address}>");
-    session.commands.push(format!("MAIL FROM:<{}>", job.from));
+    // The fixture specifies the peer's offers. The message contract below
+    // independently pins each required extension and pre-MAIL failure.
+    let name = case["name"].as_str().unwrap();
+    let suffix = match name {
+        "unwrap-edge-binary-plain" => " BODY=8BITMIME",
+        "unwrap-edge-binary-unknown" => " SMTPUTF8",
+        "unwrap-bdat" => " BODY=BINARYMIME",
+        "unwrap-broken-multipart" => {
+            return Receipt::local(&session.host, "mail from: incomplete MIME multipart".into())
+        }
+        "unwrap-no-8bitmime" => {
+            return Receipt::local(
+                &session.host,
+                "mail from: peer does not offer 8BITMIME".into(),
+            )
+        }
+        "unwrap-no-smtputf8" => {
+            return Receipt::local(
+                &session.host,
+                "mail from: peer does not offer SMTPUTF8".into(),
+            )
+        }
+        "unwrap-no-chunking" | "unwrap-no-binarymime" => {
+            return Receipt::local(
+                &session.host,
+                "mail from: binary transfer requires CHUNKING and BINARYMIME".into(),
+            )
+        }
+        _ => "",
+    };
+    session
+        .commands
+        .push(format!("MAIL FROM:<{}>{suffix}", job.from));
     if case["hang_at"] == "mail" {
         return Receipt::local(&session.host, "mail from: read timed out".into());
     }
@@ -525,6 +578,12 @@ fn send(
         return Receipt::local(&session.host, "rcpt to: read timed out".into());
     }
     let host = session.host.clone();
+    if case["name"] == "malformed-reply" {
+        // The peer supplied no SMTP status. Pin the parser diagnostic for
+        // both the queue error and the attempt's text, with a NULL code.
+        assert_eq!(case["replies"][&rcpt], "garbage reply");
+        return Receipt::local(&host, "rcpt to: invalid SMTP reply".into());
+    }
     if let Some(line) = case["replies"][&rcpt]
         .as_str()
         .or_else(|| case["replies"][&host].as_str())
@@ -533,14 +592,19 @@ fn send(
             return Receipt::remote(&host, tls, line, Some("rcpt to"));
         }
     }
-    session.commands.push("DATA".into());
-    if case["hang_at"] == "data" {
-        return Receipt::local(&host, "data response: read timed out".into());
+    if name == "unwrap-bdat" {
+        session.commands.push(format!("BDAT {} LAST", raw.len()));
+        session.data.push(raw.to_vec());
+    } else {
+        session.commands.push("DATA".into());
+        if case["hang_at"] == "data" {
+            return Receipt::local(&host, "data response: read timed out".into());
+        }
+        if let Some(line) = case["data_reply"].as_str().filter(|s| !s.is_empty()) {
+            return Receipt::remote(&host, tls, line, Some("data"));
+        }
+        session.data(raw);
     }
-    if let Some(line) = case["data_reply"].as_str().filter(|s| !s.is_empty()) {
-        return Receipt::remote(&host, tls, line, Some("data"));
-    }
-    session.data(raw);
     if case["hang_at"] == "final" {
         return Receipt::local(&host, "delivery response: read timed out".into());
     }

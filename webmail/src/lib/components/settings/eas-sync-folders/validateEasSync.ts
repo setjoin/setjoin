@@ -34,19 +34,33 @@ function watermark(value: unknown): bigint | null {
 	return counter <= 18446744073709551615n ? counter : null;
 }
 
-/** Revocation takes precedence over stale or incomplete counters in the same snapshot. */
-export function validateEasSync(snapshot: unknown): SyncStatus {
+function checkAccess(snapshot: unknown): SyncStatus | null {
 	try {
 		const revoked = own(snapshot, 'revoked');
-		if (revoked === true) return { state: 'revoked' };
-		if (revoked !== false) return { state: 'unavailable' };
+		if (revoked === false) return null;
+		return { state: revoked === true ? 'revoked' : 'unavailable' };
+	} catch {
+		return { state: 'unavailable' };
+	}
+}
 
+/** Revocation takes precedence over stale or incomplete counters in the same snapshot. */
+export function validateEasSync(snapshot: unknown): SyncStatus {
+	const initial = checkAccess(snapshot);
+	if (initial) return initial;
+	try {
 		const rows: Row[] = [];
 		let confirmed = 0;
 		for (const scope of scopes) {
 			const pair = own(snapshot, scope);
+			const afterPair = checkAccess(snapshot);
+			if (afterPair) return afterPair;
 			const deviceToServer = watermark(own(pair, 'deviceToServer'));
+			const afterUpload = checkAccess(snapshot);
+			if (afterUpload) return afterUpload;
 			const serverToDevice = watermark(own(pair, 'serverToDevice'));
+			const afterDownload = checkAccess(snapshot);
+			if (afterDownload) return afterDownload;
 			if (deviceToServer === null || serverToDevice === null) return { state: 'unavailable' };
 			if (deviceToServer > 0n) confirmed++;
 			if (serverToDevice > 0n) confirmed++;
@@ -54,7 +68,6 @@ export function validateEasSync(snapshot: unknown): SyncStatus {
 		}
 		return { state: 'reported', rows, confirmed };
 	} catch {
-		// An unreadable field invalidates the entire snapshot.
-		return { state: 'unavailable' };
+		return checkAccess(snapshot) ?? { state: 'unavailable' };
 	}
 }

@@ -152,6 +152,11 @@ impl DeckPlayback {
                     if !objects.contains(&effect.target) {
                         return Err(DeckError::UnknownTarget(id, effect.target));
                     }
+                    if let crate::AnimationStartMode::OnShapeClick(trigger) = effect.trigger {
+                        if !objects.contains(&trigger) {
+                            return Err(DeckError::UnknownTarget(id, trigger));
+                        }
+                    }
                 }
             }
             let notes = match links(&entries, part, NOTES)?.values().next() {
@@ -358,11 +363,7 @@ fn object_ids(root: Node<'_, '_>) -> Result<BTreeSet<ObjectId>, DeckError> {
                 (Some(PM_NS), "sp" | "pic" | "graphicFrame" | "cxnSp" | "contentPart") => {}
                 _ => continue,
             }
-            let props = drawing
-                .children()
-                .find_map(|n| child(n, PM_NS, "cNvPr"))
-                .ok_or(INVALID)?;
-            if !ids.insert(ObjectId(numeric_id(props)?)) {
+            if !ids.insert(slide_diff::drawing_id(drawing)?) {
                 return Err(INVALID);
             }
         }
@@ -632,6 +633,19 @@ mod tests {
     }
 
     #[test]
+    fn grouped_shapes_cannot_supply_ambiguous_playback_targets() {
+        let mut f = Fixture::standard();
+        f.replace(
+            SLIDE,
+            "</p:spTree>",
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="998"/></p:nvGrpSpPr>
+              <p:sp><p:nvSpPr><p:cNvPr id="999"/><p:cNvPr id="997"/></p:nvSpPr></p:sp>
+            </p:grpSp></p:spTree>"#,
+        );
+        assert_eq!(DeckPlayback::from_pptx(&f.bytes()).err(), Some(INVALID));
+    }
+
+    #[test]
     fn alternate_content_group_can_reuse_a_live_shape_id() {
         let mut f = Fixture::standard();
         f.replace(
@@ -648,6 +662,38 @@ mod tests {
         animate(&mut f, SLIDE, entrance());
         let deck = DeckPlayback::from_pptx(&f.bytes()).unwrap();
         assert!(deck.frame_at(FIRST, 1, 10).unwrap().is_visible(TITLE));
+    }
+
+    #[test]
+    fn shape_click_requires_a_live_trigger_on_the_effects_slide() {
+        let trigger = ObjectId(999);
+        let shape = r#"<p:sp><p:nvSpPr><p:cNvPr id="999"/></p:nvSpPr></p:sp>"#;
+        let mut f = Fixture::standard();
+        f.replace(
+            "ppt/slides/slide3.xml",
+            "</p:spTree>",
+            &format!("{shape}</p:spTree>"),
+        );
+        animate(
+            &mut f,
+            SLIDE,
+            AnimationStep {
+                start: AnimationStartMode::OnShapeClick(trigger),
+                ..entrance()
+            },
+        );
+        assert_eq!(
+            DeckPlayback::from_pptx(&f.bytes()).err(),
+            Some(DeckError::UnknownTarget(FIRST, trigger))
+        );
+        f.replace(SLIDE, "</p:spTree>", &format!("{shape}</p:spTree>"));
+        let deck = DeckPlayback::from_pptx(&f.bytes()).unwrap();
+        let timeline = deck.timeline(FIRST).unwrap();
+        assert!(!timeline.frame_at(0, u64::MAX).unwrap().is_visible(TITLE));
+        assert!(timeline
+            .frame_after_shape_click(0, trigger, 10)
+            .unwrap()
+            .is_visible(TITLE));
     }
 
     #[test]

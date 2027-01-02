@@ -8,13 +8,14 @@
 #![forbid(unsafe_code)]
 
 use crate::dvr_seek_window::{DvrSeekWindow, PlaybackSnapshot, SeekError, SeekTarget};
-use crate::hls_segment_manifest::{ManifestEntry, SegmentManifest};
+use crate::hls_segment_manifest::{ManifestEntry, Segment, SegmentManifest};
 use crate::playback_token_guard::{PlaybackGrant, PlaybackPolicy};
 use crate::watermark_burn_policy::Scope;
 use setjoin_contracts::{
     authority::AuthorityKey,
     ids::{Digest, Generation},
 };
+use std::sync::Arc;
 
 /// Trusted live facts for the authenticated viewer. The playlist must be
 /// resolved in this tenant and recording, independently of the requested name.
@@ -51,8 +52,8 @@ pub struct HlsSegmentAclGuard {
 struct LiveSession {
     grant: PlaybackGrant,
     window: DvrSeekWindow,
-    sequences: Option<(u64, u64)>,
-    cached: Option<SegmentAdmission>,
+    playlist: Option<Arc<[ManifestEntry]>>,
+    cached: Option<Segment>,
 }
 
 // SegmentManifest generates unique, sorted seg-<20 digits>.m4s basenames.
@@ -93,7 +94,7 @@ impl HlsSegmentAclGuard {
             live: Some(LiveSession {
                 grant,
                 window,
-                sequences: None,
+                playlist: None,
                 cached: None,
             }),
         })
@@ -130,6 +131,8 @@ impl HlsSegmentAclGuard {
         if current.policy.binding.scope != self.scope
             || playback.tenant_id != self.scope.tenant_id
             || fence.recording != self.scope.recording
+            || current.playlist.recording() != self.scope.recording
+            || current.playlist.meeting_scope() != self.authority.scope
             || fence.authority.actor != self.scope.viewer
             || fence.authority.scope != self.authority.scope
             || playback.participant.actor != self.scope.viewer
@@ -137,6 +140,12 @@ impl HlsSegmentAclGuard {
             return Err(Denied);
         }
         let entry = lookup(current.playlist, name);
+        if let (Some(previous), Some(row)) = (&live.cached, entry) {
+            if previous.sequence == row.segment.sequence && previous != &row.segment {
+                self.revoke();
+                return Err(Denied);
+            }
+        }
         let start = entry.map_or(playback.window_us.start, |row| row.segment.pts_us);
         let duration = entry.map_or(0, |row| row.segment.duration_us);
         let end = start.checked_add(duration).ok_or(Denied)?;
@@ -163,16 +172,25 @@ impl HlsSegmentAclGuard {
         }
         // Playlist membership may narrow independently of the DVR clock.
         // Preserve its new floor even when the requested segment just aged out.
-        let rows = current.playlist.entries();
-        let first = rows.first().ok_or(Denied)?.segment.sequence;
-        let last = rows.last().ok_or(Denied)?.segment.sequence;
-        if live
-            .sequences
-            .is_some_and(|(lo, hi)| first < lo || last < hi)
-        {
-            return Err(Denied);
+        let rows = current.playlist.shared_entries();
+        if let Some(previous) = &live.playlist {
+            let first = rows.first().ok_or(Denied)?.segment.sequence;
+            let last = rows.last().ok_or(Denied)?.segment.sequence;
+            if first < previous.first().ok_or(Denied)?.segment.sequence
+                || last < previous.last().ok_or(Denied)?.segment.sequence
+            {
+                return Err(Denied);
+            }
+            // A withdrawal can evict the cache, but never the sequence bindings.
+            if !Arc::ptr_eq(previous, &rows) {
+                let offset = previous.partition_point(|row| row.segment.sequence < first);
+                if !rows.starts_with(&previous[offset..]) {
+                    self.revoke();
+                    return Err(Denied);
+                }
+            }
         }
-        live.sequences = Some((first, last));
+        live.playlist = Some(rows);
         let decision = seek.map_err(|_| Denied)?;
         let entry = entry.ok_or(Denied)?;
         let segment = &entry.segment;
@@ -185,12 +203,14 @@ impl HlsSegmentAclGuard {
             sha256: Digest::from_hex(&segment.sha256).map_err(|_| Denied)?,
             expires_at_secs: live.grant.expires_at_secs(),
         };
-        if cached != Some(admission)
-            && read_sha256(self.scope, &entry.filename) != Some(admission.sha256)
-        {
-            return Err(Denied);
+        if cached.as_ref() == Some(segment) {
+            live.cached = cached;
+        } else {
+            if read_sha256(self.scope, &entry.filename) != Some(admission.sha256) {
+                return Err(Denied);
+            }
+            live.cached = Some(segment.clone());
         }
-        live.cached = Some(admission);
         Ok(admission)
     }
 }
@@ -198,7 +218,7 @@ impl HlsSegmentAclGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hls_segment_manifest::{build_segment_manifest, ManifestFence, Segment};
+    use crate::hls_segment_manifest::{build_segment_manifest, ManifestError, ManifestFence};
     use crate::playback_token_guard::{PlaybackBinding, MAX_TTL};
     use crate::transcript_retention_plan::{Consent, LegalHold, Participant};
     use setjoin_contracts::{
@@ -396,6 +416,39 @@ mod tests {
     }
 
     #[test]
+    fn playlist_must_match_the_recording_even_on_a_cache_hit() {
+        assert_foreign_playlist_denied(ManifestFence {
+            recording: RecordingId::new(99).unwrap(),
+            ..fence()
+        });
+    }
+
+    #[test]
+    fn playlist_must_match_the_meeting_even_on_a_cache_hit() {
+        let mut other = fence();
+        other.authority.scope = ResourceScope::Meeting(MeetingId::new(99).unwrap());
+        assert_foreign_playlist_denied(other);
+    }
+
+    fn assert_foreign_playlist_denied(other: ManifestFence) {
+        let list = playlist();
+        let segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
+        let foreign =
+            build_segment_manifest(other.recording, other.authority, &segments, |_| Some(other))
+                .unwrap();
+        let mut guard = guard();
+        warm(&mut guard, &list);
+        for name in [FIRST, SECOND] {
+            assert!(guard
+                .admit(name, 2, |_| Some(snapshot(&foreign, &[])), no_read)
+                .is_err());
+        }
+        assert!(guard
+            .admit(FIRST, 3, |_| Some(snapshot(&list, &[])), no_read)
+            .is_ok());
+    }
+
+    #[test]
     fn raw_names_must_equal_a_published_basename() {
         let list = playlist();
         let mut guard = guard();
@@ -464,6 +517,53 @@ mod tests {
         assert!(guard
             .admit(SECOND, 4, |_| Some(snapshot(&advanced, &[])), measure)
             .is_ok());
+    }
+
+    #[test]
+    fn cached_fragment_cannot_move_out_of_a_withdrawal_on_retry() -> Result<(), ManifestError> {
+        let list = playlist();
+        let f = fence();
+        for (start, duration, gap) in [(10, 9, 19..20), (11, 10, 10..11)] {
+            let mut guard = guard();
+            warm(&mut guard, &list);
+            let mut segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
+            segments[0].pts_us = start;
+            segments[0].duration_us = duration;
+            segments[1].pts_us = start + duration;
+            segments[1].duration_us = 30 - segments[1].pts_us;
+            let changed = build_segment_manifest(f.recording, f.authority, &segments, |_| Some(f))?;
+            let gaps = [gap];
+            assert!(guard
+                .admit(FIRST, 2, |_| Some(snapshot(&changed, &gaps)), no_read)
+                .is_err());
+            assert!(guard.live.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawal_keeps_sequence_timing_after_cache_eviction() -> Result<(), ManifestError> {
+        let list = playlist();
+        let f = fence();
+        let mut segments: Vec<_> = list.entries().iter().map(|e| e.segment.clone()).collect();
+        segments[0].pts_us = 11;
+        segments[0].duration_us = 9;
+        let shifted = build_segment_manifest(f.recording, f.authority, &segments, |_| Some(f))?;
+        let gap = 10..11;
+        let gaps = std::slice::from_ref(&gap);
+        let mut guard = guard();
+        warm(&mut guard, &list);
+        assert!(guard
+            .admit(FIRST, 2, |_| Some(snapshot(&list, gaps)), no_read)
+            .is_err());
+        assert!(guard
+            .admit(SECOND, 3, |_| Some(snapshot(&list, gaps)), measure)
+            .is_ok());
+        assert!(guard
+            .admit(FIRST, 4, |_| Some(snapshot(&shifted, gaps)), no_read)
+            .is_err());
+        assert!(guard.live.is_none());
+        Ok(())
     }
 
     #[test]

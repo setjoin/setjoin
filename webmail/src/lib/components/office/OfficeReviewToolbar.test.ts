@@ -117,6 +117,21 @@ describe('OfficeReviewToolbar', () => {
 		expect(button('Comments 0')).toHaveAttribute('tabindex', '0');
 	});
 
+	it('withholds decisions and navigation to repeated revision IDs until the list is unambiguous', async () => {
+		const { onReview, rerender } = setup({ revisionIds: [0, 0, 8] });
+		expect(status()).toHaveTextContent('Select a change');
+		expect(button('Accept change')).toBeDisabled();
+		expect(button('Reject change')).toBeDisabled();
+		await fireEvent.keyDown(button('Comments 3'), { altKey: true, key: 'a' });
+		await rerender({ currentRevisionId: 8 });
+		expect(button('Previous change')).toBeDisabled();
+		expect(button('Accept change')).toBeEnabled();
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ revisionIds: [0, 8] });
+		await fireEvent.click(button('Previous change'));
+		expect(onReview).toHaveBeenCalledExactlyOnceWith({ type: 'previous', revisionId: 0 });
+	});
+
 	it('keeps navigation and comments available in read-only mode while blocking decisions', async () => {
 		const { onReview } = setup({ readOnly: true });
 		expect(status()).toHaveTextContent('Read-only');
@@ -179,6 +194,20 @@ describe('OfficeReviewToolbar', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(status()).toHaveTextContent('Change accepted.');
 		expect(onReview).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['presentation', 'constructor'])('withholds spreadsheet review for unsupported family %s', async family => {
+		const { onReview, rerender } = setup({ family: 'sheet', auditWarnings: [] });
+		expect(button('Formula audit')).toBeEnabled();
+		await rerender({ family: family as Props['family'] });
+		expect(screen.getByRole('alert')).toHaveTextContent('Review unavailable');
+		expect(screen.queryByRole('toolbar')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByText('No formula warnings')).toBeNull();
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ family: 'word' });
+		expect(button('Accept change')).toBeEnabled();
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('summarizes Excel findings by category and distinguishes an empty audit from missing results', async () => {

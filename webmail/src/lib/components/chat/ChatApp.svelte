@@ -12,8 +12,8 @@
 	import type { BrowseChannel, ChatWireEvent, RosterMember } from '$lib/chat/api';
 	import * as meetApi from '$lib/meet/api';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { onMount } from 'svelte';
-	import { derived } from 'svelte/store';
+	import { onDestroy, onMount } from 'svelte';
+	import { derived, get } from 'svelte/store';
 	import { authGeneration, impersonating, registerAuthSessionTeardown, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, jmapSession } from '$lib/stores/session';
 	import { personalPrimary } from '$lib/offline/personalSession';
@@ -52,15 +52,31 @@
 		return t('common.error');
 	}
 
-	async function loadConversations() {
-		loading = true;
+	let sessionRevision = 0;
+	let navigationRevision = 0;
+	function captureSession() {
+		const revision = sessionRevision;
+		const generation = get(authGeneration);
+		return () => revision === sessionRevision && generation === get(authGeneration);
+	}
+
+	let listRead: AbortController | null = null;
+	async function loadConversations(background = false) {
+		const session = captureSession();
+		listRead?.abort();
+		const read = new AbortController();
+		listRead = read;
+		const current = () => !read.signal.aborted && session();
+		const navigation = navigationRevision;
+		if (!background) loading = true;
 		try {
-			await chatStore.loadConversations();
-			bannerError = '';
+			await chatStore.loadConversations({ signal: read.signal, stillCurrent: current });
+			if (current() && navigation === navigationRevision) bannerError = '';
 		} catch (e) {
-			bannerError = errorMessage(e);
+			if (current()) bannerError = errorMessage(e);
 		} finally {
-			loading = false;
+			if (current()) loading = false;
+			if (listRead === read) listRead = null;
 		}
 	}
 
@@ -73,20 +89,24 @@
 	// typing list / optimistic authorId (Task 12/15). Root fix: read it
 	// straight off the session. The displayName-matching fallback below is
 	// kept ONLY for an old gateway that hasn't shipped the `user_id` field
-	// yet — a rare duplicate-displayName org would otherwise get a wrong
-	// (cosmetic-only) match on THAT path, same as before this fix.
-	async function resolveSelfUserId() {
-		if (chatStore.selfUserId != null) return;
+	// yet, and only for a unique match in the current session.
+	async function resolveSelfUserId(current: () => boolean) {
 		if ($user?.userId != null) {
 			chatStore.selfUserId = $user.userId;
 			return;
 		}
+		const actor = $user;
+		if (chatStore.selfUserId != null || !actor?.displayName?.trim()) return;
+		const generation = $authGeneration;
 		const dm = chatStore.conversations.find((c) => c.kind !== 'channel' && c.memberIds.length > 0);
 		if (!dm) return;
 		try {
 			const roster = await chatApi.listMembers(dm.channelId);
-			const me = roster.find((m) => m.displayName === $user?.displayName);
-			if (me) chatStore.selfUserId = me.userId;
+			if (!current() || generation !== $authGeneration || actor !== $user || chatStore.selfUserId != null) return;
+			const matches = roster.filter((m) => m.displayName === actor.displayName);
+			if (matches.length === 1 && !matches[0].removed && dm.memberIds.includes(matches[0].userId)) {
+				chatStore.selfUserId = matches[0].userId;
+			}
 		} catch {
 			// best-effort — leave null, retried next time conversations change
 		}
@@ -102,12 +122,15 @@
 		});
 	}
 
+	const actorKey = $derived(JSON.stringify([$authGeneration, $user?.userId, $user?.email, $user?.accountType, $user?.hasMailbox, $impersonating]));
+	let guestSession = $derived($user?.accountType === 'guest' || $isGuestSession);
 	$effect(() => {
+		actorKey;
 		void loadConversations();
 		// Guests use the read-only named-event SSE rail. Members retain the
 		// established JMAP WebSocket hub, including its Request-frame protocol.
 		// Never open that bidirectional socket for a mailbox-less guest.
-		if ($user?.accountType === 'guest' || $isGuestSession) {
+		if (guestSession) {
 			let initial = true;
 			return subscribeGuestChatEvents<ChatWireEvent>(handleChatEvent, () => {
 				const cid = chatStore.activeChannelId;
@@ -128,21 +151,30 @@
 	$effect(() => {
 		const cid = chatStore.activeChannelId;
 		if (cid === null) return;
-		const guest = $user?.accountType === 'guest' || $isGuestSession;
-		const coord = getWebmailSyncCoordinator(guest ? 'guest' : 'member');
+		actorKey;
+		const coord = getWebmailSyncCoordinator(guestSession ? 'guest' : 'member');
 		return chatStore.replayScopes.register(coord, cid);
 	});
 
 	$effect(() => {
 		chatStore.conversations;
-		void resolveSelfUserId();
+		let current = true;
+		void resolveSelfUserId(() => current);
+		return () => { current = false; };
 	});
 
-	function selectChannel(channelId: number) {
+	function beginChannelNavigation() {
+		const current = captureSession();
+		const navigation = ++navigationRevision;
 		mainView = 'conversation';
 		showPinsPanel = false;
+		return () => navigation === navigationRevision && current();
+	}
+
+	function selectChannel(channelId: number) {
+		const current = beginChannelNavigation();
 		chatStore.openChannel(channelId).catch((e) => {
-			bannerError = errorMessage(e);
+			if (current()) bannerError = errorMessage(e);
 		});
 	}
 
@@ -158,6 +190,7 @@
 	// badge + roster sheet) — never on every render, only when the active
 	// channel is actually room-bound (federatedRoomId set). ───────────────
 	let fedRoom = $state<chatApi.FederationRoomRoster | null>(null);
+	let fedRequest = 0;
 	let showFederationSheet = $state(false);
 
 	/** Stale-response-guarded (Pillar C2 Task 7 review, MINOR): the channelId
@@ -166,6 +199,7 @@
 	 *  the user has already navigated away from must never clobber the NEW
 	 *  active channel's fedRoom. */
 	function refreshFedRoom(): void {
+		const request = ++fedRequest;
 		const cid = chatStore.activeChannelId;
 		const conv = chatStore.conversations.find((c) => c.channelId === cid);
 		if (!conv?.federatedRoomId) {
@@ -175,10 +209,12 @@
 		chatApi
 			.getFederationRoomRoster(conv.channelId)
 			.then((r) => {
-				if (chatStore.activeChannelId === cid) fedRoom = r;
+				if (request === fedRequest && chatStore.activeChannelId === cid) {
+					fedRoom = r.roomId === conv.federatedRoomId ? r : null;
+				}
 			})
 			.catch(() => {
-				if (chatStore.activeChannelId === cid) fedRoom = null;
+				if (request === fedRequest && chatStore.activeChannelId === cid) fedRoom = null;
 			});
 	}
 	// Pillar C2 Task 7 review (MINOR): narrowed to a (channelId, roomId) key,
@@ -195,9 +231,10 @@
 	let lastFedKey: string | null = null;
 	$effect(() => {
 		const conv = chatStore.conversations.find((c) => c.channelId === chatStore.activeChannelId);
-		const key = conv?.federatedRoomId ? `${conv.channelId}:${conv.federatedRoomId}` : `${chatStore.activeChannelId}:`;
+		const key = `${$authGeneration}:${chatStore.activeChannelId}:${conv?.federatedRoomId ?? ''}`;
 		if (key === lastFedKey) return;
 		lastFedKey = key;
+		fedRoom = null;
 		refreshFedRoom();
 	});
 	let fedActiveOrgCount = $derived(
@@ -213,27 +250,28 @@
 	// it reuses the SAME `.chat-app__thread-region` slide-in ThreadPane uses).
 	type MainView = 'conversation' | 'saved' | 'threads' | 'search';
 	let mainView = $state<MainView>('conversation');
-	let searchInitialQuery = $state('');
-	let searchInitialChannelId = $state<number | null>(null);
+	let searchRequest = $state.raw<{ query: string; channelId: number | null }>({ query: '', channelId: null });
 	let showPinsPanel = $state(false);
 	let showSettingsSheet = $state(false);
 
 	function openSaved(): void {
+		navigationRevision++;
 		mainView = 'saved';
 		showPinsPanel = false;
 		openThreadId = null;
 		chatStore.activeChannelId = null;
 	}
 	function openThreads(): void {
+		navigationRevision++;
 		mainView = 'threads';
 		showPinsPanel = false;
 		openThreadId = null;
 		chatStore.activeChannelId = null;
 	}
 	function openSearch(scopeChannelId: number | null, query = ''): void {
+		navigationRevision++;
 		mainView = 'search';
-		searchInitialChannelId = scopeChannelId;
-		searchInitialQuery = query;
+		searchRequest = { query, channelId: scopeChannelId };
 		showPinsPanel = false;
 		openThreadId = null;
 		chatStore.activeChannelId = null;
@@ -242,10 +280,9 @@
 	 *  "all click-throughs → openChannelAt"): returns to the conversation view
 	 *  and jumps to the target message. */
 	function jumpTo(channelId: number, seq: number): void {
-		mainView = 'conversation';
-		showPinsPanel = false;
+		const current = beginChannelNavigation();
 		chatStore.openChannelAt(channelId, seq).catch((e) => {
-			bannerError = errorMessage(e);
+			if (current()) bannerError = errorMessage(e);
 		});
 	}
 	function togglePinsPanel(): void {
@@ -261,18 +298,29 @@
 	// `slug`, so navigation reuses design #14's ONE canonical deep-link shape
 	// (`/meet?slug=…`) rather than duplicating MeetApp's in-room state here.
 	let meetEnabled = $derived($effectiveCaps.enabledApps.includes('meet'));
-	let guestSession = $derived($user?.accountType === 'guest' || $isGuestSession);
 	let startingCall = $state(false);
+	let callRevision = 0;
+	let lastCallKey: string | undefined;
+	$effect.pre(() => {
+		const key = `${$authGeneration}:${chatStore.activeChannelId}:${guestSession}:${meetEnabled}:${mainView}`;
+		if (key === lastCallKey) return;
+		lastCallKey = key;
+		callRevision++;
+		startingCall = false;
+	});
+	onDestroy(() => { callRevision++; });
 	async function startCall(channelId: number, title: string): Promise<void> {
-		if (startingCall) return;
+		if (startingCall || !meetEnabled || guestSession || channelId !== chatStore.activeChannelId) return;
+		const owner = callRevision;
 		startingCall = true;
 		try {
 			const created = await meetApi.createMeeting({ title, chatChannelId: channelId });
+			if (owner !== callRevision) return;
 			await goto(`/meet?slug=${encodeURIComponent(created.slug)}`);
 		} catch (e) {
-			showToast(e instanceof meetApi.MeetError ? e.detail : t('common.error'));
+			if (owner === callRevision) showToast(e instanceof meetApi.MeetError ? e.detail : t('common.error'));
 		} finally {
-			startingCall = false;
+			if (owner === callRevision) startingCall = false;
 		}
 	}
 
@@ -283,15 +331,22 @@
 	// non-null on their own (a real re-navigation to a fresh /chat?channel=…
 	// remounts this component with new prop values, which is the intended
 	// re-fire).
+	let lastDeepLink: string | null = null;
 	$effect(() => {
-		if (deepLinkChannel != null && deepLinkSeq != null) {
-			jumpTo(deepLinkChannel, deepLinkSeq);
+		if (deepLinkChannel == null || deepLinkSeq == null) {
+			lastDeepLink = null;
+			return;
 		}
+		const key = `${deepLinkChannel}:${deepLinkSeq}`;
+		if (lastDeepLink === key) return;
+		lastDeepLink = key;
+		jumpTo(deepLinkChannel, deepLinkSeq);
 	});
 	/** Mobile back button: a Saved/Threads/Search view returns to the plain
 	 *  conversation-selection state (matching the fixed rows' own "not a real
 	 *  channel" semantics); a real open conversation deselects as before. */
 	function handleBack(): void {
+		navigationRevision++;
 		if (mainView !== 'conversation') {
 			mainView = 'conversation';
 			return;
@@ -387,8 +442,10 @@
 				retireActions();
 				member = next;
 			});
-		const teardown = registerAuthSessionTeardown(retireActions);
+		const teardown = registerAuthSessionTeardown(retireSession);
 		return () => {
+			sessionRevision++;
+			listRead?.abort();
 			unsubscribe();
 			teardown();
 			retireActions();
@@ -417,7 +474,7 @@
 		openThreadId = null;
 	});
 
-	let selfRole = $derived(activeRoster.find((m) => m.userId === chatStore.selfUserId)?.role);
+	let selfRole = $derived(activeRoster.find((m) => m.userId === chatStore.selfUserId && m.removed === false)?.role);
 	let canBroadcast = $derived(selfRole === 'owner' || selfRole === 'admin');
 	// Task 16 makes this live: chat_conversation_list has carried postPermission
 	// since Task 7/8 (api.ts's Conversation type only gained it in this task) —
@@ -583,8 +640,23 @@
 	let conversationsRead: AbortController | null = null;
 	let refreshFailed = $state(false);
 
-	function expireSession() {
+	function retireSession() {
+		sessionRevision++;
+		listRead?.abort();
+		bannerError = '';
+		loading = false;
 		retireActions();
+		mainView = 'conversation';
+		searchRequest = { query: '', channelId: null };
+		presenceByUserId = {};
+		openThreadId = null;
+		showPinsPanel = false;
+		showSettingsSheet = false;
+		showFederationSheet = false;
+	}
+
+	function expireSession() {
+		retireSession();
 		chatStore.reset();
 	}
 
@@ -793,7 +865,9 @@
 					<div class="chat-app__conv-header">
 						<span class="chat-app__conv-title">{t('chat.search.title')}</span>
 					</div>
-					<SearchView initialQuery={searchInitialQuery} initialChannelId={searchInitialChannelId} onJump={jumpTo} />
+					{#key searchRequest}
+						<SearchView initialQuery={searchRequest.query} initialChannelId={searchRequest.channelId} onJump={jumpTo} />
+					{/key}
 				{:else if activeConversation}
 					{@const conv = activeConversation}
 					<div class="chat-app__conv-header">
@@ -899,6 +973,7 @@
 						channelId={conv.channelId}
 						roster={activeRoster}
 						selfUserId={chatStore.selfUserId}
+						canModerate={!guestSession && canBroadcast}
 						{presenceByUserId}
 						onOpenThread={(id) => {
 							openThreadId = id;
@@ -967,7 +1042,7 @@
 		roster={activeRoster}
 		onClose={() => (showSettingsSheet = false)}
 		onSaved={() => {
-			void loadConversations();
+			void loadConversations(true);
 			refreshFedRoom();
 		}}
 	/>

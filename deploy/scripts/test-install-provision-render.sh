@@ -143,7 +143,27 @@ bash -n "$UPGRADE"
   source "$ROOT/deploy/scripts/lib-livekit.sh"
   CONFIG_ENV="$tmp/approval-config.env"
   # shellcheck source=/dev/null
-  source <(sed -n '/^get_env_from() {/,/^get_env() /p' "$INSTALL")
+  source <(sed -n '/^get_env_from() {/,/^get_env() /p; /^gen_or_keep() {/,/^}$/p' "$INSTALL")
+  (
+    FORCE=true
+    NONINTERACTIVE=0
+    info() { :; }
+    die() { exit 1; }
+    failed_generator() {
+      touch "$tmp/generated"
+      printf partial
+      return 17
+    }
+    for prior in '' 'JWT_SECRET=fixture'; do
+      rm -f "$tmp/generated"
+      printf '%s\n' "$prior" >"$CONFIG_ENV"
+      if (gen_or_keep JWT_SECRET failed_generator <<<yes); then
+        echo 'install provision render: accepted partial generator output' >&2
+        exit 1
+      fi
+      test -f "$tmp/generated"
+    done
+  )
   sed -n '/^jwt_for_validation=/,/^validate_approval_link_secret /p' "$INSTALL" >"$tmp/approval-validation"
   die() { return 1; }
   check_key() {
@@ -173,13 +193,61 @@ bash -n "$UPGRADE"
   fi
 )
 
+# A failed reinstall must leave the last usable owner credentials intact.
+(
+  DB_CRED_DIR="$tmp/credential store"
+  DB_CRED_FILE="$DB_CRED_DIR/db-credentials.env"
+  mkdir "$DB_CRED_DIR"
+  printf 'prior\n' >"$DB_CRED_FILE"
+  cp "$DB_CRED_FILE" "$tmp/prior"
+  RUNTIME_WORKER_DSN=worker DB_DSN=owner DB_DIRECT_DSN=direct
+  install() { test "${!#}" = "$DB_CRED_DIR"; }
+  info() { :; }
+  die() { exit 1; }
+  # shellcheck source=/dev/null
+  source <(sed -n '/^persist_db_credentials() {/,/^}$/p' "$INSTALL")
+  if (
+    cat() {
+      printf partial
+      return 17
+    }
+    persist_db_credentials
+  ); then
+    echo 'install provision render: failed credential write accepted' >&2
+    exit 1
+  fi
+  cmp "$tmp/prior" "$DB_CRED_FILE"
+  test -z "$(find "$DB_CRED_DIR" -name 'db-credentials.env.*')"
+  persist_db_credentials
+  grep -Fxq 'DB_DIRECT_OWNER_DSN=direct' "$DB_CRED_FILE"
+  test "$(stat -c '%a' "$DB_CRED_FILE" 2>/dev/null || stat -f '%Lp' "$DB_CRED_FILE")" = 600
+)
+
 # Fresh Meet-off installs do not stage a sidecar under the installation
 # root. Generating the backup key must leave the caller's umask intact.
 (
   BACKUP_SIGNING_KEY_FILE="$tmp/backup-key"
   INSTALL_DIR="$tmp/fresh-install"
   info() { :; }
+  die() { exit 1; }
   sed -n '/^if \[ ! -f "\$BACKUP_SIGNING_KEY_FILE" \]; then$/,/^chmod 600 "\$BACKUP_SIGNING_KEY_FILE"$/p' "$INSTALL" >"$tmp/backup-step"
+  if (
+    openssl() {
+      printf partial
+      return 17
+    }
+    source "$tmp/backup-step"
+  ); then
+    echo 'install provision render: failed backup key generation accepted' >&2
+    exit 1
+  fi
+  test ! -e "$BACKUP_SIGNING_KEY_FILE"
+  test -z "$(find "$tmp" -name 'backup-key.*')"
+  : >"$BACKUP_SIGNING_KEY_FILE"
+  if (source "$tmp/backup-step"); then
+    echo 'install provision render: empty backup key reused' >&2
+    exit 1
+  fi
   for mask in 022 077; do
     umask "$mask"
     before="$(umask)"
@@ -424,7 +492,7 @@ config_env_heredoc() { # the runtime-account-readable config.env render body
   sed -n '/^cat > "\$CONFIG_ENV" <<ENV$/,/^ENV$/p' "$1"
 }
 cred_file_heredoc() { # the root-owned privileged-credential render body
-  sed -n '/cat > "\$DB_CRED_FILE" <<ENV/,/^ENV$/p' "$1"
+  sed -n '/cat > "\$cred_tmp" <<ENV/,/^ENV$/p' "$1"
 }
 summary_heredoc() { # the end-of-install summary (paths/modes only, no values)
   sed -n '/^cat <<DONE$/,/^DONE$/p' "$1"
@@ -436,8 +504,9 @@ arm_dsn_split_posture() {
   require_in "$target" 'credential directory constant' 'DB_CRED_DIR="$CONFIG_DIR/db-credentials.d"'
   require_in "$target" 'credential file constant' 'DB_CRED_FILE="$DB_CRED_DIR/db-credentials.env"'
   require_in "$target" 'credential render under private umask' '( umask 077'
-  require_in "$target" 'credential file heredoc target' 'cat > "$DB_CRED_FILE" <<ENV'
-  require_in "$target" 'credential file mode pinned 0600' 'chmod 600 "$DB_CRED_FILE"'
+  require_in "$target" 'credential file heredoc target' 'cat > "$cred_tmp" <<ENV || exit 1'
+  require_in "$target" 'credential file mode pinned 0600' 'chmod 600 "$cred_tmp" || exit 1'
+  require_in "$target" 'credential file publication' 'mv -fT "$cred_tmp" "$DB_CRED_FILE" || exit 1'
   require_in "$target" 'credential directory mode pinned 0750' 'chmod 0750 "$DB_CRED_DIR"'
   require_in "$target" 'config dir owned root (r3 ancestor — the old setjoin chown is REPLACED)' 'chown root:root "$CONFIG_DIR"'
   require_in "$target" 'config dir mode pinned 0755' 'chmod 0755 "$CONFIG_DIR"'
@@ -508,7 +577,8 @@ arm_dsn_split_posture() {
 arm_wp2_write_posture() {
   local target="$1"
   forbid_in "$target" 'retired credentials' 'UPDATER_'
-  require_in "$target" 'umask-077 for backup key' '( umask 077; openssl rand -hex 32 > "$BACKUP_SIGNING_KEY_FILE" )'
+  require_in "$target" 'umask-077 for backup key' '( umask 077; key_tmp=$(mktemp'
+  require_in "$target" 'backup key generated privately' 'openssl rand -hex 32 > "$key_tmp" || exit 1'
   require_in "$target" 'dedicated administrator handoff' 'DB_USER=setjoin_owner'
   require_in "$target" 'pristine bootstrap' 'pg_try_advisory_lock(21322,21840)'
   # ALTER ROLE passwords are stdin-fed only: no argv form anywhere (the
@@ -728,6 +798,57 @@ CASE
 fn_case "namespace guard: accept / rename-and-plant / restore / no-.old / writable-ancestor / widened-file / symlink" "$tmp/case.sh"
 
 echo "install provision render: namespace guard functional arms PASS"
+
+# Exercise the conditional call used by install.sh, where errexit is suppressed.
+cat >"$tmp/case.sh" <<'CASE'
+for fault in scan extract strip backup publish; do
+  (
+    base="$FX/split failure $fault"
+    INSTALL_DIR="$base/install"
+    mkdir -p "$INSTALL_DIR/releases/a"
+    ln -s releases/a "$INSTALL_DIR/current"
+    printf 'KEEP_ME=unchanged\nDB_OWNER_DSN=fixture\n' > "$base/config.env"
+    cp "$base/config.env" "$base/original"
+    fail_io() { touch "$base/injected"; return 2; }
+    scans=0
+    grep() {
+      if [ "$fault" = scan ]; then fail_io; return; fi
+      scans=$((scans + 1))
+      if [ "$fault" = extract ] && [ "$scans" = 2 ]; then
+        printf 'partial\n'
+        fail_io
+        return
+      fi
+      command grep "$@"
+    }
+    sed() {
+      if [ "$fault" = strip ]; then printf 'partial\n'; fail_io; return; fi
+      command sed "$@"
+    }
+    cat() {
+      if [ "$fault" = backup ]; then printf 'partial\n'; fail_io; return; fi
+      command cat "$@"
+    }
+    mv() {
+      if [ "$fault" = publish ]; then fail_io; return; fi
+      command mv "$@"
+    }
+    rerender() { touch "$base/rendered"; }
+    fn_assert_not "split must reject $fault failure" prepare_credential_migration \
+      "$base" "$base/cred.d" "$base/cred.d/db-credentials.env" "$base/config.env" rerender "$OWNER" "$GROUP" "$GROUP"
+    test -f "$base/injected"
+    cmp "$base/original" "$base/config.env"
+    test ! -e "$base/rendered"
+    if [ "$fault" = publish ]; then
+      cmp "$base/original" "$base/cred.d"/config.env.pre-dsn-split.*
+    else
+      test -z "$(find "$base" -name 'config.env.pre-dsn-split.*')"
+    fi
+    test -z "$(find "$base" -name 'config.env.??????' -o -name 'db-credentials.env*')"
+  )
+done
+CASE
+fn_case "split I/O failures preserve the sole source and publish nothing" "$tmp/case.sh"
 
 # Case B — the REAL legacy-migration ordering (r2-3 + Astra impl-HOLD): the
 # migration runs through prepare_credential_migration — entry validation,
@@ -990,7 +1111,7 @@ expect_fire 'config dir chown reverted to setjoin:setjoin' arm_dsn_split_posture
 # Plant 5 (WP-1): the credential file mode pin removed → the arm fires naming
 # the missing pattern.
 expect_fire 'credential file mode pin removed' arm_dsn_split_posture 'missing required pattern' \
-  '/^[[:space:]]*chmod 600 "\$DB_CRED_FILE"$/ { next } { print }'
+  '/^[[:space:]]*chmod 600 "\$cred_tmp"/ { next } { print }'
 
 # Plant 6 (redaction): a secret value echoed to the operator → the redaction
 # arm fires naming the variable.
@@ -1135,6 +1256,19 @@ ENV
     echo "install provision render: unexpected preserved RUST_WORKERS_ON='$RUST_WORKERS_ON'" >&2
     exit 1
   }
+
+  # Quoting in an EnvironmentFile must not become part of a worker or address.
+  cat >"$CONFIG_ENV" <<'ENV'
+RUST_WORKERS_ON="custom-worker,setup-control"
+GATEWAY_LISTEN="127.0.0.1:18090"
+GATEWAY_HTTPS_LISTEN=':18443'
+ENV
+  unset RUST_WORKERS_ON GATEWAY_LISTEN GATEWAY_HTTPS_LISTEN
+  source "$tmp/r3-workers.sh"
+  source <(sed -n -E '/^GATEWAY_(HTTPS_)?LISTEN="/p' "$INSTALL")
+  [ "$RUST_WORKERS_ON" = "custom-worker,setup-control,federation-residue-reap" ]
+  [ "$GATEWAY_LISTEN" = '127.0.0.1:18090' ]
+  [ "$GATEWAY_HTTPS_LISTEN" = ':18443' ]
 )
 
 echo "install provision render: PASS"

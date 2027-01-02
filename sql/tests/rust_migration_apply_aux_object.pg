@@ -1,10 +1,11 @@
 BEGIN;
-SELECT plan(19);
+SELECT plan(20);
 SELECT mk_account('m7-aux') AS mailbox_id \gset
 SELECT user_id AS user_id FROM mailboxes WHERE id=:mailbox_id \gset
 INSERT INTO calendars(mailbox_id,name,is_default) VALUES(:mailbox_id,'Migration',true);
 INSERT INTO addressbooks(mailbox_id,name,is_default) VALUES(:mailbox_id,'Migration',true);
 INSERT INTO migration_jobs(id,user_id,source_type,target_mailbox_id,status) VALUES(99646,:user_id,'ews',:mailbox_id,'pending');
+SELECT throws_ok($$SELECT rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000009','calendar','event','v1','calendar','upsert',repeat('a',64),'[]',NULL)$$,'BZ265','Migration source instance is not bound','job with a target mailbox requires a bound source');
 SELECT migration_source_bind(99646,'ews','ews:fixture',repeat('a',64));
 -- #317 item 3: calendar projection routes through jmap_calendar_event_set_create,
 -- decodes the created event id, bumps calendars.jmap_state, and commits atomically.
@@ -25,7 +26,7 @@ SELECT throws_ok($$SELECT rust_migration_apply_aux_object(99646,'00000000-0000-5
 SELECT is((SELECT display_name FROM contacts WHERE vcard_uid='m7-contact'),'Migrated contact','failed replacement retained original');
 SELECT is(rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000005','contact','contact','v2','contacts','delete',NULL,'[]',NULL)->>'outcome','deleted','contact tombstone commits atomically');
 SELECT is((SELECT count(*)::int FROM contacts c JOIN addressbooks a ON a.id=c.addressbook_id WHERE a.mailbox_id=:mailbox_id),0,'tombstone deleted contact');
-SELECT throws_ok($$SELECT rust_migration_apply_aux_object(999999999,'00000000-0000-5000-8000-000000000006','calendar','event','v1','calendar','upsert',repeat('a',64),'[]',NULL)$$,'BZ265','Migration source instance is not bound','unknown job grants no target authority');
+SELECT throws_ok($$SELECT rust_migration_apply_aux_object(999999999,'00000000-0000-5000-8000-000000000006','calendar','event','v1','calendar','upsert',repeat('a',64),'[]',NULL)$$,'BZ270','Migration target mailbox is missing','unknown job grants no target authority');
 -- #536: the definer projection takes a caller-chosen job id; only the worker credential runs it.
 SELECT is((SELECT bool_or(has_function_privilege(r,f::regprocedure,'EXECUTE')) FROM unnest(ARRAY['setjoin_app','public']) r,unnest(ARRAY['rust_migration_apply_aux_object(bigint,uuid,text,text,text,text,text,text,jsonb,text)','migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text)','migration_aux_object_complete(bigint,uuid,text,text,bigint)']) f),false,'aux-object reducers are not executable by the app or PUBLIC roles');
 SELECT is((SELECT bool_and(has_function_privilege('setjoin_worker',f::regprocedure,'EXECUTE')) FROM unnest(ARRAY['rust_migration_apply_aux_object(bigint,uuid,text,text,text,text,text,text,jsonb,text)','migration_aux_object_begin(bigint,uuid,text,text,text,text,text,text)','migration_aux_object_complete(bigint,uuid,text,text,bigint)']) f),true,'aux-object reducers are executable by the worker role');

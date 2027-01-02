@@ -86,6 +86,7 @@ fn authorize(
         || impersonator.is_some()
         || agent_grant.is_some()
         || user != admin
+        || user.1 == Generation(0)
         || !has_global(&["audit.export"])
     {
         return Err(Error::Forbidden);
@@ -333,6 +334,11 @@ mod tests {
         let stale = (actor, Generation(2));
         let granted = |wanted: &[&str]| wanted == ["audit.export"];
         assert_eq!(authorize(user, user, false, None, None, granted), Ok(()));
+        let zero = (actor, Generation(0));
+        assert_eq!(
+            authorize(zero, zero, false, None, None, granted),
+            Err(Error::Forbidden)
+        );
         for (admin, guest, impersonator, agent) in [
             (user, true, None, None),
             (user, false, Some(actor), None),

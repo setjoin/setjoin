@@ -19,6 +19,7 @@ import { createMailPagePersistence, mailPageStatements, MailPageCapacityError } 
 import { createSyncDeltaStep, createSyncWindowStep } from './steps';
 import { admitBatch, DEFAULT_BATCH_BUDGET } from './nativeBatch';
 import type { SyncCheckpoint } from './work-contract';
+import type { ScopeKey } from '$lib/sync/core/types';
 import { SyncCoordinator } from '$lib/sync/core/coordinator';
 import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
 
@@ -104,8 +105,8 @@ async function authorize({ bridge, store }: ReturnType<typeof nativeStore>) {
 	});
 }
 
-async function fixture() {
-	const { sqlite, bridge, store, controls, batches } = nativeStore();
+async function fixture(path = ':memory:') {
+	const { sqlite, bridge, store, controls, batches } = nativeStore(path);
 	const jobs = createDurableJobPersistence(bridge, { nowUtcMs: () => 1_000 });
 	await jobs.enqueueJob({ ...job });
 	const fence = (await jobs.claimLease(job.jobId, 'owner', 1_000))!;
@@ -120,6 +121,31 @@ async function fixture() {
 }
 
 describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
+	it('evicts expired bodies with their messages and rolls back all four tables on failure', async () => {
+		const { sqlite, store, controls } = nativeStore();
+		for (const receivedAt of [99, 100]) {
+			const id = String(receivedAt);
+			await store.upsertMessage({ ...toStored(email(id)), receivedAt });
+			sqlite.prepare('INSERT INTO bodies(id,text_body) VALUES (?,?)').run(id, 'cached');
+		}
+		const checkIds = (expected: string[]) => {
+			for (const query of [
+				'SELECT id FROM messages', 'SELECT id FROM messages_fts',
+				'SELECT id FROM bodies', 'SELECT message_id AS id FROM message_tags'
+			]) {
+				expect(sqlite.prepare(query).all().map(row => row.id).sort()).toEqual(expected);
+			}
+		};
+		controls.failCommit = true;
+		await expect(store.deleteOutOfWindow(100)).rejects.toThrow('injected commit failure');
+		checkIds(['100', '99']);
+		controls.failCommit = false;
+		expect(await store.deleteOutOfWindow(100)).toBe(1);
+		checkIds(['100']);
+		expect(await store.deleteOutOfWindow(100)).toBe(0);
+		checkIds(['100']);
+	});
+
 	it('commits page, tags, FTS and checkpoint in exactly one native batch', async () => {
 		const f = await fixture();
 		const result = await f.runWindow([email('1', ['a', 'b'])]);
@@ -139,6 +165,59 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 		}, null, 2));
 		// Unchanged checkpoint still matches one SQLite UPDATE; page effects are not the oracle.
 		expect(await f.page.commit(result.checkpoint)).toEqual({ kind: 'committed' });
+	});
+
+	it('keeps labels per message when a thread update is retried and the cache reopens', async () => {
+		// Gmail-style labels belong to each message. A shared thread and receivedAt
+		// must neither duplicate an Inbox row nor admit its unlabelled sibling.
+		const dir = mkdtempSync(join(tmpdir(), 'setjoin-mail-labels-'));
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+		const path = join(dir, 'mail.db');
+		const f = await fixture(path);
+		const original = { ...email('1', ['inbox', 'work']), threadId: 'shared', subject: 'Minutes' };
+		const first = await f.runWindow([
+			{ ...email('2', ['inbox', 'travel']), threadId: 'shared', subject: 'Minutes' },
+			original,
+			{ ...email('3', []), threadId: 'shared', subject: 'Minutes' },
+		]);
+		expect(await f.page.commit(first.checkpoint)).toEqual({ kind: 'committed' });
+
+		const revised = { ...original, threadId: 'split', subject: 'Agenda' };
+		const reply = { ...email('4', ['inbox', 'travel']), threadId: 'split', subject: 'Re: Agenda' };
+		const step = createSyncDeltaStep({
+			emailChanges: async () => ({ newState: '10', hasMoreChanges: false, created: ['4'], updated: ['1'], destroyed: [] }),
+			emailGet: async ({ ids }) => ({ list: [revised, reply].filter(m => ids.includes(m.id)), state: '10' }),
+		}, { nowMonoMs: () => 0 });
+		const update = await step({
+			store: f.page.store, accountId: job.accountId, signal: new AbortController().signal,
+			budget: { maxRecords: 64, maxBytes: 2 * 1024 * 1024, deadlineMonoMs: 5_000 },
+			checkpoint: { version: 1, cursor: 'delta:state:9' },
+		});
+		f.controls.failCommit = true;
+		await expect(f.page.commit(update.checkpoint)).rejects.toThrow('injected commit failure');
+		expect(await f.store.listInbox!('inbox', 10, 0, 'Minutes')).toMatchObject([
+			{ id: '1', threadId: 'shared' }, { id: '2', threadId: 'shared' },
+		]);
+		expect(await f.store.listInbox!('inbox', 10, 0, 'Agenda')).toEqual([]);
+		expect(await f.store.getMessage('4')).toBeNull();
+		expect((await f.jobs.readJob(job.jobId))?.checkpoint).toEqual(first.checkpoint);
+
+		delete f.controls.failCommit;
+		expect(await f.page.commit(update.checkpoint)).toEqual({ kind: 'committed' });
+		f.sqlite.close();
+		databases.splice(databases.indexOf(f.sqlite), 1);
+		const { store, bridge } = nativeStore(path, true);
+		await store.init();
+		expect(await store.listInbox!('inbox', 10, 0, 'Minutes')).toMatchObject([{ id: '2', threadId: 'shared' }]);
+		expect(await store.listInbox!('inbox', 10, 0, 'Agenda')).toMatchObject([
+			{ id: '1', threadId: 'split' }, { id: '4', threadId: 'split' },
+		]);
+		expect((await store.getMessage('1'))?.tagIds.sort()).toEqual(['inbox', 'work']);
+		expect((await store.getMessage('2'))?.tagIds.sort()).toEqual(['inbox', 'travel']);
+		expect(await store.getMessage('3')).toMatchObject({ threadId: 'shared', tagIds: [] });
+		expect((await store.getMessage('4'))?.tagIds.sort()).toEqual(['inbox', 'travel']);
+		const jobs = createDurableJobPersistence(bridge, { nowUtcMs: () => 1_002 });
+		expect((await jobs.readJob(job.jobId))?.checkpoint).toEqual({ version: 1, cursor: 'delta:state:10' });
 	});
 
 	it.each(['generation', 'lease', 'expiry', 'account', 'terminal'] as const)('refuses all effects if %s moves at the commit seam', async (change) => {
@@ -481,5 +560,223 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 			expect(fetched).toBe(1);
 			expect(await f.store.getMessage('huge')).toBeNull();
 		} finally { coordinator.dispose(); }
+	});
+});
+
+function historyContext(scope: ScopeKey, maxRecords: number) {
+	return {
+		scope, trigger: 'reconnect' as const, signal: new AbortController().signal,
+		budget: { maxRecords, maxBytes: 2 * 1024 * 1024, deadlineMonoMs: Number.MAX_SAFE_INTEGER },
+		fence: { sessionGeneration: 1, revocationEpoch: 0, isCommitAllowed: () => true, assertCommitAllowed() {} },
+	};
+}
+
+describe('reopening desktop history on SQLite', () => {
+	function fixtureHistory() {
+		const now = Date.parse('2026-12-29T00:00:00Z');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		onTestFinished(() => { clock.mockRestore(); });
+		const directory = mkdtempSync(join(tmpdir(), 'setjoin-window-'));
+		onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+		const path = join(directory, 'mail.db');
+		let f = nativeStore(path);
+		const server = { ids: ['3', '2', '1'], state: '31' };
+		const get = vi.fn(async ({ ids }: { ids: string[] }) => ({
+			state: server.state,
+			list: ids.filter(id => server.ids.includes(id)).map(id => ({
+				...email(id), receivedAt: new Date(now - (10 - Number(id)) * 1000).toISOString(),
+			})),
+		}));
+		const changes = vi.fn(async ({ sinceState }: { sinceState: string; maxChanges: number }) => ({
+			newState: server.state, hasMoreChanges: false, updated: [] as string[],
+			// jmap_email.sql:496–516 and jmap_email_changes.pg:20–38 collapse
+			// created + destroyed into no entry when both are on one page.
+			created: sinceState === '31' && server.state === '32' ? ['4'] : [],
+			destroyed: sinceState === '32' && server.state === '33' ? ['4'] : [],
+		}));
+		const jobs = () => createDurableJobPersistence(f.bridge);
+		const step = (maxRecords = 2) => {
+			const adapter = createOfflineMailSyncAdapter({
+				mailboxScopeId: '42', store: f.store, jobs: jobs(), maxOfflineDays: 30, maySync: () => true,
+				client: {
+					emailQuery: async (_filter, _sort, limit, position = 0) => ({
+						ids: server.ids.slice(position, position + limit), total: server.ids.length, queryState: 'q-' + server.state,
+					}),
+					emailGet: get, emailChanges: changes,
+				},
+			});
+			return adapter.runDeltaStep(historyContext(adapter.scope, maxRecords));
+		};
+		const reopen = () => {
+			f.sqlite.close();
+			databases.splice(databases.indexOf(f.sqlite), 1);
+			f = nativeStore(path, true);
+		};
+		const inbox = async () => (await f.store.listInbox!('inbox', 10, 0)).map(row => row.id);
+		const saved = async () => (await jobs().readJob('sync-mail:42'))!.checkpoint!.cursor!;
+		const replay = async () => JSON.parse((await saved()).slice('days:30:scan:'.length)).replay as string;
+		return { step, server, get, changes, reopen, inbox, saved, replay };
+	}
+
+	it.each([true, false])('omits a transient creation after reopening, intervening delta %s', async intervening => {
+		const f = fixtureHistory();
+		expect((await f.step()).kind).toBe('partial');
+		f.get.mockRejectedValueOnce(new Error('interrupted page'));
+		await expect(f.step()).rejects.toThrow('interrupted page');
+		f.reopen();
+		expect(await f.inbox()).toEqual(['3', '2']);
+		Object.assign(f.server, { ids: ['4', '3', '2', '1'], state: '32' });
+		expect(await f.step()).toMatchObject({ kind: 'partial', recordsProcessed: 0 });
+		f.reopen();
+		expect(await f.replay()).toBe('delta:state:31');
+		if (intervening) {
+			expect(await f.step()).toMatchObject({ kind: 'partial', recordsProcessed: 1 });
+			expect(await f.step()).toMatchObject({ kind: 'partial', recordsProcessed: 2 });
+			f.reopen();
+			expect(await f.inbox()).toEqual(['4', '3', '2']);
+		}
+
+		Object.assign(f.server, { ids: ['3', '2', '1'], state: '33' });
+		if (intervening) {
+			expect(await f.step()).toMatchObject({ kind: 'partial', recordsProcessed: 0 });
+			f.reopen();
+			expect(await f.replay()).toBe('delta:state:32');
+		}
+		expect(await f.step()).toMatchObject({ kind: 'partial', recordsProcessed: intervening ? 1 : 0 });
+		f.reopen();
+		expect(await f.inbox()).toEqual(['3', '2']);
+		expect((await f.step()).kind).toBe('partial');
+		expect((await f.step()).kind).toBe('deltaCatchup');
+		expect((await f.step()).kind).toBe('complete');
+		f.reopen();
+		expect(await f.saved()).toBe('days:30:delta:state:33');
+		expect(await f.inbox()).toEqual(['3', '2', '1']);
+		expect(f.changes.mock.calls.map(([args]) => args.sinceState))
+			.toEqual(intervening ? ['31', '32', '33'] : ['31', '33']);
+	});
+
+	it('reopens every split replay prefix through pending, destroyed and later changes', async () => {
+		const f = fixtureHistory();
+		await f.step();
+		Object.assign(f.server, { ids: ['5', '4', '2', '1'], state: '34' });
+		f.changes.mockResolvedValueOnce({
+			newState: '33', hasMoreChanges: true, created: ['5', '4'], updated: [], destroyed: ['3'],
+		}).mockResolvedValueOnce({
+			newState: '34', hasMoreChanges: false, created: [], updated: ['2'], destroyed: [],
+		});
+		await f.step();
+		for (const pending of [['4'], []]) {
+			expect(await f.step(1)).toMatchObject({ kind: 'partial', recordsProcessed: 1 });
+			f.reopen();
+			expect(JSON.parse((await f.replay()).slice('delta:page:'.length))).toEqual({
+				state: '33', hasMoreChanges: true, pending, destroyed: ['3'],
+			});
+			expect(f.changes).toHaveBeenCalledOnce();
+		}
+		await f.step(1);
+		f.reopen();
+		expect(await f.replay()).toBe('delta:state:33');
+		expect(await f.inbox()).toEqual(['5', '4', '2']);
+		expect((await f.step(1)).kind).toBe('partial');
+		f.reopen();
+		expect((await f.step()).kind).toBe('partial');
+		expect((await f.step()).kind).toBe('partial');
+		expect((await f.step()).kind).toBe('deltaCatchup');
+		expect((await f.step()).kind).toBe('complete');
+		f.reopen();
+		expect(await f.inbox()).toEqual(['5', '4', '2', '1']);
+		expect(f.changes.mock.calls.map(([args]) => args.sinceState)).toEqual(['31', '33', '34']);
+	});
+});
+
+describe('desktop history native byte admission', () => {
+	it.each([
+		{ page: 'terminal', delta: -512 }, { page: 'terminal', delta: 0 }, { page: 'terminal', delta: 1 },
+		{ page: 'skipped tail', delta: 0 },
+		{ page: 'window', delta: 0 }, { page: 'window', delta: 1 },
+		{ page: 'replay', delta: 0 }, { page: 'replay', delta: 1 },
+	])('reserves the exact $page cursor at the byte limit plus $delta bytes', async ({ page, delta }) => {
+		const now = Date.parse('2026-12-29T00:00:00Z');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		onTestFinished(() => { clock.mockRestore(); });
+		const f = nativeStore();
+		const jobs = createDurableJobPersistence(f.bridge);
+		const message = { ...email('7'), subject: '', receivedAt: new Date(now).toISOString() };
+		const row = { ...toStored(message), version: 31 };
+		const cutoff = now - 30 * 86_400_000;
+		const escaped = '"\\'.repeat(128);
+		const encode = (position: number) => 'window:page:' + JSON.stringify({
+			windowCutoffMs: cutoff, position, ...(position && { queryState: escaped, total: 2 }),
+		});
+		const scan = (anchor: string, position: number, replay?: string) => 'days:30:scan:' + JSON.stringify({
+			anchor, cutoff, days: 30, cursor: encode(position), replay,
+		});
+		let expected = 'days:30:delta:state:31';
+		if (page === 'window') expected = scan('31', 1);
+		if (page === 'replay') {
+			await jobs.enqueueJob({
+				...job, accountId: '42', jobId: 'sync-mail:42', coalescingKey: 'sync-mail:42', stepKind: 'delta',
+				checkpoint: { version: 1, cursor: scan(escaped, 0, 'delta:state:' + escaped) },
+			});
+			expected = scan(escaped, 0, 'delta:page:' + JSON.stringify({
+				state: '31', hasMoreChanges: true, pending: ['8'], destroyed: ['9'],
+			}));
+		}
+		const previous = (await jobs.readJob('sync-mail:42'))?.checkpoint?.cursor ?? null;
+		// Same parameter widths as the adapter's UUID and frozen lease timestamps.
+		const base = mailPageStatements([{ kind: 'upsert', message: row, postImage: row }], {
+			jobId: 'sync-mail:42', accountId: '42', generation: 1, nowUtcMs: now,
+			fence: { owner: 'x'.repeat(36), leaseExpiresAtMs: now + 60_000 },
+		}, { version: 1, cursor: expected });
+		const bytes = (batch: NativeBatchStatement[]) => batch.reduce((size, statement) =>
+			size + new TextEncoder().encode(statement.sql).length +
+			new TextEncoder().encode(JSON.stringify(statement.params ?? [])).length, 0);
+		const targetBytes = DEFAULT_BATCH_BUDGET.maxParamBytes + delta;
+		message.subject = 'x'.repeat(targetBytes - bytes(base));
+
+		// The last two IDs on the skipped tail are pending and absent, respectively.
+		const ids = page === 'skipped tail' ? ['7', '8', '9'] : ['7'];
+		if (page === 'skipped tail') {
+			const pending = vi.spyOn(f.store, 'pendingMessageIds').mockResolvedValueOnce(new Set(['8']));
+			onTestFinished(() => { pending.mockRestore(); });
+		}
+		const adapter = createOfflineMailSyncAdapter({
+			mailboxScopeId: '42', store: f.store, jobs, maxOfflineDays: 30, maySync: () => true,
+			client: {
+				emailQuery: async () => ({ ids, total: page === 'window' ? 2 : ids.length, queryState: escaped }),
+				emailGet: async ({ ids }) => ({
+					list: ids.filter(id => id !== '9').map(id => id === '7' ? message : email(id)), state: '31',
+				}),
+				emailChanges: async () => page === 'replay'
+					? { newState: '31', hasMoreChanges: true, created: ['7', '8'], updated: [], destroyed: ['9'] }
+					: { newState: '31', hasMoreChanges: false, created: [], updated: [], destroyed: [] },
+			},
+		});
+		if (page === 'terminal') {
+			const coordinator = new SyncCoordinator();
+			coordinator.register(adapter);
+			try {
+				coordinator.trigger(adapter.scope);
+				await coordinator.flush();
+				expect(coordinator.getState(adapter.consumerId, adapter.scope)).toMatchObject({
+					storageFull: delta > 0, backoffAttempt: 0,
+				});
+			} finally { coordinator.dispose(); }
+		} else {
+			const step = adapter.runDeltaStep(historyContext(adapter.scope, page === 'skipped tail' ? 64 : 1));
+			if (delta > 0) await expect(step).rejects.toMatchObject({ name: 'MailPageCapacityError', canYield: false });
+			else expect((await step).cursor).toBe(expected);
+		}
+		const saved = (await jobs.readJob('sync-mail:42'))?.checkpoint?.cursor ?? null;
+		if (delta > 0) {
+			expect(saved).toBe(previous);
+			expect(await f.store.getMessage('7')).toBeNull();
+		} else {
+			expect(saved).toBe(expected);
+			expect((await f.store.getMessage('7'))?.subject?.length).toBe(message.subject.length);
+			const committed = f.batches.find(batch => batch.some(statement => statement.params?.includes(expected)));
+			expect(bytes(committed ?? [])).toBe(targetBytes);
+			expect(await f.store.getMessage('8')).toBeNull();
+		}
 	});
 });

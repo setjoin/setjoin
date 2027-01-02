@@ -83,15 +83,12 @@ async fn source(owner: &tokio_postgres::Client, key: &str) -> Result<(i64, i64),
 }
 
 async fn snapshot(owner: &tokio_postgres::Client, sources: &[i64]) -> Result<Value, BoxError> {
-    let q = |sql: &'static str| {
-        let owner = owner;
-        async move {
-            let rows = owner.query(sql, &[&sources]).await?;
-            rows.iter()
-                .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(BoxError::from)
-        }
+    let q = |sql: &'static str| async move {
+        let rows = owner.query(sql, &[&sources]).await?;
+        rows.iter()
+            .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(BoxError::from)
     };
     Ok(json!({
         "users": q("SELECT jsonb_build_object('id',u.id,'source',l.source_id,'subject',l.external_subject,'state',l.state,'username',u.username,'email',u.email,'display',u.display_name,'first',u.first_name,'last',u.last_name,'title',u.job_title,'phone',u.phone,'enabled',u.enabled,'department',d.path)::text FROM user_identity_links l JOIN users u ON u.id=l.user_id LEFT JOIN departments d ON d.id=u.department_id WHERE l.source_id=ANY($1) ORDER BY l.source_id,l.external_subject").await?,
@@ -442,6 +439,29 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
 
     let result = async {
         let case = spec(action, label, &world);
+        if (action, label) == ("users-list", "success") {
+            // Exercise teardown with a local authority that has no source_id to sweep.
+            owner
+                .execute(
+                    "INSERT INTO identity_attribute_authority(user_id,field,authority_kind) \
+                     VALUES ($1,'manager_id','local')",
+                    &[&alice],
+                )
+                .await?;
+        }
+        // Groups use the primary domain or the first local domain, independent of user emails.
+        let group_domain: Option<String> = if action == "groups-create" && case.status == 201 {
+            owner
+                .query_one(
+                    "SELECT COALESCE((SELECT name FROM domains WHERE is_primary), \
+                                     (SELECT name FROM domains WHERE is_local LIMIT 1))",
+                    &[],
+                )
+                .await?
+                .try_get(0)?
+        } else {
+            None
+        };
         let calls: Arc<Mutex<Vec<Value>>> = Arc::default();
         let sink = calls.clone();
         let authserver = common::fake_upstream(move |req| {
@@ -595,7 +615,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                         if label == "sync" {
                             use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
                             let token = URL_SAFE_NO_PAD.encode(format!(
-                                r#"{{"sourceId":"{src_a}","updatedAt":"2026-10-01T12:00:03Z"}}"#
+                                r#"{{"sourceId":"{src_a}","updatedAt":"2026-10-01T12:00:03Z","id":"{bob}"}}"#
                             ));
                             location = Some(format!("/scim/v2/Users?syncToken={token}"));
                         }
@@ -720,8 +740,15 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                         } else {
                             json!(["ext-alice"])
                         };
-                        let row = json!({"id":id,"display":if label=="rls-members"{"T"}else{"New <Team>"},"email":format!("new-team-s{src_a}@{}",w.domain),
-                            "external":"new-team","members":members,"source":src_a});
+                        let domain = group_domain.as_deref().ok_or("missing SCIM group domain")?;
+                        let row = json!({
+                            "id": id,
+                            "display": if label == "rls-members" { "T" } else { "New <Team>" },
+                            "email": format!("new-team-s{src_a}@{domain}"),
+                            "external": "new-team",
+                            "members": members,
+                            "source": src_a
+                        });
                         if again {
                             check::same(
                                 "repeated group",
@@ -900,6 +927,15 @@ async fn cleanup(
             mailboxes.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
         ))
         .await?;
+    // The purge guard checks retention tags before the foreign key cascade runs.
+    owner
+        .execute(
+            "DELETE FROM message_retention_tags t USING messages m \
+             WHERE t.message_id = m.id AND t.received_at = m.received_at \
+             AND m.mailbox_id = ANY($1)",
+            &[&mailboxes],
+        )
+        .await?;
     owner
         .execute(
             "DELETE FROM messages WHERE mailbox_id=ANY($1)",
@@ -918,16 +954,28 @@ async fn cleanup(
     }
     // Ordinary deletes: the mailbox/user cascades (folders, journals, claims, lifecycle rows)
     // run, so no orphan survives to break the mailctl backup restore (#421).
+    let user_ids = users
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     owner
         .batch_execute(&format!(
-            "BEGIN; DELETE FROM message_trace WHERE details->>'mailbox_id' IN (SELECT id::text FROM mailboxes WHERE user_id=ANY(ARRAY[{users}]::bigint[])); \
-             DELETE FROM mailboxes WHERE user_id=ANY(ARRAY[{users}]::bigint[]); \
-             DELETE FROM users WHERE id=ANY(ARRAY[{users}]::bigint[]); COMMIT;",
-            users = users
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM identity_link_events WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[]) \
+             OR actor_user_id=ANY(ARRAY[{user_ids}]::bigint[]) \
+             OR link_id IN (SELECT id FROM user_identity_links WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[])); \
+             DELETE FROM identity_source_inbox i WHERE i.applied_event_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM identity_link_events e WHERE e.id=i.applied_event_id); \
+             COMMIT;"
+        ))
+        .await?;
+    owner
+        .batch_execute(&format!(
+            "BEGIN; DELETE FROM message_trace WHERE details->>'mailbox_id' IN (SELECT id::text FROM mailboxes WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[])); \
+             DELETE FROM mailboxes WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[]); \
+             DELETE FROM identity_attribute_authority WHERE user_id=ANY(ARRAY[{user_ids}]::bigint[]); \
+             DELETE FROM users WHERE id=ANY(ARRAY[{user_ids}]::bigint[]); COMMIT;"
         ))
         .await?;
     owner

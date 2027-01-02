@@ -10,6 +10,20 @@ export type Member = Schema['Notes.NoteMember'];
 export type Attachments = Schema['Notes.NoteAttachmentList'];
 export type Attachment = Schema['Notes.NoteAttachment'];
 export type Mutation = Schema['Notes.NoteMutation'];
+export type ConflictCopy = Required<Pick<Mutation, 'currentRevision' | 'conflictCopyId' | 'conflictCopyRevision'>>;
+
+// A stale save leaves the newer source intact and creates a distinct page at revision one.
+export function validConflictCopy(value: unknown, pageId: string, baseRevision: number): value is ConflictCopy {
+	if (!value || typeof value !== 'object' || !('currentRevision' in value)
+		|| !('conflictCopyId' in value) || !('conflictCopyRevision' in value)) return false;
+	const { currentRevision, conflictCopyId, conflictCopyRevision } = value;
+	return Number.isSafeInteger(baseRevision) && baseRevision > 0
+		&& typeof currentRevision === 'number' && Number.isSafeInteger(currentRevision)
+		&& currentRevision > baseRevision && conflictCopyRevision === 1
+		&& typeof conflictCopyId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(conflictCopyId)
+		&& conflictCopyId !== '00000000-0000-0000-0000-000000000000'
+		&& conflictCopyId.toLowerCase() !== pageId.toLowerCase();
+}
 
 export function validTreeVersion(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -19,8 +33,8 @@ export function noteText(node: unknown): string {
 	if (!node || typeof node !== 'object') return '';
 	if ('text' in node && typeof node.text === 'string') return node.text;
 	if (!('content' in node) || !Array.isArray(node.content)) return '';
-	const inline = 'type' in node && node.type === 'paragraph';
-	return node.content.map(noteText).join(inline ? '' : '\n');
+	const type = 'type' in node ? node.type : undefined;
+	return noteDisplayBlocks(type, node.content).map(noteText).join(type === 'paragraph' ? '' : '\n');
 }
 
 // Plain paragraphs are editable without losing marks or list structure.
@@ -47,6 +61,27 @@ export type NoteNode = {
 	attrs?: { checked?: boolean; start?: number };
 	marks?: { type: string; attrs?: { href: string } }[];
 };
+
+// A mark change can split one line into adjacent direct list runs. Use
+// temporary paragraphs for preview and reading only, leaving editor nodes intact.
+export function noteDisplayBlocks(type: unknown, children: NoteNode[]): NoteNode[] {
+	if (type !== 'listItem' && type !== 'taskItem') return children;
+	const blocks: NoteNode[] = [];
+	let line: NoteNode[] | undefined;
+	for (const child of children) {
+		if (child?.type !== 'text') {
+			line = undefined;
+			blocks.push(child);
+		} else {
+			if (!line) {
+				line = [];
+				blocks.push({ type: 'paragraph', content: line });
+			}
+			line.push(child);
+		}
+	}
+	return blocks;
+}
 
 export const MAX_NOTE_NODES = 2_000;
 

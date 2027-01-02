@@ -165,7 +165,7 @@ impl RetentionDeleteBlockGuard {
             || live
                 .holds
                 .is_some_and(|h| h.litigation || h.in_place || h.retention_lock);
-        if self.preserved && (self.floor_days..=self.maximum_days).contains(&live.retention_days) {
+        if (self.floor_days..=self.maximum_days).contains(&live.retention_days) {
             self.floor_days = live.retention_days;
         }
         Ok(())
@@ -219,15 +219,14 @@ impl RetentionDeleteBlockGuard {
         self.observe(live)?;
         // The ceiling was checked against the immutable start at construction.
         // Remember a stronger protected duration even on a refused request.
-        if self.preserved {
-            if !matches!(operation, Operation::Extend { retention_days } if retention_days > self.floor_days)
-            {
-                // A refused purge must not let a later extension rewind time.
-                if (self.last_seen..=MAX_UNIX_SECONDS).contains(&now) {
-                    self.last_seen = now;
-                }
-                return Err(Denial::Preserved);
+        if self.preserved
+            && !matches!(operation, Operation::Extend { retention_days } if retention_days > self.floor_days)
+        {
+            // A refused purge must not let a later extension rewind time.
+            if (self.last_seen..=MAX_UNIX_SECONDS).contains(&now) {
+                self.last_seen = now;
             }
+            return Err(Denial::Preserved);
         }
         if !(0..=MAX_UNIX_SECONDS).contains(&now) {
             return Err(Denial::InvalidTime);
@@ -573,6 +572,27 @@ mod tests {
         );
         assert_eq!(guard.check(locked, extend(7), 0), Err(Shortening));
         assert_eq!(guard.check(LIVE, Purge, 7 * DAY), Err(Preserved));
+    }
+
+    #[test]
+    fn restored_retention_cannot_be_shortened_without_a_hold() {
+        let extended = Snapshot {
+            retention_days: 5,
+            ..LIVE
+        };
+        for holds in [Some(CLEAR), None] {
+            let mut guard = guard();
+            assert_eq!(guard.observe(Snapshot { holds, ..extended }), Ok(()));
+            assert_eq!(guard.check(LIVE, Purge, 2 * DAY), Err(Shortening));
+            assert_eq!(
+                guard.check(extended, Delete, 5 * DAY - 1),
+                Err(RetentionActive)
+            );
+            assert_eq!(
+                guard.check(extended, Purge, 5 * DAY),
+                Ok(Decision::EligibleForDeletionReview)
+            );
+        }
     }
 
     #[test]

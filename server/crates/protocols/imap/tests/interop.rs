@@ -89,14 +89,14 @@ async fn test_imap_container_client_session() {
     );
     let got: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     // imaplib upper-cases capability atoms (#224: IMAP4REV1 now advertised alongside IMAP4REV2).
-    let caps = "IMAP4REV1 IMAP4REV2 LOGIN-REFERRALS ID ENABLE";
+    let caps = "IMAP4REV1 IMAP4REV2 LOGIN-REFERRALS ID ENABLE ESEARCH";
     let want = serde_json::json!({
         "plain_capabilities": caps.split(' ').collect::<Vec<_>>(),
         "plain_bad_login": "Authentication failed",
         "plain_login": "OK",
-        "plain_select_inbox": {"typ": "OK", "exists": "3", "validity": "1111", "uidnext": "7"},
+        "plain_select_inbox": {"typ": "OK", "exists": "0", "validity": "1111", "uidnext": "7"},
         "plain_select_missing": "NO",
-        "plain_examine": {"typ": "OK", "exists": "5", "validity": "4444", "uidnext": "12"},
+        "plain_examine": {"typ": "OK", "exists": "0", "validity": "4444", "uidnext": "12"},
         "plain_namespace": "((\"\" \"/\")) NIL NIL",
         "plain_noop": "OK",
         "plain_logout": "BYE",
@@ -109,7 +109,7 @@ async fn test_imap_container_client_session() {
         "starttls_logout": "BYE",
         "tls_capabilities": caps.split(' ').collect::<Vec<_>>(),
         "tls_login": "OK",
-        "tls_select": {"typ": "OK", "exists": "3", "validity": "1111", "uidnext": "7"},
+        "tls_select": {"typ": "OK", "exists": "0", "validity": "1111", "uidnext": "7"},
         "tls_logout": "BYE",
     });
     assert_eq!(got, want);

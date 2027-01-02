@@ -85,29 +85,14 @@ fn signed(value: AnyRef<'_>) -> Result<i64> {
         .decode_as::<i64>()
         .map_err(|_| ())
 }
-fn bits(value: AnyRef<'_>) -> Result<Vec<u8>> {
+fn bits(value: AnyRef<'_>) -> Result<BitStringRef<'_>> {
     let bitstring = value.decode_as::<BitStringRef>().map_err(|_| ())?;
     let unused = bitstring.unused_bits();
     let bytes = bitstring.raw_bytes();
     if unused != 0 && bytes.last().is_some_and(|b| b & ((1 << unused) - 1) != 0) {
         return Err(());
     }
-    // Go's BitString.RightAlign on an already decoded, canonical public value.
-    if unused == 0 {
-        return Ok(bytes.to_vec());
-    }
-    Ok(bytes
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            (b >> unused)
-                | if i == 0 {
-                    0
-                } else {
-                    bytes[i - 1] << (8 - unused)
-                }
-        })
-        .collect())
+    Ok(bitstring)
 }
 fn algorithm(mut input: &[u8]) -> Result<(String, Option<AnyRef<'_>>)> {
     let name = oid(&mut input)?;
@@ -116,6 +101,9 @@ fn algorithm(mut input: &[u8]) -> Result<(String, Option<AnyRef<'_>>)> {
     } else {
         Some(take(&mut input)?)
     };
+    if !input.is_empty() {
+        return Err(());
+    }
     Ok((name, params))
 }
 fn string(tag: u32, bytes: &[u8]) -> Result<String> {
@@ -135,10 +123,8 @@ fn string(tag: u32, bytes: &[u8]) -> Result<String> {
         20 => Ok(bytes.iter().map(|b| char::from(*b)).collect()),
         22 if bytes.is_ascii() => Ok(String::from_utf8(bytes.to_vec()).map_err(|_| ())?),
         30 if bytes.len() % 2 == 0 => {
-            let mut words: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|v| u16::from_be_bytes([v[0], v[1]]))
-                .collect();
+            let (pairs, _) = bytes.as_chunks::<2>();
+            let mut words: Vec<u16> = pairs.iter().copied().map(u16::from_be_bytes).collect();
             if words.last() == Some(&0) {
                 words.pop();
             }
@@ -176,20 +162,27 @@ pub fn common_name(name: &X509Name<'_>) -> String {
 }
 fn public_key(mut input: &[u8]) -> Result<()> {
     let (algorithm, params) = algorithm(tagged(&mut input, Tag::Sequence)?.value())?;
-    let key = bits(tagged(&mut input, Tag::BitString)?)?;
+    let key = bits(tagged(&mut input, Tag::BitString)?)?.as_bytes();
+    if !input.is_empty() {
+        return Err(());
+    }
     match algorithm.as_str() {
         "1.2.840.113549.1.1.1" => {
             if params.is_none_or(|p| p.tag() != Tag::Null || !p.value().is_empty()) {
                 return Err(());
             }
-            let mut data = key.as_slice();
+            let mut data = key.ok_or(())?;
             let mut fields = tagged(&mut data, Tag::Sequence)?.value();
             integer(tagged(&mut fields, Tag::Integer)?, true)?;
-            if signed(tagged(&mut fields, Tag::Integer)?)? <= 0 {
+            if signed(tagged(&mut fields, Tag::Integer)?)? <= 0
+                || !fields.is_empty()
+                || !data.is_empty()
+            {
                 return Err(());
             }
         }
         "1.2.840.10045.2.1" => {
+            let key = key.ok_or(())?;
             let params = params.ok_or(())?;
             if params.tag() != Tag::ObjectIdentifier {
                 return Err(());
@@ -201,10 +194,10 @@ fn public_key(mut input: &[u8]) -> Result<()> {
                 return Err(());
             }
             let valid = match curve.as_str() {
-                "1.3.132.0.33" => p224::PublicKey::from_sec1_bytes(&key).is_ok(),
-                "1.2.840.10045.3.1.7" => p256::PublicKey::from_sec1_bytes(&key).is_ok(),
-                "1.3.132.0.34" => p384::PublicKey::from_sec1_bytes(&key).is_ok(),
-                "1.3.132.0.35" => p521::PublicKey::from_sec1_bytes(&key).is_ok(),
+                "1.3.132.0.33" => p224::PublicKey::from_sec1_bytes(key).is_ok(),
+                "1.2.840.10045.3.1.7" => p256::PublicKey::from_sec1_bytes(key).is_ok(),
+                "1.3.132.0.34" => p384::PublicKey::from_sec1_bytes(key).is_ok(),
+                "1.3.132.0.35" => p521::PublicKey::from_sec1_bytes(key).is_ok(),
                 _ => false,
             };
             if !valid {
@@ -212,12 +205,12 @@ fn public_key(mut input: &[u8]) -> Result<()> {
             }
         }
         "1.3.101.112" | "1.3.101.110" => {
-            if params.is_some() || key.len() != 32 {
+            if params.is_some() || key.ok_or(())?.len() != 32 {
                 return Err(());
             }
         }
         "1.2.840.10040.4.1" => {
-            let mut value = key.as_slice();
+            let mut value = key.ok_or(())?;
             integer(tagged(&mut value, Tag::Integer)?, true)?;
             let p = params.ok_or(())?;
             if p.tag() != Tag::Sequence {
@@ -226,6 +219,9 @@ fn public_key(mut input: &[u8]) -> Result<()> {
             let mut values = p.value();
             for _ in 0..3 {
                 integer(tagged(&mut values, Tag::Integer)?, true)?;
+            }
+            if !value.is_empty() || !values.is_empty() {
+                return Err(());
             }
         }
         // Unknown public-key algorithms are opaque in Go's ParseCertificate.
@@ -260,6 +256,9 @@ fn uri(value: &str) -> Result<()> {
 }
 fn alternatives(mut input: &[u8]) -> Result<()> {
     let mut values = tagged(&mut input, Tag::Sequence)?.value();
+    if !input.is_empty() {
+        return Err(());
+    }
     while !values.is_empty() {
         let value = take(&mut values)?;
         match value.tag() {
@@ -271,10 +270,8 @@ fn alternatives(mut input: &[u8]) -> Result<()> {
                     uri(std::str::from_utf8(value.value()).map_err(|_| ())?)?;
                 }
             }
-            t if t == context(7, false) => {
-                if !matches!(value.value().len(), 4 | 16) {
-                    return Err(());
-                }
+            t if t == context(7, false) && !matches!(value.value().len(), 4 | 16) => {
+                return Err(());
             }
             _ => {}
         }
@@ -486,12 +483,19 @@ fn profile(der: &[u8]) -> Result<()> {
     name(tagged(&mut tbs, Tag::Sequence)?.value())?;
     let mut validity = tagged(&mut tbs, Tag::Sequence)?.value();
     for _ in 0..2 {
-        if !matches!(
-            take(&mut validity)?.tag(),
-            Tag::UtcTime | Tag::GeneralizedTime
-        ) {
+        let time = take(&mut validity)?;
+        let digits = match time.tag() {
+            Tag::UtcTime => 12,
+            Tag::GeneralizedTime => 14,
+            _ => return Err(()),
+        };
+        let value = time.value().strip_suffix(b"Z").ok_or(())?;
+        if value.len() != digits || !value.iter().all(u8::is_ascii_digit) {
             return Err(());
         }
+    }
+    if !validity.is_empty() {
+        return Err(());
     }
     name(tagged(&mut tbs, Tag::Sequence)?.value())?;
     public_key(tagged(&mut tbs, Tag::Sequence)?.value())?;
@@ -521,17 +525,24 @@ fn profile(der: &[u8]) -> Result<()> {
                     critical,
                     tagged(&mut fields, Tag::OctetString)?.value(),
                 )?;
+                if !fields.is_empty() {
+                    return Err(());
+                }
             }
         }
     }
     Ok(())
 }
 
-pub fn parse(der: &[u8]) -> Result<X509Certificate<'_>> {
-    profile(der)?;
-    let (remaining, certificate) = x509_parser::parse_x509_certificate(der).map_err(|_| ())?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseError;
+
+pub fn parse(der: &[u8]) -> std::result::Result<X509Certificate<'_>, ParseError> {
+    profile(der).map_err(|_| ParseError)?;
+    let (remaining, certificate) =
+        x509_parser::parse_x509_certificate(der).map_err(|_| ParseError)?;
     if !remaining.is_empty() {
-        return Err(());
+        return Err(ParseError);
     }
     Ok(certificate)
 }
@@ -540,4 +551,19 @@ pub fn parse(der: &[u8]) -> Result<X509Certificate<'_>> {
 /// establish trust, verify a signature, or check the validity window.
 pub fn accepts_der(der: &[u8]) -> bool {
     parse(der).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{common_name, X509Name};
+    use x509_parser::prelude::FromDer;
+
+    #[test]
+    fn bmp_common_name_uses_big_endian_and_strips_terminal_nul() -> Result<(), &'static str> {
+        let der = b"\x30\x11\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x1e\x06\x00A\x03\xa9\x00\x00";
+        let (remaining, name) = X509Name::from_der(der).map_err(|_| "invalid test name")?;
+        assert!(remaining.is_empty());
+        assert_eq!(common_name(&name), "A\u{03a9}");
+        Ok(())
+    }
 }

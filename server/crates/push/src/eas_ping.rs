@@ -152,9 +152,9 @@ impl Guard {
             return Err(Denial::Unauthorized);
         }
         if !matches!(live.auth_generation, Some(1..)) {
+            // The scope still matches for recording a committed device revocation.
             self.revoked = true;
             self.evict_waiters();
-            return Err(Denial::Unauthorized);
         }
         Ok(())
     }
@@ -186,11 +186,17 @@ impl Guard {
         Ok(())
     }
 
-    fn check_binding(&mut self, live: Binding, revoking: bool) -> Result<(), Denial> {
+    fn check_binding(&mut self, live: Binding, committed: bool) -> Result<(), Denial> {
         if live.device_id <= 0 || live.enrollment_generation == 0 {
             return Err(Denial::Unauthorized);
         }
-        self.refresh(live.access)?;
+        // A committed reenrollment or revocation can arrive after owner renewal.
+        // Check its scope without reopening or rolling back owner authority.
+        if committed && live.access.auth_generation <= self.access.auth_generation {
+            self.check_scope(live.access)?;
+        } else {
+            self.refresh(live.access)?;
+        }
         if let Some(device) = self.devices.get_mut(&live.device_id) {
             if live.enrollment_generation < device.generation {
                 return Err(Denial::Unauthorized);
@@ -200,7 +206,7 @@ impl Guard {
                 device.generation = live.enrollment_generation;
                 device.revoked = false;
             }
-            if device.revoked && !revoking {
+            if device.revoked && !committed {
                 return Err(Denial::Unauthorized);
             }
         }
@@ -221,11 +227,16 @@ impl Guard {
     /// Record a committed enrollment change or device revocation, even between waits.
     /// Repeated events cannot reset a revoked enrollment.
     pub fn refresh_binding(&mut self, live: Binding, revoked: bool) -> Result<(), Denial> {
-        self.check_binding(live, revoked)?;
+        self.check_binding(live, true)?;
         let device = self.device_slot(live)?;
         if revoked {
             device.revoked = true;
             device.active = None;
+            if !matches!(live.access.auth_generation, Some(1..)) {
+                return Err(Denial::Unauthorized);
+            }
+        } else if device.revoked || self.revoked || live.access != self.access {
+            return Err(Denial::Unauthorized);
         }
         Ok(())
     }
@@ -845,6 +856,161 @@ mod tests {
         assert!(sibling.revocation().has_changed().is_ok());
         assert_eq!(
             guard.finish(&sibling, OTHER, now),
+            Ok(Completion::BeforeDeadline)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn device_revocation_during_owner_revocation_survives_renewal() -> Result<(), Denial> {
+        let mut guard = Guard::new(OWNER)?;
+        let now = Instant::now();
+        let wait = start(&mut guard, LIVE, now)?;
+        guard.revoke(OWNER)?;
+        assert!(wait.revocation().has_changed().is_err());
+        guard.refresh_binding(LIVE, true)?;
+        guard.refresh_binding(LIVE, true)?;
+        assert_eq!(guard.refresh(OWNER), Err(Denial::Unauthorized));
+        assert_eq!(
+            start(&mut guard, OTHER, now).err(),
+            Some(Denial::Unauthorized)
+        );
+
+        let access = Access {
+            auth_generation: Some(405),
+            ..OWNER
+        };
+        guard.refresh(access)?;
+        let revoked = Binding { access, ..LIVE };
+        assert_eq!(
+            start(&mut guard, revoked, now).err(),
+            Some(Denial::Unauthorized)
+        );
+        let sibling = start(&mut guard, Binding { access, ..OTHER }, now)?;
+        let renewed = Binding {
+            enrollment_generation: 607,
+            ..revoked
+        };
+        let _wait = start(&mut guard, renewed, now)?;
+        assert!(sibling.revocation().has_changed().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn device_revocation_with_missing_authority_survives_owner_renewal() -> Result<(), Denial> {
+        let now = Instant::now();
+        for auth_generation in [None, Some(0)] {
+            let mut guard = Guard::new(OWNER)?;
+            let sibling = start(&mut guard, OTHER, now)?;
+            let mut missing = LIVE;
+            missing.access.auth_generation = auth_generation;
+            let mut foreign = missing;
+            foreign.access.tenant_id = 1;
+            assert_eq!(
+                guard.refresh_binding(foreign, true),
+                Err(Denial::Unauthorized)
+            );
+            assert!(sibling.revocation().has_changed().is_ok());
+            let wait = start(&mut guard, LIVE, now)?;
+            assert_eq!(
+                guard.refresh_binding(missing, true),
+                Err(Denial::Unauthorized)
+            );
+            assert!(wait.revocation().has_changed().is_err());
+            assert!(sibling.revocation().has_changed().is_err());
+            assert_eq!(guard.refresh(OWNER), Err(Denial::Unauthorized));
+
+            let access = Access {
+                auth_generation: Some(405),
+                ..OWNER
+            };
+            guard.refresh(access)?;
+            let revoked = Binding { access, ..LIVE };
+            assert_eq!(
+                start(&mut guard, revoked, now).err(),
+                Some(Denial::Unauthorized)
+            );
+            let _sibling = start(&mut guard, Binding { access, ..OTHER }, now)?;
+            let renewed = Binding {
+                enrollment_generation: 607,
+                ..revoked
+            };
+            let _wait = start(&mut guard, renewed, now)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_device_revocation_survives_owner_renewal_until_reenrollment() -> Result<(), Denial> {
+        let mut guard = Guard::new(OWNER)?;
+        let now = Instant::now();
+        guard.refresh_binding(LIVE, false)?;
+        let access = Access {
+            auth_generation: Some(405),
+            ..OWNER
+        };
+        guard.refresh(access)?;
+        let current = Binding { access, ..LIVE };
+        let wait = start(&mut guard, current, now)?;
+        let sibling = start(&mut guard, Binding { access, ..OTHER }, now)?;
+
+        guard.refresh_binding(LIVE, true)?;
+        assert!(wait.revocation().has_changed().is_err());
+        assert_eq!(
+            start(&mut guard, current, now).err(),
+            Some(Denial::Unauthorized)
+        );
+        let renewed = Binding {
+            enrollment_generation: 607,
+            ..current
+        };
+        let replacement = start(&mut guard, renewed, now)?;
+        assert_eq!(guard.refresh_binding(LIVE, true), Err(Denial::Unauthorized));
+        assert!(sibling.revocation().has_changed().is_ok());
+        assert_eq!(
+            guard.finish(&replacement, renewed, now),
+            Ok(Completion::BeforeDeadline)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_reenrollment_closes_only_the_superseded_wait() -> Result<(), Denial> {
+        let now = Instant::now();
+        let mut guard = Guard::new(OWNER)?;
+        let access = Access {
+            auth_generation: Some(405),
+            ..OWNER
+        };
+        guard.refresh(access)?;
+        let current = Binding { access, ..LIVE };
+        let wait = start(&mut guard, current, now)?;
+        let sibling = start(&mut guard, Binding { access, ..OTHER }, now)?;
+        let delayed = Binding {
+            enrollment_generation: 607,
+            ..LIVE
+        };
+
+        assert_eq!(
+            start(&mut guard, delayed, now).err(),
+            Some(Denial::Unauthorized)
+        );
+        assert!(wait.revocation().has_changed().is_ok());
+        assert_eq!(
+            guard.refresh_binding(delayed, false),
+            Err(Denial::Unauthorized)
+        );
+        assert!(wait.revocation().has_changed().is_err());
+        assert!(sibling.revocation().has_changed().is_ok());
+        assert_eq!(guard.finish(&wait, current, now), Err(Denial::Unauthorized));
+        assert_eq!(
+            start(&mut guard, current, now).err(),
+            Some(Denial::Unauthorized)
+        );
+        let renewed = Binding { access, ..delayed };
+        let replacement = start(&mut guard, renewed, now)?;
+        assert_eq!(
+            guard.finish(&replacement, renewed, now),
             Ok(Completion::BeforeDeadline)
         );
         Ok(())

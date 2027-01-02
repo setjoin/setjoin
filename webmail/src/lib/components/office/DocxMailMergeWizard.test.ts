@@ -100,7 +100,7 @@ describe('DOCX mail merge', () => {
 		setup();
 		const first = tab('Source');
 		first.focus();
-		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey', 'isComposing']) {
 			expect(await fireEvent.keyDown(first, { key: 'ArrowRight', [modifier]: true })).toBe(true);
 			expect(first).toHaveAttribute('aria-selected', 'true');
 			expect(first).toHaveFocus();
@@ -231,7 +231,194 @@ describe('DOCX mail merge', () => {
 		expect(onDispatch).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ cells: ['eve@example.org', 'Ada', '0012'] },
+		{ cells: ['ada@example.org', 'Ada', '0013'] }
+	])('invalidates the prepared batch when preview data changes at the same version %o', async ({ cells }) => {
+		const { rerender, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		await rerender({ sources: [{ ...csv, rows: csv.rows.map(row => ({ ...row })) }] });
+		expect(button('Dispatch batch')).toBeEnabled();
+		await rerender({ sources: [{ ...csv, rows: [{ ...csv.rows[0], cells }, csv.rows[1]] }] });
+		expect(screen.getByRole('alert')).toHaveTextContent('could not be verified');
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+	});
+
+	it('invalidates a confirmed batch when its source ID becomes ambiguous', async () => {
+		const { rerender, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		const other = { ...csv, rows: [{ rowIndex: 2, cells: ['other@example.org', 'Other', ''] }] };
+		await rerender({ sources: [csv, other] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(button('Preview recipients')).toBeDisabled();
+		await rerender({ sources: [csv, other, xlsx] });
+		expect(screen.getByLabelText('Data source')).toHaveValue(xlsx.id);
+	});
+
+	it.each(['Email', 'name', ' '])('blocks ambiguous column %j even when the preview values would match', async header => {
+		const { rerender, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		await rerender({ sources: [{
+			...csv, headers: [...csv.headers, header],
+			rows: csv.rows.map(row => ({ ...row, cells: [...row.cells, 'other@example.org'] }))
+		}] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(button('Preview recipients')).toBeDisabled();
+		expect(screen.getByRole('alert')).toHaveTextContent('blank or duplicate column names');
+		expect(onPrepare).toHaveBeenCalledOnce();
+	});
+
+	it('blocks ambiguous merge fields and requires a fresh review after correction', async () => {
+		const { rerender, placeholders, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		await rerender({ placeholders: [placeholders[0], { name: 'Name', required: false }] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate merge fields');
+		expect(tab('Recipients')).toBeDisabled();
+		expect(button('Preview recipients')).toBeDisabled();
+		expect(onPrepare).toHaveBeenCalledOnce();
+		await rerender({ placeholders: [{ name: null as unknown as string, required: true }] });
+		expect(screen.getByLabelText('Recipient email')).toBeDisabled();
+		expect(button('Preview recipients')).toBeDisabled();
+		await rerender({ placeholders });
+		await prepare();
+		expect(check()).not.toBeChecked();
+		expect(onDispatch).not.toHaveBeenCalled();
+	});
+
+	it('keeps preview disabled when the only source entry is missing', () => {
+		const sources = [csv];
+		Reflect.deleteProperty(sources, 0);
+		setup(approved, sources);
+		expect(screen.getByRole('status')).toHaveTextContent('No CSV or XLSX');
+		expect(button('Preview recipients')).toBeDisabled();
+	});
+
+	it('blocks a missing header before matching columns', () => {
+		const headers = [...csv.headers];
+		Reflect.deleteProperty(headers, 1);
+		setup(approved, [{ ...csv, headers }]);
+		expect(screen.getByRole('alert')).toHaveTextContent('blank or duplicate column names');
+		expect(button('Preview recipients')).toBeDisabled();
+	});
+
+	it('blocks a missing source row before previewing recipients', () => {
+		const rows = [...csv.rows];
+		Reflect.deleteProperty(rows, 1);
+		setup(approved, [{ ...csv, rows }]);
+		expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate row numbers');
+		expect(button('Preview recipients')).toBeDisabled();
+	});
+
+	it('distinguishes a missing optional cell from a confirmed blank value', async () => {
+		const { rerender, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		const cells = [...csv.rows[1].cells];
+		Reflect.deleteProperty(cells, 2);
+		await rerender({ sources: [{ ...csv, rows: [csv.rows[0], { ...csv.rows[1], cells }] }] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(screen.getByText('Invalid cell value')).toBeVisible();
+		await click('Prepare batch');
+		expect(onPrepare).toHaveBeenLastCalledWith(expect.objectContaining({ rowIndices: [2] }));
+	});
+
+	it.each([0, 1, 2])('excludes a non-text value in column %i before checking the row', async index => {
+		const cells = [...csv.rows[1].cells];
+		Reflect.set(cells, index, 42);
+		const { onPrepare } = setup(approved, [{ ...csv, rows: [csv.rows[0], { ...csv.rows[1], cells }] }]);
+		await click('Preview recipients');
+		expect(screen.getByRole('status')).toHaveTextContent('1 ready · 1 excluded');
+		await click('Prepare batch');
+		expect(onPrepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rowIndices: [2] }));
+	});
+
+	it('invalidates approval when an excluded row shares a prepared row number', async () => {
+		const { rerender, onPrepare, onDispatch } = setup();
+		await prepare();
+		await fireEvent.click(check());
+		expect(button('Dispatch batch')).toBeEnabled();
+		const excluded = { rowIndex: 2, cells: ['', 'Other', ''] };
+		await rerender({ sources: [{ ...csv, rows: [...csv.rows, excluded] }] });
+		expect(button('Dispatch batch')).toBeDisabled();
+		await click('Dispatch batch');
+		expect(onDispatch).not.toHaveBeenCalled();
+		await click('Back');
+		expect(button('Prepare batch')).toBeDisabled();
+		await click('Back');
+		expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate row numbers');
+		expect(onPrepare).toHaveBeenCalledOnce();
+	});
+
+	it.each([3, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+		'blocks ambiguous or invalid source row number %s', rowIndex => {
+			setup(approved, [{ ...csv, rows: [{ ...csv.rows[0], rowIndex }, csv.rows[1]] }]);
+			expect(button('Preview recipients')).toBeDisabled();
+			expect(tab('Recipients')).toBeDisabled();
+			expect(screen.getByRole('alert')).toHaveTextContent('invalid or duplicate row numbers');
+		}
+	);
+
+	it.each([{ format: 'unknown' }, { format: 'xlsx' }, { format: 'xlsx', sheet: ' ' }])(
+		'cannot reuse CSV approval or prepare a batch with an invalid source %o', async change => {
+			const { rerender, onPrepare, onDispatch } = setup();
+			await prepare();
+			await fireEvent.click(check());
+			expect(button('Dispatch batch')).toBeEnabled();
+			await rerender({ sources: [{ ...csv, ...change } as MergeSource] });
+			expect(button('Dispatch batch')).toBeDisabled();
+			await click('Dispatch batch');
+			expect(onDispatch).not.toHaveBeenCalled();
+			await click('Back');
+			expect(button('Prepare batch')).toBeDisabled();
+			await click('Back');
+			expect(button('Preview recipients')).toBeDisabled();
+			expect(screen.getByRole('alert')).toHaveTextContent('Choose a CSV file or an XLSX worksheet');
+			expect(onPrepare).toHaveBeenCalledOnce();
+		}
+	);
+
+	it('requires new consent when the sender or reviewer changes under the same digest', async () => {
+		const { rerender, onDispatch } = setup();
+		await prepare();
+		const dual = { ...approved, policy: 'dualReview' as const, reviewer: 'Jo' };
+		for (const batch of [dual, { ...dual, reviewer: 'Sam' }, { ...dual, reviewer: 'Sam', sender: 'sam@example.org' }]) {
+			await fireEvent.click(check());
+			expect(button('Dispatch batch')).toBeEnabled();
+			await rerender({ batch });
+			expect(check()).not.toBeChecked();
+			expect(button('Dispatch batch')).toBeDisabled();
+		}
+		expect(onDispatch).not.toHaveBeenCalled();
+	});
+
 	it.each<Partial<MergeBatch>>([
+		{ sender: null as unknown as string }, { policy: 'dualReview', reviewer: 1 as unknown as string },
 		{ policy: 'unknown' }, { policy: 'dualReview' }, { approval: 'revoked' },
 		{ approval: 'invalidated' }, { approval: 'rejected' }
 	])('blocks dispatch under an unavailable policy or decision %o', async change => {
@@ -336,8 +523,11 @@ describe('DOCX mail merge', () => {
 
 	it('rejects an invalid digest and lets the operator retry preparation', async () => {
 		const { onPrepare, onDispatch } = setup();
-		onPrepare.mockReturnValueOnce('invalid');
+		onPrepare.mockReturnValueOnce('invalid').mockReturnValueOnce([digest] as unknown as string);
 		await click('Preview recipients');
+		await click('Prepare batch');
+		expect(screen.getByRole('alert')).toHaveTextContent('missing or invalid');
+		expect(tab('Approval')).toBeDisabled();
 		await click('Prepare batch');
 		expect(screen.getByRole('alert')).toHaveTextContent('missing or invalid');
 		expect(tab('Approval')).toBeDisabled();
@@ -395,6 +585,32 @@ describe('DOCX mail merge', () => {
 		await rerender({ revoked: true });
 		expect(screen.queryByRole('progressbar')).toBeNull();
 		expect(screen.queryByText('ben@example.org')).toBeNull();
+	});
+
+	it('keeps missing receipt slots unresolved without losing other receipts', async () => {
+		const { rerender } = setup();
+		await dispatch();
+		const receipts = [...running.receipts];
+		Reflect.deleteProperty(receipts, 0);
+		await rerender({ batch: { ...running, receipts } });
+		expect(screen.getByRole('status')).toHaveTextContent('Running · 1 of 2 resolved');
+		expect(screen.getByRole('row', { name: /ben@example.org/ })).toHaveTextContent('Awaiting receipt');
+		expect(screen.getByRole('row', { name: /ada@example.org/ })).toHaveTextContent('Succeeded');
+	});
+
+	it('keeps conflicting receipts unresolved in either order and accepts identical replays', async () => {
+		const { rerender } = setup();
+		await dispatch();
+		const [unknown, succeeded] = running.receipts;
+		const final = { ...unknown, state: 'succeeded' as const };
+		for (const receipts of [[unknown, final, succeeded], [succeeded, final, unknown]]) {
+			await rerender({ batch: { ...running, receipts } });
+			expect(screen.getByRole('status')).toHaveTextContent('Running · 1 of 2 resolved');
+			expect(screen.getByRole('row', { name: /ben@example.org/ })).toHaveTextContent('Awaiting receipt');
+			expect(button('Pause')).toBeEnabled();
+		}
+		await rerender({ batch: { ...running, receipts: [succeeded, final, { ...final }] } });
+		expect(screen.getByRole('status')).toHaveTextContent('Complete · 2 of 2 resolved');
 	});
 
 	it('counts final failures as resolved and removes controls on completion', async () => {

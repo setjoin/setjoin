@@ -186,8 +186,8 @@ SELECT is((SELECT policy_key FROM eas_partnership_apply(:a,:dev,'ack_policy',3,3
 RESET ROLE;
 SET LOCAL ROLE setjoin_worker;
 INSERT INTO eas_device_partnerships(tenant_id,mailbox_id,user_id,device_id,
-  policy_key,policy_key_generation,grant_generation,policy_status)
-  VALUES (:tenant,:b,:ub,:dev_b,4294967294,4294967294,4294967294,'active');
+  policy_key,policy_key_generation,grant_generation,policy_status,has_been_active)
+  VALUES (:tenant,:b,:ub,:dev_b,4294967294,4294967294,4294967294,'active',true);
 RESET ROLE;
 SET LOCAL ROLE setjoin_app;
 SELECT set_config('app.current_user_id',:ub::text,true),set_config('app.current_mailbox_id',:b::text,true),

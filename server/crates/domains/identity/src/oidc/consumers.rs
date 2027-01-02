@@ -27,13 +27,21 @@ pub fn access(key: &SigningKey, cipher: &CodeCipher, issuer: &str, token: &str) 
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs() as i64;
+    access_claims(&claims, issuer, now)
+}
+
+fn access_claims(claims: &serde_json::Value, issuer: &str, now: i64) -> Option<Access> {
     if claims["iss"] != issuer || claims["exp"].as_i64()? <= now {
         return None;
     }
-    let subject = claims["sub"].as_str().unwrap_or("").to_owned();
+    if let Some(nbf) = claims.get("nbf") {
+        if now < nbf.as_i64()? {
+            return None;
+        }
+    }
     Some(Access {
-        id: claims["jti"].as_str().unwrap_or("").into(),
-        subject,
+        id: claims["jti"].as_str().filter(|id| !id.is_empty())?.into(),
+        subject: claims["sub"].as_str().filter(|s| !s.is_empty())?.into(),
     })
 }
 struct Live {
@@ -139,9 +147,9 @@ pub async fn revoke(
     if id.is_empty() {
         return Err(OAuthError::new("invalid_client", "invalid authorization"));
     }
-    let client = client(exec, id)
+    let client = lookup_client(exec, id)
         .await
-        .map_err(|_| OAuthError::new("invalid_client", ""))?;
+        .map_err(ClientLookupError::token_error)?;
     if basic.is_some() || !password.is_empty() {
         if !secret(exec, id, password).await {
             return Err(OAuthError::new(
@@ -216,6 +224,19 @@ pub async fn revoke(
         ..e
     })
 }
+// The OP signs access and ID tokens with the same key. Only an ID token
+// names the authorized party. An expired ID token remains a valid logout hint.
+fn logout_client(claims: &serde_json::Value) -> Option<&str> {
+    let azp = claims["azp"].as_str().filter(|id| !id.is_empty())?;
+    match &claims["aud"] {
+        serde_json::Value::String(aud) if aud == azp => Some(azp),
+        serde_json::Value::Array(aud) => (aud.iter().all(serde_json::Value::is_string)
+            && aud.iter().any(|v| v.as_str() == Some(azp)))
+        .then_some(azp),
+        _ => None,
+    }
+}
+
 pub async fn end_session(
     exec: &AuthDb,
     key: &SigningKey,
@@ -230,7 +251,8 @@ pub async fn end_session(
             .verify(get("id_token_hint"))
             .filter(|c| c["iss"] == issuer)
             .ok_or_else(|| OAuthError::new("invalid_request", "id_token_hint invalid"))?;
-        let azp = claims["azp"].as_str().unwrap_or("");
+        let azp = logout_client(&claims)
+            .ok_or_else(|| OAuthError::new("invalid_request", "id_token_hint invalid"))?;
         if !id.is_empty() && id != azp {
             return Err(OAuthError::new(
                 "invalid_request",
@@ -275,4 +297,47 @@ pub async fn end_session(
     } else {
         query_response("/", &[("state", get("state"))], false)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_claims_enforce_the_not_before_and_expiry_boundaries() {
+        let mut claims = json!({
+            "iss": "issuer", "sub": "7", "jti": "token", "nbf": 100, "exp": 110
+        });
+        assert!(access_claims(&claims, "issuer", 99).is_none());
+        assert!(access_claims(&claims, "issuer", 100).is_some());
+        assert!(access_claims(&claims, "issuer", 109).is_some());
+        assert!(access_claims(&claims, "issuer", 110).is_none());
+        for invalid in [json!(null), json!("100"), json!(false)] {
+            claims["nbf"] = invalid;
+            assert!(access_claims(&claims, "issuer", 100).is_none());
+        }
+    }
+
+    #[test]
+    fn access_tokens_and_logout_hints_require_distinct_claims() {
+        let mut claims = json!({
+            "iss": "issuer", "sub": "7", "aud": ["client"], "client_id": "client",
+            "exp": 110, "iat": 100, "nbf": 100, "jti": "token"
+        });
+        assert!(access_claims(&claims, "issuer", 100).is_some());
+        assert_eq!(logout_client(&claims), None);
+        claims["jti"] = json!("");
+        assert!(access_claims(&claims, "issuer", 100).is_none());
+        claims.as_object_mut().unwrap().remove("jti");
+        claims["azp"] = json!("client");
+        assert!(access_claims(&claims, "issuer", 100).is_none());
+        assert_eq!(logout_client(&claims), Some("client"));
+        claims["exp"] = json!(1);
+        claims["aud"] = json!("client");
+        assert_eq!(logout_client(&claims), Some("client"));
+        claims["aud"] = json!(["other"]);
+        assert_eq!(logout_client(&claims), None);
+        claims["aud"] = json!(["client", null]);
+        assert_eq!(logout_client(&claims), None);
+    }
 }

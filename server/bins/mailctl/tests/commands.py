@@ -187,8 +187,6 @@ def verify(case, got):
             args[2] in ("-h", "--help", "--unknown", "--password-stdin=maybe")
             or args[2] == "--email"
             and len(args) == 3
-            or command != "user password"
-            and args[2] in ("--json", "--quiet")
         )
     ):
         return verify_option(got, command, args[2])

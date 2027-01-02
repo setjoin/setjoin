@@ -1,3 +1,7 @@
+import { SvelteSet } from 'svelte/reactivity';
+import { hasGrant, hasMissingEntry } from './evidenceBounds';
+import { compareInstants, instant } from './evidenceTime';
+
 // W23 Stage 0. Only synthetic, public labels and audit references belong in fixtures.
 // No decision here grants access, persists an audit record or changes a live switch.
 export const posture = Object.freeze({ enabledByDefault: false, liveVerification: 'pending' });
@@ -13,18 +17,20 @@ export type Decision = Readonly<{
 function approval(decision: Decision, permission: Permission) {
 	const actor = decision.actor.trim();
 	const reason = decision.reason.trim();
-	if (decision.confirmed !== true || !decision.permissions.includes(permission) || !actor || !reason) {
+	if (decision.confirmed !== true || !hasGrant(decision.permissions, permission) || !actor || !reason) {
 		return null;
 	}
 	return Object.freeze({ actor, reason });
 }
 
 function unique(values: readonly string[]) {
-	return values.every(value => value.trim() !== '') && new Set(values).size === values.length;
+	return !hasMissingEntry(values) && values.every(value => typeof value === 'string' && value.trim() !== '')
+		&& new SvelteSet(values).size === values.length;
 }
 
 // Restrict fixture destinations to public test labels. Never echo credentials or signed URLs.
 function fixtureUrl(value: string) {
+	if (typeof value !== 'string') return false;
 	try {
 		const url = new URL(value);
 		return url.protocol === 'https:' && url.hostname.endsWith('.test') &&
@@ -60,10 +66,15 @@ function featureRow(row: Feature) {
 
 export function registry(result: ReadResult<Feature>, permissions: readonly Permission[] = []) {
 	const features = typeof result === 'string' ? [] : result;
-	const status = typeof result === 'string' ? result
-		: unique(features.map(row => row.key)) ? 'ready' : 'failed';
+	const valid = typeof result !== 'string' && !hasMissingEntry(features) &&
+		unique(features.map(row => row.key)) && features.every(row =>
+			['protocol', 'workload', 'security_policy', 'unknown'].includes(row.category) &&
+			typeof row.name === 'string' && typeof row.defaultEnabled === 'boolean' &&
+			(row.storedEnabled === null || typeof row.storedEnabled === 'boolean') &&
+			(row.gatewayEffective === null || typeof row.gatewayEffective === 'boolean'));
+	const status = result === 'loading' ? 'loading' : valid ? 'ready' : 'failed';
 	const rows = Object.freeze(status === 'ready' ? features.map(featureRow) : []);
-	const canEdit = status === 'ready' && permissions.includes('system.config');
+	const canEdit = status === 'ready' && hasGrant(permissions, 'system.config');
 	return Object.freeze({ status, rows, canEdit, canRetry: status === 'failed',
 		canEnforce: canEdit && !rows.some(row => row.category === 'unknown') });
 }
@@ -80,11 +91,11 @@ export function findFeatures(view: Registry, query = '', differencesOnly = false
 type Target = Readonly<{ key: string; enabled: boolean }>;
 
 export function previewPreset(view: Registry, targets: readonly Target[], trigger: string) {
-	if (!view.canEdit || !targets.length || !unique(targets.map(item => item.key))) return null;
+	if (!view.canEdit || !targets.length || hasMissingEntry(targets) || !unique(targets.map(item => item.key))) return null;
 	const byKey = new Map(view.rows.map(row => [row.key, row]));
 	const items = targets.flatMap(({ key, enabled }) => {
 		const row = byKey.get(key);
-		if (!row || row.category === 'unknown' || key === 'dengbao.sod_mode') return [];
+		if (!row || row.category === 'unknown' || key === 'dengbao.sod_mode' || typeof enabled !== 'boolean') return [];
 		const current = row.storedEnabled ?? row.defaultEnabled;
 		const direction = current === enabled ? 'unchanged' : enabled ? 'enable' : 'disable';
 		return [Object.freeze({ row, enabled, direction })];
@@ -138,6 +149,7 @@ export function reviewOffice(draft: OfficeDraft) {
 	const { providerId, expectedGeneration, proofDiscoveryUrl, wopiPublicBaseUrl, editorUrl,
 		buildId, privateAllowHosts, privateAllowCidrs, reason } = draft;
 	if (!providerId.trim() || !reason.trim() || !Number.isSafeInteger(expectedGeneration) ||
+		hasMissingEntry(privateAllowHosts) || hasMissingEntry(privateAllowCidrs) ||
 		expectedGeneration < 0 || ![proofDiscoveryUrl, wopiPublicBaseUrl, editorUrl].every(fixtureUrl)) {
 		return null;
 	}
@@ -155,7 +167,8 @@ export function saveOffice(review: OfficeReview, decision: Decision, receipt: Sa
 	const audit = approval(decision, 'office.manage');
 	const { providerId, expectedGeneration, reason } = review.fields;
 	if (!audit || audit.reason !== reason || !receipt || receipt.providerId !== providerId ||
-		receipt.generation !== expectedGeneration + 1 || !receipt.configSha256.trim() ||
+		!Number.isSafeInteger(receipt.generation) || receipt.generation !== expectedGeneration + 1 ||
+		typeof receipt.configSha256 !== 'string' || !receipt.configSha256.trim() ||
 		receipt.routeState !== 'connected_inactive' || receipt.qualified !== false) return null;
 	const { generation, configSha256 } = receipt;
 	const edit = Object.freeze({ ...review.fields, expectedGeneration: generation });
@@ -176,10 +189,10 @@ export function reviewActivation(saved: Saved, activeId: string | null, check: Q
 	nowMs: number) {
 	const { providerId, generation, configSha256 } = saved;
 	const matches = check && check.providerId === providerId && check.providerGeneration === generation &&
-		check.configSha256 === configSha256 && check.qualificationId === activeId &&
-		check.qualificationId.trim() !== '';
+		check.configSha256 === configSha256 && typeof activeId === 'string' &&
+		activeId.trim() !== '' && check.qualificationId === activeId;
 	const status = !check ? 'pending' : !matches ? 'stale' : check.status !== 'passed' ? check.status
-		: Number.isFinite(nowMs) && Date.parse(check.expiresAt) > nowMs ? 'passed' : 'expired';
+		: Number.isSafeInteger(nowMs) && compareInstants(check.expiresAt, nowMs) > 0 ? 'passed' : 'expired';
 	const target = status === 'passed' && check ? Object.freeze({ providerId, generation, configSha256,
 		qualificationId: check.qualificationId, expiresAt: check.expiresAt,
 		buildId: saved.edit.buildId, scope: 'all' as const }) : null;
@@ -198,10 +211,11 @@ type ActivationReceipt = Readonly<{
 export function activateOffice(target: Activation, decision: Decision, nowMs: number,
 	receipt: ActivationReceipt | null, reloaded: (Provider & Readonly<{ routeState: string }>) | null) {
 	const audit = approval(decision, 'office.manage');
-	if (!audit || !Number.isFinite(nowMs) || !(Date.parse(target.expiresAt) > nowMs)) return null;
+	if (!audit || !Number.isSafeInteger(nowMs) || !(compareInstants(target.expiresAt, nowMs) > 0)) return null;
 	const enabled = receipt !== null && reloaded !== null && receipt.providerId === target.providerId &&
-		receipt.generation === target.generation + 1 && receipt.qualificationId === target.qualificationId &&
-		receipt.scope.type === target.scope && Object.keys(receipt.scope).length === 1 &&
+		Number.isSafeInteger(receipt.generation) && receipt.generation === target.generation + 1 &&
+		receipt.qualificationId === target.qualificationId &&
+		receipt.scope?.type === target.scope && Object.keys(receipt.scope).length === 1 &&
 		receipt.routeState === 'active_for_scope' && reloaded.routeState === receipt.routeState &&
 		reloaded.providerId === target.providerId && reloaded.generation === receipt.generation &&
 		reloaded.configSha256 === target.configSha256;
@@ -220,6 +234,9 @@ type Log = Readonly<{
 }>;
 
 export function eventChoices(catalog: readonly string[], selected: readonly string[], toggle?: string) {
+	if (hasMissingEntry(catalog) || hasMissingEntry(selected)) {
+		return Object.freeze({ choices: Object.freeze([]), eventTypes: Object.freeze([]), count: 0 });
+	}
 	const pressed = new Set(selected);
 	if (toggle && catalog.includes(toggle)) {
 		if (pressed.has(toggle)) pressed.delete(toggle);
@@ -256,35 +273,40 @@ function subscription({ id, url, eventTypes, isActive }: Subscription) {
 }
 
 export function subscriptions(result: ReadResult<Subscription>): Hooks {
-	const rows = typeof result === 'string' ? [] : result.map(subscription);
-	const valid = rows.every(row => Number.isSafeInteger(row.id) && row.id > 0 &&
-		fixtureUrl(row.url) && unique(row.eventTypes)) && new Set(rows.map(row => row.id)).size === rows.length;
-	const status: Hooks['status'] = typeof result === 'string' ? result
+	const rows = typeof result === 'string' ? [] : result;
+	const valid = typeof result !== 'string' && !hasMissingEntry(rows) &&
+		rows.every(row => Number.isSafeInteger(row.id) && row.id > 0 &&
+			typeof row.isActive === 'boolean' && fixtureUrl(row.url) && unique(row.eventTypes)) &&
+		new SvelteSet(rows.map(row => row.id)).size === rows.length;
+	const status: Hooks['status'] = result === 'loading' ? 'loading'
 		: !valid ? 'failed' : rows.length ? 'ready' : 'empty';
-	return Object.freeze({ status, rows: Object.freeze(valid ? rows : []), log: null, review: null,
+	return Object.freeze({ status, rows: Object.freeze(valid ? rows.map(subscription) : []), log: null, review: null,
 		pending: null, result: null, created: null, oneTimeSecret: null, lastConfirmed: null });
 }
 
 // The frozen loading snapshot identifies a request even for A -> B -> A.
 export function openLog(state: Hooks, id: number, systemConsole: boolean): Hooks {
 	const row = state.rows.find(item => item.id === id);
-	const log: Log | null = systemConsole && row
+	const log: Log | null = systemConsole === true && row
 		? Object.freeze({ id, url: row.url, status: 'loading', rows: Object.freeze([]) }) : null;
 	return Object.freeze({ ...state, log });
 }
 
 export function receiveLog(state: Hooks, request: Log, result: readonly Delivery[] | 'failed'): Hooks {
 	if (state.log !== request || request.status !== 'loading') return state;
-	const rows = result === 'failed' ? [] : result.map(({ eventType, status, createdAt }) =>
+	const failed = result === 'failed' || hasMissingEntry(result)
+		|| result.some(row => !Number.isFinite(instant(row.createdAt)));
+	const rows = failed ? [] : result.map(({ eventType, status, createdAt }) =>
 		Object.freeze({ eventType, status, createdAt }));
-	const status: Log['status'] = result === 'failed' ? 'failed' : rows.length ? 'ready' : 'never-delivered';
+	const status: Log['status'] = failed ? 'failed' : rows.length ? 'ready' : 'never-delivered';
 	const log: Log = Object.freeze({ ...request, status, rows: Object.freeze(rows) });
 	return Object.freeze({ ...state, log });
 }
 
 export function reviewWebhook(state: Hooks, action: Action): Hooks {
 	if (state.pending || state.status === 'loading' || state.status === 'failed') return state;
-	const target = action.kind === 'create' ? action : state.rows.find(row => row.id === action.id);
+	const target = action.kind === 'create' ? action
+		: action.kind === 'rotate' || action.kind === 'delete' ? state.rows.find(row => row.id === action.id) : null;
 	if (!target || !fixtureUrl(target.url) || !unique(target.eventTypes) ||
 		(action.kind === 'create' && !target.eventTypes.length)) {
 		return Object.freeze({ ...state, review: null, result: 'failed', created: null, oneTimeSecret: null });
@@ -324,15 +346,15 @@ export function settleWebhook(state: Hooks, request: Request, receipt: HookRecei
 		return Object.freeze({ ...done, rows, status: rows.length ? 'ready' : 'empty',
 			log: state.log?.id === review.id ? null : state.log, result: 'deleted' });
 	}
-	if (!receipt.secret.trim()) return failed;
+	if (typeof receipt.secret !== 'string' || !receipt.secret.trim()) return failed;
 	const oneTimeSecret: Hooks['oneTimeSecret'] = '••••';
 	if (receipt.kind === 'rotate') return Object.freeze({ ...done, result: 'rotated', oneTimeSecret });
 	const { id, url, reloaded } = receipt;
 	if (!Number.isSafeInteger(id) || id < 1 || state.rows.some(row => row.id === id) ||
 		url !== review.url || !['self', 'organization'].includes(receipt.scope)) return failed;
 	const created = Object.freeze({ id, url, scope: receipt.scope });
-	if (!reloaded || reloaded.id !== id || reloaded.url !== url ||
-		reloaded.eventTypes.length !== review.eventTypes.length ||
+	if (!reloaded || reloaded.id !== id || reloaded.url !== url || typeof reloaded.isActive !== 'boolean' ||
+		hasMissingEntry(reloaded.eventTypes) || reloaded.eventTypes.length !== review.eventTypes.length ||
 		!review.eventTypes.every(event => reloaded.eventTypes.includes(event))) {
 		return Object.freeze({ ...done, created, result: 'unconfirmed', oneTimeSecret });
 	}

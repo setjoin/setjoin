@@ -72,10 +72,10 @@ impl Scenario<'_> {
             "invalid-form" => problem(400, self.path, "invalid request body"),
             "invalid-input" | "json-type" | "duplicate-null" | "trailing-value"
             | "unknown-number" => problem(400, self.path, "token is required"),
-            "unknown" | "revoked" | "disabled" | "expired" => wire(200, json!({"active":false})),
-            "success" | "client-basic" | "client-post" | "client-cross" | "app-password" => {
-                self.active_token(self.kind == "app-password")
+            "unknown" | "revoked" | "disabled" | "expired" | "app-password" => {
+                wire(200, json!({"active":false}))
             }
+            "success" | "client-basic" | "client-post" | "client-cross" => self.active_token(false),
             _ => unreachable!(),
         }
     }

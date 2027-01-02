@@ -39,7 +39,7 @@ struct Spec {
     queued: &'static str,
 }
 
-const SPECS: [Spec; 6] = [
+const SPECS: [Spec; 7] = [
     Spec {
         key: "q1",
         status: "pending",
@@ -94,6 +94,17 @@ const SPECS: [Spec; 6] = [
         mailbox: Some(true),
         queued: "2026-10-01T10:00:00Z",
     },
+    Spec {
+        key: "q7",
+        status: "uncertain",
+        attempts: 0,
+        error: Some(
+            "SMTP delivery uncertain without a matching claim. Manual reconciliation required.",
+        ),
+        rcpts: &["held@ext.test"],
+        mailbox: Some(true),
+        queued: "2026-10-01T09:59:59Z",
+    },
 ];
 
 pub async fn seed(
@@ -123,7 +134,7 @@ pub async fn seed(
             // The summary's oldest-minutes figure needs a stable age: 90 minutes plus the
             // seed's position, so it renders "90 min" however slowly the case runs.
             let queued = if action == "summary" {
-                "now() - interval '90 minutes' + (6 - ".to_owned()
+                "now() - interval '90 minutes' + (7 - ".to_owned()
                     + &spec.key[1..]
                     + ") * interval '1 second'"
             } else {
@@ -186,7 +197,8 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         (_, "bad-id") => "abc".to_string(),
         (_, "missing") => "999999999".to_string(),
         ("retry", "already") => var("q5").to_string(),
-        ("retry", "sending") => var("q6").to_string(),
+        ("retry" | "bounce", "sending") => var("q6").to_string(),
+        ("retry" | "bounce", "uncertain") => var("q7").to_string(),
         ("retry", "bounced") => var("q4").to_string(),
         ("retry", "pending") => var("q1").to_string(),
         ("bounce", "delivered") => var("q5").to_string(),
@@ -200,6 +212,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         ("list", "deferred") => "?status=deferred",
         ("list", "bounced") => "?status=bounced",
         ("list", "sending") => "?status=sending",
+        ("list", "uncertain") => "?status=uncertain",
         ("list", "delivered") => "?status=delivered",
         ("list", "failed") => "?status=failed",
         ("list", "held") => "?status=held",
@@ -270,7 +283,7 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
         "bounce" if label == "delivered" => Ok(error(500, "database error")),
         "retry" => {
             let key = match label {
-                "already" | "bounced" | "sending" | "missing" => {
+                "already" | "bounced" | "sending" | "uncertain" | "missing" => {
                     return Ok(error(404, "item not found or not retriable"))
                 }
                 "pending" => "q1",
@@ -287,7 +300,9 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
         }
         "bounce" => {
             let key = match label {
-                "missing" => return Ok(error(404, "item not found")),
+                "missing" | "sending" | "uncertain" => {
+                    return Ok(error(404, "item not found or not eligible for bounce"))
+                }
                 "deferred" => "q2",
                 "bounced-again" => "q4",
                 "success" | "scoped" | "repeat" => "q1",
@@ -313,7 +328,7 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
                     json!({"id":uuid,"action_kind":"dsn","fire_at":time,"payload":{"queue_id":id},
                            "status":"pending","attempts":0,"locked_until":null,"locked_by":null,
                            "last_error":null,"dedup_key":dedup,"mailbox_id":mailbox,
-                           "created_at":time,"updated_at":time}));
+                           "created_at":time,"updated_at":time,"send_handed_off_at":null}));
             }
             Ok(Reply::empty(204))
         }
@@ -325,12 +340,13 @@ fn list(case: &Case<'_>) -> Result<Reply, BoxError> {
     // Queue fixtures run newest to oldest, including the other mailbox and one unowned row.
     let selected: &[usize] = match case.label {
         "success" | "scoped" | "all" | "bad-limit" | "negative-offset" | "zero-limit"
-        | "big-limit" | "max-limit" => &[0, 1, 2, 3, 4, 5],
+        | "big-limit" | "max-limit" => &[0, 1, 2, 3, 4, 5, 6],
         "empty" | "unknown-status" => &[],
         "pending" => &[0],
         "deferred" => &[1, 2],
         "bounced" | "failed" => &[3],
         "sending" => &[5],
+        "uncertain" => &[6],
         "delivered" => &[4],
         "held" | "status-limit" => &[2],
         "limit" => &[0, 1],

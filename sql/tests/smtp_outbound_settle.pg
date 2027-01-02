@@ -1,24 +1,41 @@
 -- SMTP DATA confirmations are settled by the cross-tenant worker.
 BEGIN;
-SELECT plan(34);
+SELECT plan(51);
 SELECT mk_account('smtp-settle') AS mailbox \gset
 SELECT mk_account('smtp-other') AS other \gset
-INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, mailbox_id, status)
+INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, mailbox_id, status, requires_binarymime)
 VALUES ('<smtp-settle@test>', 'sender@local.test',
-        ARRAY['one@dest.test','two@dest.test','three@dest.test'], 'raw', :mailbox, 'sending')
-RETURNING id AS queue_id, xmin::text AS claim \gset
+        ARRAY['one@dest.test','two@dest.test','three@dest.test'], 'raw', :mailbox, 'pending', true)
+RETURNING id AS queue_id, xmin::text AS version \gset
 SELECT count(*) AS prior FROM rust_operation_receipts WHERE family='smtp' AND command='outbound' \gset
 
 INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, status, attempt_count)
-VALUES ('<smtp-refusal@test>', 'sender@local.test', ARRAY['outside@dest.test'], 'raw', 'sending', 19)
-RETURNING id AS refused_id, xmin::text AS refused_claim \gset
+VALUES ('<smtp-refusal@test>', 'sender@local.test', ARRAY['outside@dest.test'], 'raw', 'pending', 19)
+RETURNING id AS refused_id, xmin::text AS refused_version \gset
 
 INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, status, attempt_count)
 VALUES ('<smtp-mixed@test>', 'sender@local.test', ARRAY['first@dest.test','same@dest.test','same@dest.test'],
-        'raw', 'sending', 19)
-RETURNING id AS mixed_id, xmin::text AS mixed_claim \gset
+        'raw', 'pending', 19)
+RETURNING id AS mixed_id, xmin::text AS mixed_version \gset
+
+SET LOCAL ROLE setjoin_worker;
+SET LOCAL synchronous_commit = off;
+SELECT claim FROM smtp_outbound_claim(:queue_id, :mailbox, 0, :'version') \gset
+SELECT is(current_setting('synchronous_commit'), 'on', 'the claim requests WAL flush through COMMIT');
+SELECT claim AS refused_claim FROM smtp_outbound_claim(:refused_id, NULL, 19, :'refused_version') \gset
+SELECT claim AS mixed_claim FROM smtp_outbound_claim(:mixed_id, NULL, 19, :'mixed_version') \gset
+RESET ROLE;
 
 SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT * FROM public.smtp_outbound_claims$$, '42501',
+          'permission denied for table smtp_outbound_claims', 'application role cannot read SMTP claims');
+SELECT ok(NOT has_function_privilege(current_user,
+          'public.smtp_outbound_claim(bigint,bigint,integer,text)', 'EXECUTE') AND
+          NOT has_function_privilege(current_user,
+          'public.smtp_outbound_progress(bigint,bigint,integer,text,text,integer,text)', 'EXECUTE') AND
+          NOT has_function_privilege(current_user,
+          'public.smtp_outbound_recover(bigint,bigint,integer,text)', 'EXECUTE'),
+          'application role cannot claim, renew or recover deliveries');
 SELECT throws_ok(format(
     $$SELECT public.smtp_outbound_settle(%s,%s,0,%L,ARRAY[false,true,false],'mx.dest.test','retry')$$,
     :queue_id, :mailbox, :'claim'), '42501', 'permission denied for function smtp_outbound_settle',
@@ -41,8 +58,19 @@ SELECT throws_ok(format(
     'an indeterminate decision cannot drop a remaining recipient');
 SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
           :prior::bigint, 'rejected claims and malformed results produce no receipts');
+SET LOCAL synchronous_commit = off;
+SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,0,:'claim','begin',2,NULL), 'open second position');
+SELECT is(current_setting('synchronous_commit'), 'on', 'the pre-transfer checkpoint survives an asynchronous worker default');
+SET LOCAL synchronous_commit = off;
+SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,0,:'claim','accepted',2,'mx.dest.test'),
+          'checkpoint a complete final reply');
+SELECT is(current_setting('synchronous_commit'), 'on', 'the final acceptance forces a durable COMMIT');
+SET LOCAL synchronous_commit = off;
 SELECT public.smtp_outbound_settle(:queue_id, :mailbox, 0, :'claim',
        ARRAY[false,true,false], 'mx.dest.test', 'retry') AS operation \gset
+SELECT is(current_setting('synchronous_commit'), 'on', 'settlement flushes the narrowed envelope and its receipt');
+SELECT ok((SELECT requires_binarymime FROM outbound_queue WHERE id=:queue_id AND mailbox_id=:mailbox),
+          'a partial retry keeps the declared binary requirement on the remaining recipients');
 SELECT is((SELECT status FROM outbound_queue WHERE id=:queue_id), 'deferred',
           'partial acceptance defers the failed recipients');
 SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE id=:queue_id),
@@ -69,8 +97,13 @@ SELECT is((SELECT count(*) FROM message_trace WHERE message_id='<smtp-refusal@te
           0::bigint, 'a rejected message has no delivered trace');
 SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
           :prior::bigint+1, 'no receipt for a refusal or a bounce');
-UPDATE outbound_queue SET status='sending' WHERE id=:queue_id AND mailbox_id=:mailbox
-RETURNING xmin::text AS retry_claim \gset
+UPDATE outbound_queue SET next_attempt_at=now() WHERE id=:queue_id AND mailbox_id=:mailbox
+RETURNING xmin::text AS retry_version \gset
+SELECT claim AS retry_claim FROM smtp_outbound_claim(:queue_id,:mailbox,1,:'retry_version') \gset
+SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,1,:'retry_claim','begin',2,NULL),
+          'the next claim uses the narrowed recipient list');
+SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,1,:'retry_claim','accepted',2,'mx.dest.test'),
+          'checkpoint the second remaining recipient before local failure');
 RESET ROLE;
 CREATE FUNCTION pg_temp.smtp_skip_effect() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RETURN NULL; END $$;
@@ -85,6 +118,12 @@ SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE id=:queue_id),
           ARRAY['one@dest.test','three@dest.test'], 'skipped receipt rolls back recipient narrowing');
 SELECT is((SELECT count(*) FROM message_trace WHERE message_id='<smtp-settle@test>' AND event='delivered'),
           1::bigint, 'skipped receipt rolls back the delivered trace');
+SELECT is((SELECT accepted FROM smtp_outbound_claims WHERE queue_id=:queue_id AND mailbox_id=:mailbox),
+          ARRAY[false,true], 'the rolled-back settlement retains its durable checkpoint');
+SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,1,:'retry_claim','begin',1,NULL),
+          'the remaining position can be sent');
+SELECT ok(smtp_outbound_progress(:queue_id,:mailbox,1,:'retry_claim','accepted',1,'mx.dest.test'),
+          'checkpoint both remaining recipients');
 RESET ROLE;
 DROP TRIGGER smtp_skip_receipt ON public.rust_operation_receipts;
 CREATE TRIGGER smtp_skip_trace BEFORE INSERT ON public.message_trace
@@ -104,10 +143,16 @@ SET LOCAL ROLE setjoin_worker;
 SELECT public.smtp_outbound_settle(:queue_id, :mailbox, 1, :'retry_claim',
        ARRAY[true,true], 'mx.dest.test', NULL) AS retry_operation \gset
 SELECT isnt(:'retry_operation'::uuid, :'operation'::uuid, 'a later attempt has its own opaque operation');
+SELECT ok((SELECT requires_binarymime FROM outbound_queue WHERE id=:queue_id AND mailbox_id=:mailbox),
+          'failed settlement, stale replay and the final successful attempt preserve the transfer mode');
 SELECT is((SELECT status FROM outbound_queue WHERE id=:queue_id), 'delivered',
           'all remaining recipients are delivered');
 SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
           :prior::bigint+2, 'one new receipt for the second attempt');
+SELECT ok(smtp_outbound_progress(:mixed_id,NULL,19,:'mixed_claim','begin',3,NULL),
+          'open only the second copy of the same recipient');
+SELECT ok(smtp_outbound_progress(:mixed_id,NULL,19,:'mixed_claim','accepted',3,'mx.dest.test'),
+          'checkpoint the repeated address by ordinal');
 SELECT ok(public.smtp_outbound_settle(:mixed_id, NULL, 19, :'mixed_claim', ARRAY[false,false,true],
           'mx.dest.test', 'final failure') IS NOT NULL, 'the final attempt can still have an acceptance');
 SELECT is((SELECT status FROM outbound_queue WHERE id=:mixed_id), 'bounced',

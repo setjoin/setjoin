@@ -206,22 +206,26 @@ export function assessOneDrivePreflightRisk(
 	pages: readonly OneDrivePage[],
 ) {
 	const { libraryId, snapshotId, approvedObjectIds, availableBytes, maxVersions } = selection;
+	if (!isArray(approvedObjectIds) || ![...approvedObjectIds].every(validId)) return reject('invalid-selection');
 	const approved = new Set(approvedObjectIds);
 	if (!validId(libraryId) || !validId(snapshotId) || !approved.size ||
-		approved.size !== approvedObjectIds.length || !approvedObjectIds.every(validId) ||
+		approved.size !== approvedObjectIds.length ||
 		!validBytes(availableBytes) || !Number.isSafeInteger(maxVersions) || maxVersions < 1) {
 		return reject('invalid-selection');
 	}
 
 	const objects = new Map<string, OneDriveItem>();
 	const chain = new Map<string | null, PageStep>();
+	if (!isArray(pages)) return reject('invalid-page');
 	for (const page of pages) {
+		if (!page || !isArray(page.items)) return reject('invalid-page');
 		if (page.libraryId !== libraryId || page.snapshotId !== snapshotId) return reject('outside-scope');
 		const { cursor, nextCursor, items } = page;
 		if ((cursor !== null && !validId(cursor)) || (nextCursor !== null && !validId(nextCursor))) {
 			return reject('invalid-page');
 		}
 		for (const item of items) {
+			if (!item) return reject('invalid-item');
 			if (item.libraryId !== libraryId || !approved.has(item.objectId) ||
 				(item.parentId !== null && !approved.has(item.parentId))) return reject('outside-scope');
 			const copy = snapshot(item);

@@ -12,12 +12,15 @@
 	//
 	// Takes plain derived arrays/maps rather than the whole MeetRoom instance
 	// — MeetApp is the integration point that reads room.participants/
-	// room.room.localParticipant/room.connectionQuality and passes them down,
+	// room.localParticipant/room.mediaRevision/room.connectionQuality and passes them down,
 	// which keeps this component trivially testable with plain fakes.
 	import { Track, ConnectionQuality, type Participant } from 'livekit-client';
+	import { untrack } from 'svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { getPresence } from '$lib/chat/api';
 	import type { LocalPresence } from '$lib/components/ui';
 	import { isExternalParticipant } from '$lib/meet/participantAttributes';
+	import { attachMedia, remoteMicrophones, videoFor } from '$lib/meet/playback';
 	import ParticipantTile from './ParticipantTile.svelte';
 	import CaptionsOverlay from './CaptionsOverlay.svelte';
 	import type { CaptionSegment } from '$lib/meet/room.svelte';
@@ -28,8 +31,9 @@
 	let {
 		localParticipant,
 		remoteParticipants,
+		mediaRevision = 0,
 		connectionQuality = {},
-		raisedHands = new Set<string>(),
+		raisedHands = new SvelteSet<string>(),
 		presenceByIdentity,
 		view = 'gallery',
 		dominantSpeakerId = null,
@@ -42,6 +46,8 @@
 	}: {
 		localParticipant: Participant;
 		remoteParticipants: Participant[];
+		/** SDK track changes do not replace the Participant objects. */
+		mediaRevision?: number | null;
 		connectionQuality?: Record<string, ConnectionQuality>;
 		raisedHands?: Set<string>;
 		/** Optional explicit intra-org local presence map keyed by LiveKit identity. */
@@ -85,10 +91,18 @@
 		return map;
 	});
 
-	function hasScreenShare(p: Participant): boolean {
-		return [...p.videoTrackPublications.values()].some((pub) => pub.source === Track.Source.ScreenShare);
-	}
-	let screenSharer = $derived([...remoteParticipants, localParticipant].find(hasScreenShare) ?? null);
+	let microphones = $derived(mediaRevision === null ? [] : remoteMicrophones(remoteParticipants, localParticipant));
+	let remoteShare = $derived.by(() => {
+		if (mediaRevision === null) return;
+		for (const participant of remoteParticipants) {
+			if (participant.identity === localParticipant.identity) continue;
+			const track = videoFor(participant, Track.Source.ScreenShare);
+			if (track) return { participant, track };
+		}
+	});
+	// Keep the existing mirrored camera preview when we are the presenter.
+	let screenSharer = $derived(remoteShare?.participant ??
+		(mediaRevision !== null && localParticipant.isScreenShareEnabled ? localParticipant : null));
 
 	// Gallery cap: local always sorts last and is always visible (design #5) —
 	// only remotes can be pushed into the "+N more" overflow.
@@ -110,8 +124,10 @@
 	let polledPresence = $state<Record<string, LocalPresence>>({});
 
 	function parseOrgUserId(identity: string): number | null {
-		const m = /^(?:u:)?(\d+)$/.exec(identity);
-		return m ? Number(m[1]) : null;
+		const m = /^(?:u:)?([1-9]\d*)$/.exec(identity);
+		if (!m) return null;
+		const id = Number(m[1]);
+		return Number.isSafeInteger(id) ? id : null;
 	}
 
 	function isOrgParticipant(p: Participant): boolean {
@@ -119,14 +135,23 @@
 	}
 
 	$effect(() => {
-		if (presenceByIdentity || localParticipant.identity.startsWith('g:')) return;
+		if (presenceByIdentity || !isOrgParticipant(localParticipant)) {
+			polledPresence = {};
+			return;
+		}
 		const all = [localParticipant, ...remoteParticipants];
-		const idToIdentity = new Map<number, string>();
+		const idToIdentity = new SvelteMap<number, string>();
 		for (const p of all) {
 			if (!isOrgParticipant(p)) continue;
 			const uid = parseOrgUserId(p.identity);
 			if (uid !== null) idToIdentity.set(uid, p.identity);
 		}
+		const current = new SvelteSet(idToIdentity.values());
+		untrack(() => {
+			for (const identity of Object.keys(polledPresence)) {
+				if (!current.has(identity)) delete polledPresence[identity];
+			}
+		});
 		if (idToIdentity.size === 0) return;
 
 		let active = true;
@@ -151,7 +176,7 @@
 	});
 
 	function presenceFor(p: Participant): LocalPresence | undefined {
-		if (!isOrgParticipant(p)) return undefined;
+		if (!isOrgParticipant(localParticipant) || !isOrgParticipant(p)) return undefined;
 		if (presenceByIdentity && p.identity in presenceByIdentity) {
 			return presenceByIdentity[p.identity] ?? undefined;
 		}
@@ -166,50 +191,41 @@
 
 	// ── a11y: join/leave announcements (design #10) ─────────────────────────
 	let announcement = $state('');
-	let knownIdentities = new Set<string>();
-	let seeded = false;
-	// B1 live-gate ledger fix 3: identity -> last-known display name. A
-	// participant who has already left is gone from `remoteParticipants` by
-	// the time the "leave" branch below runs, so `id` used to be the only
-	// thing left to announce — the raw LiveKit wire identity (`u:1 left the
-	// meeting`), never the person's actual name. Populated from the SAME
-	// `remoteParticipants` this component already renders tiles from, every
-	// run, before either branch below reads it — so a leave always resolves
-	// against the name last seen while they were still present.
-	let nameCache = new Map<string, string>();
+	// Keep the previous roster's names for departures. Publish all changes
+	// together so one join or leave cannot overwrite another in the same tick.
+	let previous: SvelteMap<string, string> | undefined;
 	$effect(() => {
-		const current = new Set(remoteParticipants.map((p) => p.identity));
-		for (const p of remoteParticipants) nameCache.set(p.identity, p.name || '');
-		if (!seeded) {
-			// First render just seeds the baseline — no join announcement for
-			// participants already present when this component mounted.
-			knownIdentities = current;
-			seeded = true;
-			return;
+		const current = new SvelteMap<string, string>();
+		for (const p of remoteParticipants) current.set(p.identity, p.name || '');
+		const before = previous;
+		previous = current;
+		if (!before) return;
+		const changes: string[] = [];
+		for (const [id, name] of current) {
+			if (!before.has(id)) changes.push(t('meet.a11y.joined', { name: name || t('meet.a11y.someone') }));
 		}
-		for (const id of current) {
-			if (!knownIdentities.has(id)) {
-				const p = remoteParticipants.find((rp) => rp.identity === id);
-				announcement = t('meet.a11y.joined', { name: p?.name || t('meet.a11y.someone') });
-			}
+		for (const [id, name] of before) {
+			if (!current.has(id)) changes.push(t('meet.a11y.left', { name: name || t('meet.a11y.someone') }));
 		}
-		for (const id of knownIdentities) {
-			if (!current.has(id)) {
-				announcement = t('meet.a11y.left', { name: nameCache.get(id) || t('meet.a11y.someone') });
-			}
-		}
-		knownIdentities = current;
+		if (changes.length) announcement = changes.join(' ');
 	});
 </script>
 
 <div class="meeting-room">
 	<div class="meeting-room__live-region" role="status" aria-live="polite">{announcement}</div>
+	<!-- Audio belongs to the room. Moving a tile, hiding it in overflow or
+	     changing stages must not interrupt its microphone. -->
+	{#each microphones as track (track)}
+		<audio autoplay {@attach (element) => attachMedia(element, track)}></audio>
+	{/each}
 
 	{#if screenSharer || view === 'speaker'}
 		<div class="meeting-room__stage">
 			<ParticipantTile
 				participant={speakerParticipant}
 				isLocal={speakerParticipant.identity === localParticipant.identity}
+				{mediaRevision}
+				screenTrack={remoteShare?.track}
 				quality={qualityFor(speakerParticipant)}
 				raisedHand={raisedHands.has(speakerParticipant.identity)}
 				presence={presenceFor(speakerParticipant)}
@@ -220,6 +236,7 @@
 				<ParticipantTile
 					participant={p}
 					isLocal={p.identity === localParticipant.identity}
+					{mediaRevision}
 					quality={qualityFor(p)}
 					raisedHand={raisedHands.has(p.identity)}
 					presence={presenceFor(p)}
@@ -229,14 +246,14 @@
 	{:else}
 		<div class="meeting-room__gallery" data-testid="gallery">
 			{#each visibleRemotes as p (p.identity)}
-				<ParticipantTile participant={p} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} presence={presenceFor(p)} />
+				<ParticipantTile participant={p} {mediaRevision} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} presence={presenceFor(p)} />
 			{/each}
 			{#if overflowCount > 0}
 				<div class="meeting-room__overflow" data-testid="gallery-overflow">
 					{t('meet.tile.overflow', { n: String(overflowCount) })}
 				</div>
 			{/if}
-			<ParticipantTile participant={localParticipant} isLocal quality={qualityFor(localParticipant)} presence={presenceFor(localParticipant)} />
+			<ParticipantTile participant={localParticipant} isLocal {mediaRevision} quality={qualityFor(localParticipant)} presence={presenceFor(localParticipant)} />
 		</div>
 	{/if}
 

@@ -21,6 +21,7 @@
 	}
 
 	const maxRow = 1_048_576;
+	const maxRepeatRows = 256;
 	const formulaCodes = ['#REF!', '#DIV/0!', '#SPILL!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'];
 
 	function cell(value: string) {
@@ -49,7 +50,7 @@
 		if (!match) return null;
 		const first = Number(match[1]);
 		const last = Number(match[2] ?? first);
-		return first <= last && last <= maxRow ? first + ':' + last : null;
+		return first <= last && last <= maxRow && last - first + 1 <= maxRepeatRows ? first + ':' + last : null;
 	}
 </script>
 
@@ -80,9 +81,9 @@
 	let headings = $state(false);
 	let activeExport = $state<symbol>();
 	const exporting = $derived(activeExport !== undefined);
-	let failed = $state(false);
 
-	const locked = $derived(readOnly || revoked || exporting);
+	const restricted = $derived(readOnly || revoked);
+	const locked = $derived(restricted || exporting);
 	const printArea = $derived(scope === 'custom' ? parseArea(customArea)
 		: scope === 'selection' ? parseArea(selection ?? '') : null);
 	const repeatHeaderRows = $derived(parseRows(headers));
@@ -90,31 +91,43 @@
 	const invalidArea = $derived((scope === 'custom' || scope === 'selection') && !printArea);
 
 	// Only known codes may appear in the dialog. Never echo formula text or cell content.
+	const checkedErrors = $derived(formulaErrors);
 	const findings = $derived.by(() => {
-		if (formulaErrors == null) return null;
-		const normalized = formulaErrors.map(error => error.trim().toUpperCase());
+		if (!Array.isArray(checkedErrors)) return null;
+		const normalized: string[] = [];
+		for (const error of checkedErrors) {
+			if (typeof error !== 'string') return null;
+			normalized.push(error.trim().toUpperCase());
+		}
 		const codes = formulaCodes.filter(code => normalized.includes(code)).join(', ');
-		return { hasErrors: formulaErrors.length > 0, codes };
+		return { hasErrors: normalized.length > 0, codes };
 	});
 
 	// Tie approval to this check and range, including replacements with the same error count.
-	const review = $derived({ activeSheet, scope, printArea, repeatHeaderRows, findings });
+	const sheet = $derived(activeSheet);
+	const review = $derived({ sheet, scope, printArea, repeatHeaderRows, findings, restricted });
 	let approved = $state.raw<typeof review>();
+	let failedReview = $state.raw<typeof review>();
 	const canExport = $derived(open && !locked && !invalidArea && !invalidRows &&
 		findings !== null && (!findings.hasErrors || approved === review));
 
+	let prevKey: string | undefined;
 	$effect(() => {
+		const key = revoked ? 'revoked' : readOnly ? 'readOnly' : 'editable';
+		if (key === prevKey) return;
+		prevKey = key;
 		if (readOnly || revoked) approved = undefined;
 		if (revoked) {
 			activeExport = undefined;
 			customArea = '';
 			areaTouched = false;
 			headers = '';
-			failed = false;
+			failedReview = undefined;
 		}
 	});
 
 	function moveTab(event: KeyboardEvent, index: number) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		if (locked) return;
 		let next: number;
 		switch (event.key) {
@@ -144,16 +157,17 @@
 		if (scope === 'custom' && !locked) touchArea();
 		if (!canExport) return;
 		const request = Symbol();
+		const submitted = review;
 		activeExport = request;
-		failed = false;
+		failedReview = undefined;
 		try {
 			await onExport({
 				scope, activeSheet, printArea, repeatHeaderRows, scaling, orientation, gridlines, headings,
 				formulaErrorsAcknowledged: approved === review
 			});
-			if (activeExport === request && !revoked) open = false;
+			if (activeExport === request && !revoked && review === submitted) open = false;
 		} catch {
-			if (activeExport === request && !revoked) failed = true;
+			if (activeExport === request && !revoked && review === submitted) failedReview = submitted;
 		} finally {
 			if (activeExport === request) activeExport = undefined;
 		}
@@ -220,7 +234,7 @@
 			</div>
 			<Input label="Repeat header rows" mono bind:value={headers} disabled={locked}
 				hint="Use 1:3 to repeat the first three rows on each page, or leave blank."
-				error={invalidRows ? 'Enter a row or an ordered range such as 1:3 within rows 1–1048576.' : undefined} />
+				error={invalidRows ? 'Enter a row or an ordered range of up to 256 rows within rows 1–1048576.' : undefined} />
 			<div class="checks">
 				<Checkbox label="Gridlines" bind:checked={gridlines} disabled={locked} />
 				<Checkbox label="Row and column headings" bind:checked={headings} disabled={locked} />
@@ -236,7 +250,7 @@
 						onchange={event => { approved = event.currentTarget.checked ? review : undefined; }} />
 				</div>
 			{/if}
-			{#if failed}
+			{#if failedReview === review}
 				<p role="alert">The PDF could not be exported. Try again.</p>
 			{/if}
 		{/if}

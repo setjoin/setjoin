@@ -80,6 +80,32 @@ mod fuzz_regressions {
     use super::*;
 
     #[test]
+    fn pem_retry_after_unmatched_end_requires_a_line_start() {
+        let inline = format!("\n-----END {}", encode_pem(b"inline"));
+        assert_eq!(first_pem_bytes(inline.as_bytes()), None);
+
+        let recovered = format!("{inline}{}", encode_pem(b"next"));
+        assert_eq!(
+            first_pem_bytes(recovered.as_bytes()),
+            Some(b"next".to_vec())
+        );
+    }
+
+    #[test]
+    fn pem_header_scan_stops_before_unmatched_end_with_colon() {
+        for header in ["", "Name: value\n"] {
+            let malformed = format!("-----BEGIN A-----\n{header}-----END B:C-----\n");
+            assert_eq!(first_pem_bytes(malformed.as_bytes()), None);
+
+            let recovered = format!("{malformed}{}", encode_pem(b"next"));
+            assert_eq!(
+                first_pem_bytes(recovered.as_bytes()),
+                Some(b"next".to_vec())
+            );
+        }
+    }
+
+    #[test]
     fn truncated_der_and_empty_pem_fail_closed() {
         assert!(certificate::parse(b"\x30\x00").is_err());
         assert_eq!(parse_chain(b""), Err(ChainError::Invalid));

@@ -937,6 +937,7 @@ CREATE OR REPLACE FUNCTION chat_messages_page(
 ) RETURNS TABLE(messages jsonb, replay_cursor bigint, has_more boolean)
 SET search_path = pg_catalog, public AS $$
 DECLARE
+    v_actor text := NULLIF(current_setting('app.current_user_id', true), '');
     v_floor bigint;
     v_joined_at timestamptz;
     v_high_water bigint;
@@ -946,12 +947,25 @@ DECLARE
     v_items jsonb[] := '{}';
     v_bytes bigint := 3; -- JSON array brackets and the gateway's final newline
 BEGIN
+    -- Members can read one another's roster entries. Only the authenticated
+    -- member's own history floor and channel head can authorize replay.
+    IF p_user_id::text IS DISTINCT FROM v_actor
+       AND (v_actor IS NOT NULL OR NOT public.rls_caller_is_privileged()) THEN
+        RAISE EXCEPTION 'not a member of channel %', p_channel_id
+            USING ERRCODE='BZ163', HINT='{"type":"forbidden"}';
+    END IF;
     SELECT m.history_floor_seq, m.joined_at, c.change_seq INTO v_floor, v_joined_at, v_high_water
       FROM chat_channel_members m JOIN chat_channels c ON c.id = m.channel_id
      WHERE m.channel_id = p_channel_id AND m.user_id = p_user_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'not a member of channel %', p_channel_id
             USING ERRCODE='BZ163', HINT='{"type":"forbidden"}';
+    END IF;
+    -- Check the same snapshot as the page, after membership. Both NULL
+    -- budgets select the legacy array-only chat_messages_since reader.
+    IF (p_limit IS NOT NULL OR p_max_bytes IS NOT NULL) AND p_since_seq > v_high_water THEN
+        RAISE EXCEPTION 'Cannot calculate changes'
+            USING ERRCODE='BZ011', HINT='{"type":"cannotCalculateChanges"}';
     END IF;
     replay_cursor := COALESCE(p_since_seq, 0);
     has_more := false;
@@ -1008,7 +1022,7 @@ BEGIN
     END LOOP;
     CLOSE v_rows;
     IF NOT has_more AND p_since_seq IS NOT NULL THEN
-        replay_cursor := GREATEST(replay_cursor, v_high_water);
+        replay_cursor := v_high_water;
     END IF;
     messages := to_jsonb(v_items);
     RETURN NEXT;

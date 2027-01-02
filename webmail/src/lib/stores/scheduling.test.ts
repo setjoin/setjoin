@@ -1,3 +1,4 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { describe, it, expect } from 'vitest';
 import {
 	SchedulingStore,
@@ -110,6 +111,27 @@ describe('toBuckets', () => {
 	const rangeStart = '2026-06-01T08:00:00Z';
 	const rangeEnd = '2026-06-01T12:00:00Z';
 
+	it.each([0, -1, NaN, Infinity, Number.MIN_VALUE])('rejects invalid bucket width %s', (width) => {
+		expect(toBuckets([], rangeStart, rangeEnd, width)).toEqual([]);
+	});
+
+	it('clips a partial bucket before testing overlaps outside the requested range', () => {
+		const end = '2026-06-01T08:15:00.500Z';
+		expect(toBuckets([{ start: end, end: rangeEnd, status: 'busy' }], rangeStart, end)).toEqual([
+			{ start: rangeStart, end, status: 'free' }
+		]);
+	});
+
+	it('orders offsets by instant so an earlier conflict cannot disappear', () => {
+		const intervals: BusyInterval[] = [
+			busy('2026-06-01', '09:00', '10:00'),
+			{ start: '2026-06-01T09:30:00+01:30', end: '2026-06-01T10:00:00+01:30', status: 'busy' }
+		];
+		expect(toBuckets(intervals, rangeStart, rangeEnd).map(b => b.status)).toEqual([
+			'busy', 'free', 'busy', 'busy', 'free', 'free', 'free', 'free'
+		]);
+	});
+
 	it('returns all free when no intervals', () => {
 		const buckets = toBuckets([], rangeStart, rangeEnd, 30);
 		expect(buckets.length).toBe(8); // 08:00-12:00 in 30-min buckets
@@ -135,6 +157,17 @@ describe('toBuckets', () => {
 		const buckets = toBuckets(intervals, rangeStart, rangeEnd, 30);
 		expect(buckets[2].status).toBe('tentative');
 		expect(buckets[3].status).toBe('tentative');
+	});
+
+	it('limits busy precedence to the buckets that overlap the busy interval', () => {
+		const intervals = [
+			busy('2026-06-01', '08:00', '08:30', 'tentative'),
+			busy('2026-06-01', '08:30', '09:00'),
+			busy('2026-06-01', '09:05', '09:10', 'tentative'),
+			busy('2026-06-01', '09:15', '09:20')
+		];
+		expect(toBuckets(intervals, rangeStart, '2026-06-01T09:30:00Z', 30).map(b => b.status))
+			.toEqual(['tentative', 'busy', 'busy']);
 	});
 
 	it('handles interval starting before range', () => {
@@ -174,19 +207,53 @@ describe('computeMutualFree', () => {
 	// Helper to make a minimal SchedulingState
 	function state(overrides: Partial<SchedulingState> = {}): SchedulingState {
 		return {
-			attendees: new Map(),
+			attendees: new SvelteMap(),
 			timeRange: { start: rangeStart, end: rangeEnd },
 			selectedRoom: null,
 			durationMinutes: 30,
 			roomFilters: {
 				minCapacity: 0,
 				maxCapacity: 1000,
-				equipment: new Set(),
+				equipment: new SvelteSet(),
 				location: ''
 			},
 			...overrides
 		};
 	}
+
+	it('withholds availability on an invalid attendee or room interval', () => {
+		const invalid = [busy(date, '10:00', '09:00')];
+		expect(toBuckets(invalid, rangeStart, rangeEnd)).toEqual([]);
+		expect(computeMutualFree(state({ attendees: new SvelteMap([['a@example.test', invalid]]) }))).toEqual([]);
+		expect(computeMutualFree(state({
+			selectedRoom: { id: '1', name: 'Room', busyIntervals: [{ ...invalid[0], start: 'invalid' }] }
+		}))).toEqual([]);
+	});
+
+	it('distinguishes missing or malformed busy data from a confirmed free room', () => {
+		const room = { id: '1', name: 'Room', busyIntervals: [] };
+		expect(computeMutualFree(state({ selectedRoom: room }))[0].roomFree).toBe(true);
+		for (const intervals of [null, [null], [{ start: 1, end: 2 }]]) {
+			const busyIntervals = intervals as unknown as BusyInterval[];
+			expect(toBuckets(busyIntervals, rangeStart, rangeEnd)).toEqual([]);
+			expect(computeMutualFree(state({ selectedRoom: { ...room, busyIntervals } }))).toEqual([]);
+			expect(computeMutualFree(state({ attendees: new SvelteMap([['a@example.test', busyIntervals]]) }))).toEqual([]);
+		}
+	});
+
+	it.each([
+		{ start: '1', end: '2' },
+		{ start: '2026-02-30T09:00:00Z', end: '2026-02-30T10:00:00Z' },
+	])('withholds availability for normalized invalid dates %j', timeRange => {
+		const intervals = [{ ...timeRange, status: 'busy' as const }];
+		expect(toBuckets(intervals, rangeStart, rangeEnd)).toEqual([]);
+		expect(toBuckets([], timeRange.start, timeRange.end)).toEqual([]);
+		expect(computeMutualFree(state({ timeRange }))).toEqual([]);
+		expect(computeMutualFree(state({ attendees: new SvelteMap([['a@example.test', intervals]]) }))).toEqual([]);
+		expect(computeMutualFree(state({
+			selectedRoom: { id: '1', name: 'Room', busyIntervals: intervals }
+		}))).toEqual([]);
+	});
 
 	it('returns one big free slot when no attendees and no room', () => {
 		const result = computeMutualFree(state());
@@ -199,7 +266,7 @@ describe('computeMutualFree', () => {
 
 	it('returns non-free slot when attendee is busy all day', () => {
 		const s = state({
-			attendees: new Map([
+			attendees: new SvelteMap([
 				['alice@test.local', [busy(date, '08:00', '18:00')]]
 			])
 		});
@@ -211,7 +278,7 @@ describe('computeMutualFree', () => {
 		// Busy 09:00-10:00 and 11:00-12:00
 		// Free: 08:00-09:00 (60 min), 10:00-11:00 (60 min), 12:00-18:00 (360 min)
 		const s = state({
-			attendees: new Map([
+			attendees: new SvelteMap([
 				['alice@test.local', [
 					busy(date, '09:00', '10:00'),
 					busy(date, '11:00', '12:00')
@@ -237,7 +304,7 @@ describe('computeMutualFree', () => {
 		// Merged busy: 09:00-11:30 (continuous)
 		// Free: 08:00-09:00 (60 min), 11:30-18:00 (390 min)
 		const s = state({
-			attendees: new Map([
+			attendees: new SvelteMap([
 				['alice@test.local', [busy(date, '09:00', '10:30')]],
 				['bob@test.local', [busy(date, '10:00', '11:30')]]
 			])
@@ -261,7 +328,7 @@ describe('computeMutualFree', () => {
 		// Slots: 08:00-14:00 free (360), 14:00-15:00 room busy (60),
 		//        15:00-18:00 free (180)
 		const s = state({
-			attendees: new Map([
+			attendees: new SvelteMap([
 				['alice@test.local', []]
 			]),
 			selectedRoom: {
@@ -293,10 +360,24 @@ describe('computeMutualFree', () => {
 		expect(after15!.durationMinutes).toBe(180);
 	});
 
+	it('keeps a final 15-minute opening and ignores conflicts starting at the range end', () => {
+		const end = `${date}T08:45:00Z`;
+		const schedule = state({
+			timeRange: { start: rangeStart, end },
+			attendees: new SvelteMap([['a@example.test', [busy(date, '08:00', '08:30')]]]),
+			selectedRoom: { id: '1', name: 'Room', busyIntervals: [busy(date, '08:45', '09:00')] }
+		});
+		expect(computeMutualFree(schedule).filter(slot => slot.attendeeFree)).toEqual([{
+			start: `${date}T08:30:00Z`, end, durationMinutes: 15, attendeeFree: true, roomFree: true
+		}]);
+		schedule.timeRange.end = `${date}T08:44:59Z`;
+		expect(computeMutualFree(schedule).filter(slot => slot.attendeeFree)).toEqual([]);
+	});
+
 	it('handles half-hour gap correctly', () => {
 		// Busy 09:00-10:00 and 10:30-11:00 — 30-min gap at 10:00-10:30
 		const s = state({
-			attendees: new Map([
+			attendees: new SvelteMap([
 				['alice@test.local', [
 					busy(date, '09:00', '10:00'),
 					busy(date, '10:30', '11:00')
@@ -331,6 +412,18 @@ describe('computeMutualFree', () => {
 // ── SchedulingStore (class-based $state rune container) ──
 
 describe('SchedulingStore', () => {
+	it('keeps in-place attendee and equipment changes reactive across reset and filter replacement', () => {
+		const store = new SchedulingStore();
+		expect(store.attendees).toBeInstanceOf(SvelteMap);
+		expect(store.roomFilters.equipment).toBeInstanceOf(SvelteSet);
+		store.setRoomFilter('equipment', new SvelteSet(['screen']));
+		store.toggleEquipment('screen');
+		expect(store.roomFilters.equipment.size).toBe(0);
+		store.reset();
+		expect(store.attendees).toBeInstanceOf(SvelteMap);
+		expect(store.roomFilters.equipment).toBeInstanceOf(SvelteSet);
+	});
+
 	it('initializes with default values', () => {
 		const store = new SchedulingStore();
 		expect(store.attendees.size).toBe(0);

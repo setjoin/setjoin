@@ -13,6 +13,8 @@ mod events;
 mod meet_fixture;
 #[path = "meet_worker/peers.rs"]
 mod peers;
+#[path = "meet_worker/races.rs"]
+mod races;
 #[path = "meet_worker/rows.rs"]
 mod rows;
 #[path = "meet_worker/seed.rs"]
@@ -36,6 +38,8 @@ macro_rules! cases {
 }
 
 cases! {
+    admission_and_lease_races = "activity-races";
+    delayed_live_after_sfu_snapshot = "delayed-live";
     lobby_expiry = "lobby-expiry";
     unconfigured_leaves_ended_room = "unconfigured";
     ended_room_delete = "ended-room-delete";
@@ -118,6 +122,12 @@ async fn run_tick(
             &[&(case != "feature-off")],
         )
         .await?;
+    if case == "activity-races" {
+        return races::activity(db, c, a.user, b.user).await;
+    }
+    if case == "delayed-live" {
+        return races::delayed_live(db, c, a.user).await;
+    }
     let sfu = twirp(peers.clone()).await;
     let asr_addr = asr(peers.clone()).await;
     let s3_addr = s3(peers.clone()).await;

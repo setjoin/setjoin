@@ -12,7 +12,7 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const HOST: &str = "mx.oracle.test";
 const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBvTCCAWOgAwIBAgIUeTsVydbKk2JhFxxWUH2SpAhMa9kwCgYIKoZIzj0EAwIw\nMzEXMBUGA1UECgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUu\ndGVzdDAgFw0yNjExMDMxMjU4MzBaGA8yMDk1MDQxNTEyNTgzMFowMzEXMBUGA1UE\nCgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUudGVzdDBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABFme8wfeFa3l6j63tPkbzV70HdtDxb1KVfhg\nQJYT8wRJB5xrpb8Gp9WJ3ivSJUKecfUrx/t5ABoLihU6g5a01xqjUzBRMB0GA1Ud\nDgQWBBRLDw9lvjbFwf8EVrrNPbuqx0F4hTAfBgNVHSMEGDAWgBRLDw9lvjbFwf8E\nVrrNPbuqx0F4hTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIBGi\nSxI25ek6TMsn9qbHXjo6zsaEggo4Trl2UcNxx4obAiEA7D/adTkpQAambjZr/GEv\n3szZWVRFwOqP6f4Iq3S89i8=\n-----END CERTIFICATE-----";
 const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgC2pGDY0ZIGMQWFHg\nLCe8vS59NebOjL0n69B7ThNghzuhRANCAARZnvMH3hWt5eo+t7T5G81e9B3bQ8W9\nSlX4YECWE/MESQeca6W/BqfVid4r0iVCnnH1K8f7eQAaC4oVOoOWtNca\n-----END PRIVATE KEY-----";
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Uri {
     Null,
     Raw(&'static str),
@@ -51,14 +51,14 @@ const fn row(domain: &'static str, result: &'static str, count: i32, uri: Uri) -
 struct Case {
     name: &'static str,
     guard: bool,
-    table: bool,
+    sessions_available: bool,
     rows: Vec<Row>,
 }
 fn case(name: &'static str, rows: Vec<Row>) -> Case {
     Case {
         name,
         guard: false,
-        table: true,
+        sessions_available: true,
         rows,
     }
 }
@@ -160,20 +160,24 @@ fn cases() -> Vec<Case> {
             ],
         ),
         case(
-            "tls-rpt-two-uris-one-domain",
+            "tls-rpt-multiple-uris-one-domain",
             vec![
                 row("i.test", "success", 1, Uri::Https("/first")),
                 Row {
                     mx: "mx2.remote.test",
-                    ..row("i.test", "success", 1, Uri::Https("/second"))
+                    ..row("i.test", "success", 2, Uri::Https("/second"))
+                },
+                Row {
+                    mx: "mx3.remote.test",
+                    ..row("i.test", "success", 3, Uri::Https("/five"))
                 },
             ],
         ),
         case("tls-rpt-no-sessions", vec![]),
         Case {
-            name: "tls-rpt-table-missing",
+            name: "tls-rpt-session-read-blocked",
             guard: false,
-            table: false,
+            sessions_available: false,
             rows: vec![row("missing.test", "success", 1, ok)],
         },
         Case {
@@ -289,7 +293,8 @@ async fn tls_rpt_seed_plus_one_tick() -> Result<(), BoxError> {
     Ok(())
 }
 
-fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<(), BoxError> {
+fn check_report(raw: &str, route: &Row, date: &str, input: &[Row]) -> Result<(), BoxError> {
+    let domain = route.domain;
     let report: Value = serde_json::from_str(raw)?;
     assert_eq!(
         raw,
@@ -313,17 +318,18 @@ fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<()
     let policies = report["policies"].as_array().unwrap();
     assert_eq!(policies.len(), 1);
     let policy = &policies[0];
-    assert_eq!(policy.as_object().unwrap().len(), 3);
     assert_eq!(
         policy["policy"],
         json!({
             "policy-type":"sts",
-            "policy-string":format!(r#""version":"STSv1","mode":"testing","mx":"*.{domain}""#),
+            "policy-domain":domain,
+            "policy-string":[],
+            "mx-host":[],
         })
     );
     let (success, failures): (Vec<_>, Vec<_>) = input
         .iter()
-        .filter(|r| r.domain == domain && r.day == -1)
+        .filter(|r| r.domain == domain && r.uri == route.uri && r.day == -1)
         .partition(|r| r.result == "success");
     let count = |rows: &[&Row]| rows.iter().map(|r| r.count).sum::<i32>();
     assert_eq!(
@@ -334,8 +340,10 @@ fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<()
         })
     );
     if failures.is_empty() {
-        assert!(policy["failure-details"].is_null());
+        assert_eq!(policy.as_object().unwrap().len(), 2);
+        assert!(policy.get("failure-details").is_none());
     } else {
+        assert_eq!(policy.as_object().unwrap().len(), 3);
         let details = policy["failure-details"].as_array().unwrap();
         assert_eq!(details.len(), failures.len());
         for (actual, row) in details.iter().zip(failures) {
@@ -356,13 +364,14 @@ fn check_report(raw: &str, domain: &str, date: &str, input: &[Row]) -> Result<()
 
 fn check_email(
     row: &tokio_postgres::Row,
-    domain: &str,
+    route: &Row,
     to: &str,
     date: &str,
     inputs: &[Row],
 ) -> Result<(), BoxError> {
     use mailparse::MailHeaderMap;
     use std::io::Read;
+    let domain = route.domain;
     let raw = row.get::<_, &str>(1);
     let email = mailparse::parse_mail(raw.as_bytes())?;
     let header = |key: &str| email.headers.get_first_value(key).unwrap();
@@ -407,7 +416,7 @@ fn check_email(
     let mut json = String::new();
     let bytes = file.get_body_raw()?;
     flate2::read::GzDecoder::new(bytes.as_slice()).read_to_string(&mut json)?;
-    check_report(&json, domain, date, inputs)
+    check_report(&json, route, date, inputs)
 }
 
 async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Result<(), BoxError> {
@@ -441,11 +450,11 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         before.push(inserted.get::<_, String>(0));
     }
     let dsn = db.worker_dsn();
-    let worker_dsn = if case.table {
+    let worker_dsn = if case.sessions_available {
         dsn.to_owned()
     } else {
         let sep = if dsn.contains('?') { '&' } else { '?' };
-        format!("{dsn}{sep}options=-csearch_path%3Dpg_catalog")
+        format!("{dsn}{sep}options=-c%20lock_timeout%3D150ms")
     };
     let database = WorkerPool::from_dsn(&worker_dsn, 2)?;
     let worker = if case.guard {
@@ -460,37 +469,50 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         )
         .await?
         .get::<_, String>(0);
+    if !case.sessions_available {
+        owner
+            .batch_execute("BEGIN; LOCK TABLE public.tls_rpt_sessions IN ACCESS EXCLUSIVE MODE")
+            .await?;
+    }
     worker.tick().await;
+    if !case.sessions_available {
+        owner.batch_execute("ROLLBACK").await?;
+    }
 
     // Route expectations come from each fixture's supported recipients.
-    // A domain with two URIs is reported once after its first successful post.
+    // Each stored URI has its own totals, fallback order and retirement.
     let mut posts = vec![];
     let mut mails = vec![];
+    let mut attempted = std::collections::BTreeSet::new();
     let mut sent = std::collections::BTreeSet::new();
     for r in &case.rows {
-        if r.day != -1 || !case.table || case.guard || sent.contains(r.domain) {
+        if r.day != -1
+            || !case.sessions_available
+            || case.guard
+            || !attempted.insert((r.domain, r.uri))
+        {
             continue;
         }
         match r.uri {
             Uri::Https(path) => {
-                posts.push((r.domain, path));
+                posts.push((r, path));
                 if matches!(path, "/five" | "/rejected") {
                     continue;
                 }
             }
-            Uri::Raw("mailto:x@other.test") => mails.push((r.domain, "x@other.test")),
-            Uri::Raw("mailto:ops@f3.test!10m") => mails.push((r.domain, "ops@f3.test")),
+            Uri::Raw("mailto:x@other.test") => mails.push((r, "x@other.test")),
+            Uri::Raw("mailto:ops@f3.test!10m") => mails.push((r, "ops@f3.test")),
             Uri::FailedPostThenEmail => {
-                posts.push((r.domain, "/five"));
-                mails.push((r.domain, "ops@f4.test"));
+                posts.push((r, "/five"));
+                mails.push((r, "ops@f4.test"));
             }
             Uri::Null | Uri::Refused | Uri::Raw(_) => continue,
         }
-        sent.insert(r.domain);
+        sent.insert((r.domain, r.uri));
     }
     let mut requests = receiver.seen.lock().unwrap().clone();
     assert_eq!(requests.len(), posts.len(), "{}: POST count", case.name);
-    for (domain, path) in posts {
+    for (route, path) in posts {
         let idx = requests
             .iter()
             .position(|r| r["path"] == path)
@@ -498,7 +520,7 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         let request = requests.swap_remove(idx);
         assert_eq!(request["method"], "POST");
         assert_eq!(request["content_type"], "application/tlsrpt+json");
-        check_report(request["body"].as_str().unwrap(), domain, &date, &case.rows)?;
+        check_report(request["body"].as_str().unwrap(), route, &date, &case.rows)?;
     }
     let mut queued = owner
         .query(
@@ -508,14 +530,14 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
         )
         .await?;
     assert_eq!(queued.len(), mails.len(), "{}: mail count", case.name);
-    for (domain, recipient) in mails {
+    for (route, recipient) in mails {
         let idx = queued
             .iter()
             .position(|r| r.get::<_, Vec<String>>(0) == [recipient])
             .ok_or_else(|| format!("missing TLS report to {recipient}"))?;
         check_email(
             &queued.swap_remove(idx),
-            domain,
+            route,
             recipient,
             &date,
             &case.rows,
@@ -524,7 +546,9 @@ async fn run_case(db: &Db, owner: &tokio_postgres::Client, case: &Case) -> Resul
     let expected = before
         .into_iter()
         .zip(&case.rows)
-        .filter_map(|(stored, r)| (r.day != -1 || !sent.contains(r.domain)).then_some(stored))
+        .filter_map(|(stored, r)| {
+            (r.day != -1 || !sent.contains(&(r.domain, r.uri))).then_some(stored)
+        })
         .collect::<Vec<_>>();
     let after = owner
         .query(
@@ -644,4 +668,440 @@ async fn rua_comma_separated_prefers_https_and_falls_back_only_on_failure() -> R
     paths.sort();
     assert_eq!(paths, vec!["/five", "/five", "/ok", "/ok"]);
     Ok(())
+}
+
+mod evidence {
+    use super::*;
+    use futures_util::future::BoxFuture;
+    use setjoin_mail_security::tlsrpt_report_parser::{parse_report, ReportSummary};
+    use setjoin_smtp::{
+        mail_auth::{Dns, DnsError, DnsType},
+        outbound::{
+            transport::{TlsaAnswer, TlsaLookup, TlsaRecord, TransportSecurity},
+            Network, OutboundWorker, RawSource,
+        },
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Peer(AtomicUsize);
+
+    impl RawSource for Peer {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            panic!("the queue carries an inline message")
+        }
+    }
+
+    impl Network for Peer {
+        fn mx<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+            assert_eq!(domain, "evidence.test");
+            Box::pin(async { Ok(vec!["mx.evidence.test.".into()]) })
+        }
+
+        fn connect<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<tokio::net::TcpStream, String>> {
+            Box::pin(async { Err("connection refused".into()) })
+        }
+    }
+
+    impl Dns for Peer {
+        fn lookup<'a>(
+            &'a self,
+            kind: DnsType,
+            name: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<String>, DnsError>> {
+            assert_eq!((kind, name), (DnsType::Txt, "_smtp._tls.evidence.test"));
+            Box::pin(async { Ok(vec!["v=TLSRPTv1; rua=mailto:report@evidence.test".into()]) })
+        }
+    }
+
+    impl TlsaLookup for Peer {
+        fn lookup<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<TlsaAnswer, String>> {
+            let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(TlsaAnswer {
+                    authenticated: attempt != 3,
+                    rcode: 0,
+                    records: vec![TlsaRecord {
+                        usage: 3,
+                        selector: 1,
+                        matching: 1,
+                        association: vec![if attempt < 2 { 0xab } else { 0xcd }; 32],
+                    }],
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn smtp_attempts_survive_restart_and_round_trip_through_queued_gzip(
+    ) -> Result<(), BoxError> {
+        use std::io::Read;
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("tls-rpt-smtp-evidence") else {
+            return Ok(());
+        };
+        let owner = db.connect().await?;
+        let pool = || WorkerPool::from_dsn(db.worker_dsn(), 2);
+        // Both workers poll an entire disposable database. Refuse unrelated work.
+        let idle: bool = owner.query_one(
+            "SELECT NOT EXISTS (SELECT FROM outbound_queue WHERE status='sending'
+                                  OR (status IN ('pending','deferred') AND next_attempt_at <= now()))
+                AND NOT EXISTS (SELECT FROM tls_rpt_sessions WHERE policy_domain='evidence.test'
+                                  OR report_date=(now() AT TIME ZONE 'UTC')::date - 1)",
+            &[],
+        ).await?.get(0);
+        assert!(
+            idle,
+            "SMTP evidence fixture needs an idle queue and report window"
+        );
+        let id: i64 = owner
+            .query_one(
+                "INSERT INTO outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref)
+             VALUES ('<tls-evidence@sender.test>','sender@sender.test',
+                  ARRAY['a@evidence.test','b@evidence.test','c@evidence.test','d@evidence.test'],
+                  E'From: sender@sender.test\r\nSubject: test\r\n\r\nbody\r\n') RETURNING id",
+                &[],
+            )
+            .await?
+            .get(0);
+        let peer = Arc::new(Peer::default());
+        let security = TransportSecurity::new(peer.clone()).with_reporting(pool()?, peer.clone());
+        OutboundWorker::new(pool()?, peer.clone(), peer.clone(), HOST.into())
+            .with_transport_security(Arc::new(security))
+            .tick()
+            .await?;
+        assert_eq!(peer.0.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            owner
+                .execute(
+                    "DELETE FROM outbound_queue WHERE id=$1 AND status='deferred'",
+                    &[&id],
+                )
+                .await?,
+            1
+        );
+        assert_eq!(
+            owner
+                .execute(
+                    "UPDATE tls_rpt_sessions SET report_date=(now() AT TIME ZONE 'UTC')::date - 1
+             WHERE policy_domain='evidence.test' AND mx_host='mx.evidence.test'
+               AND report_uri='mailto:report@evidence.test'",
+                    &[],
+                )
+                .await?,
+            3
+        );
+
+        let sts_lines = [
+            "version: STSv1",
+            "mode: enforce",
+            "mx: *.evidence.test",
+            "mx: backup.test",
+            "max_age: 900",
+        ];
+        let sts_hosts = ["*.evidence.test", "backup.test"];
+        owner
+            .execute(
+                "INSERT INTO tls_rpt_sessions(policy_domain,policy_type,policy_evidence,mx_host,
+                                         result,session_count,report_date,report_uri)
+             VALUES ('evidence.test','sts',$1::text::jsonb,'mx.evidence.test','success',5,
+                     (now() AT TIME ZONE 'UTC')::date - 1,'mailto:report@evidence.test')",
+                &[&json!({"policy_string":sts_lines,"mx_host":sts_hosts}).to_string()],
+            )
+            .await?;
+
+        // Recreate the report worker and its pool for each tick.
+        for _ in 0..2 {
+            TlsRptReport::new(pool()?, HOST.into()).tick().await;
+        }
+        let queued = owner
+            .query_one(
+                "DELETE FROM outbound_queue WHERE from_addr='tls-rpt@mx.oracle.test'
+             AND rcpt_addrs=ARRAY['report@evidence.test'] AND status='pending' RETURNING raw_ref",
+                &[],
+            )
+            .await?;
+        assert!(owner
+            .query(
+                "SELECT id FROM tls_rpt_sessions WHERE policy_domain='evidence.test'",
+                &[]
+            )
+            .await?
+            .is_empty());
+        let raw: &str = queued.get(0);
+        let email = mailparse::parse_mail(raw.as_bytes())?;
+        let bytes = email.subparts[1].get_body_raw()?;
+        let mut body = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_slice()).read_to_end(&mut body)?;
+        assert_eq!(
+            parse_report(&body),
+            Ok(ReportSummary {
+                policy_count: 4,
+                successful_sessions: 5,
+                failed_sessions: 4,
+                failure_detail_count: 3,
+                failure_occurrences: 4,
+            })
+        );
+        let report: Value = serde_json::from_slice(&body)?;
+        let policies = report["policies"].as_array().unwrap();
+        for (kind, lines, hosts, success, failure) in [
+            ("no-policy-found", json!([]), json!([]), 0, 1),
+            ("sts", json!(sts_lines), json!(sts_hosts), 5, 0),
+            (
+                "tlsa",
+                json!([format!("3 1 1 {}", "ab".repeat(32))]),
+                json!([]),
+                0,
+                2,
+            ),
+            (
+                "tlsa",
+                json!([format!("3 1 1 {}", "cd".repeat(32))]),
+                json!([]),
+                0,
+                1,
+            ),
+        ] {
+            let expected = json!({
+                "policy-domain":"evidence.test", "policy-type":kind,
+                "policy-string":lines, "mx-host":hosts,
+            });
+            let actual = policies.iter().find(|p| p["policy"] == expected).unwrap();
+            assert_eq!(
+                actual["summary"],
+                json!({
+                    "total-successful-session-count":success,
+                    "total-failure-session-count":failure,
+                })
+            );
+            if failure > 0 {
+                assert_eq!(
+                    actual["failure-details"],
+                    json!([{
+                        "result-type":"validation-failure",
+                        "receiving-mx-hostname":"mx.evidence.test",
+                        "failed-session-count":failure,
+                        "failure-reason-code":"connect: connection refused",
+                    }])
+                );
+            } else {
+                assert!(actual.get("failure-details").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_upgrade_reports_have_distinct_ids_and_no_replay() -> Result<(), BoxError> {
+        mixed_upgrade("mixed.test", HOST, 3).await
+    }
+
+    #[tokio::test]
+    async fn mixed_invalid_current_report_retains_only_current_rows() -> Result<(), BoxError> {
+        // A syntactically valid sender can still fail the strict contact-info profile.
+        mixed_upgrade("current.test", "mx.internal", 3).await
+    }
+
+    #[tokio::test]
+    async fn mixed_invalid_historical_count_retains_only_historical_rows() -> Result<(), BoxError> {
+        mixed_upgrade("historical.test", HOST, -1).await
+    }
+
+    async fn mixed_upgrade(
+        domain: &str,
+        host: &str,
+        historical_count: i32,
+    ) -> Result<(), BoxError> {
+        use mailparse::MailHeaderMap;
+        use std::io::Read;
+
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("tls-rpt-mixed-upgrade") else {
+            return Ok(());
+        };
+        let owner = db.connect().await?;
+        let recipient = format!("report@{domain}");
+        let uri = format!("mailto:{recipient}");
+        let pool = || WorkerPool::from_dsn(db.worker_dsn(), 2);
+        // #2126. V035 used the sts default. An upgrade cannot supply missing policy lines.
+        let historical = owner.query_one(
+            "INSERT INTO tls_rpt_sessions(policy_domain,mx_host,mx_ip,result,session_count,report_date,report_uri)
+             VALUES ($1,'mx.remote.test','192.0.2.1','success',$2,(now() AT TIME ZONE 'UTC')::date - 1,$3)
+             RETURNING report_date::text, id::text || ':' || xmin::text || ':' || ctid::text",
+            &[&domain, &historical_count, &uri],
+        ).await?;
+        let date: &str = historical.get(0);
+        let lines = [
+            "version: STSv1",
+            "mode: enforce",
+            "mx: mx.remote.test",
+            "max_age: 300",
+        ];
+        let evidence = json!({"policy_string": lines, "mx_host": ["mx.remote.test"]});
+        let current = owner.query_one(
+            "INSERT INTO tls_rpt_sessions(policy_domain,policy_type,policy_evidence,mx_host,mx_ip,
+                                         result,session_count,report_date,report_uri)
+             VALUES ($1,'sts',$2::text::jsonb,'mx.remote.test','192.0.2.1','success',7,$3::text::date,$4)
+             RETURNING id::text || ':' || xmin::text || ':' || ctid::text",
+            &[&domain, &evidence.to_string(), &date, &uri],
+        ).await?;
+
+        TlsRptReport::new(pool()?, host.into()).tick().await;
+        let remaining = owner
+            .query(
+                "SELECT id::text || ':' || xmin::text || ':' || ctid::text
+             FROM tls_rpt_sessions WHERE policy_domain=$1",
+                &[&domain],
+            )
+            .await?;
+        let first_count: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM outbound_queue WHERE rcpt_addrs=ARRAY[$1::text]",
+                &[&recipient],
+            )
+            .await?
+            .get(0);
+        if historical_count < 0 {
+            owner
+                .execute(
+                    "UPDATE tls_rpt_sessions SET session_count=3
+                 WHERE policy_domain=$1 AND policy_evidence='{}'::jsonb",
+                    &[&domain],
+                )
+                .await?;
+        }
+        for _ in 0..2 {
+            TlsRptReport::new(pool()?, HOST.into()).tick().await;
+        }
+        let pending = owner
+            .execute(
+                "DELETE FROM tls_rpt_sessions WHERE policy_domain=$1",
+                &[&domain],
+            )
+            .await?;
+        let queued = owner
+            .query(
+                "DELETE FROM outbound_queue WHERE rcpt_addrs=ARRAY[$1::text]
+             RETURNING raw_ref, message_id, status",
+                &[&recipient],
+            )
+            .await?;
+
+        let expected = if historical_count < 0 {
+            vec![historical.get::<_, &str>(1)]
+        } else if host != HOST {
+            vec![current.get::<_, &str>(0)]
+        } else {
+            vec![]
+        };
+        let versions: Vec<_> = remaining.iter().map(|r| r.get::<_, &str>(0)).collect();
+        assert_eq!(versions, expected);
+        assert_eq!(first_count, 2 - expected.len() as i64);
+        assert_eq!(pending, 0);
+        assert_eq!(queued.len(), 2);
+        assert_ne!(queued[0].get::<_, &str>(1), queued[1].get::<_, &str>(1));
+
+        let legacy_id = format!("{}.{domain}", date.replace('-', ""));
+        let mut report_ids = std::collections::BTreeSet::new();
+        for row in queued {
+            assert_eq!(row.get::<_, &str>(2), "pending");
+            let email = mailparse::parse_mail(row.get::<_, &str>(0).as_bytes())?;
+            let header = |key: &str| email.headers.get_first_value(key).unwrap();
+            assert_eq!(header("Message-ID"), row.get::<_, &str>(1));
+            assert_eq!(header("To"), recipient);
+            let compressed = email.subparts[1].get_body_raw()?;
+            let mut body = Vec::new();
+            flate2::read::GzDecoder::new(compressed.as_slice()).read_to_end(&mut body)?;
+            let report: Value = serde_json::from_slice(&body)?;
+            let id = report["report-id"].as_str().unwrap();
+            assert!(report_ids.insert(id.to_owned()));
+            let legacy = id == legacy_id;
+            let sender = if legacy { host } else { HOST };
+            assert_eq!(
+                header("Subject"),
+                format!("Report Domain: {domain} Submitter: {sender} Report-ID: <{id}>")
+            );
+            assert_eq!(report["contact-info"], format!("tls-rpt@{sender}"));
+            let (strings, hosts, count) = if legacy {
+                (json!([]), json!([]), 3)
+            } else {
+                assert_eq!(
+                    parse_report(&body),
+                    Ok(ReportSummary {
+                        policy_count: 1,
+                        successful_sessions: 7,
+                        ..ReportSummary::default()
+                    })
+                );
+                (json!(lines), json!(["mx.remote.test"]), 7)
+            };
+            assert_eq!(
+                report["policies"],
+                json!([{
+                    "policy": {
+                        "policy-type": "sts", "policy-domain": domain,
+                        "policy-string": strings, "mx-host": hosts,
+                    },
+                    "summary": {
+                        "total-successful-session-count": count,
+                        "total-failure-session-count": 0,
+                    }
+                }])
+            );
+        }
+        assert!(report_ids.contains(&legacy_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_evidence_blocks_the_whole_pair_before_https_or_mail() -> Result<(), BoxError>
+    {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("tls-rpt-invalid-evidence") else {
+            return Ok(());
+        };
+        let owner = db.connect().await?;
+        let recv = receiver().await?;
+        let uri = format!(
+            "https://127.0.0.1:{}/five,mailto:bad@evidence.test",
+            recv.port
+        );
+        let before = owner.query(
+            "INSERT INTO tls_rpt_sessions(policy_domain,policy_type,policy_evidence,mx_host,
+                                         result,report_date,report_uri)
+             SELECT 'bad-evidence.test','tlsa',jsonb_build_object('policy_string',lines,'mx_host','[]'::jsonb),
+                    host,'success',(now() AT TIME ZONE 'UTC')::date - 1,$1
+             FROM (VALUES ('a.test', '[\"3 1 1 ab\"]'::jsonb), ('b.test','[]'::jsonb)) s(host,lines)
+             RETURNING to_jsonb(tls_rpt_sessions)::text",
+            &[&uri],
+        ).await?;
+        TlsRptReport::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?, HOST.into())
+            .tick()
+            .await;
+        let after = owner.query(
+            "DELETE FROM tls_rpt_sessions WHERE policy_domain='bad-evidence.test' AND report_uri=$1
+             RETURNING to_jsonb(tls_rpt_sessions)::text", &[&uri],
+        ).await?;
+        let queued = owner
+            .execute(
+                "DELETE FROM outbound_queue WHERE from_addr='tls-rpt@mx.oracle.test'
+             AND rcpt_addrs=ARRAY['bad@evidence.test']",
+                &[],
+            )
+            .await?;
+        let rows = |rs: Vec<tokio_postgres::Row>| {
+            let mut values: Vec<_> = rs.iter().map(|r| r.get::<_, String>(0)).collect();
+            values.sort();
+            values
+        };
+        assert_eq!(before.len(), 2);
+        assert!(recv.seen.lock().unwrap().is_empty());
+        assert_eq!(queued, 0);
+        assert_eq!(rows(before), rows(after));
+        Ok(())
+    }
 }

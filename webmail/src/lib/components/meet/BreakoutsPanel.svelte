@@ -21,10 +21,12 @@
 	// D3: the assign selects list ONLY currently-connected, non-guest,
 	// non-self participants — `participants` is MeetApp's LIVE LiveKit
 	// roster (`sheetParticipants`), so a banned/departed identity is already
-	// absent by construction (they were evicted); only `g:` guests (never
-	// assignable, D7) and the caller themself need filtering here. That
+	// absent by construction (they were evicted). Only valid member
+	// identities other than the caller can be converted to user IDs. That
 	// closes design D3's promise: the only reachable server answer for an
 	// offered row is success or a genuine 422.
+	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type Breakout } from '$lib/meet/api';
 	import type { SheetParticipant } from './ControlsBar.svelte';
@@ -33,6 +35,7 @@
 
 	let {
 		meetingId,
+		visible = true,
 		breakouts,
 		assignments,
 		participants,
@@ -40,8 +43,10 @@
 		selfCurrentBreakoutId = null,
 		onJoinRoom,
 		onReturnToMain,
+		onClose,
 	}: {
 		meetingId: number;
+		visible?: boolean;
 		breakouts: Breakout[];
 		/** identity -> current breakoutId (absent/null = main room). MeetApp's
 		 *  live panel map — the source of truth for grouping, fresher than any
@@ -68,21 +73,42 @@
 		 *  for them since they carry no server-side assignment to redirect
 		 *  against (D7). Undefined hides the affordance. */
 		onReturnToMain?: () => void;
+		onClose?: () => void;
 	} = $props();
 
 	let rows = $state<Breakout[]>([]);
-	$effect(() => {
-		rows = breakouts;
-	});
-
 	let localAssignments = $state<Record<string, number | null>>({});
-	$effect(() => {
-		localAssignments = assignments;
+	let prevSnapshot: { meetingId: number; breakouts: Breakout[]; assignments: Record<string, number | null> } | undefined;
+	$effect.pre(() => {
+		const next = { meetingId, breakouts, assignments };
+		const prior = prevSnapshot?.meetingId === next.meetingId ? prevSnapshot : undefined;
+		if (prior?.breakouts !== next.breakouts) rows = next.breakouts;
+		if (prior?.assignments !== next.assignments) localAssignments = next.assignments;
+		prevSnapshot = next;
 	});
+	let prevKey = '';
+	let roomGeneration = 0;
+	let opening = $state(false);
+	let closing = $state(false);
+	const assigning = new SvelteSet<string>();
+	$effect.pre(() => {
+		const key = JSON.stringify([meetingId, rows.map((room) => room.breakoutId).sort()]);
+		if (key === prevKey) return;
+		prevKey = key;
+		roomGeneration++;
+		opening = false;
+		closing = false;
+		assigning.clear();
+	});
+	onDestroy(() => { roomGeneration++; });
 
-	// D3: banned/departed participants are never in the live roster to begin
-	// with (they were evicted) — only guests and self need filtering here.
-	let assignable = $derived(participants.filter((p) => !p.identity.startsWith('g:') && p.identity !== selfIdentity));
+	function memberId(identity: string): number | null {
+		if (!/^u:[1-9]\d*$/.test(identity)) return null;
+		const id = Number(identity.slice(2));
+		return Number.isSafeInteger(id) ? id : null;
+	}
+
+	let assignable = $derived(participants.filter((p) => p.identity !== selfIdentity && memberId(p.identity) !== null));
 
 	function roomLabel(b: Breakout): string {
 		return b.title ?? t('meet.breakouts.defaultName', { n: String(b.idx) });
@@ -99,31 +125,34 @@
 	// reducer already accepts `p_titles` for exactly that.
 	let countStr = $state('2');
 	let autoAssign = $state(false);
-	let opening = $state(false);
-	let closing = $state(false);
 
 	async function open(): Promise<void> {
+		if (opening || !visible || rows.length !== 0) return;
+		const generation = roomGeneration;
 		opening = true;
 		try {
 			const res = await meetApi.openBreakouts(meetingId, Number(countStr), undefined, autoAssign);
-			rows = res.breakouts;
+			if (generation === roomGeneration) rows = res.breakouts;
 		} catch {
-			showToast(t('meet.breakouts.openFailed'));
+			if (generation === roomGeneration) showToast(t('meet.breakouts.openFailed'));
 		} finally {
-			opening = false;
+			if (generation === roomGeneration) opening = false;
 		}
 	}
 
 	async function closeAll(): Promise<void> {
+		if (closing || !visible || rows.length === 0) return;
+		const generation = roomGeneration;
 		closing = true;
 		try {
 			await meetApi.closeBreakouts(meetingId);
+			if (generation !== roomGeneration) return;
 			rows = [];
 			localAssignments = {};
 		} catch {
-			showToast(t('meet.breakouts.closeFailed'));
+			if (generation === roomGeneration) showToast(t('meet.breakouts.closeFailed'));
 		} finally {
-			closing = false;
+			if (generation === roomGeneration) closing = false;
 		}
 	}
 
@@ -138,31 +167,42 @@
 	 *  those REVERT the optimistic write and show a real failure string,
 	 *  distinct from the eviction-502 "saved" copy above. */
 	async function assign(identity: string, breakoutId: number | null): Promise<void> {
+		const targetUserId = memberId(identity);
+		if (targetUserId === null || identity === selfIdentity || assigning.has(identity)) return;
+		if (breakoutId !== null && !rows.some((room) => room.breakoutId === breakoutId)) return;
+		const generation = roomGeneration;
+		const source = assignments;
 		const previous = localAssignments[identity] ?? null;
+		assigning.add(identity);
 		localAssignments = { ...localAssignments, [identity]: breakoutId };
-		const targetUserId = Number(identity.slice(2)); // 'u:123' -> 123
 		try {
 			await meetApi.assignBreakout(meetingId, targetUserId, breakoutId);
 		} catch (err) {
+			if (generation !== roomGeneration) return;
 			const status = err instanceof MeetError ? err.status : 0;
 			if (status >= 500) {
 				showToast(t('meet.breakouts.assignFailed'));
 			} else {
-				// B3 confirm-pass note (design, NIT): `previous` can be stale if a
-				// fresher breakout_assigned push re-seeded localAssignments while
-				// this call was in flight — a sub-second window that self-corrects
-				// on the next push/refetch, accepted rather than tracked.
-				localAssignments = { ...localAssignments, [identity]: previous };
+				// Never roll back a newer assignment snapshot or a closed room.
+				if (assignments === source && localAssignments[identity] === breakoutId) {
+					localAssignments = { ...localAssignments, [identity]: previous };
+				}
 				showToast(t('meet.breakouts.assignRejected'));
 			}
+		} finally {
+			if (generation === roomGeneration) assigning.delete(identity);
 		}
 	}
 
 	const COUNT_OPTIONS = Array.from({ length: 20 }, (_, i) => String(i + 1));
 </script>
 
+{#if visible}
 <div class="breakouts-panel">
 	<h3 class="breakouts-panel__title">{t('meet.breakouts.title')}</h3>
+	{#if onClose}
+		<Button variant="ghost" size="sm" onclick={onClose}>{t('common.close')}</Button>
+	{/if}
 
 	{#if rows.length === 0}
 		<div class="breakouts-panel__open">
@@ -216,6 +256,7 @@
 							aria-label={`${t('meet.breakouts.assignTo')} ${p.displayName}`}
 							data-testid={`breakouts-assign-${p.identity}`}
 							options={selectOptions}
+							disabled={assigning.has(p.identity)}
 							value={String(localAssignments[p.identity] ?? '')}
 							onchange={(e: Event & { currentTarget: HTMLSelectElement }) =>
 								void assign(p.identity, e.currentTarget.value ? Number(e.currentTarget.value) : null)}
@@ -226,6 +267,7 @@
 		{/if}
 	{/if}
 </div>
+{/if}
 
 <style>
 	.breakouts-panel {

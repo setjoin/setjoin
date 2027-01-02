@@ -1,7 +1,8 @@
 //! Offline pack publication and the boundary with sidecar admission.
 
 use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use setjoin_config_secret::artifact_signing::{PublicKey, SigningAlgorithm};
 use setjoin_platform::jurisdiction_pack_manifest::{
     Jurisdiction, JurisdictionPack, Policy, Provenance, Rejection, Verifier,
 };
@@ -20,6 +21,7 @@ const REGIONS: [(Jurisdiction, &str, [&str; 2]); 3] = [
 
 fn pack(jurisdiction: Jurisdiction, reference: &str) -> JurisdictionPack<'_> {
     JurisdictionPack {
+        signing_algorithm: None,
         jurisdiction,
         version: "1.0.0",
         bundle_sha256: DIGEST,
@@ -49,16 +51,11 @@ fn publisher() -> Ed25519KeyPair {
 struct Trust<'a>(Jurisdiction, &'a [u8]);
 
 impl Verifier for Trust<'_> {
-    fn verify_ed25519(
-        &self,
-        jurisdiction: Jurisdiction,
-        message: &[u8],
-        signature: &[u8; 64],
-    ) -> bool {
-        jurisdiction == self.0
-            && UnparsedPublicKey::new(&ED25519, self.1)
-                .verify(message, signature)
-                .is_ok()
+    fn trusted_key(&self, jurisdiction: Jurisdiction) -> Option<PublicKey> {
+        if jurisdiction != self.0 {
+            return None;
+        }
+        PublicKey::new(SigningAlgorithm::Ed25519, self.1).ok()
     }
 
     fn sha256(&self, bundle: &[u8]) -> Option<[u8; 32]> {

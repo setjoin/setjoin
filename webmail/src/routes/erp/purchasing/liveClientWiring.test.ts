@@ -128,6 +128,31 @@ describe('Purchasing live approval', () => {
 		expect(container.childElementCount).toBe(0);
 	});
 
+	it.each(['tenantId', 'companyId'])('withholds approval when matching %s values are blank', key => {
+		const data = purchasing();
+		const input = { ...request, [key]: ' ' };
+		render(Page, { props: { data: {
+			...data, tenantId: input.tenantId, activeCompanyId: input.companyId,
+			approval: { ...data.approval, request: input }
+		} } });
+		expectStale();
+		expect(data.approval.stillCurrent).not.toHaveBeenCalled();
+		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+	});
+
+	it.each(['poId', 'idempotencyKey'])('withholds approval for blank or non-string %s', async key => {
+		const data = purchasing();
+		const { rerender } = render(Page, { props: { data } });
+		expect(approve()).toBeEnabled();
+		for (const value of [' ', true]) {
+			const approval = { ...data.approval, request: { ...request } };
+			Reflect.set(key === 'poId' ? approval.request : approval, key, value);
+			await rerender({ data: { ...data, approval } });
+			expectStale();
+		}
+		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+	});
+
 	it('dispatches the scoped command only once and waits for the unit response', async () => {
 		const data = purchasing();
 		const pending = Promise.withResolvers<void>();
@@ -137,6 +162,7 @@ describe('Purchasing live approval', () => {
 		expect(screen.getByText(request.poId)).toBeVisible();
 		await fireEvent.click(approve());
 		await rerender({ data: { ...data } });
+		await rerender({ data: { ...data, approval: { ...data.approval, request: { ...request } } } });
 		expect(approve()).toBeDisabled();
 		expect(screen.getByRole('status')).toHaveTextContent('Approving…');
 		await fireEvent.click(approve());
@@ -149,10 +175,47 @@ describe('Purchasing live approval', () => {
 
 		pending.resolve();
 		expect(await screen.findByText('Approved')).toBeVisible();
+		await rerender({ data });
 		expect(approve()).toBeDisabled();
 		await rerender({ data: { ...data, revoked: true } });
 		expectStale();
 		expect(options.stillCurrent()).toBe(false);
+	});
+
+	it('keeps pending and approved orders locked when the host replaces only the session check', async () => {
+		const data = purchasing();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
+		const { rerender } = render(Page, { props: { data } });
+		await fireEvent.click(approve());
+		const [, options] = send.mock.calls[0];
+		await rerender({ data: { ...data, approval: { ...data.approval, stillCurrent: () => true } } });
+		expect(options.signal?.aborted).toBe(false);
+		expect(options.stillCurrent()).toBe(true);
+		expect(approve()).toBeDisabled();
+		await fireEvent.click(approve());
+		expect(send).toHaveBeenCalledOnce();
+		pending.resolve();
+		expect(await screen.findByText('Approved')).toBeVisible();
+		await rerender({ data });
+		expect(approve()).toBeDisabled();
+		expect(screen.getByText('Approved')).toBeVisible();
+	});
+
+	it.each(['original', 'replacement'])('withdraws a pending approval if the %s session check expires', async which => {
+		const data = purchasing();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
+		const { rerender } = render(Page, { props: { data } });
+		await fireEvent.click(approve());
+		const replacement = vi.fn(() => true);
+		await rerender({ data: { ...data, approval: { ...data.approval, stillCurrent: replacement } } });
+		const check = which === 'original' ? data.approval.stillCurrent : replacement;
+		check.mockReturnValue(false);
+		expect(send.mock.calls[0][1].stillCurrent()).toBe(false);
+		pending.resolve();
+		await waitFor(expectStale);
+		expect(screen.queryByText('Approved')).toBeNull();
 	});
 
 	it('reports an unconfirmed decision without echoing error details and clears it on tenant change', async () => {
@@ -166,12 +229,31 @@ describe('Purchasing live approval', () => {
 		expectStale();
 	});
 
-	it('retires a denied order instead of offering another approval', async () => {
+	it.each([
+		new TradeError({ status: 403 }), { status: 401 }, { status: 403 }
+	])('retires a denied order instead of offering another approval (%s)', async denial => {
 		const data = purchasing();
-		data.liveClient.purchaseOrderApprove.mockRejectedValue(new TradeError({ status: 403 }));
-		render(Page, { props: { data } });
+		data.liveClient.purchaseOrderApprove.mockRejectedValue(denial);
+		const { rerender } = render(Page, { props: { data } });
 		await fireEvent.click(approve());
 		expectStale();
+		await rerender({ data: { ...data, approval: { ...data.approval, request: { ...request } } } });
+		expectStale();
+		await rerender({ data: { ...data, approval: { ...data.approval, stillCurrent: () => true } } });
+		expectStale();
+		const { liveClient } = purchasing();
+		await rerender({ data: { ...data, liveClient } });
+		expectStale();
+		await rerender({ data: { ...data, liveClient, approval: {
+			...data.approval, request: { ...request, poId: '42' }
+		} } });
+		expect(approve()).toBeEnabled();
+		await rerender({ data });
+		expectStale();
+		expect(liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
+		const grant = new AbortController();
+		await rerender({ data: { ...data, approval: { ...data.approval, signal: grant.signal } } });
+		expect(approve()).toBeEnabled();
 	});
 
 	it('discards a late success even after switching back to the original company', async () => {
@@ -247,6 +329,30 @@ describe('Purchasing live approval', () => {
 		expect(data.liveClient.purchaseOrderApprove).not.toHaveBeenCalled();
 	});
 
+	it.each(['render', 'submit', 'receipt'])('withdraws the order when the session check throws at %s', async stage => {
+		const data = purchasing();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.purchaseOrderApprove.mockReturnValue(pending.promise);
+		const fail = () => { throw new Error('session detail'); };
+		if (stage === 'render') data.approval.stillCurrent.mockImplementation(fail);
+		const { container } = render(Page, { props: { data } });
+		if (stage !== 'render') {
+			expect(approve()).toBeEnabled();
+			if (stage === 'submit') data.approval.stillCurrent.mockImplementation(fail);
+			await fireEvent.click(approve());
+		}
+		if (stage === 'receipt') {
+			expect(approve()).toBeDisabled();
+			data.approval.stillCurrent.mockImplementation(fail);
+			pending.resolve();
+			await waitFor(expectStale);
+			expect(send.mock.calls[0][1].stillCurrent()).toBe(false);
+		}
+		expectStale();
+		expect(container).not.toHaveTextContent(/session detail|Approved/);
+		expect(send).toHaveBeenCalledTimes(stage === 'receipt' ? 1 : 0);
+	});
+
 	it('withdraws an idle order as soon as the grant is aborted', async () => {
 		const data = purchasing();
 		render(Page, { props: { data } });
@@ -303,6 +409,38 @@ describe('Purchasing live approval', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 		await rerender({ data: { ...data, activeCompanyId: null } });
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+	});
+
+	it.each(['raw', 'reactive'])('rejects a cyclic %s panel without rejecting shared records', async kind => {
+		const match = documents();
+		const panel = { activeCompanyId: companyId, match };
+		const cycle = { ...panel };
+		Reflect.set(cycle, 'self', cycle);
+		const data = { enabled: true, threeWayMatch: cycle };
+		const { rerender } = render(Page, { props: { data: kind === 'reactive' ? proxy(data) : data } });
+		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+
+		const shared = { ...panel, copy: match };
+		await rerender({ data: proxy({ enabled: true, threeWayMatch: shared }) });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+	});
+
+	it.each(['revoked', 'snapshot'])('withholds inline documents when an explicit %s is unreadable', async key => {
+		const match = documents();
+		const data = { enabled: true, tenantId: '7', activeCompanyId: companyId,
+			threeWayMatch: { activeCompanyId: companyId, match } };
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
+		const read = vi.fn(() => { throw new Error('Unexpected host read'); });
+		for (const descriptor of [{ get: read }, { value: undefined }]) {
+			await rerender({ data: Object.defineProperty({ ...data }, key, descriptor) });
+			expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
+			expect(screen.queryByText(match.receipt.id)).toBeNull();
+			expect(screen.queryByText(match.vendorBill.id)).toBeNull();
+		}
+		expect(read).not.toHaveBeenCalled();
+		await rerender({ data: { ...data, revoked: false, snapshot: { threeWayMatch: data.threeWayMatch } } });
+		expect(screen.getByText(match.purchaseOrder.id)).toBeVisible();
 	});
 
 	it('withdraws a legacy preview when company scope is added and then removed in place', async () => {
@@ -362,6 +500,27 @@ describe('Purchasing live approval', () => {
 		expect(screen.queryByText(match.purchaseOrder.id)).toBeNull();
 	});
 
+	it('does not bind a receipt added to a retained match while another tenant is active', async () => {
+		const match = proxy({ ...documents() });
+		const threeWayMatch = { activeCompanyId: companyId, match };
+		const data = { enabled: true, tenantId: '7', activeCompanyId: companyId, threeWayMatch };
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByText(match.receipt.id)).toBeVisible();
+
+		const next = { ...data, tenantId: '8' };
+		await rerender({ data: next });
+		const receipt = { ...match.receipt };
+		match.receipt = receipt;
+		await tick();
+		expect(screen.queryByText(receipt.id)).toBeNull();
+
+		await rerender({ data });
+		expect(screen.getByText(receipt.id)).toBeVisible();
+		const mixed = { ...documents(), receipt };
+		await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: mixed } } });
+		expect(screen.queryByText(receipt.id)).toBeNull();
+	});
+
 	it.each(['purchaseOrder', 'receipt', 'vendorBill'] as const)(
 		'rejects a match retaining only the %s from the previous tenant', async (key) => {
 			const match = documents();
@@ -373,6 +532,11 @@ describe('Purchasing live approval', () => {
 			const mixed = { ...documents(), [key]: match[key] };
 			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: mixed } } });
 			expect(screen.queryByText(match[key].id)).toBeNull();
+			await rerender({ data: { ...data, threeWayMatch: { ...threeWayMatch, match: mixed } } });
+			expect(screen.getByText(mixed.receipt.id)).toBeVisible();
+			const siblings = { ...mixed, [key]: documents()[key] };
+			await rerender({ data: { ...next, threeWayMatch: { ...threeWayMatch, match: siblings } } });
+			expect(screen.queryByText(mixed.receipt.id)).toBeNull();
 			await rerender({ data: { ...next, threeWayMatch: { activeCompanyId: companyId, match: documents() } } });
 			expect(screen.getByText(match[key].id)).toBeVisible();
 		}

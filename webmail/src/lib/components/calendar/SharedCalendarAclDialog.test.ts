@@ -64,6 +64,25 @@ describe('SharedCalendarAclDialog', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it('withholds ambiguous grants and preserves a pending edit across an invalid refresh', async () => {
+		const grant = { email: alex, role: 'read' } as const;
+		const { rerender, onSave } = setup(true, [grant, { email: alex, role: 'write' }]);
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar access changed');
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Add' })).toBeNull();
+
+		await rerender({ entries: [grant] });
+		await addPerson(sam);
+		await rerender({ entries: [grant, { email: alex.toUpperCase(), role: 'delegate' }] });
+		expect(screen.getByRole('status')).not.toHaveTextContent(sam);
+		expect(button('Save changes')).toBeDisabled();
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).not.toHaveBeenCalled();
+		await rerender({ entries: [grant] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([grant, { email: sam, role: 'free_busy' }]);
+	});
+
 	it('adds a person at the selected level, resets to free/busy and blocks draft duplicates', async () => {
 		const { onSave } = setup(true, []);
 		expect(screen.getByText('Not shared with anyone yet.')).toBeInTheDocument();
@@ -129,6 +148,30 @@ describe('SharedCalendarAclDialog', () => {
 		expect(onSave).toHaveBeenCalledExactlyOnceWith([]);
 	});
 
+	it('keeps refreshed grants when cancelling or confirming a pending removal', async () => {
+		const { entries, onSave, rerender } = setup();
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await rerender({ entries: [...entries, { email: sam, role: 'read' }] });
+		await escape();
+		expect(roleFor(sam)).toHaveValue('read');
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await rerender({ entries: [...entries, { email: sam, role: 'write' }] });
+		await fireEvent.click(button('Remove access'));
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: sam, role: 'write' }]);
+	});
+
+	it('dismisses a removal when the grant disappears during confirmation', async () => {
+		const { rerender, onSave } = setup();
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await rerender({ entries: [] });
+		expect(screen.queryByRole('dialog', { name: 'Remove access' })).toBeNull();
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
 	it('protects unsaved changes and resets the draft after closing', async () => {
 		const { onClose, onSave, rerender } = setup();
 		await addPerson(sam);
@@ -183,6 +226,17 @@ describe('SharedCalendarAclDialog', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it('requires an explicit management grant before exposing edit controls', async () => {
+		const { rerender, onSave } = setup();
+		await addPerson(sam);
+		await rerender({ canManage: 'false' as unknown as boolean });
+		expect(screen.getByText('Read-only')).toBeVisible();
+		expect(screen.queryByText(sam)).toBeNull();
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('button', { name: /remove|save|add/i })).toBeNull();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
 	it('prevents duplicate saves, preserves a failed draft and allows retry', async () => {
 		const { onSave } = setup();
 		const pending = Promise.withResolvers<void>();
@@ -212,7 +266,85 @@ describe('SharedCalendarAclDialog', () => {
 		await rerender({ entries: [...entries] });
 		expect(roleFor(alex)).toHaveValue('write');
 		expect(button('Save changes')).toBeEnabled();
+		await fireEvent.click(button('Save changes'));
 		expect(onSave).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent('Calendar access changed');
+		await rerender({ entries: [{ email: alex, role: 'delegate' }] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: alex, role: 'write' }]);
+	});
+
+	it('applies a deferred revocation when the last edit is undone', async () => {
+		const { onSave, rerender } = setup();
+		await fireEvent.change(roleFor(alex), { target: { value: 'write' } });
+		await rerender({ entries: [] });
+		expect(roleFor(alex)).toHaveValue('write');
+		await fireEvent.change(roleFor(alex), { target: { value: 'read' } });
+		expect(screen.queryByRole('listitem')).toBeNull();
+		expect(screen.getByRole('status')).not.toHaveTextContent(alex);
+		await addPerson(sam);
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: sam, role: 'free_busy' }]);
+	});
+
+	it('keeps a saved removal through unrelated rerenders and the next full-list save', async () => {
+		const { onSave, rerender } = setup();
+		onSave.mockImplementationOnce(async () => { await rerender({ onClose: vi.fn() }); });
+		await fireEvent.click(button(`Remove — ${alex}`));
+		await fireEvent.click(button('Remove access'));
+		await fireEvent.click(button('Save changes'));
+		await screen.findByText('Saved');
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([]);
+		await rerender({ onClose: vi.fn() });
+		expect(screen.queryByRole('listitem')).toBeNull();
+		await addPerson(sam);
+		await rerender({ onClose: vi.fn() });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenNthCalledWith(2, [{ email: sam, role: 'free_busy' }]);
+	});
+
+	it('does not replay a pre-save refresh when a later edit is undone', async () => {
+		const { entries, onSave, rerender } = setup();
+		onSave.mockImplementationOnce(async () => { await rerender({ entries: [...entries] }); });
+		await fireEvent.change(roleFor(alex), { target: { value: 'write' } });
+		await fireEvent.click(button('Save changes'));
+		await screen.findByText('Saved');
+		await fireEvent.change(roleFor(alex), { target: { value: 'delegate' } });
+		await fireEvent.change(roleFor(alex), { target: { value: 'write' } });
+		expect(roleFor(alex)).toHaveValue('write');
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+	});
+
+	it('keeps a fresh revocation even when it restores the pre-save grant list', async () => {
+		const { onSave, rerender } = setup(true, []);
+		onSave.mockImplementationOnce(async next => {
+			await rerender({ entries: next });
+			await rerender({ entries: [] });
+		});
+		await addPerson(alex);
+		await fireEvent.click(button('Save changes'));
+		await screen.findByText('Saved');
+		await rerender({ onClose: vi.fn() });
+		await addPerson(sam);
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledOnce();
+		expect(screen.getByRole('status')).toHaveTextContent('Calendar access changed');
+	});
+
+	it('does not replay a revoked grant when saving an unrelated draft addition', async () => {
+		const { onSave, rerender } = setup();
+		await addPerson(sam);
+		await rerender({ entries: [] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent('Calendar access changed');
+		expect(roleFor(sam)).toHaveValue('free_busy');
+
+		await rerender({ open: false });
+		await rerender({ open: true });
+		await addPerson(sam);
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([{ email: sam, role: 'free_busy' }]);
 	});
 
 	it('keeps the error and announces a successful retry when onSave replaces entries', async () => {

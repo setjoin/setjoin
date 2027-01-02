@@ -3,7 +3,6 @@
 #[allow(dead_code)]
 #[path = "common/drive_commit.rs"]
 pub mod commit_wire;
-#[allow(dead_code)]
 pub mod common;
 #[allow(dead_code)]
 #[path = "common/drive_s3.rs"]

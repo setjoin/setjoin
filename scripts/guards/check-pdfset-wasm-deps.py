@@ -141,6 +141,29 @@ def self_test() -> None:
     def reject(names, graph, reason):
         expect_rejection(reason, validate_dependencies, names, graph)
 
+    # Share the Office policy cases with pdf_wasm_phase_b_e2e.rs. The literal
+    # Apache-only reading of #1521 is a separate diagnostic pending a decision.
+    cases = read_json(
+        Path(__file__).resolve().parents[2]
+        / "server/crates/domains/office/tests/pdf_wasm_license_cases.json"
+    )
+    if {outcome for outcome, _ in cases} != {"office_only", "ticket_only", "neither"}:
+        raise AssertionError("incomplete PdfSet license cases")
+    names = ["pdf-core", "pdf-font", "PDF_FONT"]
+    for outcome, licenses in cases:
+        # Both resolutions of the same normalized transitive name must pass.
+        graph = [
+            dict(dep, name=name, spdx=spdx)
+            for name, spdx in zip(names, licenses, strict=True)
+        ]
+        if outcome == "office_only":
+            validate_dependencies(names[:2], graph)
+        else:
+            reject(names[:2], graph, "disallowed SPDX")
+        apache_only = all(entry["spdx"] == "Apache-2.0" for entry in graph)
+        if apache_only != (outcome == "ticket_only"):
+            raise AssertionError(f"unexpected #1521 diagnostic for {licenses!r}")
+
     for spdx in ("MIT", " miT\tOr  Apache-2.0 ", "APACHE-2.0 or mit"):
         validate_dependencies(approved, [dict(dep, spdx=spdx)])
     for name in (

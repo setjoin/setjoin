@@ -152,9 +152,19 @@ impl Sender {
         if !self.flags.federation_enabled() {
             return Err(FedError::Disabled);
         }
-        self.init_cursors().await.map_err(|e| {
-            FedError::other(format!("federation: init cursors for {}: {e}", self.peer))
-        })?;
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => {
+                self.stream.close();
+                return Err(FedError::other("context canceled"));
+            }
+            _ = self.stream.closed() => {
+                return Err(FedError::other("federation: stream closed during cursor initialization"));
+            }
+            result = self.init_cursors() => result.map_err(|e| {
+                FedError::other(format!("federation: init cursors for {}: {e}", self.peer))
+            })?,
+        }
 
         let reader = {
             let s = self.clone();
@@ -176,23 +186,29 @@ impl Sender {
         );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.wake();
-        let out = loop {
-            tokio::select! {
-                _ = ctx.cancelled() => break Err(FedError::other("context canceled")),
-                r = &mut reader => {
-                    break match r {
-                        Ok(r) => r,
-                        Err(e) => Err(FedError::other(format!("federation: read loop: {e}"))),
-                    };
+        let mut writer = std::pin::pin!(async {
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = self.wake.notified() => {}
                 }
-                _ = ticker.tick() => {
-                    if let Err(e) = self.drain().await { break Err(e); }
-                }
-                _ = self.wake.notified() => {
-                    if let Err(e) = self.drain().await { break Err(e); }
+                if let Err(error) = self.drain().await {
+                    break Err(error);
                 }
             }
+        });
+        let out = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(FedError::other("context canceled")),
+            r = &mut reader => match r {
+                Ok(r) => r,
+                Err(e) => Err(FedError::other(format!("federation: read loop: {e}"))),
+            },
+            _ = self.stream.closed() => Err(FedError::other("federation: stream closed")),
+            result = &mut writer => result,
         };
+        // An interrupted drain may already have written part of a frame.
+        self.stream.close();
         reader.abort();
         out
     }
@@ -222,8 +238,12 @@ impl Sender {
     }
 
     async fn send(&self, f: &Frame) -> Result<(), FedError> {
-        self.stream
-            .write_frame(f)
+        let writer = self.stream.reserve_writer().await;
+        if !self.flags.federation_enabled() {
+            return Err(FedError::Disabled);
+        }
+        writer
+            .write(f)
             .await
             .map_err(|e| FedError::other(e.to_string()))
     }
@@ -232,6 +252,9 @@ impl Sender {
     /// in-flight window, halting on the first write failure.
     async fn drain(&self) -> Result<(), FedError> {
         loop {
+            if !self.flags.federation_enabled() {
+                return Err(FedError::Disabled);
+            }
             let (low, limit) = {
                 let c = self
                     .cursors
@@ -314,6 +337,11 @@ impl Sender {
             payload,
         };
         let f = Frame::new(KIND_MSG, stanza, Some(env.encode()));
+        // A queued frame cannot be acknowledged while an earlier write owns the stream.
+        let writer = self.stream.reserve_writer().await;
+        if !self.flags.federation_enabled() {
+            return Err(FedError::Disabled);
+        }
         let prev_sent = {
             let mut c = self
                 .cursors
@@ -334,7 +362,7 @@ impl Sender {
             }
             prev
         };
-        if let Err(e) = self.send(&f).await {
+        if let Err(e) = writer.write(&f).await {
             let mut c = self
                 .cursors
                 .lock()
@@ -342,7 +370,7 @@ impl Sender {
             if c.sent == seq {
                 c.sent = prev_sent.max(c.acked);
             }
-            return Err(e);
+            return Err(FedError::other(e.to_string()));
         }
         *expected_sent = seq;
         Ok(true)
@@ -354,6 +382,9 @@ impl Sender {
             let f = self.stream.read_frame().await.map_err(|e| {
                 FedError::other(format!("federation: read from {}: {e}", self.peer))
             })?;
+            if !self.flags.federation_enabled() {
+                return Err(FedError::Disabled);
+            }
             match f.kind.as_str() {
                 KIND_ACK | KIND_RECEIPT => {
                     let seq = wire::decode_seq(f.payload.as_deref()).map_err(|e| {
@@ -454,52 +485,45 @@ impl Sender {
     /// rewind behind the durable ack is clamped; honoured rewinds are
     /// rate-capped so replay cannot amplify the retained outbox.
     pub fn apply_replay_req(&self, peer_seq: i64) -> Result<bool, FedError> {
-        let sent = self
+        let mut c = self
             .cursors
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sent;
-        if peer_seq < 0 || peer_seq - 1 > sent {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sent = c.sent;
+        if peer_seq <= 0 || peer_seq - 1 > sent {
             return Err(FedError::other(format!(
-                "federation: forged replay_req {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
+                "federation: forged replay_req {peer_seq} from {}: invalid resume point for sent seq {sent} — stream halted",
                 self.peer
             )));
         }
+        let resume = (peer_seq - 1).max(c.acked);
+        if resume >= sent {
+            return Ok(false);
+        }
         if !self.replay_in.allow() {
+            drop(c);
             self.log.debug(format!(
                 "federation: inbound replay throttled peer={}",
                 self.peer
             ));
             return Ok(false);
         }
-        let mut rewound = false;
-        {
-            let mut c = self
-                .cursors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut resume = peer_seq - 1;
-            if resume < c.acked {
-                resume = c.acked;
-            }
-            if resume < c.sent {
-                c.sent = resume;
-                rewound = true;
-            }
-        }
-        if rewound {
-            self.log.warn(format!(
-                "federation: peer requested replay peer={} resume_from={peer_seq}",
-                self.peer
-            ));
-        }
-        Ok(rewound)
+        c.sent = resume;
+        drop(c);
+        self.log.warn(format!(
+            "federation: peer requested replay peer={} resume_from={peer_seq}",
+            self.peer
+        ));
+        Ok(true)
     }
 
     /// Write a typing frame: no seq, no outbox row, no ack. Dropped (Ok) when
-    /// the stream is busy or the write stalls, so it can never delay the
-    /// ordered rail.
+    /// the stream is busy. A stalled write also closes the stream to preserve
+    /// frame boundaries on reconnect.
     pub async fn send_ephemeral(&self, payload: Vec<u8>) -> Result<(), FedError> {
+        if !self.flags.federation_enabled() {
+            return Ok(());
+        }
         let f = Frame::new(KIND_EPHEMERAL, "", Some(payload));
         self.stream
             .try_write_frame(&f, EPHEMERAL_WRITE_TIMEOUT)
@@ -723,6 +747,248 @@ mod tests {
         ) -> Poll<std::io::Result<()>> {
             Poll::Pending
         }
+    }
+
+    #[test]
+    fn only_cursor_rewinds_consume_replay_tokens() {
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            tokio::io::sink(),
+        ));
+        let db: Arc<dyn FedDb> = Arc::new(NoopDb);
+        let flags: Arc<dyn Flags> = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(db, flags, "peer.test", stream, receiver, Logger::discard());
+        {
+            let mut c = sender.cursors.lock().unwrap();
+            c.acked = 2;
+            c.sent = 3;
+        }
+        let tokens = || sender.replay_in.inner.lock().unwrap().0;
+        assert!(sender.apply_replay_req(0).is_err());
+        assert_eq!(sender.cursors.lock().unwrap().sent, 3);
+        assert_eq!(tokens(), REPLAY_BUCKET);
+        assert_eq!(sender.apply_replay_req(4), Ok(false));
+        assert_eq!(tokens(), REPLAY_BUCKET);
+        assert_eq!(sender.apply_replay_req(1), Ok(true));
+        assert_eq!(sender.cursors.lock().unwrap().sent, 2);
+        assert_eq!(tokens(), REPLAY_BUCKET - 1.0);
+        assert_eq!(sender.apply_replay_req(1), Ok(false));
+        assert_eq!(tokens(), REPLAY_BUCKET - 1.0);
+        assert!(sender.apply_replay_req(4).is_err());
+    }
+
+    #[tokio::test]
+    async fn blocked_drain_stops_on_cancellation_or_reader_failure() {
+        struct BlockedDb(CancellationToken);
+        impl FedDb for BlockedDb {
+            fn query<'a>(
+                &'a self,
+                _sql: &'a str,
+                _params: &'a [setjoin_pg::Param<'a>],
+            ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+                Box::pin(async {
+                    self.0.cancel();
+                    std::future::pending().await
+                })
+            }
+        }
+
+        for (cancel, evict, reason) in [
+            (true, false, "context canceled"),
+            (false, false, "reader failed"),
+            (false, true, "federation: stream closed"),
+        ] {
+            let stream = Arc::new(PeerStream::new(
+                "peer.test",
+                wire::Hello::new("peer.test"),
+                PendingReader,
+                tokio::io::sink(),
+            ));
+            let ctx = CancellationToken::new();
+            let stop = CancellationToken::new();
+            let interrupt = if cancel { ctx.clone() } else { stop.clone() };
+            let db = Arc::new(BlockedDb(interrupt));
+            let flags = Arc::new(AtomicBool::new(true));
+            let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+            let sender = Sender::new(
+                db,
+                flags,
+                "peer.test",
+                stream.clone(),
+                receiver,
+                Logger::discard(),
+            );
+            let peer_stream = stream.clone();
+            let reader = tokio::spawn(async move {
+                stop.cancelled().await;
+                if evict {
+                    peer_stream.close();
+                    std::future::pending::<()>().await;
+                }
+                Err(FedError::other("reader failed"))
+            });
+            let result = tokio::time::timeout(Duration::from_secs(2), sender.drive(&ctx, reader))
+                .await
+                .unwrap();
+            assert_eq!(result, Err(FedError::other(reason)));
+            assert!(stream.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_drain_closes_stream_with_idle_reader() {
+        use futures_util::FutureExt;
+
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            tokio::io::sink(),
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(
+            db,
+            flags.clone(),
+            "peer.test",
+            stream.clone(),
+            receiver,
+            Logger::discard(),
+        );
+        let ctx = CancellationToken::new();
+        let reader = tokio::spawn(sender.clone().read_loop(ctx.clone()));
+        let mut driver = std::pin::pin!(sender.clone().drive(&ctx, reader));
+        assert!(driver.as_mut().now_or_never().is_none());
+        flags.store(false, std::sync::atomic::Ordering::Relaxed);
+        sender.wake();
+        assert_eq!(driver.now_or_never(), Some(Err(FedError::Disabled)));
+        assert!(stream.is_closed());
+    }
+
+    #[tokio::test]
+    async fn disable_while_reading_receipt_preserves_pending_frame() {
+        use futures_util::FutureExt;
+
+        let (reader, mut peer) = tokio::io::duplex(1024);
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            reader,
+            tokio::io::sink(),
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(
+            db,
+            flags.clone(),
+            "peer.test",
+            stream,
+            receiver,
+            Logger::discard(),
+        );
+        let mut expected = 0;
+        assert!(sender
+            .send_outbox_row(1, "s1", "text/plain", None, "opaque".into(), &mut expected)
+            .await
+            .unwrap());
+        let mut reading = std::pin::pin!(sender.clone().read_loop(CancellationToken::new()));
+        assert!(reading.as_mut().now_or_never().is_none());
+        flags.store(false, std::sync::atomic::Ordering::Relaxed);
+        let receipt = Frame::new(KIND_RECEIPT, "s1", Some(wire::encode_seq(1)));
+        wire::write_frame(&mut peer, &receipt).await.unwrap();
+        assert_eq!(reading.now_or_never(), Some(Err(FedError::Disabled)));
+        let cursors = sender.cursors.lock().unwrap();
+        assert_eq!((cursors.sent, cursors.acked), (1, 0));
+        assert_eq!(cursors.pending.get(&1).map(String::as_str), Some("opaque"));
+    }
+
+    #[tokio::test]
+    async fn disable_while_waiting_for_writer_preserves_cursor_and_sends_nothing() {
+        use futures_util::FutureExt;
+        use tokio::io::AsyncReadExt;
+
+        let (writer, mut peer) = tokio::io::duplex(1024);
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            writer,
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(
+            db,
+            flags.clone(),
+            "peer.test",
+            stream.clone(),
+            receiver,
+            Logger::discard(),
+        );
+        let reserved = stream.reserve_writer().await;
+        let mut expected = 0;
+        let mut queued = std::pin::pin!(sender.send_outbox_row(
+            1,
+            "s1",
+            "text/plain",
+            None,
+            "opaque".into(),
+            &mut expected,
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        let ack = Frame::new(KIND_ACK, "s1", Some(wire::encode_seq(1)));
+        let mut reply = std::pin::pin!(sender.send(&ack));
+        assert!(reply.as_mut().now_or_never().is_none());
+        flags.store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(reserved);
+        assert_eq!(queued.await, Err(FedError::Disabled));
+        assert_eq!(reply.await, Err(FedError::Disabled));
+        sender
+            .send_ephemeral(encode_ephemeral("typing", "room"))
+            .await
+            .unwrap();
+        assert!(peer.read_u8().now_or_never().is_none());
+        let cursors = sender.cursors.lock().unwrap();
+        assert_eq!((cursors.sent, cursors.acked), (0, 0));
+        assert!(cursors.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ack_fails_while_outbox_row_waits_for_writer() {
+        use futures_util::FutureExt;
+
+        let (writer, _peer) = tokio::io::duplex(4);
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            writer,
+        ));
+        let db = Arc::new(NoopDb);
+        let flags = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(db, flags, "peer.test", stream, receiver, Logger::discard());
+        let mut typing = std::pin::pin!(sender.send_ephemeral(encode_ephemeral("typing", "room")));
+        assert!(typing.as_mut().now_or_never().is_none());
+        let mut expected = 0;
+        let mut queued = std::pin::pin!(sender.send_outbox_row(
+            1,
+            "s1",
+            "text/plain",
+            None,
+            "opaque".into(),
+            &mut expected,
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        assert!(sender.apply_ack(1).await.is_err());
+        let cursors = sender.cursors.lock().unwrap();
+        assert_eq!((cursors.sent, cursors.acked), (0, 0));
+        assert!(cursors.pending.is_empty());
     }
 
     #[tokio::test]

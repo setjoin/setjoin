@@ -271,6 +271,27 @@ pub const BREAKOUT_JOIN: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Read after BREAKOUT_JOIN acquires the lifecycle, meeting and person locks.
+// An ordinary join follows the assignment even for a roaming moderator.
+// An explicit breakout rejoin can follow a disconnect (left_at is attendance).
+pub const MINT_AUTHORITY: SqlContract = SqlContract {
+    id: "meet.mint_authority",
+    domain: "meet",
+    sql: "SELECT EXISTS (SELECT 1 FROM meeting_participants p \
+          JOIN users u ON u.id = p.user_id \
+          WHERE p.user_id = $1 AND p.meeting_id = $2 AND p.identity = 'u:' || $1::text \
+          AND p.banned_at IS NULL AND ($3 OR (p.left_at IS NULL AND p.breakout_id IS NOT DISTINCT FROM $4)) \
+          AND u.enabled AND identity_transition_admission_allowed($1) \
+          AND EXISTS (SELECT 1 FROM feature_toggles WHERE key = 'feature.meet' AND enabled) \
+          AND check_user_app_entitlement($1,'meet') \
+          AND (NOT is_guest_account($1) OR meeting_guest_join_allowed($1,$2)))",
+    params: &[Type::INT8, Type::INT8, Type::BOOL, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const PUBLIC_CREATE: SqlContract = SqlContract {
     id: "meet.public_create",
     domain: "meet",
@@ -703,6 +724,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     BREAKOUT_ASSIGN,
     BREAKOUT_CLOSE,
     BREAKOUT_JOIN,
+    MINT_AUTHORITY,
     PUBLIC_CREATE,
     PUBLIC_POLL,
     PARTICIPANT_EVENT,

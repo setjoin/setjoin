@@ -12,7 +12,7 @@
 -- drive_file_locks the state is guaranteed current. The INSERT ... ON
 -- CONFLICT ... RETURNING check below is defense in depth (batch-1 #1's
 -- "verify the write landed"), not the primary guard.
-CREATE OR REPLACE FUNCTION drive_file_lock(
+CREATE OR REPLACE FUNCTION public.drive_file_lock(
   p_user_id      bigint,
   p_node_id      bigint,
   p_mode         text    DEFAULT 'soft',
@@ -20,7 +20,8 @@ CREATE OR REPLACE FUNCTION drive_file_lock(
   p_version_id   bigint  DEFAULT NULL,
   p_device_label text    DEFAULT NULL,
   p_ttl_minutes  int     DEFAULT 480
-) RETURNS jsonb AS $$
+) RETURNS jsonb
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_space_id bigint; v_ttl int; v_existing drive_file_locks%ROWTYPE;
   v_version_id bigint; v_fresh boolean := false; v_effective_mode text; v_ok boolean;
@@ -53,6 +54,17 @@ BEGIN
        WHERE b.id = p_branch_id AND b.file_node_id = p_node_id AND b.status IN ('open','review')) THEN
     RAISE EXCEPTION 'unknown branch' USING ERRCODE='BZ150',
       HINT='{"type":"branchError","detail":"branch not open on this file"}';
+  END IF;
+
+  -- An explicit checkout may name an older revision of this file.
+  -- The file and its tree are locked above, as in drive_file_put_version.
+  IF p_version_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.drive_file_versions v
+     WHERE v.id = p_version_id AND v.file_node_id = p_node_id
+       AND v.space_id = v_space_id
+  ) THEN
+    RAISE EXCEPTION 'version does not belong to this file' USING ERRCODE='BZ141',
+      HINT='{"type":"invalidArguments","detail":"versionId must belong to this file"}';
   END IF;
 
   v_version_id := COALESCE(p_version_id,

@@ -66,7 +66,7 @@ it.each(['litigationHold', 'spamPurgeDays', 'deletedPurgeDays'])(
 	}
 );
 
-it('requires a mailbox address distinct from the owner field and creates a personal mailbox', async () => {
+it.each([undefined, '0', ''])('requires a mailbox address and creates a personal mailbox with quota input %j', async (quota) => {
 	const writes = await openMailboxes();
 	await fireEvent.click(screen.getByRole('button', { name: 'New mailbox' }));
 	const dialog = within(screen.getByRole('dialog'));
@@ -79,10 +79,12 @@ it('requires a mailbox address distinct from the owner field and creates a perso
 	expect(address).toHaveAttribute('aria-invalid', 'true');
 	expect(writes).toEqual([]);
 	await fireEvent.input(address, { target: { value: 'project@example.test' } });
+	if (quota !== undefined) await fireEvent.input(dialog.getByLabelText('Quota (bytes)'), { target: { value: quota } });
 	await fireEvent.click(create);
 	await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 	expect(writes).toEqual([['POST', '/api/admin/mailboxes', {
-		userId: 3, email: 'project@example.test', type: 'personal', displayName: 'Project', quotaBytes: 5368709120
+		userId: 3, email: 'project@example.test', type: 'personal', displayName: 'Project',
+		...(quota === '' ? {} : { quotaBytes: quota === '0' ? 0 : 5368709120 })
 	}]]);
 });
 
@@ -121,9 +123,11 @@ it('rejects fractional days and quota, then applies explicit zero, inherited pur
 	const submit = dialog.getByRole('button', { name: 'Save' });
 	expect(deleted).toHaveValue(null);
 	await fireEvent.input(deleted, { target: { value: '1.5' } });
+	await fireEvent.input(spam, { target: { value: '1.0000000000000001' } });
 	await fireEvent.input(quota, { target: { value: '4096.5' } });
 	await fireEvent.click(submit);
 	expect(deleted).toHaveAttribute('aria-invalid', 'true');
+	expect(spam).toHaveAttribute('aria-invalid', 'true');
 	expect(quota).toHaveAttribute('aria-invalid', 'true');
 	expect(writes).toEqual([]);
 	await fireEvent.input(deleted, { target: { value: '0' } });

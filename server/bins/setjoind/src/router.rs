@@ -376,6 +376,12 @@ async fn serve_http_connection<S>(
                 _ = cancel.cancelled() => return Err::<Response<Body>, std::io::Error>(std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP connection deadline")),
             };
             drop(until_response);
+            if let Some(fence) = response
+                .extensions_mut()
+                .remove::<crate::exchange_mapi_session::PendingHeaderFence>()
+            {
+                let _ = fence.finalize(&mut response);
+            }
             if tls_http2.is_some() {
                 response
                     .headers_mut()
@@ -471,6 +477,55 @@ fn registered_method_error(method: &Method, path: &str) -> Option<Response<Body>
     Some(response)
 }
 
+// RFC 3986 §3.2.2 permits only IPv6 or IPvFuture inside brackets.
+fn valid_ip_literal(literal: &str) -> bool {
+    if literal.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    let Some((version, address)) = literal
+        .strip_prefix(['v', 'V'])
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return false;
+    };
+    !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_hexdigit())
+        && !address.is_empty()
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&b))
+}
+
+fn http_host_port(uri: &Uri, default_port: Option<u16>) -> Option<(&str, Option<u16>)> {
+    let authority = uri.authority()?;
+    let host = authority.host();
+    if host.is_empty() || authority.as_str().contains('@') {
+        return None;
+    }
+    if host.contains(['[', ']']) && !valid_ip_literal(host.strip_prefix('[')?.strip_suffix(']')?) {
+        return None;
+    }
+    let port = match authority.as_str().strip_prefix(host)? {
+        "" | ":" => default_port,
+        suffix => {
+            let digits = suffix.strip_prefix(':')?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(digits.parse().ok()?)
+        }
+    };
+    Some((host, port))
+}
+
+// Use the same window for the core budget and any subsequent route budget.
+fn admit_core(limit: &jmap::limit::EdgeLimit, identity: &ClientIdentity) -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    limit.limiter.allow(identity.client_ip, now).then_some(now)
+}
+
 async fn handle(
     shared: &Shared,
     peer: SocketAddr,
@@ -481,12 +536,44 @@ async fn handle(
     // the target URI, just as net/http exposes it through Request.Host.
     // HTTP/1 keeps its original Host-header absence: its frozen SSE cookie
     // recording rejects that absolute-form request through the Go proxy.
-    if req.version() == hyper::Version::HTTP_2 && !req.headers().contains_key(hyper::header::HOST) {
-        if let Some(authority) = req
-            .uri()
-            .authority()
-            .and_then(|a| hyper::header::HeaderValue::from_str(a.as_str()).ok())
-        {
+    if req.version() == hyper::Version::HTTP_2 {
+        // RFC 9113 §8.3.1. Reject ambiguous targets before any handler sees Host.
+        let hosts = req.headers().get_all(hyper::header::HOST);
+        if hosts.iter().nth(1).is_some() {
+            return proxy::status(StatusCode::BAD_REQUEST, "duplicate host\n");
+        }
+        let default_port = match req.uri().scheme_str() {
+            Some("https") => Some(443),
+            Some("http") => Some(80),
+            _ => None,
+        };
+        let target = http_host_port(req.uri(), default_port);
+        if req.uri().authority().is_some() && target.is_none() {
+            return proxy::status(StatusCode::BAD_REQUEST, "invalid authority\n");
+        }
+        if let Some(host) = hosts.iter().next() {
+            let parsed = host
+                .to_str()
+                .ok()
+                .and_then(|value| Uri::builder().authority(value).build().ok());
+            let Some((name, port)) = parsed
+                .as_ref()
+                .and_then(|uri| http_host_port(uri, default_port))
+            else {
+                return proxy::status(StatusCode::BAD_REQUEST, "invalid host\n");
+            };
+            if target.is_some_and(|(target_name, target_port)| {
+                !name.eq_ignore_ascii_case(target_name) || port != target_port
+            }) {
+                return proxy::status(StatusCode::BAD_REQUEST, "conflicting host\n");
+            }
+        } else if target.is_none() {
+            return proxy::status(StatusCode::BAD_REQUEST, "missing host\n");
+        }
+        if let Some(authority) = req.uri().authority() {
+            let Ok(authority) = hyper::header::HeaderValue::from_str(authority.as_str()) else {
+                return proxy::status(StatusCode::BAD_REQUEST, "invalid authority\n");
+            };
             req.headers_mut().insert(hyper::header::HOST, authority);
         }
     }
@@ -505,7 +592,13 @@ async fn handle(
             _ => proxy::method_not_allowed("GET, HEAD"),
         };
     }
+    // Require both the socket peer and any trusted forwarded client to be local.
+    let local =
+        peer.ip().to_canonical().is_loopback() && identity.client_ip.to_canonical().is_loopback();
     if req.uri().path() == metrics::PATH {
+        if !local {
+            return proxy::status(StatusCode::FORBIDDEN, "forbidden\n");
+        }
         return match *req.method() {
             Method::GET | Method::HEAD => metrics::response(req.method() == Method::HEAD),
             _ => proxy::method_not_allowed("GET, HEAD"),
@@ -521,6 +614,14 @@ async fn handle(
         setjoin_search::INTERNAL_SEARCH_CANDIDATES_PATH
             | setjoin_search::INTERNAL_SEARCH_HEALTH_PATH
     ) {
+        // HA followers use signed RPCs across nodes, outside browser session admission.
+        if let Some(limit) = &shared.edge_limit {
+            if admit_core(limit, &identity).is_none() {
+                return jmap::limit::rate_limited(req.headers().get("x-request-id"));
+            }
+        } else if !local {
+            return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
+        }
         return search_facade::handle_internal_search_rpc(shared.search_runtime.as_deref(), req)
             .await;
     }
@@ -607,13 +708,10 @@ async fn handle(
         csrf_verified = true;
     }
     if let Some(limit) = &shared.edge_limit {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         // Go's coreLimit answers every over-budget request with its own 429 (#357).
-        if !limit.limiter.allow(identity.client_ip, now) {
+        let Some(now) = admit_core(limit, &identity) else {
             return jmap::limit::rate_limited(req.headers().get("x-request-id"));
-        }
+        };
         // Unsupported report methods consume the registered GET's Admin budget.
         let stage_budget = stage_b.map(|endpoint| endpoint.budget(req.method()));
         let budget_method = if report {
@@ -787,7 +885,12 @@ async fn handle(
         if req.method() != Method::GET {
             return crate::exchange_protocols_admin_http::method_not_allowed(&req, identity.proto);
         }
-        req.extensions_mut().insert(shared.exchange_router.flags);
+        crate::exchange_protocols_admin_http::bind_listener(
+            &mut req,
+            shared.exchange_router.flags,
+            shared.exchange_host.as_ref(),
+            secure,
+        );
     }
     if shared.routes.catchall && shared.routes.has_root() {
         let ctx = request_context(identity.clone());
@@ -981,6 +1084,80 @@ fn may_carry_guest_token(headers: &hyper::HeaderMap) -> bool {
 pub(crate) mod stage_b_tests;
 
 #[cfg(test)]
+mod gateway_admission_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn gateway(edge_limit: Option<jmap::limit::EdgeLimit>) -> Gateway {
+        Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::parse("192.0.2.10/32").unwrap(),
+                upstream_header_timeout: proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit,
+            },
+            RouteTable::default(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn gateway_metrics_requires_a_loopback_peer() {
+        let gateway = gateway(None);
+        let remote = "192.0.2.10:443".parse().unwrap();
+        for method in [Method::GET, Method::HEAD, Method::POST] {
+            let req = Request::builder()
+                .method(method)
+                .uri(metrics::PATH)
+                .header("x-forwarded-for", Ipv4Addr::LOCALHOST.to_string())
+                .body(Body::default())
+                .unwrap();
+            let res = handle(&gateway.shared, remote, req, true).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        for peer in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 80)),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let req = Request::builder()
+                    .method(method.clone())
+                    .uri(metrics::PATH)
+                    .body(Body::default())
+                    .unwrap();
+                let res = handle(&gateway.shared, peer, req, false).await;
+                assert_eq!(res.status(), StatusCode::OK);
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(bytes.is_empty(), method == Method::HEAD);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_search_uses_the_core_ip_budget_before_dispatch() {
+        let limiter = jmap::limit::Limiter::new(1, 60);
+        let gateway = gateway(Some(jmap::limit::EdgeLimit::new(limiter)));
+        let peer = "192.0.2.11:443".parse().unwrap();
+        // With no runtime, only the first request per window can reach the 404.
+        let mut admitted = 0;
+        for i in 0..6 {
+            let request = if i % 2 == 0 {
+                Request::get(setjoin_search::INTERNAL_SEARCH_HEALTH_PATH)
+            } else {
+                Request::post(setjoin_search::INTERNAL_SEARCH_CANDIDATES_PATH)
+            };
+            let req = request.body(Body::default()).unwrap();
+            let res = handle(&gateway.shared, peer, req, true).await;
+            if res.status() == StatusCode::NOT_FOUND {
+                admitted += 1;
+            } else {
+                assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        assert!((1..=2).contains(&admitted)); // Allow one window rollover.
+    }
+}
+
+#[cfg(test)]
 mod exchange_report_tests {
     use super::*;
 
@@ -1020,6 +1197,7 @@ mod exchange_report_tests {
 
     #[tokio::test]
     async fn report_challenges_anonymous_reads_and_rejects_writes() {
+        let flags = crate::parse_exchange_protocols(Some("autodiscover,ews")).unwrap();
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("").unwrap(),
@@ -1030,7 +1208,9 @@ mod exchange_report_tests {
             },
             RouteTable::default().with_catchall(catchall::CatchallRoute::new()),
         )
-        .unwrap();
+        .unwrap()
+        .with_exchange_protocols(flags)
+        .with_bound_exchange(exchange_protocols::tests::mailbox(Some(flags)));
         for method in [
             Method::GET,
             Method::POST,
@@ -1058,30 +1238,38 @@ mod exchange_report_tests {
                 true,
             )
             .await;
+            let headers = response.headers();
             if method == Method::GET {
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-                assert!(response
-                    .headers()
-                    .contains_key(hyper::header::WWW_AUTHENTICATE));
+                assert_eq!(
+                    headers[hyper::header::WWW_AUTHENTICATE],
+                    r#"Negotiate, Bearer realm="mailserver""#
+                );
+                assert!(!headers.contains_key(hyper::header::ALLOW));
             } else {
                 assert_eq!(
                     response.status(),
                     StatusCode::METHOD_NOT_ALLOWED,
                     "{method}"
                 );
-                assert_eq!(response.headers()[hyper::header::ALLOW], "GET");
-                assert_eq!(
-                    response.headers()["content-type"],
-                    "application/problem+json"
-                );
-                assert_eq!(response.headers()["cache-control"], "no-store");
-                assert_eq!(response.headers()["x-request-id"], "exchange-test");
-                assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-                assert_eq!(response.headers()["x-frame-options"], "DENY");
-                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(headers[hyper::header::ALLOW], "GET");
+                assert!(!headers.contains_key(hyper::header::WWW_AUTHENTICATE));
+            }
+            assert_eq!(headers["content-type"], "application/problem+json");
+            assert_eq!(headers["cache-control"], "no-store");
+            assert_eq!(headers["x-request-id"], "exchange-test");
+            assert_eq!(headers["x-content-type-options"], "nosniff");
+            assert_eq!(headers["x-frame-options"], "DENY");
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            if method == Method::HEAD {
+                assert!(bytes.is_empty());
+            } else {
                 let problem: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(problem["status"], 405);
+                assert_eq!(problem["status"], status.as_u16());
                 assert_eq!(problem["instance"], "/admin/exchange-protocols");
+                assert!(problem.get("surfaces").is_none());
+                assert!(problem.get("implementation").is_none());
             }
         }
         // Allow for a minute rollover. Even split across two windows, at least
@@ -1108,6 +1296,64 @@ mod exchange_report_tests {
             }
         }
         assert_eq!(limited, [true; 4]);
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http2_rejects_ambiguous_hosts_before_dispatch() {
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::default(),
+                upstream_header_timeout: proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::default(),
+        )
+        .unwrap();
+        let peer = "192.0.2.10:443".parse().unwrap();
+        let target = "https://mail.example:443/healthz";
+        let invalid = StatusCode::BAD_REQUEST;
+        let cases: &[(&str, &[&str], StatusCode)] = &[
+            (target, &[], StatusCode::OK),
+            (target, &["MAIL.example"], StatusCode::OK),
+            (target, &["mail.example:443"], StatusCode::OK),
+            (target, &["other.example"], invalid),
+            (target, &["mail.example:80"], invalid),
+            (target, &["mail.example", "mail.example"], invalid),
+            (
+                "https://mail.example:8443/healthz",
+                &["mail.example:8443:443"],
+                invalid,
+            ),
+            ("https://user@mail.example/healthz", &[], invalid),
+            ("https://mail.example:65536/healthz", &[], invalid),
+            ("https://[2001:db8::1::2]/healthz", &[], invalid),
+            ("/healthz", &["[mail.example]:443"], invalid),
+            ("/healthz", &["[v1.]"], invalid),
+            ("/healthz", &["[v1.a:b]:443"], StatusCode::OK),
+            (
+                "https://[2001:db8::1]/healthz",
+                &["[2001:db8::1]:443"],
+                StatusCode::OK,
+            ),
+            ("/healthz", &["mail.example:8443"], StatusCode::OK),
+            ("/healthz", &["mail.example:abc"], invalid),
+            ("/healthz", &["user@mail.example"], invalid),
+            ("/healthz", &[], invalid),
+        ];
+        for &(uri, hosts, expected) in cases {
+            let mut request = Request::get(uri).version(hyper::Version::HTTP_2);
+            for host in hosts {
+                request = request.header(hyper::header::HOST, *host);
+            }
+            let req = request.body(Body::default()).unwrap();
+            let response = handle(&gateway.shared, peer, req, true).await;
+            assert_eq!(response.status(), expected, "{uri} {hosts:?}");
+        }
     }
 }
 

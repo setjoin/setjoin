@@ -53,6 +53,20 @@ describe('steps', () => {
 		expect(resolveTarget('[data-tour="search"]')).toBeNull();
 	});
 
+	it.each(['disabled', 'inert', 'aria-disabled'])('skips a button inside a %s fieldset', (attribute) => {
+		const group = document.createElement('fieldset');
+		group.setAttribute(attribute, 'true');
+		const blocked = document.createElement('button');
+		const enabled = document.createElement('button');
+		blocked.dataset.tour = enabled.dataset.tour = 'compose';
+		group.append(blocked);
+		document.body.append(group, enabled);
+
+		expect(resolveTarget('[data-tour="compose"]')).toBe(enabled);
+		enabled.remove();
+		expect(resolveTarget('[data-tour="compose"]')).toBeNull();
+	});
+
 	it('rejects partly clipped responsive anchors and chooses the next fully visible enabled button', () => {
 		const clipped = document.createElement('button');
 		clipped.dataset.tour = 'compose';

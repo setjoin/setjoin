@@ -2,9 +2,6 @@
 //! from one snapshot, never request-provided identities, reports or URLs.
 //! No database writes, rule execution or unsubscribe requests occur here.
 
-use std::collections::BTreeSet;
-use std::time::Duration;
-
 use setjoin_authz::principals::{MailboxPrincipal, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use setjoin_edge_contract::generated::RuleReplayInput;
@@ -144,34 +141,12 @@ impl<'a> Review<'a> {
     /// with a sender on another thread also excludes that sender's lists.
     pub fn cleanup<'m>(&self, rows: &[Scoped<Delivery<'m>>]) -> Option<Cleanup<'_, 'm>> {
         let deliveries = self.rows(rows)?;
-        let mut subjects = hygiene::low_engagement(
+        let subjects = hygiene::low_engagement(
             self.snapshot.mailbox,
             self.snapshot.as_of,
             &deliveries,
             &self.dismissals,
         );
-        if subjects.is_empty() {
-            return None;
-        }
-        let recent = || {
-            deliveries.iter().filter(|row| {
-                self.snapshot
-                    .as_of
-                    .duration_since(row.message.received_at)
-                    .is_ok_and(|age| age <= Duration::from_secs(30 * 86_400))
-            })
-        };
-        let excluded: BTreeSet<_> = recent()
-            .filter(|row| {
-                row.opened || row.read || row.replied || row.safe_sender || row.contact || row.vip
-            })
-            .map(|row| row.message.from_addr)
-            .collect();
-        let blocked_lists: BTreeSet<_> = recent()
-            .filter(|row| excluded.contains(row.message.from_addr))
-            .filter_map(|row| row.message.list_id)
-            .collect();
-        subjects.retain(|key| !matches!(key, Subject::ListId(id) if blocked_lists.contains(id)));
         if subjects.is_empty() {
             return None;
         }
@@ -340,7 +315,7 @@ mod tests {
         ProtectedRuleMatch, RuleConditionGroup, RuleConditionLeaf, RuleConditionNode,
         RuleConditionOperator, RuleProtectionReason, RuleReplayMatch, RuleReplayResult,
     };
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     const DAY: Duration = Duration::from_secs(86_400);
     const TICK: Duration = Duration::from_micros(1);
@@ -433,7 +408,7 @@ mod tests {
             hurt_count: i32::from(hurt),
             hurt_matches,
             suggested_exception: hurt.then(|| RuleConditionGroup {
-                operator: Some(RuleConditionOperator::NOT),
+                operator: Some(RuleConditionOperator::Not),
                 conditions: vec![RuleConditionNode::RuleConditionLeaf(RuleConditionLeaf {
                     field: "protected".into(),
                     op: "is_true".into(),
@@ -521,17 +496,33 @@ mod tests {
         let inputs = pending.probes().value;
         let safe = result(false);
         let hurt = result(true);
+        let mut protected_list = hurt.clone();
+        protected_list.sample_matches[0].message_id = 4;
+        protected_list.hurt_matches[0].message_id = 4;
+        protected_list.sample_matches[0].from_addr = "editor@example.net".into();
+        protected_list.hurt_matches[0].from_addr = "editor@example.net".into();
+        let miss = RuleReplayResult {
+            match_count: 0,
+            sample_matches: vec![],
+            ..safe.clone()
+        };
+        let mut sibling = safe.clone();
+        sibling.sample_matches[0].message_id = 5;
+        sibling.sample_matches[0].from_addr = "other@example.org".into();
         let keys = [
-            Subject::ListId(LIST),
-            Subject::FromAddr(FROM),
-            Subject::SenderDomain("example.org"),
+            (Subject::ListId(LIST), [&safe, &safe, &safe]),
+            (Subject::FromAddr(FROM), [&protected_list, &safe, &safe]),
+            (
+                Subject::SenderDomain("example.org"),
+                [&protected_list, &miss, &sibling],
+            ),
         ];
         assert_eq!(inputs.len(), 3);
-        for (index, key) in keys.into_iter().enumerate() {
+        for (index, (key, results)) in keys.into_iter().enumerate() {
             let reports = inputs
                 .iter()
-                .enumerate()
-                .map(|(i, input)| replay(input, if i < index { &hurt } else { &safe }))
+                .zip(results)
+                .map(|(input, result)| replay(input, result))
                 .collect::<Vec<_>>();
             let offer = pending.suggestion(&reports).unwrap();
             assert_eq!(offer.preview().snapshot, snapshot());
@@ -634,6 +625,30 @@ mod tests {
             rows[0].value.message.received_at = snapshot().as_of - DAY * 30 - TICK;
             assert!(review.cleanup(&rows).is_some());
         }
+    }
+
+    #[test]
+    fn protected_sender_blocks_a_shared_list_but_leaves_other_senders_eligible() {
+        let review = review();
+        let mut rows = [1, 2, 3, 4, 5, 6, 7].map(delivery);
+        rows[5].value.message.from_addr = "vip@example.org";
+        let ordinary = &mut rows[6].value;
+        ordinary.message.from_addr = "vip@example.org";
+        ordinary.message.list_id = None;
+        ordinary.message.received_at = snapshot().as_of - DAY * 30;
+        ordinary.bulk = false;
+        ordinary.vip = true;
+
+        let list = scoped(Subject::ListId(LIST));
+        let sender = scoped(Subject::FromAddr(FROM));
+        let cleanup = review.cleanup(&rows).unwrap();
+        assert_eq!(cleanup.candidates().collect::<Vec<_>>(), [sender]);
+        assert!(cleanup.archive_probe(list).is_none());
+        assert!(cleanup.archive_probe(sender).is_some());
+
+        rows[6].value.message.received_at -= TICK;
+        let cleanup = review.cleanup(&rows).unwrap();
+        assert_eq!(cleanup.candidates().collect::<Vec<_>>(), [list, sender]);
     }
 
     #[test]

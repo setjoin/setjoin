@@ -30,7 +30,7 @@
 	let loading = $state(true);
 	let failure = $state<'discovery' | 'list' | null>(null);
 	let days = $state<number | null>(null);
-	let readOnly = $state(false);
+	let discoveredReadOnly = $state(false);
 	let position = $state(0);
 	let total = $state(0);
 	let resultNode = $state<HTMLElement>();
@@ -56,20 +56,34 @@
 	);
 	// A fresh discovery supplies the primary. A concurrent shell discovery may
 	// confirm it or supersede it, but cannot substitute a delegated account.
-	const declared = $derived($jmapSession ? personalPrimary($jmapSession) : null);
+	const declared = $derived.by(() => {
+		// Only an absent shell session leaves discovery unconstrained.
+		if (!$jmapSession) return undefined;
+		if ($jmapSession.username !== $user?.email) return null;
+		return personalPrimary($jmapSession) ?? null;
+	});
+	const readOnly = $derived(discoveredReadOnly || (!!declared && $jmapSession?.accounts[declared]?.isReadOnly === true));
 	const disabled = $derived($jmapSession?.effectiveCapabilities?.apps?.mail === false);
 
 	function current(scope: Owner) {
 		return owner === scope && scope.sameLogin() && identity === scope.key &&
-			(!scope.accountId || !declared || declared === scope.accountId) && !disabled;
+			(!scope.accountId || declared === undefined || declared === scope.accountId) && !disabled;
 	}
 
-	function clearPage() {
+	function clearSelection() {
 		selected = new SvelteSet<string>();
-		rows = [];
 		review = null;
 		reviewOpener = undefined;
 	}
+
+	function clearPage() {
+		clearSelection();
+		rows = [];
+	}
+
+	$effect(() => {
+		if (readOnly && !busy) clearSelection();
+	});
 
 	function retire() {
 		owner = null;
@@ -79,7 +93,7 @@
 		loading = true;
 		receipt = [];
 		failure = null;
-		readOnly = false;
+		discoveredReadOnly = false;
 		days = null;
 		total = 0;
 		position = 0;
@@ -97,7 +111,7 @@
 		const unavailable = disabled;
 		untrack(() => {
 			if (key && member?.hasMailbox && owner?.key === key && !unavailable &&
-				(!mailbox || !owner.accountId || mailbox === owner.accountId)) return;
+				(mailbox === undefined || !owner.accountId || mailbox === owner.accountId)) return;
 			retire();
 			if (!key || !member) return;
 			if (!member.hasMailbox || unavailable) {
@@ -118,14 +132,14 @@
 			const session = await loadSession({ fresh: true, stillCurrent: () => current(scope) });
 			if (!current(scope)) return;
 			const account = personalPrimary(session);
-			if (!account || (declared && account !== declared) || session.username !== scope.email ||
+			if (!account || (declared !== undefined && account !== declared) || session.username !== scope.email ||
 				session.isGuest || session.effectiveCapabilities?.apps?.mail === false) {
 				failure = 'discovery';
 				loading = false;
 				return;
 			}
 			scope.accountId = account;
-			readOnly = session.accounts[account].isReadOnly === true;
+			discoveredReadOnly = session.accounts[account].isReadOnly === true;
 			const value = session.purgeConfig?.deletedPurgeDays;
 			days = typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2147483647 ? value : null;
 			await loadPage(0);
@@ -219,7 +233,8 @@
 		if (!Array.isArray(accepted) || !rejected || typeof rejected !== 'object' || Array.isArray(rejected)) return 'unconfirmed';
 		const matches = accepted.filter((value) => value === id).length;
 		if (Object.hasOwn(rejected, id)) {
-			if (matches || !rejected[id]?.type) return 'unconfirmed';
+			const type = rejected[id]?.type;
+			if (matches || typeof type !== 'string' || !type.trim()) return 'unconfirmed';
 			return action === 'recover' ? 'notRecovered' : 'notPurged';
 		}
 		return matches === 1 ? (action === 'recover' ? 'recovered' : 'purged') : 'unconfirmed';

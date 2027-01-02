@@ -1,0 +1,189 @@
+-- #1934 / ERP-32. ARCH-049 limits writes to the active company. The duplicate
+-- allocation rule in bank-reconciliation/reconciliation.ts (validateSelection)
+-- applies to full invoice matches even when two statement references differ.
+-- Run after role replay and _fixtures.sql on a disposable PostgreSQL database.
+\set ON_ERROR_STOP 1
+BEGIN;
+SET LOCAL timezone = 'UTC';
+SELECT plan(45);
+
+SELECT mk_account('alloc-book') AS book_box, mk_account('alloc-grant') AS grant_box \gset
+SELECT user_id AS actor,domain_id AS tenant FROM account_scope(:book_box) \gset
+SELECT user_id AS grantor FROM account_scope(:grant_box) \gset
+INSERT INTO domains (name) VALUES ('other-alloc.test') RETURNING id AS foreign_tenant \gset
+INSERT INTO erp_tenant_settings (tenant_id,erp_enabled) VALUES (:tenant,true);
+INSERT INTO erp_companies (tenant_id,code,name,currency_code)
+  VALUES (:tenant,'A','Alpha','CNY') RETURNING company_id AS ca \gset
+INSERT INTO erp_companies (tenant_id,code,name,currency_code)
+  VALUES (:tenant,'B','Beta','CNY') RETURNING company_id AS cb \gset
+INSERT INTO erp_company_memberships (tenant_id,company_id,user_id,role_key,granted_by)
+  VALUES (:tenant,:ca,:actor,'accountant',:grantor),(:tenant,:cb,:actor,'accountant',:grantor);
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:ca,'P','Customer',true,false,'CNY') RETURNING party_id AS pa \gset
+INSERT INTO erp_parties (tenant_id,company_id,code,legal_name,is_customer,is_vendor,currency_code)
+  VALUES (:tenant,:cb,'P','Customer',true,false,'CNY') RETURNING party_id AS pb \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,state)
+  VALUES (:tenant,:ca,'I1','customer_invoice',:pa,'CNY',100,'posted') RETURNING invoice_id AS i1 \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,state)
+  VALUES (:tenant,:ca,'I2','customer_invoice',:pa,'CNY',100,'posted') RETURNING invoice_id AS i2 \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,state)
+  VALUES (:tenant,:ca,'I3','customer_invoice',:pa,'CNY',100,'posted') RETURNING invoice_id AS i3 \gset
+INSERT INTO erp_invoices (tenant_id,company_id,invoice_number,invoice_kind,party_id,currency_code,total_minor,state)
+  VALUES (:tenant,:cb,'I1','customer_invoice',:pb,'CNY',100,'posted') RETURNING invoice_id AS ib \gset
+-- B already owns R1 and an invoice with the same local number and amount.
+INSERT INTO erp_bank_statements
+  (tenant_id,company_id,external_ref,statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
+  VALUES (:tenant,:cb,'R1','2026-03-01',100,'CNY','csv',:ib) RETURNING statement_id AS b_stmt \gset
+INSERT INTO erp_fiscal_periods (tenant_id,company_id,code,start_date,end_date)
+  VALUES (:tenant,:ca,'MAR','2026-03-01','2026-03-31') RETURNING period_id AS period \gset
+
+SELECT format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','csv',%s)$$,
+              :tenant,:ca,:i1) AS first_try \gset
+SELECT format($$SELECT erp_bank_statement_import(%s,%s,'R2','2026-03-01',100,'CNY','csv',%s)$$,
+              :tenant,:ca,:i1) AS second_try \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:actor::text,true) AS bound_actor \gset
+SELECT throws_ok(:'first_try','42501','ERP access denied','a user ID alone does not authorize allocation');
+SELECT is(erp_company_tx_enter(:tenant,:ca),ARRAY['accountant'],'enter company A as accountant');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','csv',%s)$$,
+  :tenant,:cb,:ib),'42501','ERP access denied','membership in B does not authorize replay from A');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','csv',%s)$$,
+  :foreign_tenant,:ca,:i1),'42501','ERP access denied','a foreign tenant cannot import into A');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','csv',%s)$$,
+  :tenant,:ca,:ib),'42501','ERP access denied','a B invoice cannot match a statement in A');
+
+-- Capture a nonempty ledger to detect any posting or mutation during import.
+SELECT erp_account_create(:tenant,:ca,'100','Cash','asset') AS cash \gset
+SELECT erp_account_create(:tenant,:ca,'400','Sales','revenue') AS sales \gset
+SELECT erp_journal_create(:tenant,:ca,'GL','General','general') AS gl \gset
+SELECT erp_journal_entry_post(:tenant,:ca,:gl,:period,'2026-03-01','CNY',
+  jsonb_build_array(jsonb_build_object('account_id',:cash::bigint,'debit_minor',100),
+                    jsonb_build_object('account_id',:sales::bigint,'credit_minor',100))) AS posted \gset
+SELECT jsonb_agg(e ORDER BY entry_id) AS entries_before FROM erp_journal_entries e
+  WHERE tenant_id=:tenant AND company_id=:ca \gset
+SELECT jsonb_agg(l ORDER BY line_id) AS lines_before FROM erp_journal_lines l
+  WHERE tenant_id=:tenant AND company_id=:ca \gset
+SELECT jsonb_agg(i ORDER BY invoice_id) AS invoices_before FROM erp_invoices i
+  WHERE tenant_id=:tenant AND company_id=:ca \gset
+
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',99,'CNY','csv',%s)$$,
+  :tenant,:ca,:i1),'42501','ERP access denied','a partial receipt cannot allocate I1');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01','-9223372036854775808'::bigint,'CNY','csv',%s)$$,
+  :tenant,:ca,:i1),'42501','ERP access denied','minimum bigint cannot overflow the absolute amount check');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'USD','csv',%s)$$,
+  :tenant,:ca,:i1),'42501','ERP access denied','a currency mismatch cannot allocate I1');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1',NULL,100,'CNY','csv',%s)$$,
+  :tenant,:ca,:i1),'23502',NULL,'an incomplete statement cannot consume R1');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,' ','2026-03-01',100,'CNY','csv',%s)$$,
+  :tenant,:ca,:i1),'23514',NULL,'a blank reference cannot claim I1');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','pdf',%s)$$,
+  :tenant,:ca,:i1),'23514',NULL,'an invalid format cannot consume R1');
+
+-- Fail after both the statement and its audit were inserted.
+RESET ROLE;
+CREATE FUNCTION pg_temp.reject_bank_notification() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'injected bank notification failure';
+END;
+$$;
+CREATE TRIGGER reject_bank_notification AFTER INSERT ON notify_intents
+  FOR EACH ROW WHEN (NEW.channel='erp:' || :tenant || ':' || :ca
+                     AND NEW.payload::jsonb->>'event'='bank_statement.import')
+  EXECUTE FUNCTION pg_temp.reject_bank_notification();
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'first_try','P0001','injected bank notification failure','late notification failure propagates');
+RESET ROLE;
+DROP TRIGGER reject_bank_notification ON notify_intents;
+SELECT is((SELECT count(*) FROM erp_bank_statements WHERE tenant_id=:tenant AND company_id=:ca),
+  0::bigint,'invalid and rolled-back attempts leave no statement, even unmatched');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor AND action='erp.bank_statement.import'),
+  0::bigint,'failed attempts leave no bank audit');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca
+  AND payload::jsonb->>'event'='bank_statement.import'),0::bigint,'failed attempts leave no bank intent');
+
+SET LOCAL ROLE setjoin_app;
+SELECT erp_bank_statement_import(:tenant,:ca,'R1','2026-03-01',100,'CNY','csv',:i1) AS r1 \gset
+SELECT ok(:r1::bigint <> :b_stmt::bigint,'A receives a new statement despite the same reference in B');
+SELECT is(erp_bank_statement_import(:tenant,:ca,'R1','2026-03-01',100,'CNY','csv',:i1),
+  :r1::bigint,'exact retry returns the original statement');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','csv',%s)$$,
+  :tenant,:ca,:ib),'42501','ERP access denied','company scope is checked before replaying an existing reference');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-02',100,'CNY','csv',%s)$$,
+  :tenant,:ca,:i1),'BZ040','Conflicting bank reference','changed date conflicts');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',-100,'CNY','csv',%s)$$,
+  :tenant,:ca,:i1),'BZ040','Conflicting bank reference','reversed sign is not an exact retry');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','ofx',%s)$$,
+  :tenant,:ca,:i1),'BZ040','Conflicting bank reference','changed format conflicts');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','csv',%s)$$,
+  :tenant,:ca,:i2),'BZ040','Conflicting bank reference','changed invoice conflicts even with an equal total');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R1','2026-03-01',100,'CNY','csv')$$,
+  :tenant,:ca),'BZ040','Conflicting bank reference','a retry cannot remove an invoice link');
+SELECT throws_ok(:'second_try','23505','Conflicting bank allocation','a new reference cannot fully allocate I1 twice');
+SELECT throws_ok(:'second_try','23505','Conflicting bank allocation','the rejected reference still conflicts on retry');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'DEBIT','2026-03-02',-100,'CNY','camt',%s)$$,
+  :tenant,:ca,:i1),'23505','Conflicting bank allocation','a new sign, date and format cannot claim I1 again');
+SELECT is(erp_bank_statement_import(:tenant,:ca,'R1','2026-03-01',100,'CNY','csv',:i1),
+  :r1::bigint,'the winner remains replayable after a conflict');
+SELECT is((SELECT array_agg(statement_id) FROM erp_bank_statements WHERE tenant_id=:tenant AND company_id=:ca),
+  ARRAY[:r1::bigint],'rejected R2 was not stored as a partial or unmatched receipt');
+SELECT ok((SELECT external_ref='R1' AND statement_date=DATE '2026-03-01' AND amount_minor=100
+                  AND currency_code='CNY' AND format_kind='csv' AND reconciled_invoice_id=:i1
+  FROM erp_bank_statements WHERE tenant_id=:tenant AND company_id=:ca AND statement_id=:r1),
+  'the full original allocation survives conflicting requests');
+
+-- A rejected reference is free for a legitimate invoice. Unmatched rows can coexist.
+SELECT erp_bank_statement_import(:tenant,:ca,'R2','2026-03-01',100,'CNY','csv',:i2) AS r2 \gset
+SELECT is((SELECT reconciled_invoice_id FROM erp_bank_statements
+  WHERE tenant_id=:tenant AND company_id=:ca AND statement_id=:r2 AND amount_minor=100),:i2::bigint,
+  'an independent invoice can match the same payment amount on the same day');
+SELECT throws_ok(:'second_try','BZ040','Conflicting bank reference','an existing reference wins over a second invoice conflict');
+SELECT erp_bank_statement_import(:tenant,:ca,'R3','2026-03-01',100,'CNY','csv') AS r3 \gset
+SELECT erp_bank_statement_import(:tenant,:ca,'R4','2026-03-01',100,'CNY','csv') AS r4 \gset
+SELECT is(erp_bank_statement_import(:tenant,:ca,'R3','2026-03-01',100,'CNY','csv',NULL),
+  :r3::bigint,'an unmatched statement replays with a null invoice');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R3','2026-03-01',100,'USD','csv')$$,
+  :tenant,:ca),'BZ040','Conflicting bank reference','a changed currency conflicts on an unmatched statement');
+SELECT throws_ok(format($$SELECT erp_bank_statement_import(%s,%s,'R3','2026-03-01',100,'CNY','csv',%s)$$,
+  :tenant,:ca,:i3),'BZ040','Conflicting bank reference','a retry cannot add an invoice to an unmatched statement');
+SELECT erp_bank_statement_import(:tenant,:ca,'R5','2026-03-01',-100,'CNY','camt',:i3) AS r5 \gset
+SELECT is((SELECT reconciled_invoice_id FROM erp_bank_statements
+  WHERE tenant_id=:tenant AND company_id=:ca AND statement_id=:r5 AND amount_minor=-100),:i3::bigint,
+  'a debit for the full absolute amount can claim the still-free invoice');
+SELECT is((SELECT array_agg(statement_id ORDER BY statement_id) FROM erp_bank_statements
+  WHERE tenant_id=:tenant AND company_id=:ca AND reconciled_invoice_id IS NULL),
+  ARRAY[:r3::bigint,:r4::bigint],'distinct unmatched rows are independent');
+SELECT is((SELECT jsonb_agg(i ORDER BY invoice_id) FROM erp_invoices i
+  WHERE tenant_id=:tenant AND company_id=:ca),:'invoices_before'::jsonb,'all invoice headers remain unchanged');
+SELECT is((SELECT jsonb_agg(e ORDER BY entry_id) FROM erp_journal_entries e
+  WHERE tenant_id=:tenant AND company_id=:ca),:'entries_before'::jsonb,'posted entries remain unchanged');
+SELECT is((SELECT jsonb_agg(l ORDER BY line_id) FROM erp_journal_lines l
+  WHERE tenant_id=:tenant AND company_id=:ca),:'lines_before'::jsonb,'all journal lines remain unchanged');
+SELECT is((SELECT next_value FROM erp_sequences WHERE tenant_id=:tenant AND company_id=:ca AND series_key='journal'),
+  2::bigint,'only the initial posting consumed a journal number');
+
+RESET ROLE;
+-- A worker insert outside the reducer must hit the same database invariant.
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($$INSERT INTO erp_bank_statements
+  (tenant_id,company_id,external_ref,statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
+  VALUES (%s,%s,'BYPASS','2026-03-01',100,'CNY','csv',%s)$$,:tenant,:ca,:i1),
+  '23505',NULL,'a direct worker insert cannot double-allocate I1');
+RESET ROLE;
+UPDATE erp_company_memberships SET revoked_at=now()
+  WHERE tenant_id=:tenant AND company_id=:ca AND user_id=:actor AND role_key='accountant';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'first_try','42501','ERP access denied','a revoked accountant cannot replay a known reference');
+RESET ROLE;
+SELECT is((SELECT array_agg(target_id ORDER BY target_id) FROM admin_audit_log
+  WHERE user_id=:actor AND action='erp.bank_statement.import'
+    AND after_state->>'tenant_id'=:tenant::text AND after_state->>'company_id'=:ca::text),
+  ARRAY[:r1::bigint,:r2::bigint,:r3::bigint,:r4::bigint,:r5::bigint],'only accepted statements audit once each');
+SELECT is((SELECT array_agg((payload::jsonb->>'id')::bigint ORDER BY (payload::jsonb->>'id')::bigint)
+  FROM notify_intents WHERE channel='erp:' || :tenant || ':' || :ca AND payload::jsonb->>'event'='bank_statement.import'),
+  ARRAY[:r1::bigint,:r2::bigint,:r3::bigint,:r4::bigint,:r5::bigint],'only accepted statements notify once each');
+SELECT is((SELECT array_agg(statement_id) FROM erp_bank_statements
+  WHERE tenant_id=:tenant AND company_id=:cb AND reconciled_invoice_id=:ib AND external_ref='R1'),
+  ARRAY[:b_stmt::bigint],'company B retains its independent statement');
+SELECT * FROM finish();
+ROLLBACK;

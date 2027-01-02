@@ -89,7 +89,8 @@ describe('Intercompany eliminations (#1965)', () => {
 		expect(send).toHaveBeenNthCalledWith(2, routes.erp_intercompany_elimination_post, expect.objectContaining({
 			method: 'POST', cache: 'no-store', body: JSON.stringify(entry),
 			headers: {
-				'X-Company-Id': company.companyId, 'content-type': 'application/json', 'Idempotency-Key': 'post-IC-101'
+				'X-Tenant-Id': company.tenantId, 'X-Company-Id': company.companyId,
+				'content-type': 'application/json', 'Idempotency-Key': 'post-IC-101'
 			}
 		}));
 		expect(send).toHaveBeenCalledTimes(2);
@@ -165,7 +166,7 @@ describe('Read-only group consolidation (#1965)', () => {
 			method: 'POST', cache: 'no-store', body: JSON.stringify(group), stillCurrent
 		}));
 		expect(send.mock.calls[0][1]?.headers).toStrictEqual({
-			'X-Company-Id': company.companyId, 'content-type': 'application/json'
+			'X-Tenant-Id': company.tenantId, 'X-Company-Id': company.companyId, 'content-type': 'application/json'
 		});
 
 		const response = Response.json(totals);

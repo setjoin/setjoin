@@ -273,8 +273,8 @@ Implemented in `gateway/internal/smtp/clamav.go`.
 Implemented in SMTP and IMAP servers.
 
 - **Implicit TLS**: dedicated ports (SMTP 465, IMAP 993)
-- `SetTLS(certFile, keyFile)` on `InboundServer` and `imap.Server`
-- MinVersion TLS 1.2, X25519 + P-256 curve preferences
+- [Shared TLS policy](../../server/crates/tls/DOX.md) with a TLS 1.2 minimum and hot reload through `ReloadingPem`
+- The provider lists `X25519MLKEM768` by default, followed by P-384, X25519 and P-256.
 - Uses same certificate files as HTTPS gateway (`TLS_CERT`, `TLS_KEY`)
 
 ## DLP (7.9)

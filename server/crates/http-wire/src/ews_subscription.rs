@@ -8,6 +8,9 @@ use crate::query::decode_query_component;
 /// Upper bound on both the work and the number of events returned per poll.
 pub const MAX_EVENTS_PER_POLL: usize = 50;
 
+/// Maximum UTF-8 length after XML reference decoding and before URL parsing.
+pub const MAX_CALLBACK_URL_BYTES: usize = 2048;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode<'a> {
     Streaming {
@@ -217,7 +220,7 @@ impl<'a> Subscription<'a> {
 /// and disable redirects. Syntax checks alone cannot prevent DNS rebinding.
 pub fn validate_push_callback_url(url: &str) -> Result<(), Error> {
     let invalid = Error::InvalidCallbackUrl;
-    if url.len() > 2048 || !url.is_ascii() {
+    if url.len() > MAX_CALLBACK_URL_BYTES || !url.is_ascii() {
         return Err(invalid);
     }
     let (scheme, rest) = url.split_once("://").ok_or(invalid)?;

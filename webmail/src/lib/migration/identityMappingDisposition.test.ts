@@ -136,6 +136,9 @@ describe('per-item disposition and custody', () => {
 
 	it('does not silently skip duplicate items, empty inventories or missing decisions', () => {
 		expect(assess([]).cutoverBlocked).toBe(true);
+		const incomplete = [item];
+		incomplete.length = 2;
+		expect(assess(incomplete).cutoverBlocked).toBe(true);
 		const duplicate = assess([item, retained]);
 		expect(duplicate.dispositions.map(row => row.issue)).toEqual(['duplicate-item', 'duplicate-item']);
 		expect(duplicate.cutoverBlocked).toBe(true);

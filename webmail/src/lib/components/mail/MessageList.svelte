@@ -23,9 +23,11 @@
 		type ScrollAlign,
 		type ThreadData,
 		type VirtualDensity,
+		type VirtualItem,
 	} from './virtualList';
 	import type { Email, Mailbox } from '$lib/types/jmap';
 	import type { MailWorkItem } from '$lib/mail/mailWork';
+	import { isCiphertext } from '$lib/mail/protectedMail';
 	import { formatNumber, t } from '$lib/i18n';
 
 	/**
@@ -170,14 +172,13 @@
 	let scrollEl = $state<HTMLDivElement | null>(null);
 	let scrollTop = $state(0);
 	let viewportHeight = $state(0);
-	let activeIndex = $state(-1);
+	let viewportWidth = $state(0);
+	let activeRow = $state.raw<{ index: number; key: string } | null>(null);
 	let measureVersion = $state(0);
 
-	const measuredHeights = new Map<string, number>();
-	let rowObserver: ResizeObserver | null = null;
+	let jumpTarget = $state.raw<{ index: number; key: string; align: ScrollAlign } | null>(null);
 	let anchorKey: string | null = null;
 	let anchorDelta = 0;
-	let lastDensity: VirtualDensity | null = null;
 	let lastSyncedSelectedId: string | null = null;
 	let syncedScrollEl: HTMLDivElement | null = null;
 	let focusSeq = 0;
@@ -188,21 +189,51 @@
 	const virtualItems = $derived(flattened.items);
 	const totalRowCount = $derived(flattened.totalRowCount);
 
-	const itemIndexByKey = $derived.by(() => {
-		const map = new Map<string, number>();
-		for (let i = 0; i < virtualItems.length; i++) {
-			map.set(virtualItems[i].key, i);
-		}
-		return map;
+	const gridVisible = $derived(!loading && virtualItems.length > 0);
+
+	// InboxStore rebuilds every thread wrapper on append. The first email
+	// supplies the header's subject and survives equivalent rebuilds.
+	function measurementOwner(item: VirtualItem) {
+		if ('email' in item) return item.email;
+		return item.kind === 'thread-header' ? item.thread.emails[0] : item;
+	}
+
+	type CachedHeight = { key: string; height: number };
+	const heightCache = $derived.by(() => {
+		void gridVisible;
+		void activeDensity;
+		void viewportWidth;
+		// A header and its first expanded child share one email. Keep at most
+		// one measurement per role per owner, each checked against its virtual key.
+		const headers = new WeakMap<object, CachedHeight>();
+		const rows = new WeakMap<object, CachedHeight>();
+		return (item: VirtualItem) => item.kind === 'thread-header' ? headers : rows;
 	});
+
+	const measurements = $derived(createMeasurements(virtualItems, heightCache, activeDensity));
 
 	const layout = $derived.by(() => {
 		// Subscribe to measured height updates via version counter.
 		void measureVersion;
-		return buildVirtualLayout(virtualItems, activeDensity, measuredHeights);
+		return buildVirtualLayout(virtualItems, activeDensity, measurements.heights);
 	});
 
-	const range = $derived(computeVirtualRange(layout, scrollTop, viewportHeight, overscan));
+	// Resolve the jump before windowing. A shorter viewport or taller measured
+	// rows can otherwise unmount the focused button before scrollTop catches up.
+	const resolvedScrollTop = $derived.by(() => {
+		const anchored = resolveAnchorScrollTop(
+			virtualItems,
+			layout,
+			anchorKey,
+			anchorDelta,
+			scrollTop,
+			viewportHeight,
+		);
+		if (!jumpTarget || virtualItems[jumpTarget.index]?.key !== jumpTarget.key) return anchored;
+		return computeScrollTopForIndex(layout, jumpTarget.index, anchored, viewportHeight, jumpTarget.align);
+	});
+
+	const range = $derived(computeVirtualRange(layout, resolvedScrollTop, viewportHeight, overscan));
 	const startIndex = $derived(range.start);
 	const endIndex = $derived(range.end);
 	const paddingTop = $derived(range.paddingTop);
@@ -210,12 +241,11 @@
 	const visibleItems = $derived(virtualItems.slice(startIndex, endIndex));
 
 	const effectiveActiveIndex = $derived.by(() => {
-		if (
-			activeIndex >= 0 &&
-			activeIndex < virtualItems.length &&
-			isNavigableItem(virtualItems[activeIndex])
-		) {
-			return activeIndex;
+		if (activeRow) {
+			const { index, key } = activeRow;
+			if (virtualItems[index]?.key === key) return index;
+			const moved = virtualItems.findIndex(item => item.key === key);
+			if (moved >= 0) return moved;
 		}
 		if (selectedId) {
 			const sel = findItemIndexByEmailId(virtualItems, selectedId);
@@ -229,7 +259,7 @@
 	// row positions, so no synchronous per-row DOM reads are needed.
 	const tabWindow = $derived.by(() => {
 		const rows = visibleItems.filter(isNavigableItem);
-		const top = Math.max(0, Math.min(scrollTop, layout.totalHeight - viewportHeight));
+		const top = resolvedScrollTop;
 		const bottom = top + viewportHeight;
 		let eligible = rows;
 		if (viewportHeight > 0) {
@@ -269,57 +299,115 @@
 		anchorDelta = nextScrollTop - layout.offsets[firstIdx];
 	}
 
-	function recordMeasuredHeight(key: string, rawHeight: number) {
-		if (!Number.isFinite(rawHeight) || rawHeight <= 0) return;
-		const rounded = Math.round(rawHeight);
-		const idx = itemIndexByKey.get(key);
-		if (idx === undefined) return;
-		const prev = itemHeight(virtualItems[idx], activeDensity, measuredHeights);
-		if (Math.abs(rounded - prev) < 1) return;
+	function createMeasurements(items: VirtualItem[], cache: typeof heightCache, density: VirtualDensity) {
+		const heights = new Map<string, number>();
+		for (const item of items) {
+			const cached = cache(item).get(measurementOwner(item));
+			if (cached?.key === item.key) heights.set(item.key, cached.height);
+		}
 
-		measuredHeights.set(key, rounded);
-		measureVersion += 1;
+		const pending = new Map<string, number>();
+		let queued = false;
+		let retired = false;
+		let observer: ResizeObserver | undefined;
+
+		// Publish a complete batch before paint. A changed window can mount
+		// additional rows, which get their own batch in the same frame.
+		function flush() {
+			queued = false;
+			if (retired || !pending.size || items !== virtualItems || cache !== heightCache) return;
+			let changed = false;
+			for (const item of visibleItems) {
+				const height = pending.get(item.key);
+				if (height === undefined) continue;
+				heights.set(item.key, height);
+				cache(item).set(measurementOwner(item), { key: item.key, height });
+				changed = true;
+			}
+			pending.clear();
+			if (changed) measureVersion += 1;
+		}
+
+		function record(node: HTMLElement, rawHeight: number) {
+			const height = Math.round(rawHeight);
+			if (retired || !Number.isFinite(height) || height <= 0 || node.parentElement !== scrollEl) return;
+			const item = items[Number(node.dataset.vindex)];
+			if (!item || item.key !== node.dataset.vkey) return;
+			if (height === itemHeight(item, density, heights)) {
+				pending.delete(item.key);
+				return;
+			}
+			pending.set(item.key, height);
+			if (!queued) {
+				queued = true;
+				queueMicrotask(flush);
+			}
+		}
+
+		function observe(node: HTMLElement, key: string) {
+			if (!observer && typeof ResizeObserver !== 'undefined') {
+				observer = new ResizeObserver((entries) => {
+					for (const entry of entries) {
+						record(entry.target as HTMLElement, entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
+					}
+				});
+			}
+			record(node, node.getBoundingClientRect().height);
+			observer?.observe(node);
+			return () => {
+				observer?.unobserve(node);
+				pending.delete(key);
+			};
+		}
+
+		function disconnect() {
+			retired = true;
+			observer?.disconnect();
+			pending.clear();
+		}
+
+		return { heights, observe, disconnect };
 	}
 
 	function measureRow(node: HTMLElement, key: string) {
-		let currentKey = key;
-		const initialHeight = node.getBoundingClientRect().height;
-		if (initialHeight > 0) recordMeasuredHeight(currentKey, initialHeight);
-		rowObserver?.observe(node);
+		// Keyed nodes survive sorting, density changes and same-ID replacements.
+		$effect(() => measurements.observe(node, key));
+	}
 
-		return {
-			update(nextKey: string) {
-				currentKey = nextKey;
-				const h = node.getBoundingClientRect().height;
-				if (h > 0) recordMeasuredHeight(currentKey, h);
-			},
-			destroy() {
-				rowObserver?.unobserve(node);
-			},
-		};
+	$effect(() => measurements.disconnect);
+
+	function applyScrollTop(next: number) {
+		scrollTop = next;
+		if (scrollEl) scrollEl.scrollTop = next;
+		captureAnchor(next);
 	}
 
 	/** Scroll a virtual item index into view and synchronize window state immediately. */
 	export function scrollToIndex(index: number, align: ScrollAlign = 'nearest'): void {
-		const nextScroll = computeScrollTopForIndex(layout, index, scrollTop, viewportHeight, align);
-		scrollTop = nextScroll;
-		if (scrollEl) scrollEl.scrollTop = nextScroll;
-		captureAnchor(nextScroll);
+		const item = virtualItems[Math.max(0, Math.min(index, virtualItems.length - 1))];
+		jumpTarget = item ? { index: item.index, key: item.key, align } : null;
+		applyScrollTop(computeScrollTopForIndex(layout, index, scrollTop, viewportHeight, align));
+	}
+
+	// An oversized row can fill the viewport with its sender alone. Only in
+	// that case measure the focused control and keep scrolling local to the grid.
+	function revealFocusedControl() {
+		const grid = scrollEl;
+		if (!grid || jumpTarget?.align !== 'nearest' || viewportHeight <= 0) return;
+		const { index } = jumpTarget;
+		if (layout.offsets[index + 1] - layout.offsets[index] <= viewportHeight) return;
+		const focused = grid.ownerDocument.activeElement;
+		if (!(focused instanceof HTMLElement) || !grid.contains(focused) || focusedNavigableRowIndex(focused) !== index) return;
+
+		const control = focused.getBoundingClientRect();
+		const top = grid.getBoundingClientRect().top + grid.clientTop;
+		if (!control.height || (control.top >= top && control.bottom <= top + viewportHeight)) return;
+		const centered = grid.scrollTop + control.top - top + (control.height - viewportHeight) / 2;
+		const next = computeScrollTopForIndex(layout, index, centered, viewportHeight);
+		if (Math.abs(next - scrollTop) >= 1) applyScrollTop(next);
 	}
 
 	onMount(() => {
-		if (typeof ResizeObserver !== 'undefined') {
-			rowObserver = new ResizeObserver((entries) => {
-				for (const entry of entries) {
-					const el = entry.target as HTMLElement;
-					const key = el.dataset.vkey;
-					if (!key) continue;
-					const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
-					recordMeasuredHeight(key, height);
-				}
-			});
-		}
-
 		let densityObserver: MutationObserver | null = null;
 		if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
 			densityObserver = new MutationObserver(() => {
@@ -331,17 +419,20 @@
 			});
 		}
 
-		return () => {
-			rowObserver?.disconnect();
-			rowObserver = null;
-			densityObserver?.disconnect();
-		};
+		return () => densityObserver?.disconnect();
 	});
 
-	// Reset scroll state when entering a loading phase so remounting the scroll container never desyncs.
+	// Both initial loads and empty results retire the grid. Pagination keeps it mounted.
+	let previousGridVisible: boolean | undefined;
 	$effect(() => {
-		if (loading) {
+		if (previousGridVisible === gridVisible) return;
+		previousGridVisible = gridVisible;
+		if (!gridVisible) {
+			activeRow = null;
+			jumpTarget = null;
 			scrollTop = 0;
+			viewportHeight = 0;
+			viewportWidth = 0;
 			anchorKey = null;
 			anchorDelta = 0;
 		}
@@ -350,34 +441,23 @@
 	// Observe scroll container viewport size changes and reconcile DOM scrollTop on mount.
 	$effect(() => {
 		const el = scrollEl;
-		if (!el) return;
+		if (!el || !gridVisible) return;
 		const expectedScroll = untrack(() => scrollTop);
 		if (Math.abs(el.scrollTop - expectedScroll) >= 1) el.scrollTop = expectedScroll;
-		if (el.clientHeight > 0) viewportHeight = el.clientHeight;
-		if (typeof ResizeObserver === 'undefined') return;
-		const ro = new ResizeObserver(() => {
+		let active = true;
+		function resize() {
+			if (!active || !el || el !== scrollEl) return;
 			if (el.clientHeight > 0) viewportHeight = el.clientHeight;
-		});
+			if (el.clientWidth > 0) viewportWidth = el.clientWidth;
+		}
+		resize();
+		if (typeof ResizeObserver === 'undefined') return;
+		const ro = new ResizeObserver(resize);
 		ro.observe(el);
-		return () => ro.disconnect();
-	});
-
-	// Clear cached measurements when density toggles so compact/comfortable estimates apply immediately.
-	$effect(() => {
-		if (lastDensity !== null && activeDensity !== lastDensity) {
-			measuredHeights.clear();
-			measureVersion += 1;
-		}
-		lastDensity = activeDensity;
-	});
-
-	// Bound cached height entries after repeated folder/filter transitions.
-	$effect(() => {
-		if (measuredHeights.size > virtualItems.length + 128) {
-			for (const key of measuredHeights.keys()) {
-				if (!itemIndexByKey.has(key)) measuredHeights.delete(key);
-			}
-		}
+		return () => {
+			active = false;
+			ro.disconnect();
+		};
 	});
 
 	// Preserve scroll anchor across thread expand/collapse, height measurements, density changes, or filter switches.
@@ -385,15 +465,19 @@
 		const el = scrollEl;
 		const elChanged = el !== syncedScrollEl;
 		syncedScrollEl = el;
-		const resolved = resolveAnchorScrollTop(
-			virtualItems,
-			layout,
-			anchorKey,
-			anchorDelta,
-			scrollTop,
-			viewportHeight,
-		);
+		if (jumpTarget && virtualItems[jumpTarget.index]?.key !== jumpTarget.key) jumpTarget = null;
+		const resolved = resolvedScrollTop;
 		const stateChanged = Math.abs(resolved - scrollTop) >= 1;
+		if (el && !elChanged && jumpTarget && stateChanged) {
+			// A scroll can move the grid before its event runs. Preserve that
+			// move unless the browser just clamped the old offset on resize.
+			const actual = el.scrollTop;
+			const clamped = Math.min(scrollTop, Math.max(0, layout.totalHeight - viewportHeight));
+			if (Math.abs(actual - scrollTop) >= 1 && Math.abs(actual - clamped) >= 1 && Math.abs(actual - resolved) >= 1) {
+				handleScroll();
+				return;
+			}
+		}
 		if (stateChanged) {
 			scrollTop = resolved;
 		}
@@ -401,11 +485,12 @@
 			el.scrollTop = resolved;
 		}
 		captureAnchor(resolved);
+		revealFocusedControl();
 	});
 
 	// Keep off-screen selection synchronized when selectedId changes externally (e.g. global j/k or deep link).
 	$effect(() => {
-		if (!selectedId) {
+		if (!gridVisible || !selectedId) {
 			lastSyncedSelectedId = null;
 			return;
 		}
@@ -413,7 +498,7 @@
 		const idx = findItemIndexByEmailId(virtualItems, selectedId);
 		if (idx < 0) return;
 		lastSyncedSelectedId = selectedId;
-		activeIndex = idx;
+		activeRow = { index: idx, key: virtualItems[idx].key };
 		scrollToIndex(idx, 'nearest');
 	});
 
@@ -422,19 +507,24 @@
 		if (!scrollEl) return;
 		const next = scrollEl.scrollTop;
 		if (next !== scrollTop) {
+			// A centered jump can round to the nearest device pixel.
+			if (Math.abs(next - resolvedScrollTop) >= 1) jumpTarget = null;
 			scrollTop = next;
 		}
 		captureAnchor(next);
 	}
 
-	function focusRowAtIndex(targetIdx: number) {
+	function focusRow(key: string) {
 		const seq = ++focusSeq;
 		void tick().then(() => {
 			if (seq !== focusSeq || !scrollEl) return;
+			const targetIdx = effectiveActiveIndex;
+			if (virtualItems[targetIdx]?.key !== key) return;
 			const target = scrollEl.querySelector<HTMLElement>(
 				`[data-vindex="${targetIdx}"] .sj-mailrow__subject, [data-vindex="${targetIdx}"] .sj-msglist__thread-header`,
 			);
 			target?.focus({ preventScroll: true });
+			revealFocusedControl();
 		});
 	}
 
@@ -446,7 +536,13 @@
 		return isNavigableItem(virtualItems[idx]) ? idx : -1;
 	}
 
+	function handleListFocus(e: FocusEvent) {
+		if (!jumpTarget || !(e.target instanceof HTMLElement)) return;
+		if (focusedNavigableRowIndex(e.target) !== jumpTarget.index) jumpTarget = null;
+	}
+
 	function handleListKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
 		const target = e.target as HTMLElement | null;
 		const tag = target?.tagName;
@@ -489,7 +585,7 @@
 			e.stopPropagation();
 		}
 
-		activeIndex = nextIdx;
+		activeRow = { index: nextIdx, key: virtualItems[nextIdx].key };
 		scrollToIndex(nextIdx, 'nearest');
 
 		const item = virtualItems[nextIdx];
@@ -497,7 +593,7 @@
 			lastSyncedSelectedId = item.email.id;
 			onOpen(item.email);
 		}
-		focusRowAtIndex(nextIdx);
+		focusRow(item.key);
 	}
 
 	/** A row is "Other" (Focused/Other split) when its mailboxIds carry the Other tag. */
@@ -523,6 +619,7 @@
 	}
 
 	function handleThreadKeydown(e: KeyboardEvent, threadId: string) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
 			onToggleThread(threadId);
@@ -584,6 +681,7 @@
 			aria-rowcount={totalRowCount}
 			bind:this={scrollEl}
 			onscroll={handleScroll}
+			onfocusin={handleListFocus}
 			onkeydown={handleListKeydown}
 		>
 			{#if paddingTop > 0}
@@ -612,6 +710,8 @@
 						</div>
 					</div>
 				{:else if item.kind === 'thread-header'}
+					{@const first = item.thread.emails[0]}
+					{@const unread = item.thread.emails.some((email) => !email.keywords?.['$seen'])}
 					<div
 						class="sj-msglist__item sj-msglist__thread"
 						role="row"
@@ -625,20 +725,26 @@
 							<button
 								type="button"
 								class="sj-msglist__thread-header"
+								data-unread={unread ? 'true' : 'false'}
 								class:sj-msglist__thread-header--expanded={item.thread.expanded}
 								tabindex={item.index === tabbableIndex ? 0 : -1}
 								aria-expanded={item.thread.expanded}
 								onclick={() => {
-									activeIndex = item.index;
+									activeRow = { index: item.index, key: item.key };
+									scrollToIndex(item.index);
 									onToggleThread(item.thread.id);
 								}}
 								onkeydown={(e) => handleThreadKeydown(e, item.thread.id)}
 							>
+								<span class="sj-msglist__thread-dot" aria-hidden="true"></span>
+								{#if unread}
+									<span class="sr-only">{t('inbox.filter_chip.unread')}</span>
+								{/if}
 								<span class="sj-msglist__thread-chevron" aria-hidden="true">
 									<Icon name={item.thread.expanded ? 'ChevronDown' : 'ChevronRight'} size={14} strokeWidth={1.75} />
 								</span>
 								<span class="sj-msglist__thread-subject">
-									{item.thread.emails[0].subject || '(no subject)'}
+									{isCiphertext(first) ? t('inbox.encrypted_placeholder') : first.subject || '(no subject)'}
 								</span>
 								<span class="sj-msglist__thread-count">{item.thread.emails.length}</span>
 								{#if workFor(item.thread.id)}
@@ -688,7 +794,8 @@
 								auxiliaryTabIndex={auxiliaryTabIndexFor(item.index)}
 								tour={item.kind === 'row' ? item.tour : undefined}
 								onOpen={() => {
-									activeIndex = item.index;
+									activeRow = { index: item.index, key: item.key };
+									scrollToIndex(item.index);
 									lastSyncedSelectedId = item.email.id;
 									onOpen(item.email);
 								}}
@@ -851,6 +958,21 @@
 		box-shadow: var(--focus-ring);
 	}
 
+	.sj-msglist__thread-dot {
+		flex: none;
+		width: var(--space-2);
+		height: var(--space-2);
+		border-radius: var(--radius-full);
+	}
+
+	.sj-msglist__thread-header[data-unread='true'] .sj-msglist__thread-dot {
+		background: var(--accent);
+	}
+
+	.sj-msglist__thread-header[data-unread='true'] .sj-msglist__thread-subject {
+		font-weight: var(--weight-semibold);
+	}
+
 	.sj-msglist__thread-chevron {
 		color: var(--text-tertiary);
 		display: inline-flex;
@@ -918,6 +1040,11 @@
 	}
 
 	@media (forced-colors: active) {
+		.sj-msglist__thread-header[data-unread='true'] .sj-msglist__thread-dot {
+			forced-color-adjust: none;
+			background: Highlight;
+		}
+
 		.sj-msglist__thread-header:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;

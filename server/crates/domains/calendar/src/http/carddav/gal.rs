@@ -230,33 +230,17 @@ pub(super) async fn report(
     if !enabled(tx).await {
         return reply(404, String::new(), None, c.scheme, id);
     }
-    let body = String::from_utf8_lossy(bytes);
-    let name = if body.contains("sync-collection") {
-        "sync-collection"
-    } else if body.contains("addressbook-multiget") {
-        "addressbook-multiget"
-    } else if body.contains("addressbook-query") {
-        "addressbook-query"
-    } else {
-        return reply(501, String::new(), None, c.scheme, id);
-    };
-    let ns = if name == "sync-collection" {
-        "DAV:"
-    } else {
-        xml::CARD
-    };
-    let Some(root) = xml::parse(bytes)
-        .ok()
-        .filter(|r| r.name == name && r.ns == ns)
-    else {
+    let Ok(root) = xml::parse(bytes) else {
         return reply(400, String::new(), None, c.scheme, id);
     };
+    let name = match report::report_kind(&root) {
+        Ok(name) => name,
+        Err(status) => return reply(status, String::new(), None, c.scheme, id),
+    };
     if name == "sync-collection" {
-        let token = root
-            .children
-            .iter()
-            .find(|n| n.name == "sync-token" && n.ns == "DAV:")
-            .map_or("", |n| n.text.trim());
+        let Some(token) = report::sync_token(&root) else {
+            return report::invalid_token(c, id);
+        };
         let pair = if token.is_empty() {
             Some((0, 0))
         } else {
@@ -324,8 +308,8 @@ pub(super) async fn report(
     let req = xml::requested(Some(&root));
     let mut selected = vec![];
     if name == "addressbook-multiget" {
-        for href in root.children.iter().filter(|h| h.name == "href") {
-            let value = href.text.trim().trim_matches('/');
+        for href in root.dav_hrefs() {
+            let value = href.trim().trim_matches('/');
             let value = value.strip_prefix("carddav/").unwrap_or(value);
             let value = value.strip_prefix("gal/").unwrap_or(value);
             if let Some(member_id) = member(value) {

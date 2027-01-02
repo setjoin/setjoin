@@ -168,7 +168,9 @@ struct Lu {
 }
 
 fn swap_pivot<T>(items: &mut [T], k: usize, pivot: usize) -> Result<(), Error> {
-    let [a, b] = items.get_disjoint_mut([k, pivot]).map_err(|_| Error::Value)?;
+    let [a, b] = items
+        .get_disjoint_mut([k, pivot])
+        .map_err(|_| Error::Value)?;
     std::mem::swap(a, b);
     Ok(())
 }

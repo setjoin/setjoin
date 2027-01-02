@@ -31,8 +31,8 @@ pub struct LiveState<'a> {
     pub personal: Mailbox,
     pub actor_rate: RateWindow<Grantee>,
     pub shared_rate: RateWindow<Mailbox>,
-    /// The shared mailbox's per-mode policy. ARCH-044 defaults to both
-    /// destinations. A failed policy lookup invalidates the whole snapshot.
+    /// The shared mailbox's per-mode policy. V035 defaults to sender only.
+    /// A failed policy lookup invalidates the whole snapshot.
     pub sent_policy: SentCopyPolicy,
 }
 
@@ -240,7 +240,7 @@ mod tests {
                 sent: 7,
                 limit: 8,
             },
-            sent_policy: SentCopyPolicy::default(),
+            sent_policy: SentCopyPolicy::from_exchange_flags(true, true),
         };
         let copies = [personal, shared].map(|m| SentCopy {
             mailbox_id: m.mailbox_id,

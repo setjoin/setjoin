@@ -140,7 +140,7 @@ impl Call<'_> {
             "first_name":"Alice","last_name":"Writer","company":"Setjoin","job_title":"Engineer","department":"Platform",
             "emails":[{"type":"work","address":"alice@example.test"}],
             "phones":[{"type":"work","number":"+15550100"}],
-            "addresses":[{"type":"home","street":"One Street","city":"Paris","region":"","code":"75001","country":"France"}],
+            "addresses":[{"type":"home","pobox":"","extaddr":"","street":"One Street","city":"Paris","region":"","code":"75001","country":"France"}],
             "urls":[{"type":"work","url":"https://example.test"}],
             "instant_msgs":[],"notes":"first\nsecond","birthday":"2000-02-29","anniversary":anniversary,
             "avatar_sha256":null,"categories":["Friends","Work"],"etag":tag,"valid_etag":true,"jmap_state":0,

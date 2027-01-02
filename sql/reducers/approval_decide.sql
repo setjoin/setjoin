@@ -3,8 +3,9 @@
 -- The V334 revision trigger counts the pending transition once, even if the
 -- consumer applies its effect in the same transaction.
 CREATE OR REPLACE FUNCTION approval_decide(
-  p_request_id bigint, p_actor_user_id bigint, p_decision text, p_comment text
-) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+  p_request_id bigint, p_actor_user_id bigint, p_decision text, p_comment text, p_signed_exp bigint
+) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_req record;
   v_status text;
@@ -48,6 +49,9 @@ BEGIN
          decided_at = clock_timestamp(), decision_comment = p_comment
    WHERE r.id = p_request_id AND r.consumer_type = v_req.consumer_type
      AND r.status = 'pending' AND r.expires_at > clock_timestamp()
+     AND (p_signed_exp IS NULL OR
+          (p_signed_exp > extract(epoch FROM clock_timestamp())
+           AND p_signed_exp <= extract(epoch FROM r.expires_at)))
      AND r.requester_user_id IS DISTINCT FROM p_actor_user_id
      AND EXISTS (SELECT 1 FROM public.users u WHERE u.id = p_actor_user_id AND u.enabled)
      AND ((r.approver_kind = 'user' AND r.approver_ref = p_actor_user_id)
@@ -59,7 +63,9 @@ BEGIN
                     CASE WHEN a.activated_until > clock_timestamp() THEN a.activated_until END)
        )));
   IF NOT FOUND THEN
-    IF v_req.expires_at <= clock_timestamp() THEN
+    IF v_req.expires_at <= clock_timestamp()
+       OR p_signed_exp <= extract(epoch FROM clock_timestamp())
+       OR p_signed_exp > extract(epoch FROM v_req.expires_at) THEN
       RAISE EXCEPTION 'approval request not found or not pending' USING ERRCODE = 'BZ108';
     END IF;
     RAISE EXCEPTION 'actor is not authorized to decide this request' USING ERRCODE = 'BZ107';
@@ -69,5 +75,14 @@ BEGIN
   PERFORM public.app_notify('approval_decided',
     json_build_object('request_id', p_request_id, 'status', v_status)::text);
   RETURN v_status;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION approval_decide(
+  p_request_id bigint, p_actor_user_id bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.approval_decide(p_request_id, p_actor_user_id, p_decision, p_comment, NULL::bigint);
 END;
 $$;

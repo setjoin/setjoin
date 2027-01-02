@@ -61,7 +61,9 @@ nineteen core routes retain their `/api/drive` mount and F14 attribution.
 Listing spaces is a mutation. `drive_rust_list_spaces` provisions the personal
 space and returns accessible spaces outside Chat and Meet in one transaction.
 Admin listing checks live `drive.view` on the application pool before the
-worker metadata read. A failed WORM-count merge contributes zero.
+worker metadata read. A regular-only result needs no retention lookup.
+Otherwise a failed or malformed count rejects the listing. Count each global
+key once per referencing GXP space, even across repeated content ordinals.
 
 The Webmail coordinator supplies `limit` (1–64) and `maxBytes` (1–2 MiB) to
 changes and tree reads. The changes reducer limits the journal before ACL
@@ -135,9 +137,17 @@ the exact file and ref. A null branch ID means main. A live hard checkout
 held by a different editor returns HTTP 423, `BZ149`, the `locked` problem
 type and the holder's `holderId`. The save leaves quota, upload claims,
 heads, versions, audit and notifications untouched. A soft checkout preserves
-the editor's work on an automatic branch. Restore uses
-`drive_file_restore_version_with_manifest` to perform the save and a fresh
-source-manifest read atomically.
+the editor's work on an automatic branch. Restore runs in the bounded
+user effect transaction. [Version transfer](src/part_b/version_transfer.rs)
+checks the locked source and the current destination. Only the original
+file with live `download` and `modify_content` can supply bytes. After a
+scope upgrade, verify each 4 MiB chunk and the ordered file digest, use the
+current ACL binding for registration and conditionally create any missing
+object under the destination key. Check destination bytes and reread the
+source and authority before commit. Never overwrite an existing object.
+Failure rolls back claims, quota, untrash, save, audit and notifications.
+The normal Drive orphan scan owns any unregistered bytes after interruption.
+An explicit-base replay needs no copy. The source keeps its scope and history.
 
 [Content reads](../../http-adapters/src/drive/content.rs) check capability
 and the chat-history floor before streaming bounded chunks from S3.
@@ -151,9 +161,12 @@ headers on a later stream failure.
 Protected originals require a governed export grant. Export consumption
 commits the one-use grant before streaming. Office launch and export values
 use fresh randomness, and reducers receive only their hashes. GXP saves
-apply per-chunk S3 Object Lock after committing metadata. A worker records
-retention for the accepted version and actor. Storage or bookkeeping failure
-leaves the version saved and sets `wormPending`.
+apply S3 Object Lock after committing metadata. Resolve the manifest from
+the receipt's actor, file and version even on replay. Only an explicit
+ordinary class or confirmed retention clears `wormPending`. Missing rows,
+decode errors, a failed storage request and uncertain bookkeeping leave it
+set. [Drive maintenance](../../worker-adapters/DOX.md#drive-object-lock)
+retries the durable pending keys.
 
 CSV audit export reads 1,000-row pages with a 50,000-row ceiling. Escape
 formula cells before CSV quoting. A failed or forbidden first page leaves
@@ -268,6 +281,11 @@ with `REQUIRE_DB=1`. Run `setjoind` targets `suite_drive`, `drive_dispatch`
 and the Drive dispatch and stream tests in `suite_misc`. The executable
 tests require native responses, no unexpected upstream traffic and startup
 refusal for invalid listener settings.
+
+For `suite_misc::drive_core_dispatch` and `suite_drive::drive_b_recorded`,
+supply a separate, idle, schema-loaded `LANE_TEMPLATE_DB` and matching
+owner, direct, application and worker URLs. The wrapper drops each fresh
+clone with the file versions and their parent nodes intact.
 
 The mounted requests use the constrained application connection. Compare
 complete responses with independent fixture expectations and observe both

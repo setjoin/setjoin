@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { get } from 'svelte/store';
+	import { SvelteDate } from 'svelte/reactivity';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import {
 		Button,
 		IconButton,
@@ -21,7 +23,7 @@
 	import { blocks, messagePolicy } from '$lib/mail/sensitivity';
 	import SenderCard from './SenderCard.svelte';
 	import { formatBytes } from '$lib/utils/display';
-	import { renderEmailBodyHTML, hasRemoteImages } from '$lib/sanitize';
+	import { renderEmailBodyHTML, hasRemoteImages, measurementHTML, RESTRICTED_FRAME_CSP } from '$lib/sanitize';
 	import { splitQuotedHTML, splitQuotedText } from '$lib/mail/quoteSplit';
 	import { prepareInlineBody } from '$lib/mail/inlineBody';
 	import { imageTrust } from '$lib/stores/imageTrust.svelte';
@@ -61,7 +63,7 @@
 		onForward: () => void;
 		contextForwardBlocked?: boolean;
 		/** Resend after NDR/bounce — surfaced by this card's DeliveryPanel only when bounced>0. */
-		onResend?: () => void;
+		onResend?: () => boolean;
 		onVoteResponse?: (option: string) => void;
 		/** #13 shared-mailbox use-surface DANGER STATE: read-only shared-mailbox
 		 *  grant — Reply/Reply-all/Forward render DISABLED with a tooltip
@@ -100,15 +102,27 @@
 	const policy = $derived(messagePolicy(email));
 	const forwardBlocked = $derived(isCiphertext(source) || contextForwardBlocked || blocks(policy, 'forward'));
 	const downloadBlocked = $derived(!!readMail(source, accountId, 'attachment').error || blocks(policy, 'download'));
-	$effect(() => {
-		if (downloadBlocked) previewAtt = null;
-		if (access.error) showDelivery = false;
-	});
+	const canImportContact = $derived(!downloadBlocked && !isCiphertext(email));
 	// Quoted-tail visibility (WAVE-5 #6). Per-card; the pill toggles it.
 	let showQuoted = $state(false);
 	// #11 inline "Add to Contacts": which attachment (by blobId) is mid-import,
 	// so the icon-button can show a busy state without a per-card global flag.
 	let addingContactBlobId = $state<string | null>(null);
+	const lifetime = new AbortController();
+	const login = mailLoginSignal();
+	let activeImport: AbortController | null = null;
+	let previousAttachmentKey: string | undefined;
+	$effect.pre(() => {
+		const key = JSON.stringify([accountId, source.id, downloadBlocked, canImportContact, !!access.error]);
+		if (key === previousAttachmentKey) return;
+		previousAttachmentKey = key;
+		if (access.error) showDelivery = false;
+		previewAtt = null;
+		activeImport?.abort();
+		activeImport = null;
+		addingContactBlobId = null;
+	});
+	onDestroy(() => lifetime.abort());
 
 	// Image + PDF preview inline; everything else stays a plain download. v1 is
 	// browser-native (no PDF.js) — the gateway serves these Content-Disposition:
@@ -128,33 +142,47 @@
 	// {imported,skipped,errors} result. Reuses the same import surface CsvImportModal
 	// drives, so jmap_state/push already fire on a successful import.
 	async function addToContacts(att: Attachment) {
-		if (downloadBlocked || addingContactBlobId) return;
+		if (login.aborted || lifetime.signal.aborted || !canImportContact || activeImport) return;
+		const controller = new AbortController();
+		activeImport = controller;
+		const importSignal = AbortSignal.any([login, lifetime.signal, controller.signal]);
+		const mailbox = accountId;
+		const message = source.id;
+		const current = () => !importSignal.aborted && canImportContact && mailbox === accountId && message === source.id;
 		addingContactBlobId = att.blobId;
 		try {
 			if (get(addressBooks).length === 0) await loadAddressBooks();
+			if (!current()) return;
 			const books = get(addressBooks);
 			if (books.length === 0) {
 				showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 				return;
 			}
-			const blobRes = await httpRequest(inlineUrl(att));
+			const blobRes = await httpRequest(inlineUrl(att), { signal: importSignal });
+			if (!current()) return;
 			const blob = await blobRes.blob();
+			if (!current()) return;
 			const form = new FormData();
 			form.set('file', blob, att.name ?? 'contact.vcf');
 			form.set('addressBookId', String(books[0].id));
 			const result = await typedFetch<{ imported?: number }>('/api/contacts/import/vcf', {
 				method: 'POST',
+				signal: importSignal,
 				body: form,
 			});
-			if (result.imported === 0) {
+			if (!current()) return;
+			if (!Number.isSafeInteger(result.imported) || (result.imported ?? 0) < 1) {
 				showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 				return;
 			}
 			showToast(t('inbox.add_to_contacts_success'), { variant: 'success' });
 		} catch {
-			showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
+			if (current()) showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 		} finally {
-			addingContactBlobId = null;
+			if (activeImport === controller) {
+				activeImport = null;
+				addingContactBlobId = null;
+			}
 		}
 	}
 
@@ -230,21 +258,34 @@
 	// still runs (renderEmailBodyHTML → sanitizeHTML below).
 	const senderTrusted = $derived(imageTrust.has(senderEmail));
 	const allowRemote = $derived(showRemoteImages || senderTrusted);
+	let previousImageOwner: string | undefined;
+	$effect.pre(() => {
+		const owner = JSON.stringify([accountId, source.id, senderEmail]);
+		if (owner === previousImageOwner) return;
+		previousImageOwner = owner;
+		showRemoteImages = false;
+		loadEverything = false;
+	});
 	$effect(() => {
 		if (expanded) void imageTrust.ensureLoaded();
 	});
 
 	async function alwaysLoadFromSender() {
+		const sender = senderEmail;
+		if (!sender || login.aborted) return;
 		showRemoteImages = true; // load now, regardless of the persist outcome
 		try {
-			await imageTrust.add(senderEmail);
+			await imageTrust.add(sender);
+			if (login.aborted) return;
 			// Act-then-undo; the durable undo surface is /settings/privacy.
-			showToast(t('inbox.images_always_toast', { sender: senderEmail }), {
+			showToast(t('inbox.images_always_toast', { sender }), {
 				actionLabel: t('common.undo'),
-				onAction: () => void imageTrust.remove(senderEmail).catch(() => {})
+				onAction: () => {
+					if (!login.aborted) void imageTrust.remove(sender).catch(() => {});
+				}
 			});
 		} catch {
-			showToast(t('inbox.images_always_failed'));
+			if (!login.aborted) showToast(t('inbox.images_always_failed'));
 		}
 	}
 
@@ -296,6 +337,7 @@
 	const body = $derived(prepareInlineBody(htmlMode ? visibleHTML : '', email.inlineImages));
 	let loaded = $state.raw<{ body: typeof body; html: string } | null>(null);
 	const displayHTML = $derived(loaded?.body === body ? loaded.html : body.html);
+	const measurerHTML = $derived(htmlMode && displayHTML ? measurementHTML(displayHTML) : '');
 	$effect(() => {
 		const current = body;
 		loaded = null;
@@ -313,7 +355,7 @@
 	// ── Iframe auto-height ──
 	// sandbox="" (opaque origin, test-pinned — NEVER allow-same-origin) makes the
 	// frame's contentDocument unreadable, so the height comes from a hidden
-	// measurer div rendering the SAME sanitized html in the parent DOM.
+	// measurer div rendering sanitized HTML without network image sources.
 	// Containment: DOMPurify already sanitized the markup ({@html} does not
 	// execute scripts and no event attrs survive the allowlist); height:0 +
 	// overflow:hidden + visibility:hidden + contain:paint keep even hypothetical
@@ -323,9 +365,9 @@
 	let measureEl = $state<HTMLDivElement | null>(null);
 	let frameHeight = $state(0);
 	$effect(() => {
-		void displayHTML; // re-run when the rendered content changes
 		const el = measureEl;
 		if (!el) return;
+		void measurerHTML; // Track changes only while the HTML measurer is mounted.
 		const measure = () => {
 			// +32 ≈ the srcdoc body's default 8px margins + line-metric slack.
 			frameHeight = el.scrollHeight > 0 ? el.scrollHeight + 32 : 0;
@@ -346,10 +388,10 @@
 
 	function formatDateFull(iso: string | undefined): string {
 		if (!iso) return '';
-		return new Date(iso).toLocaleString();
+		return new SvelteDate(iso).toLocaleString();
 	}
 
-	const shortDate = $derived(email.receivedAt ? new Date(email.receivedAt).toLocaleDateString() : '');
+	const shortDate = $derived(email.receivedAt ? new SvelteDate(email.receivedAt).toLocaleDateString() : '');
 
 	const canOpenNote = $derived($user?.accountType === 'member' && $jmapSession?.username === $user.email
 		&& $effectiveCaps.enabledApps.includes('notes') && !access.error && !isCiphertext(source)
@@ -366,8 +408,6 @@
 	const pending = $derived(canOpenNote && pendingNote && pendingNote.generation === $discoveryRevision
 		&& pendingNote.ref.mailboxId === Number(accountId) && pendingNote.ref.messageId === Number(email.id)
 		&& pendingNote.ref.receivedAt === email.receivedAt ? pendingNote : undefined);
-	const lifetime = new AbortController();
-	onDestroy(() => lifetime.abort());
 
 	async function openNote() {
 		if (!canOpenNote || openingNote || !email.receivedAt) return;
@@ -542,7 +582,7 @@
 			<div class="sj-reading-body__votes">
 				<span class="sj-reading-body__votes-label">Vote:</span>
 				{#each email.voteOptions as option, i (`${option}-${i}`)}
-					<button class="sj-reading-body__vote-btn" onclick={() => onVoteResponse?.(option)}>
+					<button class="sj-reading-body__vote-btn" disabled={!onVoteResponse} onclick={() => onVoteResponse?.(option)}>
 						{option}
 					</button>
 				{/each}
@@ -590,7 +630,7 @@
 						{#if trackersBlocked > 0}
 							<span>{t('inbox.trackers_blocked', { count: String(trackersBlocked) })}</span>
 							{#if !loadEverything}
-								<button type="button" onclick={() => (loadEverything = true)}>
+								<button type="button" onclick={() => { showRemoteImages = true; loadEverything = true; }}>
 									{t('inbox.load_all_images')}
 								</button>
 							{/if}
@@ -598,18 +638,16 @@
 					</div>
 				{/if}
 				{#if htmlMode && sanitizedHTML}
-					<!-- Hidden measurer: same sanitized html, parent DOM, contained —
-					     drives the sandboxed iframe's auto-height (see the script note). -->
 					<div class="sj-msg-card__measurer" aria-hidden="true" bind:this={measureEl}>
-						<!-- displayHTML is derived only from renderEmailBodyHTML's sanitized output. -->
+						<!-- measurementHTML only removes sources from the sanitized message body. -->
 						<!-- eslint-disable-next-line svelte/no-at-html-tags -->
-						{@html displayHTML}
+						{@html measurerHTML}
 					</div>
 					<iframe
 						class="sj-reading-body__html-frame"
 						title="Email HTML content"
 						sandbox=""
-						srcdoc={displayHTML}
+						srcdoc={allowRemote ? displayHTML : RESTRICTED_FRAME_CSP + displayHTML}
 						style:height={frameHeight > 0 ? `${frameHeight}px` : undefined}
 					></iframe>
 				{:else}
@@ -643,7 +681,7 @@
 		     state/bytes/actions instead of a bare anchor. -->
 		{#if visibleAttachments.length > 0 && !downloadBlocked}
 			<div class="sj-reading-body__attachments" aria-label="Attachments">
-				{#each visibleAttachments as att (att.blobId)}
+				{#each visibleAttachments as att, i (`${att.blobId}:${i}`)}
 					{@const e5row = e5RowFor(att.blobId)}
 					{#if e5row !== null}
 						<div class="sj-e5-transfer-row" data-testid="e5-transfer-row">
@@ -699,12 +737,12 @@
 							</a>
 						{/if}
 					{/if}
-					{#if !isCiphertext(email) && isVCard(att)}
+					{#if canImportContact && isVCard(att)}
 						<IconButton
 							label={t('inbox.add_to_contacts')}
 							variant="ghost"
 							size="sm"
-							disabled={addingContactBlobId === att.blobId}
+							disabled={addingContactBlobId !== null}
 							onclick={() => addToContacts(att)}
 						>
 							<Icon name="UserPlus" size={16} strokeWidth={1.75} />

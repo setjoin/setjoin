@@ -1,10 +1,13 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Dialog, Button, Input, Spinner, EmptyState } from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { listResources } from '$lib/stores/calendar';
 	import type { CalendarResource, EventAttendee } from '$lib/types/jmap';
+	import { MAX_QUANTITY, validId } from './room-booking/roomBooking';
 
 	let {
 		open = false,
@@ -20,30 +23,64 @@
 
 	let rooms = $state<CalendarResource[]>([]);
 	let loading = $state(false);
-	// Seed the capacity filter once from the prop (a plain function read = one-time snapshot).
-	const initialCapacity = (() => requiredCapacity)();
-	let capacityFilter = $state<number>(initialCapacity);
+	let failed = $state(false);
+	let capacityFilter = $state(0);
 
+	let prevKey: number | undefined;
+	let lookup: symbol | undefined;
+	onDestroy(() => { lookup = undefined; });
 	$effect(() => {
-		if (open) void load();
+		const key = open ? requiredCapacity : undefined;
+		if (Object.is(key, prevKey)) return;
+		prevKey = key;
+		if (key === undefined) {
+			lookup = undefined;
+			rooms = [];
+			return;
+		}
+		capacityFilter = key;
+		if (lookup) return;
+		const current = Symbol();
+		lookup = current;
+		loading = true;
+		failed = false;
+		listResources()
+			.then((result) => {
+				if (lookup !== current) return;
+				if (Array.isArray(result)) rooms = result;
+				else failed = true;
+			})
+			.catch(() => { if (lookup === current) failed = true; })
+			.finally(() => { if (lookup === current) loading = false; });
 	});
 
-	async function load() {
-		loading = true;
-		try {
-			rooms = await listResources();
-		} finally {
-			loading = false;
-		}
+	function address(room: CalendarResource) {
+		return room.email == null || room.email === '' ? `calendar-${room.id}@resources` : room.email;
 	}
 
+	const uniqueRooms = $derived.by(() => {
+		const ids = new SvelteMap<string, number>();
+		const addresses = new SvelteMap<string, number>();
+		for (const room of rooms) {
+			const hasId = validId(room?.id);
+			if (hasId) ids.set(room.id, (ids.get(room.id) ?? 0) + 1);
+			const email = hasId ? address(room) : room?.email ?? '';
+			if (validId(email)) addresses.set(email.toLowerCase(), (addresses.get(email.toLowerCase()) ?? 0) + 1);
+		}
+		return rooms.filter(room => room?.resourceType === 'room' && ids.get(room.id) === 1 &&
+			validId(address(room)) && /^[^\s@,;:<>]+@[^\s@,;:<>]+$/.test(address(room)) &&
+			addresses.get(address(room).toLowerCase()) === 1);
+	});
 	const visibleRooms = $derived(
-		rooms.filter((r) => !capacityFilter || (r.capacity ?? 0) >= capacityFilter)
+		Number.isSafeInteger(capacityFilter) && capacityFilter >= 0
+			? uniqueRooms.filter((r) => r.capacity == null ? !capacityFilter :
+				Number.isSafeInteger(r.capacity) && r.capacity >= capacityFilter && r.capacity <= MAX_QUANTITY)
+			: []
 	);
 
 	function pick(room: CalendarResource) {
 		onPick({
-			email: room.email || `calendar-${room.id}@resources`,
+			email: address(room),
 			name: room.name,
 			role: 'resource'
 		});
@@ -57,11 +94,13 @@
 			label={t('calendar.rooms.capacity')}
 			type="number"
 			min={0}
-			value={String(capacityFilter)}
-			oninput={(e: Event) => (capacityFilter = Math.max(0, parseInt((e.currentTarget as HTMLInputElement).value, 10) || 0))}
+			value={Number.isNaN(capacityFilter) ? '' : String(capacityFilter)}
+			oninput={(e: Event) => (capacityFilter = (e.currentTarget as HTMLInputElement).valueAsNumber)}
 		/>
 		{#if loading}
 			<div class="rf-loading"><Spinner size={16} label={t('calendar.rooms.title')} /></div>
+		{:else if failed}
+			<p role="alert">{{ en: 'Could not load rooms.', zh: '无法加载会议室。', de: 'Räume konnten nicht geladen werden.' }[$locale]}</p>
 		{:else if visibleRooms.length === 0}
 			<EmptyState title={t('calendar.rooms.none')} />
 		{:else}

@@ -247,13 +247,37 @@ DECLARE
     result jsonb;
     effective text[];
     summary record;
+    activation record;
+    scope_case record;
+    user_visible boolean;
+    role_visible boolean;
+    member_visible boolean;
+    review_visible boolean;
+    has_source boolean;
+    user_manageable boolean;
+    member_manageable boolean;
+    -- Model a JIT super role in the projections only. The reviewer's actual
+    -- permissions do not include the member's audit.read.
+    jit_rows constant text := $sql$
+        WITH admin_role_assignments AS (
+            SELECT user_id, CASE WHEN user_id=$2 THEN 1 ELSE role_group_id END AS role_group_id,
+                   domain_override, granted_by, granted_at, expires_at, scope_type, scope_id,
+                   true AS eligible, $4::timestamptz AS activated_until
+            FROM admin_role_assignments
+            WHERE user_id IN (SELECT id FROM users WHERE domain_id=$3)
+        )
+    $sql$;
     manager_perms constant text[] := ARRAY['roles.manage','security.write'];
     assign_sql constant text := $sql$ {assign} $sql$;
     authority_sql constant text := $sql$ SELECT permissions FROM ({authority}) AS active $sql$;
     decide_sql constant text := $sql$ {decide} $sql$;
     close_sql constant text := $sql$ {close} $sql$;
 BEGIN
-    UPDATE feature_toggles SET enabled=true WHERE key='dengbao.sod_mode';
+    UPDATE feature_toggles SET enabled=true WHERE key IN ('dengbao.sod_mode','rbac.jit');
+    IF (SELECT count(*) FROM feature_toggles
+        WHERE key IN ('dengbao.sod_mode','rbac.jit') AND enabled) <> 2 THEN
+        RAISE EXCEPTION 'review check: SoD and JIT must both be active';
+    END IF;
     INSERT INTO domains(name,is_local) VALUES ('sod-review.test',true) RETURNING id INTO tenant;
     INSERT INTO users(username,email,domain_id,display_name,enabled)
         VALUES ('sod-reviewer','reviewer@sod-review.test',tenant,'Reviewer',true)
@@ -276,6 +300,22 @@ BEGIN
     IF effective IS DISTINCT FROM ARRAY['audit.read'] THEN
         RAISE EXCEPTION 'review check: unexpired audit grant missing';
     END IF;
+    FOR activation IN
+        SELECT * FROM (VALUES (NULL::timestamptz,false), (now(),false),
+                              (now()+interval '1 hour',true)) AS cases(until_at,active)
+    LOOP
+        EXECUTE jit_rows || $sql$ SELECT s.id IS NOT NULL FROM ({sources}) s $sql$
+            INTO STRICT has_source USING member_id,0::bigint,tenant,activation.until_at;
+        EXECUTE jit_rows || $sql$ SELECT manageable FROM ({flags}) f $sql$
+            INTO STRICT user_manageable USING ARRAY[member_id],reviewer,tenant,activation.until_at;
+        EXECUTE jit_rows || $sql$ SELECT manageable FROM ({members}) m $sql$
+            INTO STRICT member_manageable USING audit_role,reviewer,tenant,activation.until_at;
+        IF has_source IS DISTINCT FROM activation.active
+           OR user_manageable IS DISTINCT FROM activation.active
+           OR member_manageable IS DISTINCT FROM activation.active THEN
+            RAISE EXCEPTION 'review check: JIT projections disagree at %', activation.until_at;
+        END IF;
+    END LOOP;
     EXECUTE assign_sql INTO STRICT result USING reviewer,tenant,manager_perms,security_role,
         member_id,NULL::bigint,NULL::text,false,NULL::text,NULL::bigint,false,0,'','';
     IF result->>'status' IS DISTINCT FROM '409'
@@ -291,6 +331,11 @@ BEGIN
     IF effective IS NOT NULL THEN
         RAISE EXCEPTION 'review check: expired assignment still grants authority';
     END IF;
+    EXECUTE $sql$ SELECT id,permissions FROM ({sources}) s $sql$
+        INTO STRICT summary USING member_id,tenant;
+    IF summary.id IS NOT NULL OR summary.permissions IS NOT NULL THEN
+        RAISE EXCEPTION 'review check: expired assignment still supplies permissions';
+    END IF;
     EXECUTE assign_sql INTO STRICT result USING reviewer,tenant,manager_perms,security_role,
         member_id,NULL::bigint,NULL::text,false,NULL::text,NULL::bigint,false,0,'','';
     manual_grant := (result->>'id')::bigint;
@@ -301,6 +346,35 @@ BEGIN
         VALUES (member_id,manager_role,reviewer) RETURNING id INTO mapped_grant;
 
     EXECUTE $sql$ {start} $sql$ INTO STRICT campaign USING reviewer,'Recertify roles',tenant;
+    FOR scope_case IN
+        SELECT * FROM (VALUES (-1::bigint,false), (0::bigint,true), (tenant,true),
+                              (tenant+1,false)) AS cases(domain_id,visible)
+    LOOP
+        EXECUTE $sql$
+            SELECT EXISTS (SELECT FROM ({roles}) r WHERE r.id=$2) AS role_visible,
+                   EXISTS (SELECT FROM ({list}) c WHERE c.id=$3) AS campaign_visible
+        $sql$ INTO STRICT summary USING scope_case.domain_id,manager_role,campaign;
+        IF summary.role_visible IS DISTINCT FROM scope_case.visible
+           OR summary.campaign_visible IS DISTINCT FROM scope_case.visible THEN
+            RAISE EXCEPTION 'review check: incorrect list visibility for scope %', scope_case.domain_id;
+        END IF;
+        EXECUTE $sql$ {in_scope} $sql$ INTO STRICT user_visible USING reviewer,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({sources}) s) $sql$
+            INTO STRICT has_source USING member_id,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({role}) r) $sql$
+            INTO STRICT role_visible USING manager_role,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({members}) m WHERE m.user_id=$2) $sql$
+            INTO STRICT member_visible USING manager_role,reviewer,scope_case.domain_id;
+        EXECUTE $sql$ SELECT EXISTS (SELECT FROM ({review}) c) $sql$
+            INTO STRICT review_visible USING campaign,scope_case.domain_id;
+        IF user_visible IS DISTINCT FROM scope_case.visible
+           OR has_source IS DISTINCT FROM scope_case.visible
+           OR role_visible IS DISTINCT FROM scope_case.visible
+           OR member_visible IS DISTINCT FROM scope_case.visible
+           OR review_visible IS DISTINCT FROM scope_case.visible THEN
+            RAISE EXCEPTION 'review check: incorrect detail visibility for scope %', scope_case.domain_id;
+        END IF;
+    END LOOP;
     SELECT id INTO STRICT own_item FROM access_review_items
         WHERE campaign_id=campaign AND user_id=reviewer;
     SELECT id INTO STRICT expired_item FROM access_review_items
@@ -348,7 +422,11 @@ BEGIN
         RAISE EXCEPTION 'review check: closed campaign lost the keep decision or counted self';
     END IF;
     EXECUTE authority_sql INTO STRICT effective USING member_id;
+    EXECUTE $sql$ SELECT id,permissions FROM ({sources}) s $sql$
+        INTO STRICT summary USING member_id,tenant;
     IF effective IS DISTINCT FROM manager_perms
+       OR summary.id IS DISTINCT FROM manager_role
+       OR summary.permissions IS DISTINCT FROM manager_perms
        OR EXISTS (SELECT FROM admin_role_assignments WHERE user_id=member_id AND id=manual_grant)
        OR NOT EXISTS (SELECT FROM admin_role_assignments WHERE user_id=member_id AND id=old_grant
                       AND expires_at=now())
@@ -373,6 +451,13 @@ ROLLBACK;
 "#,
         assign = sql::ROLE_ASSIGN.sql,
         authority = sql::EFFECTIVE_AUTHORITY_ROWS.sql,
+        sources = sql::EFFECTIVE_SOURCES.sql,
+        flags = sql::USERS_FLAGS.sql,
+        in_scope = sql::USER_IN_SCOPE.sql,
+        roles = sql::ROLES_LIST.sql,
+        role = sql::ROLE_GET.sql,
+        review = sql::ACCESS_REVIEW_GET.sql,
+        members = sql::ROLE_MEMBERS.sql,
         start = sql::ACCESS_REVIEW_START.sql,
         list = sql::ACCESS_REVIEWS_LIST.sql,
         decide = sql::ACCESS_REVIEW_DECIDE.sql,

@@ -102,6 +102,13 @@ case!(cert_list_invalid_cert, "cert-list", "invalid-cert");
 case!(cert_list_db_error, "cert-list", "db-error");
 case!(cert_list_long_label, "cert-list", "long-label");
 case!(cert_upload_success, "cert-upload", "success");
+case!(
+    cert_upload_concurrent_first,
+    "cert-upload",
+    "concurrent-first"
+);
+case!(cert_upload_commit_before, "cert-upload", "commit-before");
+case!(cert_upload_commit_after, "cert-upload", "commit-after");
 case!(cert_upload_cross_tenant, "cert-upload", "cross-tenant");
 case!(cert_upload_invalid_input, "cert-upload", "invalid-input");
 case!(cert_upload_repeat, "cert-upload", "repeat");
@@ -121,6 +128,7 @@ case!(cert_upload_second_cert, "cert-upload", "second-cert");
 case!(cert_upload_replace, "cert-upload", "replace");
 case!(cert_upload_invalid_utf8, "cert-upload", "invalid-utf8");
 case!(cert_delete_success, "cert-delete", "success");
+case!(cert_delete_waits_for_owner, "cert-delete", "owner-lock");
 case!(cert_delete_cross_tenant, "cert-delete", "cross-tenant");
 case!(cert_delete_invalid_input, "cert-delete", "invalid-input");
 case!(cert_delete_repeat, "cert-delete", "repeat");
@@ -133,6 +141,7 @@ case!(cert_delete_missing, "cert-delete", "missing");
 case!(cert_delete_commit_before, "cert-delete", "commit-before");
 case!(cert_delete_commit_after, "cert-delete", "commit-after");
 case!(cert_default_success, "cert-default", "success");
+case!(cert_default_waits_for_owner, "cert-default", "owner-lock");
 case!(cert_default_cross_tenant, "cert-default", "cross-tenant");
 case!(cert_default_invalid_input, "cert-default", "invalid-input");
 case!(cert_default_missing, "cert-default", "missing");

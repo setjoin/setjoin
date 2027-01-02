@@ -34,19 +34,39 @@ CREATE OR REPLACE FUNCTION set_message_location(
     p_added_by      TEXT DEFAULT 'user'
 ) RETURNS VOID AS $$
 BEGIN
+    -- tag_message scopes the tag alone. Lock the owning message before
+    -- changing memberships, even when another mailbox also has this tag.
+    PERFORM 1 FROM public.messages
+    WHERE id = p_message_id AND received_at = p_received_at
+      AND mailbox_id = p_mailbox_id
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Tag % unavailable for message in mailbox %', p_tag_name, p_mailbox_id
+          USING ERRCODE = 'BZ019',
+                HINT = jsonb_build_object('type', 'tag_not_found', 'tag_name', p_tag_name,
+                                          'mailbox_id', p_mailbox_id)::TEXT;
+    END IF;
+
     -- Remove all existing location tags
-    DELETE FROM message_tags mt
-    USING tags t
+    DELETE FROM public.message_tags mt
+    USING public.tags t
     WHERE mt.message_id = p_message_id
       AND mt.received_at = p_received_at
       AND mt.tag_id = t.id
       AND t.mailbox_id = p_mailbox_id
       AND t.exclusive_group = 'location';
 
-    -- Add the new location tag
-    PERFORM tag_message(p_message_id, p_received_at, p_tag_name, p_mailbox_id, p_added_by, TRUE);
+    -- Preserve surviving labels and their membership UIDs. Only the new
+    -- location should be primary, even after a label-only Archive.
+    UPDATE public.message_tags mt
+    SET is_primary = FALSE
+    FROM public.tags t
+    WHERE mt.message_id = p_message_id AND mt.received_at = p_received_at
+      AND mt.is_primary AND mt.tag_id = t.id AND t.mailbox_id = p_mailbox_id;
+
+    PERFORM public.tag_message(p_message_id, p_received_at, p_tag_name, p_mailbox_id, p_added_by, TRUE);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 -- Next IMAP UID for a tag (replaces next_imap_uid for folders).
 CREATE OR REPLACE FUNCTION next_imap_uid_for_tag(p_tag_id BIGINT) RETURNS BIGINT AS $$

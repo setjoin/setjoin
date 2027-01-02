@@ -13,11 +13,10 @@ impl Rgb {
 
     /// Parse `RRGGBB` or `AARRGGBB`; the last six hex digits are the colour.
     pub fn from_hex(text: &str) -> Option<Self> {
-        let hex = match text.len() {
-            6 => text,
-            8 => &text[2..],
-            _ => return None,
-        };
+        if !matches!(text.len(), 6 | 8) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let hex = &text[text.len() - 6..];
         let mut channels = [0u8; 3];
         for (index, channel) in channels.iter_mut().enumerate() {
             let start = index * 2;
@@ -338,11 +337,10 @@ pub(crate) fn builtin_format_code(id: u32) -> Option<&'static str> {
 /// numeric values stay numbers instead of being misreported as dates.
 pub fn is_date_format_code(code: &str) -> bool {
     let mut chars = code.chars().peekable();
-    let mut date_token = false;
-    let mut time_token = false;
-    let mut month_token = false;
+    let mut after_hour = false;
+    let mut pending_month = false;
     while let Some(character) = chars.next() {
-        match character {
+        let field = match character.to_ascii_lowercase() {
             '"' => {
                 // Quoted literal: `""` is an escaped quote inside it.
                 loop {
@@ -358,42 +356,59 @@ pub fn is_date_format_code(code: &str) -> bool {
                         None => break,
                     }
                 }
+                continue;
             }
             '\\' | '_' | '*' => {
                 // Escaped/ignored literal character.
                 chars.next();
+                continue;
             }
             '[' => {
                 // Colour, condition, locale or elapsed-time section.
                 let mut content = String::new();
-                for inner in chars.by_ref() {
-                    if inner == ']' {
-                        break;
+                loop {
+                    match chars.next() {
+                        Some(']') => break,
+                        Some(inner) => content.push(inner.to_ascii_lowercase()),
+                        None => return pending_month,
                     }
-                    content.push(inner);
                 }
-                let lowered = content.to_ascii_lowercase();
-                if !lowered.is_empty()
-                    && lowered
-                        .chars()
-                        .all(|item| item == 'h' || item == 'm' || item == 's')
-                {
-                    time_token = true;
+                match content.chars().next() {
+                    Some(unit @ ('h' | 's')) if content.chars().all(|c| c == unit) => unit,
+                    _ => continue,
                 }
             }
-            'y' | 'Y' | 'd' | 'D' => date_token = true,
-            'h' | 'H' | 's' | 'S' => time_token = true,
-            'm' | 'M' => month_token = true,
-            _ => {}
+            'y' | 'd' => return true,
+            'a' if chars
+                .clone()
+                .take(4)
+                .map(|c| c.to_ascii_lowercase())
+                .eq("m/pm".chars()) =>
+            {
+                chars.nth(3);
+                'a'
+            }
+            'm' => {
+                let mut width = 1usize;
+                while chars.next_if(|c| c.eq_ignore_ascii_case(&'m')).is_some() {
+                    width += 1;
+                }
+                if width >= 3 {
+                    return true;
+                }
+                'm'
+            }
+            field @ ('h' | 's' | ';') => field,
+            _ => continue,
+        };
+        // Short m fields are minutes only after hours or before seconds.
+        if pending_month && field != 's' {
+            return true;
         }
+        pending_month = field == 'm' && !after_hour;
+        after_hour = field == 'h';
     }
-    if date_token {
-        true
-    } else if time_token {
-        false
-    } else {
-        month_token
-    }
+    pending_month
 }
 
 #[cfg(test)]
@@ -435,12 +450,50 @@ mod tests {
     }
 
     #[test]
+    fn month_names_remain_calendar_fields_alongside_time() {
+        for code in ["mmm hh:mm", "MMMM h:mm AM/PM", "hh:mm Mmm"] {
+            assert!(is_date_format_code(code), "{code}");
+        }
+        for code in [r#""mmm" hh:mm"#, r"\mmm:ss", "[h]:mm:ss", "mmss.0"] {
+            assert!(!is_date_format_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn short_month_fields_use_neighboring_time_fields_in_the_same_section() {
+        for code in ["mm hh:mm", "m h:mm AM/PM", "hh:mm:ss mm", "mm;ss", "hh;mm"] {
+            assert!(is_date_format_code(code), "{code}");
+        }
+        for code in ["h:mm AM/PM", "hh:mm:ss am/pm", "[hh]:mm", "mm:ss", "mmss.0"] {
+            assert!(!is_date_format_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn elapsed_hours_and_seconds_disambiguate_minutes_at_any_width() {
+        for code in ["[hhh]:mm", "mm:[sss]", "[HhHH]:m", "m:[SsSs]", "mm:[ss]"] {
+            assert!(!is_date_format_code(code), "{code}");
+        }
+        for code in ["[hhs]:mm", "mm:[ssh]", "mm:[sss", "[hhh]:mmm", "mm;[sss]"] {
+            assert!(is_date_format_code(code), "{code}");
+        }
+    }
+
+    #[test]
     fn rgb_hex_round_trip() {
         assert_eq!(Rgb::from_hex("FFEEEEEE"), Some(Rgb::new(0xEE, 0xEE, 0xEE)));
         assert_eq!(Rgb::from_hex("00FF00"), Some(Rgb::new(0, 255, 0)));
         assert_eq!(Rgb::from_hex("00FF0000"), Some(Rgb::new(255, 0, 0)));
         assert_eq!(Rgb::from_hex("xyz"), None);
         assert_eq!(Rgb::new(0x12, 0x34, 0xAB).to_argb_hex(), "FF1234AB");
+    }
+
+    #[test]
+    fn rgb_rejects_non_hex_alpha_and_channels() {
+        for text in ["€12345", "GG112233", "+10000", "FF00+100"] {
+            assert_eq!(Rgb::from_hex(text), None, "{text:?}");
+        }
+        assert_eq!(Rgb::from_hex("ffaAbBcC"), Some(Rgb::new(0xaa, 0xbb, 0xcc)));
     }
 
     #[test]

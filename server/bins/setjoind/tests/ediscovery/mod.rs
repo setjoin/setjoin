@@ -20,7 +20,6 @@ mod request;
 pub(super) use request::ROUTES;
 mod results;
 mod start;
-mod worm;
 use setjoin_worker_adapters::blob_store::S3Store;
 
 const REQUEST_ID: &str = "discovery";
@@ -739,6 +738,9 @@ impl Fixture<'_> {
             after: &after,
         };
         let expected = match label {
+            "kql-date-empty" if self.action == "start" => {
+                Expected::error(400, "invalid KQL query: expected value for date")
+            }
             "commit-before" => Expected::error(503, "operation outcome unknown"),
             "commit-after" => call.expected()?.unknown(),
             _ => call.expected()?,
@@ -756,9 +758,75 @@ impl Fixture<'_> {
     }
 }
 
+// Only the native WORM fixture finishes with a held attachment. Keep its owner
+// cleanup separate from the request and worker connections under test.
+#[path = "."]
+mod worm_fixture {
+    use super::*;
+    use std::ops::Deref;
+    use tokio_postgres::types::ToSql;
+
+    mod worm;
+
+    struct WormFixture<T>(T);
+    type Db = WormFixture<super::Db>;
+
+    impl<T> Deref for WormFixture<T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+
+    impl WormFixture<super::Db> {
+        fn for_case(case: &str) -> Option<Self> {
+            super::Db::for_case(case).map(Self)
+        }
+
+        async fn connect(&self) -> Result<WormFixture<Client>, BoxError> {
+            Ok(WormFixture(self.0.connect().await?))
+        }
+    }
+
+    impl WormFixture<Client> {
+        async fn execute(
+            &self,
+            sql: &str,
+            params: &[&(dyn ToSql + Sync)],
+        ) -> Result<u64, BoxError> {
+            // Release before the attachment DELETE, including on assertion failure.
+            // Otherwise V029 must preserve the preimage and its system audit forever.
+            let remove_attachment = sql.starts_with("DELETE FROM message_attachments ");
+            if remove_attachment {
+                self.0
+                    .query_one(
+                        "UPDATE messages m SET held=false
+                         FROM message_attachments ma
+                         WHERE ma.id=$1 AND ma.message_id=$2 AND ma.blob_sha256=$3
+                           AND m.mailbox_id=$4 AND m.id=ma.message_id
+                           AND m.received_at=ma.received_at
+                         RETURNING m.id",
+                        params,
+                    )
+                    .await?;
+            }
+            let affected = self.0.execute(sql, params).await?;
+            if remove_attachment && affected != 1 {
+                return Err("expected to remove one WORM fixture attachment".into());
+            }
+            Ok(affected)
+        }
+    }
+
+    pub(super) async fn verify() -> Result<(), BoxError> {
+        worm::verify().await
+    }
+}
+
 #[tokio::test]
 async fn nul_kql_is_refused_and_worm_legal_hold_runs_natively() -> Result<(), BoxError> {
-    worm::verify().await
+    worm_fixture::verify().await
 }
 
 #[tokio::test]

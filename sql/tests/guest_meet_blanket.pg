@@ -84,8 +84,12 @@ SELECT throws_ok(format($$ SELECT chat_channel_create(%s, 'guest-user-channel') 
 
 SELECT lives_ok(format($$ SELECT chat_member_add(%s, %s, %s) $$, :host_id, :channel_id, :allow_id),
   'a member can grant the guest the bound channel');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'allow_id', true);
 SELECT is((meeting_join(:allow_id, :meeting_id)->>'external')::boolean, true,
-  'current channel membership authorizes join and marks the grant External');
+  'a channel-authorized guest joins as setjoin_app and receives an External grant');
+RESET ROLE;
+SELECT set_config('app.current_user_id', '', true);
 SELECT is((SELECT can_post FROM chat_channel_members
             WHERE channel_id = :channel_id AND user_id = :allow_id), true,
   'guest channel membership carries the profile can_post snapshot');

@@ -195,8 +195,17 @@ pub fn exec(conn: &Connection, sql: &str, params_json: &str) -> Result<u64, Offl
                 .into(),
         ));
     }
-    let n = conn.execute(sql, params_from_iter(params.iter().map(value_to_sql)))?;
-    Ok(n as u64)
+    let mut stmt = conn.prepare(sql)?;
+    // SQLite applies RETURNING writes before yielding the first result row.
+    if stmt.column_count() != 0 && !stmt.readonly() {
+        return Err(rusqlite::Error::ExecuteReturnedResults.into());
+    }
+    let n = stmt.execute(params_from_iter(params.iter().map(value_to_sql)))?;
+    // SQLite keeps the last DML count across transaction control and DDL.
+    Ok(match first_keyword(sql).as_str() {
+        "INSERT" | "UPDATE" | "DELETE" | "WITH" if !stmt.readonly() => n as u64,
+        _ => 0,
+    })
 }
 
 // ── One-shot schema-initialization gate (med-offcore-sqlguard-001 r2) ────────
@@ -228,6 +237,32 @@ fn conn_gate_key(conn: &Connection) -> usize {
     std::ptr::from_ref(conn) as usize
 }
 
+// Keep the gate key stable when the store map grows, and retire it before
+// the allocator can reuse the connection's address.
+pub(crate) struct StoreConnection(Box<Connection>);
+
+impl StoreConnection {
+    pub(crate) fn new(conn: Connection) -> Self {
+        Self(Box::new(conn))
+    }
+}
+
+impl std::ops::Deref for StoreConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl Drop for StoreConnection {
+    fn drop(&mut self) {
+        if let Ok(mut consumed) = schema_init_slot().lock() {
+            consumed.remove(&conn_gate_key(self));
+        }
+    }
+}
+
 /// The authorized schema-initialization path — the ONLY way a multi-statement
 /// batch executes (med-offcore-sqlguard-001 r2).
 ///
@@ -243,7 +278,7 @@ pub fn exec_schema_init(conn: &Connection, sql: &str) -> Result<u64, OfflineErro
     {
         let consumed = schema_init_slot()
             .lock()
-            .expect("schema-init gate lock poisoned");
+            .map_err(|_| OfflineError::Database("schema-init gate lock poisoned".into()))?;
         if consumed.contains(&key) {
             return Err(OfflineError::Database(
                 "schema initialization already performed on this store connection; later \
@@ -256,7 +291,7 @@ pub fn exec_schema_init(conn: &Connection, sql: &str) -> Result<u64, OfflineErro
     if result.is_ok() {
         schema_init_slot()
             .lock()
-            .expect("schema-init gate lock poisoned")
+            .map_err(|_| OfflineError::Database("schema-init gate lock poisoned".into()))?
             .insert(key);
     }
     result
@@ -308,11 +343,12 @@ pub(crate) fn exec_schema_batch(conn: &Connection, sql: &str) -> Result<u64, Off
             )));
         }
     }
-    // Every statement validated; execute in order. A SQL-level failure aborts
-    // the remainder (same surface as execute_batch had).
+    // A later SQL error must leave the schema and seed data safe to retry.
+    let tx = conn.unchecked_transaction()?;
     for stmt in &stmts {
-        conn.execute_batch(stmt)?;
+        tx.execute_batch(stmt)?;
     }
+    tx.commit()?;
     Ok(0)
 }
 
@@ -432,9 +468,12 @@ pub fn exec_transaction_batch(
         let result = (|| -> Result<u64, rusqlite::Error> {
             let mut stmt = conn.prepare(sql)?;
             if stmt.column_count() > 0 {
+                let read_only = stmt.readonly();
                 let mut rows = stmt.query(params_from_iter(params.iter().map(value_to_sql)))?;
                 while rows.next()?.is_some() {}
-                Ok(0)
+                // DML with RETURNING updates changes() at completion. Reads
+                // leave the previous statement's count in place.
+                Ok(if read_only { 0 } else { conn.changes() })
             } else {
                 Ok(stmt.execute(params_from_iter(params.iter().map(value_to_sql)))? as u64)
             }
@@ -563,6 +602,11 @@ pub fn query(conn: &Connection, sql: &str, params_json: &str) -> Result<String, 
     if !stmt_is_allowed(sql) {
         return Err(OfflineError::Database(
             "statement not allowed: first keyword blocked".into(),
+        ));
+    }
+    if split_statements(sql).len() > 1 {
+        return Err(OfflineError::Database(
+            "multi-statement SQL is refused by query()".into(),
         ));
     }
     let params = parse_params(params_json)?;
@@ -826,6 +870,50 @@ mod sql_guard_tests {
         );
     }
 
+    #[test]
+    fn exec_transaction_control_does_not_repeat_the_last_write_count() {
+        let c = conn();
+        assert_eq!(exec(&c, "BEGIN", "[]").unwrap(), 0);
+        assert_eq!(exec(&c, "INSERT INTO t0 VALUES (1)", "[]").unwrap(), 1);
+        assert_eq!(exec(&c, "ROLLBACK", "[]").unwrap(), 0);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+
+        assert_eq!(exec(&c, "BEGIN IMMEDIATE", "[]").unwrap(), 0);
+        let sql = "WITH vals(x) AS (VALUES (2), (3)) INSERT INTO t0 SELECT x FROM vals";
+        assert_eq!(exec(&c, sql, "[]").unwrap(), 2);
+        assert_eq!(exec(&c, "COMMIT", "[]").unwrap(), 0);
+        assert_eq!(exec(&c, "CREATE TABLE t1(y)", "[]").unwrap(), 0);
+        assert_eq!(exec(&c, "DELETE FROM t0", "[]").unwrap(), 2);
+    }
+
+    #[test]
+    fn exec_rejects_returning_before_applying_the_write() {
+        let c = conn();
+        let sql = "INSERT INTO t0 VALUES (?1) RETURNING x";
+        assert!(matches!(
+            exec(&c, sql, "[1]"),
+            Err(OfflineError::Database(_))
+        ));
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+        assert_eq!(query(&c, sql, "[1]").unwrap(), r#"[{"x":1}]"#);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), r#"[{"x":1}]"#);
+    }
+
+    #[test]
+    fn query_rejects_multiple_statements_before_the_first_write() {
+        let c = conn();
+        let sql = "INSERT INTO t0 VALUES (?1) RETURNING x; DELETE FROM t0";
+        assert!(matches!(
+            query(&c, sql, "[1]"),
+            Err(OfflineError::Database(msg)) if msg.contains("multi-statement")
+        ));
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+        assert_eq!(
+            query(&c, "SELECT ';' AS x;", "[]").unwrap(),
+            r#"[{"x":";"}]"#
+        );
+    }
+
     /// The authorized init path is ONE-SHOT per connection: the first
     /// successful batch consumes the connection's gate; every later batch —
     /// even a benign, already-validated one — is refused. Single-statement
@@ -842,6 +930,33 @@ mod sql_guard_tests {
         assert_eq!(count_tables(&c, "g2"), 0, "refused batch must not run");
         // Ordinary single-statement execution is unaffected by the gate.
         exec(&c, "INSERT INTO g1 VALUES (1)", "[]").expect("single statements still run");
+    }
+
+    #[test]
+    fn growing_the_store_map_cannot_rearm_schema_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let guard = guard_core::GuardCore::new_with_key(path("guard.db"), [7; 32]).unwrap();
+        let core = crate::OfflineCore::new(guard);
+        core.open_store("drive".into(), path("drive.db"), "standard".into())
+            .unwrap();
+        let init = || {
+            core.exec_schema_init(
+                "drive".into(),
+                "INSERT INTO oc_outbound(payload) VALUES ('seed')".into(),
+            )
+        };
+        init().unwrap();
+        core.stores.lock().unwrap().reserve(64);
+        assert!(err_msg(init()).contains("one-shot"));
+        let rows = core
+            .query(
+                "drive".into(),
+                "SELECT payload FROM oc_outbound".into(),
+                "[]".into(),
+            )
+            .unwrap();
+        assert_eq!(rows, r#"[{"payload":"seed"}]"#);
     }
 
     /// A REJECTED batch must not consume the gate: the store stays
@@ -886,6 +1001,24 @@ mod sql_guard_tests {
                    INSERT INTO t0 VALUES (new.x); END;";
         assert!(exec_schema_batch(&c, sql).is_err());
         assert_eq!(count_tables(&c, "t7"), 0, "no partial batch effects");
+    }
+
+    #[test]
+    fn schema_failure_rolls_back_ddl_and_seed_rows_before_retry() {
+        let c = conn();
+        __reset_schema_init_gate_for_tests(&c);
+        let schema = "CREATE TABLE t1(x UNIQUE); INSERT INTO t0 VALUES (1);";
+        let failing = format!("{schema} INSERT INTO t1 VALUES (2), (2);");
+        assert!(exec_schema_init(&c, &failing).is_err());
+        assert!(c.is_autocommit());
+        assert_eq!(count_tables(&c, "t1"), 0);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), "[]");
+        exec_schema_init(&c, schema).unwrap();
+        assert_eq!(count_tables(&c, "t1"), 1);
+        assert_eq!(query(&c, "SELECT x FROM t0", "[]").unwrap(), r#"[{"x":1}]"#);
+        assert!(exec_schema_init(&c, "DROP TABLE t1").is_err());
+        assert_eq!(count_tables(&c, "t1"), 1);
+        __reset_schema_init_gate_for_tests(&c);
     }
 
     #[test]

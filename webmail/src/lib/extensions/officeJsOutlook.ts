@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	createOfficeJsHost, type OfficeJsCapabilities, type OfficeJsIdentity, type OfficeJsSession,
 	type OfficeJsTarget
@@ -75,7 +76,7 @@ export function createOfficeJsOutlook(input: unknown, target: OutlookTarget, con
 	const profile = inspection.status === 'supported' && manifest.host === 'Outlook'
 		? target.matrix.Outlook?.[target.version] : undefined;
 	const service = profile?.mailboxService === true;
-	const apis = new Set<OutlookApi>(Array.isArray(profile?.verifiedApis) ? profile.verifiedApis : []);
+	const apis = new SvelteSet<OutlookApi>(Array.isArray(profile?.verifiedApis) ? profile.verifiedApis : []);
 	const kind = owner.mailboxKind;
 	const supportedKind = Array.isArray(profile?.mailboxKinds) && profile.mailboxKinds.includes(kind);
 	const mailbox = profile?.requirements.Mailbox;
@@ -174,10 +175,16 @@ export function createOfficeJsOutlook(input: unknown, target: OutlookTarget, con
 	) {
 		if (!changeContext(current) || inspected !== review || manifest.host !== 'Outlook' || !validId(manifest.source) ||
 			!Object.hasOwn(manifest.requirements, 'Mailbox') || !Array.isArray(permissions) ||
-			!Array.isArray(allowed) || !allowed.length) return null;
-		const grants = new Set<OutlookScope>(allowed);
-		if (grants.size !== allowed.length || ![...grants].every(scope => scopes.includes(scope))) return null;
-		const session = host.approve(owner, inspection, Array.from(permissions));
+			!Array.isArray(allowed)) return null;
+		const count = allowed.length;
+		if (!Number.isSafeInteger(count) || count < 1 || count > scopes.length) return null;
+		const grants = new SvelteSet<OutlookScope>();
+		for (let index = 0; index < count; index++) {
+			const scope: OutlookScope = Object.getOwnPropertyDescriptor(allowed, index)?.value;
+			if (!scopes.includes(scope) || grants.has(scope)) return null;
+			grants.add(scope);
+		}
+		const session = host.approve(owner, inspection, permissions);
 		return session ? bind(session, grants) : null;
 	}
 

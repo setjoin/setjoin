@@ -17,6 +17,7 @@ type Row = {
 	description: string;
 	categories: string[];
 	checklist: unknown[];
+	startAt?: string;
 	dueAt?: string;
 	reminderAt?: string;
 	recurrenceRule?: string;
@@ -467,6 +468,169 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		const describedBy = title.getAttribute('aria-describedby') ?? '';
 		expect(document.getElementById(describedBy.split(' ')[0])?.textContent).toContain('Title is required');
 		expect(h.createTask).not.toHaveBeenCalled();
+	});
+
+	it('associates the footer Save with its own title form and omits blank dates on create', async () => {
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const add = screen.getByRole('button', { name: 'New task' });
+		add.focus();
+		await fireEvent.click(add);
+		const editor = within(screen.getByRole('dialog', { name: 'New task' }));
+		const title = editor.getByLabelText('Title') as HTMLInputElement;
+		const save = editor.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+		expect(title.form).not.toBeNull();
+		expect(save.form).toBe(title.form);
+		expect(save.type).toBe('submit');
+		await fireEvent.input(title, { target: { value: 'Check schedule' } });
+		await fireEvent.click(save);
+		await vi.waitFor(() => expect(add).toHaveFocus());
+		expect(h.createTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: 'Check schedule' }));
+		const [created] = h.createTask.mock.calls[0];
+		expect(created).not.toHaveProperty('dueAt');
+		expect(created).not.toHaveProperty('startAt');
+		expect(created).not.toHaveProperty('reminderAt');
+	});
+
+	const scheduleFields = [
+		['Due date', 'dueAt', 'reminderAt', 'startAt'],
+		['Start date', 'startAt', 'dueAt', 'reminderAt'],
+		['Reminder', 'reminderAt', 'startAt', 'dueAt'],
+	] as const;
+
+	it.each(scheduleFields)('clears %s after adding it in the preceding save', async (label, field, unchanged, absent) => {
+		const exact = '2026-07-30T09:45:34.123456+08:00';
+		h.tasks.set([{ ...alpha, [unchanged]: exact }]);
+		const first = Promise.withResolvers<void>();
+		h.updateTask.mockReturnValueOnce(first.promise);
+		render(TasksApp);
+		const edit = await screen.findByRole('button', { name: 'Edit task — Prepare launch' });
+		edit.focus();
+		await fireEvent.click(edit);
+		const dialog = within(await screen.findByRole('dialog', { name: 'Edit task' }));
+		const input = dialog.getByLabelText(label);
+		const local = '2026-07-30T11:00';
+		await fireEvent.input(input, { target: { value: local } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		try {
+			await fireEvent.input(input, { target: { value: '' } });
+			await fireEvent.submit(input.closest('form')!);
+			expect(h.updateTask).toHaveBeenCalledExactlyOnceWith('11', expect.objectContaining({
+				[field]: new Date(local).toISOString(), [unchanged]: exact,
+			}));
+			expect(h.updateTask.mock.calls[0][1]).not.toHaveProperty(absent);
+		} finally {
+			first.resolve();
+		}
+		await dialog.findByRole('button', { name: 'Save' });
+		expect(input).toHaveValue('');
+		expect(h.tasks.value[0]).not.toHaveProperty(field);
+		input.focus();
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Keep editing' }));
+		await vi.waitFor(() => expect(input).toHaveFocus());
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(edit).toHaveFocus());
+		expect(h.updateTask).toHaveBeenCalledTimes(2);
+		expect(h.updateTask).toHaveBeenLastCalledWith('11', expect.objectContaining({ [field]: null, [unchanged]: exact }));
+		expect(h.updateTask.mock.calls[1][1]).not.toHaveProperty(absent);
+	});
+
+	it.each(scheduleFields)('re-entering %s after a confirmed clear uses the new minute even if refresh fails', async (label, field) => {
+		const exact = '2026-07-30T09:45:34.123456+08:00';
+		h.tasks.set([{ ...alpha, [field]: exact }]);
+		const first = Promise.withResolvers<void>();
+		h.updateTask.mockReturnValueOnce(first.promise);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		h.loadTasks.mockRejectedValueOnce(new Error('Board refresh failed'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit task — Prepare launch' }));
+		const dialog = within(screen.getByRole('dialog', { name: 'Edit task' }));
+		const input = dialog.getByLabelText(label) as HTMLInputElement;
+		const minute = input.value;
+		await fireEvent.input(input, { target: { value: '' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		try {
+			expect(h.updateTask).toHaveBeenCalledExactlyOnceWith('11', expect.objectContaining({ [field]: null }));
+			await fireEvent.input(input, { target: { value: minute } });
+		} finally {
+			first.resolve();
+		}
+		expect(await screen.findByText('Board refresh failed')).toBeVisible();
+		expect(input).toHaveValue(minute);
+		expect(h.tasks.value[0]).toMatchObject({ [field]: exact });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(h.updateTask).toHaveBeenCalledTimes(2);
+		expect(h.updateTask).toHaveBeenLastCalledWith('11', expect.objectContaining({ [field]: new Date(minute).toISOString() }));
+		expect(screen.queryByText('Board refresh failed')).toBeNull();
+	});
+
+	it.each(['discard', 'list withdrawal'])('keeps a late deadline out of a replacement editor after %s', async (reason) => {
+		const shared = reason === 'list withdrawal';
+		function showList() {
+			h.taskLists.set([{ id: 'team', name: 'Team Plan', role: 'owner', members: [] }]);
+			h.listTasks.set([alpha, beta]);
+			h.activeView.set({ kind: 'list', listId: 'team' });
+		}
+		if (shared) showList();
+		else h.tasks.set([alpha, beta]);
+		const first = Promise.withResolvers<void>();
+		const update = shared ? h.updateListTask : h.updateTask;
+		update.mockReturnValueOnce(first.promise);
+		render(TasksApp);
+		const opener = () => screen.getByRole('button', { name: 'Edit task — Prepare launch' });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit task — Prepare launch' }));
+		await fireEvent.input(screen.getByLabelText('Due date'), { target: { value: '2026-07-30T11:00' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		try {
+			expect(update).toHaveBeenCalledTimes(1);
+			if (shared) {
+				h.taskLists.set([]);
+				h.listTasks.set([]);
+				h.activeView.set({ kind: 'personal' });
+				await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+				showList();
+			} else {
+				await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+				await fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+			}
+			await vi.waitFor(() => expect(opener()).toBeDisabled());
+			await fireEvent.click(screen.getByRole('button', { name: 'Edit task — Review policy' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Check policy' } });
+		} finally {
+			first.resolve();
+		}
+		await vi.waitFor(() => expect(opener()).toBeEnabled());
+		await settled();
+		expect(h.refreshListTaskTarget).not.toHaveBeenCalled();
+		expect(screen.getByLabelText('Title')).toHaveValue('Check policy');
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(update).toHaveBeenCalledTimes(2);
+		const patch = update.mock.calls[1][shared ? 2 : 1];
+		expect(patch).toMatchObject({ title: 'Check policy' });
+		expect(patch).not.toHaveProperty('dueAt');
+	});
+
+	it('keeps the original deadline baseline when the update is rejected', async () => {
+		h.tasks.set([alpha]);
+		h.updateTask.mockRejectedValueOnce(new Error('Quota reached'));
+		render(TasksApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit task — Prepare launch' }));
+		const dialog = within(screen.getByRole('dialog', { name: 'Edit task' }));
+		const due = dialog.getByLabelText('Due date');
+		await fireEvent.input(due, { target: { value: '2026-07-30T11:00' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		const alert = await dialog.findByRole('alert');
+		await vi.waitFor(() => expect(alert).toHaveFocus());
+		expect(due).toHaveValue('2026-07-30T11:00');
+		await fireEvent.input(due, { target: { value: '' } });
+		await fireEvent.input(dialog.getByLabelText('Title'), { target: { value: 'Check schedule' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(h.updateTask).toHaveBeenCalledTimes(2);
+		expect(h.updateTask.mock.calls[1][1]).not.toHaveProperty('dueAt');
 	});
 
 	it('announces an assigned-status failure once through the alert banner, not a toast', async () => {

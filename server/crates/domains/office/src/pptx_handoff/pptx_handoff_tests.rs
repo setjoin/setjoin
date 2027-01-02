@@ -1,9 +1,6 @@
 use super::*;
+use crate::pptx_fixture::deck;
 use pptx::{ObjectId, ReadOnlyCode, SlideId};
-
-#[path = "../../tests/support/deck.rs"]
-mod fixture;
-use fixture::deck;
 
 fn launch(bytes: &[u8]) -> Launch {
     Launch(json!({
@@ -11,6 +8,7 @@ fn launch(bytes: &[u8]) -> Launch {
         "launchId": "8c964f02-0a04-42d6-9319-dd55eb053409",
         "sessionId":"512eb40a-e445-4816-a879-fc1aadbc251a",
         "fenceGeneration": 1, "canWrite": true, "contentType": CONTENT_TYPE,
+        "aclMode": "legacy", "aclEpoch": 0,
         "contentSha256":token_hash_bytes(bytes), "size": bytes.len()
     }))
 }
@@ -130,6 +128,8 @@ fn wrong_pin_or_substituted_document_cannot_save() {
         "spaceId",
         "fileNodeId",
         "fenceGeneration",
+        "aclMode",
+        "aclEpoch",
         "launchId",
         "sessionId",
         "contentType",
@@ -144,6 +144,14 @@ fn wrong_pin_or_substituted_document_cannot_save() {
             "{field}"
         );
     }
+    let mut bad = launch(&bytes);
+    bad.0["aclMode"] = json!("unknown");
+    assert!(matches!(open(&bad, 7, &bytes), Err(Error::InvalidPin)));
+    bad.0["aclMode"] = json!("acl");
+    bad.0["aclEpoch"] = json!(-1);
+    assert!(matches!(open(&bad, 7, &bytes), Err(Error::InvalidPin)));
+    bad.0["aclEpoch"] = json!(0);
+    assert!(matches!(open(&bad, 7, &bytes), Ok(Opened::Editable(_))));
     let mut e = editor(&p, &bytes);
     let other = e.document().to_bytes().unwrap();
     *e.document() = pptx::open(other).into_editable().unwrap();
@@ -213,8 +221,24 @@ fn actor_scoped_retry_and_receipt_validation() {
     );
     let mut result = json!({"versionId":8,"conflict":false,"branchId":null,"replayed":false,"responseClass":"accepted"});
     let first = save.receipt(result.clone()).unwrap();
+    for id in [6, 7] {
+        let mut stale = result.clone();
+        stale["versionId"] = json!(id);
+        assert!(save.receipt(stale.clone()).is_err());
+        stale["replayed"] = json!(true);
+        assert!(save.receipt(stale).is_err());
+    }
     assert_eq!(first.author_user_id, actor);
     assert_eq!(first.content_sha256, token_hash_bytes(save.bytes()));
+    let mut inconsistent = result.clone();
+    inconsistent["branchId"] = json!(10);
+    assert!(save.receipt(inconsistent.clone()).is_err());
+    inconsistent["replayed"] = json!(true);
+    inconsistent
+        .as_object_mut()
+        .unwrap()
+        .remove("responseClass");
+    assert!(save.receipt(inconsistent).is_err());
     result["conflict"] = json!(true);
     assert!(save.receipt(result.clone()).is_err());
     result["branchId"] = json!(10);
@@ -222,6 +246,11 @@ fn actor_scoped_retry_and_receipt_validation() {
     result["responseClass"] = json!("branched");
     assert_eq!(save.receipt(result.clone()).unwrap().branch_id, Some(10));
     result["replayed"] = json!(true);
+    assert!(save.receipt(result.clone()).unwrap().replayed);
+    result["responseClass"] = json!("accepted");
+    assert!(save.receipt(result.clone()).is_err());
+    result["responseClass"] = Value::Null;
+    assert!(save.receipt(result.clone()).is_err());
     result.as_object_mut().unwrap().remove("responseClass");
     assert!(save.receipt(result.clone()).unwrap().replayed);
     result.as_object_mut().unwrap().remove("branchId");

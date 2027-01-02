@@ -22,6 +22,25 @@ describe('offline api', () => {
 		expect(est.buckets[0].bodyBytes).toBe(1234);
 	});
 
+	it('rejects a partial size estimate and a null quota', async () => {
+		vi.mocked(fetch)
+			.mockResolvedValueOnce(Response.json({ buckets: [] }, { status: 206 }))
+			.mockResolvedValueOnce(Response.json(null));
+		await expect(getOfflineSizeEstimate()).rejects.toThrow('Failed to load offline size estimate');
+		await expect(getMailboxQuota()).rejects.toThrow('Failed to load mailbox quota');
+	});
+
+	it('refuses an invalid window before reading or writing preferences', async () => {
+		await expect(saveOfflineWindow('bad_value' as never, () => true)).rejects.toThrow('Invalid offline window');
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it.each([202, 206])('does not replace preferences using an HTTP %i snapshot', async status => {
+		vi.mocked(fetch).mockResolvedValueOnce(Response.json({ offlineWindow: '30d' }, { status }));
+		await expect(saveOfflineWindow('90d', () => true)).rejects.toThrow('Failed to load view preferences');
+		expect(fetch).toHaveBeenCalledOnce();
+	});
+
 	it('reads the offline window from view prefs, defaulting to 30d', async () => {
 		mockFetchOnce({ defaultView: 'conversation' }); // no offlineWindow
 		expect(await getOfflineWindow()).toBe('30d');

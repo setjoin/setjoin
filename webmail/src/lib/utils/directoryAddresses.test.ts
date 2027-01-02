@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { normalizeAddresses, addressKindKey } from './directoryAddresses';
+import { normalizeAddresses, addressKindKey, personalContactChannels } from './directoryAddresses';
 import type { DirectoryAddress } from '$lib/types/jmap';
 
 const set = (...as: DirectoryAddress[]) => as;
@@ -37,6 +37,15 @@ describe('normalizeAddresses (ARCH-004 directory/GAL address set)', () => {
 		expect(r.hasMultiple).toBe(false);
 	});
 
+	it('retains an explicit primary that follows a duplicate alias', () => {
+		const other = { email: 'other@example.com', type: 'alias', isPrimary: false } as const;
+		expect(normalizeAddresses(set(
+			other,
+			{ email: 'person@example.com', type: 'alias', isPrimary: false },
+			{ email: ' Person@Example.com ', type: 'primary', isPrimary: true }
+		))).toEqual({ primary: 'Person@Example.com', secondary: [other], hasMultiple: true });
+	});
+
 	it('uses the first entry as primary when none is flagged', () => {
 		const r = normalizeAddresses(
 			set(
@@ -64,6 +73,50 @@ describe('normalizeAddresses (ARCH-004 directory/GAL address set)', () => {
 		);
 		expect(r.primary).toBe('real@example.com');
 		expect(r.hasMultiple).toBe(false);
+	});
+});
+
+describe('directory to personal contact conversion', () => {
+	it('does not promote an earlier mailbox-primary alias to the personal primary', () => {
+		const addresses = set(
+			{ email: 'alias@example.com', type: 'alias', isPrimary: true },
+			{ email: 'person@example.com', type: 'primary', isPrimary: true }
+		);
+		expect(personalContactChannels({ id: '33', addresses }).emails).toEqual([
+			{ type: 'work', address: 'person@example.com', is_primary: true },
+			{ type: 'work', address: 'alias@example.com', is_primary: false }
+		]);
+	});
+
+	it('preserves directory metadata while giving only the user primary address the personal primary flag', () => {
+		const addresses = set(
+			{ email: 'person@example.com', type: 'primary', isPrimary: true },
+			{ email: 'alias@example.com', type: 'alias', isPrimary: true },
+			{ email: 'person@corp.local', type: 'upn', isPrimary: false }
+		);
+		const before = structuredClone(addresses);
+		expect(personalContactChannels({
+			id: '33', addresses, email: 'person@example.com', phone: ' 555 ',
+			emails: [{ type: 'work', address: 'Alias@Example.com' }, { type: 'home', address: 'alt@example.com' }],
+			phones: [{ type: 'mobile', number: ' 555 ' }, { type: 'home', number: '666' }]
+		})).toEqual({
+			emails: [
+				{ type: 'work', address: 'person@example.com', is_primary: true },
+				{ type: 'work', address: 'alias@example.com', is_primary: false },
+				{ type: 'work', address: 'person@corp.local', is_primary: false },
+				{ type: 'home', address: 'alt@example.com', is_primary: false }
+			],
+			phones: [{ type: 'mobile', number: '555' }, { type: 'home', number: '666' }]
+		});
+		expect(addresses).toEqual(before);
+	});
+
+	it('imports singular legacy fields and ignores empty channels', () => {
+		expect(personalContactChannels({ id: '1', email: ' old@example.com ', phone: ' 123 ' })).toEqual({
+			emails: [{ type: 'work', address: 'old@example.com', is_primary: true }],
+			phones: [{ type: 'work', number: '123' }]
+		});
+		expect(personalContactChannels({ id: '1', email: ' ', phone: null })).toEqual({ emails: [], phones: [] });
 	});
 });
 

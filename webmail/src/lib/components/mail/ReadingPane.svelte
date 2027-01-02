@@ -1,8 +1,10 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { captureMailLogin } from '$lib/offline/personalSession';
 	import { composeStore } from '$lib/stores/compose';
+	import { ignoreComposeShortcut } from '$lib/stores/composeStore.svelte';
 	import { beginSend, sendBlocked, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import {
 		IconButton,
@@ -21,7 +23,7 @@
 	import SnoozePicker from '$lib/components/SnoozePicker.svelte';
 	import FollowUpPicker, { type FollowUpSelection } from '$lib/components/FollowUpPicker.svelte';
 	import QuickStepsBar from '$lib/components/QuickStepsBar.svelte';
-	import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
+	import { isSystemLocation, userTags } from '$lib/stores/tagHelpers';
 	import { resolveReceiptAction, type ReceiptPolicy } from '$lib/mail/readReceipt';
 	import { isCiphertext, readMail } from '$lib/mail/protectedMail';
 	import { printMessage } from '$lib/mail/printMessage';
@@ -52,7 +54,7 @@
 		onReplyAll?: () => void;
 		onForward: () => void;
 		/** Resend after NDR/bounce — a fresh compose (DeliveryPanel shows it only when bounced>0). */
-		onResend?: () => void;
+		onResend?: () => boolean;
 		onToggleRead?: (read: boolean) => void;
 		onFollowUp?: (sel: FollowUpSelection) => void;
 		onCreateTask?: () => void;
@@ -64,7 +66,8 @@
 		onAddTag: (tagId: string) => void;
 		onCreateTag: (name: string) => void;
 		onSendReply?: (text: string) => Promise<ReplyOutcome>;
-		onScheduleReply: (text: string) => void;
+		/** Only the ID of a new, matching composer confirms the transfer. */
+		onScheduleReply: (text: string) => number | null | Promise<number | null>;
 		onNotSpam?: () => void;
 		onVoteResponse?: (option: string) => void;
 		onRecall?: () => void;
@@ -151,6 +154,15 @@
 	let showSenderControl = $state(false);
 	let showMailWork = $state(false);
 
+	// The rail loads its generation and private comments only for its opening thread.
+	let previousWorkOwner: string | null = null;
+	$effect.pre(() => {
+		const owner = mailWorkEnabled ? JSON.stringify([accountId, email.id, email.threadId]) : null;
+		if (owner === previousWorkOwner) return;
+		previousWorkOwner = owner;
+		showMailWork = false;
+	});
+
 	// The conversation to stack — the full thread when supplied, else the single
 	// context message (so a one-message thread renders exactly one card).
 	const cards = $derived(emails && emails.length ? emails : [email]);
@@ -164,21 +176,22 @@
 	// Expanded cards. Seed to the newest message; reset whenever the newest changes
 	// (thread switch, or the thread finishing its cross-folder fetch). Uses the same
 	// track-last-id pattern as the read-receipt $effect below.
-	let expandedIds = $state<Set<string>>(new Set());
-	let lastNewestId: string | null = null;
+	let expandedIds = $state.raw(new SvelteSet<string>());
+	let lastNewestKey: string | null = null;
 	$effect(() => {
 		const newest = cards[cards.length - 1];
 		const newestId = newest?.id ?? null;
-		if (newestId === lastNewestId) return;
-		lastNewestId = newestId;
-		expandedIds = new Set(newestId ? [newestId] : []);
+		const key = JSON.stringify([accountId, newestId]);
+		if (key === lastNewestKey) return;
+		lastNewestKey = key;
+		expandedIds = new SvelteSet(newestId ? [newestId] : []);
 		// Read-on-expand (WAVE-5 #6): opening a thread marks ONLY the auto-expanded
 		// message $seen; collapsed older messages stay unread until expanded.
 		if (newest && !newest.keywords?.['$seen']) onMarkSeen?.(newest);
 	});
 
 	function toggleCard(id: string) {
-		const next = new Set(expandedIds);
+		const next = new SvelteSet(expandedIds);
 		if (next.has(id)) next.delete(id);
 		else {
 			next.add(id);
@@ -198,12 +211,16 @@
 	let assistMode = $state<AssistMode>('summary');
 	let assistResult = $state('');
 	let assistLoading = $state(false);
+	let assistRequest = 0;
 	let assistError = $state<'' | 'failed' | 'too_long'>('');
 
 	// Mirrors shared/assist MaxRequestBytes (512 KiB — the server 422s above it).
 	// Pre-checking client-side turns the inevitable rejection into the specific
 	// size-cap copy instead of a generic failure; the server stays the gate.
 	const ASSIST_MAX_BYTES = 512 * 1024;
+	function exceedsAssistLimit(prompt: string) {
+		return prompt.length > ASSIST_MAX_BYTES || new TextEncoder().encode(prompt).byteLength > ASSIST_MAX_BYTES;
+	}
 
 	const assistMenuItems = $derived<MenuItem[]>([
 		{ id: 'summarize', label: t('mail.summarize') },
@@ -219,23 +236,24 @@
 
 	async function runAssist(mode: AssistMode) {
 		if (!featureAssist || assistLoading) return;
+		const request = ++assistRequest;
 		const login = captureMailLogin();
 		const key = replyKey;
-		const current = () => login() && !closed && key === replyKey;
+		const current = () => login() && !closed && key === replyKey && request === assistRequest;
 		assistMode = mode;
 		assistLoading = true;
 		assistError = '';
 		assistResult = '';
 		const text = email.bodyText || email.preview || '';
-		if (text.length > ASSIST_MAX_BYTES) {
-			assistError = 'too_long';
-			assistLoading = false;
-			return;
-		}
 		const prompt =
 			mode === 'summary'
 				? `Summarize this email in 3-5 concise bullet points, plain text only:\n\n${text}`
 				: `Translate this email into ${LOCALE_LANGUAGE[$locale] ?? 'English'}. Output only the translation, plain text only:\n\n${text}`;
+		if (exceedsAssistLimit(prompt)) {
+			assistError = 'too_long';
+			assistLoading = false;
+			return;
+		}
 		try {
 			// SECURITY: the result is rendered as PLAIN TEXT ({assistResult} binding,
 			// never {@html}). LLM output is attacker-influenceable (the email body
@@ -252,6 +270,8 @@
 	// "Show original" (translation) and the X (both modes) drop the panel — the
 	// original body is always rendered below, untouched.
 	function dismissAssist() {
+		assistRequest++;
+		assistLoading = false;
 		assistResult = '';
 		assistError = '';
 	}
@@ -292,6 +312,7 @@
 	let tagSearch = $state('');
 	let newTagName = $state('');
 	let replyText = $state('');
+	const replyOwner = $derived(JSON.stringify([accountId, email.id]));
 	let replyKey = $derived(JSON.stringify(['reply', accountId, email.id, encrypted]));
 	let replyBusy = $derived(sendBlocked(replyKey));
 	let replyRevision = 0;
@@ -303,46 +324,66 @@
 	// re-opening doesn't re-call the model; loaded lazily on first reply focus to
 	// bound provider cost. Silent-degrade — never an error UI (nice-to-have).
 	let replySuggestions = $state<string[]>([]);
-	const suggestionCache = new Map<string, string[]>();
+	const suggestionCache = new SvelteMap<string, string[]>();
+	let pendingSuggestionRevision: number | undefined;
 
 	async function loadReplySuggestions() {
-		if (!featureAssist || isSent || replyText.trim()) return;
+		if (composeDisabled || isSent || replyText.trim() || pendingSuggestionRevision === replyRevision) return;
 		const login = captureMailLogin();
 		const key = replyKey;
-		const current = () => login() && !closed && key === replyKey;
+		const revision = replyRevision;
+		const current = () => login() && !closed && !composeDisabled && !isSent &&
+			key === replyKey && revision === replyRevision;
 		const cached = suggestionCache.get(key);
 		if (cached) {
 			replySuggestions = cached;
 			return;
 		}
 		const text = email.bodyText || email.preview || '';
-		if (!text || text.length > ASSIST_MAX_BYTES) return;
+		if (!text) return;
 		const prompt =
 			`Suggest exactly 3 short (max 6 words each) reply options to this email. ` +
 			`One per line, no numbering, no quotes, plain text only:\n\n${text}`;
+		if (exceedsAssistLimit(prompt)) return;
+		pendingSuggestionRevision = revision;
 		try {
 			// SECURITY: chips render as PLAIN TEXT (button label binding, never
 			// {@html}); clicking only fills the reply box for review (never auto-sends).
 			const raw = await assistComplete([{ role: 'user', content: prompt }], $locale);
 			if (!current()) return;
-			const parsed = raw
+			const lines = raw
 				.split('\n')
-				.map((l) => l.replace(/^[\s\-*\d.)"']+/, '').replace(/["']+$/, '').trim())
-				.filter(Boolean)
-				.slice(0, 3);
+				.map((l) => l.trim().replace(/^(?:[-*]|\d+[.)])\s+/, '').replace(/^(["'])(.*)\1$/, '$2').trim())
+				.filter(Boolean);
+			const parsed = [...new SvelteSet(lines)].slice(0, 3);
 			suggestionCache.set(key, parsed);
 			replySuggestions = parsed;
 		} catch {
 			if (current()) replySuggestions = [];
+		} finally {
+			if (pendingSuggestionRevision === revision) pendingSuggestionRevision = undefined;
 		}
 	}
 
-	// Message IDs can repeat in another mailbox.
+	// Authored text belongs to the message and mailbox. A newly learned
+	// protection restriction disables the controls without losing that text.
+	let previousReplyOwner: string | undefined;
 	$effect(() => {
-		void replyKey;
-		assistLoading = false;
-		dismissAssist();
+		if (previousReplyOwner === replyOwner) return;
+		previousReplyOwner = replyOwner;
+		showSenderControl = false;
+		closeSnoozePicker();
+		closeFollowUpPicker();
+		closeTagPicker();
+		replyRevision++;
 		replyText = '';
+	});
+
+	let previousReplyKey: string | undefined;
+	$effect(() => {
+		if (previousReplyKey === replyKey) return;
+		previousReplyKey = replyKey;
+		dismissAssist();
 		replySuggestions = [];
 	});
 
@@ -350,24 +391,23 @@
 	// resolveReceiptAction decides: 'never' → nothing; 'always' → auto-send consent;
 	// 'ask' → show the consent banner. We track the email we last acted on so opening,
 	// switching, and reopening behave correctly and we never double-fire.
-	let receiptPromptEmailId = $state<string | null>(null);
-	let lastReceiptEmailId: string | null = null;
+	const receiptAction = $derived(resolveReceiptAction(readReceiptPolicy, email.readReceiptRequested === true));
+	let handledReceiptOwner = $state<string | null>(null);
+	const receiptPrompt = $derived(handledReceiptOwner !== replyOwner && !receiptAction.send && receiptAction.prompt);
 
 	$effect(() => {
-		const id = email.id;
-		if (id === lastReceiptEmailId) return;
-		lastReceiptEmailId = id;
-		receiptPromptEmailId = null;
-		const action = resolveReceiptAction(readReceiptPolicy, email.readReceiptRequested === true);
-		if (action.send) {
-			onReadReceipt?.(action.consent === true);
-		} else if (action.prompt) {
-			receiptPromptEmailId = id;
+		if (handledReceiptOwner === replyOwner) return;
+		if (receiptAction.send && onReadReceipt) {
+			handledReceiptOwner = replyOwner;
+			onReadReceipt(receiptAction.consent === true);
+		} else {
+			handledReceiptOwner = null;
 		}
 	});
 
 	function answerReceipt(consent: boolean) {
-		receiptPromptEmailId = null;
+		if (!receiptPrompt) return;
+		handledReceiptOwner = replyOwner;
 		onReadReceipt?.(consent);
 	}
 
@@ -382,30 +422,23 @@
 
 	/** Due-date chip near the subject when the follow-up flag carries a due instant. */
 	const followUpDueLabel = $derived(
-		email.flagDueAt ? new Date(email.flagDueAt).toLocaleString() : '',
+		email.flagDueAt ? new SvelteDate(email.flagDueAt).toLocaleString() : '',
 	);
 
 	const isSpam = $derived(currentRole === 'spam' || currentRole === 'junk');
 	const isTrash = $derived(
 		currentRole === 'trash' ||
-			mailboxes.some((mailbox) => mailbox.role === 'trash' && email.mailboxIds?.[mailbox.id] === true),
+			mailboxes.some((mailbox) => mailbox.role === 'trash' && isSystemLocation(mailbox) && email.mailboxIds?.[mailbox.id] === true),
 	);
 	const isSent = $derived(currentRole === 'sent');
 
 	const replyPlaceholder = $derived(`Reply to ${senderName}...`);
 
 
-	/** Resolve mailboxIds to user-tag mailboxes for chip rendering (exclude location roles). */
+	/** Keep the chips and picker on the same user-label set as the sidebar. */
+	const userTagMailboxes = $derived(userTags(mailboxes));
 	const tagMailboxes = $derived(
-		Object.keys(email.mailboxIds ?? {})
-			.map((id) => mailboxes.find((m) => m.id === id))
-			.filter((m): m is Mailbox => !!m)
-			.filter((m) => !m.role || !(LOCATION_ROLES as ReadonlyArray<string>).includes(m.role)),
-	);
-
-	/** Filter user-tag mailboxes for the tag picker (exclude system roles). */
-	const userTagMailboxes = $derived(
-		mailboxes.filter((m) => !m.role || !(LOCATION_ROLES as ReadonlyArray<string>).includes(m.role)),
+		userTagMailboxes.filter((m) => email.mailboxIds?.[m.id] === true),
 	);
 
 	const filteredPickerTags = $derived(
@@ -487,7 +520,7 @@
 	// Textarea owns ordinary Enter. The shortcut and the button use one lock.
 	function replyShortcut(node: HTMLElement) {
 		const keydown = (event: KeyboardEvent) => {
-			if (!(event.target instanceof HTMLTextAreaElement) || event.isComposing || event.repeat ||
+			if (!(event.target instanceof HTMLTextAreaElement) || ignoreComposeShortcut(event) || event.repeat ||
 				event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return;
 			event.preventDefault();
 			void handleSendReply();
@@ -496,18 +529,32 @@
 		return { destroy: () => node.removeEventListener('keydown', keydown) };
 	}
 
-	function handleScheduleReply() {
-		if (composeDisabled || replyBusy) return;
-		const text = replyText.trim();
+	async function handleScheduleReply() {
+		if (composeDisabled || closed) return;
+		const key = replyKey;
+		const finish = beginSend(key, [], 'saving');
+		if (!finish) return;
+		const text = replyText;
+		const revision = replyRevision;
+		const login = captureMailLogin();
+		const current = () => login() && !closed && !composeDisabled && key === replyKey && revision === replyRevision;
 		const existingIds = $composeStore.sessions.map((session) => session.id);
-		onScheduleReply(text);
-		// The callback returns void. Only a newly opened composer confirms the handoff.
-		const opened = $composeStore.sessions.some(({ id, opts }) =>
-			!existingIds.includes(id) && opts.replyTo === email.id && opts.body === text
-		);
-		if (!opened) return;
-		replySuggestions = [];
-		replyText = '';
+		try {
+			const opened = await onScheduleReply(text);
+			if (!current() || opened === null || existingIds.includes(opened) || replyText !== text) return;
+			const editor = $composeStore.sessions.find(({ id }) => id === opened);
+			if (!editor || editor.minimized) return;
+			const { opts } = editor;
+			if (!opts.expanded || opts.replyTo !== email.id || opts.body !== text ||
+				(opts.accountId !== undefined && opts.accountId !== accountId)) return;
+			replySuggestions = [];
+			replyText = '';
+		} catch {
+			if (current()) showToast(t('compose.replyContextUnavailable'));
+		} finally {
+			// Handoff uses the same duplicate-gesture lock as Send but never submits.
+			finish('skipped');
+		}
 	}
 </script>
 
@@ -633,7 +680,7 @@
 		     to the viewport height, leaving below-fold content un-watermarked. -->
 		<div class="sj-reading-body__inner">
 		<!-- Read-receipt consent prompt (Track A privacy, policy 'ask') -->
-		{#if receiptPromptEmailId === email.id}
+		{#if receiptPrompt}
 			<div class="sj-receipt-prompt" role="region" aria-label={t('privacy.send_receipt_prompt')}>
 				<span class="sj-receipt-prompt__text">{t('privacy.send_receipt_prompt')}</span>
 				<div class="sj-receipt-prompt__actions">
@@ -734,7 +781,7 @@
 						label="New tag name"
 						placeholder="Create new tag..."
 						bind:value={newTagName}
-						onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') handleCreateTag(); }}
+						onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' && !ignoreComposeShortcut(e)) void handleCreateTag(); }}
 					/>
 				</div>
 			</div>
@@ -745,7 +792,7 @@
 		     Reply/Forward act on the pane's context message (per-message reply is
 		     out of scope); delivery inspection is per-card. -->
 		<div class="sj-reading-pane__cards">
-			{#each cards as m (m.id)}
+			{#each cards as m (JSON.stringify([accountId, m.id]))}
 				<MessageCard
 					email={withKnownSensitivity(m, email)}
 					expanded={expandedIds.has(m.id)}
@@ -755,8 +802,8 @@
 					onReplyAll={onReplyAll}
 					onForward={onForward}
 					contextForwardBlocked={encrypted || blocks(policy, 'forward')}
-					onResend={!encrypted && policy.kind === 'advisory' ? onResend : undefined}
-					onVoteResponse={onVoteResponse}
+					onResend={m.id === email.id && !composeDisabled && policy.kind === 'advisory' ? onResend : undefined}
+					onVoteResponse={m.id === email.id && !composeDisabled ? onVoteResponse : undefined}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
 				/>
@@ -765,7 +812,7 @@
 
 		<!-- Quick Steps (A2) -->
 		<!-- A macro can forward mail and its server-side definition can change. -->
-		{#if !encrypted && quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
+		{#if !composeDisabled && quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
 			<div class="sj-reading-body__quicksteps">
 				<QuickStepsBar
 					quickSteps={quickSteps}
@@ -781,7 +828,7 @@
 		     buttons, gated the same way). -->
 		{#if onSendReply}
 		<div class="sj-reading-body__reply" use:replyShortcut>
-			{#if replySuggestions.length}
+			{#if !composeDisabled && !isSent && !replyText.trim() && replySuggestions.length}
 				<div class="sj-reading-body__reply-chips">
 					{#each replySuggestions as suggestion (suggestion)}
 						<button
@@ -805,14 +852,6 @@
 			/>
 			<div class="sj-reading-body__reply-footer">
 				<div class="sj-reading-body__reply-actions-left">
-					<IconButton
-						label={composeDisabled ? composeDisabledReason : 'Attach'}
-						size="sm"
-						disabled={composeDisabled}
-						onclick={() => { /* coordinator handles attach */ }}
-					>
-						<Icon name="Paperclip" size={14} strokeWidth={1.75} />
-					</IconButton>
 					<IconButton
 						label={composeDisabled ? composeDisabledReason : 'Schedule send'}
 						size="sm"

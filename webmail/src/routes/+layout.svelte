@@ -3,6 +3,7 @@
 <script lang="ts">
   import '../app.css';
   import { beforeNavigate, goto } from '$app/navigation';
+  import { blockDialogShortcuts } from '$lib/actions/blockDialogShortcuts';
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import {
     buildLoginHrefWithReturnTo,
@@ -19,7 +20,6 @@
   import { riskRemediation } from '$lib/stores/riskRemediation';
   import { typedFetch } from '$lib/http';
   import TermsAcceptance from '$lib/components/TermsAcceptance.svelte';
-  import RiskRemediation from '$lib/components/RiskRemediation.svelte';
   import { effectiveCaps, firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
   import { approvalsCount } from '$lib/stores/approvals.svelte';
   import { agentPendingStore } from '$lib/stores/agentPending.svelte';
@@ -37,18 +37,14 @@
   import { t, locale } from '$lib/i18n';
   import { homeLabelFor, pageTitle } from '$lib/nav/pageTitle';
   import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
-  import { Toast, Button, Spinner } from '$lib/components/ui';
+  import { Toast, Button, Dialog, Spinner } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
-  import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';
-  import CommandPalette from '$lib/components/CommandPalette.svelte';
-  import KeyboardShortcutsDialog from '$lib/components/KeyboardShortcutsDialog.svelte';
-  import WelcomeTour from '$lib/components/WelcomeTour.svelte';
+  import { loadRemindersWindow, loadRiskRemediation, loadShellOverlays } from '$lib/components/deferredViews';
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
-  import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
   import RouteBoundaryTitle from '$lib/components/RouteBoundaryTitle.svelte';
-  import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/tour.svelte';
+  import { consumeRequest, requestTour, shouldAutoRequestTour, tourRequest } from '$lib/onboarding/request.svelte';
   import {
     TOUR_HOST_CONTEXT,
     type InboxReadiness,
@@ -78,12 +74,15 @@
   let { children } = $props();
 
   // Shell state
-  let drawerOpen = $state(false);
+  let quickCommandsOpen = $state(false);
   let tourRequestedFor = $state<string | null>(null);
   let inboxReadiness = $state<InboxReadiness>('inactive');
   setContext<TourHostContext>(TOUR_HOST_CONTEXT, {
     setInboxReadiness(readiness) {
       inboxReadiness = readiness;
+    },
+    setQuickCommandsOpen(open) {
+      quickCommandsOpen = open;
     },
   });
   setContext(TOAST_HOST_CONTEXT, true);
@@ -100,8 +99,11 @@
     }
     prevComposeCount = n;
   });
-  let showCommandPalette = $state(false);
-  let showShortcutsDialog = $state(false);
+  // One request owns the loading dialog and its eventual replacement.
+  let overlay = $state<'drawer' | 'palette' | 'shortcuts' | null>(null);
+  let overlayAttempt = $state(0);
+  let remindersAttempt = $state(0);
+  let riskAttempt = $state(0);
   let loggingOut = $state(false);
   // Keep the live region mounted when the authenticated shell disappears.
   let hadSession = $state(false);
@@ -152,14 +154,25 @@
 		!page.url.pathname.startsWith('/meet') &&
 		!page.url.pathname.startsWith('/drive')
 	);
-  let tourHostBlocked = $derived(
-    drawerOpen ||
-    showCommandPalette ||
-    showShortcutsDialog ||
-    composeSurfaceOpen ||
-    (touPendingList !== null && touPendingList.length > 0) ||
-    $riskRemediation.pending
+  const overlayBlocked = $derived(quickCommandsOpen || !!touPendingList?.length || $riskRemediation.pending);
+  const tourHostBlocked = $derived(overlayBlocked || overlay !== null || composeSurfaceOpen);
+  // Only explicit replay needs a loading/error dialog. The loaded tour
+  // waits for the Inbox anchors without blocking its own resolution.
+  const replayPending = $derived(
+    !guestSession && tourRequest.pending && tourRequest.force && page.url.pathname.startsWith('/inbox')
   );
+  const overlayRequested = $derived(!overlayBlocked && (overlay !== null || (replayPending && !composeSurfaceOpen)));
+
+  function dismissOverlays() {
+    overlay = null;
+    if (replayPending) consumeRequest();
+  }
+
+  // Retire an interrupted modal before a late chunk can install a new
+  // focus trap above a mandatory dialog or the quick command editor.
+  $effect.pre(() => {
+    if (overlayBlocked) overlay = null;
+  });
 
   $effect(() => {
 		swGenerationCoordinator?.setSafeToActivate(swActivationSafe);
@@ -317,10 +330,8 @@
     return `${page.url.pathname}${search}${hash}`;
   }
 
-  // Public booking is a standalone unauthenticated app. Start the one auth
-  // bootstrap only when this persistent layout first enters a protected route.
   $effect(() => {
-    if (!publicRoute) ensureInitialAuthProbe();
+    if (!publicRoute || page.url.pathname.startsWith('/meet/join/')) ensureInitialAuthProbe();
   });
 
   // Product marks describe useful states for the real-gateway performance
@@ -454,7 +465,7 @@
         clearPendingLoginReturnTo();
         goto(returnTo, { replaceState: true });
       } else if (continueRaw !== null || returnToRaw !== null || returnInvalid || guestSession) {
-        // An explicit (even unsafe) route target, returnInvalid=1, or a guest
+        // An explicit (even rejected) route target, returnInvalid=1, or a guest
         // session outranks any task remembered for a previous SSO round-trip.
         clearPendingLoginReturnTo();
         if (returnInvalid || (returnToRaw !== null && !returnTo)) {
@@ -609,23 +620,22 @@
 
     // Cmd+K / Ctrl+K & ? keyboard shortcuts
     function onKeydown(e: KeyboardEvent) {
-      if (!$authenticated) return;
+      if (!showAuthenticatedShell || overlayBlocked || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        if (showCommandPalette || !isTypingTarget(e.target as HTMLElement | null)) {
+        if (overlay === 'palette' || !isTypingTarget(e.target as HTMLElement | null)) {
           e.preventDefault();
-          showCommandPalette = !showCommandPalette;
+          overlay = overlay === 'palette' ? null : 'palette';
         }
         return;
       }
       if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (
-          !showCommandPalette &&
-          !drawerOpen &&
+          (overlay === null || overlay === 'shortcuts') &&
           !isTypingTarget(e.target as HTMLElement | null) &&
           !isTypingTarget(document.activeElement as HTMLElement | null)
         ) {
           e.preventDefault();
-          showShortcutsDialog = !showShortcutsDialog;
+          overlay = overlay === 'shortcuts' ? null : 'shortcuts';
         }
       }
     }
@@ -771,6 +781,18 @@
     !isOwnedPublicMainRoute
   );
 
+  // Retain intent across member navigation, never across shell lifetimes.
+  const shellOwner = $derived(showAuthenticatedShell && $user ? authIdentity($user) : null);
+  $effect.pre(() => {
+    void shellOwner;
+    void guestSession;
+    return () => {
+      overlay = null;
+      tourRequestedFor = null;
+      consumeRequest();
+    };
+  });
+
   // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
   // authenticated non-guest, non-impersonating shell; purge immediately on
   // guest session, owner mismatch, expired TTL, or malformed JSON.
@@ -885,30 +907,13 @@
       onSignOut={doLogout}
     />
 
-    <GlobalDrawer
-      open={drawerOpen}
-      enabledApps={shellEnabledApps}
-      appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
-      activeApp={activeApp}
-      adminConsoles={adminConsoleIds}
-      theme={theme}
-      userName={$user?.email ?? ''}
-      userEmail={$user?.email ?? ''}
-      settingsBadge={!guestSession && $effectiveCaps.agentAccess ? agentPendingStore.pendingCount : 0}
-      guest={guestSession}
-      onNavigate={(path) => goto(path)}
-      onToggleTheme={toggleTheme}
-      onSignOut={doLogout}
-      onClose={() => (drawerOpen = false)}
-    />
-
     <div class="sj-shell-content">
       <!-- Per-app topbar; each route may provide its own via context/slot in M3+ -->
       <AppTopbar
         title={appTitle()}
         showBurger={true}
-        onBurger={() => (drawerOpen = true)}
-        onCommandPalette={() => (showCommandPalette = true)}
+        onBurger={() => { if (!overlayBlocked) overlay = 'drawer'; }}
+        onCommandPalette={() => { if (!overlayBlocked) overlay = 'palette'; }}
       />
 
       {#if recoverableDraftsSnapshot && !retiringMail && !guestSession && !$impersonating}
@@ -997,21 +1002,65 @@
     </div>
   </div>
 
-  <CommandPalette
-    open={showCommandPalette}
-    guest={guestSession}
-    enabledApps={shellEnabledApps}
-    adminConsoles={adminConsoleIds}
-    onclose={() => (showCommandPalette = false)}
-    onShowShortcuts={() => (showShortcutsDialog = true)}
-  />
-
-  <KeyboardShortcutsDialog
-    open={showShortcutsDialog}
-    guest={guestSession}
-    enabledApps={shellEnabledApps}
-    onclose={() => (showShortcutsDialog = false)}
-  />
+  <!-- Start loading with the authenticated shell. Its rail, topbar and route
+       paint independently. Keep first-use focus and Escape in the shared trap. -->
+  {#key overlayAttempt}
+    {#await loadShellOverlays()}
+      <Dialog open={overlayRequested} title={t('common.loading')} onClose={dismissOverlays}>
+        <div use:blockDialogShortcuts={true}>
+          <Spinner size={20} label={t('common.loading')} />
+        </div>
+      </Dialog>
+    {:then Overlays}
+      <Overlays.GlobalDrawer
+        open={overlay === 'drawer'}
+        enabledApps={shellEnabledApps}
+        appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
+        activeApp={activeApp}
+        adminConsoles={adminConsoleIds}
+        theme={theme}
+        userName={$user?.email ?? ''}
+        userEmail={$user?.email ?? ''}
+        settingsBadge={!guestSession && $effectiveCaps.agentAccess ? agentPendingStore.pendingCount : 0}
+        guest={guestSession}
+        onNavigate={(path) => goto(path)}
+        onToggleTheme={toggleTheme}
+        onSignOut={doLogout}
+        onClose={() => (overlay = null)}
+      />
+      <Overlays.CommandPalette
+        open={overlay === 'palette'}
+        guest={guestSession}
+        enabledApps={shellEnabledApps}
+        adminConsoles={adminConsoleIds}
+        onclose={() => { if (overlay === 'palette') overlay = null; }}
+        onShowShortcuts={() => (overlay = 'shortcuts')}
+      />
+      <Overlays.KeyboardShortcutsDialog
+        open={overlay === 'shortcuts'}
+        guest={guestSession}
+        enabledApps={shellEnabledApps}
+        onclose={() => (overlay = null)}
+      />
+      {#if !guestSession}
+        {#key shellOwner}
+          <Overlays.WelcomeTour
+            userEmail={$user?.email ?? ''}
+            pathname={page.url.pathname}
+            hostBlocked={tourHostBlocked}
+            escapeAllowed={!tourHostBlocked}
+            inboxReadiness={inboxReadiness}
+          />
+        {/key}
+      {/if}
+    {:catch}
+      <Dialog open={overlayRequested} title={t('errors.boundary.title')} onClose={dismissOverlays}>
+        <div use:blockDialogShortcuts={true}>
+          <Button onclick={() => overlayAttempt++}>{t('common.retry')}</Button>
+        </div>
+      </Dialog>
+    {/await}
+  {/key}
 
   <!-- Multi-compose (QoL #18): minimized-compose dock + a polite live region that
        announces the auto-minimize swap when a new compose opens over existing ones. -->
@@ -1023,18 +1072,19 @@
   <div aria-live="polite" aria-atomic="true" class="sr-only">{composeAnnounce}</div>
 
   {#if !guestSession}
-    <WelcomeTour
-      userEmail={$user?.email ?? ''}
-      pathname={page.url.pathname}
-      hostBlocked={tourHostBlocked}
-      escapeAllowed={!tourHostBlocked}
-      inboxReadiness={inboxReadiness}
-    />
-
     <!-- Reminder toasts (event VALARM / task reminder_at / flagged mail) — A6 surface. -->
     {#if !retiringMail}
       {#key $mailLoginGeneration}
-        <RemindersWindow />
+        {#key remindersAttempt}
+          {#await loadRemindersWindow() then Reminders}
+            <Reminders.default />
+          {:catch}
+            <section class="sj-reminders-error" aria-label={t('reminders.title')}>
+              <p role="alert">{t('reminders.title')} — {t('errors.boundary.title')}</p>
+              <Button onclick={() => remindersAttempt++}>{t('common.retry')}</Button>
+            </section>
+          {/await}
+        {/key}
       {/key}
     {/if}
   {/if}
@@ -1044,11 +1094,28 @@
   {/if}
 
   {#if $riskRemediation.pending}
-    <RiskRemediation
-      signals={$riskRemediation.signals}
-      correlationId={$riskRemediation.correlationId}
-      onVerified={onRiskVerified}
-    />
+    <!-- Keep verification mandatory while its module loads or needs a retry. -->
+    {#key riskAttempt}
+      {#await loadRiskRemediation()}
+        <Dialog open title={t('risk_rem.loading')}>
+          <div use:blockDialogShortcuts>
+            <Spinner size={20} label={t('common.loading')} />
+          </div>
+        </Dialog>
+      {:then Risk}
+        <Risk.default
+          signals={$riskRemediation.signals}
+          correlationId={$riskRemediation.correlationId}
+          onVerified={onRiskVerified}
+        />
+      {:catch}
+        <Dialog open title={t('errors.boundary.title')}>
+          <div use:blockDialogShortcuts>
+            <Button onclick={() => riskAttempt++}>{t('common.retry')}</Button>
+          </div>
+        </Dialog>
+      {/await}
+    {/key}
   {/if}
 {:else if $authResolution.state === 'unavailable' && !publicRoute}
   <main class="sj-auth-unavailable" tabindex="-1" aria-live="assertive">
@@ -1251,6 +1318,23 @@
 
   .sj-main-content:focus {
     outline: none;
+  }
+
+  .sj-reminders-error {
+    position: fixed;
+    right: var(--space-4);
+    bottom: var(--space-4);
+    z-index: 800;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+    max-width: calc(100vw - 2 * var(--space-4));
+    padding: var(--space-3);
+    background: var(--surface-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
   }
 
   .sj-unauthenticated-content {

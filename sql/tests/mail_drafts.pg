@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(27);
+SELECT plan(29);
 
 SELECT mk_shared_mailbox('draft-shared') AS shared_mb \gset
 SELECT mk_account('draft-full') AS full_mb \gset
@@ -122,6 +122,22 @@ SELECT is((mail_draft_replace(:shared_mb,:send_user,:'replace_op',(:'replace_ope
     'textBody',jsonb_build_array(jsonb_build_object('partId','text','type','text/plain')),
     'mailboxIds',jsonb_build_object(get_tag_id('Drafts',:shared_mb)::text,true)),repeat('b',64))->'current'->>'contentRevision'),
   '2','old replay includes the current safe projection without rewinding content');
+
+SELECT draft_session_id,lease_epoch,content_revision,message_id,received_at
+FROM mail_draft_collaboration
+WHERE mailbox_id=:shared_mb AND draft_session_id=(:'replace_open'::jsonb->>'id')::uuid \gset release_
+SELECT mail_draft_lease_action(:shared_mb,:send_user,gen_random_uuid(),:'release_draft_session_id',
+  'release',:release_lease_epoch,NULL,'finished editing',repeat('c',64)) AS release_result \gset
+SELECT throws_ok(format($q$SELECT mail_draft_submission_authorize(%s,%s,%L,%s,%s,%s,%L)$q$,
+  :shared_mb,:send_user,:'release_draft_session_id',:release_lease_epoch,:release_content_revision,
+  :release_message_id,:'release_received_at'),
+  'BZ304','shared draft submission lease or revision is stale','release fences submission of the same revision');
+SELECT ok(EXISTS(SELECT 1 FROM mail_draft_collaboration
+  WHERE mailbox_id=:shared_mb AND draft_session_id=:'release_draft_session_id'
+    AND state='active' AND lease_holder_user_id IS NULL AND lease_expires_at IS NULL
+    AND lease_epoch=:release_lease_epoch AND content_revision=:release_content_revision
+    AND message_id=:release_message_id AND received_at=:'release_received_at'),
+  'rejected submission leaves the released draft active and unleased at the same revision');
 
 SELECT * FROM finish();
 ROLLBACK;

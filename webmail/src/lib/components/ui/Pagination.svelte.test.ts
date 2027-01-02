@@ -35,11 +35,57 @@ describe('Pagination', () => {
 		expect(onPageChange).toHaveBeenLastCalledWith(3);
 	});
 
-	it('emits the numeric page size from the select', async () => {
+	it('uses the same bounded page for the label, disabled controls and navigation after a result change', async () => {
+		const onPageChange = vi.fn();
+		const { rerender } = render(Pagination, { page: 5, pageSize: 50, total: 210, onPageChange });
+		await rerender({ total: 65 });
+		expect(screen.getByText('51–65 of 65')).toBeInTheDocument();
+		const prev = screen.getByLabelText('Previous page');
+		const next = screen.getByLabelText('Next page');
+		expect(next).toBeDisabled();
+		await fireEvent.click(next);
+		expect(onPageChange).not.toHaveBeenCalled();
+		await fireEvent.click(prev);
+		expect(onPageChange).toHaveBeenCalledWith(1);
+		await rerender({ page: 0 });
+		expect(screen.getByText('1–50 of 65')).toBeInTheDocument();
+		expect(prev).toBeDisabled();
+		await fireEvent.click(prev);
+		await fireEvent.click(next);
+		expect(onPageChange).toHaveBeenCalledTimes(2);
+		expect(onPageChange).toHaveBeenLastCalledWith(2);
+	});
+
+	it('emits the numeric page size but keeps the select and range in sync until accepted', async () => {
 		const onPageSizeChange = vi.fn();
-		render(Pagination, { page: 1, pageSize: 50, total: 1283, onPageSizeChange });
-		await fireEvent.change(screen.getByLabelText('Rows per page'), { target: { value: '100' } });
+		const { rerender } = render(Pagination, { page: 1, pageSize: 50, total: 1283, onPageSizeChange });
+		const select = screen.getByLabelText('Rows per page');
+		await fireEvent.change(select, { target: { value: '100' } });
 		expect(onPageSizeChange).toHaveBeenCalledWith(100);
+		expect(select).toHaveValue('50');
+		expect(screen.getByText('1–50 of 1,283')).toBeInTheDocument();
+		await rerender({ pageSize: 100 });
+		expect(select).toHaveValue('100');
+		expect(screen.getByText('1–100 of 1,283')).toBeInTheDocument();
+		expect(onPageSizeChange).toHaveBeenCalledTimes(1);
+	});
+
+	it('offers unique valid sizes and rejects changes outside the current options', async () => {
+		const onPageSizeChange = vi.fn();
+		const { rerender } = render(Pagination, {
+			page: 1, pageSize: 50, total: 1283, onPageSizeChange,
+			pageSizeOptions: [50, 0, -1, NaN, Infinity, 2.5, 50, Number.MAX_SAFE_INTEGER + 1, 25]
+		});
+		const select = screen.getByRole('combobox');
+		expect(screen.getAllByRole('option').map((opt) => opt.textContent)).toEqual(['50', '25']);
+		await fireEvent.change(select, { target: { value: '100' } });
+		expect(onPageSizeChange).not.toHaveBeenCalled();
+		await fireEvent.change(select, { target: { value: '25' } });
+		expect(onPageSizeChange).toHaveBeenCalledWith(25);
+		await rerender({ pageSizeOptions: [0] });
+		expect(select).toBeDisabled();
+		await fireEvent.change(select);
+		expect(onPageSizeChange).toHaveBeenCalledTimes(1);
 	});
 
 	it('localizes the range, page-size label and arrow names in German and on live switch', async () => {

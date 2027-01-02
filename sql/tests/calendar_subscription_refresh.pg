@@ -6,7 +6,7 @@
 -- calendar_id that does not actually belong to the given subscription (mirrors
 -- calendar_import_ics's up-front ownership check — never a raw id bypass).
 BEGIN;
-SELECT plan(11);
+SELECT plan(47);
 
 CREATE TEMP TABLE _own AS SELECT mk_account('websubowner') AS mb;
 CREATE TEMP TABLE _other AS SELECT mk_account('websubother') AS mb;
@@ -104,6 +104,128 @@ SELECT is(
   1::BIGINT,
   'second refresh ALSO bumps jmap_state by exactly ONE (add+update+delete together)'
 );
+
+-- Validate both halves of the owner pair even for privileged callers.
+SELECT user_id AS own_user FROM mailboxes WHERE id = :own_mb \gset
+SELECT user_id AS other_user FROM mailboxes WHERE id = :other_mb \gset
+SELECT throws_ok(format($$SELECT * FROM calendar_subscription_create(%s,%s,'Bad','https://bad.test')$$,
+                        :other_mb, :own_user), 'BZ006', NULL, 'create rejects a mismatched mailbox');
+SELECT is(calendar_subscription_delete(:other_mb, :own_user, :own_sub), 0::bigint,
+          'delete rejects even a valid subscription with the wrong nonzero mailbox');
+UPDATE calendar_subscriptions SET user_id = :own_user WHERE id = :other_sub;
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7802,'[]')$$, :other_sub),
+                 'BZ118', NULL, 'a subscription pointing across owners cannot refresh');
+SELECT is(calendar_subscription_delete(0, :own_user, :other_sub), 0::bigint,
+          'user-scoped delete also rejects a mismatched calendar owner');
+UPDATE calendar_subscriptions SET user_id = :other_user WHERE id = :other_sub;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :own_user::text, true);
+SELECT set_config('app.current_mailbox_id', :own_mb::text, true);
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7801,'[]')$$, :own_sub),
+                 '42501', NULL, 'app role cannot publish a worker snapshot even for its own mailbox');
+RESET ROLE;
+
+-- A move, an explicit EXDATE and a cancellation share one resource. A
+-- duplicate EXDATE for the move must not produce another exclusion.
+SELECT '[{
+  "uid":"wc-1","title":"Standup","timeZone":"UTC","recurrenceRule":"FREQ=DAILY;COUNT=5",
+  "start":"2040-01-01T09:00:00Z","end":"2040-01-01T09:30:00Z",
+  "exdates":["2040-01-04T09:00:00Z","2040-01-02T09:00:00Z"],
+  "detached":[
+    {"uid":"wc-1","recurrenceId":"2040-01-02T09:00:00Z","title":"Moved",
+     "start":"2040-01-06T12:00:00Z","end":"2040-01-06T12:30:00Z","timeZone":"UTC"},
+    {"uid":"wc-1","recurrenceId":"2040-01-03T09:00:00Z","status":"cancelled"}
+  ]
+}]'::jsonb AS series \gset
+SELECT etag AS prior_tag FROM calendar_events WHERE id = :wc1_id \gset
+SELECT ok(length(:'prior_tag') > 0, 'plain subscription update has an ETag');
+SELECT jmap_state AS pre3 FROM calendars WHERE id = 7801 \gset
+SET LOCAL app.capture_notify = 'on';
+SELECT is(calendar_subscription_refresh(:own_sub, 7801, :'series'::jsonb),
+          '{"calendarId":"7801","added":0,"updated":1,"deleted":1}'::jsonb,
+          'counts updated and removed resources by UID');
+SELECT is((SELECT exdate FROM calendar_events WHERE id = :wc1_id),
+          ARRAY['2040-01-02 09:00Z','2040-01-03 09:00Z','2040-01-04 09:00Z']::timestamptz[],
+          'all original slots are excluded once in canonical order');
+SELECT is((SELECT count(*) FROM calendar_events WHERE calendar_id = 7801), 2::bigint,
+          'cancellation is an exclusion without a detached live row');
+SELECT ok((SELECT parent_event_uid = 'wc-1' AND uid = 'wc-1' AND title = 'Moved'
+                  AND start_at = '2040-01-06 12:00Z' AND length(etag) > 0 AND rrule IS NULL
+             FROM calendar_events WHERE calendar_id = 7801 AND recurrence_override = '2040-01-02 09:00Z'),
+          'move retains original identity and gets a new actual start');
+SELECT is((SELECT array_agg(occ_start ORDER BY occ_start)
+             FROM calendar_event_occurrences(7801,'2040-01-01','2040-01-07')),
+          ARRAY['2040-01-01 09:00Z','2040-01-05 09:00Z','2040-01-06 12:00Z']::timestamptz[],
+          'the effective timeline has no old slot, cancelled instance or explicit EXDATE');
+SELECT ok((SELECT etag <> :'prior_tag' AND length(etag) > 0 FROM calendar_events WHERE id = :wc1_id),
+          'a material master update invalidates its old ETag');
+SELECT is((SELECT jmap_state FROM calendars WHERE id = 7801), :pre3::bigint + 1,
+          'master, move and removal cause one state advance');
+SELECT is(notify_count('calendar:' || :own_mb), 1, 'one sync notification for the whole snapshot');
+
+CREATE TEMP TABLE _before AS SELECT id, etag, to_jsonb(e) AS doc
+  FROM calendar_events e WHERE calendar_id = 7801;
+SELECT entity_state(:own_mb,'CalendarEvent') AS journal_before \gset
+SELECT is(calendar_subscription_refresh(:own_sub,7801,:'series'::jsonb),
+          '{"calendarId":"7801","added":0,"updated":0,"deleted":0}'::jsonb,
+          'identical replay reports zero changes');
+SELECT is((SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM calendar_events e WHERE calendar_id = 7801),
+          (SELECT jsonb_agg(doc ORDER BY id) FROM _before), 'replay preserves complete rows, IDs and ETags');
+SELECT is(entity_state(:own_mb,'CalendarEvent'), :journal_before::bigint,
+          'replay writes neither row journal entries nor a resync sentinel');
+SELECT is(notify_count('calendar:' || :own_mb), 1, 'replay sends no notification');
+
+-- An invalid later UID must roll back changes to an earlier valid UID.
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7801,%L::jsonb)$$,
+                        :own_sub, '[{"uid":"first"},{"uid":"later","start":"broken"}]'),
+                 'BZ118', NULL, 'a late invalid date aborts the transaction');
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7801,%L::jsonb)$$,
+                        :own_sub, jsonb_set(:'series'::jsonb, '{0,detached,0,uid}', '"another"')),
+                 'BZ118', NULL, 'foreign detached UID rejects the entire feed');
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7801,%L::jsonb)$$,
+                        :own_sub, jsonb_set(:'series'::jsonb, '{0,detached,0,recurrenceId}',
+                                            '"2040-01-03T09:00:00Z"')),
+                 'BZ118', NULL, 'duplicate original instant rejects the entire feed');
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7801,NULL)$$, :own_sub),
+                 'BZ118', NULL, 'SQL NULL cannot stand for a valid empty snapshot');
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7801,%L::jsonb)$$,
+                        :own_sub, jsonb_set(:'series'::jsonb, '{0,exdates}',
+                                 (SELECT jsonb_agg('2040-01-02T09:00:00Z'::text) FROM generate_series(1,4097)))),
+                 'BZ118', NULL, 'reject oversized recurrence arrays before expansion');
+SELECT is((SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM calendar_events e WHERE calendar_id = 7801),
+          (SELECT jsonb_agg(doc ORDER BY id) FROM _before), 'failure preserves the complete previous snapshot');
+SELECT is(entity_state(:own_mb,'CalendarEvent'), :journal_before::bigint,
+          'failure rolls back all journal writes');
+SELECT is(notify_count('calendar:' || :own_mb), 1, 'failure publishes nothing');
+
+SELECT jsonb_set(:'series'::jsonb, '{0,detached,0,title}', '"Moved again"') AS changed \gset
+SELECT is((calendar_subscription_refresh(:own_sub,7801,:'changed'::jsonb)->>'updated')::int, 1,
+          'child-only edit counts as one changed resource');
+SELECT ok((SELECT count(*) = 2 AND bool_and(e.etag <> b.etag) FROM calendar_events e
+             JOIN _before b ON b.id = e.id WHERE e.calendar_id = 7801),
+          'child-only edit preserves both IDs and rotates both ETags');
+SELECT etag AS before_cancel FROM calendar_events WHERE id = :wc1_id \gset
+SELECT calendar_subscription_refresh(:own_sub,7801,
+         jsonb_set(:'series'::jsonb, '{0,detached,0,status}', '"cancelled"'));
+SELECT ok((SELECT count(*) = 1 AND bool_and(id = :wc1_id AND etag <> :'before_cancel')
+             FROM calendar_events WHERE calendar_id = 7801),
+          'cancelling a move removes its row and invalidates the master ETag');
+SELECT calendar_subscription_refresh(:own_sub,7801,:'series'::jsonb);
+SELECT calendar_subscription_refresh(:own_sub,7801,
+         jsonb_set(jsonb_set(:'series'::jsonb,'{0,detached}','[]'),'{0,exdates}','[]'));
+SELECT is((SELECT count(*) FROM calendar_events WHERE calendar_id = 7801), 1::bigint,
+          'omitting all prior exceptions removes detached rows');
+SELECT is((SELECT count(*) FROM calendar_event_occurrences(7801,'2040-01-01','2040-01-07')), 5::bigint,
+          'removing exceptions restores the original series');
+SELECT is((SELECT jmap_state FROM calendars WHERE id = 7801), :pre3::bigint + 5,
+          'only the five materially different snapshots advanced calendar state');
+SELECT is((calendar_subscription_refresh(:own_sub,7801,'[]')->>'deleted')::int, 1,
+          'a valid empty snapshot removes the remaining resource');
+SELECT is((SELECT count(*) FROM calendar_events WHERE calendar_id = 7801), 0::bigint,
+          'empty replacement leaves no calendar rows');
+SELECT is(calendar_subscription_delete(:own_mb, :own_user, :own_sub), 1::bigint, 'unsubscribe succeeds');
+SELECT throws_ok(format($$SELECT calendar_subscription_refresh(%s,7801,%L::jsonb)$$,
+                        :own_sub, :'series'), 'BZ118', NULL, 'a late refresh cannot revive a deleted subscription');
 
 SELECT * FROM finish();
 ROLLBACK;

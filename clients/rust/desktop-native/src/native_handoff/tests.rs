@@ -66,7 +66,7 @@ impl<'a> Case<'a> {
             current: SCOPE,
             grant: Grant {
                 scope: SCOPE,
-                editor: Editor::LibreOffice,
+                editor: Editor::Libre,
                 family: Family::Word,
                 name: relative.rsplit('/').next().unwrap(),
                 size: 3,
@@ -111,10 +111,10 @@ fn admits_only_the_selected_editor_with_one_canonical_argument_and_a_receipt() {
     ] {
         let path = workspace.write(relative);
         for (id, editor) in [
-            ("microsoft-office", Editor::MicrosoftOffice),
-            ("wps-office", Editor::WpsOffice),
-            ("libreoffice", Editor::LibreOffice),
-            ("collabora-office", Editor::CollaboraOffice),
+            ("microsoft-office", Editor::Microsoft),
+            ("wps-office", Editor::Wps),
+            ("libreoffice", Editor::Libre),
+            ("collabora-office", Editor::Collabora),
         ] {
             let mut case = Case::new(relative);
             case.selection.app_id = id;
@@ -147,7 +147,7 @@ fn rejects_missing_authority_and_unknown_or_substituted_editors_before_io() {
     case.selection.app_id = "wps-office";
     assert_eq!(
         case.denied(root, Refusal::WrongEditor).editor,
-        Some(Editor::WpsOffice)
+        Some(Editor::Wps)
     );
     for id in [
         "",

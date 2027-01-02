@@ -73,12 +73,12 @@
 		loadError = '';
 		try {
 			const result = await Promise.all([
-				getOfflineSizeEstimate(),
-				editor.load(),
+				offlineAvailable ? getOfflineSizeEstimate() : undefined,
+				offlineAvailable ? editor.load() : undefined,
 				getMailboxQuota()
 			]);
 			if (editor !== pref) return;
-			estimate = result[0];
+			if (result[0]) estimate = result[0];
 			const quota = result[2];
 			cloudUsed = quota.usedBytes;
 			cloudQuota = quota.quotaBytes;
@@ -108,6 +108,17 @@
 		return () => { active = false; };
 	});
 
+	// A confirmation and its bridge results belong to one login and permission interval.
+	let actionRevision = 0;
+	$effect(() => {
+		void pref;
+		void inert;
+		confirmClear = false;
+		clearing = syncing = false;
+		actionError = '';
+		return () => { actionRevision++; };
+	});
+
 	function onSlide(index: number) {
 		if (inert || syncing) return;
 		void pref.choose(OFFLINE_WINDOWS[index]);
@@ -117,33 +128,52 @@
 		void pref.choose(fitWindowToSpace(estimate, deviceFree));
 	}
 
+	async function refreshSizes(revision: number) {
+		try {
+			const sizes = await Promise.all([getCacheSizeBytes(), getFreeSpaceBytes()]);
+			if (revision === actionRevision) [cacheUsed, deviceFree] = sizes;
+		} catch (e) {
+			if (revision !== actionRevision) return;
+			loadError = parseError(e).message;
+			logger.error('settings/storage: size refresh failed', e);
+		}
+	}
+
 	async function onConfirmClear() {
+		if (!confirmClear || inert || loading || clearing || syncing || !cacheUsed) return;
+		const revision = actionRevision;
 		clearing = true;
 		actionError = '';
 		try {
 			await clearOfflineCache();
-			cacheUsed = await getCacheSizeBytes(); // → 0 B; returns card to FIRST-RUN
+			if (revision !== actionRevision) return;
 			showToast(t('settings.storage.cache_cleared'));
 			confirmClear = false;
+			await refreshSizes(revision);
 		} catch (e) {
+			if (revision !== actionRevision) return;
 			actionError = parseError(e).message; // dialog stays open, Confirm re-enabled
 			logger.error('settings/storage: clear cache failed', e);
 		}
-		clearing = false;
+		if (revision === actionRevision) clearing = false;
 	}
 
 	async function onSyncNow() {
+		if (inert || loading || syncing || clearing || pref.pending) return;
+		const revision = actionRevision;
 		syncing = true;
 		actionError = '';
 		try {
 			await syncNow();
-			cacheUsed = await getCacheSizeBytes();
+			if (revision !== actionRevision) return;
 			showToast(t('settings.storage.sync_done'));
+			await refreshSizes(revision);
 		} catch (e) {
+			if (revision !== actionRevision) return;
 			actionError = parseError(e).message;
 			logger.error('settings/storage: sync now failed', e);
 		}
-		syncing = false;
+		if (revision === actionRevision) syncing = false;
 	}
 </script>
 
@@ -238,12 +268,12 @@
 						<Button
 							variant={overflow ? 'primary' : 'secondary'}
 							size="sm"
-							disabled={inert || syncing}
+							disabled={inert || syncing || clearing}
 							onclick={fitToSpace}
 						>
 							{t('settings.storage.fit_to_space')}
 						</Button>
-						<Button variant="secondary" size="sm" disabled={inert || syncing || pref.pending} onclick={onSyncNow}>
+						<Button variant="secondary" size="sm" disabled={inert || syncing || clearing || pref.pending} onclick={onSyncNow}>
 							{#if syncing}<Spinner size={16} label={t('settings.storage.syncing')} />{/if}
 							{syncing ? t('settings.storage.syncing') : t('settings.storage.sync_now')}
 						</Button>
@@ -251,7 +281,7 @@
 						<Button
 							variant="secondary"
 							size="sm"
-							disabled={inert || syncing || cacheUsed === 0}
+							disabled={inert || syncing || clearing || cacheUsed === 0}
 							onclick={() => (confirmClear = true)}
 						>
 							{t('settings.storage.clear_cache')}

@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use setjoin_config_secret::artifact_signing::{PublicKey, SigningAlgorithm, SigningKey};
 use setjoin_platform::jurisdiction_pack_manifest::{
     compare_semver, Jurisdiction, JurisdictionPack, Policy, Provenance, Rejection, Verifier,
 };
@@ -12,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 const BUNDLE: &[u8] = b"EN-16931\ninvoice.xml\0tax-rules.csv\n";
 const PACK: JurisdictionPack<'static> = JurisdictionPack {
+    signing_algorithm: None,
     jurisdiction: Jurisdiction::EU,
     version: "2.10.0-rc.9+invoice",
     bundle_sha256: "dfe91e49bea0ec6881062827b6cd69f57d4585bc61bdaf5b970aad3fa2d0cf76",
@@ -35,42 +37,135 @@ fn publisher() -> Ed25519KeyPair {
 }
 
 // The host selects one tenant's trust store before calling validate.
-struct TenantTrust<'a> {
-    authorized: Option<(Jurisdiction, &'a [u8])>,
+struct TenantTrust {
+    authorized: Option<(Jurisdiction, PublicKey)>,
     hash_available: bool,
     calls: RefCell<Vec<&'static str>>,
 }
 
-impl<'a> TenantTrust<'a> {
-    fn new(publisher: &'a Ed25519KeyPair) -> Self {
+impl TenantTrust {
+    fn new(publisher: &Ed25519KeyPair) -> Self {
+        let key =
+            PublicKey::new(SigningAlgorithm::Ed25519, publisher.public_key().as_ref()).unwrap();
+        Self::pin(key)
+    }
+
+    fn pin(key: PublicKey) -> Self {
         Self {
-            authorized: Some((Jurisdiction::EU, publisher.public_key().as_ref())),
+            authorized: Some((Jurisdiction::EU, key)),
             hash_available: true,
             calls: RefCell::default(),
         }
     }
 }
 
-impl Verifier for TenantTrust<'_> {
-    fn verify_ed25519(
-        &self,
-        jurisdiction: Jurisdiction,
-        message: &[u8],
-        signature: &[u8; 64],
-    ) -> bool {
+impl Verifier for TenantTrust {
+    fn trusted_key(&self, jurisdiction: Jurisdiction) -> Option<PublicKey> {
         self.calls.borrow_mut().push("verify");
-        self.authorized.is_some_and(|(scope, key)| {
-            scope == jurisdiction
-                && UnparsedPublicKey::new(&ED25519, key)
-                    .verify(message, signature)
-                    .is_ok()
-        })
+        let (scope, key) = self.authorized.as_ref()?;
+        (*scope == jurisdiction).then(|| key.clone())
     }
 
     fn sha256(&self, bundle: &[u8]) -> Option<[u8; 32]> {
         self.calls.borrow_mut().push("hash");
         self.hash_available.then(|| Sha256::digest(bundle).into())
     }
+}
+
+#[test]
+fn tagged_pack_binds_the_algorithm_and_requires_the_tenants_pinned_key() -> Result<(), Rejection> {
+    use aws_lc_rs::signature::{self as aws, KeyPair as _};
+    use setjoin_contracts::json::{parse_json, Object};
+    let pair = aws::PqdsaKeyPair::from_seed(&aws::ML_DSA_65_SIGNING, &[17; 32]).unwrap();
+    let key = SigningKey::from_pkcs8(
+        SigningAlgorithm::MlDsa65,
+        pair.to_pkcs8v1().unwrap().as_ref(),
+    )
+    .unwrap();
+    let pack = JurisdictionPack {
+        signing_algorithm: Some(SigningAlgorithm::MlDsa65),
+        ..PACK
+    };
+    let expected =
+        b"setjoin.jurisdiction-pack.v2\nsigning_algorithm=ml-dsa-65\nEU\n2.10.0-rc.9+invoice\n\
+        dfe91e49bea0ec6881062827b6cd69f57d4585bc61bdaf5b970aad3fa2d0cf76\n\
+        true\nApache-2.0\nEN-16931\n1800000000\n1800086400\n";
+    let signature = pack.sign(&key)?;
+    assert_eq!(signature.len(), 3309);
+    aws::UnparsedPublicKey::new(&aws::ML_DSA_65, pair.public_key().as_ref())
+        .verify(expected, &signature)
+        .unwrap();
+    let raw = serde_json::to_string(&pack).unwrap();
+    assert!(raw.contains(r#""signing_algorithm":"ml-dsa-65""#));
+    let Object(reloaded): Object<JurisdictionPack<'_>> = parse_json(raw.as_bytes()).unwrap();
+    let trust = TenantTrust::pin(key.public_key());
+    reloaded.validate(INSTALL, BUNDLE, &signature, &trust)?;
+    assert_eq!(trust.calls.take(), ["verify", "hash"]);
+    for bad in [
+        raw.replace(r#""ml-dsa-65""#, "null"),
+        raw.replace("ml-dsa-65", "ml-dsa-87"),
+        raw.replace(
+            r#""ml-dsa-65""#,
+            r#""ml-dsa-65","signing_algorithm":"ed25519""#,
+        ),
+    ] {
+        assert!(parse_json::<Object<JurisdictionPack<'_>>>(bad.as_bytes()).is_err());
+    }
+
+    let ed = SigningKey::from_ed25519_seed(&[17; 32]).unwrap();
+    let other = aws::PqdsaKeyPair::from_seed(&aws::ML_DSA_65_SIGNING, &[18; 32]).unwrap();
+    let wrong = PublicKey::new(SigningAlgorithm::MlDsa65, other.public_key().as_ref()).unwrap();
+    for pin in [wrong, ed.public_key()] {
+        let denied = TenantTrust::pin(pin);
+        assert_eq!(
+            pack.validate(INSTALL, BUNDLE, &signature, &denied),
+            Err(Rejection::Signature)
+        );
+        assert_eq!(denied.calls.take(), ["verify"]);
+    }
+    assert_eq!(pack.sign(&ed), Err(Rejection::Signature));
+    assert_eq!(PACK.sign(&key), Err(Rejection::Signature));
+    let mut changed = signature.clone();
+    changed[3308] ^= 1;
+    for bad in [&changed[..], &signature[..3308], &[0; 3309]] {
+        assert_eq!(
+            pack.validate(INSTALL, BUNDLE, bad, &trust),
+            Err(Rejection::Signature)
+        );
+    }
+    let tagged_ed = JurisdictionPack {
+        signing_algorithm: Some(SigningAlgorithm::Ed25519),
+        ..PACK
+    };
+    for altered in [
+        PACK,
+        tagged_ed,
+        JurisdictionPack {
+            version: "2.10.0",
+            ..pack
+        },
+    ] {
+        assert_eq!(
+            altered.validate(INSTALL, BUNDLE, &signature, &trust),
+            Err(Rejection::Signature)
+        );
+    }
+    assert_eq!(
+        pack.validate(INSTALL, b"changed", &signature, &trust),
+        Err(Rejection::DigestMismatch)
+    );
+    let ed_trust = TenantTrust::pin(ed.public_key());
+    let tagged_signature = tagged_ed.sign(&ed)?;
+    tagged_ed.validate(INSTALL, BUNDLE, &tagged_signature, &ed_trust)?;
+    assert_eq!(
+        PACK.validate(INSTALL, BUNDLE, &tagged_signature, &ed_trust),
+        Err(Rejection::Signature)
+    );
+    assert_eq!(
+        tagged_ed.validate(INSTALL, BUNDLE, &PACK.sign(&ed)?, &ed_trust),
+        Err(Rejection::Signature)
+    );
+    Ok(())
 }
 
 #[test]

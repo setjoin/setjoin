@@ -397,6 +397,47 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(listQuickSteps).toHaveBeenCalledTimes(3);
 	});
 
+	it.each([
+		{ name: null }, { id: 1 }, { actions: {} }, { actions: [null] }
+	])('keeps the last good list read-only after a malformed refresh %#', async fields => {
+		listQuickSteps.mockResolvedValueOnce([STEPS[0]])
+			.mockResolvedValueOnce([{ ...STEPS[0], ...fields }]);
+		render(QuickStepsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: t('quickSteps.edit') }));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'File invoice' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(messages.en.invalidList);
+		expect(screen.getByText('File receipt')).toBeVisible();
+		expect(screen.getByTestId('qs-delete-1')).toBeDisabled();
+		await fireEvent.click(within(alert).getByRole('button', { name: t('quickSteps.retry') }));
+		expect(await screen.findByTestId('qs-delete-2')).toBeEnabled();
+		expect(saveQuickStep).toHaveBeenCalledOnce();
+	});
+
+	it('keeps a stale row read-only until retry returns the confirmed edit', async () => {
+		const retry = Promise.withResolvers<QuickStep[]>();
+		listQuickSteps.mockResolvedValueOnce([{ ...STEPS[0] }])
+			.mockRejectedValueOnce(new Error('offline'))
+			.mockReturnValueOnce(retry.promise);
+		render(QuickStepsPage);
+		const edit = await screen.findByRole('button', { name: t('quickSteps.edit') });
+		await fireEvent.click(edit);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'File invoice' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(t('quickSteps.refresh_failed'));
+		expect(edit).toBeDisabled();
+		await fireEvent.click(within(alert).getByRole('button', { name: t('quickSteps.retry') }));
+		expect(edit).toBeDisabled();
+		expect(screen.getByTestId('qs-delete-1')).toBeDisabled();
+		retry.resolve([{ ...STEPS[0], name: 'File invoice' }]);
+		await screen.findByText('File invoice');
+		await fireEvent.click(screen.getByRole('button', { name: t('quickSteps.edit') }));
+		expect(screen.getByLabelText('Name')).toHaveValue('File invoice');
+		expect(saveQuickStep).toHaveBeenCalledTimes(1);
+	});
+
 	it('keeps the list visible when deletion reconciliation fails and removes the row after retry', async () => {
 		listQuickSteps
 			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
@@ -410,6 +451,7 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
 		const alert = await screen.findByRole('alert');
 		expect(alert).toHaveTextContent(t('quickSteps.reconcile_failed'));
+		expect(screen.getByTestId('qs-delete-2')).toBeDisabled();
 		expect(alert).toHaveTextContent(t('quickSteps.deleted', { name: 'To team' }));
 		expect(alert).toHaveTextContent('To team');
 		expect(within(alert).getByRole('button', { name: /retry|try again|reload|refresh/i })).toBeInTheDocument();
@@ -921,6 +963,18 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(input).toHaveValue('');
 		expect(screen.queryByText(sample)).toBeNull();
 		expect(saveQuickStep).not.toHaveBeenCalled();
+	});
+
+	it('preserves the draft when authentication refreshes for the same owner', async () => {
+		render(QuickStepsPage);
+		await screen.findByText('File receipt');
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipts' } });
+		authResolution.set({ state: 'authenticated', attempt: 2, user: { ...actor } });
+		await tick();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipts');
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+		expect(listQuickSteps).toHaveBeenCalledTimes(1);
 	});
 
 	it('keeps the draft through a language switch and withdraws it when authentication ends', async () => {

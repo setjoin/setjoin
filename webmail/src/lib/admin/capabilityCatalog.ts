@@ -1,4 +1,5 @@
 import type { ConsoleId } from "$lib/admin/consoles";
+import { t } from "$lib/i18n";
 
 /**
  * One entry per DISTINCT admin permission. The Access Preview
@@ -100,6 +101,12 @@ export const CAPABILITIES: CapabilityCap[] = [
     page: "Compliance",
   },
   {
+    perm: "mam.read",
+    get label() { return t("admin.access_preview.mam_read"); },
+    console: "mail",
+    page: "Mobile devices",
+  },
+  {
     perm: "system.config",
     label: "System settings, features, webhooks & storage",
     console: "system",
@@ -110,6 +117,12 @@ export const CAPABILITIES: CapabilityCap[] = [
     label: "HA deployment and operator upgrades",
     console: "system",
     page: "System",
+  },
+  {
+    perm: "backup.read",
+    get label() { return t("admin.access_preview.backup_read"); },
+    console: "system",
+    page: "Backups",
   },
   {
     perm: "backup.write",

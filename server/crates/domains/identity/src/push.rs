@@ -119,10 +119,7 @@ pub async fn totp_grant(
                     ProvenContract::new(&crate::sql::ECHO_TEXT).bind(value.to_string(), Type::TEXT)
                 );
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let now = crate::totp::unix_seconds(std::time::SystemTime::now())?;
             let proof = crate::totp::counter_proof(code, crate::totp::ready_secret(&value)?, now);
             let counter = proof.as_ref().map(|p| p.0);
             let factor = proof.map(|p| p.1);
@@ -519,14 +516,17 @@ fn approval_result(
     }
     if failures >= 3 {
         "burn"
-    } else if assertion.issued < now - 120
-        || assertion.issued > now + 30
+    } else if assertion.decision != "approve"
+        || code.len() != 2
+        || !code.bytes().all(|b| b.is_ascii_digit())
+        || assertion.issued < now.saturating_sub(120)
+        || assertion.issued > now.saturating_add(30)
         || assertion.expires <= now
         || assertion.expires > expires
         || assertion
             .expires
             .checked_sub(assertion.issued)
-            .is_none_or(|d| d > 120)
+            .is_none_or(|d| !(1..=120).contains(&d))
         || !verify_approval(
             &key,
             &assertion.canonical(user, session),
@@ -754,17 +754,28 @@ mod fail_closed_455 {
     const USER: i64 = 7;
 
     fn signed() -> (Approval, String) {
+        signed_window(NOW, NOW + 60)
+    }
+    fn signed_window(issued: i64, expires: i64) -> (Approval, String) {
+        signed_assertion(issued, expires, "approve", "42")
+    }
+    fn signed_assertion(
+        issued: i64,
+        expires: i64,
+        decision: &str,
+        code: &str,
+    ) -> (Approval, String) {
         let rng = ring::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
             .unwrap();
         let mut a = Approval {
             nonce: "11".repeat(32),
-            code: "42".into(),
+            code: code.into(),
             device: 9,
-            decision: "approve".into(),
-            issued: NOW,
-            expires: NOW + 60,
+            decision: decision.into(),
+            issued,
+            expires,
             signature: String::new(),
         };
         let signature = pair.sign(&rng, &a.canonical(USER, "session")).unwrap();
@@ -776,6 +787,38 @@ mod fail_closed_455 {
     }
     fn row(key: &str) -> Value {
         json!({"status":"ready","id":1,"user":USER,"code":"42","session":"session","expires":NOW+120,"failures":0,"key":key})
+    }
+
+    #[test]
+    fn signed_approval_requires_explicit_consent_and_a_two_digit_challenge() {
+        for (decision, code, expected) in [
+            ("approve", "07", "accepted"),
+            ("deny", "07", "invalid"),
+            ("", "07", "invalid"),
+            ("approve", "", "invalid"),
+            ("approve", "7", "invalid"),
+            ("approve", "ab", "invalid"),
+        ] {
+            let (a, key) = signed_assertion(NOW, NOW + 60, decision, code);
+            let mut challenge = row(&key);
+            challenge["code"] = json!(code);
+            assert_eq!(approval_result(&challenge, &a, USER, NOW), expected);
+        }
+    }
+
+    #[test]
+    fn approval_skew_never_admits_an_empty_or_reversed_lifetime() {
+        for (issued, expires, expected) in [
+            (NOW + 30, NOW + 30, "invalid"),
+            (NOW + 30, NOW + 29, "invalid"),
+            (NOW + 30, NOW + 31, "accepted"),
+            (NOW + 31, NOW + 32, "invalid"),
+            (NOW, NOW + 120, "accepted"),
+            (NOW - 1, NOW + 120, "invalid"),
+        ] {
+            let (a, key) = signed_window(issued, expires);
+            assert_eq!(approval_result(&row(&key), &a, USER, NOW), expected);
+        }
     }
 
     #[test]

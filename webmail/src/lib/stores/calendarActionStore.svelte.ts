@@ -21,6 +21,7 @@ import {
 	updateOccurrence
 } from '$lib/stores/calendar';
 import type { CalendarEvent } from '$lib/types/jmap';
+import { occurrencePatch, originalSlot, type CalendarOccurrence } from '$lib/calendar/occurrence';
 
 export interface DragSnapshotGuard {
 	expectedStart?: string;
@@ -37,7 +38,7 @@ export interface CalendarActionHost {
 	patchEventTimes(id: string, start: string, end: string, guard?: DragSnapshotGuard): void;
 }
 
-/** Pre-drag times captured at drag start — the rollback AND recurrence-id source. */
+/** Pre-drag display times for rollback and the first move of an ordinary slot. */
 export interface DragSnapshot {
 	id: string;
 	start: string;
@@ -76,7 +77,7 @@ export type CalendarDispatchResult = { scopeRequired: true } | string | null;
 
 /** Pending occurrence-vs-series context (a recurring drag, edit-form save, or delete). */
 interface ScopePending {
-	event: CalendarEvent;
+	event: CalendarOccurrence;
 	/** Which action the chosen scope finishes — drives the applyScope branch + dialog copy. */
 	intent: 'edit' | 'delete';
 	/** Set only on the drag entry path — wins over the form-built eventData. */
@@ -406,6 +407,8 @@ export class CalendarActionStore {
 		this.saving = true;
 		const dragPatch = pending.dragPatch;
 		const snap = pending.snapshot;
+		const original = pending.event[originalSlot];
+		let committed = false;
 		if (dragPatch && snap) {
 			this.#applyingScopeDrag = {
 				id: snap.id,
@@ -421,7 +424,7 @@ export class CalendarActionStore {
 				if (scope === 'series') {
 					await deleteEvent(pending.event.id);
 				} else {
-					await updateOccurrence(pending.event.id, pending.event.start, scope, { excluded: true });
+					await updateOccurrence(pending.event.id, original ?? pending.event.start, scope, { excluded: true });
 				}
 			} else {
 				// INVARIANT (c) — dual scope-dialog entry: a drag commit stashed its
@@ -432,22 +435,20 @@ export class CalendarActionStore {
 				if (scope === 'series') {
 					await updateEvent(pending.event.id, data);
 				} else {
-					// INVARIANT (b) — recurrence-id semantics: 'this'/'following' edits key
-					// the occurrence by its ORIGINAL start instant — for a drag that is the
-					// PRE-DRAG start (snap.start), NEVER the moved instant already painted
-					// into the grid's event.
-					await updateOccurrence(
-						pending.event.id,
-						dragPatch && snap ? snap.start : pending.event.start,
-						scope,
-						data as Record<string, unknown>
-					);
+					// An existing exception keeps the original series slot even on
+					// its second move. The snapshot still owns the rollback times.
+					const recurrenceId = original ?? (dragPatch && snap ? snap.start : pending.event.start);
+					const patch = original && scope === 'this'
+						? occurrencePatch(pending.event, data, !!dragPatch) : data;
+					await updateOccurrence(pending.event.id, recurrenceId, scope, patch);
 				}
 			}
+			committed = true;
 			this.scopePending = null;
 			await this.#host.reload();
 			return null;
 		} catch (e) {
+			if (committed) throw e; // A failed refresh cannot undo the write.
 			// INVARIANT (a) — drag rollback path 2 of 3: a rejected scope-apply for a
 			// dragged occurrence restores the pre-drag times. Rethrown for the banner.
 			if (dragPatch && snap) {

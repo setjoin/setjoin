@@ -5,7 +5,7 @@
 -- gate is inert while rbac.jit is OFF. Mirrors the V073 RLS policy's inline gate.
 -- Note: audit table is admin_audit_log (not audit_log — adapted from brief).
 BEGIN;
-SELECT plan(9);
+SELECT plan(19);
 
 -- fixtures: domain + users + a pending request, approver=user 20, requester=user 10
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (90900, 'appdec.test', TRUE);
@@ -16,6 +16,36 @@ INSERT INTO approval_requests(id, consumer_type, requester_user_id, subject, pay
   OVERRIDING SYSTEM VALUE
   VALUES (900, 'rbac.jit_activation', 10, 'x', '{}'::jsonb, 'user', 20, now()+interval '1h');
 
+-- Signed approval email uses an exclusive epoch-second deadline bounded by
+-- the request's own expiry (approval governance, Inputs and links).
+INSERT INTO approval_requests(id, consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+  OVERRIDING SYSTEM VALUE VALUES
+  (904, 'drive.share', 10, 'signed', '{}', 'user', 20, now()+interval '1h'),
+  (905, 'drive.share', 10, 'expired', '{}', 'user', 20, now());
+SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS cutoff \gset
+SELECT throws_ok(format('SELECT approval_decide(904,20,''approve'',NULL,%s)', :cutoff),
+                 'BZ108', NULL, 'the current second is already too late');
+SELECT throws_ok($$ SELECT approval_decide(904,20,'deny',NULL,0) $$,
+                 'BZ108', NULL, 'zero cannot disable the signed deadline');
+SELECT throws_ok($$ SELECT approval_decide(904,20,'deny',NULL,-1) $$,
+                 'BZ108', NULL, 'a negative signed deadline fails closed');
+SELECT throws_ok($$ SELECT approval_decide(904,20,'approve',NULL,9223372036854775807) $$,
+                 'BZ108', NULL, 'a link cannot outlive the request or overflow timestamp conversion');
+SELECT throws_ok(format('SELECT approval_decide(905,20,''approve'',NULL,%s)', :cutoff + 600),
+                 'BZ108', NULL, 'a future link cannot revive an expired request');
+SELECT throws_ok(format('SELECT approval_decide(904,99,''approve'',NULL,%s)', :cutoff + 600),
+                 'BZ107', NULL, 'a future deadline grants no reviewer authority');
+SELECT is((SELECT count(*) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id IN (904,905) AND user_id IN (20,99)),
+          0::bigint, 'rejected links leave no decision audit');
+SELECT is(approval_decide(904,20,'deny',NULL,:cutoff + 600), 'denied',
+          'the assigned reviewer can deny with a live link');
+SELECT throws_ok(format('SELECT approval_decide(904,20,''deny'',NULL,%s)', :cutoff + 600),
+                 'BZ108', NULL, 'a still-live link cannot replay a decision');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id=904 AND user_id=20),
+          ARRAY['approval_denied'], 'the signed denial and replay record one denial by the reviewer');
+
 -- SoD: requester cannot decide their own request
 SELECT throws_ok($$ SELECT approval_decide(900, 10, 'approve', null) $$, 'BZ106');
 -- non-approver cannot decide
@@ -24,8 +54,9 @@ SELECT throws_ok($$ SELECT approval_decide(900, 99, 'approve', null) $$, 'BZ107'
 SELECT is(approval_decide(900, 20, 'approve', 'ok'), 'approved', 'approver approves');
 -- idempotent: second decide on non-pending rejects
 SELECT throws_ok($$ SELECT approval_decide(900, 20, 'deny', null) $$, 'BZ108');
--- audit row written
-SELECT ok((SELECT count(*) FROM admin_audit_log WHERE action='approval_approved') >= 1, 'audit written');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log
+            WHERE target_type='approval_request' AND target_id=900 AND user_id=20),
+          ARRAY['approval_approved'], 'the member approval and replay record one approval by the reviewer');
 
 -- ── role_group approver × JIT gate (admin_assignment_active) ──────────────────
 -- Fixtures: a role group as approver_ref; user 30 holds a standing (active) grant,

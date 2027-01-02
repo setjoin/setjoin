@@ -1,14 +1,9 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+import { canIncrement, hasMissingEntry } from './evidenceBounds';
+import { compareInstants, instant } from './evidenceTime';
+
 // W22 Stage 0. Synthetic observations only. No timers, transports or product enablement.
 export type DisplayContext = Readonly<{ locale: string; timeZone: string }>;
-
-function instant(iso: string): number {
-	const match = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(iso);
-	if (!match) return NaN;
-	// Date.parse normalizes some nonexistent calendar days.
-	const day = new Date(match[1] + 'T00:00:00Z');
-	if (!Number.isFinite(day.getTime()) || !day.toISOString().startsWith(match[1])) return NaN;
-	return Date.parse(iso);
-}
 
 /** Keep the exact offset and fractional seconds for the time element. */
 export function displayTime(iso: string | null, context: DisplayContext) {
@@ -34,7 +29,7 @@ function observation<T>(read: Observation<T>, context: DisplayContext) {
 	const checkedAt = displayTime(read.checkedAt, context);
 	const dataAt = displayTime(last?.at ?? null, context);
 	const current = read.state === 'ready' && dataAt !== null && checkedAt !== null
-		&& instant(dataAt.dateTime) <= instant(checkedAt.dateTime);
+		&& compareInstants(dataAt.dateTime, checkedAt.dateTime) <= 0;
 	const stale = last !== null && !current;
 	const retry = !current && read.state !== 'restricted' && read.state !== 'loading';
 	return { value: last?.value, meta: { state: read.state, checkedAt, dataAt, stale, retry } };
@@ -96,17 +91,24 @@ type Page = Readonly<{ offset: number; deviceIds: readonly number[] }>;
 export function fleetView(summary: Observation<Summary>, devices: Observation<Page>, context: DisplayContext) {
 	const stats = observation(summary, context);
 	const page = observation(devices, context);
-	const platforms = Object.freeze((stats.value?.by_platform ?? []).map(row =>
+	const byPlatform = stats.value?.by_platform ?? [];
+	const invalidSummary = hasMissingEntry(byPlatform);
+	const platforms = Object.freeze((invalidSummary ? [] : byPlatform).map(row =>
 		Object.freeze({ platform: row.platform, count: count(row.count) })));
-	const ids = Object.freeze([...(page.value?.deviceIds ?? [])]);
+	const deviceIds = page.value?.deviceIds ?? [];
+	const invalidPage = hasMissingEntry(deviceIds) || deviceIds.some(id => !validId(id));
+	const ids = Object.freeze(invalidPage ? [] : [...deviceIds]);
 	const offset = count(page.value?.offset);
-	const end = offset === null ? null : offset + ids.length;
+	const end = offset === null ? null : count(offset + ids.length);
 	return Object.freeze({
 		scope: 'organization-read-only',
-		summary: Object.freeze({ ...stats.meta, platforms, total: count(stats.value?.total_devices) }),
+		summary: Object.freeze({
+			...stats.meta, ...(invalidSummary && { state: 'failed' as const, retry: true }),
+			platforms, total: count(stats.value?.total_devices)
+		}),
 		devices: Object.freeze({
-			...page.meta, ids, limit: 50, offset,
-			first: offset !== null && ids.length ? offset + 1 : null,
+			...page.meta, ...(invalidPage && { state: 'failed' as const, retry: true }), ids, limit: 50, offset,
+			first: offset !== null && end !== null && ids.length ? offset + 1 : null,
 			last: ids.length ? end : null, nextOffset: ids.length === 50 ? end : null
 		})
 	});
@@ -127,9 +129,10 @@ export function versionView(read: Observation<Version>, context: DisplayContext)
 	const advisory = value?.advisory;
 	const published = displayTime(advisory?.publishedAt ?? null, context);
 	const expires = displayTime(advisory?.expiresAt ?? null, context);
-	const expired = expires && instant(expires.dateTime) <= instant(read.checkedAt);
+	const expired = expires && compareInstants(expires.dateTime, read.checkedAt) <= 0;
 	// The release contract supplies no evidence of an unconfigured source.
-	const invalidTime = (advisory?.expiresAt && !expires) || (advisory?.publishedAt && !published);
+	const invalidTime = advisory && ((advisory.expiresAt !== null && !expires)
+		|| (advisory.publishedAt !== null && !published));
 	const status = !advisory || invalidTime || advisory.status === 'unknown' ? 'unknown'
 		: meta.stale || expired ? 'stale' : advisory.status;
 	return Object.freeze({
@@ -186,14 +189,34 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 			sequence: validId(sequence) ? Math.max(sequence, previous.sequence) : previous.sequence
 		});
 	}
-	if (!validId(sequence) || sequence <= previous.sequence || !Number.isFinite(instant(at))) return previous;
+	if (!validId(sequence)) {
+		return event.type === 'accepted' && previous.state !== 'restricted'
+			&& previous.trackedId === null && previous.start !== 'unconfirmed'
+			? Object.freeze({ ...previous, start: 'unconfirmed' }) : previous;
+	}
+	if (sequence <= previous.sequence) return previous;
+	if (event.type === 'poll' && !validId(event.row?.id)) {
+		return previous.trackedId === null ? previous : Object.freeze({ ...previous, sequence, interrupted: true });
+	}
+	const validTime = Number.isFinite(instant(at));
+	if (!validTime && event.type !== 'accepted') {
+		if (previous.trackedId !== null && (event.type === 'poll-failed'
+			|| (event.type === 'poll' && event.row.id === previous.trackedId))) {
+			return Object.freeze({ ...previous, sequence, interrupted: true });
+		}
+		if (previous.state === 'restricted' || (event.type !== 'list' && event.type !== 'list-failed')) return previous;
+		return Object.freeze({ ...previous, sequence, state: 'failed' });
+	}
 	if (previous.state === 'restricted' && event.type !== 'list') return previous;
+	if (previous.start === 'unconfirmed' && (event.type === 'accepted' || event.type === 'start-failed')) {
+		return previous;
+	}
 	const next = { ...previous, sequence };
 	switch (event.type) {
 		case 'start-failed': return Object.freeze({ ...next, start: 'failed' });
 		case 'accepted': {
 			if (previous.trackedId !== null) return previous;
-			return validId(event.id)
+			return validTime && validId(event.id)
 				? Object.freeze({ ...next, trackedId: event.id, start: 'idle', interrupted: false })
 				: Object.freeze({ ...next, start: 'unconfirmed' });
 		}
@@ -202,11 +225,14 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 		case 'poll':
 			if (event.row.id !== previous.trackedId) return previous;
 	}
-	const incoming = event.type === 'list' ? event.rows : [event.row];
-	const ids = new Set(incoming.map(row => row.id));
-	const byId = new Map(previous.rows.map(entry => [entry.row.id, entry.row] as const));
+	if (event.type === 'list' && hasMissingEntry(event.rows)) return Object.freeze({ ...next, state: 'failed' });
+	const incoming = event.type === 'list' ? [...event.rows] : [event.row];
+	const ids = new SvelteSet(incoming.map(row => row?.id));
+	const byId = new SvelteMap(previous.rows.map(entry => [entry.row.id, entry.row] as const));
 	const invalid = ids.size !== incoming.length || incoming.some(row => {
-		if (row.kind !== previous.kind || !validId(row.id)) return true;
+		if (row?.kind !== previous.kind || !validId(row.id)) return true;
+		if (!['running', 'completed', 'failed'].includes(row.status)
+			&& !(row.kind === 'backup' && row.status === 'pending')) return true;
 		const old = byId.get(row.id);
 		if (old && !active(old) && old.status !== row.status) return true;
 		if (old?.status === 'running' && row.status === 'pending') return true;
@@ -253,7 +279,7 @@ export function runView(list: RunList, selectedId: number | null, canWrite: bool
 	return Object.freeze({
 		state: list.state, start: list.start, history, busy, interrupted: list.interrupted,
 		empty: list.state === 'ready' && !busy && history.length === 0,
-		canStart: canWrite && list.state === 'ready' && !busy,
+		canStart: canWrite === true && list.state === 'ready' && !busy,
 		recheck: list.state === 'failed' || list.interrupted || ambiguous || list.start === 'unconfirmed',
 		pollId: list.trackedId, current: history.find(row => row.id === list.trackedId) ?? null,
 		selected: history.find(row => row.id === selectedId) ?? null
@@ -294,9 +320,8 @@ export function restoreView(
 	) {
 		return Object.freeze({ status, proved, drillPassed: status === 'passed', liveRestoreEnabled: false });
 	}
-	const now = instant(asOf);
-	if (!set?.verified || !present(set.recoverySetId) || !present(set.installationId)
-		|| !(instant(set.createdAt) <= now && now < instant(set.expiresAt))) {
+	if (set?.verified !== true || !present(set.recoverySetId) || !present(set.installationId)
+		|| !(compareInstants(set.createdAt, asOf) <= 0 && compareInstants(asOf, set.expiresAt) < 0)) {
 		return result('ineligible');
 	}
 	if (!drill || !present(drill.targetId) || drill.recoverySetId !== set.recoverySetId
@@ -305,13 +330,12 @@ export function restoreView(
 	}
 	if (drill.status === 'running' || drill.status === 'failed') return result(drill.status);
 	const proved = displayTime(drill.provedAt ?? null, context);
-	const proofTime = proved ? instant(proved.dateTime) : NaN;
 	if (drill.status !== 'completed' || !present(drill.proofId)
-		|| !(instant(set.createdAt) <= proofTime && proofTime <= now)
+		|| !proved || !(compareInstants(set.createdAt, proved.dateTime) <= 0 && compareInstants(proved.dateTime, asOf) <= 0)
 		|| !requiredChecks.every(key => drill.checks?.[key] === true)) {
 		return result('unverified');
 	}
-	return result(now - proofTime > 90 * 86_400_000 ? 'stale' : 'passed', proved);
+	return result(compareInstants(asOf, proved.dateTime, 90 * 86_400_000) > 0 ? 'stale' : 'passed', proved);
 }
 
 type Deployment = Readonly<{
@@ -334,25 +358,28 @@ export function deploymentView(
 	const { value, meta } = observation(read, context);
 	const phase = deploymentPhase(value?.status);
 	const activeJob = phase === 'deploying' || phase === 'verifying';
-	const mayStart = options.mounted && options.canUpgrade && !meta.stale && meta.state === 'ready'
+	const reported = value?.steps ?? [];
+	const incomplete = hasMissingEntry(reported);
+	const mayStart = options.mounted === true && options.canUpgrade === true && !incomplete && !meta.stale && meta.state === 'ready'
 		&& (phase === 'empty' || phase === 'done' || phase === 'failed');
-	const steps = Object.freeze((value?.steps ?? []).map(step => Object.freeze({
+	const steps = Object.freeze((incomplete ? [] : reported).map(step => Object.freeze({
 		name: step.name, status: step.status, error: step.error ?? null
 	})));
 	const next = meta.state === 'restricted' ? 'restricted' : meta.state === 'loading' ? 'wait'
-		: meta.retry || phase === 'unknown' ? 'retry' : activeJob ? 'monitor'
+		: meta.retry || incomplete || phase === 'unknown' ? 'retry' : activeJob ? 'monitor'
 		: phase === 'resumed' || phase === 'failed' ? 'recovery'
 		: mayStart ? 'review' : 'view-only';
 	return Object.freeze({
-		...meta, phase, next, mayStart, steps, failedStep: steps.find(step => step.status === 'failed') ?? null,
-		poll: options.mounted && activeJob, cancel: activeJob ? options.cancel : 'none'
+		...meta, retry: meta.retry || (incomplete && next === 'retry'), phase, next, mayStart, steps,
+		failedStep: steps.find(step => step.status === 'failed') ?? null,
+		poll: options.mounted === true && activeJob, cancel: activeJob ? options.cancel : 'none'
 	});
 }
 
 export function hostingView(phase: string, remedy: string | null, canViewOffice: boolean) {
 	return Object.freeze({
 		historicalPhase: phase, remedy, runtime: 'unconfirmed', managedInstallEnabled: false,
-		officeLink: canViewOffice ? '/admin/office' : null
+		officeLink: canViewOffice === true ? '/admin/office' : null
 	});
 }
 
@@ -363,21 +390,24 @@ type Selection =
 	| Readonly<{ kind: 'delete'; record: ReturnType<typeof runView>['selected'] }>;
 
 export function reviewSelection(selection: Selection, permitted: boolean) {
-	if (!permitted) return Object.freeze({ kind: 'restricted' } as const);
+	if (permitted !== true) return Object.freeze({ kind: 'restricted' } as const);
 	switch (selection.kind) {
 		case 'deploy': {
+			if (hasMissingEntry(selection.hosts)) return Object.freeze({ kind: 'missing-host' } as const);
 			const hosts = selection.hosts.map(host => host.trim().toLowerCase());
 			if (hosts.length !== 3 || hosts.includes('')) return Object.freeze({ kind: 'missing-host' } as const);
-			if (new Set(hosts).size !== 3) return Object.freeze({ kind: 'duplicate-host' } as const);
+			if (new SvelteSet(hosts).size !== 3) return Object.freeze({ kind: 'duplicate-host' } as const);
 			const nodes = Object.freeze(hosts.map((host, i) =>
 				Object.freeze({ host, role: i === 0 ? 'primary' : 'standby' })));
 			return Object.freeze({ kind: 'deploy', nodes } as const);
 		}
-		case 'import':
-			if (!selection.valid || !selection.name.trim() || !selection.target.trim()) {
+		case 'import': {
+			const { kind, name, target, scope, valid } = selection;
+			if (valid !== true || !name.trim() || !target.trim()) {
 				return Object.freeze({ kind: 'invalid-file' } as const);
 			}
-			return Object.freeze({ ...selection });
+			return Object.freeze({ kind, name, target, scope, valid });
+		}
 		case 'delete': {
 			const record = selection.record;
 			if (!record?.created || (record.status !== 'completed' && record.status !== 'failed')) {
@@ -411,10 +441,11 @@ export function decide(previous: Confirmation, event: Decision | MockReceipt): C
 		if (state !== 'review' && state !== 'failed') return previous;
 		if (event === 'cancel') return Object.freeze({ ...previous, state: 'cancelled' });
 		if (review.kind !== 'deploy' && review.kind !== 'import' && review.kind !== 'delete') return previous;
+		if (!canIncrement(previous.mockSubmissions)) return previous;
 		return Object.freeze({ ...previous, state: 'pending', mockSubmissions: previous.mockSubmissions + 1 });
 	}
 	if (state !== 'pending') return previous;
-	if (review.kind === 'import' && typeof event === 'object'
+	if (review.kind === 'import' && event !== null && typeof event === 'object'
 		&& count(event.imported) !== null && count(event.skipped) !== null) {
 		return Object.freeze({
 			...previous, imported: event.imported, skipped: event.skipped,

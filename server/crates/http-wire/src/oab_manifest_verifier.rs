@@ -139,7 +139,8 @@ impl VerifiedManifest {
         if seq == 0 || seq > full.seq {
             return Err(oab_binpatch::Error::InvalidSequence.into());
         }
-        if cache.revision.size > MAX_FILE_BYTES
+        let diffs = self.diffs.iter().map(Download::file);
+        if !cache.revision.valid_source_size(diffs)
             || u32::try_from(cache.bytes.len()) != Ok(cache.revision.size)
         {
             return Err(FallbackToFullOab);
@@ -560,6 +561,20 @@ mod tests {
             book.plan(ACTIVE, Some(cache(u32::MAX - 1))),
             Err(Error::FallbackToFullOab)
         );
+    }
+
+    #[test]
+    fn invalid_cache_size_requires_fallback_even_when_full_wins() {
+        let book = verify(&xml(5, 48, &[4, 5])).unwrap();
+        for (seq, size) in [(3, 11), (4, 12)] {
+            let mut cached = cache(seq);
+            cached.bytes = &cached.bytes[..size];
+            cached.revision.size = u32::try_from(size).unwrap();
+            assert_eq!(
+                book.plan(ACTIVE, Some(cached)),
+                Err(Error::FallbackToFullOab)
+            );
+        }
     }
 
     #[test]

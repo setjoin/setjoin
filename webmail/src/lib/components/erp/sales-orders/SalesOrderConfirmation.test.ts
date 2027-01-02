@@ -1,8 +1,10 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import { access, discounted, draft, fulfillment, order } from './fixtures';
+import type { ConfirmationRequest } from './salesOrder';
 import SalesOrderConfirmation from './SalesOrderConfirmation.svelte';
 
 const network = vi.fn();
@@ -155,14 +157,176 @@ describe('SalesOrderConfirmation', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('All lines cover their cost');
 	});
 
-	it('keeps a single pending and completed request across equivalent snapshot refreshes', async () => {
+	it.each(['before submission', 'while pending'])('rechecks a grant revoked in place %s', async timing => {
+		const grant = { ...access };
+		const pending = Promise.withResolvers<void>();
+		const onConfirm = vi.fn(() => pending.promise);
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body, props: { ...draft, access: grant, onConfirm }
+		});
+		try {
+			await tick();
+			const button = screen.getByRole('button');
+			if (timing === 'while pending') {
+				await fireEvent.click(button);
+				expect(screen.getByRole('status')).toHaveTextContent('Requesting confirmation');
+			}
+			grant.revoked = true;
+			if (timing === 'before submission') await fireEvent.click(button);
+			pending.resolve();
+			await pending.promise;
+			await tick();
+			expect(onConfirm).toHaveBeenCalledTimes(timing === 'while pending' ? 1 : 0);
+			expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+			expect(screen.queryByText(order.orderId)).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('requires another click after an in-place price edit changes the review', async () => {
+		const line = { ...order.lines[0] };
+		const onConfirm = vi.fn();
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body, props: { ...draft, order: { ...order, lines: [line] }, onConfirm }
+		});
+		try {
+			await tick();
+			expect(screen.getByText('USD 36.00')).toBeInTheDocument();
+			line.unitPriceMinor = 1300;
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onConfirm).not.toHaveBeenCalled();
+			expect(screen.getByText('USD 39.00')).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
+				orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5'
+			});
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('shows an in-place price drop before a new below-cost grant permits submission', async () => {
+		const line = { ...order.lines[0] };
+		const grants = new SvelteSet<string>();
+		const grant = { ...access, get canConfirmBelowCost() { return grants.has('override'); } };
+		const onConfirm = vi.fn();
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body,
+			props: { ...draft, access: grant, order: { ...order, lines: [line] }, onConfirm }
+		});
+		try {
+			await tick();
+			expect(screen.getByText('USD 36.00')).toBeInTheDocument();
+			line.unitPriceMinor = 799;
+			grants.add('override');
+			await tick();
+			expect(screen.getByRole('status')).toHaveTextContent('authorized to confirm below cost');
+			expect(screen.getByText('L-1')).toBeInTheDocument();
+			expect(screen.getByText('-USD 0.03')).toBeInTheDocument();
+			expect(onConfirm).not.toHaveBeenCalled();
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onConfirm).toHaveBeenCalledTimes(1);
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('ignores clicks before the new action or delivery is rendered', async () => {
+		const changes = new SvelteSet<string>();
+		const onConfirm = vi.fn();
+		const next = { ...fulfillment, deliveryId: 'DL-99' };
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body,
+			props: {
+				...draft,
+				get onConfirm() { return changes.has('submit') ? onConfirm : undefined; },
+				get fulfillment() { return changes.has('delivery') ? next : fulfillment; }
+			}
+		});
+		try {
+			await tick();
+			const check = screen.getByRole('button', { name: 'Check order' });
+			changes.add('submit');
+			check.click();
+			expect(onConfirm).not.toHaveBeenCalled();
+			await tick();
+
+			const submit = screen.getByRole('button', { name: 'Request confirmation' });
+			expect(screen.getByText(fulfillment.deliveryId)).toBeInTheDocument();
+			changes.add('delivery');
+			submit.click();
+			expect(onConfirm).not.toHaveBeenCalled();
+			await tick();
+
+			expect(screen.getByText(next.deliveryId)).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button', { name: 'Request confirmation' }));
+			expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
+				orderId: 'SO-42', deliveryId: 'DL-99', invoiceId: 'INV-5'
+			});
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('relabels a local check before a callback added to plain props can run', async () => {
+		const onConfirm = vi.fn();
+		let attached = false;
+		const component = mount(SalesOrderConfirmation, {
+			target: document.body,
+			props: { ...draft, get onConfirm() { return attached ? onConfirm : undefined; } }
+		});
+		try {
+			await tick();
+			const check = screen.getByRole('button', { name: 'Check order' });
+			attached = true;
+			await fireEvent.click(check);
+			expect(onConfirm).not.toHaveBeenCalled();
+			await fireEvent.click(screen.getByRole('button', { name: 'Request confirmation' }));
+			expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
+				orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5'
+			});
+		} finally {
+			await unmount(component);
+		}
+	});
+
+	it('allows submission after a local check but keeps the request locked across callback changes', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onConfirm = vi.fn(() => pending.promise);
+		const { rerender } = render(SalesOrderConfirmation, draft);
+		await fireEvent.click(screen.getByRole('button', { name: 'Check order' }));
+		await rerender({ onConfirm });
+		await fireEvent.click(screen.getByRole('button', { name: 'Request confirmation' }));
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+
+		await rerender({ onConfirm: undefined });
+		await rerender({ onConfirm });
+		expect(screen.getByRole('status')).toHaveTextContent('Requesting confirmation');
+		expect(screen.getByRole('button')).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		await rerender({ onConfirm: undefined });
+		await rerender({ onConfirm });
+		expect(screen.getByRole('status')).toHaveTextContent('Confirmation requested.');
+		expect(screen.getByRole('button')).toBeDisabled();
+	});
+
+	it('keeps a single pending and completed request across equivalent refreshes and line reordering', async () => {
 		const pending = Promise.withResolvers<void>();
 		const onConfirm = vi.fn(() => pending.promise);
 		const { rerender } = render(SalesOrderConfirmation, { ...draft, onConfirm });
 		await fireEvent.click(screen.getByRole('button'));
+		const reversed = order.lines.slice().reverse();
 		for (const snapshot of [
 			{ access: { ...access, canConfirmBelowCost: false } },
 			{ order: { ...order, lines: order.lines.map(line => ({ ...line })) } },
+			{ order: { ...order, lines: reversed } },
 			{ fulfillment: { ...fulfillment } }
 		]) {
 			await rerender(snapshot);
@@ -171,12 +335,15 @@ describe('SalesOrderConfirmation', () => {
 			await fireEvent.click(screen.getByRole('button'));
 			expect(onConfirm).toHaveBeenCalledTimes(1);
 		}
+		expect(reversed.map(line => line.lineId)).toEqual(['L-2', 'L-1']);
 		pending.resolve();
 		await pending.promise;
 		await tick();
 		await rerender({ access: { ...access }, order: { ...order } });
 		expect(screen.getByRole('status')).toHaveTextContent('Confirmation requested.');
 		expect(screen.getByRole('button')).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onConfirm).toHaveBeenCalledTimes(1);
 	});
 
 	it.each([
@@ -255,6 +422,23 @@ describe('SalesOrderConfirmation', () => {
 		await tick();
 		expect(status).toHaveTextContent('Confirmation blocked');
 		expect(button).toBeDisabled();
+	});
+
+	it('retries with only the reviewed references after a failed callback mutates its argument', async () => {
+		const onConfirm = vi.fn<(request: ConfirmationRequest) => void>()
+			.mockImplementationOnce(request => {
+				Object.assign(request, { deliveryId: 'DL-99', companyId: 'company-b' });
+				throw new Error();
+			});
+		render(SalesOrderConfirmation, { ...draft, onConfirm });
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		expect(screen.getByRole('status')).toHaveTextContent('The request failed');
+		await fireEvent.click(button);
+		expect(onConfirm).toHaveBeenCalledTimes(2);
+		expect(onConfirm.mock.calls[1][0]).toStrictEqual({
+			orderId: 'SO-42', deliveryId: 'DL-12', invoiceId: 'INV-5'
+		});
 	});
 
 	it('allows a retry after a failed handoff without showing private error details', async () => {

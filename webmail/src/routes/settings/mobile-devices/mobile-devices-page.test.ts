@@ -4,7 +4,7 @@ import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import * as login from '$lib/offline/mailLogin';
-import { authGeneration, user } from '$lib/stores/auth';
+import { authenticated, authGeneration, authInitializing, user } from '$lib/stores/auth';
 import { discoveryRevision, jmapSession, sessionResolved } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
@@ -167,6 +167,56 @@ describe('/settings/mobile-devices', () => {
 		expect(within(second).queryByRole('button')).toBeNull();
 	});
 
+	it('keeps a wipe locked across same-account updates until a new inventory arrives', async () => {
+		const { wipe, publish } = await inventory();
+		const request = Promise.withResolvers<void>();
+		wipe.mockReturnValueOnce(request.promise);
+		await fireEvent.click(button('Remote wipe'));
+		await fireEvent.click(button('Wipe device'));
+		user.update(account => account && { ...account });
+		await tick();
+		expect(panel()).toHaveTextContent('Sending request');
+		expect(screen.queryByRole('button')).toBeNull();
+		request.resolve();
+		await request.promise;
+		await tick();
+		user.update(account => account && { ...account });
+		await tick();
+		expect(panel()).toHaveTextContent('Waiting for updated device status');
+		expect(screen.queryByRole('button')).toBeNull();
+		await publish({ devices: [{ ...phone, state: 'WipePending' }] });
+		expect(panel()).toHaveTextContent('Wipe pending');
+		expect(wipe).toHaveBeenCalledOnce();
+	});
+
+	it('keeps a wipe locked when authentication is rechecked without a new inventory', async () => {
+		const { wipe, publish } = await inventory();
+		const request = Promise.withResolvers<void>();
+		wipe.mockReturnValueOnce(request.promise);
+		await fireEvent.click(button('Remote wipe'));
+		await fireEvent.click(button('Wipe device'));
+		authInitializing.set(true);
+		await tick();
+		expect(screen.queryByRole('region')).toBeNull();
+		authInitializing.set(false);
+		await tick();
+		expect(panel()).toHaveTextContent('Sending request');
+		expect(screen.queryByRole('button')).toBeNull();
+
+		authInitializing.set(true);
+		await tick();
+		request.resolve();
+		await request.promise;
+		await tick();
+		authInitializing.set(false);
+		await tick();
+		expect(panel()).toHaveTextContent('Waiting for updated device status');
+		expect(screen.queryByRole('button')).toBeNull();
+		await publish({ devices: [{ ...phone, state: 'WipePending' }] });
+		expect(panel()).toHaveTextContent('Wipe pending');
+		expect(wipe).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a wipe locked across refreshes and gives a pending ACK priority over a late failure', async () => {
 		const { wipe, publish } = await inventory();
 		const request = Promise.withResolvers<void>();
@@ -245,6 +295,21 @@ describe('/settings/mobile-devices', () => {
 		expect(within(panel()).getByRole('alert')).toHaveTextContent('ActiveSync devices are unavailable.');
 		expect(screen.queryByRole('list')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('waits during authentication and stops waiting for discovery after sign-out', async () => {
+		await inventory();
+		expect(panel()).toBeVisible();
+		authInitializing.set(true);
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Loading...');
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+		expect(screen.queryByRole('region')).toBeNull();
+		authenticated.set(false);
+		sessionResolved.set(false);
+		authInitializing.set(false);
+		await tick();
+		expectDenied();
 	});
 
 	it('keeps the heading and both live regions through discovery, display and Mail revocation', async () => {

@@ -22,6 +22,111 @@ pub enum Action<'a> {
     MarkRead,
 }
 
+fn valid_address_literal(inner: &str) -> bool {
+    // RFC 5321 §4.1.3 permits one to three decimal digits per IPv4 octet.
+    match inner.split_once(':') {
+        None => {
+            inner.split('.').count() == 4
+                && inner.split('.').all(|part| {
+                    part.len() <= 3
+                        && part.bytes().all(|b| b.is_ascii_digit())
+                        && part.parse::<u8>().is_ok()
+                })
+        }
+        Some((tag, value)) => {
+            tag.eq_ignore_ascii_case("IPv6") && value.parse::<std::net::Ipv6Addr>().is_ok()
+        }
+    }
+}
+
+// Count the ASCII label octets without building a second address (RFC 3492 §§6.1, 6.3).
+// The SMTP path bound limits each delta to at most 255 times the Unicode range.
+fn dns_label_len(label: &str) -> usize {
+    if label.is_ascii() {
+        return label.len();
+    }
+    let basic = label.bytes().filter(u8::is_ascii).count();
+    let mut len = 4 + basic + usize::from(basic != 0); // xn-- and optional delimiter
+    let mut handled = basic;
+    let (mut n, mut delta, mut bias) = (128, 0, 72);
+    let points = || label.chars().map(|c| c as usize);
+    while let Some(next) = points().filter(|&c| c >= n).min() {
+        delta += (next - n) * (handled + 1);
+        for c in points() {
+            if c < next {
+                delta += 1;
+            }
+            if c != next {
+                continue;
+            }
+            let mut q = delta;
+            let mut k = 36usize;
+            loop {
+                len += 1;
+                let threshold = k.saturating_sub(bias).clamp(1, 26);
+                if q < threshold {
+                    break;
+                }
+                q = (q - threshold) / (36 - threshold);
+                k += 36;
+            }
+            let mut scaled = delta / if handled == basic { 700 } else { 2 };
+            handled += 1;
+            scaled += scaled / handled;
+            bias = 0;
+            while scaled > 455 {
+                scaled /= 35;
+                bias += 36;
+            }
+            bias += 36 * scaled / (scaled + 38);
+            delta = 0;
+        }
+        delta += 1;
+        n = next + 1;
+    }
+    len
+}
+
+fn valid_forward_parts(user: &str, domain: &str) -> bool {
+    let dot_atom = |part: &str| {
+        !part.contains(['"', '\\', '[', ']', '(', ')', '<', '>', ':'])
+            && !part.split('.').any(str::is_empty)
+    };
+    if let Some(inner) = user.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '"' || (c == '\\' && !matches!(chars.next(), Some(' '..='~'))) {
+                return false;
+            }
+        }
+    } else if !dot_atom(user) {
+        return false;
+    }
+    match domain.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(inner) => valid_address_literal(inner),
+        None => {
+            // RFC 6531 §3.3 requires ASCII dots between U-labels.
+            if domain.contains(['\u{3002}', '\u{ff0e}', '\u{ff61}']) {
+                return false;
+            }
+            let mut wire_len = 1; // terminating root label
+            domain.split('.').all(|label| {
+                let len = dns_label_len(label);
+                wire_len += 1 + len;
+                (1..=63).contains(&len)
+                    && wire_len <= 255
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    // RFC 5891 §5.4 reserves positions 3–4 in U-labels, counted in code points.
+                    && (label.is_ascii() || !label.chars().skip(2).take(2).eq(['-', '-']))
+                    && label
+                        .bytes()
+                        .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'-')
+            })
+        }
+    }
+}
+
 impl Action<'_> {
     fn check_size(self) -> Result<(), Error> {
         match self {
@@ -39,10 +144,11 @@ impl Action<'_> {
             Self::MoveToRole(v) => ("move to folder role", v),
             Self::Categorize(v) => ("categorize", v),
             Self::ForwardTo(v) => {
-                text(v, 320)?;
+                // RFC 5321 §4.5.3.1: the 256-octet path includes both angle brackets.
+                text(v, 254)?;
                 let (user, domain) = v.split_once('@').ok_or(Error::Invalid)?;
-                if user.is_empty()
-                    || domain.is_empty()
+                text(user, 64)?;
+                if !valid_forward_parts(user, domain)
                     || domain.contains('@')
                     || v.contains([',', ';'])
                     || v.contains(char::is_whitespace)
@@ -54,7 +160,10 @@ impl Action<'_> {
             Self::Flag => return Ok("flag"),
             Self::MarkRead => return Ok("mark read"),
         };
-        label(target)?;
+        text(target, 320)?;
+        if target.trim().is_empty() || target.chars().any(char::is_control) {
+            return Err(Error::Invalid);
+        }
         Ok(name)
     }
 }
@@ -350,6 +459,9 @@ impl Row<'_> {
     pub(super) fn check(self, scope: Scope, kind: Kind) -> Result<(), Error> {
         self.check_draft(scope, kind)?;
         label(self.name)?;
+        if matches!(self.item, Item::Template { subject, .. } if subject.contains(['\r', '\n'])) {
+            return Err(Error::Invalid);
+        }
         if let Item::Step { icon, actions, .. } = self.item {
             if !ICONS.iter().any(|(key, _)| *key == icon) || actions.is_empty() {
                 return Err(Error::Invalid);

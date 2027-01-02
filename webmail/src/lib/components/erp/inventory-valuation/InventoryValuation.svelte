@@ -46,8 +46,11 @@
 	let standardCostMinor = $state('125');
 	let movements = $state(exampleMovements());
 	let nextId = 4;
+	let prevKey: string | null | undefined;
 
 	$effect.pre(() => {
+		if (scopeKey === prevKey) return;
+		prevKey = scopeKey;
 		movements = scopeKey ? exampleMovements() : [];
 		method = 'fifo';
 		standardCostMinor = '125';

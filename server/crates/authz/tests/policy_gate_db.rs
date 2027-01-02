@@ -159,7 +159,13 @@ fn sign_hs256(kid: &str, claims: &Value) -> String {
     format!("{signing_input}.{sig}")
 }
 
+const ATT_HEADER: &str = r#"{"alg":"HS256","typ":"JWT","kid":"mailserver-mail-attachment-1"}"#;
+
 fn sign_attachment_token(secret: &[u8], claims: &Value) -> String {
+    sign_attachment_raw(secret, ATT_HEADER, &claims.to_string())
+}
+
+fn sign_attachment_raw(secret: &[u8], header: &str, claims: &str) -> String {
     // Exact match with token::attachment: RFC 5869 salt="mailserver-mail-attachment-token-v1", no info
     let mut extract =
         Hmac::<Sha256>::new_from_slice(b"mailserver-mail-attachment-token-v1").unwrap();
@@ -168,14 +174,34 @@ fn sign_attachment_token(secret: &[u8], claims: &Value) -> String {
     let mut expand = Hmac::<Sha256>::new_from_slice(&prk).unwrap();
     expand.update(&[1]);
     let key = expand.finalize().into_bytes();
-    let header = URL_SAFE_NO_PAD
-        .encode(r#"{"alg":"HS256","typ":"JWT","kid":"mailserver-mail-attachment-1"}"#);
-    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let header = URL_SAFE_NO_PAD.encode(header);
+    let payload = URL_SAFE_NO_PAD.encode(claims);
     let signing_input = format!("{header}.{payload}");
     let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
     mac.update(signing_input.as_bytes());
     let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{signing_input}.{sig}")
+}
+
+#[test]
+fn attachment_rejects_duplicate_header_and_claim_names() {
+    let claims = json!({
+        "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access",
+        "scp": "mail-attachment", "uid": 42, "iat": 100, "exp": 400,
+        "attachment": {"mailbox_id": 7}
+    })
+    .to_string();
+    let accepts = |header: &str, payload: &str| {
+        let token = sign_attachment_raw(ATT_SECRET, header, payload);
+        setjoin_authz::runtime::Proof::attachment(&token, ISSUER, 200.0, &[ATT_SECRET]).is_some()
+    };
+    assert!(accepts(ATT_HEADER, &claims));
+    let header = ATT_HEADER.replacen('{', r#"{"kid":"other","#, 1);
+    assert!(!accepts(&header, &claims));
+    let duplicate = claims.replacen('{', r#"{"e\u0078p":150,"#, 1);
+    assert!(!accepts(ATT_HEADER, &duplicate));
+    let nested = claims.replace(r#""mailbox_id":7"#, r#""mailbox_id":8,"mailbox_id":7"#);
+    assert!(!accepts(ATT_HEADER, &nested));
 }
 
 fn now_unix() -> i64 {
@@ -863,8 +889,8 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
 
     for (perm_str, want_read, want_mutate, want_submit, want_send_as, want_collaborate, want_cal) in [
         ("full_access", true, true, false, false, true, true),
-        ("send_as", true, false, true, true, true, false),
-        ("send_on_behalf", true, false, true, false, true, false),
+        ("send_as", false, false, true, true, true, false),
+        ("send_on_behalf", false, false, true, false, true, false),
         ("read", true, false, false, false, false, false),
         ("manage_calendar", false, false, false, false, false, true),
     ] {
@@ -887,6 +913,14 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
         assert_eq!(p.require_read().is_ok(), want_read, "{perm_str} read");
         assert_eq!(p.require_mutate().is_ok(), want_mutate, "{perm_str} mutate");
         assert_eq!(p.require_submit().is_ok(), want_submit, "{perm_str} submit");
+        if want_submit {
+            let metadata = p.require_submit().unwrap().metadata_read();
+            assert!(factory.begin_mailbox_read(&metadata).await.is_err());
+            assert!(factory
+                .begin_mailbox_read_repeatable(&metadata)
+                .await
+                .is_err());
+        }
         assert_eq!(
             p.require_send_as().is_ok(),
             want_send_as,
@@ -1643,14 +1677,13 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
 
     // 2. Stage 1 & 2: AttachmentTransfer admits narrow token; WebSocket requires cookie;
     //    Negotiate two-phase ThreatGate burns rate limit ONCE!
-    assert!(gate
-        .admit(&base_req(
-            ProtocolSurface::AttachmentTransfer,
-            GateCredential::AttachmentToken(&att_jwt),
-            None,
-        ))
-        .await
-        .is_ok());
+    let mut attachment = base_req(
+        ProtocolSurface::AttachmentTransfer,
+        GateCredential::AttachmentToken(&att_jwt),
+        None,
+    );
+    attachment.path = "/api/mail-attachment/blob-1";
+    assert!(gate.admit(&attachment).await.is_ok());
     assert_eq!(
         gate.admit(&base_req(
             ProtocolSurface::WebSocket,
@@ -2779,8 +2812,8 @@ async fn agent_access_policy_gate_surface_matrix() {
 
     let grant_id: String = owner
         .query_one(
-            "INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at) \
-             VALUES ($1, 'Alice Agent', $2, 'sja_live', ARRAY['mail:read','drive:read']::text[], now() + interval '30 days') \
+            "INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at, allow_delegated_mailboxes) \
+             VALUES ($1, 'Alice Agent', $2, 'sja_live', ARRAY['mail:read','drive:read']::text[], now() + interval '30 days', FALSE) \
              RETURNING id::text",
             &[&alice.user, &tok_hash],
         )
@@ -2869,6 +2902,90 @@ async fn agent_access_policy_gate_surface_matrix() {
     assert_eq!(agent.user().get(), alice.user);
     assert!(agent.has_scope("mail:read"));
     assert!(agent.has_scope("drive:read"));
+    let user = adm.mint_user(&factory).await.unwrap();
+    assert_eq!(user.agent_grant_id(), Some(grant_id.as_str()));
+    assert!(matches!(
+        adm.to_authorized(factory.app_pool(), false).await,
+        Err(GateDenial::InvalidCredential)
+    ));
+    assert!(adm
+        .to_push_identity()
+        .command_authorization(factory.app_pool())
+        .await
+        .is_none());
+
+    owner
+        .execute(
+            "INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES($1, 'calendar', FALSE) \
+             ON CONFLICT(user_id, app) DO UPDATE SET enabled = FALSE",
+            &[&alice.user],
+        )
+        .await
+        .unwrap();
+    let mut denied = req_for(ProtocolSurface::Agent, &raw_tok, None);
+    denied.required_app = Some("calendar");
+    let (reason, audit_user) = gate
+        .admit_with_denied_user(&denied, None)
+        .await
+        .unwrap_err();
+    assert_eq!(reason, GateDenial::EntitlementDenied("calendar".into()));
+    assert_eq!(
+        audit_user.unwrap().agent_grant_id(),
+        Some(grant_id.as_str())
+    );
+    owner
+        .execute(
+            "DELETE FROM user_app_entitlements WHERE user_id = $1 AND app = 'calendar'",
+            &[&alice.user],
+        )
+        .await
+        .unwrap();
+
+    let own = adm.mint_primary_mailbox(&factory).await.unwrap();
+    assert!(own.authority().is_owner());
+    assert_eq!(own.agent_grant_id(), Some(grant_id.as_str()));
+    let bob = fixture::account(&owner, "ag719-bob").await.unwrap();
+    let target = MailboxId::new(bob.mailbox).unwrap();
+    owner
+        .execute(
+            "INSERT INTO mailbox_delegates(mailbox_id, user_id, permission, granted_by) \
+             VALUES ($1, $2, 'read', $3)",
+            &[&bob.mailbox, &alice.user, &bob.user],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        adm.mint_mailbox(&factory, target).await,
+        Err(PrincipalError::Forbidden(_))
+    ));
+    owner
+        .execute(
+            "UPDATE agent_grants SET allow_delegated_mailboxes = TRUE \
+             WHERE id = $1::text::uuid AND user_id = $2",
+            &[&grant_id, &alice.user],
+        )
+        .await
+        .unwrap();
+    let opted_in = gate
+        .admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+        .await
+        .unwrap();
+    let delegated = opted_in.mint_mailbox(&factory, target).await.unwrap();
+    assert_eq!(delegated.agent_grant_id(), Some(grant_id.as_str()));
+    assert!(delegated.require_read().is_ok());
+    assert!(delegated.require_mutate().is_err());
+    owner
+        .execute(
+            "DELETE FROM mailbox_delegates WHERE mailbox_id = $1 AND user_id = $2",
+            &[&bob.mailbox, &alice.user],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        opted_in.mint_mailbox(&factory, target).await,
+        Err(PrincipalError::Forbidden(_))
+    ));
+    fixture::remove(&owner, &bob).await.unwrap();
 
     // 3. sja_... rejected on all non-Agent surfaces even when feature.agent_access is ON.
     for surface in ProtocolSurface::ALL {
@@ -3061,7 +3178,7 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
         .as_secs() as i64;
     let resource = "https://mail.ag720.test/mcp";
 
-    let valid_jwt = keys.sign_es256(&json!({
+    let valid_claims = json!({
         "iss": ISSUER,
         "sub": alice.user.to_string(),
         "uid": alice.user,
@@ -3077,7 +3194,8 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
         "iat": now_ts,
         "nbf": now_ts,
         "exp": now_ts + 900,
-    }));
+    });
+    let valid_jwt = keys.sign_es256(&valid_claims);
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -3170,6 +3288,29 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
     assert_eq!(agent.user().get(), alice.user);
     assert!(agent.has_scope("mail:read"));
     assert!(agent.has_scope("drive:read"));
+
+    for (field, value) in [
+        ("iat", json!(i64::MIN)),
+        ("iat", json!(now_ts + 900)),
+        ("aud", json!([resource, null])),
+        ("scope", json!("mail:read\tdrive:read")),
+        ("scope", json!("mail:read  drive:read")),
+        ("scope", json!("mail:read drive:read ")),
+        ("scope", json!("mail:read bad\"scope")),
+        ("scope", json!("mail:read bad\\scope")),
+        ("scope", json!("mail:read\u{a0}drive:read")),
+    ] {
+        let mut claims = valid_claims.clone();
+        claims[field] = value;
+        let jwt = keys.sign_es256(&claims);
+        let req = make_req(ProtocolSurface::Agent, &jwt, resource, &headers, now_ts);
+        assert_eq!(
+            gate.admit(&req).await.unwrap_err(),
+            GateDenial::InvalidCredential,
+            "invalid {field} = {}",
+            claims[field]
+        );
+    }
 
     // 3. Rejected on all 11 other surfaces.
     for surface in ProtocolSurface::ALL {
@@ -4049,9 +4190,14 @@ async fn policy_gate_attachment_transfer_jwt_first_fallback_previous_secret_and_
         req.path = path;
         let adm = gate.admit(&req).await.expect("attachment fallback admits");
         assert_eq!(adm.auth_kind(), AuthKind::AttachmentToken);
+        req.credential = GateCredential::AttachmentToken(tok);
+        assert_eq!(
+            gate.admit(&req).await.unwrap().auth_kind(),
+            AuthKind::AttachmentToken
+        );
     }
 
-    // 3. Attachment token passed as Jwt on POST /api/mail-attachment/* or GET /api/jmap MUST be refused
+    // 3. Both credential forms require an attachment download method and path.
     for (method, path) in [
         ("POST", "/api/mail-attachment/blob-1"),
         ("GET", "/api/jmap"),
@@ -4066,6 +4212,11 @@ async fn policy_gate_attachment_transfer_jwt_first_fallback_previous_secret_and_
         );
         req.method = method;
         req.path = path;
+        assert_eq!(
+            gate.admit(&req).await.unwrap_err(),
+            GateDenial::InvalidCredential
+        );
+        req.credential = GateCredential::AttachmentToken(&att_cur);
         assert_eq!(
             gate.admit(&req).await.unwrap_err(),
             GateDenial::InvalidCredential
@@ -4194,6 +4345,7 @@ async fn policy_gate_attachment_transfer_jwt_first_fallback_previous_secret_and_
         GateCredential::AttachmentToken(&att_sif),
         None,
     );
+    sif_req.path = "/mail-attachment/blob-sif";
     sif_req.now_secs = Some(now as f64);
     assert_eq!(
         gate.admit(&sif_req).await.unwrap_err(),
@@ -5376,11 +5528,11 @@ async fn slice1_t679_optional_guest_belt_dav_device_bound_and_ws_guest_mailbox()
         .expect("active guest with primary mailbox must be admitted on WebSocket");
     assert!(ws_adm.is_guest());
     assert!(ws_adm.primary_mailbox().is_some());
-    gate.revalidate_push_session(&ws_adm, &["chat"], now as i64)
+    gate.revalidate_push_session(&ws_adm, &["chat"], now)
         .await
         .expect("guest with chat entitlement must pass revalidate_push_session");
     assert_eq!(
-        gate.revalidate_push_session(&ws_adm, &["drive"], now as i64)
+        gate.revalidate_push_session(&ws_adm, &["drive"], now)
             .await
             .unwrap_err(),
         GateDenial::EntitlementDenied("drive".into())
@@ -5467,7 +5619,7 @@ async fn slice1_t679_optional_guest_belt_dav_device_bound_and_ws_guest_mailbox()
         "mailserver-drive-native-1",
         &json!({
             "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access", "scp": "drive",
-            "uid": alice.user, "email": alice_email, "exp": now as i64 + 300
+            "uid": alice.user, "email": alice_email, "exp": now + 300
         }),
     );
     let drive_adm = gate
@@ -5922,8 +6074,8 @@ async fn policy_gate_denylist_subscription_and_edge_branches_db() {
         .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
     let owner = db.connect().await.unwrap();
     let alice = fixture::account(&owner, "pg-edge2-alice").await.unwrap();
-    let app = AppPool::from_dsn(&db.app_dsn(), 4).unwrap();
-    let admin = AdminWorkerPool::from_dsn(&db.worker_dsn(), 2).unwrap();
+    let app = AppPool::from_dsn(db.app_dsn(), 4).unwrap();
+    let admin = AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
 
     // 1. Live SessionDenylist ListenHub subscription + valid & malformed NOTIFY
     let (stop_tx, _stop_rx) = watch::channel(false);
@@ -7018,4 +7170,423 @@ async fn p4_authz_critical_branches_db() {
     fixture::remove(&owner, &guest).await.unwrap();
     fixture::remove(&owner, &bob).await.unwrap();
     fixture::remove(&owner, &alice).await.unwrap();
+}
+
+// #727 and sql/reducers/CONTRACTS.md: a scoped read needs live reach and committed core audit.
+#[tokio::test]
+async fn agent_audit_rechecks_scope_and_policy_after_mint() {
+    use setjoin_authz::principals::agent_audit::{
+        AgentAuditAction, AgentAuditFailure, AuditQueryFilter,
+    };
+    use setjoin_pg::AdminWorkerPool;
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("agent_audit_ou").expect("agent audit requires a disposable database");
+    let owner = db.connect().await.unwrap();
+    let app = AppPool::from_dsn(db.app_dsn(), 2).unwrap();
+    let worker = db.worker.as_deref().expect("DB_WORKER_DSN is required");
+    assert!(
+        worker != db.app_dsn(),
+        "separate app and worker roles required"
+    );
+    let pool = AdminWorkerPool::from_dsn(worker, 2)
+        .unwrap()
+        .with_audit_keys("22".repeat(32), "33".repeat(32));
+    let factory = TxFactory::without_listener(app, Some(pool));
+    let actor = fixture::account(&owner, "agent-auditor").await.unwrap();
+    let target = fixture::account(&owner, "agent-target").await.unwrap();
+
+    let department = async |label: &str| -> i64 {
+        owner
+            .query_one(
+                "INSERT INTO departments(name, path, ldap_ou)
+                 VALUES ($1, '/' || $1, 'ou=' || $1 || ',dc=test') RETURNING id",
+                &[&format!("audit-{}{label}", actor.user)],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let home = department("").await;
+    let child = department("/child").await;
+    let other = department("-sibling").await;
+    let move_target = async |ou: i64| {
+        owner
+            .query_one(
+                "UPDATE users SET department_id = $1 WHERE id = $2 RETURNING id",
+                &[&ou, &target.user],
+            )
+            .await
+            .unwrap();
+    };
+    move_target(home).await;
+    let client = format!("audit-{}", actor.user);
+    let entry: i64 = owner
+        .query_one(
+            "INSERT INTO agent_audit_log(user_id, client_id, tool_or_action, outcome)
+             VALUES ($1, $2, 'mail_search', 'ok') RETURNING id",
+            &[&target.user, &client],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO agent_audit_log(user_id, client_id, tool_or_action, outcome, occurred_at)
+             VALUES ($1, $2, 'mail_search', 'ok', now() - interval '4000 days')",
+            &[&target.user, &client],
+        )
+        .await
+        .unwrap();
+    let role = async |label: &str| -> i64 {
+        owner
+            .query_one(
+                "INSERT INTO admin_role_groups(name, permissions, sod_class)
+                 VALUES ($1, ARRAY['audit.export'], 'audit') RETURNING id",
+                &[&format!("audit-{label}-{}", actor.user)],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let original = role("original").await;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id, role_group_id, scope_type, scope_id)
+             VALUES ($1, $2, 'ou', $3)",
+            &[&actor.user, &original, &home],
+        )
+        .await
+        .unwrap();
+
+    let keys = Arc::new(StaticKeys::new());
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys.clone(), ISSUER)
+        .with_denylist(MockDenylist::warm());
+    let now = now_unix();
+    let token = keys.sign_es256(&json!({
+        "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access", "admin": true,
+        "uid": actor.user, "iat": now - 5, "exp": now + 300,
+    }));
+    let admission = gate
+        .admit(&base_req(
+            ProtocolSurface::Http,
+            GateCredential::Jwt {
+                token: &token,
+                from_cookie: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let auth = admission
+        .to_authorized(factory.app_pool(), true)
+        .await
+        .unwrap();
+    assert!(auth.context().signed_admin());
+    let admin = factory
+        .mint_admin_from_authorized(&auth, "127.0.0.1")
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin.require_permission("audit.export"),
+        Err(PrincipalError::Forbidden(_))
+    ));
+    let query = admin.require_agent_audit(AgentAuditAction::Query).unwrap();
+    let export = admin.require_agent_audit(AgentAuditAction::Export).unwrap();
+    let filter = AuditQueryFilter {
+        user_id: Some(target.user),
+        ..Default::default()
+    };
+    let audit_count = async |action: &str| -> i64 {
+        owner
+            .query_one(
+                "SELECT count(*) FROM admin_audit_log
+                 WHERE user_id = $1 AND action = $2 AND target_type = 'agent_audit_log'
+                   AND ip = '127.0.0.1'::inet",
+                &[&actor.user, &action],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let check_entry = |rows: Vec<setjoin_pg::Row>| {
+        assert_eq!(rows.len(), 1);
+        let raw: &str = rows[0].get(0);
+        let data: Value = setjoin_contracts::json::parse_json(raw.as_bytes()).unwrap();
+        assert_eq!(data["total"], json!(1));
+        assert_eq!(data["hasMore"], json!(false));
+        assert_eq!(data["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(data["entries"][0]["id"], json!(entry));
+        assert_eq!(data["entries"][0]["userId"], json!(target.user));
+    };
+    check_entry(
+        factory
+            .run_agent_audit(&query, &filter, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(audit_count("agent_audit.query").await, 1);
+
+    // The inet cast fails in the audit write. The same filter otherwise returns data.
+    let bad_ip = factory
+        .mint_admin_from_authorized(&auth, "invalid-ip")
+        .await
+        .unwrap()
+        .require_agent_audit(AgentAuditAction::Query)
+        .unwrap();
+    assert!(matches!(
+        factory.run_agent_audit(&bad_ip, &filter, None).await,
+        Err(AgentAuditFailure::Database(e)) if e.sqlstate.as_deref() == Some("22P02")
+    ));
+    assert_eq!(audit_count("agent_audit.query").await, 1);
+    move_target(other).await;
+    assert!(matches!(
+        factory.run_agent_audit(&query, &filter, None).await,
+        Err(AgentAuditFailure::Forbidden)
+    ));
+    assert_eq!(audit_count("agent_audit.query").await, 2);
+    owner
+        .execute(
+            "UPDATE users SET department_id=NULL WHERE id=$1",
+            &[&target.user],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        factory.run_agent_audit(&query, &filter, None).await,
+        Err(AgentAuditFailure::Forbidden)
+    ));
+    move_target(child).await;
+    check_entry(
+        factory
+            .run_agent_audit(&query, &filter, None)
+            .await
+            .unwrap(),
+    );
+    move_target(home).await;
+
+    let policy = owner
+        .query_one(
+            "SELECT level, reason_required_areas FROM audit_policy WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE audit_policy SET level = 'lean', reason_required_areas = '{}' WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let first = factory.run_agent_audit(&export, &filter, None).await;
+    // Commit the new policy between the export preflight and the sensitive SELECT.
+    let change_policy = async |area: &str| {
+        owner
+            .batch_execute("BEGIN; LOCK TABLE admin_audit_log IN SHARE MODE")
+            .await
+            .unwrap();
+        owner
+            .execute(
+                "UPDATE audit_policy SET reason_required_areas = ARRAY[$1::text] WHERE id = 1",
+                &[&area],
+            )
+            .await
+            .unwrap();
+        let tighten = async {
+            let observed = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = owner
+                        .query_one(
+                            "SELECT EXISTS (SELECT FROM pg_locks
+                               WHERE relation = 'admin_audit_log'::regclass
+                                 AND mode = 'RowExclusiveLock' AND NOT granted
+                                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            owner.batch_execute("COMMIT").await.unwrap();
+            observed
+        };
+        let (result, observed) =
+            tokio::join!(factory.run_agent_audit(&export, &filter, None), tighten);
+        observed.expect("export never reached the audit insert");
+        result
+    };
+    let unrelated = change_policy("office").await;
+    let raced = change_policy(" Audit.Export ").await;
+    let missing = factory.run_agent_audit(&export, &filter, Some(" ")).await;
+    let allowed = factory
+        .run_agent_audit(&export, &filter, Some("review"))
+        .await;
+    owner
+        .query_one(
+            "UPDATE audit_policy SET level = $1, reason_required_areas = $2
+             WHERE id = 1 AND level = 'lean' AND reason_required_areas = ARRAY[' Audit.Export ']
+             RETURNING id",
+            &[
+                &policy.get::<_, String>(0),
+                &policy.get::<_, Vec<String>>(1),
+            ],
+        )
+        .await
+        .unwrap();
+    check_entry(first.unwrap());
+    check_entry(unrelated.expect("an unrelated change must not require an export reason"));
+    assert!(matches!(raced, Err(AgentAuditFailure::ReasonRequired)));
+    assert!(matches!(missing, Err(AgentAuditFailure::ReasonRequired)));
+    check_entry(allowed.unwrap());
+    assert_eq!(audit_count("agent_audit.export").await, 4);
+
+    let second: i64 = owner
+        .query_one(
+            "INSERT INTO agent_audit_log(user_id, client_id, tool_or_action, outcome)
+             VALUES ($1, $2, 'mail_search', 'ok') RETURNING id",
+            &[&target.user, &client],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for (offset, expected) in [(0, second), (1, entry)] {
+        let page = AuditQueryFilter {
+            client_id: Some(client.clone()),
+            limit: Some(1),
+            offset: Some(offset),
+            ..Default::default()
+        };
+        let data = factory.run_agent_audit(&query, &page, None).await.unwrap();
+        let data: Value = serde_json::from_str(data[0].get(0)).unwrap();
+        assert_eq!(data["total"], 2);
+        assert_eq!(data["hasMore"], offset == 0);
+        assert_eq!(data["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(data["entries"][0]["id"], expected);
+    }
+
+    let extra = role("extra").await;
+    let set_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_scope_sets(name) VALUES ($1) RETURNING id",
+            &[&format!("audit-set-{}", actor.user)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let check_after_narrowing = async || {
+        let data = factory
+            .run_agent_audit(&query, &filter, None)
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(data[0].get(0)).unwrap();
+        assert_eq!(data["total"], 2);
+        assert_eq!(data["entries"][0]["id"], second);
+        assert_eq!(data["entries"][1]["id"], entry);
+        assert_eq!(data["hasMore"], false);
+    };
+    let by_client = AuditQueryFilter {
+        client_id: Some(client),
+        ..Default::default()
+    };
+    let expect_denied = async |case: &str| {
+        for proof in [&query, &export] {
+            assert!(
+                matches!(
+                    factory
+                        .run_agent_audit(proof, &by_client, Some("review"))
+                        .await,
+                    Err(AgentAuditFailure::Forbidden)
+                ),
+                "stale proof after {case}"
+            );
+        }
+    };
+    for (case, kind, id) in [
+        ("new global assignment", None, None),
+        ("new set assignment", Some("set"), Some(set_id)),
+        ("new OU assignment", Some("ou"), Some(other)),
+        ("unresolved OU assignment", Some("ou"), Some(-other)),
+    ] {
+        owner
+            .execute(
+                "INSERT INTO admin_role_assignments(user_id, role_group_id, scope_type, scope_id)
+                 VALUES ($1, $2, $3, $4)",
+                &[&actor.user, &extra, &kind, &id],
+            )
+            .await
+            .unwrap();
+        expect_denied(case).await;
+        owner
+            .execute(
+                "DELETE FROM admin_role_assignments WHERE user_id = $1 AND role_group_id = $2",
+                &[&actor.user, &extra],
+            )
+            .await
+            .unwrap();
+    }
+    check_after_narrowing().await;
+    owner
+        .query_one(
+            "UPDATE admin_role_assignments SET scope_id = $3
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original, &other],
+        )
+        .await
+        .unwrap();
+    expect_denied("changed OU").await;
+    owner
+        .query_one(
+            "UPDATE admin_role_assignments SET scope_id = $3, expires_at = now() - interval '1 day'
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original, &home],
+        )
+        .await
+        .unwrap();
+    expect_denied("expiry").await;
+    owner
+        .query_one(
+            "UPDATE admin_role_assignments SET expires_at = NULL
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original],
+        )
+        .await
+        .unwrap();
+    check_after_narrowing().await;
+    owner
+        .query_one(
+            "DELETE FROM admin_role_assignments
+             WHERE user_id = $1 AND role_group_id = $2 RETURNING id",
+            &[&actor.user, &original],
+        )
+        .await
+        .unwrap();
+    expect_denied("revocation").await;
+
+    owner
+        .execute("DELETE FROM admin_scope_sets WHERE id = $1", &[&set_id])
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM admin_role_groups WHERE id IN ($1, $2)",
+            &[&original, &extra],
+        )
+        .await
+        .unwrap();
+    fixture::remove(&owner, &target).await.unwrap();
+    fixture::remove(&owner, &actor).await.unwrap();
+    owner
+        .execute(
+            "DELETE FROM departments WHERE id IN ($1, $2, $3)",
+            &[&home, &child, &other],
+        )
+        .await
+        .unwrap();
 }

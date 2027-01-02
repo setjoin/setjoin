@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import { Button, Card, Table } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
@@ -75,7 +76,7 @@
 						<dl>
 							<div>
 								<dt>{copy.date}</dt>
-								<dd><time datetime={preview.paymentDate}>{copy.dateFormat.format(new Date(preview.paymentDate))}</time></dd>
+								<dd><time datetime={preview.paymentDate}>{copy.dateFormat.format(new SvelteDate(preview.paymentDate))}</time></dd>
 							</div>
 							<div>
 								<dt>{copy.preparer}</dt>

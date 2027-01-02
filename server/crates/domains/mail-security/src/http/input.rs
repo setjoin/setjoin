@@ -125,7 +125,7 @@ pub struct ControlAction {
 }
 
 #[derive(Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct SpamTrain {
     pub user_id: i64,
     pub message_id: i64,

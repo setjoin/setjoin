@@ -79,6 +79,20 @@ describe('trace-evidence', () => {
 		expect(missing.some((row) => row.matched === true)).toBe(false);
 	});
 
+	it('highlights the applied policy over an earlier report-only hit when the match ID is absent', () => {
+		const rows = readTraceRows([
+			{ policy_id: 1, name: 'Report block', priority: 20, outcome: 'would_block' },
+			{ policy_id: 2, name: 'Enforced allow', priority: 10, outcome: 'applied' }
+		]);
+		expect(rows.filter((row) => row.matched).map((row) => row.policy_id)).toEqual([2]);
+	});
+
+	it('preserves an explicit negative match unless the service supplies a matched policy', () => {
+		const row = { policy_id: 8, priority: 1, name: 'Audit', outcome: 'would_notify', matched: false };
+		expect(readTraceRows([row])[0].matched).toBe(false);
+		expect(readTraceRows([row], 8)[0].matched).toBe(true);
+	});
+
 	it('maps decision verbs to localized keys and tones without treating them as trace outcomes', () => {
 		expect(decisionKey('allow')).toBe('admin.conditional_access.decision.allow');
 		expect(decisionKey('block')).toBe('admin.conditional_access.decision.block');
@@ -204,6 +218,144 @@ describe('trace-evidence', () => {
 		expect(enforced?.reportOnly).toBeNull();
 		expect(enforced?.trace[0].matched).toBe(false);
 		expect(enforced?.trace[1].matched).toBe(true);
+	});
+
+	it('distinguishes an unknown first report-only decision from an explicit would_allow', () => {
+		const simulate = (outcome: string) => readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [
+				{ policy_id: 1, name: 'First', priority: 1, outcome },
+				{ policy_id: 2, name: 'Later', priority: 2, outcome: 'would_block' }
+			]
+		});
+		expect(simulate('would_')).toBeNull();
+		expect(simulate('would_throttle')).toBeNull();
+		expect(simulate('would_allow')).toMatchObject({ reportOnly: null });
+	});
+
+	it('never derives a simulation from a truncated trace', () => {
+		const result = { matched_policy: null, decision: 'applied' };
+		const later = { policy_id: 2, name: 'Later', priority: 2, outcome: 'would_block' };
+		for (const policy_id of ['bad', 0, -1]) {
+			const first = { policy_id, name: 'First', priority: 1, outcome: 'would_allow' };
+			expect(readSimulateEvidence({ ...result, evaluated: [first] })).toBeNull();
+			expect(readSimulateEvidence({ ...result, evaluated: [first, later] })).toBeNull();
+		}
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...later, outcome: ' ' }] })).toBeNull();
+	});
+
+	it.each([' would_allow', 'would_block ', 'applied\t'])('rejects padded simulation outcome %j before selecting a finding', (outcome) => {
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [
+				{ policy_id: 1, name: 'First', priority: 1, outcome },
+				{ policy_id: 2, name: 'Later', priority: 2, outcome: 'would_block' }
+			]
+		})).toBeNull();
+	});
+
+	it('rejects a padded applied decision on an enforced match', () => {
+		expect(readSimulateEvidence({
+			matched_policy: 1, decision: 'applied ',
+			evaluated: [{ policy_id: 1, name: 'Policy', priority: 1, outcome: 'applied' }]
+		})).toBeNull();
+	});
+
+	it('rejects explicit match flags that contradict the enforced policy ID', () => {
+		const result = { matched_policy: 2, decision: 'block' };
+		const skipped = { policy_id: 1, name: 'Skipped', priority: 1, outcome: 'skipped', matched: false };
+		const applied = { policy_id: 2, name: 'Enforced', priority: 2, outcome: 'applied', matched: true };
+		expect(readSimulateEvidence({ ...result, evaluated: [skipped, { ...applied, matched: false }] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...skipped, matched: true }, applied] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [skipped, applied] })?.trace).toMatchObject([
+			{ policy_id: 1, matched: false },
+			{ policy_id: 2, matched: true }
+		]);
+	});
+
+	it('rejects legacy highlights that contradict the first report-only decision', () => {
+		const result = { matched_policy: null, decision: 'applied' };
+		const skipped = { policy_id: 1, name: 'Skipped', priority: 1, outcome: 'skipped', matched: true };
+		const first = { policy_id: 2, name: 'First', priority: 2, outcome: 'would_block' };
+		const later = { policy_id: 3, name: 'Later', priority: 3, outcome: 'would_notify', matched: true };
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...first, matched: false }] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [first, { ...later, matched: false }] })?.reportOnly?.policyId).toBe(2);
+		expect(readSimulateEvidence({ ...result, evaluated: [skipped, first] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [first, later] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [{ ...first, matched: true }, later] })).toBeNull();
+		expect(readSimulateEvidence({ ...result, evaluated: [later] })?.reportOnly?.policyId).toBe(3);
+	});
+
+	it('rejects conflicting report-only outcomes for the same policy before choosing the first', () => {
+		const first = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'would_allow' };
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [first, { ...first, outcome: 'would_block' }]
+		})).toBeNull();
+	});
+
+	it.each([1.5, Number.MAX_SAFE_INTEGER + 1])('rejects a simulation with priority %s', (priority) => {
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [{ policy_id: 2, name: 'Policy', priority, outcome: 'would_block' }]
+		})).toBeNull();
+	});
+
+	it.each([
+		{ matched: 'false' }, { matched: 0 }, { first_failed: ['country_in'] },
+		{ first_failed_key: true }, { first_failed_detail: { scope: 'group' } },
+		{ first_failed_detail: 'RU ∉ {US, CA}' }
+	])('rejects simulation hits with malformed or contradictory evidence %j', (fields) => {
+		const row = { policy_id: 2, name: 'Policy', priority: 1, ...fields };
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied', evaluated: [{ ...row, outcome: 'would_block' }]
+		})).toBeNull();
+		expect(readSimulateEvidence({
+			matched_policy: 2, decision: 'block', evaluated: [{ ...row, outcome: 'applied' }]
+		})).toBeNull();
+	});
+
+	it('rejects enforced and report-only hits that failed a scope or condition check', () => {
+		const row = { policy_id: 2, name: 'Policy', priority: 1 };
+		expect(readSimulateEvidence({
+			matched_policy: 2, decision: 'block',
+			evaluated: [{ ...row, outcome: 'applied', first_failed: 'scope:group' }]
+		})).toBeNull();
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied',
+			evaluated: [
+				{ ...row, outcome: 'would_block', first_failed_key: 'country_in' },
+				{ policy_id: 3, name: 'Later', priority: 2, outcome: 'would_notify' }
+			]
+		})).toBeNull();
+	});
+
+	it('rejects an enforced match that contradicts the evaluated outcome', () => {
+		const row = { policy_id: 2, name: 'Policy', priority: 1, outcome: 'applied' };
+		expect(readSimulateEvidence({
+			matched_policy: null, decision: 'applied', evaluated: [row]
+		})).toBeNull();
+		for (const outcome of ['skipped', 'excluded', 'would_block']) {
+			expect(readSimulateEvidence({
+				matched_policy: 2, decision: 'block', evaluated: [{ ...row, outcome }]
+			})).toBeNull();
+			expect(readSimulateEvidence({
+				matched_policy: 2, decision: 'block', evaluated: [row, { ...row, outcome }]
+			})).toBeNull();
+		}
+	});
+
+	it.each(['allow', 'block', 'step_up', 'notify', 'allowed', 'blocked'])('rejects decision verb %s as a trace outcome', (outcome) => {
+		const evaluated = [{ policy_id: 1, name: 'Policy', priority: 1, outcome }];
+		expect(readSimulateEvidence({ matched_policy: null, decision: 'applied', evaluated })).toBeNull();
+		expect(readSimulateEvidence({ matched_policy: 1, decision: 'allow', evaluated })).toBeNull();
+	});
+
+	it.each(['would_block', 'would_allow', 'skipped', 'excluded'])('rejects trace outcome %s as an enforced decision', (decision) => {
+		expect(readSimulateEvidence({
+			matched_policy: 1, decision,
+			evaluated: [{ policy_id: 1, name: 'Enforced', priority: 1, outcome: 'applied' }]
+		})).toBeNull();
 	});
 
 	it('treats contradictory matched_policy/decision evidence as incomplete', () => {

@@ -12,7 +12,7 @@ use crate::{
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{header, Method, Request, Response, StatusCode};
+use hyper::{header, Method, Request, Response};
 use setjoin_contracts::{authority::AuthorityKey, erp_contracts::CompanyTxScope, ids::OperationId};
 use setjoin_edge_contract::erp_api_contract::{
     GroupConsolidationTotalsRequest, ReducerContract, ReducerRequest, ERP_API_CONTRACTS,
@@ -125,11 +125,7 @@ impl ErpHttpRouter {
             if head {
                 *reply.body_mut() = Body::default();
             }
-            if problem.status() == StatusCode::METHOD_NOT_ALLOWED {
-                reply
-                    .headers_mut()
-                    .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-            }
+            crate::erp_company_context_adapter::problem_headers(&mut reply);
             reply
         };
         if !self.erp_enabled {
@@ -149,7 +145,7 @@ impl ErpHttpRouter {
         };
         dispatch(handler, contract, gate, binding, request, ctx, request_id)
             .await
-            .unwrap_or_else(reject)
+            .unwrap_or_else(|problem| reject(*problem))
     }
 }
 
@@ -159,7 +155,10 @@ fn unavailable() -> Problem {
 
 // V030 reads its own stream. Keep every request part intact for the handlers
 // that require a complete, bounded entity.
-async fn buffered(mut request: Request<Body>, limit: usize) -> Result<Request<Bytes>, Problem> {
+async fn buffered(
+    mut request: Request<Body>,
+    limit: usize,
+) -> Result<Request<Bytes>, Box<Problem>> {
     let body = read_body(&mut request, limit)
         .await
         .map_err(|status| match status {
@@ -221,15 +220,15 @@ async fn prepare_database(
     session: Session,
     user: Option<CompanyUser>,
     request: Request<Body>,
-) -> Result<DatabaseRequest, Problem> {
+) -> Result<DatabaseRequest, Box<Problem>> {
     let handler = match handler {
         Handler::V030 => {
             if user.is_some_and(|u| u.agent) {
-                return Err(Denial::InvalidSession.problem());
+                return Err(Denial::InvalidSession.problem().into());
             }
             return Ok(DatabaseRequest::V030(request, session));
         }
-        Handler::V032 => return Err(Denial::Forbidden.problem()),
+        Handler::V032 => return Err(Denial::Forbidden.problem().into()),
         Handler::Company(handler) => handler,
     };
     let (
@@ -241,7 +240,7 @@ async fn prepare_database(
         Some(user),
     ) = (session, user)
     else {
-        return Err(Denial::Forbidden.problem());
+        return Err(Denial::Forbidden.problem().into());
     };
     let admission = admit(gate, &request, user, authenticated, live, now_utc_ms);
     let request = match (handler, admission) {
@@ -257,7 +256,7 @@ async fn prepare_database(
         (CompanyHandler::V034, Err(_)) | (CompanyHandler::V033, Err(Denial::InvalidSession)) => {
             request.map(|_| Bytes::new())
         }
-        (_, Err(denial)) => return Err(denial.problem()),
+        (_, Err(denial)) => return Err(denial.problem().into()),
     };
     Ok(DatabaseRequest::Company {
         handler,
@@ -276,7 +275,7 @@ async fn dispatch(
     request: Request<Body>,
     ctx: &RequestContext,
     request_id: &str,
-) -> Result<Response<Body>, Problem> {
+) -> Result<Response<Body>, Box<Problem>> {
     let scheme = ctx.identity.proto;
     let (prepared, execution) = match (handler, binding) {
         (
@@ -313,7 +312,7 @@ async fn dispatch(
                 )
                 .await;
             if let Some(denial) = rejection {
-                return Err(denial.problem());
+                return Err(denial.problem().into());
             }
             response::security_headers(reply.headers_mut(), scheme);
             if let Ok(id) = header::HeaderValue::from_str(request_id) {
@@ -329,7 +328,7 @@ async fn dispatch(
             let prepared = prepare_database(&gate, handler, session, user, request).await?;
             (prepared, execution)
         }
-        _ => return Err(Denial::Forbidden.problem()),
+        _ => return Err(Denial::Forbidden.problem().into()),
     };
 
     let (company, request, authenticated, live, now_utc_ms) = match prepared {
@@ -353,7 +352,7 @@ async fn dispatch(
         deadline,
     } = execution
     else {
-        return Err(Denial::Forbidden.problem());
+        return Err(Denial::Forbidden.problem().into());
     };
     let operation = || response::random_operation().map(OperationId);
     Ok(match company {
@@ -410,7 +409,7 @@ mod tests {
     use super::*;
     use crate::response_projection::{assert_problem, context, REQUEST_ID};
     use http_body_util::StreamBody;
-    use hyper::body::Frame;
+    use hyper::{body::Frame, StatusCode};
     use serde_json::json;
     use setjoin_contracts::{authority::ResourceScope, ids::Generation};
     use setjoin_edge_contract::erp_sidecar_gate::{CompanyScope, ErpSession};
@@ -530,6 +529,7 @@ mod tests {
             "/erp/erp_account_create/",
             "/erp/%65rp_account_create",
             "/erp//erp_account_create",
+            "/api/erp/erp_account_create",
             "/other/erp_account_create",
         ] {
             for method in [Method::POST, Method::GET] {
@@ -596,12 +596,17 @@ mod tests {
             let request = || unread(Method::POST, &path);
             if !matches!(handler, Handler::V032) {
                 let reply = rejected_trade(request(), Some(user(false)), Some(AUTH), live()).await;
+                assert!(!reply.headers().contains_key(header::WWW_AUTHENTICATE));
                 assert_problem(reply, 403, "forbidden", "", None, json!({})).await;
             }
             let cases = match handler {
                 Handler::V030 => continue,
                 Handler::V032 => {
                     let reply = rejected_trade(request(), None, Some(AUTH), live()).await;
+                    assert_eq!(
+                        reply.headers()[header::WWW_AUTHENTICATE],
+                        "Negotiate, Bearer realm=\"mailserver\""
+                    );
                     assert_problem(reply, 401, "unauthorized", "", None, json!({})).await;
                     vec![(company, Some(user(false)))]
                 }

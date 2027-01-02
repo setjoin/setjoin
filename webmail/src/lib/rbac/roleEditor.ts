@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { AdminRole } from '$lib/admin/roles';
 
 /**
@@ -6,7 +7,7 @@ import type { AdminRole } from '$lib/admin/roles';
  * clone mode — name is blanked (user must give the clone a new name),
  *              permissions are copied from the source role.
  * edit  mode — name and permissions are loaded from the source role.
- * create mode — both are empty/empty-set (role may be null).
+ * create mode — start empty even if a previous role is still selected.
  */
 export interface EditorForm {
 	name: string;
@@ -18,9 +19,10 @@ export function seedEditorForm(
 	mode: 'create' | 'edit' | 'clone',
 	role: AdminRole | null | undefined
 ): EditorForm {
+	const source = mode === 'edit' || mode === 'clone' ? role : null;
 	return {
-		name: mode === 'clone' ? '' : (role?.name ?? ''),
-		description: role?.description ?? '',
-		selected: new Set(role?.permissions ?? [])
+		name: mode === 'edit' ? (source?.name ?? '') : '',
+		description: source?.description ?? '',
+		selected: new SvelteSet(source?.permissions ?? [])
 	};
 }

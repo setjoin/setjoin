@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import DocEditEntryA11y from '$lib/components/office/edit-entry-a11y/DocEditEntryA11y.svelte';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
@@ -18,10 +19,10 @@
 		exportOfficePdf, OfficeApiError, openOfficeDocument, type OfficeVersion
 	} from '$lib/office/nativeOfficeApi';
 	import type { PptxSlide } from '$lib/office/pptxEditorStore.svelte';
-	import { user } from '$lib/stores/auth';
+	import { authGeneration, user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { compatibility, overwriteBlock, readProtection, validPart, type Protection } from '../compatibility';
+	import { compatibility, overwriteBlock, readProtection, uniqueRelationshipIds, validPart, validPartHeader, type Protection } from '../compatibility';
 
 	let { editEntryA11yEnabled = false }: { editEntryA11yEnabled?: boolean } = $props();
 
@@ -66,6 +67,7 @@
 		if (end < earliest || end + 22 + word(end + 20) !== bytes.length || dword(end + 4) !== 0
 			|| word(end + 8) !== word(end + 10) || word(end + 10) > 8192) throw new RangeError();
 		const directory = dword(end + 16);
+		if (directory + dword(end + 12) !== end) throw new RangeError();
 		let offset = directory;
 		for (let i = 0; i < word(end + 10); i++) {
 			if (dword(offset) !== 0x02014b50) throw new RangeError();
@@ -81,13 +83,13 @@
 		async function read(name: string) {
 			signal.throwIfAborted();
 			const entry = entries[name];
-			if (entry === undefined || (word(entry + 8) & 1) !== 0) throw new RangeError();
+			if (entry === undefined) throw new RangeError();
 			const local = dword(entry + 42);
 			const start = local + 30 + word(local + 26) + word(local + 28);
 			const size = dword(entry + 24);
 			const stop = start + dword(entry + 20);
 			const method = word(entry + 10);
-			if (dword(local) !== 0x04034b50 || word(local + 8) !== method || stop > directory
+			if (!validPartHeader(zip, entry, local, stop, directory)
 				|| utf8.decode(bytes.subarray(local + 30, local + 30 + word(local + 26))) !== name
 				|| size > remaining || stop - start > 2 * 1024 * 1024
 				|| size > 1024 * 1024 || (method !== 0 && method !== 8)) throw new RangeError();
@@ -126,39 +128,69 @@
 		const relationships = await read('ppt/_rels/presentation.xml.rels');
 		const ppt = 'http://schemas.openxmlformats.org/presentationml/2006/main';
 		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const pkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
 		if (presentation.documentElement.namespaceURI !== ppt || presentation.documentElement.localName !== 'presentation'
-			|| relationships.documentElement.localName !== 'Relationships') throw new RangeError();
+			|| relationships.documentElement.namespaceURI !== pkg || relationships.documentElement.localName !== 'Relationships') throw new RangeError();
 		const paths: Record<string, string> = Object.create(null);
-		for (const link of relationships.getElementsByTagNameNS('*', 'Relationship')) {
+		if (!uniqueRelationshipIds(relationships.documentElement.children)) throw new RangeError();
+		for (const link of relationships.documentElement.children) {
+			if (link.namespaceURI !== pkg || link.localName !== 'Relationship') throw new RangeError();
 			if (link.getAttribute('Type') !== rel + '/slide') continue;
 			const key = link.getAttribute('Id');
 			const path = link.getAttribute('Target')?.replace(/^\/ppt\//, '');
-			if (!key || paths[key] || !path || !/^slides\/slide\d+\.xml$/.test(path)
-				|| link.getAttribute('TargetMode') === 'External') throw new RangeError();
+			if (!key || !path || !/^slides\/slide\d+\.xml$/.test(path)
+				|| (link.getAttribute('TargetMode') ?? 'Internal') !== 'Internal') throw new RangeError();
 			paths[key] = 'ppt/' + path;
 		}
-		const list = presentation.getElementsByTagNameNS(ppt, 'sldIdLst')[0];
-		if (!list || list.parentNode !== presentation.documentElement) throw new RangeError();
-		const ids = list.getElementsByTagNameNS(ppt, 'sldId');
+		const lists = Array.from(presentation.documentElement.children).filter(node =>
+			node.namespaceURI === ppt && node.localName === 'sldIdLst');
+		if (lists.length !== 1) throw new RangeError();
+		const ids = lists[0].children;
 		if (ids.length > 512) throw new RangeError();
+		const slideIds = new SvelteSet<string>();
 		const slides: Slide[] = [];
 		for (const ref of ids) {
+			if (ref.namespaceURI !== ppt || ref.localName !== 'sldId') throw new RangeError();
 			const id = ref.getAttribute('id');
 			const path = paths[ref.getAttributeNS(rel, 'id') ?? ''];
-			if (!id || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))
-				|| slides.some(slide => slide.id === id) || !path) throw new RangeError();
+			if (!id || !/^[1-9]\d*$/.test(id) || Number(id) < 256 || Number(id) >= 2147483648
+				|| slideIds.has(id) || !path) throw new RangeError();
+			slideIds.add(id);
 			const slide = (await read(path)).documentElement;
 			if (slide.namespaceURI !== ppt || slide.localName !== 'sld') throw new RangeError();
 			// The workspace slideshow cannot skip hidden slides. Omit them entirely.
 			const show = slide.getAttribute('show');
 			if (show !== null && !['1', 'true', 'on'].includes(show)) continue;
-			const tree = slide.getElementsByTagNameNS(ppt, 'spTree')[0];
-			if (!tree) throw new RangeError();
+			const common = slide.getElementsByTagNameNS(ppt, 'cSld');
+			const trees = slide.getElementsByTagNameNS(ppt, 'spTree');
+			if (common.length !== 1 || common[0].parentElement !== slide ||
+				trees.length !== 1 || trees[0].parentElement !== common[0]) throw new RangeError();
+			const tree = trees[0];
 			const paragraphs = tree.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 'p');
 			if (paragraphs.length > 1024) throw new RangeError();
-			const lines = Array.from(paragraphs, p =>
-				Array.from(p.getElementsByTagNameNS(p.namespaceURI, 't'), run => run.textContent).join('')
-			).filter(line => line.trim());
+			// cNvPr belongs to the shape or group enclosing its non-visual properties.
+			// Only explicit false values are safe to show when hidden is present.
+			const hidden = new SvelteSet<Element>();
+			for (const props of tree.getElementsByTagNameNS(ppt, 'cNvPr')) {
+				const flag = props.getAttribute('hidden');
+				if (flag === null || ['0', 'false', 'off'].includes(flag)) continue;
+				const owner = props.parentElement?.parentElement;
+				if (!owner || !tree.contains(owner)) throw new RangeError();
+				hidden.add(owner);
+			}
+			const lines = Array.from(paragraphs).filter(p => {
+				for (let ancestor = p.parentElement; ancestor; ancestor = ancestor.parentElement) {
+					if (hidden.has(ancestor) || ancestor.localName === 'extLst' || ancestor.localName === 'AlternateContent') return false;
+				}
+				return true;
+			}).map(p => Array.from(p.children, run => {
+				if (run.namespaceURI !== p.namespaceURI) return '';
+				if (run.localName === 'br') return '\n';
+				if (run.localName !== 'r' && run.localName !== 'fld') return '';
+				return Array.from(run.children, text =>
+					text.namespaceURI === p.namespaceURI && text.localName === 't' ? text.textContent : ''
+				).join('');
+			}).join('')).filter(line => line.trim());
 			const has = (tag: string) => slide.getElementsByTagNameNS('*', tag).length > 0;
 			const transition = has('transition');
 			const timing = has('timing');
@@ -186,7 +218,10 @@
 
 	function registerPreview(node: HTMLElement) {
 		previewTarget = node;
+		// The notice has no selected slide to receive focus from View.
+		if (node instanceof HTMLParagraphElement) node.tabIndex = -1;
 		return () => {
+			if (node instanceof HTMLParagraphElement) node.removeAttribute('tabindex');
 			if (previewTarget === node) previewTarget = undefined;
 		};
 	}
@@ -207,7 +242,8 @@
 			signal.throwIfAborted();
 			const file = rows[0];
 			if (rows.length !== 1 || file.nodeId !== nodeId || file.kind !== 'file' || file.deletedAt !== null
-				|| file.traverseOnly !== false || !/\.pptx$/i.test(file.name)
+				|| file.traverseOnly !== false || !Number.isSafeInteger(file.spaceId) || file.spaceId < 1
+				|| typeof file.name !== 'string' || !/\.pptx$/i.test(file.name)
 				|| !Array.isArray(file.capabilities) || !file.capabilities.includes('download')) {
 				throw new OfficeApiError('revoked');
 			}
@@ -232,6 +268,7 @@
 	}
 
 	$effect.pre(() => {
+		void $authGeneration;
 		void attempt;
 		deck = undefined;
 		errorKey = '';
@@ -338,8 +375,9 @@
 					</details>
 				</div>
 			{:else}
-				<p class="notice" role="status" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}
-					tabindex={editEntryA11yEnabled === true ? -1 : undefined}>{t('drive.viewer.previewUnsupported')}</p>
+				<p class="notice" role="status" {@attach editEntryA11yEnabled === true ? registerPreview : undefined}>
+					{t('drive.viewer.previewUnsupported')}
+				</p>
 			{/if}
 		{/snippet}
 	</OfficeWorkspaceShell>

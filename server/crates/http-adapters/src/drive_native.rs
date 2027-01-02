@@ -131,7 +131,7 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
                 .await
             {
                 Ok(adm) => adm,
-                Err(resp) => return resp,
+                Err(resp) => return *resp,
             };
             let source = admission.to_push_identity();
             let issued = if let Some(signer) = signer {

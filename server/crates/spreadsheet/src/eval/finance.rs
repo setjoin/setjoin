@@ -83,6 +83,11 @@ fn flows(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> FinanceResu
             }
             let mut sum = Sum::default();
             for (i, amount) in values.into_iter().enumerate() {
+                // Zero still occupies a period, but its discount factor can
+                // overflow and turn a zero contribution into NaN.
+                if amount == 0.0 {
+                    continue;
+                }
                 let period = (i + 1) as f64;
                 let discount = if rate > -1.0 {
                     (-period * rate.ln_1p()).exp()

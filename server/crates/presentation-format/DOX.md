@@ -94,7 +94,15 @@ Admitted package parts (everything else is `UnsupportedPart`):
   its `.rels`, `ppt/slideMasters/slideMasterN.xml`, its `.rels` and
   `ppt/theme/themeN.xml`;
 - `ppt/presProps.xml`, `ppt/viewProps.xml`, `ppt/tableStyles.xml`,
-  `docProps/core.xml` and `docProps/app.xml`, all preserved verbatim.
+  `docProps/core.xml` and `docProps/app.xml`. A count-changing edit refreshes
+  existing `Slides` and `HiddenSlides` in extended properties while preserving
+  unrelated markup. Missing counters stay absent. Duplicate or nested counters
+  block that edit before the history changes.
+
+An optional master layout list must resolve every `r:id` to a distinct
+slide layout. Two IDs targeting the same part are ambiguous. Generated
+slide, section, relationship and content-type elements bind their namespaces
+locally so inherited prefix assignments cannot redirect them.
 
 Slides may contain only `p:sp` text shapes (simple or rich paragraphs), a
 background, `clrMapOvr`, and at most one `p:transition` (or
@@ -140,7 +148,13 @@ partial write.
   ID, slide part, content-type override and presentation relationship and
   inserts the copy after the source; the source part is byte-identical. The
   copy's shape IDs are the copied objects inside the new slide identity
-  (OOXML shape IDs are slide-scoped).
+  (OOXML shape IDs are slide-scoped). The editor and media inspector require
+  unique slide IDs from 256 through 2,147,483,647. New IDs follow the highest
+  used ID. Exhaustion rejects the edit.
+- **Display numbering.** A read-only `slidenum` field shows `firstSlideNum`
+  (default 1) plus the zero-based position, counting hidden slides. Reordering
+  changes the displayed numbers. A negative start or a number above
+  2,147,483,647 makes the package read-only.
 - **Sections.** PowerPoint 2010 `p14:sectionLst` is admitted only when its
   ordered `p14:sldIdLst` lists exactly partition the slide list in display
   order. Section order, names and IDs are preserved. `add_slide` appends to the
@@ -161,11 +175,19 @@ partial write.
   validated text placeholder slice, `add_slide` falls back to the previous
   single empty text box (`TextBox 1`, object 2). Layouts, masters and themes
   are never rewritten. `duplicate_slide` keeps placeholder bindings because it
-  copies the slide bytes.
-- **Hidden slides.** `set_slide_hidden` changes only `p:sld/@show`
+  copies the slide bytes. Two content placeholders sharing the same effective
+  index (default 0) block insertion. Large layouts retain all admitted
+  placeholders or fail the XML limits before history changes.
+- **Hidden slides.** `set_slide_hidden` updates `p:sld/@show`
   (`0`/`false`/`off` hidden, `1`/`true`/`on` visible). An equivalent boolean
   spelling is a no-op that adds no revision and changes no byte; a changed
   value is written canonically as `0` or `1`.
+- **Hidden text shapes.** `ShapeSnapshot::hidden` includes the root group's
+  `p:cNvPr/@hidden`. A child cannot override a hidden group. A malformed
+  boolean makes the package read-only. The editor retains IDs, placeholder
+  bindings and editable runs across save and reopen. Showing a duplicated
+  slide preserves hidden placeholders and their local transforms. Snapshot
+  playback and Morph matching exclude those shapes. See [visibility tests](src/slide.rs).
 - **Text.** `set_paragraph_text(slide, object, paragraph, text)` accepts a
   paragraph with exactly one plain `a:r` (one text-only `a:t`, optional
   `a:rPr`) plus optional `pPr`/`endParaRPr`, or an empty paragraph (no runs,
@@ -208,9 +230,8 @@ partial write.
   may be normalized. The D02 methods (`set_theme_color`,
   `set_theme_font_family`, `set_placeholder_geometry`, `reapply_layout`) splice
   only the targeted bytes of standard OOXML parts and commit through the same
-  whole-revision history. Known limitation: `docProps/app.xml` extended
-  properties are preserved verbatim and its slide counts are not refreshed; it
-  is not part of the acceptance evidence.
+  whole-revision history. [Round-trip tests](tests/slide_d01_pptx_roundtrip_e2e.rs)
+  check slide counts and relationships alongside untouched parts.
 
 ## D03 object model slice (#1033)
 
@@ -229,8 +250,12 @@ non-empty formula text). `copy_selection_to_slide` and
 `duplicate_slide_objects` mint fresh target ids disjoint from source ids,
 preserve hierarchy, metadata and relative orders, remap internal connector
 anchors and detach endpoints outside the selection to absolute free points
-with diagnostics; the source registry is never mutated. Editable tables
-validate merged-span coverage and support merge/split/text edits; grids whose
+with diagnostics. Partial copies compose omitted ancestor transforms once
+before detaching external endpoints in slide coordinates. The source registry
+stays unchanged. A move or alignment checks the whole requested group box
+after all connector targets settle. A mismatch rejects the entire operation.
+Splitting a table validates span ownership and empty covered cells before
+changing the grid. The origin keeps its text. Grids whose
 dimensions or cell product exceed `MAX_TABLE_CELLS` (100,000) are refused with
 `TableError::GridTooLarge` before allocating the cell vector; charts support
 category/series add/update/rename/remove validation; formulas stay
@@ -256,21 +281,36 @@ comparative verification; those downstream items remain open on `#1033`.
 `PresentationSnapshot`; notes default to empty because notes parts remain
 read-only in the PPTX slice and are supplied by the caller.
 
+`DeckPlayback::from_pptx` reads each slide's notes body placeholders for
+`presenter_notes`, including on hidden slides. At each `mc:AlternateContent`
+from shape tree through text, use the first choice requiring only core
+PresentationML or DrawingML. Otherwise read `mc:Fallback` if present.
+Selected text and separators share a 64 KiB limit. The entire notes XML
+part is limited to 1 MiB.
+
 - **Session and navigation.** `enter_fullscreen` starts at the first visible
   slide, resets the presenter timer and captures a `FocusTarget`; `exit_fullscreen`,
   `cancel` and Escape restore that capture exactly once and record the exit
-  reason. `next_slide`/`previous_slide` skip hidden slides and clamp at the
-  ends. `jump_to(index)` is bounds-checked and refuses hidden targets with
-  `SlideHidden`; `first_slide`/`last_slide` resolve visible edges. Refused
-  commands mutate nothing and emit no frames. `KeyboardCommand` and
-  `PresentationKey` map F5, Escape, arrows, Space, PageUp/PageDown, Home/End,
-  P (timer pause/resume) and R (timer reset); `JumpToSlide` is explicit.
+  reason. `next_slide` skips builds and hidden slides. `manual_click` honors
+  builds. `previous_slide` rewinds a build before leaving the slide and
+  skips hidden slides. Advancing past the last visible slide, including
+  by timer, stops animation and sound, clears the current slide and blanks
+  the audience display (`EndOfShow`). Focus stays captured and there is no
+  presenter frame. Next then exits fullscreen and restores focus once.
+  Previous reopens the last visible slide. `jump_to(index)` checks bounds
+  and refuses hidden targets with `SlideHidden`. `first_slide` and `last_slide`
+  resolve visible edges. Refused commands mutate nothing and emit no frames.
+  `KeyboardCommand` and `PresentationKey` map F5, Escape, arrows, Space,
+  PageUp/PageDown, Home/End, P (Previous) and R (timer reset). `JumpToSlide`
+  and `ToggleTimerPause` are explicit.
 - **Presenter timer and preview.** `PresenterTimer` tracks elapsed time through
   explicit `tick` calls, `pause_timer`/`resume_timer`/`toggle_timer` and
   `reset_timer`; elapsed time saturates instead of overflowing, pauses stop
   accumulation, and a new fullscreen session resets to zero running. The
   presenter frame and `next_preview_index` resolve the next visible slide
-  while skipping hidden slides.
+  while skipping hidden slides. Dual-screen verification checks each preview's
+  index, slide ID and ordered lines against that slide in the trusted deck.
+  The last visible slide must have no preview, even with hidden slides after it.
 - **Typed frames.** `AudienceFrame` contains only an `AudienceDisplay`
   destination, a monotonic sequence and `AudienceContent` (`Blank(reason)` or
   public `AudienceSlide` lines); its field list structurally cannot carry
@@ -279,6 +319,13 @@ read-only in the PPTX slice and are supplied by the caller.
   `SlidePreview`, `PresenterTimer` and presenter-only metadata, and is
   addressed to a distinct `PresenterDisplay` type. No presenter frame is
   emitted while shielded or on the single-screen fallback.
+- **Builds.** Snapshot playback tracks all paragraphs of a shape together.
+  An entrance reveals them at its start. An exit hides them after the final
+  repeat. A tick applies changes by timestamp, then authored step order.
+  Redraw on a visibility change even when the visible count stays constant.
+  [Dual-screen verification](src/ltsc_2024_transitions.rs) checks the exact
+  ordered build on both displays, including duplicate lines, and scans
+  public projections for private note text.
 - **Fail-closed topology.** `DisplayAttached`, `DisplayDetached`,
   `PrimaryDisplaySwapped` and `DisplayReconnected` are all boundary events.
   Every attached/reconnected display is always retained in topologies,
@@ -338,11 +385,18 @@ link targets. A summary projection preserves authored tile order and
 reports a typed error in place of each broken destination. Selection
 resolves the identity again against the live deck.
 
-- With `return_to_zoom`, Next returns after the destination slide or the
-  final visible member of a section. Back pops one level and exits fullscreen
-  at the root. Left/PageUp act as Back inside Zoom. Escape exits the show
-  and restores focus. A successful one-way jump or Home/End clears the
-  stack. A self-jump leaves it unchanged.
+- Next (Right, Space or PageDown) first cancels an active transition, then
+  consumes one main animation group per click, including delayed builds.
+  Only after those groups are consumed and click advance is enabled can
+  Next change slides. With `return_to_zoom`, it proceeds through the visible
+  section members and returns one level after the final member or single
+  destination. A click that stays on the slide preserves the return stack.
+- Back pops one level and exits fullscreen at the root. Left/PageUp/P act as
+  Back inside Zoom. Escape exits the show and restores focus. A successful
+  one-way jump or Home/End clears the stack. A self-jump emits no frames
+  and leaves the transition, sound and return stack unchanged.
+  At `EndOfShow`, Next exits with focus restored and Previous reopens the last
+  visible slide. Both discard any returns left pending by a timed advance.
 - Missing or hidden destinations and return slides, ambiguous identities,
   inconsistent partitions and stale current slides fail without changing
   the slide or stack. Limits are 32 return levels, 1,000 each of slides,
@@ -351,11 +405,12 @@ resolves the identity again against the live deck.
   The existing controller routes output. Only `audience_frames` go to
   audience displays. Speaker notes stay in the private presenter path.
 
-`tests/zoom_d11.rs` covers synthetic keyboard and explicit navigation,
-reordering, broken links, limits and display isolation. Route Next through
-`advance` or `handle_key`. The controller's independent timer and manual-click
-paths do not process Zoom returns. PPTX Zoom persistence, visual rendering,
-host wiring and native PowerPoint LTSC 2024 comparison remain unverified.
+`tests/zoom_d11.rs` and `tests/slide_d11_zoom_e2e.rs` cover keyboard and
+explicit navigation, reordering, broken links, limits and display isolation.
+Route Next through `advance` or `handle_key`. The controller's independent
+timer and manual-click paths do not process Zoom returns. PPTX Zoom
+persistence, visual rendering, host wiring and native PowerPoint LTSC 2024
+comparison remain unverified.
 
 ## Slide transitions, sound, timing and unknown preservation (#1104)
 
@@ -374,16 +429,20 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   `StopPreviousSound`/`<p:endSnd/>`, `StartSound`/`<p:stSnd>` with `rel_id`,
   optional `name`, `loop_sound` — no binary `ppt/media/*` payload decoding),
   and advance timing (`advClick` bool, `advTm`: 0..=86,400,000 ms).
-- **Unknown preservation.** Unknown `<p:transition>` effect elements (such as
-  `p159:morph`), noncanonical `<mc:AlternateContent>` blocks wrapping `p:transition`,
-  extension namespaces (`p14`, `p15`, `p159`, custom), unknown attributes,
-  extension children or unrecognized values are preserved **verbatim** in
-  `TransitionEffect::Unknown { raw_xml, namespace_hints }` and are never
-  rewritten to `fade`. `set_slide_transition`, `clear_slide_transition` and
-  `apply_transition_to_all` refuse lossy overwrite/removal of `Unknown`
-  transitions atomically (no revision, no byte change); only the explicit
-  `replace_slide_transition` overrides one, and undo restores the verbatim
-  original XML. Non-transition `mc:AlternateContent` branches remain read-only.
+- **Choice order.** Validate every `mc:AlternateContent` branch as one
+  `p:transition`. D05 and Morph use the first supported choice in document
+  order, resolving every `Requires` prefix in that choice's own scope.
+  D05 reads timing and sound from the selected branch. It keeps the whole
+  wrapper verbatim as `Unknown` if that choice requires the Morph namespace,
+  the selected effect is opaque or no choice qualifies.
+- **Preservation.** Ordinary edits can rewrite a wrapper only for one
+  reproducible extension choice and its matching compatibility fade.
+  Playback can recognize a choice even when rewriting would discard
+  branches. Lossy changes require explicit `replace_slide_transition`.
+  Inserted or replaced opaque XML must reproduce the supplied speed,
+  duration, advance and sound under the destination slide's bindings.
+  Authored transitions supply any required local namespace bindings.
+  Failure preserves bytes and undo history.
 - **Undo/redo & apply-to-all.** `apply_transition_to_all` updates every slide
   in one atomic revision (no-op when already equal). `duplicate_slide` copies
   slide bytes verbatim including transitions.
@@ -391,15 +450,15 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   `src/slideshow.rs` is shared identically by `TransitionTimeline::start_preview`
   / `SlideshowController::preview_transition` and actual playback inside
   `SlideshowController` (explicitly tagged `TransitionLayerKind::SlideTransition`,
-  never object animation). Trigger order is deterministic: cancel previous
-  transition -> stop previous sound -> `TransitionStarted` -> sound cue ->
-  `TransitionProgressed` -> `TransitionCompleted` -> `AutoAdvanceArmed` (if
-  `advTm` set) -> `AutoAdvanceTriggered`. Manual click cancels an active
-  transition and stops its sound without advancing past the current slide, and
-  advances when idle/completed only after main click groups are consumed
-  and `advClick` is true. Explicit cancel,
-  jump, slide switch, exit and repeat playback leave zero residual transition
-  or audio state and never leak `SpeakerNotes` into `AudienceFrame`.
+  separate from object animation). Cancel the prior transition before
+  `TransitionStarted`, then issue the incoming sound cue. A looping sound
+  continues across ordinary slide changes in the same mode if the next
+  slide has no cue. A stop or replacement ends it before the new transition.
+  Cancellation, jumps, exit and replay clear previous audio.
+  A click cancels an active transition without advancing. Subsequent clicks
+  consume main builds before `advClick` can advance. Actual playback and
+  compatibility replay wait for the transition and automatic entry group
+  before arming `advTm`, even at zero delay. Standalone preview has no builds.
 - **Unverified / out of scope.** Native PowerPoint LTSC 2024 playback, easing
   curves, ±100 ms device start-time accuracy, Morph rendering,
   binary audio embedding/playback (`ppt/media/*`), and desktop/web
@@ -421,8 +480,8 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   `<mc:AlternateContent>` with `<mc:Choice Requires="p14">` and a
   `<p:fade/>` `<mc:Fallback>` (preserving `thruBlk`, speed, advance settings
   and sound) for `p14:reveal`; reopening a canonical matching wrapper parses
-  it back into structured `TransitionEffect::Reveal`, while non-canonical or
-  unknown `<mc:AlternateContent>` blocks remain preserved verbatim as `Unknown`.
+  it back into structured `TransitionEffect::Reveal`. Other wrappers follow
+  the D05 choice and preservation rules.
 - **Deterministic keyframes (`src/transition_render.rs`).**
   `evaluate_transition_frame(effect, t)` and
   `evaluate_transition_keyframes(effect)` (`[0.0, 0.5, 1.0]`) produce a pure,
@@ -477,8 +536,8 @@ use a locally bound choice and matching fade fallback. Fracture, crush and
 curtains use `p15:prstTrans` with the corresponding `prst` value and
 `Requires="p15"`. Explicit durations still use `p14:dur`. Other extension
 effects use `p14`. Shred defaults to strip/in and glitter to diamond/left.
-Unknown presets, invalid inversions, extra attributes and mismatched fallbacks
-remain verbatim. Pattern parameters are limited to 32 bytes each, with up to
+Unknown presets, invalid inversions and extra effect attributes remain
+opaque. A mismatched fallback prevents an ordinary rewrite. Pattern parameters are limited to 32 bytes each, with up to
 three attributes for presets (`prst`, `invX`, `invY`) and two otherwise.
 
 Fracture, crush and curtains appear in D07, D08 and D09. To preserve the renderer
@@ -528,7 +587,8 @@ edits emit a locally bound choice requiring p14 or p15, with `p14:dur` on
 the choice transition when set. The compatibility fade follows D06 and
 preserves speed, advance settings and sound. The controller never plays
 that fallback. Unrecognized presets (including `fold` and `paper`), extra
-attributes, mismatched branches and `p159:morph` remain verbatim `Unknown`.
+effect attributes and `p159:morph` remain verbatim `Unknown`. A mismatched
+fallback prevents an ordinary rewrite.
 Structured transition option values are limited to 32 bytes and sound names
 and IDs to 4096 bytes each.
 
@@ -592,12 +652,13 @@ sampler and `composite_pattern` returns false without writing.
 | `p15:prstTrans` | `prst` of `fracture`, `crush`, `fallOver`, `curtains` or `wind` |
 
 Direct elements and canonical compatibility wrappers preserve sound references,
-advance settings and explicit `p14:dur`. The choice must require the namespace
-of its effect and have a matching fade fallback. For fallOver and wind, enabled inversions or an
+advance settings and explicit `p14:dur`. To rewrite a wrapper, require one
+choice naming its effect's namespace and a matching fade fallback.
+For fallOver and wind, enabled inversions or an
 explicit pair of numeric zero axes select D08, as for the three shared D07
 presets. Otherwise these two effects select D09. Unrecognized presets,
 invalid inversions, unknown effects in any namespace
-(including `p159:morph`) and mismatched wrappers remain verbatim D05 unknowns.
+(including `p159:morph`) remain verbatim D05 unknowns.
 `PresentationSnapshot::transition_inventory()` and the same method on
 `SlideshowDeck` return one borrowed `UnknownTransitionRecord` per opaque
 block, including hidden slides and duplicates. Each record identifies its
@@ -630,11 +691,14 @@ An unchanged or rejected edit adds no history. An empty timeline clears the
 authored timing tree, retaining the container when needed to preserve other
 content. The snapshot and slideshow deck carry the typed timeline. Each
 target and optional trigger must identify an actual shape on that slide.
-The standalone D03 model can check both with `validate_objects`.
+The standalone D03 model can check both with `validate_objects`. After
+ungrouping a copied group, verify its trigger and target against the copied
+object IDs and check that each trigger starts only its own effects.
 
 - **Playback.** An initial with/after group runs on slide entry. Each
   `advance_click` consumes one main click group. `fire_trigger(ObjectId)`
-  launches all groups for that shape once per visit. With/after steps
+  launches all groups for that shape once per visit. Deck playback requires
+  both the effect target and any click trigger on that slide. With/after steps
   follow the preceding step in their group, including in triggered groups.
   Delay is added to the previous start or the end of all repetitions.
   `tick` visits crossed starts in timestamp and step order. `starts` records
@@ -660,13 +724,23 @@ The standalone D03 model can check both with `validate_objects`.
   slide identities and typed timelines, with no notes or raw XML.
 - **OOXML.** `AnimationTimeline::to_xml` emits `p:timing/p:tnLst` with a
   main sequence and independent interactive sequences. `p:cond` click
-  targets are separate from `p:cBhvr` effect targets. Reserved time-node
-  IDs encode interleaving across these sequences. `TimingXml::parse` and
-  `with_timeline` support standalone round trips. Edits replace only
-  recognized sequences and preserve surrounding bytes, including build
-  lists and unknown extension siblings. Timing lists admit only parallel
-  and sequential containers, with recognized behaviors inside preset
-  effects. The root time list requires a container. Extension lists and
+  targets are separate from `p:cBhvr` effect targets. Restore interleaving
+  from reserved time-node IDs only for sequences matching the writer's
+  structure. Validate both axes of scale presets. Only a supported pulse
+  can auto-reverse. Accept either `repeatCount` in thousandths or
+  `repeatDur` in milliseconds for 1–100
+  whole cycles, counting both halves of a reversing pulse. The parser caps
+  `repeatDur` at 3,600,000 ms. A complete `TimelinePlan` also has a separate
+  3,600,000 ms limit. Reject conflicting or partial repeats. After-previous
+  followers start after the full repeated span. Resolve `onBegin` and
+  `onEnd` against the referenced preceding sibling. Parallel groups end
+  at the latest branch finish, including delays and repeats. An empty group
+  keeps its timing but leaves the main or shape click for the first
+  effect. `TimingXml::parse` and `with_timeline` support standalone round
+  trips. Edits replace only recognized sequences and preserve surrounding
+  bytes, including build lists and unknown extension siblings. Timing lists
+  admit only parallel and sequential containers, with recognized behaviors
+  inside preset effects. The root time list requires a container. Extension lists and
   foreign markup remain inert. Unsupported PresentationML children and
   additional click groups within one interactive sequence make the package
   read-only. Relative followers keep their shape trigger. Noncanonical imported sequences
@@ -695,18 +769,25 @@ decompressed part for an admitted clip. No save, fetch or transcoding occurs.
   content-type overrides/defaults. A `p14:media` or `a:wavAudioFile` embed
   must resolve to a local file directly under `ppt/media/`. An accompanying
   compatibility link must resolve to the same internal part. Linked-only
-  media and external MP4 data references are refused.
-- The bounded metadata check admits mono/stereo PCM WAV and a narrow
-  nonfragmented MP4 subset with H.264 (`avc1`) and optional AAC-LC, or
-  AAC-LC audio alone. It checks codec configuration, duration, sample tables
-  and chunk bounds. It cannot establish that every frame decodes on a host.
+  media and external MP4 data references are refused. Clips sharing a
+  poster keep independent triggers and playback positions. If a movie is
+  missing, retain the poster and allow valid audio to play independently.
+- The [metadata check](src/media/codec.rs) admits mono/stereo PCM WAV,
+  MPEG Layer III and a narrow nonfragmented MP4 subset with H.264 (`avc1`)
+  and optional AAC-LC, or AAC-LC audio alone. MP4 sample counts and decode
+  deltas must cover the exact media duration. Each track spans the movie
+  on its own clock. Check `tkhd` when present. Fragment markers, edit lists
+  and composition offsets are refused. Codec configuration, sample tables
+  and chunk bounds cannot establish that every frame decodes on a host.
   The archive/XML limits above apply, plus 256 media items, 16 MiB per
   admitted part and 24 hours per playback window.
 - `p14:trim` and in-memory `set_trim` use absolute source milliseconds in
   `[st, end)`. `p:cMediaNode` binds volume, mute, slide span, indefinite
   repeat and direct start conditions. Entering a slide or clicking a slide
   or shape triggers all matching clips together. A missing timing node
-  defaults to clicking the media shape. The controller's `advance` uses
+  defaults to clicking the media shape. Duplicate `cTn` or `stCondLst`
+  children give `InvalidTiming` and withhold the affected clip.
+  The controller's `advance` uses
   caller-supplied elapsed milliseconds. Pause, resume and seek operate on
   active positions. Use `enter_slide` directly for sequential continuation
   within the span, including the origin slide. Jumps and re-entry reset
@@ -802,7 +883,9 @@ audio leaves the original clip intact and the PPTX read-only.
 - `ExportOptions::include_speaker_notes` defaults to false. Hidden slides
   are always excluded. Before release, literal scans check each excluded
   nonblank trimmed note line against the source hash, generated manifests,
-  handouts and every PDF page. A collision, even in public content or generated
+  handouts and every PDF page. The line budget and privacy scan recognize
+  CR, LF, CRLF, U+2028 and U+2029. Count CRLF once and omit an extra line
+  after a trailing separator. A collision, even in public content or generated
   metadata, fails closed. No original package bytes enter an artifact.
 - Limits are 32 MiB source, 256 slides, one hour per slide and 24 hours total.
   Each recording is at most 32 MiB. Referenced audio requires an explicit
@@ -844,7 +927,7 @@ cargo clippy --locked -p setjoin-presentation-format --all-targets -- -D warning
 ## Master, theme and layout inheritance (#1032)
 
 `src/master_theme.rs` adds the pure D02 seam: a theme model (twelve-slot color
-scheme with ordered tint/shade/alpha transforms and major/minor Latin/EA/CS
+scheme with ordered tint, shade, alpha and HSL transforms and major/minor Latin/EA/CS
 font scheme), slide master → layout → slide-element inheritance, and a
 deterministic resolver for effective color, font, background, placeholder
 geometry and visibility. Updating a theme, replacing a master's theme or
@@ -859,7 +942,8 @@ instead of silent fallbacks.
   mirrors `a:alpha` (sets opacity directly) while a separate
   `ColorTransform::AlphaMod` mirrors `a:alphaMod` (multiplicative opacity
   scale). `Shade` keeps `0` = black and `100_000` = unchanged. Out-of-range
-  values are `invalid-color`.
+  values for these transforms are `invalid-color`. In HSL, `LumMod` scales
+  lightness, `LumOff` offsets lightness and `SatMod` scales saturation.
 - **Independent per-script fonts.** `TextStyle.font` remains an all-script
   convenience override and `TextStyle.font_overrides: FontOverride` sets
   `latin`, `east_asian` and `complex_script` independently. Each script is
@@ -889,7 +973,10 @@ instead of silent fallbacks.
   overrides, and `inheritance_engine` / `resolve_slide_element` extract the D02
   subset (theme color/font schemes, text placeholders and level-1 default
   styles, slide bindings/geometry/first-run style) for verification after
-  reopen. Extraction applies OOXML `CT_Placeholder` defaults (`obj`/`idx=0`) to
+  reopen. Track occupied layout IDs per slide after resolving aliases and
+  defaults. Each slot can serve one shape. On reapply, reserve existing
+  bindings before assigning free chrome slots in layout order.
+  Extraction applies OOXML `CT_Placeholder` defaults (`obj`/`idx=0`) to
   bare `p:ph` on masters/layouts (an omitted layout `type` never becomes
   `title`), lets an omitted slide `type` inherit the matched layout
   placeholder's role at the same `idx`, and synthesizes absent master
@@ -906,8 +993,9 @@ instead of silent fallbacks.
   unbound (slide elements) or skipped (layouts/masters). `reapply_layout(slide, layout_part)`
   rewrites the slide's `slideLayout` relationship, materializes missing
   target-layout content placeholders as structured empty `p:sp` placeholder
-  shapes, and preserves every existing slide shape byte-for-byte (user text,
-  local formatting and local geometry overrides). A slide binding only counts
+  shapes, and preserves compatible bindings byte-for-byte. Unbinding writes
+  inherited defaults beneath the existing runs and retains user text, local
+  formatting and geometry overrides. A slide binding only counts
   as present when its effective `idx` matches and either its
   omitted type inherits the layout role or its explicit type stays in the
   layout placeholder's family, so a slide `dt idx=2` never suppresses
@@ -922,12 +1010,14 @@ instead of silent fallbacks.
   the previous layout (falling back to slide bounds). A content placeholder
   whose effective `idx` is absent from the target layout is unbound to an
   ordinary text shape with explicit geometry from the previous layout (falling
-  back to slide bounds), preserving its text, runs and local formatting. Before
-  commit, the candidate parts are validated with the same inheritance
-  extraction used on reopen, so a failed reapply is atomic and leaves every
-  part unchanged. It never creates a `p:pic` or whole-page image; non-text
-  layout placeholders are skipped, and non-placeholder shapes or unbound former
-  placeholders absent from the new layout are preserved rather than deleted.
+  back to slide bounds), preserving its text, runs and local formatting.
+  Extraction and unbinding select the East Asian theme font from the first
+  run's `lang`, falling back to the paragraph default if absent. Later runs
+  keep their own formatting. Validate candidate parts before commit with
+  the same inheritance extraction used on reopen. A failed reapply leaves
+  every part unchanged. Reapply skips non-text layout placeholders,
+  retains unbound and ordinary shapes and never creates `p:pic` elements
+  or whole-page images.
 
 The engine and layout diagnostics are pure and deterministic. The package
 bridge is narrow and honest: it edits/reads the listed DrawingML/PresentationML
@@ -970,8 +1060,8 @@ nothing; random mixed-run edits round-trip or change nothing; random edit
 sequences save/reopen and undo/redo every revision; and arbitrary slideshow
 command/display-event sequences assert that the synthetic canary speaker notes
   `SECRET-CANARY-NOTES-XYZ` are absent from every `AudienceFrame`, that every
-  audience slide frame's lines exactly equal the current slide's public lines
-  (no next-slide preview or notes), that display
+  audience slide frame's lines exactly equal the current build's public
+  lines (no next-slide preview or notes), that display
   events blank audience output first and shield every retained display, that
   every attach/reconnect retains its display with conflicting primaries kept
   sticky, that any `PrimaryDisplaySwapped` emits no presenter frame to any

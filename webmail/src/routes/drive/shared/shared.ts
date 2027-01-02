@@ -50,9 +50,12 @@ export function resolveQuickView(
 	accountId: string, view: SharedView, refs: readonly DriveQuickViewItem[], metadata: readonly DriveNodeMeta[]
 ): SharedNode[] {
 	const candidates = quickReferences(view, refs);
-	return metadata.filter(node => (view !== 'shares' || node.capabilities?.includes('manage_acl'))
-		&& candidates.some(ref => ref.nodeId === String(node.nodeId)
-			&& ref.spaceId === String(node.spaceId) && ref.nodeKind === node.kind)).map(node => ({
+	const matches = metadata.filter(node => candidates.some(ref => ref.nodeId === String(node.nodeId)
+		&& ref.spaceId === String(node.spaceId) && ref.nodeKind === node.kind));
+	const observations = Object.groupBy(matches, keyOf);
+	return matches.filter(node => observations[keyOf(node)]?.length === 1
+		&& Array.isArray(node.capabilities)
+		&& (view !== 'shares' || node.capabilities.includes('manage_acl'))).map(node => ({
 		accountId, nodeId: node.nodeId, spaceId: node.spaceId, parentId: node.parentId,
 		name: node.name, kind: node.kind, deletedAt: node.deletedAt, traverseOnly: node.traverseOnly,
 		headVersionId: node.headVersionId, capabilities: node.capabilities,

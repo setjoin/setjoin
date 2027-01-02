@@ -1,4 +1,5 @@
 export type Strategy = 'cache-first' | 'network-only' | 'passthrough';
+export const SHELL_MANIFEST_PATH = '/critical-shell.v1.json';
 
 const SENSITIVE_PREFIXES = [
 	'/api/',
@@ -6,6 +7,7 @@ const SENSITIVE_PREFIXES = [
 	'/.well-known/jmap',
 	'/.well-known/setjoin',
 	'/auth/',
+	'/downloads/',
 	'/updates/',
 	'/terms/',
 	'/blobs/',
@@ -25,6 +27,16 @@ function matchesPrefix(pathname: string, prefix: string): boolean {
 	return pathname === root || pathname.startsWith(`${root}/`);
 }
 
+export function isSensitivePath(pathname: string): boolean {
+	try {
+		const decoded = decodeURIComponent(pathname);
+		if (decoded === SHELL_MANIFEST_PATH || decoded === '/service-worker.js' || /%2f|%5c/i.test(pathname)) return true;
+		return SENSITIVE_PREFIXES.some((prefix) => matchesPrefix(decoded, prefix));
+	} catch {
+		return true;
+	}
+}
+
 /**
  * Decide how the service worker should handle a request.
  *
@@ -34,7 +46,7 @@ function matchesPrefix(pathname: string, prefix: string): boolean {
  */
 export function chooseStrategy(url: URL, method: string, publicAssets: ReadonlySet<string> = new Set()): Strategy {
 	if (method !== 'GET') return 'passthrough';
-	if (url.username || url.password || url.search) return 'network-only';
-	if (SENSITIVE_PREFIXES.some((prefix) => matchesPrefix(url.pathname, prefix))) return 'network-only';
+	if (url.username || url.password || url.href.includes('?') || url.href.includes('#')) return 'network-only';
+	if (isSensitivePath(url.pathname)) return 'network-only';
 	return publicAssets.has(normalizeAssetPath(url.pathname)) ? 'cache-first' : 'network-only';
 }

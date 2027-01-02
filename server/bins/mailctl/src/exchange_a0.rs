@@ -1,6 +1,20 @@
 //! Non-importable concierge evidence; no backend is constructed.
 use crate::client::Failure;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use setjoin_contracts::json::Object;
 const REGISTRY: &[u8] = include_bytes!("exchange_a0_registry_v0.json");
+pub(super) const INVALID_RETENTION: &str = "--retention-days must be an integer in 0..3650";
+
+fn parse_retention_days(value: Option<&str>) -> Result<i64, &'static str> {
+    let value = value.ok_or("--retention-days is required")?;
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|days| (0..=3650).contains(days) && days.to_string() == value)
+        .ok_or(INVALID_RETENTION)
+}
+
 pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     if action == "registry" {
         let f = crate::flags::parse("exchange-a0 registry", args, &["output"], &[], false);
@@ -137,9 +151,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let kind = f.get("kind");
         let decision = f.get("decision");
-        if (kind == "handling" && !matches!(decision, "accepted" | "rejected"))
-            || (kind == "decision-use" && !matches!(decision, "go" | "no-go" | "defer"))
-        {
+        if !valid_decision(kind, decision) {
             return Err("invalid receipt kind or decision".into());
         }
         if !text(f.get("organization"), 256)
@@ -150,11 +162,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
                 "organization, actor, or purpose contains invalid or excessive text".into(),
             );
         }
-        let days = f.get("retention-days").parse::<i64>().unwrap_or(0);
-        if !crate::offline::utc_second(f.get("issued-at")) || !(0..=3650).contains(&days) {
-            return Err(
-                "issued-at must be canonical UTC RFC3339 and retention-days must be 0..3650".into(),
-            );
+        let retention = f.set("retention-days").then(|| f.get("retention-days"));
+        let days = parse_retention_days(retention)?;
+        if !crate::offline::utc_second(f.get("issued-at")) {
+            return Err("issued-at must be canonical UTC RFC3339".into());
         }
         let raw = crate::offline::bounded(f.get("report"), 16 << 20)?;
         let report: Report = decode(&raw).map_err(|e| format!("decode A0 report: {e}"))?;
@@ -201,14 +212,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         }
         let raw = crate::offline::bounded(f.get("receipt"), 16 << 20)?;
         let mut receipt: Receipt = decode(&raw).map_err(|e| format!("decode A0 receipt: {e}"))?;
-        let valid_decision = (receipt.receipt_kind == "handling"
-            && matches!(receipt.decision.as_str(), "accepted" | "rejected"))
-            || (receipt.receipt_kind == "decision-use"
-                && matches!(receipt.decision.as_str(), "go" | "no-go" | "defer"));
         if receipt.schema_version != "setjoin.exchange.a0.receipt/v0"
             || receipt.importable
             || receipt.signature_status != "unsigned_customer_attestation"
-            || !valid_decision
+            || !valid_decision(&receipt.receipt_kind, &receipt.decision)
             || !crate::identity_checks::hex(&receipt.receipt_id, 64)
             || !crate::identity_checks::hex(&receipt.report_digest, 64)
             || !text(&receipt.organization, 256)
@@ -267,7 +274,9 @@ struct Input {
     collector_version: String,
     registry_digest: String,
     collected_at: String,
+    #[serde(deserialize_with = "object_source")]
     source: Source,
+    #[serde(deserialize_with = "object_records")]
     probes: Option<Vec<Probe>>,
 }
 fn text(s: &str, max: usize) -> bool {
@@ -278,15 +287,47 @@ fn raw_facts<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<Box<serde_json::value::RawValue>>, D::Error> {
     <Box<serde_json::value::RawValue> as serde::Deserialize>::deserialize(d).map(Some)
 }
+fn valid_facts(facts: Option<&serde_json::value::RawValue>) -> bool {
+    // Report serialization checks the raw facts inside the document, rows array and row.
+    facts.is_some_and(|v| {
+        crate::offline::strict_at_depth::<serde_json::Value>(v.get().as_bytes(), 3).is_ok()
+    })
+}
+fn object_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Source, D::Error> {
+    let raw = <&RawValue>::deserialize(d)?;
+    decode(raw.get().as_bytes()).map_err(serde::de::Error::custom)
+}
+fn object_records<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    Option::<Vec<&RawValue>>::deserialize(d)?
+        .map(|records| {
+            records
+                .into_iter()
+                .map(|raw| decode(raw.get().as_bytes()).map_err(serde::de::Error::custom))
+                .collect()
+        })
+        .transpose()
+}
 fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
-    // Preserve signed facts in their original key order. A0
-    // permits duplicate typed fields (last wins), unlike its V1 successor.
-    if let Ok(value) = serde_json::from_slice(raw) {
+    if let Ok(Object(value)) = serde_json::from_slice::<Object<T>>(raw) {
         return Ok(value);
     }
-    let value: serde_json::Value =
+    // A0 permits duplicate typed fields (last wins). Collapse only this object's
+    // fields so facts keep their original order and duplicate keys for validation.
+    let fields: std::collections::BTreeMap<String, &RawValue> =
         serde_json::from_slice(raw).map_err(|e| crate::offline::json_diagnostic(&e))?;
-    serde_json::from_value(value).map_err(|e| crate::offline::json_diagnostic(&e))
+    let normalized = serde_json::to_vec(&fields).map_err(|e| e.to_string())?;
+    serde_json::from_slice::<Object<T>>(&normalized)
+        .map(|Object(value)| value)
+        .map_err(|e| {
+            let message = crate::offline::json_diagnostic(&e);
+            message
+                .split(" at line ")
+                .next()
+                .unwrap_or(&message)
+                .to_owned()
+        })
 }
 fn input(path: &str) -> Result<(Input, String), Failure> {
     let raw = crate::offline::bounded(path, 16 << 20)?;
@@ -359,7 +400,7 @@ fn input(path: &str) -> Result<(Input, String), Failure> {
                 return Err(format!("invalid status {:?} for {}", p.status, p.capability_id).into())
             }
         }
-        if p.facts.is_none() {
+        if !valid_facts(p.facts.as_deref()) {
             return Err(format!("probe {} facts must be valid JSON", p.capability_id).into());
         }
     }
@@ -381,7 +422,7 @@ struct Row {
     facts: Option<Box<serde_json::value::RawValue>>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Report {
     schema_version: String,
     phase: String,
@@ -390,9 +431,11 @@ struct Report {
     input_digest: String,
     row_set_digest: String,
     generated_at: String,
+    #[serde(deserialize_with = "object_source")]
     source: Source,
     complete: i64,
     expected: i64,
+    #[serde(deserialize_with = "object_records")]
     rows: Option<Vec<Row>>,
 }
 #[derive(serde::Serialize)]
@@ -432,6 +475,8 @@ fn html(r: &Report, locale: &str) -> String {
         .replace("{{.Locale}}", &escape(locale))
         .replace("{{.Report.Phase}}", &escape(&r.phase));
     out=out.replace("{{if eq .Locale \"zh-CN\"}}不可作为产品评估导入或替代承诺。{{else}}Not importable as a product assessment or replacement commitment.{{end}}",if locale=="zh-CN"{"不可作为产品评估导入或替代承诺。"}else{"Not importable as a product assessment or replacement commitment."});
+    let mut template = out.as_str();
+    let mut rendered = String::with_capacity(template.len());
     for (k, v) in [
         (
             "{{.Report.Source.Organization}}",
@@ -443,8 +488,14 @@ fn html(r: &Report, locale: &str) -> String {
         ("{{.Report.RegistryDigest}}", r.registry_digest.clone()),
         ("{{.Report.RowSetDigest}}", r.row_set_digest.clone()),
     ] {
-        out = out.replace(k, &escape(&v));
+        if let Some((before, after)) = template.split_once(k) {
+            rendered.push_str(before);
+            rendered.push_str(&escape(&v));
+            template = after;
+        }
     }
+    rendered.push_str(template);
+    let mut out = rendered;
     for row in r.rows.as_deref().unwrap_or_default() {
         let facts = row
             .facts
@@ -530,17 +581,20 @@ fn write_report(output: &str, locale: &str, r: &Report, pdf: bool) -> Result<(),
             )
             .into());
         }
-        if std::fs::metadata(&pdf_path).map_or(true, |m| m.len() == 0) {
+        if std::fs::symlink_metadata(&pdf_path).map_or(true, |m| !m.is_file() || m.len() == 0) {
             return Err("Microsoft Edge did not produce report.pdf".into());
         }
         std::fs::set_permissions(&pdf_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
     }
     let mut artifacts = std::collections::BTreeMap::new();
-    for name in ["report.html", "report.json", "report.pdf"] {
-        if let Ok(data) = std::fs::read(staging.0.join(name)) {
-            artifacts.insert(name.into(), crate::offline::digest(&data));
-        }
+    for name in ["report.html", "report.json"]
+        .into_iter()
+        .chain(pdf.then_some("report.pdf"))
+    {
+        let data = std::fs::read(staging.0.join(name))
+            .map_err(|_| format!("cannot read {name} for report manifest"))?;
+        artifacts.insert(name.into(), crate::offline::digest(&data));
     }
     let manifest = Manifest {
         schema_version: "setjoin.exchange.a0.manifest/v0",
@@ -561,7 +615,7 @@ fn write_report(output: &str, locale: &str, r: &Report, pdf: bool) -> Result<(),
     Ok(())
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Receipt {
     schema_version: String,
     receipt_kind: String,
@@ -575,6 +629,12 @@ struct Receipt {
     issued_at: String,
     signature_status: String,
     importable: bool,
+}
+fn valid_decision(kind: &str, decision: &str) -> bool {
+    matches!(
+        (kind, decision),
+        ("handling", "accepted" | "rejected") | ("decision-use", "go" | "no-go" | "defer")
+    )
 }
 fn valid_report(r: &Report) -> Result<(), Failure> {
     let registry: serde_json::Value = serde_json::from_slice(REGISTRY).unwrap();
@@ -618,6 +678,9 @@ fn valid_report(r: &Report) -> Result<(), Failure> {
                 )
                 .into());
             }
+            if !row.detail.is_empty() && !text(&row.detail, 1024) {
+                return Err(format!("invalid report row detail for {}", row.capability_id).into());
+            }
             complete += 1;
         } else if !matches!(
             row.status.as_str(),
@@ -631,7 +694,7 @@ fn valid_report(r: &Report) -> Result<(), Failure> {
             )
             .into());
         }
-        if row.facts.is_none() {
+        if !valid_facts(row.facts.as_deref()) {
             return Err(format!("invalid report row facts for {}", row.capability_id).into());
         }
     }
@@ -648,4 +711,62 @@ fn valid_report(r: &Report) -> Result<(), Failure> {
         return Err("invalid report generation time".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_retention_days, INVALID_RETENTION};
+
+    #[test]
+    fn retention_days_accepts_canonical_values_including_bounds() {
+        for (value, days) in [("0", 0), ("30", 30), ("3650", 3650)] {
+            let args = [format!("--retention-days={value}")];
+            let flags = crate::flags::parse("exchange-a0 attest", &args, &[], &[], false);
+            let raw = flags.get("retention-days");
+            assert_eq!(parse_retention_days(Some(raw)), Ok(days));
+        }
+    }
+
+    #[test]
+    fn retention_days_rejects_noncanonical_cli_integers() {
+        for value in ["+1", "-0", "00", "01", "010", "0x10", "0o10", "0b10", "1_0"] {
+            for args in [
+                vec!["--retention-days".to_owned(), value.to_owned()],
+                vec![format!("--retention-days={value}")],
+            ] {
+                let flags = crate::flags::parse("exchange-a0 attest", &args, &[], &[], false);
+                let raw = flags.get("retention-days");
+                assert_eq!(raw, value, "{args:?}");
+                assert_eq!(parse_retention_days(Some(raw)), Err(INVALID_RETENTION));
+            }
+        }
+    }
+
+    #[test]
+    fn retention_days_rejects_missing_or_invalid_values() {
+        assert_eq!(
+            parse_retention_days(None),
+            Err("--retention-days is required")
+        );
+        for value in [
+            "",
+            "abc",
+            "1.5",
+            " 1",
+            "1 ",
+            "+1",
+            "-0",
+            "00",
+            "01",
+            "-1",
+            "3651",
+            "9223372036854775808",
+        ] {
+            assert_eq!(
+                parse_retention_days(Some(value)),
+                Err(INVALID_RETENTION),
+                "{value:?}"
+            );
+        }
+    }
 }

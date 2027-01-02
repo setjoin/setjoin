@@ -78,7 +78,7 @@ impl Ceremony<'_> {
                     "created_at":"2026-10-01T02:03:04Z","uv_capable":!foreign}]}),
                 )
             }
-            ("name", "invalid-input") => problem(400, self.path, "invalid JSON"),
+            ("name", "invalid-input" | "over-limit") => problem(400, self.path, "invalid JSON"),
             ("name", "fault-write") => problem(400, self.path, "failed: database error"),
             ("name", "cross-tenant" | "success" | "repeat" | "escaped-id" | "noncanonical-id") => {
                 if self.kind != "cross-tenant" {
@@ -304,8 +304,10 @@ impl Ceremony<'_> {
                 b"actor-credential".to_vec()
             };
             signed["allowed_credentials"] = json!([STANDARD.encode(&id)]);
+            signed["userVerification"] = json!("required");
             json!({"rpId":"localhost","challenge":challenge,"timeout":300000,
-                "allowCredentials":[{"id":URL_SAFE_NO_PAD.encode(id),"type":"public-key"}]})
+                "allowCredentials":[{"id":URL_SAFE_NO_PAD.encode(id),"type":"public-key"}],
+                "userVerification":"required"})
         };
         check::same("signed browser session", &signed, &session)?;
         Ok((200, fields, json!({"publicKey":options})))

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import * as http from '$lib/http';
@@ -119,7 +119,17 @@ describe('Admin entry, OAuth consent and mailbox delegation', () => {
 		expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
 			granteeEmail: delegate.email, permission: 'read'
 		});
-		await fireEvent.click(screen.getByRole('button', { name: /Remove access.*reader@example\.org/i }));
+		await fireEvent.click(screen.getByRole('button', {
+			name: `Remove access — ${delegate.email} — Read — mailbox ${owner.email}`
+		}));
+		const confirmation = await screen.findByRole('dialog', { name: 'Remove access' });
+		expect(confirmation).toHaveTextContent(
+			`This removes all delegate permissions for ${delegate.email} on your primary mailbox (${owner.email}).`
+		);
+		expect(within(confirmation).getByText('read')).toBeVisible();
+		expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(['GET', 'POST', 'GET']);
+		expect(props.onChanged).toHaveBeenCalledOnce();
+		await fireEvent.click(within(confirmation).getByRole('button', { name: 'Remove access' }));
 		await screen.findByText(empty);
 		expect(screen.queryByText(delegate.email)).toBeNull();
 		expect(props.onChanged).toHaveBeenCalledTimes(2);

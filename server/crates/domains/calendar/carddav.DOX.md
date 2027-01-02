@@ -19,6 +19,14 @@ returns an empty 500 response with the request ID. A missing or foreign
 contact still returns 404 on GET and is absent from multiget. PROPFIND
 and REPORT never return partial resources or tokens on read failure.
 
+PUT requires one complete UTF-8 vCard per address object (RFC 6352 §5.1).
+After unfolding, the first and last nonempty lines must be `BEGIN:VCARD`
+and `END:VCARD`. Either or both markers may carry independent v3 groups
+such as `a.BEGIN:VCARD` and `b.END:VCARD` (RFC 2426 §4).
+A marker folded into a NOTE stays text. Missing, nested or extra cards,
+stray fields outside the card and a missing UID return 400. A valid card
+whose UID differs from the path returns 409. Both failures precede the write.
+
 PUT and DELETE use one canonical `jmap_contact_set_*` call.
 The publication statement resolves the current owned book and
 mailbox. The reducer scopes the contact inside the write. A disappearing
@@ -29,10 +37,45 @@ and sync notifications identify the change.
 Success requires per-item acknowledgment. Malformed or absent accounting
 and reducer exceptions return 500. A contact with unreadable stored JSON
 cannot be used for PUT or DELETE. A failed pre-read returns 500 before
-a reducer runs. Conditional writes check the current ETag. PUT reads
-the saved contact version before COMMIT. An unavailable version rolls
-back the mutation. The parser
-supports ROLE, PHOTO and CATEGORIES independently of CSV/vCard imports.
+a reducer runs. The write transaction locks the owned contact before
+choosing create, update or delete. It evaluates If-Match and If-None-Match
+against that version and returns 412 for a failed precondition. An absent
+contact without a precondition permits creation and returns 404 for DELETE.
+PUT reads the saved contact version before COMMIT. An unavailable version
+rolls back the mutation. PUT accepts ROLE, PHOTO and CATEGORIES independently
+of CSV/vCard imports. It preserves all seven ADR components including
+`pobox` and `extaddr`, with empty positions intact. An ADR with
+more than seven components fails with 400 before the write. Repeated CATEGORIES lines
+append their entries in order, including duplicates and empty entries.
+GET emits one list. The [shared vCard codec](DOX.md#contacts-slice-contacts-297)
+also handles escaped punctuation and whitespace across folded lines.
+
+### Personal addressbook-query
+
+The [query parser](src/http/carddav/query.rs) validates a single REPORT
+document and checks the CardDAV namespace at each filter level. Only the
+home collection searches across the actor's books. A named collection
+must resolve to a positive owned book ID. The [SQL contract](src/sql.rs)
+binds the verified user, book and filter arguments and evaluates matches
+before ordering by display name and ID. A positive CardDAV limit can
+lower the server cap of 1,000 contacts.
+
+An omitted or empty filter selects every contact in scope. Combine up
+to 32 property tests using `anyof` (default) or `allof`. Each test selects
+FN, UID, EMAIL, TEL, URL, ORG, TITLE, ROLE, NOTE or CATEGORIES. A bare
+property tests presence. Use `is-not-defined` for absence or a single
+`text-match` for `contains` (default), `equals`, `starts-with` or
+`ends-with`. Matching uses property values, with the same legacy `value`
+fallback as GET. Percent, underscore and backslash are literal characters.
+A negated match requires a present property with no matching value.
+`i;unicode-casemap` uses PostgreSQL normalization and lowercasing,
+`i;ascii-casemap` folds only ASCII and `i;octet` compares exact text.
+
+Malformed filters and wrong namespaces return 400. Unimplemented
+properties, match modes, compound conditions within one property and
+excessive property counts return 403 with `supported-filter`. Unknown
+collations return 403 with `supported-collation`. The directory keeps
+its separate query and visibility rules.
 
 ## Global Address List
 
@@ -58,6 +101,11 @@ token requires resync. CardDAV has no background worker.
 An uncertain COMMIT returns 503 with the request ID and no operation ID.
 Check the contact, owned book or GAL journal directly in commit-cut tests.
 Each per-item result still needs its own acknowledgment.
+
+The [gateway test](../../../bins/setjoind/tests/carddav.rs) compares GET and
+multiget by href for contacts with the same display name. Repeated PUTs of
+both cards together must leave each card and ETag unchanged, including
+when only the interior markers have groups.
 
 The [live CardDAV tests](../../../tests/conformance/carddav/README.md)
 exercise actual HTTP, both accounts, database fault controls, transport cuts,

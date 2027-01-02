@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { SvelteMap } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Button, Dialog, Input, Select } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { isEmail } from '$lib/validation';
@@ -17,7 +17,7 @@
 		open = false,
 		calendarName = '',
 		entries,
-		canManage,
+		canManage: managementGrant,
 		onSave,
 		onClose
 	}: {
@@ -29,10 +29,12 @@
 		onClose: () => void;
 	} = $props();
 
+	const canManage = $derived(managementGrant === true);
 	const copy = $derived({
 		en: {
 			limited: 'Limited details',
 			duplicate: 'This email address already has access.',
+			conflict: 'Calendar access changed. Reopen this dialog to review the latest grants.',
 			remove: 'Saving changes will remove calendar access for',
 			added: 'Added',
 			removed: 'Marked for removal'
@@ -40,6 +42,7 @@
 		zh: {
 			limited: '有限的详细信息',
 			duplicate: '此邮箱地址已有访问权限。',
+			conflict: '日历权限已更改。请重新打开此对话框，查看最新权限。',
 			remove: '保存更改后，以下用户将失去日历访问权限',
 			added: '已添加',
 			removed: '已标记为移除'
@@ -47,6 +50,7 @@
 		de: {
 			limited: 'Eingeschränkte Details',
 			duplicate: 'Diese E-Mail-Adresse hat bereits Zugriff.',
+			conflict: 'Die Kalenderberechtigungen haben sich geändert. Öffnen Sie den Dialog erneut, um sie zu prüfen.',
 			remove: 'Beim Speichern verliert diese Person den Kalenderzugriff',
 			added: 'Hinzugefügt',
 			removed: 'Zum Entfernen vorgemerkt'
@@ -62,6 +66,18 @@
 	const options = $derived(Object.entries(labels).map(([value, label]) => ({ value, label })));
 	const title = $derived([t('calendar.share.title'), calendarName].filter(Boolean).join(' — '));
 	const validateEmail = isEmail();
+	const validEntries = $derived.by(() => {
+		if (!open) return true;
+		if (!Array.isArray(entries)) return false;
+		const recipients = new SvelteSet<string>();
+		for (const entry of entries) {
+			if (typeof entry?.email !== 'string' || typeof entry.role !== 'string' || !isRole(entry.role)) return false;
+			const address = entry.email.trim().toLowerCase();
+			if (!address || recipients.has(address)) return false;
+			recipients.add(address);
+		}
+		return true;
+	});
 
 	let baseline = $state.raw<CalendarAclEntry[]>([]);
 	let draft = $state.raw<CalendarAclEntry[]>([]);
@@ -71,7 +87,7 @@
 	let removal = $state<string | null>(null);
 	let discarding = $state(false);
 	let saving = $state(false);
-	let failed = $state(false);
+	let failed = $state<false | 'write' | 'conflict'>(false);
 	let announcement = $state('');
 	let addForm = $state<HTMLFormElement>();
 	let feedback: HTMLDivElement;
@@ -80,18 +96,35 @@
 	const dirty = $derived(
 		draft.length !== baseline.length || draft.some(entry => savedRoles.get(entry.email) !== entry.role)
 	);
-	const editable = $derived(open && canManage && !saving && !removal && !discarding);
+	const editable = $derived(open && canManage && validEntries && !saving && !removal && !discarding);
 	const emailError = $derived(issue === 'duplicate' ? copy.duplicate
 		: issue === 'invalid' ? t('contacts.editor.emailError') : '');
 
 	// Parent updates to entries, including during onSave, belong to the same session.
 	let session: { open: boolean; calendarName: string; canManage: boolean } | undefined;
+	let deferred: { baseline: CalendarAclEntry[]; entries: CalendarAclEntry[] } | undefined;
+	const sourceEntries = $derived(entries);
+	const readable = $derived(open && validEntries);
+	const snapshot = $derived(readable ? sourceEntries.map(entry => ({ ...entry })) : []);
+	let previous: CalendarAclEntry[] | undefined;
 	$effect(() => {
 		const starting = !session || session.open !== open
 			|| session.calendarName !== calendarName || session.canManage !== canManage;
-		const incoming = open ? entries.map(entry => ({ ...entry })) : [];
+		const incoming = snapshot;
+		if (!starting && previous === incoming) return;
+		previous = incoming;
+		if (!validEntries) {
+			removal = null;
+			announcement = '';
+		}
 		// Refresh clean rows without replaying parent data when a save finishes.
-		if (!starting && untrack(() => dirty || saving || removal || discarding)) return;
+		if (!starting && untrack(() => dirty || saving || discarding)) {
+			if (validEntries) deferred = { baseline: untrack(() => baseline), entries: incoming };
+			return;
+		}
+		deferred = undefined;
+		const target = untrack(() => removal);
+		if (target && !incoming.some(entry => entry.email === target)) removal = null;
 		baseline = incoming;
 		draft = incoming;
 		if (!starting) return;
@@ -110,6 +143,17 @@
 		addForm?.querySelector('input')?.focus();
 	}
 
+	function finishEdit() {
+		failed = false;
+		// Undoing the last edit releases a refresh, but a successful save supersedes its old baseline.
+		if (deferred?.baseline === baseline && !dirty) {
+			baseline = deferred.entries;
+			draft = deferred.entries;
+			deferred = undefined;
+			announcement = '';
+		}
+	}
+
 	function add(event: SubmitEvent) {
 		event.preventDefault();
 		if (!editable) return;
@@ -124,7 +168,7 @@
 			email = '';
 			newRole = 'free_busy';
 			issue = null;
-			failed = false;
+			finishEdit();
 		}
 		focusEmail();
 	}
@@ -137,16 +181,16 @@
 		if (!editable || !isRole(role)) return;
 		draft = draft.map(row => row === entry ? { ...row, role } : row);
 		announcement = `${entry.email} — ${labels[role]}`;
-		failed = false;
+		finishEdit();
 	}
 
 	async function confirmRemoval() {
-		if (!open || !canManage || saving || !removal) return;
+		if (!open || !canManage || !validEntries || saving || !removal) return;
 		draft = draft.filter(entry => entry.email !== removal);
 		announcement = `${copy.removed} — ${removal}`;
 		removal = null;
 		issue = null;
-		failed = false;
+		finishEdit();
 		await tick();
 		focusEmail();
 	}
@@ -165,6 +209,17 @@
 
 	async function save() {
 		if (!editable || !dirty) return;
+		// A full-list write would replay grants revoked while the draft was open.
+		if (deferred) {
+			const latest = new SvelteMap(deferred.entries.map(entry => [entry.email, entry.role] as const));
+			if (latest.size !== deferred.entries.length || latest.size !== baseline.length ||
+				baseline.some(entry => latest.get(entry.email) !== entry.role)) {
+				failed = 'conflict';
+				feedback.focus();
+				return;
+			}
+			deferred = undefined;
+		}
 		const current = session;
 		saving = true;
 		failed = false;
@@ -175,7 +230,7 @@
 			baseline = draft;
 			announcement = t('settings.saved');
 		} catch {
-			if (current === session) failed = true;
+			if (current === session) failed = 'write';
 		} finally {
 			if (current === session) saving = false;
 		}
@@ -184,7 +239,9 @@
 
 <Dialog {open} {title} wide focusableBody={!canManage} onClose={requestClose}>
 	<div class="acl">
-		{#if canManage}
+		{#if !validEntries}
+			<p role="alert">{copy.conflict}</p>
+		{:else if canManage}
 			<form bind:this={addForm} novalidate onsubmit={add}>
 				<div aria-live="polite">
 					<Input
@@ -210,8 +267,8 @@
 			<p>{t('calendar.open_shared.readonly')}</p>
 		{/if}
 
-		<h3>{t('calendar.share.existing')} ({draft.length})</h3>
-		{#if draft.length}
+		{#if validEntries}<h3>{t('calendar.share.existing')} ({draft.length})</h3>{/if}
+		{#if validEntries && draft.length}
 			<ul>
 				{#each draft as entry (entry.email)}
 					<li>
@@ -238,7 +295,7 @@
 					</li>
 				{/each}
 			</ul>
-		{:else}
+		{:else if validEntries}
 			<p>{t('calendar.share.empty')}</p>
 		{/if}
 	</div>
@@ -249,7 +306,7 @@
 				{#if saving}
 					{t('common.saving')}
 				{:else if failed}
-					<span class="error">{t('mail.write_failed')}</span>
+					<span class="error">{failed === 'conflict' ? copy.conflict : t('mail.write_failed')}</span>
 				{:else}
 					{announcement}
 				{/if}
@@ -257,7 +314,7 @@
 			{#if canManage && dirty}
 				<span>{t('common.unsaved_title')}</span>
 				<Button variant="secondary" disabled={saving} onclick={requestClose}>{t('common.cancel')}</Button>
-				<Button disabled={saving} onclick={save}>{t('calendar.save')}</Button>
+				<Button disabled={saving || !validEntries} onclick={save}>{t('calendar.save')}</Button>
 			{:else}
 				<Button variant="secondary" onclick={requestClose}>{t('common.close')}</Button>
 			{/if}

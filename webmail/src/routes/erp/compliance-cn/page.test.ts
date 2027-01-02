@@ -60,6 +60,16 @@ describe('/erp/compliance-cn', () => {
 		expect(container.textContent).toBe('');
 	});
 
+	it('withholds a snapshot with a cyclic array independently of the other preview', () => {
+		const data = previewData();
+		const cycle: unknown[] = [];
+		cycle.push(cycle);
+		Reflect.set(data.invoiceSnapshot, 'extra', cycle);
+		render(Page, { props: { data } });
+		expect(screen.getByText('This preview is unavailable.')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Preview entry' })).toBeInTheDocument();
+	});
+
 	it('hides both snapshots when the active company changes', async () => {
 		const data = previewData();
 		const { rerender } = render(Page, { props: { data } });

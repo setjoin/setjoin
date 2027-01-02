@@ -266,6 +266,14 @@ impl GuestDomainExpireGuard {
     /// Apply authoritative lifecycle evidence without a clock or principal.
     /// The expected pair must come from the server's routing context.
     pub fn observe(&mut self, binding: Binding, live: LivePartner<'_>) -> Result<(), Denial> {
+        self.observe_terminal(binding, live)?;
+        if matches!(live.state, State::Quarantined) {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+
+    fn observe_terminal(&mut self, binding: Binding, live: LivePartner<'_>) -> Result<(), Denial> {
         let partner = binding.partner_tenant_id;
         if binding != live.binding
             || binding.tenant_id != self.tenant_id
@@ -300,16 +308,13 @@ impl GuestDomainExpireGuard {
                         *current = next;
                     }
                 }
-                return Err(*current);
+                Err(*current)
             }
-            None if self.reject_untracked => return Err(Denied),
+            None if self.reject_untracked => Err(Denied),
             Some(record) => {
                 if let Some(reason) = incoming {
                     *record = Record::Terminal(reason);
                     return Err(reason);
-                }
-                if matches!(live.state, State::Quarantined) {
-                    return Err(Denied);
                 }
                 Ok(())
             }
@@ -317,9 +322,6 @@ impl GuestDomainExpireGuard {
                 if let Some(reason) = incoming {
                     self.insert_new(partner, Record::Terminal(reason))?;
                     return Err(reason);
-                }
-                if matches!(live.state, State::Quarantined) {
-                    return Err(Denied);
                 }
                 Ok(())
             }
@@ -391,7 +393,24 @@ impl GuestDomainExpireGuard {
         action: Action,
         authorize: impl FnOnce() -> Result<(), Denial>,
     ) -> Result<Window, Denial> {
-        self.observe(binding, live)?;
+        self.observe_terminal(binding, live)?;
+        let quarantined = matches!(live.state, State::Quarantined);
+        // Quarantine permits tightening an existing window, never renewal or access.
+        let action = if quarantined { Action::Access } else { action };
+        let result = self.check_window(live, now, action, authorize);
+        if quarantined {
+            return Err(Denied);
+        }
+        result
+    }
+
+    fn check_window(
+        &mut self,
+        live: LivePartner<'_>,
+        now: i64,
+        action: Action,
+        authorize: impl FnOnce() -> Result<(), Denial>,
+    ) -> Result<Window, Denial> {
         if !(0..=MAX_TIME).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -404,7 +423,7 @@ impl GuestDomainExpireGuard {
         let domain = domain_key(live.domain)?;
         authorize()?;
 
-        let partner = binding.partner_tenant_id;
+        let partner = live.binding.partner_tenant_id;
         let mut existing = self.partners.get_mut(&partner);
         if let Some(record) = existing.as_deref_mut() {
             let Record::Active(current) = record else {
@@ -561,6 +580,35 @@ mod tests {
         );
         assert_eq!(evaluate(&mut g, LIVE, 40, Access), Err(Expired));
         assert_eq!(evaluate(&mut g, LIVE, 31, Attest), Err(Expired));
+    }
+
+    #[test]
+    fn quarantine_preserves_shorter_limits_without_renewing_the_domain() {
+        let quarantined = LivePartner {
+            state: State::Quarantined,
+            policy: Some(Policy {
+                ttl_secs: 30,
+                grace_secs: 0,
+                ..POLICY
+            }),
+            ..LIVE
+        };
+        for action in [Access, Attest] {
+            let mut g = guard();
+            assert_eq!(evaluate(&mut g, quarantined, 20, action), Err(Denied));
+            assert_eq!(
+                evaluate(&mut g, LIVE, 39, Access),
+                Ok(Window {
+                    expires_at_secs: 40,
+                    grace_until_secs: 40,
+                })
+            );
+            assert_eq!(evaluate(&mut g, LIVE, 40, Access), Err(Expired));
+
+            let mut g = guard();
+            assert_eq!(evaluate(&mut g, quarantined, 40, action), Err(Denied));
+            assert_eq!(evaluate(&mut g, LIVE, 39, Attest), Err(Expired));
+        }
     }
 
     #[test]

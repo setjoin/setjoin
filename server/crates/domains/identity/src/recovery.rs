@@ -144,6 +144,30 @@ impl Principal {
     }
 }
 
+enum PushCheck {
+    Refused(&'static str),
+    Finish { id: i64, valid: bool },
+}
+
+fn check_push_read(value: &serde_json::Value, answer: &str) -> Option<PushCheck> {
+    use subtle::ConstantTimeEq;
+    match value["status"].as_str()? {
+        "locked" => Some(PushCheck::Refused("locked")),
+        "invalid" => Some(PushCheck::Refused("invalid")),
+        "ready" => {
+            let code = value["code"].as_str()?;
+            if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(PushCheck::Finish {
+                id: value["id"].as_i64()?,
+                valid: bool::from(code.as_bytes().ct_eq(answer.as_bytes())),
+            })
+        }
+        _ => None,
+    }
+}
+
 impl Principal {
     pub async fn verify_push(
         &self,
@@ -152,7 +176,6 @@ impl Principal {
         answer: &str,
     ) -> CommandOutcome<Verification, StatementFailure> {
         use setjoin_pg::ProvenContract;
-        use subtle::ConstantTimeEq;
         let Some(worker) = worker else {
             return CommandOutcome::Committed(Verification::Invalid);
         };
@@ -170,39 +193,28 @@ impl Principal {
                 &crate::sql::RECOVERY_L165,
                 &[(&self.user, Type::INT8), (&nonce, Type::BYTEA)],
                 |rows| {
-                    let value: serde_json::Value = rows
+                    let check = rows
                         .first()
                         .and_then(|r| r.try_get::<_, String>(0).ok())
                         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|value| check_push_read(&value, answer))
                         .ok_or_else(|| StatementFailure {
                             sqlstate: None,
                             hint: None,
                             message: "push JSON row".into(),
                         })?;
-                    if value["status"] != "ready" {
-                        return Ok(ProvenContract::new(&crate::sql::ECHO_TEXT).bind(
-                            value["status"].as_str().unwrap_or("invalid").to_owned(),
-                            Type::TEXT,
-                        ));
+                    match check {
+                        PushCheck::Refused(status) => {
+                            Ok(ProvenContract::new(&crate::sql::WORKER_ECHO_TEXT)
+                                .bind(status.to_owned(), Type::TEXT))
+                        }
+                        PushCheck::Finish { id, valid } => {
+                            Ok(ProvenContract::new(&crate::sql::RECOVERY_L191)
+                                .bind(self.user, Type::INT8)
+                                .bind(id, Type::INT8)
+                                .bind(valid, Type::BOOL))
+                        }
                     }
-                    let valid = bool::from(
-                        value["code"]
-                            .as_str()
-                            .unwrap_or("")
-                            .as_bytes()
-                            .ct_eq(answer.as_bytes()),
-                    );
-                    Ok(ProvenContract::new(&crate::sql::RECOVERY_L191)
-                        .bind(self.user, Type::INT8)
-                        .bind(
-                            value["id"].as_i64().ok_or_else(|| StatementFailure {
-                                sqlstate: None,
-                                hint: None,
-                                message: "push challenge id".into(),
-                            })?,
-                            Type::INT8,
-                        )
-                        .bind(valid, Type::BOOL))
                 },
                 |rows| {
                     rows.first()
@@ -226,6 +238,42 @@ impl Principal {
             }),
             CommandOutcome::Unknown { operation } => CommandOutcome::Unknown { operation },
             CommandOutcome::RolledBack(_) => CommandOutcome::Committed(Verification::Invalid),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_push_read, PushCheck};
+    use serde_json::json;
+
+    #[test]
+    fn push_read_requires_a_complete_challenge_before_comparison() {
+        for row in [
+            json!({"status":"accepted"}),
+            json!({"status":"ready","code":"07"}),
+            json!({"status":"ready","id":9}),
+            json!({"status":"ready","id":9,"code":null}),
+            json!({"status":"ready","id":9,"code":7}),
+            json!({"status":"ready","id":9,"code":""}),
+            json!({"status":"ready","id":9,"code":"7"}),
+            json!({"status":"ready","id":9,"code":"ab"}),
+        ] {
+            assert!(check_push_read(&row, "").is_none());
+        }
+        let ready = json!({"status":"ready","id":9,"code":"07"});
+        for (answer, expected) in [("07", true), ("70", false), ("", false)] {
+            assert!(matches!(
+                check_push_read(&ready, answer),
+                Some(PushCheck::Finish { id: 9, valid }) if valid == expected
+            ));
+        }
+        for status in ["locked", "invalid"] {
+            let row = json!({"status":status,"id":9,"code":"07"});
+            assert!(matches!(
+                check_push_read(&row, "07"),
+                Some(PushCheck::Refused(reason)) if reason == status
+            ));
         }
     }
 }

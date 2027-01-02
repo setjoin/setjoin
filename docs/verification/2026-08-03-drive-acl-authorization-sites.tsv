@@ -7,15 +7,34 @@ sql/reducers/agent_drive_write.sql	outer_cap	1	0	0	A2
 sql/reducers/chat_ediscovery_read.sql	outer_cap	1	0	0	A2
 sql/reducers/chat_message.sql	outer_cap	1	1	0	A2
 sql/reducers/chat_space_ensure.sql	bound_source	0	2	0	A2
-sql/reducers/drive_chunk_register.sql	root_adapter	1	1	0	A6
+sql/reducers/drive_acl_projection.sql	roster_projection	0	4	0	A6
+# V023 checks membership before the tree lock and requires editor or manager
+# under lock for non-ACL uploads. ACL uploads require a target and epoch.
+# The space_members count comes from the comment on derived membership.
+sql/reducers/drive_chunk_register.sql	root_adapter	2	1	0	A6
 sql/reducers/drive_effective_access.sql	root_adapter	6	0	0	A2
 sql/reducers/drive_folder_member_grant.sql	compatibility_writer	1	2	0	A6
 sql/reducers/drive_folder_member_revoke.sql	compatibility_writer	1	1	0	A6
 sql/reducers/drive_member_grant.sql	compatibility_writer	0	4	0	A6
 sql/reducers/drive_member_revoke.sql	compatibility_writer	0	1	0	A6
+# V016 checks file metadata access and Chat history first. For labels sourced
+# from audit events it also mirrors drive_audit_log_read (member or drive.view).
+sql/reducers/drive_node_actor_label.sql	outer_cap	1	0	0	A2
 sql/reducers/drive_scope_helper.sql	root_adapter	9	2	0	A2
 sql/reducers/drive_share_approval_decide.sql	compatibility_writer	0	2	0	A5
 sql/reducers/drive_space_create.sql	root_adapter	0	2	0	A3
+# V023 reserves tag changes for enabled, non-guest owners or managers of
+# ordinary spaces. Node grants cannot confer this retention authority.
+sql/reducers/drive_version_can_protect.sql	outer_cap	1	0	0	A2
+# The tag writer scopes the version lookup and rechecks membership or ownership
+# after the tree lock. The UPDATE itself requires drive_version_can_protect.
+sql/reducers/drive_version_delete_protection_write.sql	outer_cap	2	0	0	A2
+# V023 limits unprivileged hold checks to triggers acting for a manager or
+# editor. Direct cleanup requires a privileged caller.
+sql/reducers/drive_version_lock_holds.sql	outer_cap	1	0	0	A2
 sql/reducers/guest_account.sql	roster_projection	0	2	0	A6
 sql/reducers/meeting_space_ensure.sql	bound_source	0	1	0	A2
 sql/reducers/scope_revocations.sql	outer_cap	1	1	0	A6
+# V023 mirrors the manager/editor scope of drive_version_chunks_write when
+# locking the parent version to enforce tags, Chat holds and WORM on unlink.
+sql/reducers/trg_drive_protected_chunk_fn.sql	outer_cap	1	0	0	A2

@@ -52,6 +52,31 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(card.getByRole('radio', { name: /09:00.*09:30.*Available/ })).toBeEnabled();
 	});
 
+	it.each([-1, 1.5, NaN, Infinity, 2_147_483_648, Number.MAX_SAFE_INTEGER + 1, '8'])(
+		'withholds malformed capacity %s and blocks selection', async (capacity) => {
+			const { onSelect } = setup([first], { capacity: capacity as number });
+			expect(screen.getByText('Capacity Unknown')).toBeVisible();
+			const radio = screen.getByRole('radio', { name: /Unknown/ });
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+			expect(onSelect).not.toHaveBeenCalled();
+		}
+	);
+
+	it('clears a selection on invalid capacity and recovers at both bounds', async () => {
+		const { rerender, onSelect } = setup([first], { capacity: 0 });
+		expect(screen.getByText('Capacity 0')).toBeVisible();
+		await fireEvent.click(screen.getByRole('radio', { name: /Available/ }));
+		await rerender({ resource: { ...resource, capacity: -1 } });
+		expect(screen.getByRole('radio')).not.toBeChecked();
+		await rerender({ resource: { ...resource, capacity: 2_147_483_647 } });
+		expect(screen.getByText('Capacity 2147483647')).toBeVisible();
+		const radio = screen.getByRole('radio', { name: /Available/ });
+		expect(radio).not.toBeChecked();
+		await fireEvent.click(radio);
+		expect(onSelect).toHaveBeenCalledTimes(2);
+	});
+
 	it.each([
 		['auto-accept', { tentative: true }, 'Tentative', true],
 		['manual', { tentative: true }, 'Approval required', true],
@@ -129,6 +154,83 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(onSelect).toHaveBeenCalledTimes(2);
 	});
 
+	it('requires a fresh selection when the same time starts requiring approval', async () => {
+		const { rerender, onSelect } = setup();
+		await fireEvent.click(screen.getByRole('radio'));
+		const updated = { ...first, approvalRequired: true };
+		await rerender({ slots: [updated] });
+		const radio = screen.getByRole('radio', { name: /Approval required/ });
+		expect(radio).not.toBeChecked();
+		await fireEvent.click(radio);
+		expect(onSelect).toHaveBeenCalledTimes(2);
+		expect(onSelect).toHaveBeenLastCalledWith(updated);
+	});
+
+	it('withholds slots for an unrecognized resource type', async () => {
+		const { onSelect } = setup([first], { resourceType: 'other' as BookingResource['resourceType'] });
+		expect(screen.queryByText('Equipment')).toBeNull();
+		const radio = screen.getByRole('radio', { name: /Unknown/ });
+		expect(radio).toBeDisabled();
+		await fireEvent.click(radio);
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+
+	it('retires a selection when its ID becomes ambiguous and leaves unrelated slots usable', async () => {
+		const { rerender, onSelect } = setup();
+		await fireEvent.click(screen.getByRole('radio'));
+		await rerender({ slots: [first, first, { ...first, declined: true }, second] });
+		expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+		const ambiguous = screen.getAllByRole('radio', { name: /09:00.*Unknown/ });
+		expect(ambiguous).toHaveLength(3);
+		for (const radio of ambiguous) {
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		expect(onSelect).toHaveBeenCalledOnce();
+		await fireEvent.click(screen.getByRole('radio', { name: /10:00.*Available/ }));
+		expect(onSelect).toHaveBeenLastCalledWith(second);
+	});
+
+	it('requires both resource and slot identities and keeps valid neighbors selectable', async () => {
+		const { rerender, onSelect } = setup([
+			null, { ...first, id: '' }, { ...first, id: ' ' }, { ...first, id: 7 }, second
+		] as unknown as BookingSlot[]);
+		const invalid = screen.getAllByRole('radio', { name: /Unknown/ });
+		expect(invalid).toHaveLength(3);
+		for (const radio of invalid) {
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		await fireEvent.click(screen.getByRole('radio', { name: /Available/ }));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(second);
+		await rerender({ resource: { ...resource, id: '' }, slots: [second] });
+		expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+		expect(screen.getByRole('radio', { name: /Unknown/ })).toBeDisabled();
+	});
+
+	it('withholds selection when the booking policy is unrecognized', async () => {
+		const { onSelect } = setup([first], { bookingPolicy: 'other' as BookingResource['bookingPolicy'] });
+		const radio = screen.getByRole('radio', { name: /Unknown/ });
+		expect(radio).toBeDisabled();
+		await fireEvent.click(radio);
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+
+	it('rejects a policy that only matches by coercion and non-boolean booking flags', async () => {
+		const { onSelect, rerender } = setup([first], {
+			bookingPolicy: ['manual'] as unknown as BookingResource['bookingPolicy']
+		});
+		expect(screen.getByRole('radio', { name: /Unknown/ })).toBeDisabled();
+		expect(screen.queryByText('Delegate approval')).toBeNull();
+		for (const flags of [{ declined: 0 }, { approvalRequired: null }, { tentative: 'false' }]) {
+			await rerender({ resource, slots: [{ ...first, ...flags } as unknown as BookingSlot] });
+			const radio = screen.getByRole('radio', { name: /Unknown/ });
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		expect(onSelect).not.toHaveBeenCalled();
+	});
+
 	it('updates copy and percentage formatting without remounting the selected slot', async () => {
 		setup([first, { ...second, conflictPercentage: 12.5 }], { bookingPolicy: 'manual' });
 		expect(screen.getByText('Delegate approval')).toBeVisible();
@@ -148,6 +250,29 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(radio).toBeChecked();
 	});
 
+	it('preserves sub-minute endpoints in the room clock', () => {
+		setup([
+			{ ...first, start: '2026-12-03T09:00:01Z', end: '2026-12-03T09:00:59Z' },
+			{ ...second, start: '2026-12-03T10:00:00.250Z', end: '2026-12-03T10:00:00.750Z' }
+		]);
+		expect(screen.getByRole('radio', { name: /09:00:01.*09:00:59/ })).toBeEnabled();
+		expect(screen.getByRole('radio', { name: /10:00:00\.250.*10:00:00\.750/ })).toBeEnabled();
+	});
+
+	it('withholds endpoints that would be truncated in the room clock', async () => {
+		const exact = { ...first, id: 'exact', start: '2026-12-03T09:00:00.250000Z' };
+		const { onSelect } = setup([
+			{ ...first, start: '2026-12-03T09:00:00.250001Z' },
+			{ ...second, end: '2026-12-03T10:30:00.0000001Z' },
+			exact
+		]);
+		const invalid = screen.getAllByRole('radio', { name: /Invalid time.*Unknown/ });
+		expect(invalid).toHaveLength(2);
+		for (const radio of invalid) expect(radio).toBeDisabled();
+		await fireEvent.click(screen.getByRole('radio', { name: /09:00:00\.250.*Available/ }));
+		expect(onSelect).toHaveBeenCalledExactlyOnceWith(exact);
+	});
+
 	it('distinguishes the two local times during a daylight saving fallback', () => {
 		setup([
 			{ ...first, start: '2027-11-07T05:00:00Z', end: '2027-11-07T05:30:00Z' },
@@ -165,6 +290,23 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(onSelect).not.toHaveBeenCalled();
 		await rerender({ resource });
 		expect(screen.getByRole('radio', { name: /09:00.*Available/ })).toBeEnabled();
+	});
+
+	it('rejects normalized and non-ISO times on either endpoint but keeps a valid leap day', async () => {
+		const { onSelect } = setup([
+			{ ...first, start: '2027-02-29T09:00:00Z', end: '2027-03-01T09:30:00Z' },
+			{ ...second, end: '2026-12-03T24:00:00Z' },
+			{ ...first, id: 'text', start: 'Dec 03, 2026 09:00:00Z' },
+			{ ...first, id: 'leap', start: '2028-02-29T23:45:00.500-02:00', end: '2028-03-01T02:15:00Z' }
+		]);
+		const invalid = screen.getAllByRole('radio', { name: /Invalid time.*Unknown/ });
+		expect(invalid).toHaveLength(3);
+		for (const radio of invalid) {
+			expect(radio).toBeDisabled();
+			await fireEvent.click(radio);
+		}
+		expect(onSelect).not.toHaveBeenCalled();
+		expect(screen.getByRole('radio', { name: /01:45.*02:15.*Available/ })).toBeEnabled();
 	});
 
 	it('requires an explicit ISO offset on each endpoint and converts signed offsets to the room zone', () => {

@@ -504,15 +504,15 @@ impl EditableTable {
         if range.end_row >= self.rows || range.end_col >= self.cols {
             return Err(TableError::OutOfBoundsRange { range });
         }
-        if height == 1 && width == 1 {
-            return Ok(());
-        }
         let mut merged_text = String::new();
         for row in range.start_row..=range.end_row {
             for col in range.start_col..=range.end_col {
                 let cell = self.cell(row, col)?;
                 if cell.covered || cell.row_span != 1 || cell.col_span != 1 {
                     return Err(TableError::OverlappingMerge { row, col });
+                }
+                if height == 1 && width == 1 {
+                    return Ok(());
                 }
                 if !cell.text.is_empty() {
                     if !merged_text.is_empty() {
@@ -551,8 +551,10 @@ impl EditableTable {
     }
 
     /// Split the merged cell containing `(row, col)` back into `1 × 1` cells.
-    /// The origin keeps its text; newly uncovered cells are empty.
+    /// Validate ownership first. The origin keeps its text and every covered
+    /// cell must already be empty before it can become an independent cell.
     pub fn split_cell(&mut self, row: usize, col: usize) -> Result<(), TableError> {
+        self.validate()?;
         let (origin_row, origin_col) = self.owner_of(row, col)?;
         let origin_index = self.index_of(origin_row, origin_col)?;
         let origin = self
@@ -592,9 +594,6 @@ impl EditableTable {
                 cell.row_span = 1;
                 cell.col_span = 1;
                 cell.covered = false;
-                if target_row != origin_row || target_col != origin_col {
-                    cell.text.clear();
-                }
             }
         }
         candidate.validate()?;
@@ -612,6 +611,26 @@ mod tests {
         let meta = ObjectMeta::new(ObjectId(2), "Table");
         let bounds = Bounds::new(0, 0, 300, 150).expect("valid bounds");
         EditableTable::new(meta, bounds, rows, cols).expect("valid table")
+    }
+
+    #[test]
+    fn singleton_merge_requires_an_unmerged_origin() -> Result<(), TableError> {
+        let mut table = table(1, 2);
+        table.edit_cell_text(0, 0, "A")?;
+        let original = table.clone();
+        table.merge_cells(TableRange::new(0, 0, 0, 0)?)?;
+        assert_eq!(table, original);
+
+        table.merge_cells(TableRange::new(0, 0, 0, 1)?)?;
+        let merged = table.clone();
+        for col in 0..=1 {
+            assert_eq!(
+                table.merge_cells(TableRange::new(0, col, 0, col)?),
+                Err(TableError::OverlappingMerge { row: 0, col })
+            );
+            assert_eq!(table, merged);
+        }
+        table.validate()
     }
 
     #[test]

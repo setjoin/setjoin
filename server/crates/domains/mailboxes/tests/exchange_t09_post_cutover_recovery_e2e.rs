@@ -128,10 +128,8 @@ fn prepare() -> (MailboxFence, Approval) {
     let signer = |id| {
         let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
         let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap();
-        let owner = Approver {
-            actor: ActorId::new(id).unwrap(),
-            public_key: key.public_key().as_ref().try_into().unwrap(),
-        };
+        let owner =
+            Approver::ed25519(ActorId::new(id).unwrap(), key.public_key().as_ref()).unwrap();
         (owner, key)
     };
     let (customer_acceptance, customer) = signer(51);
@@ -140,10 +138,11 @@ fn prepare() -> (MailboxFence, Approval) {
         customer_acceptance,
         product_release,
     };
-    let digest = checkpoint.signing_digest(&owners).unwrap();
+    let digest = checkpoint.signing_digest(&owners, None).unwrap();
     let receipt = CutoverReceipt {
-        customer_signature: customer.sign(&digest).as_ref().try_into().unwrap(),
-        release_signature: release.sign(&digest).as_ref().try_into().unwrap(),
+        signing_algorithm: None,
+        customer_signature: customer.sign(&digest).as_ref().to_vec(),
+        release_signature: release.sign(&digest).as_ref().to_vec(),
     };
     (
         fence,
@@ -403,8 +402,9 @@ fn matching_inventories_cannot_substitute_for_the_signed_trace_or_pinned_journal
     evidence.attempts = TRACE;
 
     let invalid = CutoverReceipt {
-        customer_signature: approval.receipt.customer_signature,
-        release_signature: [0; 64],
+        signing_algorithm: None,
+        customer_signature: approval.receipt.customer_signature.clone(),
+        release_signature: vec![0; 64],
     };
     evidence.signed.receipt = &invalid;
     assert_eq!(
@@ -453,6 +453,72 @@ fn matching_inventories_cannot_substitute_for_the_signed_trace_or_pinned_journal
         verify(version, &truncated, Some(rollback)),
         Err(Error::Fence(FenceError::JournalMismatch))
     );
+}
+
+#[test]
+fn recovery_pins_journal_order_even_when_both_histories_restore_the_same_mail() {
+    // Journey 7 (#1531) pins the journal independently of the mailbox inventories.
+    // Restart twice from the same empty journal, changing only acceptance order.
+    let (mut start, approval) = prepare();
+    start
+        .cutover(start.version().unwrap(), approval.signed(), CUTOVER)
+        .unwrap();
+    let restart = |writes: [TargetWrite; 2]| {
+        let mut fence = MailboxFence::restore(
+            start.checkpoint(),
+            start.version().unwrap(),
+            Some(approval.signed()),
+            start.records(),
+        )
+        .unwrap();
+        for write in writes {
+            fence.append(fence.version().unwrap(), write).unwrap();
+        }
+        fence
+            .freeze_target(fence.version().unwrap(), FREEZE)
+            .unwrap();
+        fence
+    };
+    let first = smtp(FIRST, 21);
+    let last = smtp(LAST, 22);
+    let forward = restart([first, last]);
+    let reverse = restart([last, first]);
+    let pinned = forward.version().unwrap();
+    let other = reverse.version().unwrap();
+    assert_eq!(pinned.fence_epoch, other.fence_epoch);
+    assert_ne!(pinned, other);
+
+    let original = approval.evidence(&forward);
+    let reversed = Evidence {
+        delta: &[LAST, FIRST],
+        ..approval.evidence(&reverse)
+    };
+    let check = |pin, evidence: &Evidence<'_>| verify(pin, evidence, Some(proof(pin, FREEZE)));
+    let recovered = Report {
+        rollback_permitted: true,
+        ..RECONCILED
+    };
+    assert_eq!(verify(pinned, &original, None), Ok(RECONCILED));
+    assert_eq!(check(other, &reversed), Ok(recovered));
+    assert_eq!(
+        check(pinned, &reversed),
+        Err(Error::Fence(FenceError::InvalidCheckpoint))
+    );
+
+    // Even the matching delta cannot make the other journal fit the saved head.
+    let mixed = Evidence {
+        saved: original.saved,
+        ..reversed
+    };
+    assert_eq!(
+        check(pinned, &mixed),
+        Err(Error::Fence(FenceError::JournalMismatch))
+    );
+    assert_eq!(
+        verify(pinned, &original, Some(proof(other, FREEZE))),
+        Err(Error::CheckpointMismatch)
+    );
+    assert_eq!(check(pinned, &original), Ok(recovered));
 }
 
 #[test]

@@ -11,8 +11,9 @@
 //!   already-queued immutable snapshot.
 //! - Outbox transitions are fail-closed and strictly gated by `A02Session`
 //!   lock state, `a01::evaluate_access`, and revocation-wins `a02_send_rights`.
-//! - A lost response or cold-start interrupted `submitting` row lands in
-//!   `unconfirmed` and never auto-resends. Reconciling verifies send auth
+//! - A lost response or abandoned `submitting` row lands in `unconfirmed`
+//!   and never auto-resends. Reopening the store preserves live claims in
+//!   other cores and processes. Reconciling verifies send auth
 //!   before receipt lookup and preserves `unconfirmed` on auth loss, absent
 //!   receipt, unavailability, or digest mismatch.
 //! - Returning an `unconfirmed` item to a draft requires explicit duplicate
@@ -32,6 +33,8 @@ use crate::OfflineCore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -129,17 +132,120 @@ pub(crate) fn apply_schema(conn: &Connection) -> Result<(), OfflineError> {
     Ok(())
 }
 
-/// Cold-start crash recovery: transition any in-flight `submitting` row to
-/// `unconfirmed` before the managed `mail` connection is published to callers.
-/// Never auto-resends and cannot race with live calls on an open `OfflineCore`.
-pub(crate) fn recover_interrupted_submissions(conn: &Connection) -> Result<usize, OfflineError> {
-    let changed = conn.execute(
+/// A nonblocking liveness probe unique to this store and operation. The OS
+/// releases it on process exit even if the empty file remains. No clock or
+/// transport deadline can cause a live submission to be recovered early.
+struct SubmissionClaim {
+    lock: File,
+    path: PathBuf,
+}
+
+impl SubmissionClaim {
+    // Both the queued -> submitting transition and recovery run under BEGIN
+    // IMMEDIATE. An opener cannot observe a committed claim before its lock.
+    fn try_acquire(tx: &Transaction<'_>, operation: &str) -> Result<Option<Self>, OfflineError> {
+        let failure =
+            |err: std::io::Error| OfflineError::Database(format!("A02 submission lock: {err}"));
+        // Use a bounded sibling name even for a database near NAME_MAX. A
+        // filename cannot contain NUL, so the basename and operation ID have
+        // an unambiguous boundary, including for copies in the same directory.
+        let database = tx.path().filter(|path| !path.is_empty()).ok_or_else(|| {
+            OfflineError::Database("A02 submission requires a file-backed store".into())
+        })?;
+        let database = fs::canonicalize(database).map_err(failure)?;
+        let basename = database.file_name().ok_or_else(|| {
+            OfflineError::Database("A02 submission requires a database filename".into())
+        })?;
+        let mut hash = Sha256::new();
+        hash.update(basename.as_encoded_bytes());
+        hash.update([0]);
+        hash.update(operation.as_bytes());
+        let path = database.with_file_name(format!(".a02-{}.lock", hex::encode(hash.finalize())));
+        let file = match File::create_new(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path).map_err(failure)?;
+                if !meta.is_file() || meta.len() != 0 {
+                    return Err(OfflineError::Integrity(
+                        "invalid A02 submission lock".into(),
+                    ));
+                }
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(failure)?
+            }
+            Err(err) => return Err(failure(err)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { lock: file, path })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(err) => Err(OfflineError::Database(format!(
+                "A02 submission lock: {err}"
+            ))),
+        }
+    }
+
+    // Never unlink from Drop. If the transport unwinds or settlement cannot
+    // begin, closing the handle leaves an unlocked marker for the next opener.
+    // Only a writer holding BEGIN IMMEDIATE may change the marker namespace.
+    fn remove_under_write(self, _writer: &Transaction<'_>) {
+        if !fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+            return;
+        }
+        // A replacement empty file must survive cleanup. An independent open
+        // of our marker is blocked precisely until we release our first lock.
+        // Other participating openers cannot race us while we own the writer.
+        let Ok(probe) = File::options().read(true).write(true).open(&self.path) else {
+            return;
+        };
+        if !matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            return;
+        }
+        if self.lock.unlock().is_ok() && probe.try_lock().is_ok() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Recover each abandoned submission independently, including pre-lock stores.
+/// A concurrent sender may be waiting on a response in another process.
+pub(crate) fn recover_interrupted_submissions(tx: &Transaction<'_>) -> Result<(), OfflineError> {
+    // Seek by the immutable, unique operation ID. Finish the SELECT before
+    // each mutation and retain only one candidate, never its mail payload.
+    let mut candidates = tx.prepare(
+        "SELECT o.owner_id, o.account_id, o.queue_id, o.operation_id
+           FROM a02_outbox_items o
+           JOIN mail_owners m ON m.owner_id = o.owner_id AND m.account_id = o.account_id
+          WHERE o.state = 'submitting' AND o.operation_id > ?1
+          ORDER BY o.operation_id LIMIT 1",
+    )?;
+    let mut recover = tx.prepare(
         "UPDATE a02_outbox_items
             SET state = 'unconfirmed', last_error = 'interrupted_submission'
-          WHERE state = 'submitting'",
-        [],
+          WHERE owner_id = ?1 AND account_id = ?2 AND queue_id = ?3
+            AND operation_id = ?4 AND state = 'submitting'",
     )?;
-    Ok(changed)
+    let mut cursor = String::new();
+    while let Some((owner, account, queue, operation)) = candidates
+        .query_row([&cursor], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .optional()?
+    {
+        if let Some(claim) = SubmissionClaim::try_acquire(tx, &operation)? {
+            recover.execute(params![owner, account, queue, operation])?;
+            claim.remove_under_write(tx);
+        }
+        cursor = operation;
+    }
+    Ok(())
 }
 
 // ── Errors ───────────────────────────────────────────────────────────────────
@@ -458,6 +564,22 @@ fn assert_single_change(changed: usize, context: &str) -> Result<(), A02Error> {
         )));
     }
     Ok(())
+}
+
+// A concurrent lookup can settle this operation while we are in transport.
+// Accept only an exact receipt replay.
+fn verify_confirmation(
+    settled: A02OutboxItem,
+    receipt_id: &str,
+    attachment_digest: &str,
+) -> Result<A02OutboxItem, A02Error> {
+    if settled.state != A02OutboxState::Confirmed
+        || settled.receipt_id.as_deref() != Some(receipt_id)
+        || settled.attachment_digest != attachment_digest
+    {
+        return Err(A02Error::Integrity("conflicting receipt".into()));
+    }
+    Ok(settled)
 }
 
 fn check_access(
@@ -855,8 +977,9 @@ impl OfflineCore {
             ));
         }
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, owner_id, account_id)?;
-            conn.execute(
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, owner_id, account_id)?;
+            tx.execute(
                 "INSERT INTO a02_send_rights
                    (owner_id, account_id, sender_mailbox_id, can_send, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -876,6 +999,7 @@ impl OfflineCore {
                     updated_at
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -954,7 +1078,9 @@ impl A02Session {
                 .lock()
                 .map_err(|_| OfflineError::Database("outbox lock poisoned".into()))?;
             let previous = active.take();
-            let state = evaluate_access(conn, &self.owner_id, &self.account_id, true, now_ms)?;
+            let tx = conn.unchecked_transaction()?;
+            let state = evaluate_access(&tx, &self.owner_id, &self.account_id, true, now_ms)?;
+            tx.commit()?;
             if state == A01AccessState::Allowed {
                 *active = Some(
                     previous
@@ -981,6 +1107,22 @@ impl A02Session {
             // Serialize the whole protected operation, including commit, with retirement.
             let _active = self.unlocked_guard()?;
             run(conn)
+        })
+    }
+
+    // The core lock cannot exclude other WAL writers. Read the license,
+    // parent rows and attachments from the same committed revision.
+    fn with_snapshot<T>(
+        &self,
+        now_ms: i64,
+        read: impl FnOnce(&Connection) -> Result<T, A02Error>,
+    ) -> Result<T, A02Error> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
+            let result = read(&tx)?;
+            tx.commit()?;
+            Ok(result)
         })
     }
 
@@ -1122,15 +1264,13 @@ impl A02Session {
     }
 
     pub fn get_draft(&self, draft_id: &str, now_ms: i64) -> Result<Option<A02Draft>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             read_draft(conn, &self.owner_id, &self.account_id, draft_id)
         })
     }
 
     pub fn list_drafts(&self, now_ms: i64) -> Result<Vec<A02Draft>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             let mut stmt = conn.prepare(
                 "SELECT draft_id FROM a02_drafts
                   WHERE owner_id = ?1 AND account_id = ?2
@@ -1158,6 +1298,9 @@ impl A02Session {
         now_ms: i64,
     ) -> Result<A02Draft, A02Error> {
         self.require_unlocked()?;
+        if draft_id != input.draft_id {
+            return Err(A02Error::InvalidInput("draft_id mismatch".into()));
+        }
         let to_addrs_json = serde_json::to_string(&input.to_addrs)?;
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -1226,8 +1369,7 @@ impl A02Session {
     // ── Outbox inspection ────────────────────────────────────────────────────
 
     pub fn list_outbox(&self, now_ms: i64) -> Result<Vec<A02OutboxItem>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             let mut stmt = conn.prepare(
                 "SELECT queue_id FROM a02_outbox_items
                   WHERE owner_id = ?1 AND account_id = ?2
@@ -1253,8 +1395,7 @@ impl A02Session {
         queue_id: &str,
         now_ms: i64,
     ) -> Result<Option<A02OutboxItem>, A02Error> {
-        self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
+        self.with_snapshot(now_ms, |conn| {
             read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)
         })
     }
@@ -1362,7 +1503,7 @@ impl A02Session {
             }
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
-                    SET state = 'cancelled', updated_at = ?1
+                    SET state = 'cancelled', updated_at = MAX(updated_at, ?1)
                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                     AND state = 'queued'",
                 params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1388,29 +1529,30 @@ impl A02Session {
         now_ms: i64,
     ) -> Result<A02OutboxItem, A02Error> {
         // Step 1: Under DB lock, verify access, send right, ownership, and state.
-        let (sender_mailbox_id, operation_id, expected_digest) = self.with_conn(|conn| {
-            check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
-            let row: Option<(String, String, String, String)> = conn
-                .query_row(
-                    "SELECT state, sender_mailbox_id, operation_id, attachment_digest
+        let (sender_mailbox_id, operation_id, expected_digest) =
+            self.with_snapshot(now_ms, |conn| {
+                let row: Option<(String, String, String, String)> = conn
+                    .query_row(
+                        "SELECT state, sender_mailbox_id, operation_id, attachment_digest
                        FROM a02_outbox_items
                       WHERE owner_id = ?1 AND account_id = ?2 AND queue_id = ?3",
-                    params![self.owner_id, self.account_id, queue_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let Some((raw_state, sender_mailbox_id, operation_id, attachment_digest)) = row else {
-                return Err(A02Error::NotFound);
-            };
-            let state = A02OutboxState::parse(&raw_state)?;
-            if state != A02OutboxState::Queued {
-                return Err(A02Error::InvalidState { current: state });
-            }
-            if !has_send_right(conn, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
-                return Err(A02Error::AuthRevoked);
-            }
-            Ok((sender_mailbox_id, operation_id, attachment_digest))
-        })?;
+                        params![self.owner_id, self.account_id, queue_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((raw_state, sender_mailbox_id, operation_id, attachment_digest)) = row
+                else {
+                    return Err(A02Error::NotFound);
+                };
+                let state = A02OutboxState::parse(&raw_state)?;
+                if state != A02OutboxState::Queued {
+                    return Err(A02Error::InvalidState { current: state });
+                }
+                if !has_send_right(conn, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
+                    return Err(A02Error::AuthRevoked);
+                }
+                Ok((sender_mailbox_id, operation_id, attachment_digest))
+            })?;
 
         // An authoritative denial outlives the editor, but not the operation.
         let revoke = || {
@@ -1425,7 +1567,7 @@ impl A02Session {
                 )?;
                 let _ = tx.execute(
                     "UPDATE a02_outbox_items
-                        SET state = 'rejected', last_error = 'auth_revoked', updated_at = ?1
+                        SET state = 'rejected', last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                       WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                         AND state = 'queued'",
                     params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1458,31 +1600,39 @@ impl A02Session {
                 return self.with_store(|conn| {
                     let tx = self.operation_tx(conn, queue_id, &operation_id)?;
                     if !receipt_id.trim().is_empty() && attachment_digest == expected_digest {
+                        // Another attempt may still be waiting for its response.
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
                                 SET state = 'confirmed',
                                     receipt_id = ?1,
                                     last_error = NULL,
-                                    updated_at = ?2
+                                    updated_at = MAX(updated_at, ?2)
                               WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
-                                AND state = 'queued'",
+                                AND state IN ('queued', 'submitting', 'unconfirmed',
+                                              'returned_to_draft')",
                             params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
-                        assert_single_change(changed, "attempt_send_queued pre-submit confirm")?;
+                        if changed != 0 {
+                            assert_single_change(
+                                changed,
+                                "attempt_send_queued pre-submit confirm",
+                            )?;
+                        }
                         tx.commit()?;
-                        self.read_settlement(
+                        let settled = self.read_settlement(
                             conn,
                             queue_id,
                             &operation_id,
                             now_ms,
                             &sender_mailbox_id,
-                        )
+                        )?;
+                        verify_confirmation(settled, &receipt_id, &attachment_digest)
                     } else {
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
                                 SET state = 'unconfirmed',
                                     last_error = 'receipt_integrity_mismatch',
-                                    updated_at = ?1
+                                    updated_at = MAX(updated_at, ?1)
                               WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                 AND state = 'queued'",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1506,7 +1656,7 @@ impl A02Session {
         }
 
         // Step 3: Under DB lock (IMMEDIATE), re-check gates & digest and mark submitting.
-        let req = self.with_conn(|conn| {
+        let (req, claim) = self.with_conn(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
             check_access(&tx, &self.owner_id, &self.account_id, now_ms)?;
             let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
@@ -1526,14 +1676,22 @@ impl A02Session {
             }
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
-                    SET state = 'submitting', updated_at = ?1
+                    SET state = 'submitting', updated_at = MAX(updated_at, ?1)
                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                    AND state = 'queued'",
-                params![now_ms, self.owner_id, self.account_id, queue_id],
+                    AND operation_id = ?5 AND state = 'queued'",
+                params![
+                    now_ms,
+                    self.owner_id,
+                    self.account_id,
+                    queue_id,
+                    operation_id
+                ],
             )?;
             assert_single_change(changed, "attempt_send_queued mark submitting")?;
+            let claim = SubmissionClaim::try_acquire(&tx, &operation_id)?
+                .ok_or_else(|| A02Error::Integrity("submission already claimed".into()))?;
             tx.commit()?;
-            Ok(A02SubmitRequest {
+            let request = A02SubmitRequest {
                 owner_id: item.owner_id,
                 account_id: item.account_id,
                 queue_id: item.queue_id,
@@ -1544,16 +1702,45 @@ impl A02Session {
                 body_text: item.body_text,
                 attachment_digest: item.attachment_digest,
                 attachments: item.attachments,
-            })
+            };
+            Ok((request, claim))
         })?;
 
-        // Step 4: No DB lock held — submit once.
+        // Step 4: Only the operation marker survives through submission.
+        // Other cores can open, read, write and send independently.
         let outcome = transport.submit(&req);
 
         // Step 5: Persist settlement strictly from `submitting`, commit, then
         // re-check access BEFORE reading/returning protected item data.
         self.with_store(|conn| {
             let tx = self.operation_tx(conn, queue_id, &operation_id)?;
+            let already_confirmed: bool = tx.query_row(
+                "SELECT state = 'confirmed' FROM a02_outbox_items
+                  WHERE owner_id = ?1 AND account_id = ?2 AND queue_id = ?3 AND operation_id = ?4",
+                params![self.owner_id, self.account_id, queue_id, operation_id],
+                |row| row.get(0),
+            )?;
+            if already_confirmed {
+                claim.remove_under_write(&tx);
+                tx.commit()?;
+                let settled = self.read_settlement(
+                    conn,
+                    queue_id,
+                    &operation_id,
+                    now_ms,
+                    &sender_mailbox_id,
+                )?;
+                return match outcome {
+                    SubmitOutcome::Confirmed {
+                        receipt_id,
+                        attachment_digest,
+                    } => verify_confirmation(settled, &receipt_id, &attachment_digest),
+                    SubmitOutcome::UnknownLostResponse => Ok(settled),
+                    SubmitOutcome::Rejected { .. } => {
+                        Err(A02Error::Integrity("rejection after confirmation".into()))
+                    }
+                };
+            }
             match outcome {
                 SubmitOutcome::Confirmed {
                     receipt_id,
@@ -1565,7 +1752,7 @@ impl A02Session {
                                 SET state = 'confirmed',
                                     receipt_id = ?1,
                                     last_error = NULL,
-                                    updated_at = ?2
+                                    updated_at = MAX(updated_at, ?2)
                               WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                                 AND state = 'submitting'",
                             params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
@@ -1576,12 +1763,13 @@ impl A02Session {
                             "UPDATE a02_outbox_items
                                 SET state = 'unconfirmed',
                                     last_error = 'receipt_integrity_mismatch',
-                                    updated_at = ?1
+                                    updated_at = MAX(updated_at, ?1)
                               WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                 AND state = 'submitting'",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
                         assert_single_change(changed, "attempt_send_queued integrity mismatch")?;
+                        claim.remove_under_write(&tx);
                         tx.commit()?;
                         return Err(A02Error::Integrity(
                             "submit receipt integrity mismatch".into(),
@@ -1593,7 +1781,7 @@ impl A02Session {
                         "UPDATE a02_outbox_items
                             SET state = 'unconfirmed',
                                 last_error = 'lost_response',
-                                updated_at = ?1
+                                updated_at = MAX(updated_at, ?1)
                           WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                             AND state = 'submitting'",
                         params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1605,7 +1793,7 @@ impl A02Session {
                         "UPDATE a02_outbox_items
                             SET state = 'rejected',
                                 last_error = ?1,
-                                updated_at = ?2
+                                updated_at = MAX(updated_at, ?2)
                           WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                             AND state = 'submitting'",
                         params![reason, now_ms, self.owner_id, self.account_id, queue_id],
@@ -1613,6 +1801,7 @@ impl A02Session {
                     assert_single_change(changed, "attempt_send_queued rejected")?;
                 }
             }
+            claim.remove_under_write(&tx);
             tx.commit()?;
             self.read_settlement(conn, queue_id, &operation_id, now_ms, &sender_mailbox_id)
         })
@@ -1647,6 +1836,9 @@ impl A02Session {
             };
             let state = A02OutboxState::parse(&raw_state)?;
             if state == A02OutboxState::Confirmed {
+                if !has_send_right(&tx, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
+                    return Err(A02Error::AuthRevoked);
+                }
                 let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
                     .ok_or(A02Error::NotFound)?;
                 tx.commit()?;
@@ -1661,7 +1853,7 @@ impl A02Session {
             if !has_send_right(&tx, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
                 let changed = tx.execute(
                     "UPDATE a02_outbox_items
-                        SET last_error = 'auth_revoked', updated_at = ?1
+                        SET last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                       WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                         AND state IN ('unconfirmed', 'returned_to_draft')",
                     params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1692,7 +1884,7 @@ impl A02Session {
                 )?;
                 let _ = tx.execute(
                     "UPDATE a02_outbox_items
-                        SET last_error = 'auth_revoked', updated_at = ?1
+                        SET last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                       WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                         AND state IN ('unconfirmed', 'returned_to_draft')",
                     params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1737,20 +1929,23 @@ impl A02Session {
                             SET state = 'confirmed',
                                 receipt_id = ?1,
                                 last_error = NULL,
-                                updated_at = ?2
+                                updated_at = MAX(updated_at, ?2)
                           WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                             AND state IN ('unconfirmed', 'returned_to_draft')",
                         params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                     )?;
-                    assert_single_change(changed, "reconcile_unconfirmed confirm")?;
+                    if changed != 0 {
+                        assert_single_change(changed, "reconcile_unconfirmed confirm")?;
+                    }
                     tx.commit()?;
-                    return self.read_settlement(
+                    let settled = self.read_settlement(
                         conn,
                         queue_id,
                         &operation_id,
                         now_ms,
                         &sender_mailbox_id,
-                    );
+                    )?;
+                    return verify_confirmation(settled, &receipt_id, &attachment_digest);
                 }
                 other => {
                     let _active = self.unlocked_guard()?;
@@ -1758,23 +1953,27 @@ impl A02Session {
                     if !has_send_right(&tx, &self.owner_id, &self.account_id, &sender_mailbox_id)? {
                         let changed = tx.execute(
                             "UPDATE a02_outbox_items
-                                SET last_error = 'auth_revoked', updated_at = ?1
+                                SET last_error = 'auth_revoked', updated_at = MAX(updated_at, ?1)
                               WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                 AND state IN ('unconfirmed', 'returned_to_draft')",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
-                        assert_single_change(
-                            changed,
-                            "reconcile_unconfirmed recheck auth_revoked",
-                        )?;
+                        // A concurrent receipt can already have confirmed this operation.
+                        if changed != 0 {
+                            assert_single_change(
+                                changed,
+                                "reconcile_unconfirmed recheck auth_revoked",
+                            )?;
+                        }
                         tx.commit()?;
                         return Err(A02Error::AuthRevoked);
                     }
-                    match other {
+                    let reason = match other {
                         ReceiptLookup::Committed { .. } => {
                             let changed = tx.execute(
                                 "UPDATE a02_outbox_items
-                                    SET last_error = 'receipt_integrity_mismatch', updated_at = ?1
+                                    SET last_error = 'receipt_integrity_mismatch',
+                                        updated_at = MAX(updated_at, ?1)
                                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                                     AND state IN ('unconfirmed', 'returned_to_draft')",
                                 params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1788,28 +1987,40 @@ impl A02Session {
                                 "lookup receipt integrity mismatch".into(),
                             ));
                         }
-                        ReceiptLookup::Absent => {
-                            let changed = tx.execute(
-                                "UPDATE a02_outbox_items
-                                    SET last_error = 'receipt_absent', updated_at = ?1
-                                  WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
-                                    AND state IN ('unconfirmed', 'returned_to_draft')",
-                                params![now_ms, self.owner_id, self.account_id, queue_id],
-                            )?;
-                            assert_single_change(changed, "reconcile_unconfirmed absent")?;
-                        }
-                        ReceiptLookup::Unavailable { reason } => {
-                            let changed = tx.execute(
-                                "UPDATE a02_outbox_items
-                                    SET last_error = ?1, updated_at = ?2
-                                  WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
-                                    AND state IN ('unconfirmed', 'returned_to_draft')",
-                                params![reason, now_ms, self.owner_id, self.account_id, queue_id],
-                            )?;
-                            assert_single_change(changed, "reconcile_unconfirmed unavailable")?;
-                        }
+                        ReceiptLookup::Absent => "receipt_absent".into(),
+                        ReceiptLookup::Unavailable { reason } => reason,
                         ReceiptLookup::AuthDenied => unreachable!("handled above"),
+                    };
+                    let changed = tx.execute(
+                        "UPDATE a02_outbox_items
+                            SET last_error = CASE
+                                  WHEN updated_at = ?2 AND last_error = 'receipt_integrity_mismatch'
+                                  THEN last_error
+                                  ELSE ?1
+                                END,
+                                updated_at = ?2
+                          WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
+                            AND state IN ('unconfirmed', 'returned_to_draft') AND updated_at <= ?2",
+                        params![reason, now_ms, self.owner_id, self.account_id, queue_id],
+                    )?;
+                    if changed == 0 {
+                        // An inconclusive lookup cannot supersede a receipt or a newer observation.
+                        let item =
+                            read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
+                                .ok_or(A02Error::NotFound)?;
+                        let superseded = match item.state {
+                            A02OutboxState::Confirmed => true,
+                            A02OutboxState::Unconfirmed | A02OutboxState::ReturnedToDraft => {
+                                item.updated_at > now_ms
+                            }
+                            _ => false,
+                        };
+                        if superseded && item.operation_id == operation_id {
+                            tx.commit()?;
+                            return Ok(item);
+                        }
                     }
+                    assert_single_change(changed, "reconcile_unconfirmed lookup")?;
                     tx.commit()?;
                 }
             }
@@ -1883,7 +2094,7 @@ impl A02Session {
             )?;
             let changed = tx.execute(
                 "UPDATE a02_outbox_items
-                    SET state = 'returned_to_draft', updated_at = ?1
+                    SET state = 'returned_to_draft', updated_at = MAX(updated_at, ?1)
                   WHERE owner_id = ?2 AND account_id = ?3 AND queue_id = ?4
                     AND state = 'unconfirmed'",
                 params![now_ms, self.owner_id, self.account_id, queue_id],
@@ -1933,7 +2144,10 @@ mod tests {
         result
     }
 
-    struct ClaimProbe<'a>(&'a A02Session);
+    struct ClaimProbe<'a> {
+        session: &'a A02Session,
+        competing_writer: Option<&'a OfflineCore>,
+    }
 
     impl A02Transport for ClaimProbe<'_> {
         fn verify_send_auth(&self, _: &str, _: &str, _: &str) -> Result<bool, TransportError> {
@@ -1946,19 +2160,25 @@ mod tests {
 
         fn submit(&self, _: &A02SubmitRequest) -> SubmitOutcome {
             assert_eq!(
-                self.0.get_outbox("q", 2).unwrap().unwrap().state,
+                self.session.get_outbox("q", 2).unwrap().unwrap().state,
                 A02OutboxState::Submitting
             );
+            if let Some(writer) = self.competing_writer {
+                writer
+                    .a01_with_conn(|conn| {
+                        conn.execute_batch("BEGIN IMMEDIATE")?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
             SubmitOutcome::UnknownLostResponse
         }
     }
 
-    #[test]
-    fn a02_retirement_is_blocked_through_queue_and_claim_commits() {
-        let dir = tempfile::tempdir().unwrap();
+    fn draft_session(dir: &tempfile::TempDir) -> (A02Session, Arc<GuardCore>) {
         let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let guard = GuardCore::new_with_key(path("guard.db"), [7; 32]).unwrap();
-        let core = OfflineCore::for_shell(guard);
+        let core = OfflineCore::for_shell(guard.clone());
         core.open_store("mail".into(), path("mail.db"), "standard".into())
             .unwrap();
         let owner = core
@@ -1986,14 +2206,125 @@ mod tests {
             attachments: vec![],
         };
         session.save_draft(&draft, 2).unwrap();
+        (session, guard)
+    }
+
+    #[test]
+    fn a02_draft_and_attachments_share_a_snapshot_across_wal_edits() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (reader, guard) = draft_session(&dir);
+        let original = reader.get_draft("draft", 2).unwrap().unwrap();
+        let other = OfflineCore::for_shell(guard);
+        let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+        other
+            .open_store("mail".into(), path, "standard".into())
+            .unwrap();
+        let mut writer = A02Session::open(other, &reader.owner_id, "7");
+        assert_eq!(writer.unlock(2).unwrap(), A01AccessState::Allowed);
+        let edit = A02DraftInput {
+            draft_id: "draft".into(),
+            sender_mailbox_id: "sender".into(),
+            to_addrs: original.to_addrs.clone(),
+            subject: "edited".into(),
+            body_text: "edited body".into(),
+            attachments: vec![A02Attachment::new("a", "a.txt", "text/plain", vec![1])],
+        };
+        // Commit the edit after the parent SELECT, before the attachment SELECT.
+        reader
+            .with_store(|conn| {
+                let mut pending = Some(edit);
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if let AuthAction::Read {
+                        table_name: "a02_draft_attachments",
+                        ..
+                    } = ctx.action
+                    {
+                        if let Some(input) = pending.take() {
+                            writer.update_draft("draft", &input, 3).unwrap();
+                        }
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.get_draft("draft", 3).unwrap(), Some(original));
+        let edited = reader.get_draft("draft", 3).unwrap().unwrap();
+        assert_eq!(edited.revision, 2);
+        assert_eq!(edited.subject, "edited");
+        assert_eq!(edited.attachments.len(), 1);
+    }
+
+    #[test]
+    fn a02_retirement_is_blocked_through_queue_and_claim_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _) = draft_session(&dir);
         let queue = retire_at_next_commit(&session);
         session.queue_send("draft", "q", 2).unwrap();
         assert!(queue.try_recv().unwrap());
 
         let claim = retire_at_next_commit(&session);
-        session
-            .attempt_send_queued("q", &ClaimProbe(&session), 2)
-            .unwrap();
+        let probe = ClaimProbe {
+            session: &session,
+            competing_writer: None,
+        };
+        session.attempt_send_queued("q", &probe, 2).unwrap();
         assert!(claim.try_recv().unwrap());
+    }
+
+    #[test]
+    fn a02_failed_settlement_begin_leaves_cleanup_to_the_next_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, guard) = draft_session(&dir);
+        let open = || {
+            let other = OfflineCore::for_shell(guard.clone());
+            let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+            other
+                .open_store("mail".into(), path, "standard".into())
+                .unwrap();
+            other
+        };
+        session.queue_send("draft", "q", 2).unwrap();
+        session
+            .with_store(|conn| {
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+                Ok(())
+            })
+            .unwrap();
+        let writer = open();
+        let probe = ClaimProbe {
+            session: &session,
+            competing_writer: Some(&writer),
+        };
+        assert!(matches!(
+            session.attempt_send_queued("q", &probe, 2),
+            Err(A02Error::Database(_))
+        ));
+        let marker = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".a02-")
+            })
+            .expect("failed BEGIN must not unlink a marker while another writer owns the store");
+        writer
+            .a01_with_conn(|conn| {
+                conn.execute_batch("ROLLBACK")?;
+                Ok(())
+            })
+            .unwrap();
+        let _reopened = open();
+        assert!(!marker.exists());
+        let recovered = session.get_outbox("q", 2).unwrap().unwrap();
+        assert_eq!(recovered.state, A02OutboxState::Unconfirmed);
+        assert_eq!(
+            recovered.last_error.as_deref(),
+            Some("interrupted_submission")
+        );
     }
 }

@@ -640,13 +640,10 @@ impl SecureStore for AppleSecureStore {
 
     fn available(&self, tier: KeyTier) -> bool {
         match tier {
-            // ponytail: DeviceUnlock is the frictionless Keychain tier —
-            // always true; refine if/when that tier is wired up.
-            KeyTier::DeviceUnlock => true,
+            KeyTier::DeviceUnlock | KeyTier::DomainSso => false,
             KeyTier::Biometric => la::LaContext::new()
                 .map(|c| c.can_evaluate_biometrics())
                 .unwrap_or(false),
-            KeyTier::DomainSso => false, // Windows-only concept, N/A on Apple platforms
         }
     }
 }
@@ -668,9 +665,13 @@ mod tests {
     // --- non-interactive: safe to run headless, never prompts -------------
 
     #[test]
-    fn available_device_unlock_is_always_true() {
+    fn device_unlock_is_unavailable_for_both_enrollment_and_reopen() {
         let store = AppleSecureStore::new();
-        assert!(store.available(KeyTier::DeviceUnlock));
+        assert!(!store.available(KeyTier::DeviceUnlock));
+        assert!(matches!(
+            store.unwrap("unused-alias", &[], KeyTier::DeviceUnlock, "open"),
+            Err(SecureStoreError::Unavailable)
+        ));
     }
 
     #[test]

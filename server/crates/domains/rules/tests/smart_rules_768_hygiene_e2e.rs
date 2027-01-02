@@ -98,7 +98,7 @@ fn with_protected_list_hit(mut result: RuleReplayResult) -> RuleReplayResult {
         reasons: vec![RuleProtectionReason::Replied],
     });
     result.suggested_exception = Some(RuleConditionGroup {
-        operator: Some(RuleConditionOperator::NOT),
+        operator: Some(RuleConditionOperator::Not),
         conditions: vec![RuleConditionNode::RuleConditionLeaf(RuleConditionLeaf {
             field: "protected".into(),
             op: "is_true".into(),

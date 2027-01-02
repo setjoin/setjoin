@@ -1,21 +1,12 @@
 <svelte:options runes={true} />
 <script lang="ts">
+	import { splitRawMessage } from './splitRawMessage';
+
 	let { rawText }: { rawText: string } = $props();
 
 	let showBody = $state(false);
 
-	// Split into header block and body
-	function findBlankLine(text: string): { idx: number; skip: number } | null {
-		const crlfIdx = text.indexOf('\r\n\r\n');
-		const lfIdx = text.indexOf('\n\n');
-		if (crlfIdx !== -1) return { idx: crlfIdx, skip: 4 };
-		if (lfIdx !== -1) return { idx: lfIdx, skip: 2 };
-		return null;
-	}
-
-	const blankLine = $derived(findBlankLine(rawText));
-	const headerBlock = $derived(blankLine ? rawText.slice(0, blankLine.idx) : rawText);
-	const bodyBlock = $derived(blankLine ? rawText.slice(blankLine.idx + blankLine.skip) : '');
+	const { headers: headerBlock, body: bodyBlock } = $derived(splitRawMessage(rawText));
 </script>
 
 <div class="raw-source">

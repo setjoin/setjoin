@@ -26,6 +26,10 @@ fn read_failed(r: &Request<Body>, c: &RequestContext<'_>, id: String) -> Respons
     crate::http::problem_reply(500, "request failed", r.uri().path(), Some("en"), c, &id)
 }
 
+fn resource_etag(event: &serde_json::Value) -> Option<String> {
+    super::dav_wire::quoted_etag(event["etag"].as_str()?)
+}
+
 pub async fn handle(
     tx: &TxFactory,
     auth: &Authorized,
@@ -85,7 +89,7 @@ pub async fn handle(
             c.scheme,
             id,
         );
-        if let Ok(etag) = format!("\"{}\"", ical::text(&event, "etag")).parse() {
+        if let Some(etag) = resource_etag(&event).and_then(|tag| tag.parse().ok()) {
             response.headers_mut().insert("etag", etag);
         }
         return response;
@@ -161,7 +165,9 @@ async fn propfind(
     request: &Request<Body>,
     req: Option<&[&str]>,
 ) -> Result<Vec<xml::Element>, StatementFailure> {
-    let (path, parts) = MOUNT.path(request);
+    let Some((path, parts)) = MOUNT.propfind_path(request) else {
+        return Ok(vec![]);
+    };
     let depth = request.headers().get("depth").and_then(|h| h.to_str().ok()) != Some("0");
     let mut responses = vec![];
     if parts.is_empty() {
@@ -317,7 +323,7 @@ async fn event_props(
                 }
                 xml::text("displayname", name)
             }
-            "getetag" => xml::text(name, format!("\"{}\"", ical::text(event, "etag"))),
+            "getetag" => xml::text(name, resource_etag(event)?),
             "getcontenttype" => {
                 let kind = ical::text(event, "component_type");
                 let kind = if kind.is_empty() { "VEVENT" } else { kind };

@@ -16,5 +16,8 @@ sha2 = "=0.10.9"
 tokio = { version = "=1.54.1", features = ["rt", "time", "macros", "sync"] }
 tokio-postgres = "0.7.18"
 
+[dev-dependencies]
+setjoin-conformance = { path = "../../../tests/conformance" }
+
 [lints]
 workspace = true

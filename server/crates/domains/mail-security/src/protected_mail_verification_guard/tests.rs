@@ -368,6 +368,38 @@ fn invalid_or_foreign_manifest_scopes_and_revoked_access_block_release() -> Resu
 }
 
 #[test]
+fn attachment_output_must_match_the_requested_verified_part() -> Result<(), InvalidId> {
+    let mut f = Fixture::new()?;
+    let chain = [f.der.as_slice()];
+    let reads = [(1, b"one"), (2, b"two")].map(|(part_id, decoded)| mail::Read {
+        scope: f.snapshot.scope,
+        part_id,
+        clearance: mail::Clearance::Clean,
+        decoded,
+    });
+    let parts = reads.map(|part| mail::Part {
+        id: part.part_id,
+        kind: mail::Kind::File { filename: "a.txt" },
+        size: part.decoded.len(),
+        sha256: Sha256::digest(part.decoded).into(),
+        forwarded_from: None,
+    });
+    f.snapshot.output_sha256 = Digest(parts[1].sha256);
+    let denied = Err(Protection(protected::Denial::UnverifiedOutput));
+    for (id, expected) in [(2, Ok(VALID)), (1, denied), (3, denied)] {
+        let view = protected::View::Attachment(std::num::NonZeroU32::new(id).ok_or(InvalidId)?);
+        f.snapshot.binding.plan.operation = protected::Operation::Decrypt(view);
+        f.grant.binding = f.snapshot.binding;
+        let (mut read, proof) = f.case(&chain);
+        read.policy.view = view;
+        read.message.parts = &parts;
+        read.review.reads = &reads;
+        assert_eq!(f.check(&read, &proof, NOW), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn damaged_signed_part_blocks_release_and_redacts_the_filename() -> Result<(), InvalidId> {
     let f = Fixture::new()?;
     let chain = [f.der.as_slice()];

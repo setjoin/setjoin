@@ -51,7 +51,9 @@ export async function emailTemplateSet(
 	subject: string,
 	bodyHtml: string
 ): Promise<EmailTemplate> {
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	const data = await jmapCall([['EmailTemplate/set', { accountId, name, subject, bodyHtml }, '0']]);
 	const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 	return normalize(resp.created as unknown as EmailTemplate);
@@ -63,7 +65,9 @@ export async function emailTemplateSet(
  * the gateway actually confirms that exact record was deleted.
  */
 export async function emailTemplateDelete(id: string): Promise<EmailTemplateDeleteReceipt> {
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	const data = await jmapCall([['EmailTemplate/delete', { accountId, id: String(id) }, '0']]);
 	const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 	const result = resp.result;
@@ -74,7 +78,8 @@ export async function emailTemplateDelete(id: string): Promise<EmailTemplateDele
 	if (
 		typeof receipt.deleted !== 'boolean' ||
 		(typeof receipt.id !== 'string' && typeof receipt.id !== 'number') ||
-		String(receipt.id).trim() === ''
+		(typeof receipt.id === 'number' && !Number.isSafeInteger(receipt.id)) ||
+		String(receipt.id).trim() === '' || String(receipt.id) !== id
 	) {
 		throw new Error('EmailTemplate/delete returned an incomplete deletion receipt');
 	}

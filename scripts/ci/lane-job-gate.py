@@ -363,7 +363,11 @@ def failed_later_from_api(shas, may_start, *, repo, token, run_cmd=subprocess.ru
             if done.returncode != 0:
                 return None
             body = json.loads(done.stdout)
+            if not isinstance(body["workflow_runs"], list):
+                return None
             runs = [run for run in body["workflow_runs"] if run["head_sha"] == sha]
+            if any(type(run["id"]) is not int or run["id"] <= 0 for run in runs):
+                return None
             newest = max(runs, key=lambda run: run["id"], default=None)
             status = newest["status"] if newest is not None else None
             conclusion = newest.get("conclusion") if newest is not None else None
@@ -376,8 +380,11 @@ def failed_later_from_api(shas, may_start, *, repo, token, run_cmd=subprocess.ru
             AttributeError,
         ):
             return None
-        if status == "completed" and conclusion != "success":
-            failed[sha] = str(conclusion)
+        if status == "completed":
+            if not isinstance(conclusion, str) or not conclusion.strip():
+                return None
+            if conclusion != "success":
+                failed[sha] = conclusion
     return failed
 
 

@@ -77,12 +77,12 @@ impl LifecycleEvent {
         let Some(text) = &self.time else {
             return Some("0001-01-01T00:00:00Z".into());
         };
-        let t = text.parse::<jiff::Timestamp>().ok()?;
-        let mut out = t
-            .to_zoned(jiff::tz::TimeZone::UTC)
-            .strftime("%Y-%m-%dT%H:%M:%S")
-            .to_string();
-        let nanos = format!("{:09}", t.subsec_nanosecond());
+        let utc = text
+            .parse::<jiff::Timestamp>()
+            .ok()?
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        let mut out = utc.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+        let nanos = format!("{:09}", utc.subsec_nanosecond());
         let nanos = nanos.trim_end_matches('0');
         if !nanos.is_empty() {
             out.push('.');
@@ -92,6 +92,26 @@ impl LifecycleEvent {
         Some(out)
     }
 }
+fn eviction_target(
+    target: &serde_json::Value,
+) -> Result<(&str, &str, Option<jiff::Timestamp>), String> {
+    let text = |field: &str| {
+        target[field]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("invalid media eviction {field}"))
+    };
+    let until = match &target["evictUntil"] {
+        serde_json::Value::Null => None,
+        _ => Some(
+            text("evictUntil")?
+                .parse::<jiff::Timestamp>()
+                .map_err(|_| "invalid media eviction deadline".to_owned())?,
+        ),
+    };
+    Ok((text("room")?, text("identity")?, until))
+}
+
 impl MailboxLifecycle {
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) {
         poll_until(stop, || self.tick()).await;
@@ -281,13 +301,9 @@ impl MailboxLifecycle {
             return Err("LiveKit is not configured".into());
         };
         for t in targets {
-            let room = t["room"].as_str().unwrap_or_default();
-            let identity = t["identity"].as_str().unwrap_or_default();
+            let (room, identity, until) = eviction_target(t)?;
             // Continue through the committed horizon even after NotFound.
             // Nil/past horizons perform exactly one attempt.
-            let until = t["evictUntil"]
-                .as_str()
-                .and_then(|s| s.parse::<jiff::Timestamp>().ok());
             loop {
                 crate::guest_worker::remove_participant(url, key, secret, room, identity).await?;
                 let Some(remaining) = until.and_then(|end| {
@@ -473,5 +489,51 @@ where
     loop {
         tokio::select! {biased; _=&mut stop=>return,_=ticks.tick()=>{}}
         tokio::select! {biased; _=&mut stop=>return,_=tick()=>{}}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_eviction_targets_cannot_fall_back_to_a_single_attempt() {
+        use serde_json::json;
+
+        let mut target = json!({"room": "room", "identity": "member"});
+        assert_eq!(eviction_target(&target).unwrap(), ("room", "member", None));
+        target["evictUntil"] = json!(null);
+        assert_eq!(eviction_target(&target).unwrap().2, None);
+        target["evictUntil"] = json!("1970-01-01T01:00:01+01:00");
+        assert_eq!(eviction_target(&target).unwrap().2.unwrap().as_second(), 1);
+        for invalid in [json!(0), json!(""), json!("not-a-time")] {
+            target["evictUntil"] = invalid;
+            assert!(eviction_target(&target).is_err());
+        }
+        assert!(eviction_target(&json!({"identity": "member"})).is_err());
+        assert!(eviction_target(&json!({"room": "room", "identity": ""})).is_err());
+    }
+
+    #[test]
+    fn lifecycle_webhook_preserves_fraction_across_unix_epoch() {
+        for (time, expected) in [
+            (
+                "1970-01-01T00:59:59.125000+01:00",
+                "1969-12-31T23:59:59.125Z",
+            ),
+            (
+                "1969-12-31T23:59:59.999999999Z",
+                "1969-12-31T23:59:59.999999999Z",
+            ),
+            ("1970-01-01T00:00:00.000Z", "1970-01-01T00:00:00Z"),
+        ] {
+            let event = LifecycleEvent {
+                id: String::new(),
+                kind: String::new(),
+                time: Some(time.into()),
+                data: None,
+            };
+            assert_eq!(event.rfc3339_nano().as_deref(), Some(expected));
+        }
     }
 }

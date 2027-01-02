@@ -1,3 +1,4 @@
+import { SvelteMap } from 'svelte/reactivity';
 import {
 	diagnoseRuleHealth,
 	type RuleHealthRule,
@@ -28,14 +29,19 @@ function sameScope(a: RuleHealthScope, b: RuleHealthScope): boolean {
 }
 
 function validRule(rule: InboxRule, viewer: RuleHealthScope): boolean {
-	return !!rule && sameScope(rule.scope, viewer) && Number.isSafeInteger(rule.id) && rule.id > 0 &&
+	if (!rule || !sameScope(rule.scope, viewer) ||
+		!Array.isArray(rule.matchClasses) || !Array.isArray(rule.forwards)) return false;
+	for (const key of rule.matchClasses) {
+		if (typeof key !== 'string') return false;
+	}
+	for (const forward of rule.forwards) {
+		if (typeof forward?.external !== 'boolean' || typeof forward.silent !== 'boolean') return false;
+	}
+	return Number.isSafeInteger(rule.id) && rule.id > 0 &&
 		Number.isSafeInteger(rule.priority) && typeof rule.enabled === 'boolean' &&
 		typeof rule.stopProcessing === 'boolean' && typeof rule.name === 'string' &&
 		(rule.locationKey === undefined || typeof rule.locationKey === 'string') &&
-		(rule.reentersRuleId === undefined || (Number.isSafeInteger(rule.reentersRuleId) && rule.reentersRuleId > 0)) &&
-		Array.isArray(rule.matchClasses) && rule.matchClasses.every(key => typeof key === 'string') &&
-		Array.isArray(rule.forwards) && rule.forwards.every(forward =>
-			typeof forward?.external === 'boolean' && typeof forward.silent === 'boolean');
+		(rule.reentersRuleId === undefined || (Number.isSafeInteger(rule.reentersRuleId) && rule.reentersRuleId > 0));
 }
 
 /**
@@ -48,12 +54,12 @@ export function reviewInboxRules(viewer: RuleHealthScope | null, snapshot: Inbox
 			typeof value === 'string' && value.trim()) || !Array.isArray(snapshot.rules)) return null;
 
 	const rules: readonly InboxRule[] = snapshot.rules;
-	const names = new Map<number, string>();
+	const entries: [number, string][] = [];
 	const findings: Finding[] = [];
 	let enabled = 0;
 	for (const rule of rules) {
-		if (!validRule(rule, viewer) || names.has(rule.id)) return null;
-		names.set(rule.id, rule.name.trim());
+		if (!validRule(rule, viewer)) return null;
+		entries.push([rule.id, rule.name.trim()]);
 		if (!rule.enabled) continue;
 		enabled++;
 
@@ -64,6 +70,8 @@ export function reviewInboxRules(viewer: RuleHealthScope | null, snapshot: Inbox
 		}
 	}
 
+	const names = new SvelteMap(entries);
+	if (names.size !== rules.length) return null;
 	const incomplete = rules.some(rule => rule.enabled && (
 		!rule.matchClasses.length || rule.matchClasses.some(key => !key.trim()) ||
 		(rule.reentersRuleId !== undefined && !names.has(rule.reentersRuleId))

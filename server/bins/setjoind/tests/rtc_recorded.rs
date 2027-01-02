@@ -1,8 +1,6 @@
 //! The signal proxy must preserve both ends of each HTTP or WebSocket session.
 //! The loopback SFU owns room admission, frame responses and server closes.
-use crate::common;
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::{common, meet_fixture};
 use common::BoxError;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
@@ -76,13 +74,12 @@ fn target(case: &str) -> &'static str {
         "sub-validate-denied" => "/rtc/rtc/validate?access_token=bad",
         "sub-other-room" => "/rtc/rtc/validate?access_token=room-b",
         "sub-unclean-redirect" => "/rtc//rtc/./x/../v1?access_token=good",
-        "sub-escaped-path" => "/rtc/rtc/a%20b%2Fc%21?x=1&y=%20",
-        "sub-gzip-decoded" | "sub-gzip-client" => "/rtc/gzip",
-        "sub-spoofed-headers" => "/rtc/echo",
-        "sub-response-headers" => "/rtc/headers",
-        "sub-chunked" => "/rtc/chunked",
-        "sub-head" => "/rtc/echo",
-        "sub-upgrade-mismatch" => "/rtc/mismatch",
+        "sub-escaped-path" => "/rtc/rtc%2Fvalidate?x=1&y=%20",
+        "sub-gzip-decoded" | "sub-gzip-client" => "/rtc/settings/regions",
+        "sub-spoofed-headers" | "sub-head" => "/rtc/rtc/validate",
+        "sub-response-headers" => "/rtc/rtc/v1/validate",
+        "sub-chunked" => "/rtc/rtc",
+        "sub-upgrade-mismatch" => "/rtc/rtc/v1?fixture=mismatch",
         "sub-member-cookie" => "/rtc/rtc/v1?access_token=good",
         _ => unreachable!("unknown case"),
     }
@@ -181,7 +178,7 @@ async fn peer(mut req: Request<Incoming>, events: Sfu) -> Response<SfuBody> {
         .split('&')
         .find_map(|p| p.strip_prefix("access_token="))
         .unwrap_or("");
-    if path == "/mismatch" {
+    if wants_upgrade && path == "/rtc/v1" && query == "fixture=mismatch" {
         note(json!({}));
         return full(101, &[("connection", "upgrade"), ("upgrade", "h2c")], b"");
     }
@@ -285,7 +282,7 @@ async fn peer(mut req: Request<Incoming>, events: Sfu) -> Response<SfuBody> {
                 b"invalid token\n",
             ),
         },
-        "/gzip" => {
+        "/settings/regions" => {
             if accept_gzip {
                 use std::io::Write;
                 let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -306,7 +303,7 @@ async fn peer(mut req: Request<Incoming>, events: Sfu) -> Response<SfuBody> {
                 )
             }
         }
-        "/headers" => full(
+        "/rtc/v1/validate" => full(
             200,
             &[
                 ("content-type", "application/json"),
@@ -320,7 +317,7 @@ async fn peer(mut req: Request<Incoming>, events: Sfu) -> Response<SfuBody> {
             ],
             b"{}",
         ),
-        "/chunked" => {
+        "/rtc" => {
             let chunks = futures_util::stream::iter(
                 ["one,", "two,", "three"].map(|c| Ok::<_, Infallible>(Frame::data(Bytes::from(c)))),
             );
@@ -407,9 +404,8 @@ fn verify_http(case: &str, code: u16, mut headers: HeaderMap, body: &[u8]) -> Re
                     .map(|s| s.to_str().unwrap())
                     .collect::<Vec<_>>()
             };
-            assert_eq!(values("set-cookie"), ["a=1; Path=/", "b=2; Path=/"]);
+            assert!(!headers.contains_key("set-cookie"));
             assert_eq!(values("x-content-type-options"), ["nosniff", "sfu-value"]);
-            headers.remove("set-cookie");
             headers.insert("x-content-type-options", "nosniff".parse()?);
             extra.extend([("x-sfu-node", "node-2"), ("location", "/elsewhere")]);
             (200, Some(JSON), b"{}".to_vec())
@@ -429,9 +425,7 @@ fn verify_http(case: &str, code: u16, mut headers: HeaderMap, body: &[u8]) -> Re
             extra.push(("x-sfu-node", "node-3"));
             let path = match case {
                 "bare-plain-get" | "bare-post-body" => "/",
-                "sub-escaped-path" => "/rtc/a%20b/c%21",
-                "sub-validate-denied" | "sub-other-room" => "/rtc/validate",
-                _ => "/echo",
+                _ => "/rtc/validate",
             };
             let entity = serde_json::to_vec(&json!({"path":path}))?;
             if case == "sub-head" {
@@ -622,7 +616,6 @@ async fn session(
 fn verify_peer(
     case: &str,
     addr: SocketAddr,
-    cookie: &str,
     events: &[Value],
     client: &Value,
     client_key: Option<&str>,
@@ -658,11 +651,11 @@ fn verify_peer(
         h["sec-websocket-version"] = json!(["13"]);
         h["sec-websocket-key"] = json!([client_key.ok_or("upgrade key")?]);
         if case == "sub-member-cookie" {
-            h["cookie"] = json!([cookie]);
+            assert!(request["request"]["headers"].get("cookie").is_none());
         }
     }
     let dest = match case {
-        "sub-escaped-path" => "/rtc/a%20b/c%21?x=1&y=%20".to_owned(),
+        "sub-escaped-path" => "/rtc/validate?x=1&y=%20".to_owned(),
         _ => {
             let bare = target(case).strip_prefix("/rtc").ok_or("RTC mount")?;
             if bare.starts_with('/') {
@@ -781,14 +774,7 @@ async fn run(case: &'static str) -> Result<(), BoxError> {
         server.abort();
         let _ = server.await;
         let upstream = events.messages.lock().unwrap().clone();
-        verify_peer(
-            case,
-            sfu_addr,
-            &cookie,
-            &upstream,
-            &client,
-            client_key.as_deref(),
-        )
+        verify_peer(case, sfu_addr, &upstream, &client, client_key.as_deref())
     })
     .catch_unwind()
     .await;

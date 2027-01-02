@@ -1,0 +1,140 @@
+-- Exercise the worker login's conditional projections and rollback together.
+-- Real concurrent connections are covered by suite_misc / meet_worker_recorded.
+BEGIN;
+SELECT plan(40);
+SET LOCAL app.capture_notify = 'on';
+SELECT mk_auth_user('host@meet-reconcile.test') AS host \gset
+SELECT mk_auth_user('member@meet-reconcile.test') AS member \gset
+INSERT INTO meetings(title, owner_user_id, state, created_at)
+VALUES ('Caption recovery', :host, 'live', now() - interval '2 hours')
+RETURNING id AS mid, room_name AS room \gset
+INSERT INTO meeting_participants(meeting_id, user_id, identity, role, joined_at)
+VALUES (:mid, :host, 'u:' || :host, 'host', now() - interval '1 hour');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'member', true);
+SELECT is(meeting_join(:member, :mid)->>'role', 'member',
+    'org-open join needs no meetings UPDATE policy');
+SELECT throws_ok(format('SELECT finish_meeting_if_stale(%s,%L,600)', :mid, :'room'),
+    '42501', NULL, 'an app caller cannot run stale cleanup');
+SELECT throws_ok(format('SELECT clear_captions_if_unchanged(%s,%L,NULL)', :mid, :'room'),
+    '42501', NULL, 'an app caller cannot clear a worker observation');
+SELECT throws_ok(format('SELECT meeting_mark_participant_left_if_unchanged(%s,%L,%L)',
+    :mid, 'u:' || :member, '0'), '42501', NULL, 'an app caller cannot stamp absence');
+SELECT throws_ok(format('SELECT meeting_end_transition(%s,NULL,now())', :mid),
+    'BZ186', NULL, 'an app caller cannot submit an actor-less terminal fact');
+SELECT throws_ok(format('SELECT meeting_end_transition(%s,%s,NULL)', :mid, :host),
+    'BZ186', NULL, 'an app caller cannot substitute another host');
+SELECT throws_ok(format('SELECT meeting_end(%s,%s)', :member, :mid),
+    'BZ186', NULL, 'the normal host gate is still enforced');
+SELECT set_config('app.current_user_id', :'host', true);
+SELECT meeting_captions_set(:host, :mid, true);
+RESET ROLE;
+SELECT set_config('app.current_user_id', '', true);
+SELECT settings->>'captionsSince' AS fresh FROM meetings WHERE id = :mid \gset
+SELECT notify_count('meet:' || :member) AS before_clear \gset
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is(clear_captions_if_unchanged(:mid, :'room', :'fresh'), false,
+    'the reducer protects the start grace window even on a direct call');
+UPDATE meetings SET settings = jsonb_set(settings, '{captionsSince}', '"2001-01-01T00:00:00.123456Z"')
+ WHERE id = :mid;
+SELECT is(clear_captions_if_unchanged(:mid, gen_random_uuid(), '2001-01-01T00:00:00.123456Z'),
+    false, 'another room cannot clear this meeting');
+SELECT is(clear_captions_if_unchanged(:mid, :'room', '2001-01-01T00:00:00.123455Z'),
+    false, 'a one-microsecond change is a different caption generation');
+SELECT is(clear_captions_if_unchanged(:mid, :'room', '2001-01-01T00:00:00.123456+00'),
+    false, 'equal instants with different stored strings are distinct observations');
+SELECT is(clear_captions_if_unchanged(:mid, :'room', NULL), false, 'a legacy observation loses to a restart');
+SAVEPOINT before_off;
+SELECT clear_captions_if_unchanged(:mid, :'room', '2001-01-01T00:00:00.123456Z') AS undone \gset
+ROLLBACK TO SAVEPOINT before_off;
+RESET ROLE;
+SELECT ok(:'undone'::boolean AND (SELECT (settings->>'captionsOn')::boolean FROM meetings WHERE id = :mid),
+    'rollback restores the ON flag');
+SELECT is(notify_count('meet:' || :member), :before_clear, 'mismatches and rollback leave no caption push');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is(clear_captions_if_unchanged(:mid, :'room', '2001-01-01T00:00:00.123456Z'), true,
+    'the original generation clears after grace');
+SELECT is(clear_captions_if_unchanged(:mid, :'room', '2001-01-01T00:00:00.123456Z'), false,
+    'a replay cannot clear an already off flag');
+RESET ROLE;
+SELECT is(notify_count('meet:' || :member), :before_clear + 1, 'a committed clear emits exactly one push');
+SELECT is(last_notify_payload('meet:' || :member)::jsonb,
+    jsonb_build_object('meetingId', :mid, 'event', 'captions_state',
+        'payload', jsonb_build_object('on', false, 'botIdentity', 'cc:' || :mid)),
+    'the push preserves the bot binding and OFF state');
+UPDATE meetings SET settings = '{"captionsOn": true, "guestAllowed": true}' WHERE id = :mid;
+SET LOCAL ROLE setjoin_worker;
+SELECT is(clear_captions_if_unchanged(:mid, :'room', NULL), true, 'an unchanged legacy ON row clears');
+SELECT is((SELECT settings FROM meetings WHERE id = :mid),
+    '{"captionsOn": false, "guestAllowed": true}'::jsonb, 'unrelated settings survive');
+SELECT is(meeting_mark_participant_left_if_unchanged(:mid, 'u:' || :member, '0'), false,
+    'an older participant version cannot stamp a new admission');
+SELECT xmin::text AS version FROM meeting_participants WHERE meeting_id = :mid AND user_id = :member \gset
+SELECT is(meeting_mark_participant_left_if_unchanged(:mid, 'u:' || :member, :'version'), true,
+    'an unchanged participant can be marked absent');
+SELECT is(meeting_mark_participant_left_if_unchanged(:mid, 'u:' || :member, :'version'), false,
+    'a duplicate absence cannot restamp a departure');
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), false, 'the connected host prevents cleanup');
+RESET ROLE;
+
+-- Seed independent presentation, capture, breakout and knock rows through
+-- the normal start paths. Only the host is still connected.
+SELECT drive_space_create(:host, 'reconcile-space', 'regular') AS space \gset
+SELECT drive_node_create(:host, :space, NULL, 'file', 'deck.pdf') AS node \gset
+INSERT INTO drive_file_versions(file_node_id, space_id, content_sha256, size_bytes, author_user_id)
+VALUES (:node, :space, repeat('ab', 32), 1, :host) RETURNING id AS ver \gset
+UPDATE drive_files SET head_version_id = :ver WHERE node_id = :node;
+SELECT meeting_presentation_prepare(:host, :mid, :node, :ver, repeat('ef', 32)) AS pres \gset
+SELECT meeting_breakout_open(:host, :mid, 1);
+INSERT INTO meeting_join_requests(meeting_id, display_name) VALUES (:mid, 'Pending') RETURNING id AS knock \gset
+SELECT meeting_local_capture_lease_acquire(:host, :mid, 'capture', '["microphone"]',
+    '{"platform":"darwin","captureApiVersion":"e1"}', 60) AS lease \gset
+SELECT (:'lease'::jsonb->>'recordingId')::bigint AS rec \gset
+SELECT throws_ok(
+    format($$ SELECT meeting_local_capture_lease_acquire(%s, %s, 'capture', '["microphone"]',
+        '{"platform":"darwin","captureApiVersion":"e1"}', 60) $$, :member, :mid),
+    'BZ186', NULL, 'knowing a device ID does not allow another member to reattach');
+SELECT meeting_local_capture_lease_heartbeat(:host, :mid, :rec, 1, 1);
+UPDATE meeting_participants SET joined_at = now() - interval '1 hour', left_at = now() - interval '30 minutes'
+ WHERE meeting_id = :mid;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), false, 'a renewed live lease independently blocks cleanup');
+UPDATE meeting_local_capture_leases SET expires_at = now() - interval '1 second' WHERE meeting_id = :mid;
+SELECT is(finish_meeting_if_stale(:mid, gen_random_uuid(), 600), false, 'stale cleanup is room-bound');
+SELECT is(finish_meeting_if_stale(:mid, :'room', 0), false, 'a caller cannot shorten the quiet window');
+UPDATE meeting_participants SET left_at = now() WHERE meeting_id = :mid AND user_id = :member;
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), false, 'a recent departure wins');
+UPDATE meeting_participants SET left_at = now() - interval '30 minutes', joined_at = now()
+ WHERE meeting_id = :mid AND user_id = :member;
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), false, 'a recent join wins even with a late old departure');
+UPDATE meeting_participants SET joined_at = now() - interval '1 hour' WHERE meeting_id = :mid;
+UPDATE meetings SET created_at = now() WHERE id = :mid;
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), false, 'a recent meeting wins');
+UPDATE meetings SET created_at = now() - interval '2 hours', state = 'scheduled' WHERE id = :mid;
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), false, 'a scheduled meeting is never finished');
+UPDATE meetings SET state = 'live' WHERE id = :mid;
+SAVEPOINT before_end;
+SELECT finish_meeting_if_stale(:mid, :'room', 600) AS ended \gset
+ROLLBACK TO SAVEPOINT before_end;
+SELECT ok(:'ended'::boolean AND (SELECT state = 'live' FROM meetings WHERE id = :mid)
+    AND (SELECT lease_state = 'live' FROM meeting_local_capture_leases WHERE meeting_id = :mid)
+    AND (SELECT status = 'PREPARING' FROM meeting_presentations WHERE id = :pres),
+    'rollback restores the meeting and its terminal effects together');
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), true, 'a confirmed stale room ends without an actor');
+SELECT is(finish_meeting_if_stale(:mid, :'room', 600), false, 'a repeated finish is silent');
+SELECT ok((SELECT state = 'ended' AND ended_at IS NOT NULL FROM meetings WHERE id = :mid),
+    'the terminal meeting fact is present');
+SELECT is((SELECT state FROM meeting_breakouts WHERE meeting_id = :mid), 'closed', 'breakouts close');
+SELECT is((SELECT state FROM meeting_join_requests WHERE id = :knock), 'expired', 'pending knocks expire');
+SELECT is((SELECT status FROM meeting_presentations WHERE id = :pres), 'CANCELLED', 'presentation is cancelled');
+SELECT ok((SELECT rec_state = 'stopped' AND stopped_at IS NOT NULL FROM meeting_semantic_recordings WHERE id = :rec)
+    AND (SELECT lease_state = 'stopped' AND stop_reason = 'meeting_ended'
+           FROM meeting_local_capture_leases WHERE meeting_id = :mid),
+    'the semantic recording and remaining lease stop together');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

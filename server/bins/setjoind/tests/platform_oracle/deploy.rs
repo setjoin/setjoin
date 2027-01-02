@@ -6,6 +6,7 @@ use russh::{
     Channel, ChannelId,
 };
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 struct Handler {
@@ -18,7 +19,7 @@ struct Handler {
 }
 impl server::Server for Handler {
     type Handler = Self;
-    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+    fn new_client(&mut self, _: Option<SocketAddr>) -> Self {
         self.clone()
     }
 }
@@ -191,6 +192,14 @@ impl Peer {
         let mut trace = commands.iter();
         let mut previous = None;
         let pass = regex::Regex::new(r"health_check_password\s*=\s*'([0-9a-f]{32})'")?;
+        let mut hosts = Vec::new();
+        let mut masters = Vec::new();
+        for address in &self.addresses {
+            let ip = address.parse::<SocketAddr>()?.ip();
+            hosts.push(ip.to_string());
+            masters.push(SocketAddr::new(ip, 9333).to_string());
+        }
+        let peers = masters.join(",");
         for _ in 0..completed {
             for node in 0..3 {
                 expect(&mut trace, node, "echo ok && hostname")?;
@@ -204,7 +213,7 @@ impl Peer {
                 install = Some(cmd);
                 check_install(cmd)?;
             }
-            let primary = self.addresses[0].parse::<std::net::SocketAddr>()?.ip();
+            let primary = &hosts[0];
             for standby in [1, 2] {
                 for cmd in [
                     "systemctl stop postgresql".to_owned(),
@@ -227,17 +236,17 @@ impl Peer {
                     return Err("Pgpool password must be shared only within a run".into());
                 }
                 shared = Some(password);
-                self.pgpool(node, password, cmd)?;
+                self.pgpool(node, &hosts, password, cmd)?;
             }
             previous = shared;
-            for node in 0..3 {
-                self.seaweed(node, command(&mut trace, node)?)?;
+            for (node, host) in hosts.iter().enumerate() {
+                Self::seaweed(host, &peers, command(&mut trace, node)?)?;
             }
-            let master = &self.addresses[0];
+            let master = &masters[0];
             for cmd in [
-                format!("weed shell -master={master}:9333 volume.configure.replication 001"),
-                format!("weed shell -master={master}:9333 volume.balance"),
-                format!("curl -s http://{master}:9333/cluster/status"),
+                format!("weed shell -master={master} volume.configure.replication 001"),
+                format!("weed shell -master={master} volume.balance"),
+                format!("curl -s http://{master}/cluster/status"),
             ] {
                 expect(&mut trace, 0, &cmd)?;
             }
@@ -266,7 +275,13 @@ impl Peer {
         Ok(())
     }
 
-    fn pgpool(&self, node: usize, password: &str, cmd: &str) -> Result<(), BoxError> {
+    fn pgpool(
+        &self,
+        node: usize,
+        hosts: &[String],
+        password: &str,
+        cmd: &str,
+    ) -> Result<(), BoxError> {
         let mut lines = cmd;
         take(
             &mut lines,
@@ -283,12 +298,8 @@ impl Peer {
             "chown root:root /etc/pgpool2/failover.sh\nchmod 0700 /etc/pgpool2/failover.sh\n",
         )?;
         let known = here(&mut lines, "/etc/pgpool2/known_hosts", "ENDOFKNOWNHOSTS")?;
-        let pins = self
-            .addresses
-            .iter()
-            .map(|a| format!("{a} {}", self.host_key.trim()))
-            .collect::<Vec<_>>();
-        if known != pins.join("\n") {
+        // The three SSH listeners share one loopback host and one failover pin.
+        if known != format!("{} {}", hosts[0], self.host_key.trim()) {
             return Err("incorrect peer inventory".into());
         }
         take(
@@ -298,10 +309,10 @@ impl Peer {
         let config = here(&mut lines, "/etc/pgpool2/pgpool.conf", "ENDOFCONFIG")?;
         let mut template =
             include_str!("../../../../crates/domains/platform/src/deploy/assets/pgpool.conf")
-                .replace("{{.MyHost}}", &self.addresses[node])
+                .replace("{{.MyHost}}", &hosts[node])
                 .replace("{{.PgpoolPass}}", password);
         let mut peer = 1;
-        for (index, host) in self.addresses.iter().enumerate() {
+        for (index, host) in hosts.iter().enumerate() {
             template = template.replace(&format!("{{{{.Node{}}}}}", index + 1), host);
             if index != node {
                 template = template.replace(&format!("{{{{.Peer{peer}}}}}"), host);
@@ -322,7 +333,7 @@ impl Peer {
         Ok(())
     }
 
-    fn seaweed(&self, node: usize, cmd: &str) -> Result<(), BoxError> {
+    fn seaweed(host: &str, peers: &str, cmd: &str) -> Result<(), BoxError> {
         let mut lines = cmd;
         take(
             &mut lines,
@@ -345,19 +356,13 @@ impl Peer {
             "/etc/systemd/system/seaweedfs.service",
             "ENDOFUNIT",
         )?;
-        let peers = self
-            .addresses
-            .iter()
-            .map(|n| format!("{n}:9333"))
-            .collect::<Vec<_>>()
-            .join(",");
         let expected =
             include_str!("../../../../crates/domains/platform/src/deploy/assets/seaweedfs.service")
                 .replacen("%s", "/data/seaweedfs", 1)
                 .replacen("%s", &format!("  -master.peers={peers} \\\n"), 1)
                 .replacen("%d", "9000", 1)
                 .replacen("%d", "100", 1)
-                .replacen("%s", &format!("rack1-{}", self.addresses[node]), 1);
+                .replacen("%s", &format!("rack1-{host}"), 1);
         if unit!=expected || lines!="systemctl daemon-reload\nsystemctl enable seaweedfs\nsystemctl restart seaweedfs"{
             return Err("storage unit or activation order mismatch".into());
         }

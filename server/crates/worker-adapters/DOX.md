@@ -6,6 +6,30 @@ Use only the verified worker pool for cross-tenant work. The schedule runner ren
 
 Complete a legacy trigger only after a committed read confirms the job is absent or terminal. A failed commit or an unreadable status leaves the trigger retryable.
 
+The [DMARC](src/dmarc_report.rs) and [TLS-RPT](src/tls_rpt.rs) adapters
+read the source rows and their versions (`id`, `xmin`, `ctid`) in one
+repeatable-read snapshot. Match the domain and exact stored `report_uri`.
+TLS-RPT also matches the UTC report date. The worker-only
+[`dmarc_report_settle`](../../../sql/reducers/dmarc_report_settle.sql)
+returns the queue ID. TLS-RPT reads `public.feature_toggles` and
+`public.tls_rpt_sessions`, writes `public.outbound_queue` and checks
+the deletion and enqueue counts.
+Both adapters enqueue one message and delete only the recorded versions
+in one transaction. An incomplete match or failed enqueue rolls back both
+writes. Later arrivals remain. For HTTPS, TLS-RPT deletes the reported
+versions only after a 2xx response. A rollback cannot undo the POST.
+
+## Meet reconciliation
+
+The [gateway store](src/meet_worker.rs) passes the observed room name,
+exact nullable caption stamp or participant version from the [Meet
+worker](../domains/meet/DOX.md#supervised-reconciliation-and-rtc-683)
+to a [conditional reducer](../../../sql/DOX.md#meet-reconciliation).
+Use the worker role and one read-write transaction per candidate. Decode
+one boolean before commit. False means the observation no longer applies.
+Retry database failures on a later sweep. A missing room is never a
+webhook, and a caption push commits with the flag change.
+
 ## Deleted items sweep
 
 The [catalog](src/cron_catalog.rs) runs `purge-deleted-messages` daily at
@@ -52,15 +76,20 @@ with the `archive_export_worker` unit test filter.
 The [Stage B worker](src/journaling_worker.rs) processes one rule-selected
 copy under an exclusive `JournalClaim`. Supply live principals, verified
 tenant settings and the immutable transport snapshot. Keep the transport
-ID separate from the Internet Message-ID. Preserve the P1 sender, original
+ID separate from the Internet Message-ID. Reject blank transport IDs
+before dispatch and receipt matching. Preserve the P1 sender, original
 timestamp, ordered To/Cc/Bcc deliveries, list membership and exact P2 bytes.
 Rebuilding the report on replay must reproduce the pinned SHA-256.
 
 Read the latest record by tenant and selected copy independently of the
-candidate digest. Check the receipt by tenant, journal mailbox and report
-digest. Commit journal delivery and its receipt together. Follow the
-[compliance replay policy](../domains/compliance/DOX.md#journal-delivery-failures)
-for due attempts and quarantine. Never discard a quarantined report.
+candidate digest. Look up the receipt by tenant, journal mailbox,
+transport ID and report digest. Commit journal delivery and its receipt
+together. `DeliveryReceipt::for_transport` checks the transport ID before
+the [compliance replay policy](../domains/compliance/DOX.md#journal-delivery-failures)
+checks the other fields. Identical reports on different transports need
+separate receipts. Keep the transport ID out of reports and operator alerts.
+Follow the policy for due attempts and quarantine. Never discard a
+quarantined report.
 
 `Settings::new` defaults to `DeadLetterWithAlert`. Before acknowledging
 primary delivery on failure, atomically pin the report, append the record
@@ -82,6 +111,22 @@ write may already have succeeded. Preserve the next owner's lease so it can
 reconcile the lock. Commit local lock metadata only when the same transaction
 completes the claimed generation. A transient heartbeat error alone does
 not establish lease loss.
+
+## Drive Object Lock
+
+[Drive maintenance](src/drive_workers.rs) reads at most 200 pending objects
+per tick and advances a cursor past failed keys. A restart resumes from the
+durable pending state. A global key needs a content reference from a GXP
+Drive space. Compute the strongest mode and latest deadline across its
+references. Preview-only and Chat-only keys supply no Drive authority.
+
+In a bounded READ COMMITTED transaction lock the key, then the chunk row.
+Read [policy](../../../sql/reducers/drive_worm_policy.sql) in a fresh
+statement. Never take a tree or space lock afterward. Record exactly one
+matching acknowledgement after a successful Object Lock response. On
+cancellation or failure retain pending state for another tick.
+Exercise the fake storage peer in `suite_serial_drain` with
+`drive_workers_recorded::drive_maintenance_seed_plus_one_tick`.
 
 ## Chat delivery
 
@@ -156,6 +201,12 @@ Scheduled maintenance uses the [cron catalog](src/cron_catalog.rs) and
 the schema owner. Request and worker processes run without the owner login.
 Worker tests verify schedule registration, the exact credential for each task,
 the lease fence, transaction rollback and callback effects.
+
+For the admin, session, guest and push settlement tests, set `REQUIRE_DB=1`
+and supply a disposable `DB_WORKER_DSN`. Run `cargo test --locked -p
+setjoin-worker-adapters --lib` from `server/`. The tests verify the worker role
+and check that each target resolves to the transaction's temporary table
+before running the settlement SQL. The executor owns the session settings.
 
 Drive maintenance and Chat purge use bounded READ COMMITTED transactions.
 Each Drive tick evaluates alarms and logs the count in a separate step

@@ -5,11 +5,15 @@
 
 import { contextBridge, ipcRenderer } from 'electron';
 import { buildBridge } from './bridge';
+import { APP_ORIGIN_ARGUMENT, isSenderAllowed } from './security/ipc-origin';
 
 const invoke = (channel: string, ...args: unknown[]): Promise<unknown> =>
 	ipcRenderer.invoke(channel, ...args);
 
-contextBridge.exposeInMainWorld('setjoinNative', buildBridge(invoke));
-
-// Signal the webmail facade that the native shell is present.
-window.dispatchEvent(new Event('setjoin-native-ready'));
+const origins = process.argv
+	.filter(arg => arg.startsWith(APP_ORIGIN_ARGUMENT))
+	.map(arg => arg.slice(APP_ORIGIN_ARGUMENT.length));
+if (process.isMainFrame && origins.length === 1 && isSenderAllowed(window.location.href, origins)) {
+	contextBridge.exposeInMainWorld('setjoinNative', buildBridge(invoke));
+	window.dispatchEvent(new Event('setjoin-native-ready'));
+}

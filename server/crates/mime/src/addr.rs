@@ -1,7 +1,7 @@
 //! RFC 5322 address lists, comments and groups with UTF-8 display names.
 //! Validate octets once before parsing. ASCII delimiters never split a
 //! multibyte character, so the parser can retain validated name bytes.
-use super::media::decode_word;
+use super::decode_header_word;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Address {
     pub name: Vec<u8>,
@@ -229,9 +229,20 @@ impl<'a> Parser<'a> {
         if !bytes.starts_with(b"=?") || !bytes.ends_with(b"?=") {
             return Ok((bytes, false));
         }
-        let decoded = decode_word(&bytes).map_err(|_| ())?;
+        let decoded = decode_header_word(&bytes).map_err(|_| ())?;
         valid_text(&decoded)?;
         Ok((decoded, true))
+    }
+
+    // RFC 2047 §6.2 elides whitespace between encoded words in phrases
+    // and comments. Check the join for a marker split across two words.
+    fn separate_words(out: &mut Vec<u8>, next: &[u8], adjacent_encoded: bool) -> Res<()> {
+        if !adjacent_encoded {
+            out.push(b' ');
+        } else if out.ends_with(b"=") && next.starts_with(b"?") {
+            return Err(());
+        }
+        Ok(())
     }
 
     fn consume_phrase(&mut self) -> Res<Vec<u8>> {
@@ -250,9 +261,8 @@ impl<'a> Parser<'a> {
             } else {
                 Self::word(self.consume_atom(true)?)?
             };
-            // RFC 2047 §6.2 suppresses whitespace between encoded words.
-            if started && !(last_encoded && encoded) {
-                out.push(b' ');
+            if started {
+                Self::separate_words(&mut out, &word, last_encoded && encoded)?;
             }
             out.extend(word);
             last_encoded = encoded;
@@ -317,11 +327,19 @@ impl<'a> Parser<'a> {
             return Err(());
         }
         let comment = self.consume_comment().ok_or(())?;
-        let words = comment
+        let mut out = Vec::new();
+        let mut last_encoded = false;
+        for token in comment
             .split(|c| matches!(c, b' ' | b'\t'))
             .filter(|w| !w.is_empty())
-            .map(|w| Self::word(w.to_vec()).map(|(bytes, _)| bytes))
-            .collect::<Res<Vec<_>>>()?;
-        Ok(words.join(&b' '))
+        {
+            let (word, encoded) = Self::word(token.to_vec())?;
+            if !out.is_empty() {
+                Self::separate_words(&mut out, &word, last_encoded && encoded)?;
+            }
+            out.extend(word);
+            last_encoded = encoded;
+        }
+        Ok(out)
     }
 }

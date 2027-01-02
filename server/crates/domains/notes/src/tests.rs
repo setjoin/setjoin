@@ -13,6 +13,46 @@ fn doc(paragraph: &str) -> Value {
 }
 
 #[test]
+fn page_writes_check_derived_search_bytes_after_whitespace_collapse() -> Result<(), NotesError> {
+    let mut text = "\u{1f4dd}".repeat(SEARCH_TEXT_BYTES_MAX / 4);
+    text.push_str("  \n");
+    validate_page_content(&doc(&text))?;
+    let over = doc(&format!("{}x", text.trim_end()));
+    validate_content(&over)?;
+    assert_eq!(
+        validate_page_content(&over),
+        Err(NotesError::DocumentTooLarge)
+    );
+    Ok(())
+}
+
+#[test]
+fn attached_page_checks_derived_search_bytes_before_publication() -> Result<(), NotesError> {
+    use crate::sharing::{FileFacts, Upload, UploadTarget};
+
+    let files = [FileFacts {
+        filename: "note.txt".into(),
+        content_type: "text/plain".into(),
+        size_bytes: 1,
+        sha256: "a".repeat(64),
+    }];
+    let upload = |content| {
+        let target = UploadTarget::Section {
+            title: "Attached".into(),
+            content,
+        };
+        Upload::new(&uuid_text([1; 16]), target, &files)
+    };
+    let mut text = "\u{1f4dd}".repeat(SEARCH_TEXT_BYTES_MAX / 4);
+    upload(doc(&text))?;
+    text.push('x');
+    let over = doc(&text);
+    validate_content(&over)?;
+    assert_eq!(upload(over).err(), Some(NotesError::DocumentTooLarge));
+    Ok(())
+}
+
+#[test]
 fn audit_actions_and_operation_catalogues_are_closed_and_unique() {
     let mut actions = AUDIT_ACTIONS.to_vec();
     actions.sort_unstable();
@@ -343,7 +383,11 @@ fn canonical_document_rejects_unknown_or_dangerous_content() {
 
 #[test]
 fn link_validation_enforces_scheme_and_length_rules() {
+    let prefix = "https://example.com/";
+    let exact = format!("{prefix}{}", "a".repeat(LINK_MAX - prefix.len()));
+    assert!(validate_href(&exact).is_ok());
     assert!(validate_href("https://example.com/path?q=1").is_ok());
+    assert!(validate_href("https://example.com?q=1#part").is_ok());
     assert!(validate_href("http://example.com").is_ok());
     assert!(validate_href("mailto:user@example.com").is_ok());
     for bad in [
@@ -354,7 +398,13 @@ fn link_validation_enforces_scheme_and_length_rules() {
         "file:///etc/passwd",
         "//example.com",
         "https://",
+        "https://?q=1",
+        "http://#part",
         "https://exa mple.com",
+        " https://example.com",
+        "mailto:user@example.com ",
+        "https://example.com/a\u{00a0}b",
+        &format!("{exact} "),
         "https://example.com/\u{0007}",
         &format!("https://example.com/{}", "a".repeat(2_048)),
     ] {

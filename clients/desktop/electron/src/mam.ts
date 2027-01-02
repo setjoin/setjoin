@@ -2,7 +2,7 @@
 //! `mamLifecycle.ts` owns signed request construction and response reduction;
 //! this module owns HTTP and executes its ordered native/storage effects. The
 //! native module owns the cached VALUES
-//! (mamStore*/mamGetPolicy/mamMarkWiped/mamIsWiped/mamClearWiped); the enrolment
+//! (mamStore*/mamGetPolicy/mamMarkWiped/mamIsWiped); the enrolment
 //! credentials live in the vault secure store under `mam:*` keys.
 //!
 //! HMAC is computed inside the main-process lifecycle module with Node's stdlib
@@ -33,39 +33,41 @@ export function unixTimestamp(): string {
 	return Math.floor(Date.now() / 1000).toString();
 }
 
-/**
- * Enrolment-endpoint validation (D-CLIENTS-DESKTOP-006): the enrolment triple
- * arrives from the renderer, so it is validated HERE in the main process
- * before it is persisted and long before `mam_checkin` ever fetches it. The
- * remediation's first arm — "validate serverUrl scheme (https) and shape" —
- * pins the stored endpoint to an absolute https URL with an explicit host and
- * no embedded credentials; anything else is rejected fail-closed. (Pin to the
- * configured gateway origin and an authenticated re-enrolment proof before
- * clear_wiped remain owner decisions; see the chunk report residual.)
- */
-function validateEnrolmentTriple(serverUrl: unknown, deviceId: unknown, hmacSecret: unknown): {
+// Main owns this pin. Never derive it from IPC arguments or legacy enrolment.
+const gatewayOrigins = new WeakMap<NativeBinding, string | null>();
+
+function gatewayOrigin(raw: unknown): string | null {
+	// Check the original shape too. URL can normalize dot paths, empty
+	// credentials and backslashes into seemingly valid origins.
+	if (typeof raw !== 'string' || !/^https:\/\/[^/?#@\\\s]+\/?$/i.test(raw)) return null;
+	try {
+		const url = new URL(raw);
+		if (url.protocol !== 'https:' || !url.hostname || url.username || url.password ||
+			url.pathname !== '/' || url.search || url.hash) return null;
+		return url.origin;
+	} catch {
+		return null;
+	}
+}
+
+function pinnedGateway(native: NativeBinding, serverUrl: unknown): string {
+	const origin = gatewayOrigins.get(native);
+	if (!origin || gatewayOrigin(serverUrl) !== origin) {
+		throw new Error('mam_enroll: server_url must match the configured HTTPS gateway origin');
+	}
+	return origin;
+}
+
+function validateEnrolmentTriple(
+	native: NativeBinding,
+	serverUrl: unknown,
+	deviceId: unknown,
+	hmacSecret: unknown,
+): {
 	serverUrl: string;
 	deviceId: string;
 	hmacSecret: string;
 } {
-	if (typeof serverUrl !== 'string' || serverUrl.length === 0) {
-		throw new Error('mam_enroll: server_url must be a non-empty string');
-	}
-	let parsed: URL;
-	try {
-		parsed = new URL(serverUrl);
-	} catch {
-		throw new Error('mam_enroll: server_url is not an absolute URL');
-	}
-	if (parsed.protocol !== 'https:') {
-		throw new Error(`mam_enroll: server_url scheme must be https, got ${parsed.protocol}`);
-	}
-	if (parsed.hostname.length === 0) {
-		throw new Error('mam_enroll: server_url has no host');
-	}
-	if (parsed.username.length > 0 || parsed.password.length > 0) {
-		throw new Error('mam_enroll: server_url must not embed credentials');
-	}
 	if (typeof deviceId !== 'number' && typeof deviceId !== 'string') {
 		throw new Error('mam_enroll: device_id must be a number or decimal string');
 	}
@@ -76,7 +78,7 @@ function validateEnrolmentTriple(serverUrl: unknown, deviceId: unknown, hmacSecr
 	if (typeof hmacSecret !== 'string' || hmacSecret.length === 0) {
 		throw new Error('mam_enroll: hmac_secret must be a non-empty string');
 	}
-	return { serverUrl, deviceId: id, hmacSecret };
+	return { serverUrl: pinnedGateway(native, serverUrl), deviceId: id, hmacSecret };
 }
 
 interface Enrolment {
@@ -93,22 +95,20 @@ function loadEnrolment(native: NativeBinding): Enrolment | null {
 	if (serverUrl == null || deviceIdS == null || hmacSecret == null) return null;
 	const deviceId = Number.parseInt(deviceIdS, 10);
 	if (Number.isNaN(deviceId)) return null;
-	return { serverUrl, deviceId, hmacSecret };
+	return { serverUrl: pinnedGateway(native, serverUrl), deviceId, hmacSecret };
 }
 
 /** The paired gateway is held in the native-only enrollment namespace. */
 export function enrolledGatewayOrigin(native: NativeBinding): string {
 	const enrollment = loadEnrolment(native);
 	if (!enrollment || native.mamIsWiped()) throw new Error('native attachment enrollment unavailable');
-	const url = new URL(enrollment.serverUrl);
-	if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
-		throw new Error('invalid enrolled gateway');
-	}
-	return url.origin;
+	return enrollment.serverUrl;
 }
 
 /** Injected effects: HTTP + storage-clear (electron session in production). */
 export interface MamDeps {
+	/** Trusted main-process configuration. Missing or malformed pins deny enrolment. */
+	readonly allowedOrigin: string | undefined;
 	/** Defaults to the global fetch (Node 26). Injectable for tests. */
 	fetch?: typeof fetch;
 	/** Clear the renderer's session storage/cache on remote wipe. */
@@ -117,18 +117,16 @@ export interface MamDeps {
 
 export function makeMamHandlers(native: NativeBinding, deps: MamDeps): HandlerMap {
 	const doFetch = deps.fetch ?? fetch;
+	gatewayOrigins.set(native, gatewayOrigin(deps.allowedOrigin));
 
 	return {
-		// Persist enrolment creds after POST /device/register. Re-arms the device
-		// (clears any durable wipe latch — documented intentional re-arm) and
-		// caches the device id immediately. The renderer-supplied triple is
-		// validated above before anything is persisted (D-CLIENTS-DESKTOP-006).
+		// IPC has no authenticated re-enrolment proof and cannot re-arm a wiped device.
 		mam_enroll: (serverUrl: unknown, deviceId: unknown, hmacSecret: unknown) => {
-			const t = validateEnrolmentTriple(serverUrl, deviceId, hmacSecret);
+			if (native.mamIsWiped()) throw new Error('mam_enroll: device is wiped');
+			const t = validateEnrolmentTriple(native, serverUrl, deviceId, hmacSecret);
 			native.secureStoreSet(SS_SERVER_URL, t.serverUrl);
 			native.secureStoreSet(SS_DEVICE_ID, t.deviceId);
 			native.secureStoreSet(SS_HMAC_SECRET, t.hmacSecret);
-			native.mamClearWiped();
 			native.mamStoreDeviceId(t.deviceId);
 		},
 
@@ -151,6 +149,7 @@ export function makeMamHandlers(native: NativeBinding, deps: MamDeps): HandlerMa
 
 			const resp = await doFetch(request.url, {
 				method: 'POST',
+				redirect: 'error',
 				headers: request.headers,
 				body: JSON.stringify(request.body),
 			});
@@ -177,13 +176,14 @@ export function makeMamHandlers(native: NativeBinding, deps: MamDeps): HandlerMa
 
 		// The bridge-visible device proof: only the HMAC hex, never the secret.
 		device_proof: (deviceId: unknown, timestamp: unknown): { hmac: string } | null => {
-			const secret = native.secureStoreGet(SS_HMAC_SECRET);
-			if (secret == null) return null; // locked or not enrolled
 			const idNum = Number.parseInt(String(deviceId), 10);
 			if (Number.isNaN(idNum)) {
 				throw new Error(`device_proof: invalid device_id: ${String(deviceId)}`);
 			}
-			return { hmac: deviceHmac(secret, idNum, String(timestamp)) };
+			if (native.mamIsWiped()) return null;
+			const enr = loadEnrolment(native);
+			if (!enr) return null;
+			return { hmac: deviceHmac(enr.hmacSecret, idNum, String(timestamp)) };
 		},
 	} as HandlerMap;
 }

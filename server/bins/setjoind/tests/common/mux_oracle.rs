@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[path = "../catchall_oracle/assets.rs"]
-mod assets;
+pub(crate) mod catchall_oracle;
 #[path = "../static_assets/reply.rs"]
 pub(crate) mod reply;
 use reply::Expected;
@@ -40,7 +40,7 @@ pub struct MuxCase {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl MuxCase {
-    fn expected(&self, site: Option<&assets::Website>) -> Result<Expected, BoxError> {
+    fn expected(&self, site: Option<&catchall_oracle::Website>) -> Result<Expected, BoxError> {
         Ok(match self.expected {
             Outcome::Missing => {
                 let missing = Expected::bytes(
@@ -130,7 +130,7 @@ async fn observe(
 ) -> Result<(), BoxError> {
     let site = case
         .website
-        .then(|| assets::website(case.name))
+        .then(|| catchall_oracle::website(case.name))
         .transpose()?;
     let expected = case.expected(site.as_ref())?;
     let website = site

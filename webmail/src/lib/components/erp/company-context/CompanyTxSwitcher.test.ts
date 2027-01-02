@@ -70,6 +70,98 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.queryByRole('combobox')).toBeNull();
 	});
 
+	it('distinguishes same-name companies by exact ID when switching and viewing a report', async () => {
+		const first = { ...group, companyId: '9223372036854775806', companyName: 'Linden' };
+		const second = { ...first, companyId: '9223372036854775807' };
+		const firstLabel = `Linden (${first.companyId})`;
+		const secondLabel = `Linden (${second.companyId})`;
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second], children: draft } });
+		const status = screen.getByRole('status');
+		await fireEvent.click(company(firstLabel));
+		expect(status).toHaveTextContent(`working in ${firstLabel} as CFO`);
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'First draft' } });
+
+		const report = screen.getByRole('combobox');
+		expect(report).toHaveValue(first.companyId);
+		expect(within(report).getByRole('option', { name: secondLabel })).toHaveValue(second.companyId);
+		await fireEvent.change(report, { target: { value: second.companyId } });
+		expect(status).toHaveTextContent(`viewing ${secondLabel} from ${firstLabel}`);
+		expect(status).toHaveTextContent('Read only');
+		expect(screen.getByRole('textbox')).toHaveValue('');
+
+		await fireEvent.click(company(secondLabel));
+		expect(company(secondLabel)).toBeChecked();
+		expect(status).toHaveTextContent(`working in ${secondLabel} as CFO`);
+		expect(status).not.toHaveTextContent('Read only');
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Second draft' } });
+		await fireEvent.click(company(firstLabel));
+		expect(screen.getByRole('combobox')).toHaveValue(first.companyId);
+		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
+	it('keeps a directional override in a company name from reversing the displayed ID', async () => {
+		const first = { ...group, companyId: '123', companyName: 'Linden\u202e' };
+		const second = { ...b, companyId: '321', companyName: 'Linden' };
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second] } });
+		await fireEvent.click(company('Linden (123)'));
+		expect(screen.getByRole('status')).toHaveTextContent('working in Linden (123) as CFO');
+
+		const report = screen.getByRole('combobox');
+		expect(within(report).getByRole('option', { name: 'Linden (123)' })).toHaveValue('123');
+		await fireEvent.change(report, { target: { value: '321' } });
+		expect(screen.getByRole('status')).toHaveTextContent('viewing Linden (321) from Linden (123)');
+	});
+
+	it('qualifies companies that differ only by a zero-width space in the picker and reports', async () => {
+		const first = { ...group, companyName: 'Linden' };
+		const second = { ...b, companyName: 'Lin\u200bden' };
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second] } });
+		await fireEvent.click(company('Linden (a)'));
+		expect(company('Lin\u200bden (b)')).not.toBeChecked();
+		const report = screen.getByRole('combobox');
+		expect(within(report).getByRole('option', { name: 'Lin\u200bden (b)' })).toHaveValue('b');
+		await fireEvent.change(report, { target: { value: 'b' } });
+		expect(screen.getByRole('status')).toHaveTextContent('viewing Lin\u200bden (b) from Linden (a)');
+	});
+
+	it.each([
+		['tab', '\t'],
+		['Braille blank', '\u2800'],
+		['Hangul choseong filler', '\u115F'],
+		['Hangul jungseong filler', '\u1160'],
+		['Hangul filler', '\u3164'],
+		['halfwidth Hangul filler', '\uFFA0'],
+	])('keeps IDs visible when a %s looks like a space in company labels', async (_, blank) => {
+		const first = { ...group, companyName: 'Linden Works' };
+		const second = { ...b, companyName: `Linden${blank}Works` };
+		render(CompanyTxSwitcher, { props: { ...props, memberships: [first, second] } });
+		await fireEvent.click(company('Linden Works (a)'));
+		const report = screen.getByRole('combobox');
+		expect(within(report).getByRole('option', {
+			name: /^Linden[\s\u115F\u1160\u2800\u3164\uFFA0]Works \(b\)$/,
+		})).toHaveValue('b');
+	});
+
+	it('updates ambiguous labels on refresh without discarding a draft in the same company', async () => {
+		const first = { ...group, companyName: 'Linden Works' };
+		const input = { ...props, memberships: [first, b], children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Linden Works'));
+		const editor = screen.getByRole('textbox');
+		await fireEvent.input(editor, { target: { value: 'Unsaved' } });
+
+		await view.rerender({ ...input, memberships: [{ ...b, companyName: ' Linden  Works ' }, first] });
+		expect(company('Linden Works (a)')).toBeChecked();
+		expect(company('Linden Works (b)')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent('Linden Works (a) as CFO');
+		expect(screen.getByRole('textbox')).toBe(editor);
+
+		await view.rerender(input);
+		expect(company('Linden Works')).toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent('Linden Works as CFO');
+		expect(screen.getByRole('textbox')).toHaveValue('Unsaved');
+	});
+
 	it('limits reporting to group reads and resets the target when switching companies', async () => {
 		render(CompanyTxSwitcher, { props: { ...props, memberships: [group, b] } });
 		const status = screen.getByRole('status');
@@ -121,6 +213,28 @@ describe('CompanyTxSwitcher', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
+	it('keeps cleanup bound to the outgoing transaction on report changes, switches and revocation', async () => {
+		const released: CompanyTx[] = [];
+		const children = createRawSnippet<[CompanyTx]>((tx) => ({
+			render: () => '<span>Company content</span>',
+			setup: () => () => {
+				released.push(tx());
+			},
+		}));
+		const input = { ...props, memberships: [group, b], children };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'b' } });
+		await fireEvent.click(company('Company B'));
+		await view.rerender({ ...input, memberships: [group, { ...b, status: 'revoked' }] });
+
+		expect(released).toMatchObject([
+			{ activeCompanyId: 'a', targetCompanyId: 'a', readOnly: false },
+			{ activeCompanyId: 'a', targetCompanyId: 'b', readOnly: true },
+			{ activeCompanyId: 'b', targetCompanyId: 'b', readOnly: false },
+		]);
+	});
+
 	it('withdraws content on revocation and requires a fresh choice after reinstatement', async () => {
 		const mounted = vi.fn<(tx: CompanyTx) => void>();
 		const children = createRawSnippet<[CompanyTx]>((tx) => ({
@@ -146,6 +260,144 @@ describe('CompanyTxSwitcher', () => {
 		await view.rerender(input);
 		expect(company('Company A')).not.toBeChecked();
 		expect(screen.queryByText('Company content')).toBeNull();
+	});
+
+	it.each([NaN, Infinity, 8.64e15 + 1])('rejects an invalid first snapshot time of %s', async (checkedAtMs) => {
+		const view = render(CompanyTxSwitcher, { props: { ...props, checkedAtMs } });
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+
+		await view.rerender({ ...props, checkedAtMs: 100 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+	});
+
+	it('blocks a grant replayed at the same time as a revocation received while disabled', async () => {
+		const input = { ...props, checkedAtMs: 200, children: draft };
+		const revoked: CompanyMembership = { ...a, status: 'revoked' };
+		const view = render(CompanyTxSwitcher, {
+			props: { ...input, enabled: false, memberships: [revoked, b] },
+		});
+		await view.rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+	});
+
+	it('preserves equivalent grants but requires a newer check after conflicting roles', async () => {
+		const input = { ...props, checkedAtMs: 200, memberships: [group, b], children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Unsaved' } });
+		await view.rerender({
+			...input, memberships: [b, { ...group, roles: ['group_consolidation', 'cfo'] }],
+		});
+		expect(screen.getByRole('textbox')).toHaveValue('Unsaved');
+
+		await view.rerender({ ...input, memberships: [a, b] });
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await view.rerender(input);
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+
+		await view.rerender({ ...input, checkedAtMs: 201 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(company('Company A'));
+		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
+	it('remembers a newer revocation received while disabled when an older grant returns', async () => {
+		const input = { ...props, checkedAtMs: 100, children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		const revoked: CompanyMembership = { ...a, status: 'revoked' };
+		const current = { ...input, checkedAtMs: 200, memberships: [revoked, b] };
+		await view.rerender({ ...current, enabled: false });
+		await view.rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+
+		await view.rerender(current);
+		expect(screen.queryByRole('radio', { name: 'Company A' })).toBeNull();
+		expect(company('Company B')).not.toBeChecked();
+	});
+
+	it.each([100, undefined])('rejects stale grants on return to a user (checkedAtMs=%s)', async (checkedAtMs) => {
+		const revoked: CompanyMembership = { ...a, status: 'revoked' };
+		const input = { ...props, children: draft };
+		const view = render(CompanyTxSwitcher, {
+			props: { ...input, checkedAtMs: 200, memberships: [revoked, b] },
+		});
+		await view.rerender({
+			...input, userId: 'other', checkedAtMs: 50, memberships: [{ ...a, userId: 'other' }],
+		});
+		await fireEvent.click(company('Company A'));
+		expect(screen.getByRole('textbox')).toBeInTheDocument();
+
+		await view.rerender({ ...input, checkedAtMs });
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+
+		await view.rerender({ ...input, checkedAtMs: 300 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+	});
+
+	it('blocks stale grants after a downgrade and requires a fresh choice on recovery', async () => {
+		const input = { ...props, checkedAtMs: 100, children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		const readOnly: CompanyMembership = { ...a, roles: ['group_consolidation'] };
+		const current = { ...input, checkedAtMs: 200, memberships: [readOnly, b] };
+		await view.rerender(current);
+		expect(screen.getByRole('status')).toHaveTextContent('Read only');
+		const editor = screen.getByRole('textbox');
+		await fireEvent.input(editor, { target: { value: 'Unsaved' } });
+		await view.rerender({ ...current, checkedAtMs: 300 });
+		expect(screen.getByRole('textbox')).toHaveValue('Unsaved');
+
+		await view.rerender(input);
+		expect(screen.getByRole('status')).toHaveTextContent('Company memberships are out of date');
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await view.rerender({ ...input, checkedAtMs: undefined });
+		expect(screen.queryByRole('radio')).toBeNull();
+
+		await view.rerender({ ...current, checkedAtMs: 300 });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(company('Company A'));
+		expect(screen.getByRole('status')).toHaveTextContent('Read only');
+		expect(screen.getByRole('textbox')).toHaveValue('');
+
+		await view.rerender({ ...input, userId: 'other', memberships: [{ ...a, userId: 'other' }] });
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.getByRole('status')).toHaveTextContent(selectionPrompt);
+	});
+
+	it('drops the report draft and selection when the target refresh repeats a role', async () => {
+		const input = { ...props, memberships: [group, b], children: draft };
+		const view = render(CompanyTxSwitcher, { props: input });
+		await fireEvent.click(company('Company A'));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'b' } });
+		const editor = screen.getByRole('textbox');
+		await fireEvent.input(editor, { target: { value: 'Unsaved' } });
+
+		await view.rerender({ ...input, memberships: [group, { ...b, roles: ['sales', 'sales'] }] });
+		expect(editor).not.toBeInTheDocument();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Access denied');
+
+		await view.rerender(input);
+		expect(company('Company A')).not.toBeChecked();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(company('Company A'));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'b' } });
+		expect(screen.getByRole('textbox')).toHaveValue('');
 	});
 
 	it('denies an open group view if the target disappears or the group role is removed', async () => {

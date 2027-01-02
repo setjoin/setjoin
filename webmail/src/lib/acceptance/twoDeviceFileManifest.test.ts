@@ -44,6 +44,13 @@ describe('F07 synthetic Windows file inventories', () => {
 		});
 	});
 
+	it('stops before returning file data when either device inventory is absent', () => {
+		const missing = null as unknown as WindowsFileManifest;
+		for (const result of [compare(missing, b, gateway), compare(a, missing, gateway)]) {
+			expect(result).toMatchObject({ comparison: 'stopped', stops: ['invalid-manifest'], files: [] });
+		}
+	});
+
 	it('keeps an absent gateway distinct from a supplied empty inventory', () => {
 		expect(compare(a, b)).toMatchObject({
 			comparison: 'incomplete', gatewayMissing: true, labStatus: 'pending',
@@ -133,6 +140,34 @@ describe('F07 synthetic Windows file inventories', () => {
 		const collision = { ...copy, path: 'docs\\REPORT.txt' };
 		expect(compare({ ...a, files: [original, duplicate] }, b).stops).toEqual(['duplicate-id']);
 		expect(compare(a, b, { ...gateway, files: [original, collision] }).stops).toEqual(['duplicate-path']);
+	});
+
+	it.each(['ancestor first', 'descendant first'])('rejects a live file used as a directory (%s)', order => {
+		const ancestor = { ...original, fileId: 'ancestor', path: 'Team/Docs' };
+		const descendant = { ...original, path: 'team\\DOCS\\archive/report.txt' };
+		const files = order === 'ancestor first' ? [ancestor, descendant] : [descendant, ancestor];
+		expect(compare({ ...a, files }, { ...b, files }, { ...gateway, files })).toMatchObject({
+			comparison: 'stopped', stops: ['duplicate-path'], files: [], labStatus: 'pending',
+		});
+	});
+
+	it('allows a tombstoned ancestor and a live file sharing only a text prefix', () => {
+		const files = [
+			original,
+			{ ...tombstone, fileId: 'former', path: 'DOCS' },
+			{ ...original, fileId: 'prefix', path: 'Doc' },
+		];
+		expect(compare({ ...a, files }, { ...b, files }, { ...gateway, files }).comparison).toBe('matching');
+	});
+
+	it('checks file ancestors separately in each inventory', () => {
+		const ancestor = { ...original, fileId: 'ancestor', path: 'DOCS' };
+		expect(compare(a, b, { ...gateway, files: [ancestor] })).toMatchObject({
+			comparison: 'different', stops: [],
+		});
+		expect(compare(a, b, { ...gateway, files: [ancestor, original] })).toMatchObject({
+			comparison: 'stopped', stops: ['duplicate-path'], files: [],
+		});
 	});
 
 	it.each([

@@ -72,7 +72,7 @@ impl<'a> Call<'a> {
                     return self.changes(json!([]), 0);
                 }
                 let task = e.original("tasks", json!({"mailbox_id":m,"title":"Delta task"}))?;
-                self.changes(json!([generated_id(&task)?]), 1)
+                self.changes(json!([generated_id(&task)?.to_string()]), 1)
             }
             "Task/set" | "TaskList/taskSet" if self.args.get("create").is_some() => {
                 self.create_task(e)
@@ -122,9 +122,9 @@ impl<'a> Call<'a> {
             "title":title,"status":"needs-action","priority":0,"categories":[],"checklist":[],
             "jmap_state":n,"sort_order":n,"created_at":timestamp,"updated_at":timestamp});
         if self.case.name == "task-set-offsets" {
-            fields["start_at"] = json!("2030-02-02T00:00:00+00:00");
-            fields["due_at"] = json!("2030-02-02T02:00:00+00:00");
-            fields["reminder_at"] = json!("2030-02-02T01:00:00+00:00");
+            fields["start_at"] = json!("2019-02-02T00:00:00+00:00");
+            fields["due_at"] = json!("2019-02-02T02:00:00+00:00");
+            fields["reminder_at"] = json!("2019-02-02T01:00:00+00:00");
         }
         e.insert("tasks", json!({"id":id}), fields)?;
         let state = e.journal(mailbox, "Task", id, "created", None)?;

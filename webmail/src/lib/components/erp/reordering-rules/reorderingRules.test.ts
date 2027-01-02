@@ -61,12 +61,21 @@ describe('reordering rule preview', () => {
 	);
 
 	it.each([
+		['demand', 5, 'quantity'],
+		['demand', ['5'], 'quantity'],
+		['planningDate', ['2028-02-29'], 'date']
+	] as const)('rejects non-string %s without coercion or throwing (%j)', (field, value, issue) => {
+		const malformed = { ...draft, [field]: value } as unknown as RuleDraft;
+		expect(validateReorderingRule(malformed)).toEqual({ ok: false, field, issue });
+	});
+
+	it.each([
 		['maximum', '9', 'inverted'],
 		['safetyStock', '11', 'safety'],
 		['reserved', '19', 'overReserved'],
 		['onHand', '9007199254740992', 'tooLarge'],
 		['demand', String(Number.MAX_SAFE_INTEGER), 'overflow']
-	] as const)('rejects inconsistent or unsafe %s', (field, value, issue) => {
+	] as const)('rejects inconsistent or out-of-range %s', (field, value, issue) => {
 		expect(validateReorderingRule({ ...draft, [field]: value })).toEqual({ ok: false, field, issue });
 	});
 

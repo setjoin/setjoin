@@ -4,7 +4,7 @@ import { SvelteMap } from 'svelte/reactivity';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
-import { authInitializing, authenticated, user, type AuthUser } from '$lib/stores/auth';
+import { authGeneration, authInitializing, authenticated, user, type AuthUser } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { resetStores, stubFetchRoutes } from '$lib/test-utils';
 import type { ConsoleId } from '$lib/admin/consoles';
@@ -82,6 +82,7 @@ describe('authenticated my-roles entry', () => {
 	afterEach(() => {
 		cleanup();
 		page.url.pathname = '/inbox';
+		authGeneration.set(0);
 		sessionResolved.set(false);
 		resetStores();
 		vi.unstubAllGlobals();
@@ -270,6 +271,32 @@ describe('authenticated my-roles entry', () => {
 		expect(screen.queryByRole('button', { name: 'Access' })).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: 'Auth admin' }));
 		expect(goto).toHaveBeenCalledWith('/admin/identity');
+	});
+
+	it.each(['another admin', 'a new login'])('retires the page draft and Assist for %s with identical grants', async change => {
+		user.set(admin);
+		const doc = session(['auth'], false, ['users.read']);
+		jmapSession.set(doc);
+		page.url.pathname = '/admin/users';
+		const children = createRawSnippet(() => ({ render: () => '<input aria-label="Admin draft">' }));
+		render(AdminLayout, { props: { children } });
+		await fireEvent.input(screen.getByLabelText('Admin draft'), { target: { value: 'pending edit' } });
+		jmapSession.set({ ...doc });
+		await tick();
+		expect(screen.getByLabelText('Admin draft')).toHaveValue('pending edit');
+		await fireEvent.click(screen.getByRole('button', { name: 'Assist' }));
+		expect(await screen.findByRole('dialog', { name: 'Assist' })).toBeVisible();
+
+		if (change === 'another admin') {
+			user.set({ ...admin, userId: 23, email: 'another@example.test' });
+			jmapSession.set({ ...doc, username: 'another@example.test' });
+		} else {
+			authGeneration.update(n => n + 1);
+		}
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByLabelText('Admin draft')).toHaveValue('');
+		expect(screen.getByRole('button', { name: 'Assist' })).toHaveAttribute('aria-expanded', 'false');
 	});
 
 	it('shows Assist on an authorized page and closes it when the page grant is revoked', async () => {

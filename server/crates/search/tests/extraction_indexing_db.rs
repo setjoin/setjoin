@@ -563,13 +563,21 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         None,
     )
     .await;
+    owner
+        .execute(
+            "UPDATE public.messages SET from_name = 'EnvelopeSender' \
+              WHERE mailbox_id = $1 AND id = $2 AND received_at = $3",
+            &[&mailbox_id, &msg_id, &ts],
+        )
+        .await
+        .expect("set distinct sender name");
 
     // 1. Encrypted ZIP
     let mut enc_zip = b"PK\x03\x04\x14\x00\x01\x00".to_vec();
     enc_zip.extend_from_slice(&format!("enc-{tag}").into_bytes());
     let sha_enc = sha256_hex(&enc_zip);
     reader.insert(&sha_enc, enc_zip.clone());
-    seed_blob_and_attachment(
+    let enc_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -585,7 +593,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     png.extend_from_slice(&format!("png-{tag}").into_bytes());
     let sha_png = sha256_hex(&png);
     reader.insert(&sha_png, png.clone());
-    seed_blob_and_attachment(
+    let png_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -599,7 +607,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     // 3. Oversized > 20 MiB declared blob
     let sha_big = sha256_hex(format!("oversized-{tag}").as_bytes());
     reader.insert(&sha_big, b"placeholder".to_vec());
-    seed_blob_and_attachment(
+    let big_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -614,7 +622,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     let bad_docx = format!("not-a-valid-zip-{tag}").into_bytes();
     let sha_bad = sha256_hex(&bad_docx);
     reader.insert(&sha_bad, bad_docx.clone());
-    seed_blob_and_attachment(
+    let bad_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -626,10 +634,10 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
     .await;
 
     // 5. Valid DOCX in the same batch
-    let valid_docx = make_docx(&format!("QuarterlyAuditToken_{tag}"));
+    let valid_docx = make_docx(&format!("Quarterly&#65;uditToken_{tag}"));
     let sha_ok = sha256_hex(&valid_docx);
     reader.insert(&sha_ok, valid_docx.clone());
-    seed_blob_and_attachment(
+    let valid_id = seed_blob_and_attachment(
         &owner,
         msg_id,
         ts,
@@ -639,6 +647,15 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
     .await;
+    const STALE_DOCX: &str = "INSERT INTO public.search_extracted_text \
+        (content_sha256, storage_plane, extraction_status, extractor_version, extracted_text, extracted_bytes) \
+        VALUES ($1, 'blob', 'extracted', 1, 'stale', 5) \
+        ON CONFLICT (content_sha256) DO UPDATE SET extractor_version = 1, \
+            extracted_text = 'stale', extracted_bytes = 5";
+    worker
+        .execute(STALE_DOCX, &[&sha_ok])
+        .await
+        .expect("seed older extraction before parent indexing");
 
     enqueue_outbox(
         worker.as_ref(),
@@ -679,6 +696,9 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         let st: String = row.try_get(0).expect("status");
         let txt: Option<String> = row.try_get(1).expect("text");
         assert_eq!(st, expected_status, "sha={sha}");
+        if sha == &sha_ok {
+            assert_eq!(txt, Some(format!("QuarterlyAuditToken_{tag}")));
+        }
         if expected_status != "extracted" {
             assert!(
                 txt.is_none(),
@@ -687,12 +707,18 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         }
     }
 
-    for fname in [
-        format!("secret_alpha_{tag}.docx"),
-        format!("diagram_bravo_{tag}.png"),
-        format!("huge_charlie_{tag}.txt"),
-        format!("broken_delta_{tag}.docx"),
-        format!("valid_echo_{tag}.docx"),
+    let attachment_key = |sub_id| DocumentKey::MailAttachment {
+        mailbox_id,
+        id: msg_id,
+        received_at: ts,
+        sub_id,
+    };
+    for (sub_id, fname) in [
+        (enc_id, format!("secret_alpha_{tag}.docx")),
+        (png_id, format!("diagram_bravo_{tag}.png")),
+        (big_id, format!("huge_charlie_{tag}.txt")),
+        (bad_id, format!("broken_delta_{tag}.docx")),
+        (valid_id, format!("valid_echo_{tag}.docx")),
     ] {
         let batch = engine
             .candidates(&CandidateQuery {
@@ -707,7 +733,7 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
             })
             .await
             .expect("search filename");
-        assert!(!batch.keys.is_empty(), "filename {fname} must be indexed");
+        assert_eq!(batch.keys, [attachment_key(sub_id)], "filename {fname}");
     }
 
     let ok_hits = engine
@@ -724,6 +750,98 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
         .await
         .expect("search valid docx content");
     assert_eq!(ok_hits.keys.len(), 1);
+
+    let envelope_query = CandidateQuery {
+        corpus: DocCorpus::MailAttachment,
+        scope_hint: ScopeHint::Mailbox(mailbox_id),
+        terms: NormalizedQuery::parse("Subject EnvelopeSender").expect("envelope query"),
+        visibility: SearchVisibility::Live,
+        limit: 10,
+        continuation: None,
+        metadata_only: false,
+        calculate_total: false,
+    };
+    let before = engine
+        .candidates(&envelope_query)
+        .await
+        .expect("parent index");
+    assert_eq!(before.keys.len(), 5);
+    assert!(before.keys.contains(&attachment_key(valid_id)));
+    worker
+        .execute(STALE_DOCX, &[&sha_ok])
+        .await
+        .expect("seed older extraction before attachment indexing");
+    enqueue_outbox(
+        worker.as_ref(),
+        DocCorpus::MailAttachment,
+        "upsert",
+        mailbox_id,
+        msg_id,
+        valid_id,
+        Some(ts),
+        None,
+    )
+    .await
+    .expect("enqueue attachment alone");
+    let reindexed = pipeline
+        .run_batch(&SearchIndexBatchPayload {
+            corpus: Some(DocCorpus::MailAttachment),
+            batch_limit: Some(50),
+        })
+        .await
+        .expect("attachment-only reindex");
+    assert_eq!(reindexed.upserted_docs, 1);
+    let refreshed: String = worker
+        .query_one(
+            "SELECT extracted_text FROM public.search_extracted_text WHERE content_sha256 = $1",
+            &[&sha_ok],
+        )
+        .await
+        .expect("refreshed cache")
+        .try_get(0)
+        .expect("text");
+    assert_eq!(refreshed, format!("QuarterlyAuditToken_{tag}"));
+    let after = engine
+        .candidates(&envelope_query)
+        .await
+        .expect("attachment index");
+    assert_eq!(after.keys.len(), 5);
+    assert!(after.keys.contains(&attachment_key(valid_id)));
+
+    let updated = owner
+        .execute(
+            "UPDATE public.messages SET is_deleted = true \
+              WHERE mailbox_id = $1 AND id = $2 AND received_at = $3 AND NOT held",
+            &[&mailbox_id, &msg_id, &ts],
+        )
+        .await
+        .expect("soft delete unheld message");
+    assert_eq!(updated, 1);
+    enqueue_outbox(
+        worker.as_ref(),
+        DocCorpus::Mail,
+        "upsert",
+        mailbox_id,
+        msg_id,
+        0,
+        Some(ts),
+        None,
+    )
+    .await
+    .expect("reindex soft-deleted parent");
+    let removed = pipeline
+        .run_batch(&SearchIndexBatchPayload {
+            corpus: Some(DocCorpus::Mail),
+            batch_limit: Some(50),
+        })
+        .await
+        .expect("parent-only reindex");
+    assert_eq!(removed.deleted_docs, 6);
+    for sub_id in [enc_id, png_id, big_id, bad_id, valid_id] {
+        assert!(!engine
+            .contains_doc_key(&attachment_key(sub_id))
+            .expect("check attachment tombstone"));
+    }
 }
 
 #[tokio::test]
@@ -879,10 +997,8 @@ async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_water
         .try_get(0)
         .expect("uuid");
 
-    let sched_mail_payload = format!(
-        r#"{{"message_id": {m_sched_draft}, "received_at": "{}"}}"#,
-        ts_sched_draft.to_string()
-    );
+    let sched_mail_payload =
+        format!(r#"{{"message_id": {m_sched_draft}, "received_at": "{ts_sched_draft}"}}"#);
     let sched_mail_uuid: String = owner
         .query_one(
             "INSERT INTO public.scheduled_actions (action_kind, fire_at, payload, status, mailbox_id) \
@@ -951,6 +1067,41 @@ async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_water
         .expect("full-domain batch");
     assert!(summary.outbox_rows_processed >= 4);
     assert!(summary.scheduled_actions_indexed >= 2);
+
+    for (corpus, scope, entity, sub_id, deletes) in [
+        (DocCorpus::Chat, channel_id, chat_msg_id, 0, 2),
+        (DocCorpus::Drive, space_id, drive_node_id, 0, 1),
+        (
+            DocCorpus::DriveFile,
+            space_id,
+            drive_node_id,
+            drive_ver_id,
+            1,
+        ),
+    ] {
+        let stale_scope = if scope == 1 { 2 } else { 1 };
+        enqueue_outbox(
+            worker.as_ref(),
+            corpus,
+            "upsert",
+            stale_scope,
+            entity,
+            sub_id,
+            None,
+            None,
+        )
+        .await
+        .expect("enqueue stale scope");
+        let stale = pipeline
+            .run_batch(&SearchIndexBatchPayload {
+                corpus: Some(corpus),
+                batch_limit: Some(1),
+            })
+            .await
+            .expect("retire stale scope");
+        assert_eq!(stale.upserted_docs, 0, "{corpus:?}");
+        assert_eq!(stale.deleted_docs, deletes, "{corpus:?}");
+    }
 
     // Mail assertions (including S/MIME boundary).
     let plain_hits = engine
@@ -1458,6 +1609,14 @@ async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_ba
     )
     .await
     .expect("enqueue delete");
+    worker
+        .execute(
+            "INSERT INTO public.search_dirty_keys (corpus, scope_id, doc_id, received_at_us, sub_id, op, generation) \
+             VALUES ('mail', $1, $2, $3, 0, 'delete', 1) ON CONFLICT DO NOTHING",
+            &[&mailbox_id, &msg_id, &ts.as_microsecond()],
+        )
+        .await
+        .expect("seed dirty tombstone");
     let del_summary = empty_pipeline
         .run_batch(&SearchIndexBatchPayload {
             corpus: Some(DocCorpus::Mail),
@@ -1466,6 +1625,7 @@ async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_ba
         .await
         .expect("delete-only batch on fresh uninitialized index must succeed");
     assert_eq!(del_summary.outbox_rows_processed, 1);
+    assert_eq!(del_summary.remaining_dirty.get(&DocCorpus::Mail), Some(&0));
     assert_eq!(
         del_summary.watermarks.get(&DocCorpus::Mail).copied(),
         Some(del_seq)
@@ -1502,6 +1662,17 @@ async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_ba
     )
     .await
     .expect("anchor");
+    let bytes = format!("ephemeral attachment {tag}");
+    seed_blob_and_attachment(
+        &owner,
+        msg_id,
+        ts,
+        &sha256_hex(bytes.as_bytes()),
+        bytes.len() as i64,
+        "ephemeral.txt",
+        "text/plain",
+    )
+    .await;
     // Now enqueue upsert(msg_id) THEN delete(msg_id) in the SAME batch!
     enqueue_outbox(
         worker.as_ref(),
@@ -2162,7 +2333,7 @@ async fn attachment_delete_reindexes_parent_mail_and_message_cascade_evicts_atta
     let att2_bytes = format!("CascadeAttachmentSecret_{tag}").into_bytes();
     let att2_sha = sha256_hex(&att2_bytes);
     reader.insert(&att2_sha, att2_bytes.clone());
-    let _att2_id = seed_blob_and_attachment(
+    let att2_id = seed_blob_and_attachment(
         &owner,
         m2,
         ts2,
@@ -2209,6 +2380,31 @@ async fn attachment_delete_reindexes_parent_mail_and_message_cascade_evicts_atta
         .await
         .expect("cascade before");
     assert_eq!(cascade_att_before.keys.len(), 1);
+
+    enqueue_outbox(
+        worker.as_ref(),
+        DocCorpus::MailAttachment,
+        "upsert",
+        mailbox_id,
+        m1,
+        att2_id,
+        Some(ts1),
+        None,
+    )
+    .await
+    .expect("enqueue mismatched attachment parent");
+    let stale = pipeline
+        .run_batch(&SearchIndexBatchPayload {
+            corpus: Some(DocCorpus::MailAttachment),
+            batch_limit: Some(1),
+        })
+        .await
+        .expect("retire stale attachment key");
+    assert_eq!(stale.upserted_docs, 0);
+    assert_eq!(stale.deleted_docs, 1);
+    assert!(engine
+        .contains_doc_key(&cascade_att_before.keys[0])
+        .expect("actual attachment preserved"));
 
     // Direct delete att1 AND cascade-delete m2!
     owner

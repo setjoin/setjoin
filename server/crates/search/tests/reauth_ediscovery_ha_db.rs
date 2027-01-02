@@ -246,7 +246,8 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
     // 1. User AppPool (setjoin_app, NOBYPASSRLS) + AdminReadTx<Standard> Re-auth
     // =========================================================================
     let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("pkcs8");
+    let pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("pkcs8");
     let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
         .expect("kp");
     let vk = setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref()).expect("vk");
@@ -349,22 +350,54 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .try_get(0)
         .expect("id");
 
-    let sched_uuid: String = owner
+    let scheduled = owner
         .query_one(
             "INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at, payload, status) \
              VALUES ($1, 'chat_send', now() + interval '1 hour', $2::text::jsonb, 'pending') \
-             RETURNING id::text",
+             RETURNING id::text, fire_at",
             &[
                 &mb_a,
                 &serde_json::json!({ "channelId": ch_id, "body": "Scheduled pending chat secret" }).to_string(),
             ],
         )
         .await
-        .expect("sched chat")
-        .try_get(0)
-        .expect("uuid");
+        .expect("sched chat");
+    let sched_uuid: String = scheduled.try_get(0).expect("uuid");
+    let sched_fire_at: Timestamp = scheduled.try_get(1).expect("fire_at");
     let sched_doc_id = scheduled_action_doc_id(&sched_uuid);
     let rev_doc_id = chat_revision_doc_id(cm2_id);
+
+    let mut scheduled_mail = Vec::new();
+    for (mailbox_id, message_id, received_at) in [
+        (mb_a, serde_json::json!(live_mail_id), live_mail_ts),
+        (mb_b, serde_json::json!(live_mail_id), live_mail_ts),
+        (mb_a, serde_json::json!(live_mail_id), Timestamp::UNIX_EPOCH),
+        (
+            mb_a,
+            serde_json::json!(format!("0x{live_mail_id:x}")),
+            live_mail_ts,
+        ),
+    ] {
+        let payload = serde_json::json!({
+            "message_id": message_id,
+            "received_at": received_at.to_string(),
+        });
+        let row = owner
+            .query_one(
+                "INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at, payload, status) \
+                 VALUES ($1, 'send', now() + interval '1 hour', $2::text::jsonb, 'pending') \
+                 RETURNING id::text, fire_at",
+                &[&mailbox_id, &payload.to_string()],
+            )
+            .await
+            .expect("scheduled mail");
+        let id: String = row.try_get(0).expect("action id");
+        scheduled_mail.push(DocumentKey::Mail {
+            mailbox_id,
+            id: scheduled_action_doc_id(&id),
+            received_at: row.try_get(1).expect("fire time"),
+        });
+    }
 
     let sp_id: i64 = owner
         .query_one(
@@ -530,6 +563,63 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
             .iter()
             .any(|h| h.id == held_mail_id && h.is_deleted && h.held));
 
+        for from_addr in [None, Some("ALICE@example.test".to_owned())] {
+            let hits = reauthorize_admin_mail_candidates(
+                &mut atx,
+                &scheduled_mail,
+                &AdminMailReauthFilter {
+                    mailbox_ids: Some(vec![mb_a, mb_b]),
+                    from_addr,
+                    ..AdminMailReauthFilter::default()
+                },
+            )
+            .await
+            .expect("scheduled draft reauth");
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].is_scheduled);
+            assert_eq!(hits[0].mailbox_id, mb_a);
+            assert_eq!(hits[0].subject, "Live Mail 558");
+            assert_eq!(hits[0].from_addr, "alice@example.test");
+        }
+
+        let excluded = reauthorize_admin_mail_candidates(
+            &mut atx,
+            &scheduled_mail,
+            &AdminMailReauthFilter {
+                mailbox_ids: Some(vec![mb_b]),
+                ..AdminMailReauthFilter::default()
+            },
+        )
+        .await
+        .expect("scheduled mail with a restricted mailbox scope");
+        assert!(excluded.is_empty(), "scheduled draft escaped its mailbox");
+
+        for (mailbox_id, allowed) in [(mb_a, vec![]), (mb_b, vec![mb_a])] {
+            let hits = reauthorize_admin_mail_candidates(
+                &mut atx,
+                &[
+                    DocumentKey::Mail {
+                        mailbox_id,
+                        id: live_mail_id,
+                        received_at: live_mail_ts,
+                    },
+                    DocumentKey::Mail {
+                        mailbox_id: mb_a,
+                        id: sched_doc_id,
+                        received_at: sched_fire_at,
+                    },
+                ],
+                &AdminMailReauthFilter {
+                    mailbox_ids: Some(allowed),
+                    include_deleted: true,
+                    ..AdminMailReauthFilter::default()
+                },
+            )
+            .await
+            .expect("restricted mail");
+            assert!(hits.is_empty(), "mail candidate scope widened");
+        }
+
         let chat_hits = reauthorize_admin_chat_candidates(
             &mut atx,
             &[
@@ -563,12 +653,37 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
             .iter()
             .any(|h| h.is_scheduled && h.action_id.as_deref() == Some(sched_uuid.as_str())));
 
+        let other = if ch_id == 1 { 2 } else { 1 };
+        for (channel_id, allowed) in [(ch_id, vec![]), (other, vec![ch_id, other])] {
+            let keys = [cm3_del_id, rev_doc_id, sched_doc_id]
+                .map(|id| DocumentKey::Chat { channel_id, id });
+            let hits = reauthorize_admin_chat_candidates(
+                &mut atx,
+                &keys,
+                &AdminChatReauthFilter {
+                    channel_ids: Some(allowed),
+                    include_deleted: true,
+                    ..AdminChatReauthFilter::default()
+                },
+            )
+            .await
+            .expect("restricted chat");
+            assert!(hits.is_empty(), "channel scope widened");
+        }
+
         let drive_hits = reauthorize_admin_drive_candidates(
             &mut atx,
-            &[DocumentKey::Drive {
-                space_id: sp_id,
-                id: trashed_drive_id,
-            }],
+            &[
+                DocumentKey::DriveFile {
+                    space_id: sp_id,
+                    id: trashed_drive_id,
+                    sub_id: 0,
+                },
+                DocumentKey::Drive {
+                    space_id: sp_id,
+                    id: trashed_drive_id,
+                },
+            ],
             &AdminDriveReauthFilter {
                 space_ids: Some(vec![sp_id]),
                 include_trashed: true,
@@ -579,6 +694,21 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .expect("admin drive reauth");
         assert_eq!(drive_hits.len(), 1);
         assert!(drive_hits[0].is_trashed);
+        let denied = reauthorize_admin_drive_candidates(
+            &mut atx,
+            &[DocumentKey::Drive {
+                space_id: sp_id,
+                id: trashed_drive_id,
+            }],
+            &AdminDriveReauthFilter {
+                space_ids: Some(vec![]),
+                include_trashed: true,
+                ..AdminDriveReauthFilter::default()
+            },
+        )
+        .await
+        .expect("restricted drive");
+        assert!(denied.is_empty(), "empty space scope widened");
         atx.finish().await.expect("finish admin");
     }
 

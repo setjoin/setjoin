@@ -230,7 +230,7 @@ mod tests {
             shared,
             shared_enabled: true,
             shared_address: "Team@Example.TEST",
-            sent_policy: SentCopyPolicy::default(),
+            sent_policy: SentCopyPolicy::from_exchange_flags(true, true),
             grant: LiveGrant {
                 tenant_id: 1,
                 actor_id,

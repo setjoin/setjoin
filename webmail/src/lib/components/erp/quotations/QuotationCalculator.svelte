@@ -1,11 +1,12 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Button, Card, Input, Select } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { messages, quotationFormat } from './copy';
 	import {
-		availableLists, hasQuotationAccess, validateQuotation,
+		availableLists, discountGate, hasQuotationAccess, validQuote, validateQuotation,
 		type DiscountApproval, type DiscountRequest, type DraftLine, type Quotation, type QuotationAccess
 	} from './quotation';
 
@@ -19,8 +20,9 @@
 	}
 
 	let { enabled = false, access, quote, approval, onRequestApproval }: Props = $props();
-	const scope = $derived(enabled === true && hasQuotationAccess(quote, access) ? JSON.stringify([
-		access.activeCompanyId, access.actorUserId, quote.customerId, quote.quotationId, quote.revision, quote.currency
+	const authorized = $derived(enabled === true && hasQuotationAccess(quote, access));
+	const scope = $derived(authorized && validQuote(quote) ? JSON.stringify([
+		quote.companyId, quote.actorUserId, quote.customerId, quote.quotationId, quote.revision, quote.currency
 	]) : undefined);
 	const lists = $derived(scope ? availableLists(quote, access) : []);
 	const options = $derived(lists.map(list => ({ value: list.id, label: list.name })));
@@ -53,15 +55,11 @@
 		editedRows = rows.map(row => row.key === key ? { ...row, ...change } : row);
 	}
 
-	type Notice = 'requesting' | 'requested' | 'failed';
-	interface Handoff {
-		scope: string;
-		key: string;
-		notice: Notice;
-	}
-	let handoff = $state.raw<Handoff>();
+	// Edits can return to identical terms while another request is still in flight.
+	interface Handoff { notice: 'requesting' | 'requested' | 'failed' }
+	const handoffs = new SvelteMap<string, Handoff>();
 	const notice = $derived(result.ok && result.gate === 'required'
-		&& handoff?.key === result.calculation.termsKey ? handoff.notice : undefined);
+		? handoffs.get(result.calculation.termsKey)?.notice : undefined);
 
 	// Capability loss and revocation both clear scope, even with the same quote.
 	let draftScope: string | undefined;
@@ -71,7 +69,7 @@
 		selectedId = undefined;
 		editedRows = undefined;
 		nextKey = 1;
-		handoff = undefined;
+		handoffs.clear();
 	});
 
 	// Pin the fallback list across reorders, seeding the product only for a fresh draft.
@@ -81,10 +79,12 @@
 		editedRows ??= [newRow(0, list.products[0].sku)];
 	});
 
+	// A native request can supersede its handoff while different terms are visible.
 	$effect.pre(() => {
-		if (handoff && (handoff.scope !== scope || !result.ok ||
-			result.gate !== 'required' || result.calculation.termsKey !== handoff.key)) {
-			handoff = undefined;
+		if (!scope || !approval) return;
+		const key = approval.termsKey;
+		if (handoffs.has(key) && discountGate(approval, key, quote.actorUserId) !== 'required') {
+			handoffs.delete(key);
 		}
 	});
 
@@ -92,13 +92,14 @@
 		if (!scope || !result.ok || result.gate !== 'required' || !onRequestApproval
 			|| notice === 'requesting' || notice === 'requested') return;
 		const request = result.calculation;
-		const attempt: Handoff = { scope, key: request.termsKey, notice: 'requesting' };
-		handoff = attempt;
+		const key = request.termsKey;
+		const attempt: Handoff = { notice: 'requesting' };
+		handoffs.set(key, attempt);
 		try {
 			await onRequestApproval(request);
-			if (handoff === attempt) handoff = { ...attempt, notice: 'requested' };
+			if (handoffs.get(key) === attempt) handoffs.set(key, { notice: 'requested' });
 		} catch {
-			if (handoff === attempt) handoff = { ...attempt, notice: 'failed' };
+			if (handoffs.get(key) === attempt) handoffs.set(key, { notice: 'failed' });
 		}
 	}
 </script>
@@ -106,7 +107,7 @@
 {#if enabled === true}
 	<section lang={$locale} aria-label={copy.title}>
 		<Card>
-			{#if scope === undefined}
+			{#if !authorized}
 				<div role="status" aria-live="polite" aria-atomic="true">{copy.unavailable}</div>
 			{:else}
 				{#key scope}

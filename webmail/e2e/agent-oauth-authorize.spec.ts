@@ -165,7 +165,7 @@ test.describe('Agent OAuth 2.1 browser consent flow @user', () => {
           clientName: 'Test MCP CLI',
           redirectUri: 'http://127.0.0.1:4199/callback',
           resource: 'http://127.0.0.1:4173/mcp',
-          scopes: ['mail:read'],
+          scopes: ['mail:read', 'calendar:read'],
           state: 'st-e2e-1',
           codeChallengeMethod: 'S256',
         }),
@@ -176,6 +176,8 @@ test.describe('Agent OAuth 2.1 browser consent flow @user', () => {
     );
 
     await page.goto(`/agent/oauth/authorize?${VALID_QUERY}`);
+    await expect(page.getByTestId('agent-oauth-scopes')).toContainText('mail:read');
+    await expect(page.getByTestId('agent-oauth-scopes')).toContainText('calendar:read');
     await page.getByTestId('agent-oauth-deny-btn').click();
 
     await page.waitForURL('http://127.0.0.1:4199/callback?error=access_denied&state=st-e2e-1');

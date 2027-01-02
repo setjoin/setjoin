@@ -21,6 +21,7 @@ const TRIAGE_THRESHOLD: usize = 3;
 const NOISE_THRESHOLD: usize = 5;
 const TRIAGE_WINDOW: Duration = Duration::from_secs(1_209_600); // 14 days
 const NOISE_WINDOW: Duration = Duration::from_secs(2_592_000); // 30 days
+const REPLAY_DAYS: u16 = 90;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Subject<'a> {
@@ -135,6 +136,30 @@ fn covers_dismissed_sender(mailbox: MailboxId, domain: &str, dismissals: &Dismis
     })
 }
 
+fn parse_utc_micros_time(at: &str) -> Option<SystemTime> {
+    let p = setjoin_contracts::rfc3339::parse_strict(at)?;
+    if p.offset_secs != 0 {
+        return None;
+    }
+    let y = i64::from(p.year) - i64::from(p.month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(p.month);
+    let d = i64::from(p.day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs =
+        days * 86_400 + i64::from(p.hour) * 3600 + i64::from(p.minute) * 60 + i64::from(p.second);
+    let micros = i128::from(secs) * 1_000_000 + i128::from(p.nanosecond / 1_000);
+    let offset = Duration::from_micros(u64::try_from(micros.unsigned_abs()).ok()?);
+    if micros < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(offset)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(offset)
+    }
+}
+
 fn recent(as_of: SystemTime, at: SystemTime, window: Duration) -> bool {
     as_of.duration_since(at).is_ok_and(|age| age <= window)
 }
@@ -191,6 +216,18 @@ pub struct Probes {
     mailbox: MailboxId,
     as_of: SystemTime,
     inputs: Vec<RuleReplayInput>,
+    dismissed_senders: BTreeSet<String>,
+}
+
+fn dismissed_senders(mailbox: MailboxId, dismissals: &Dismissals<'_>) -> BTreeSet<String> {
+    dismissals
+        .iter()
+        .filter(|(owner, _)| *owner == mailbox)
+        .filter_map(|(_, key)| match key {
+            Subject::FromAddr(value) | Subject::SenderDomain(value) => Some((*value).to_owned()),
+            Subject::ListId(_) => None,
+        })
+        .collect()
 }
 
 /// Count a message once per shared identifier for the same filing action.
@@ -263,6 +300,7 @@ pub fn triage(
         mailbox: message.mailbox,
         as_of,
         inputs,
+        dismissed_senders: dismissed_senders(message.mailbox, dismissals),
     })
 }
 
@@ -311,6 +349,19 @@ impl Probes {
         &self.inputs
     }
 
+    fn list_respects_dismissals(&self, result: &RuleReplayResult) -> bool {
+        if self.dismissed_senders.is_empty() {
+            return true;
+        }
+        // A shared list can include an opted-out sender beyond the sample cap.
+        usize::try_from(result.match_count).ok() == Some(result.sample_matches.len())
+            && result.sample_matches.iter().all(|row| {
+                !self.dismissed_senders.contains(&row.from_addr)
+                    && sender_domain(&row.from_addr)
+                        .is_some_and(|domain| !self.dismissed_senders.contains(domain))
+            })
+    }
+
     /// Inspect an ordered prefix of completed probes. An invalid result
     /// stops fallback. The returned draft still requires human confirmation.
     pub fn suggestion(&self, reports: &[Replay<'_>]) -> Option<&RuleReplayInput> {
@@ -319,30 +370,121 @@ impl Probes {
         }
         // The reducer selects the recent population before testing any predicate.
         let total_scanned = reports.first()?.result.total_scanned;
+        let mut population = ReplayPopulation::default();
         let mut suggestion = None;
         for (input, report) in self.inputs.iter().zip(reports) {
             if report.mailbox != self.mailbox
                 || report.as_of != self.as_of
-                || report.days != 90
+                || report.days != REPLAY_DAYS
                 || report.input != input
                 || report.result.total_scanned != total_scanned
-                || !complete(input, report.result)
+                || !complete(input, report.result, self.as_of, &mut population)
             {
                 return None;
             }
             if suggestion.is_none()
                 && report.result.hurt_count == 0
                 && report.result.match_count > 0
+                && (predicate(input)?.0 != "list_id"
+                    || self.list_respects_dismissals(report.result))
             {
                 suggestion = Some(input);
             }
+        }
+        let protected = i32::try_from(population.protected.len()).ok()?;
+        let unprotected = i32::try_from(population.confirmed_unprotected.len()).ok()?;
+        let mut min_protected = protected;
+        let mut min_unprotected = unprotected;
+        // Every observed sender is known across probes. Beyond the sample cap,
+        // unseen hits for the exact address must also fit in its domain.
+        let unobserved = usize::try_from(total_scanned)
+            .ok()?
+            .checked_sub(population.headers.len())?;
+        let mut unseen_address = 0;
+        let mut address_hurt = 0;
+        let mut address_safe = 0;
+        for report in reports {
+            let (field, value) = predicate(report.input)?;
+            let hurt = report.result.hurt_count;
+            let safe = report.result.match_count - hurt;
+            // Sender predicates cover every observed matching address, even
+            // beyond the sample cap. List membership is only known for hits.
+            let mut known = 0;
+            let mut known_protected = 0;
+            let mut known_unprotected = 0;
+            for (&key, (from, _)) in &population.headers {
+                let matches = match field {
+                    "list_id" => {
+                        report
+                            .result
+                            .sample_matches
+                            .iter()
+                            .any(|row| (row.message_id, &row.received_at) == key)
+                            || report
+                                .result
+                                .hurt_matches
+                                .iter()
+                                .any(|row| (row.message_id, &row.received_at) == key)
+                    }
+                    "from_addr" => from.as_str() == value,
+                    "sender_domain" => sender_domain(from) == Some(value),
+                    _ => return None,
+                };
+                if matches {
+                    known += 1;
+                    known_protected += i32::from(population.protected.contains(&key));
+                    known_unprotected += i32::from(population.confirmed_unprotected.contains(&key));
+                }
+            }
+            // Subtract confirmed hits once. The domain must still cover the
+            // exact sender's remainder in addition to confirmed sibling hits.
+            let remaining_hurt = hurt - known_protected;
+            let remaining_safe = safe - known_unprotected;
+            if remaining_hurt < address_hurt || remaining_safe < address_safe {
+                return None;
+            }
+            if field == "list_id" {
+                min_protected = min_protected.max(hurt);
+                min_unprotected = min_unprotected.max(safe);
+                continue;
+            }
+            min_protected = min_protected.max(protected + remaining_hurt);
+            min_unprotected = min_unprotected.max(unprotected + remaining_safe);
+            let unseen = usize::try_from(report.result.match_count)
+                .ok()?
+                .checked_sub(known)?;
+            if unseen > unobserved || unseen < unseen_address {
+                return None;
+            }
+            if field == "from_addr" {
+                unseen_address = unseen;
+                address_hurt = remaining_hurt;
+                address_safe = remaining_safe;
+            }
+        }
+        if min_protected + min_unprotected > total_scanned {
+            return None;
         }
         suggestion
     }
 }
 
+type ReplayKey<'a> = (i64, &'a String);
+
+#[derive(Default)]
+struct ReplayPopulation<'a> {
+    headers: BTreeMap<ReplayKey<'a>, (&'a String, &'a String)>,
+    protected: BTreeSet<ReplayKey<'a>>,
+    confirmed_unprotected: BTreeSet<ReplayKey<'a>>,
+}
+
 // Mirror public.rule_personal_replay's count relationships and sample caps.
-fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
+fn complete<'a>(
+    input: &RuleReplayInput,
+    result: &'a RuleReplayResult,
+    as_of: SystemTime,
+    population: &mut ReplayPopulation<'a>,
+) -> bool {
     use setjoin_edge_contract::generated::{RuleConditionNode, RuleConditionOperator};
 
     if !(0..=1000).contains(&result.total_scanned)
@@ -355,7 +497,7 @@ fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
     }
     if let Some(group) = &result.suggested_exception {
         if result.hurt_count == 0
-            || group.operator != Some(RuleConditionOperator::NOT)
+            || group.operator != Some(RuleConditionOperator::Not)
             || !matches!(group.conditions.as_slice(), [RuleConditionNode::RuleConditionLeaf(leaf)]
                 if leaf.field == "protected" && leaf.op == "is_true" && leaf.value.is_none())
         {
@@ -372,7 +514,10 @@ fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
         id > 0
             && at.len() == 27
             && at.ends_with('Z')
-            && setjoin_contracts::rfc3339::parse_strict(at).is_some()
+            && parse_utc_micros_time(at).is_some_and(|time| {
+                let window = Duration::from_secs(u64::from(REPLAY_DAYS) * 86_400);
+                recent(as_of, time, window)
+            })
             && subject.len() <= 3992 // At most 998 four-byte UTF-8 characters.
             && subject.chars().count() <= 998
             && !subject.contains(['\r', '\n', '\0'])
@@ -417,13 +562,38 @@ fn complete(input: &RuleReplayInput, result: &RuleReplayResult) -> bool {
         {
             return false;
         }
-        match samples.get(&key) {
-            Some(header) if *header != (&row.from_addr, &row.subject) => return false,
-            None if result.match_count <= 25 => return false,
-            _ => {}
+        let header = (&row.from_addr, &row.subject);
+        if samples
+            .insert(key, header)
+            .is_some_and(|prior| prior != header)
+        {
+            return false;
         }
     }
-    true
+    if !usize::try_from(result.match_count).is_ok_and(|count| samples.len() <= count) {
+        return false;
+    }
+    // Absence from a truncated HURT sample proves nothing about protection.
+    let all_collisions = usize::try_from(result.hurt_count).ok() == Some(collisions.len());
+    for (key, header) in samples {
+        if population
+            .headers
+            .insert(key, header)
+            .is_some_and(|prior| prior != header)
+        {
+            return false;
+        }
+        if collisions.contains(&key) {
+            population.protected.insert(key);
+        } else if all_collisions {
+            population.confirmed_unprotected.insert(key);
+        }
+    }
+    population
+        .protected
+        .is_disjoint(&population.confirmed_unprotected)
+        && usize::try_from(result.total_scanned)
+            .is_ok_and(|count| population.headers.len() <= count)
 }
 
 /// Include all recent deliveries, even ordinary mail from a bulk sender.
@@ -459,6 +629,7 @@ pub fn low_engagement<'a>(
     }
     let mut seen = BTreeMap::new();
     let mut groups = BTreeMap::<_, Group>::new();
+    let mut engaged = BTreeSet::new();
     for row in deliveries {
         let message = row.message;
         if !message.valid(mailbox)
@@ -472,13 +643,12 @@ pub fn low_engagement<'a>(
         if !recent(as_of, message.received_at, NOISE_WINDOW) {
             continue;
         }
-        let exclude = row.opened
-            || row.read
-            || row.replied
-            || row.safe_sender
-            || row.contact
-            || row.vip
-            || message.dismissed(dismissals);
+        let protected =
+            row.opened || row.read || row.replied || row.safe_sender || row.contact || row.vip;
+        if protected {
+            engaged.insert(message.from_addr);
+        }
+        let exclude = protected || message.dismissed(dismissals);
         for subject in message.subjects() {
             let eligible = match subject {
                 Subject::ListId(_) => true,
@@ -490,6 +660,15 @@ pub fn low_engagement<'a>(
             if eligible && !group.excluded && group.matches.len() < NOISE_THRESHOLD {
                 group.matches.insert(message.key());
             }
+        }
+    }
+    for row in deliveries {
+        let message = row.message;
+        let Some(id) = message.list_id else {
+            continue;
+        };
+        if engaged.contains(message.from_addr) && recent(as_of, message.received_at, NOISE_WINDOW) {
+            groups.remove(&Subject::ListId(id));
         }
     }
     groups

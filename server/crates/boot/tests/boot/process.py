@@ -108,6 +108,8 @@ class Storage(http.server.BaseHTTPRequestHandler):
                 + "</LocationConstraint>"
             ).encode()
         elif operation == "uploads":
+            if opts.get("missing_after_listing"):
+                self.server.exists = False
             uploads = ""
             for key, initiated in opts.get("uploads", []):
                 if not key.startswith(query.get("prefix", [""])[0]):
@@ -695,8 +697,8 @@ class Boot:
             assert db == {"minio": "error" if name.startswith("minio-") else "ok"}
         elif name == "recovery-no-admin":
             assert db == {
-                "status": "pending",
-                "error": "reset by startup_recovery after crash",
+                "status": "uncertain",
+                "error": "SMTP delivery uncertain without a matching claim. Manual reconciliation required.",
             }
         elif name == "generated-file-key-reload":
             assert db == {"encrypted": True, "format": "setjoin-config-secret"}

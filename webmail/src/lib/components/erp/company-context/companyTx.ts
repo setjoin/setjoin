@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export type CompanyRole = 'cfo' | 'sales' | 'group_consolidation';
 
 export interface CompanyMembership {
@@ -29,7 +31,7 @@ export function companyTxScopeKey(tx: CompanyTx): string {
 		tx.activeCompanyId,
 		tx.targetCompanyId,
 		tx.readOnly,
-		[...new Set(tx.roles)].sort(),
+		[...new SvelteSet(tx.roles)].sort(),
 	]);
 }
 
@@ -43,14 +45,24 @@ type Decision =
 	| { tx: CompanyTx; denial: null }
 	| { tx: null; denial: 'disabled' | 'unavailable' | 'groupRequired' | 'readOnly' };
 
+const hiddenCharacters = /[\u2800\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
+
 function validId(id: unknown): id is string {
-	return typeof id === 'string' && id.length > 0 && id.trim() === id;
+	return typeof id === 'string' && id.length > 0 && id.trim() === id &&
+		id.search(hiddenCharacters) === -1;
+}
+
+export function companyNameKey(name: string): string {
+	return name.replace(hiddenCharacters, '').trim().replace(/\s+/g, ' ').normalize();
 }
 
 function validRoles(roles: unknown): roles is readonly CompanyRole[] {
 	if (!Array.isArray(roles) || !roles.length) return false;
+	const seen = new SvelteSet<CompanyRole>();
 	for (const role of roles) {
 		if (role !== 'cfo' && role !== 'sales' && role !== 'group_consolidation') return false;
+		if (seen.has(role)) return false;
+		seen.add(role);
 	}
 	return true;
 }
@@ -59,14 +71,14 @@ function validRoles(roles: unknown): roles is readonly CompanyRole[] {
 export function companyMatrix({ enabled, userId, memberships }: CompanyContext): CompanyMembership[] {
 	if (enabled !== true || !validId(userId) || !Array.isArray(memberships)) return [];
 
-	const rows = new Map<string, CompanyMembership | null>();
+	const rows = new SvelteMap<string, CompanyMembership | null>();
 	for (const row of memberships) {
-		if (row?.userId !== userId || !validId(row.companyId)) continue;
+		if (row?.userId !== userId || !validId(row.companyId) || /\s/.test(row.companyId)) continue;
 		const usable =
 			!rows.has(row.companyId) &&
 			row.status === 'active' &&
 			typeof row.companyName === 'string' &&
-			row.companyName.trim().length > 0 &&
+			companyNameKey(row.companyName).length > 0 &&
 			validRoles(row.roles);
 		rows.set(row.companyId, usable ? row : null);
 	}

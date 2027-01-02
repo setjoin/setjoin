@@ -130,7 +130,7 @@ pub const LIST_CHANNELS: SqlContract = SqlContract {
                    SELECT jsonb_agg(jsonb_build_object('userId', u.id, \
                                                        'displayName', u.display_name, \
                                                        'email', u.email) \
-                                    ORDER BY u.display_name) \
+                                    ORDER BY u.display_name, u.id) \
                      FROM (SELECT m2.user_id FROM chat_channel_members m2 \
                             WHERE m2.channel_id = c.id ORDER BY m2.user_id LIMIT 8) lim \
                      JOIN users u ON u.id = lim.user_id\
@@ -1030,3 +1030,13 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     UNFURL_BLOB,
     CHANNEL_CHANGES,
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn channel_participants_break_display_name_ties_by_user_id() {
+        // The inner LIMIT chooses the participants. Only the aggregate orders the array.
+        let sql = super::LIST_CHANNELS.sql;
+        assert!(sql.contains("ORDER BY u.display_name, u.id)"));
+    }
+}

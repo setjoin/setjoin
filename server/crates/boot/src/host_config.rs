@@ -3,6 +3,32 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+const OPTIONAL_JWT_SECRETS: [(&str, &str); 3] = [
+    ("JWT_MAIL_ATTACHMENT_SECRET", "jwt.mail_attachment_secret"),
+    (
+        "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
+        "jwt.mail_attachment_previous_secret",
+    ),
+    (
+        "JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET",
+        "jwt.link_protect_token_previous_secret",
+    ),
+];
+
+pub(super) const IDENTITY_SECRET_ENV_KEYS: [&str; 3] = [
+    "IDENTITY_CONFIG_SECRET_KEY",
+    "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+    "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
+];
+
+const BOOT_FILE_ENV_KEYS: [&str; 5] = [
+    "CONFIG_PATH",
+    "GEOIP_DB_PATH",
+    "GEOIP_DB_SHA256",
+    "TLS_CERT",
+    "TLS_KEY",
+];
+
 const SCOPED_SECRET_ENV_KEYS: [&str; 6] = [
     "MAIL_ATTACHMENT_TOKEN_SECRET",
     "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
@@ -123,17 +149,53 @@ impl HostConfig {
                 file_keys.insert("internal.domains".into());
             }
         }
+        let worm_mode = values
+            .get("worm.mode")
+            .and_then(Value::as_str)
+            .ok_or("WORM_MODE must be a string")?;
+        let worm_mode_non_empty = !worm_mode.is_empty();
+        if worm_mode_non_empty
+            && matches!(
+                values.get("worm.retention_days"),
+                Some(Value::Object(_) | Value::Array(_) | Value::Null)
+            )
+        {
+            return Err("WORM_RETENTION_DAYS must be a scalar".into());
+        }
         if !env_has("WORM_LEGAL_HOLD_ENABLED") {
-            let worm_mode_non_empty = values
-                .get("worm.mode")
-                .and_then(Value::as_str)
-                .is_some_and(|v| !v.is_empty());
             values.insert(
                 "worm.legal_hold_enabled".into(),
                 Value::Bool(worm_mode_non_empty),
             );
             if worm_mode_non_empty || file_keys.contains("worm.legal_hold_enabled") {
                 file_keys.insert("worm.legal_hold_enabled".into());
+            }
+        }
+        // Installation folds case and replaces dots with underscores. Reserve
+        // compiled names even when unset so YAML cannot shadow a checked key
+        // (or publish an owner DSN that admission saw as absent).
+        let mut names = BTreeSet::from(["WORM__MODE".to_owned()]);
+        for (key, alias) in [("tls.cert", "TLS_CERT_FILE"), ("tls.key", "TLS_KEY_FILE")] {
+            if file_keys.contains(key) {
+                names.insert(alias.to_owned());
+            }
+        }
+        for (key, value) in &values {
+            if key.contains(['=', '\0']) || value.as_str().is_some_and(|s| s.contains('\0')) {
+                return Err("invalid startup environment name or value".into());
+            }
+            let name = key.replace('.', "_").to_ascii_uppercase();
+            if BOOT_FILE_ENV_KEYS.contains(&name.as_str())
+                && matches!(value, Value::Object(_) | Value::Array(_) | Value::Null)
+            {
+                return Err(format!("{name} must be a scalar"));
+            }
+            if file_keys.contains(key) && SCOPED_SECRET_ENV_KEYS.contains(&name.as_str()) {
+                let secret = value.as_str().ok_or("scoped secret must be a string")?;
+                scoped_secrets.insert(name.clone(), secret.to_owned());
+            }
+            if !names.insert(name) {
+                return Err("ambiguous startup environment setting".into());
             }
         }
         Ok(Self {
@@ -570,6 +632,31 @@ fn transform(name: &str) -> String {
 }
 fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
     if let Value::Object(map) = value {
+        // Keep malformed scalar settings visible to admission after env overrides.
+        let name = prefix.replace('.', "_").to_ascii_uppercase();
+        if [
+            "DB_OWNER_DSN",
+            "WORM_MODE",
+            "WORM_RETENTION_DAYS",
+            "CRYPTO_ALGORITHM_PROFILE",
+            "DB_ENCRYPTION_KEY",
+            "AUDIT_HMAC_KEY",
+            "JWT_LINK_PROTECT_TOKEN_VERSION",
+            "S3_ENDPOINT",
+            "S3_BUCKET",
+            "S3_SECURE",
+            "SANDBOX_FAIL_MODE",
+            "SMIME_ENCRYPT_ALGORITHM",
+        ]
+        .contains(&name.as_str())
+            || OPTIONAL_JWT_SECRETS.iter().any(|(env, _)| *env == name)
+            || IDENTITY_SECRET_ENV_KEYS.contains(&name.as_str())
+            || BOOT_FILE_ENV_KEYS.contains(&name.as_str())
+            || SCOPED_SECRET_ENV_KEYS.contains(&name.as_str())
+        {
+            out.insert(prefix.into(), value.clone());
+            return;
+        }
         for (key, value) in map {
             // A literal dot in YAML cannot shadow a nested setting.
             if key.contains('.') {
@@ -611,13 +698,23 @@ impl HostConfig {
         .map(|_| ())
     }
 
+    fn policy_scalar(&self, key: &str) -> Result<String, String> {
+        match self.values.get(key) {
+            Some(Value::String(_) | Value::Number(_) | Value::Bool(_)) => Ok(self.string(key)),
+            _ => Err(format!(
+                "{} must be a scalar",
+                key.replace('.', "_").to_ascii_uppercase()
+            )),
+        }
+    }
+
     /// Legacy host credential checks. Stage B also requires [Self::validate_runtime_dsns].
     pub fn validate_credentials(&self, auth: bool) -> Result<usize, String> {
         let get = |key| self.string(key);
-        let profile = get("crypto.algorithm_profile");
-        if get("db.dsn").is_empty() {
+        if get("db.dsn").trim().is_empty() {
             return Err("DB_DSN is required".into());
         }
+        let profile = self.policy_scalar("crypto.algorithm_profile")?;
         if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {
             return Err("CRYPTO_ALGORITHM_PROFILE must be standard, smx, or hybrid".into());
         }
@@ -627,7 +724,7 @@ impl HostConfig {
                 "JWT_SECRET must be at least {floor} characters for profile {profile}"
             ));
         }
-        let key = get("db.encryption_key");
+        let key = self.policy_scalar("db.encryption_key")?;
         if !key.is_empty() && key.len() < floor {
             return Err(if profile == "smx" {
                 "DB_ENCRYPTION_KEY must be at least 16 characters for profile smx"
@@ -636,6 +733,7 @@ impl HostConfig {
             }
             .into());
         }
+        self.policy_scalar("audit.hmac_key")?;
         if auth && profile == "smx" && get("sm2.private_key_file").is_empty() {
             return Err("SM2_PRIVATE_KEY_FILE is required for profile smx".into());
         }
@@ -662,14 +760,20 @@ impl HostConfig {
             *slot = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| INVALID)?, 16)
                 .map_err(|_| INVALID)?;
         }
+        let jwt_keys = std::iter::once("jwt.secret")
+            .chain(OPTIONAL_JWT_SECRETS.map(|(_, key)| key))
+            .filter_map(|key| self.values.get(key).and_then(Value::as_str));
+        let token_keys = [
+            "MAIL_ATTACHMENT_TOKEN_SECRET",
+            "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
+            "DRIVE_NATIVE_TOKEN_SECRET",
+        ]
+        .into_iter()
+        .filter_map(|name| self.scoped_secrets.get(name).map(String::as_str));
         if *root == [0; 32]
-            || self
-                .values
-                .get("jwt.secret")
-                .and_then(Value::as_str)
-                .is_some_and(|jwt| {
-                    jwt.eq_ignore_ascii_case(value) || jwt.as_bytes() == root.as_slice()
-                })
+            || jwt_keys
+                .chain(token_keys)
+                .any(|key| key.eq_ignore_ascii_case(value) || key.as_bytes() == root.as_slice())
         {
             return Err(INVALID.into());
         }
@@ -691,20 +795,15 @@ impl HostConfig {
         if get("tls.cert").is_empty() != get("tls.key").is_empty() {
             return Err("TLS_CERT and TLS_KEY must both be set or both empty".into());
         }
+        if subsystems.auth || subsystems.workers {
+            for name in IDENTITY_SECRET_ENV_KEYS {
+                self.policy_scalar(&transform(name))?;
+            }
+        }
         if subsystems.http || subsystems.workers {
             self.approval_link_root()?;
-            for (name, key) in [
-                ("JWT_MAIL_ATTACHMENT_SECRET", "jwt.mail_attachment_secret"),
-                (
-                    "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
-                    "jwt.mail_attachment_previous_secret",
-                ),
-                (
-                    "JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET",
-                    "jwt.link_protect_token_previous_secret",
-                ),
-            ] {
-                let secret = get(key);
+            for (name, key) in OPTIONAL_JWT_SECRETS {
+                let secret = self.policy_scalar(key)?;
                 if !secret.is_empty() && secret.len() < floor {
                     return Err(format!(
                         "{name} must be at least {floor} characters for profile {profile}"
@@ -720,7 +819,7 @@ impl HostConfig {
                     }
                 }
             }
-            let raw = get("jwt.link_protect_token_version");
+            let raw = self.policy_scalar("jwt.link_protect_token_version")?;
             let raw = raw.trim();
             let version = if raw.is_empty() {
                 0
@@ -733,14 +832,17 @@ impl HostConfig {
             if !get("jwt.link_protect_token_previous_secret").is_empty() && version <= 1 {
                 return Err("JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET is set but JWT_LINK_PROTECT_TOKEN_VERSION=1 has no previous generation — bump the version (rotating the gateway secret at the same time) to open the overlap window, or remove the previous secret".into());
             }
+            for key in ["s3.endpoint", "s3.bucket", "s3.secure"] {
+                self.policy_scalar(key)?;
+            }
             if get("s3.access_key").is_empty() || get("s3.secret_key").is_empty() {
                 return Err("MINIO_ACCESS_KEY and MINIO_SECRET_KEY must be set".into());
             }
-            let mode = get("sandbox.fail_mode");
+            let mode = self.policy_scalar("sandbox.fail_mode")?;
             if !matches!(mode.as_str(), "" | "open" | "closed") {
                 return Err(format!("SANDBOX_FAIL_MODE must be \"open\" or \"closed\" (got {}) — an unknown spelling must not fail open",setjoin_contracts::go_quote::quote(mode.as_bytes())));
             }
-            let algorithm = get("smime.encrypt_algorithm");
+            let algorithm = self.policy_scalar("smime.encrypt_algorithm")?;
             if !matches!(algorithm.as_str(), "" | "aes-256-gcm" | "aes-256-cbc") {
                 return Err(format!(
                     "SMIME_ENCRYPT_ALGORITHM must be \"aes-256-gcm\" or \"aes-256-cbc\" (got {})",
@@ -799,6 +901,38 @@ mod tests {
 
         let quoted = HostConfig::parse("s3:\n  secure: \"1.0\"\n", &BTreeMap::new()).unwrap();
         assert!(!quoted.boolean("s3.secure"));
+    }
+
+    #[test]
+    fn scoped_secrets_validate_the_value_exported_at_startup() {
+        let http = crate::Subsystems::parse("http").unwrap();
+        let env = [
+            ("DB_DSN".into(), "user=app host=db.example.org".into()),
+            ("MINIO_ACCESS_KEY".into(), "ak".into()),
+            ("MINIO_SECRET_KEY".into(), "sk".into()),
+        ];
+        for (yaml, name) in [
+            ("approval:\n  link_secret: short", "APPROVAL_LINK_SECRET"),
+            ("device_hmac_key: short", "DEVICE_HMAC_KEY"),
+        ] {
+            let host = HostConfig::parse_ordered(yaml, &env).unwrap();
+            assert!(host.validate_for(http).unwrap_err().contains(name));
+        }
+        let mut overrides = env.to_vec();
+        overrides.push(("APPROVAL_LINK_SECRET".into(), "ab".repeat(32)));
+        let host =
+            HostConfig::parse_ordered("approval:\n  link_secret: short", &overrides).unwrap();
+        assert!(host.validate_for(http).is_ok());
+        assert_eq!(*host.approval_link_root().unwrap().unwrap(), [0xab; 32]);
+    }
+
+    #[test]
+    fn yaml_cannot_shadow_worm_mode_through_the_runtime_alias() {
+        let yaml = "worm:\n  mode: compliance\nworm__mode: ''";
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &[]).err().as_deref(),
+            Some("ambiguous startup environment setting")
+        );
     }
 
     #[test]

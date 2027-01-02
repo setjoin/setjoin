@@ -90,6 +90,48 @@ describe('AddinApprovalCatalogPanel', () => {
 		expect(onDecision).not.toHaveBeenCalled();
 	});
 
+	it('requires explicit admin and decision booleans', async () => {
+		const onDecision = vi.fn(() => 'false' as unknown as boolean);
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins: [pending], isAdmin: 'false' as unknown as boolean, onDecision
+		});
+		expect(screen.getByText('Only administrators can approve or revoke add-ins.')).toBeInTheDocument();
+		expect(screen.queryByText('Approval controls are unavailable.')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ isAdmin: true });
+		await fireEvent.click(button('Approve Brief writer'));
+		await fireEvent.click(button('Confirm approval'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not save');
+		expect(screen.queryByText('Approved Brief writer.')).toBeNull();
+	});
+
+	it('blocks incomplete permission lists and keeps repeated scopes visible for revocation', async () => {
+		const scopes = [...pending.scopes];
+		Reflect.deleteProperty(scopes, 0);
+		render(AddinApprovalCatalogPanel, {
+			addins: [{ ...pending, scopes }, { ...revoked, scopes: [' '] },
+				{ ...approved, scopes: ['document.write', 'document.write'] }],
+			isAdmin: true, onDecision: () => true
+		});
+		expect(row(pending.name).queryByRole('button')).toBeNull();
+		expect(row(revoked.name).queryByRole('button')).toBeNull();
+		await fireEvent.click(button('Revoke Ledger sync'));
+		expect(within(screen.getByRole('dialog')).getAllByText('document.write')).toHaveLength(2);
+	});
+
+	it('blocks approval when a host is missing and keeps revocation available during search', async () => {
+		const hosts = [...pending.hosts];
+		Reflect.deleteProperty(hosts, 1);
+		hosts.length = 3;
+		render(AddinApprovalCatalogPanel, {
+			addins: [{ ...pending, hosts }, { ...approved, hosts }], isAdmin: true, onDecision: () => true
+		});
+		expect(row(pending.name).queryByRole('button')).toBeNull();
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'unsupported' } });
+		expect(row(pending.name).getAllByText('Unsupported')).toHaveLength(2);
+		expect(button('Revoke Ledger sync')).toBeEnabled();
+	});
+
 	it('blocks unsupported approvals and policy blocks while allowing withdrawal of existing access', () => {
 		const oldGrant: AddinCatalogEntry = { ...approved, hosts: ['unsupported'] };
 		render(AddinApprovalCatalogPanel, {
@@ -99,6 +141,17 @@ describe('AddinApprovalCatalogPanel', () => {
 		expect(row(unsupported.name).queryByRole('button')).toBeNull();
 		expect(button('Revoke Ledger sync')).toBeEnabled();
 		expect(button('Approve Mail sorter')).toBeEnabled();
+	});
+
+	it.each(['other', 'constructor'])('treats an unknown host %s as unsupported even alongside Word', async host => {
+		const hosts: AddinCatalogEntry['hosts'] = ['word', host as AddinCatalogEntry['hosts'][number]];
+		render(AddinApprovalCatalogPanel, {
+			addins: [{ ...pending, hosts }, { ...approved, hosts }], isAdmin: true, onDecision: () => true
+		});
+		await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'unsupported' } });
+		expect(row(pending.name).getByText('Unsupported')).toBeInTheDocument();
+		expect(row(pending.name).queryByRole('button')).toBeNull();
+		expect(button('Revoke Ledger sync')).toBeEnabled();
 	});
 
 	it('traps keyboard focus and cancels without submitting on Escape or Cancel', async () => {
@@ -172,6 +225,48 @@ describe('AddinApprovalCatalogPanel', () => {
 		expect(await screen.findByText('Revoked access for Ledger sync.')).toBeInTheDocument();
 		expect(button('Approve Brief writer')).toBeEnabled();
 		expect(onDecision).toHaveBeenCalledExactlyOnceWith(approved, 'revoke');
+	});
+
+	it('discards late approval feedback when scopes change under the same ID and version', async () => {
+		const result = Promise.withResolvers<boolean>();
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins, isAdmin: true, onDecision: () => result.promise
+		});
+		await fireEvent.click(button('Approve Brief writer'));
+		await fireEvent.click(button('Confirm approval'));
+		await rerender({ addins: [{ ...pending, scopes: ['document.write'] }] });
+		expect(button('Approve Brief writer')).toBeDisabled();
+		await act(() => result.resolve(true));
+		expect(screen.queryByText('Approved Brief writer.')).toBeNull();
+		expect(button('Approve Brief writer')).toBeEnabled();
+	});
+
+	it.each(['blocked', 'revoked'] as const)('discards a late approval when the catalog changes to %s', async status => {
+		const result = Promise.withResolvers<boolean>();
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins, isAdmin: true, onDecision: () => result.promise
+		});
+		await fireEvent.click(button('Approve Brief writer'));
+		await fireEvent.click(button('Confirm approval'));
+		await rerender({ addins: [{ ...pending, status }] });
+		expect(screen.queryByText('Saving decision for Brief writer…')).toBeNull();
+		await act(() => result.resolve(true));
+		expect(screen.queryByText('Approved Brief writer.')).toBeNull();
+	});
+
+	it('drops approval feedback when a published grant is withdrawn before completion', async () => {
+		const result = Promise.withResolvers<boolean>();
+		const { rerender } = render(AddinApprovalCatalogPanel, {
+			addins: [revoked], isAdmin: true, onDecision: () => result.promise
+		});
+		await fireEvent.click(button('Approve Mail sorter'));
+		await fireEvent.click(button('Confirm approval'));
+		await rerender({ addins: [{ ...revoked, status: 'approved' }] });
+		expect(screen.getByText('Saving decision for Mail sorter…')).toBeInTheDocument();
+		await rerender({ addins: [revoked] });
+		await act(() => result.resolve(true));
+		expect(screen.queryByText('Approved Mail sorter.')).toBeNull();
+		expect(button('Approve Mail sorter')).toBeEnabled();
 	});
 
 	it('discards an in-flight result when the reviewed catalog is removed', async () => {

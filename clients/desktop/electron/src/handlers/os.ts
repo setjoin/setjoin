@@ -10,24 +10,23 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { HandlerMap } from './db';
 
-/**
- * Schemes the desktop shell will hand to the OS opener. Restricting to these
- * stops a caller (e.g. app code following an email-derived link) from making the
- * OS open a local `file://` path or launch a handler for an arbitrary scheme
- * (`smb:`, `ms-excel:`, `javascript:`, …).
- */
-const ALLOWED_EXTERNAL_SCHEMES = ['https', 'http', 'mailto'];
-
-/**
- * True when `url`'s scheme is one the shell will open externally. Scheme compare
- * is case-insensitive (RFC 3986); a URL with no scheme is rejected. Ported
- * verbatim from `bridge.rs::external_url_allowed`.
- */
-export function externalUrlAllowed(url: string): boolean {
-	const idx = url.indexOf(':');
-	if (idx <= 0) return false; // no scheme (or leading ':')
-	const scheme = url.slice(0, idx).toLowerCase();
-	return ALLOWED_EXTERNAL_SCHEMES.includes(scheme);
+/** Check the literal form too. URL repairs missing slashes and discards some
+ * controls, while the OS opener receives the original string. */
+export function externalUrlAllowed(url: unknown): url is string {
+	if (typeof url !== 'string' || /[\s\p{Cc}\\"]/u.test(url)) return false;
+	try {
+		const parsed = new URL(url);
+		if (/[\p{Cc}\\]/u.test(decodeURIComponent(url))) return false;
+		if (parsed.protocol === 'mailto:') {
+			// share() composes a message without a recipient.
+			return !/^mailto:\//i.test(url) && !parsed.host && !parsed.hash &&
+				(!!parsed.pathname || parsed.searchParams.has('subject') || parsed.searchParams.has('body'));
+		}
+		return /^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(url) &&
+			!!parsed.hostname && !parsed.username && !parsed.password;
+	} catch {
+		return false;
+	}
 }
 
 // ponytail: Node has no stdlib mime lookup; a tiny extension map covers the
@@ -72,8 +71,12 @@ export interface OsDeps {
 export function makeOsHandlers(deps: OsDeps): HandlerMap {
 	return {
 		network_cost: () => readNetworkCost(),
-		notify: (title: unknown, body: unknown) =>
-			deps.showNotification(String(title), body == null ? '' : String(body)),
+		notify: (title: unknown, body: unknown) => {
+			if (typeof title !== 'string' || !title || (body !== undefined && typeof body !== 'string')) {
+				throw new Error('notify: invalid arguments');
+			}
+			deps.showNotification(title, body ?? '');
+		},
 
 		pick_file: async (): Promise<PickedFile | null> => {
 			const filePath = await deps.pickFilePath();
@@ -84,11 +87,10 @@ export function makeOsHandlers(deps: OsDeps): HandlerMap {
 		},
 
 		open_external: async (url: unknown) => {
-			const u = String(url);
-			if (!externalUrlAllowed(u)) {
-				throw new Error('open_external: URL scheme not allowed (only http/https/mailto)');
+			if (!externalUrlAllowed(url)) {
+				throw new Error('open_external: URL not allowed');
 			}
-			await deps.openExternalUrl(u);
+			await deps.openExternalUrl(url);
 		},
 	} as HandlerMap;
 }

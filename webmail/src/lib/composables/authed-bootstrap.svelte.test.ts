@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, waitFor } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
-import { jmapSession, sessionResolved } from '$lib/stores/session';
+import * as sessionStore from '$lib/stores/session';
 import { httpRequest } from '$lib/http';
 import BootstrapHarness from './authed-bootstrap.harness.svelte';
 
 // loadSessionStore probes /.well-known/jmap through the $lib/http seam.
 vi.mock('$lib/http', () => ({ httpRequest: vi.fn() }));
 
+const { jmapSession, sessionResolved } = sessionStore;
 const STALE_SESSION = { stale: true, capabilities: {} } as never;
 const FRESH_SESSION = { fresh: true, capabilities: {} };
 
@@ -78,6 +79,32 @@ describe('authedBootstrap gating', () => {
 		render(BootstrapHarness, { props: { loader } });
 		await waitFor(() => expect(loader).toHaveBeenCalledTimes(1));
 		expect(get(jmapSession)).toEqual(FRESH_SESSION);
+	});
+
+	it.each([
+		{ change: 'cleared', next: null },
+		{ change: 'replaced', next: STALE_SESSION },
+	])('skips the loader if the proven session is $change before dispatch', async ({ next }) => {
+		probeResolves();
+		const loader = vi.fn();
+		const onUnproven = vi.fn();
+		const load = sessionStore.loadSessionStore;
+		const probe = vi.spyOn(sessionStore, 'loadSessionStore').mockImplementationOnce(async () => {
+			const result = await load();
+			expect(get(jmapSession)).toEqual(FRESH_SESSION);
+			// Queue the change after the probe reads the fresh document but
+			// before the awaiting bootstrap dispatches its loader.
+			queueMicrotask(() => queueMicrotask(() => jmapSession.set(next)));
+			return result;
+		});
+		try {
+			render(BootstrapHarness, { props: { loader, options: { onUnproven } } });
+			await waitFor(() => expect(onUnproven).toHaveBeenCalledTimes(1));
+			expect(get(jmapSession)).toBe(next);
+			expect(loader).not.toHaveBeenCalled();
+		} finally {
+			probe.mockRestore();
+		}
 	});
 
 	it('invokes onUnproven exactly once when the probe proves nothing (anonymous)', async () => {

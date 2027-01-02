@@ -8,7 +8,7 @@
 	import { getNodesMeta, listDriveQuickView } from '$lib/drive/api';
 	import { formatDateTime, locale } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authIdentity, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { copy } from './copy';
 	import {
@@ -18,23 +18,26 @@
 
 	const text = $derived(copy[$locale]);
 	const feed = getContext<Readable<SharedSnapshot | null> | undefined>(driveSharing);
-	const scope = $derived($sessionResolved && $user && $user.accountType !== 'guest'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? {
-			accountId: authIdentity($user), authGeneration: $authGeneration,
-			discoveryRevision: $discoveryRevision, login: mailLoginSignal()
-		} : null);
+	const accountId = $derived($user?.accountType === 'member' ? authIdentity($user) : null);
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const allowed = $derived(!checking && $authenticated && !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
+	const scope = $derived(allowed && accountId ? {
+		accountId, authGeneration: $authGeneration,
+		discoveryRevision: $discoveryRevision, login: mailLoginSignal()
+	} : null);
 	let ended = $state(false);
 	let filter = $state<Filter>('shared');
 	let refresh = $state(0);
-	let snapshot = $state.raw<SharedSnapshot | null>(null);
+	let snapshot = $state.raw<{ source: SharedSnapshot } | null>(null);
 	let loading = $state(false);
 	let failed = $state(false);
 	let now = $state(0);
 	let review = $state.raw<Row | null>(null);
 	let confirmed = $state(false);
 	let publication: AbortController | undefined;
+	let attemptScope: typeof scope = null;
 	const attempts = new SvelteMap<string, 'sending' | 'sent' | 'unknown'>();
-	const rows = $derived(scope && snapshot ? projectRows(scope, snapshot, filter, now) : []);
+	const rows = $derived(scope && snapshot ? projectRows(scope, snapshot.source, filter, now) : []);
 
 	function closeReview() {
 		review = null;
@@ -46,16 +49,22 @@
 		publication = value?.resend ? new AbortController() : undefined;
 		closeReview();
 		now = Date.now();
-		snapshot = value;
+		snapshot = value && { source: value };
 	}
 
 	$effect.pre(() => {
 		const session = scope;
 		filter = 'shared';
 		ended = false;
-		attempts.clear();
+		if (attemptScope && ((accountId !== null && accountId !== attemptScope.accountId)
+			|| $authGeneration !== attemptScope.authGeneration
+			|| attemptScope.login.aborted || (session && session.login !== attemptScope.login))) {
+			attempts.clear();
+			attemptScope = null;
+		}
 		replace(null);
 		if (!session) return;
+		attemptScope = session;
 		const signal = getAbortSignal();
 		const { login } = session;
 		function end() {
@@ -127,7 +136,7 @@
 
 	async function resend() {
 		const session = scope;
-		const source = snapshot;
+		const source = snapshot?.source;
 		if (!review || !session || session.login.aborted || !source?.resend || !publication) return;
 		const ref = confirmedResend(session, source, filter, review, confirmed, Date.now());
 		closeReview();
@@ -142,7 +151,8 @@
 		const interrupted = () => attempts.set(key, 'unknown');
 		signal.addEventListener('abort', interrupted, { once: true });
 		try {
-			const receipt = await source.resend(ref, signal);
+			// Keep the reviewed identity independent of the host's request object.
+			const receipt = await source.resend({ ...ref }, signal);
 			if (!signal.aborted) attempts.set(key, matchesReceipt(ref, receipt) ? 'sent' : 'unknown');
 		} catch {
 			if (!signal.aborted) attempts.set(key, 'unknown');
@@ -175,7 +185,7 @@
 
 <div class="shared">
 	<h1>{text.title}</h1>
-	{#if !$sessionResolved}
+	{#if checking}
 		<ListSkeleton label={text.loading} />
 	{:else if !scope || ended}
 		<p role="alert">{text.denied}</p>
@@ -215,7 +225,7 @@
 									<p role="status">{text[attempt]}</p>
 								{:else}
 									{@render audience(link)}
-									{#if snapshot?.resend}
+									{#if snapshot?.source.resend}
 										<Button variant="secondary" aria-haspopup="dialog" aria-label={text.review + ' · ' + row.name}
 											onclick={() => startReview(row)}>{text.review}</Button>
 									{:else}

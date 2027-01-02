@@ -7,7 +7,9 @@
 // (poll or reload to see it settle — no push in v1, matching the calendar
 // push channel's per-event granularity, not a subscription-row concern).
 
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch, httpRequest } from '$lib/http';
+import * as auth from '$lib/stores/auth';
 
 export interface CalendarSubscription {
 	id: number;
@@ -23,7 +25,14 @@ export interface CalendarSubscription {
 class CalendarSubscriptionsStore {
 	subscriptions = $state<CalendarSubscription[]>([]);
 	loaded = $state(false);
-	#loading: Promise<void> | null = null;
+	#session = new AbortController();
+	#loading: { request: Promise<void>; removed: SvelteSet<number> } | null = null;
+	#removing = new SvelteMap<number, Promise<unknown>>();
+	#confirmed: CalendarSubscription[] = [];
+
+	#publish(): void {
+		this.subscriptions = this.#confirmed.filter((row) => !this.#removing.has(row.id));
+	}
 
 	/** The subscription for a given calendarId, if that calendar is a webcal
 	 *  subscription (used to render the Globe icon / "Updated Xh ago" / failure
@@ -33,35 +42,41 @@ class CalendarSubscriptionsStore {
 	}
 
 	async load(): Promise<void> {
-		if (this.#loading) return this.#loading;
-		this.#loading = (async () => {
-			try {
-				const data = await typedFetch<{ subscriptions: CalendarSubscription[] | null }>(
-					'/api/calendar/subscriptions',
-					{ loginRedirect: null }
-				);
-				this.subscriptions = data.subscriptions ?? [];
-				this.loaded = true;
-			} finally {
-				this.#loading = null;
-			}
-		})();
-		return this.#loading;
+		if (this.#loading) return this.#loading.request;
+		// A DELETE can commit while this older server snapshot is in flight.
+		const removed = new SvelteSet<number>();
+		const request: Promise<void> = typedFetch<{ subscriptions: CalendarSubscription[] | null }>(
+			'/api/calendar/subscriptions',
+			{ loginRedirect: null, signal: this.#session.signal }
+		).then((data) => {
+			if (this.#loading?.request !== request) return;
+			this.#confirmed = (data.subscriptions ?? []).filter((row) => !removed.has(row.id));
+			this.#publish();
+			this.loaded = true;
+		}).finally(() => {
+			if (this.#loading?.request === request) this.#loading = null;
+		});
+		this.#loading = { request, removed };
+		return request;
 	}
 
 	/** Subscribe to an external webcal/ICS URL. Throws with a message safe to
 	 *  show verbatim (the gateway's SSRF-rejection copy is already generic). */
 	async subscribe(url: string, name?: string): Promise<CalendarSubscription> {
+		const { signal } = this.#session;
 		const created = await typedFetch<{ id: number; calendarId: string; url: string; status: string }>(
 			'/api/calendar/subscriptions',
 			{
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ url, name }),
-				loginRedirect: null
+				loginRedirect: null, signal
 			}
 		);
+		signal.throwIfAborted();
+		this.#loading = null; // A pre-POST snapshot cannot confirm this subscription.
 		await this.load();
+		signal.throwIfAborted();
 		return (
 			this.forCalendar(created.calendarId) ?? {
 				id: created.id,
@@ -77,17 +92,34 @@ class CalendarSubscriptionsStore {
 	}
 
 	async unsubscribe(id: number): Promise<void> {
-		const prev = this.subscriptions;
-		this.subscriptions = this.subscriptions.filter((s) => s.id !== id);
+		const { signal } = this.#session;
+		const pending = this.#removing.get(id);
+		if (pending) {
+			await pending;
+			signal.throwIfAborted();
+			return;
+		}
+		const request = httpRequest(`/api/calendar/subscriptions/${id}`, { method: 'DELETE', loginRedirect: null, signal });
+		this.#removing.set(id, request);
+		this.#publish();
 		try {
-			await httpRequest(`/api/calendar/subscriptions/${id}`, { method: 'DELETE', loginRedirect: null });
-		} catch (e) {
-			this.subscriptions = prev;
-			throw e;
+			await request;
+			signal.throwIfAborted();
+			this.#loading?.removed.add(id);
+			this.#confirmed = this.#confirmed.filter((row) => row.id !== id);
+		} finally {
+			if (!signal.aborted) {
+				this.#removing.delete(id);
+				this.#publish();
+			}
 		}
 	}
 
 	reset(): void {
+		this.#session.abort();
+		this.#session = new AbortController();
+		this.#removing.clear();
+		this.#confirmed = [];
 		this.subscriptions = [];
 		this.loaded = false;
 		this.#loading = null;
@@ -97,11 +129,15 @@ class CalendarSubscriptionsStore {
 /** Process-wide singleton — one list per session, shared by CalendarApp. */
 export const calendarSubscriptions = new CalendarSubscriptionsStore();
 
+if ('registerAuthSessionTeardown' in auth) {
+	auth.registerAuthSessionTeardown(() => calendarSubscriptions.reset());
+}
+
 /** "Updated Xh ago" / "Updated just now" copy for a subscription's last_fetch_at.
  *  Pure function so vitest can cover every bucket without mounting the component. */
 export function formatSyncedAgo(lastFetchAt: string | null): string {
 	if (!lastFetchAt) return 'Not synced yet';
-	const ms = Date.now() - new Date(lastFetchAt).getTime();
+	const ms = Date.now() - new SvelteDate(lastFetchAt).getTime();
 	if (ms < 0) return 'Updated just now';
 	const mins = Math.floor(ms / 60000);
 	if (mins < 1) return 'Updated just now';

@@ -20,6 +20,7 @@
 	// for MessageRow — fetched once per channel by ChatApp and passed straight
 	// through (single fetch, not duplicated per row).
 	import { tick } from 'svelte';
+	import { SvelteDate } from 'svelte/reactivity';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import type { RosterMember } from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
@@ -33,14 +34,15 @@
 	// "Yesterday at 11pm" and "Today at 1am" correctly fall on either side of a
 	// divider even though they're <24h apart.
 	function startOfLocalDay(d: Date): number {
-		return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+		return new SvelteDate(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 	}
 	function isNewDay(prev: { createdAt: string } | undefined, cur: { createdAt: string }): boolean {
+		if (!Number.isFinite(Date.parse(cur.createdAt))) return false;
 		if (!prev) return true;
-		return startOfLocalDay(new Date(prev.createdAt)) !== startOfLocalDay(new Date(cur.createdAt));
+		return startOfLocalDay(new SvelteDate(prev.createdAt)) !== startOfLocalDay(new SvelteDate(cur.createdAt));
 	}
 	function dayLabel(iso: string): string {
-		const diffDays = Math.round((startOfLocalDay(new Date()) - startOfLocalDay(new Date(iso))) / 86_400_000);
+		const diffDays = Math.round((startOfLocalDay(new SvelteDate(Date.now())) - startOfLocalDay(new SvelteDate(iso))) / 86_400_000);
 		if (diffDays === 0) return t('chat.messageList.dateToday');
 		if (diffDays === 1) return t('chat.messageList.dateYesterday');
 		return formatDate(iso, 'medium');
@@ -50,20 +52,18 @@
 		channelId,
 		roster = [],
 		selfUserId = null,
+		canModerate = false,
 		presenceByUserId = {},
 		onOpenThread,
 	}: {
 		channelId: number;
 		roster?: RosterMember[];
 		selfUserId?: number | null;
+		canModerate?: boolean;
 		presenceByUserId?: Record<number, LocalPresence | null>;
 		onOpenThread?: (messageId: number) => void;
 	} = $props();
 
-	let canModerate = $derived.by(() => {
-		const role = roster.find((m) => m.userId === selfUserId)?.role;
-		return role === 'owner' || role === 'admin';
-	});
 	// Pillar C2 Task 7 — threaded to MessageRow so its edit/delete
 	// confirmations can carry the ratified Q1 divergence warning ONLY inside
 	// a federated room (a plain channel/DM keeps its existing, warning-free
@@ -83,19 +83,19 @@
 	let containerEl = $state<HTMLDivElement | undefined>();
 
 	// ── top-level messages, ascending ─────────────────────────────────────
-	let messages = $derived((chatStore.messagesByChannel[channelId] ?? []).filter((m) => m.parentMessageId == null));
+	let messages = $derived((chatStore.messagesByChannel[channelId] ?? []).filter((m) => m.channelId === channelId && m.parentMessageId == null));
 
 	// ── "New" divider — frozen at the lastReadSeq this session started with ──
 	let frozenLastReadSeq = $state(0);
 	let dividerMessageId = $derived.by(() => {
-		const idx = messages.findIndex((m) => m.seq > frozenLastReadSeq);
+		const idx = messages.findIndex((m) => m.status === 'sent' && m.deletedAt == null && m.seq > frozenLastReadSeq);
 		return idx === -1 ? null : messages[idx].messageId;
 	});
 
 	// ── per-channel session state, reset whenever channelId changes ─────────
 	let exhausted = $state(false);
 	let loadingOlder = $state(false);
-	let focusedIndex = $state(-1);
+	let focusedMessageId = $state<number | null>(null);
 	let prevLength = $state(0);
 	let prevLastMessageId = $state<number | null>(null);
 	let skipAnnounce = $state(true);
@@ -110,16 +110,18 @@
 	// mark-read) can no longer re-invalidate this effect and drag the
 	// divider along with it.
 	let frozenForChannelId: number | null = null;
+	let historyRevision = 0;
 
 	$effect(() => {
 		const cid = channelId;
 		if (frozenForChannelId === cid) return;
 		frozenForChannelId = cid;
+		historyRevision++;
 		const conv = chatStore.conversations.find((c) => c.channelId === cid);
 		frozenLastReadSeq = conv?.lastReadSeq ?? 0;
 		exhausted = false;
 		loadingOlder = false;
-		focusedIndex = -1;
+		focusedMessageId = null;
 		prevLength = 0;
 		prevLastMessageId = null;
 		skipAnnounce = true;
@@ -138,11 +140,7 @@
 		const grew = list.length > prevLength;
 		const tailChanged = currentLast !== prevLastMessageId;
 		if (grew && tailChanged) {
-			if (chatStore.atBottom) {
-				void tick().then(() => {
-					if (containerEl) containerEl.scrollTop = containerEl.scrollHeight;
-				});
-			}
+			if (chatStore.atBottom && containerEl) containerEl.scrollTop = containerEl.scrollHeight;
 			markReadIfEligible();
 			if (skipAnnounce) skipAnnounce = false;
 			else announcement = t('chat.messageList.newMessage');
@@ -164,31 +162,44 @@
 		void maybeLoadOlder();
 	}
 
+	// Capture the viewport just before the prepend renders, after any scrolling
+	// or live arrivals during the history request.
+	let historyDistance = 0;
+	$effect.pre(() => {
+		if (!loadingOlder || !containerEl) return;
+		messages;
+		historyDistance = containerEl.scrollHeight - containerEl.scrollTop;
+	});
+
 	async function maybeLoadOlder(): Promise<void> {
 		if (loadingOlder || exhausted || !containerEl) return;
 		if (containerEl.scrollTop > NEAR_TOP_PX) return;
-		const oldest = messages[0];
+		const oldest = messages.find((m) => m.status === 'sent');
 		if (!oldest) return;
+		const revision = historyRevision;
 		loadingOlder = true;
-		const prevScrollHeight = containerEl.scrollHeight;
-		const prevScrollTop = containerEl.scrollTop;
 		try {
 			const added = await chatStore.loadOlderMessages(channelId, oldest.seq);
+			if (revision !== historyRevision) return;
 			if (added === 0) {
 				exhausted = true;
 				return;
 			}
 			await tick();
-			if (containerEl) containerEl.scrollTop = containerEl.scrollHeight - prevScrollHeight + prevScrollTop;
+			if (revision === historyRevision && containerEl) containerEl.scrollTop = containerEl.scrollHeight - historyDistance;
 		} finally {
-			loadingOlder = false;
+			if (revision === historyRevision) loadingOlder = false;
 		}
 	}
 
 	function jumpToBottom(): void {
+		const revision = historyRevision;
 		chatStore.setAtBottom(true);
 		void tick().then(() => {
-			if (containerEl) containerEl.scrollTop = containerEl.scrollHeight;
+			if (!containerEl || revision !== historyRevision) return;
+			containerEl.scrollTop = containerEl.scrollHeight;
+			// A resized viewport may already fit the list and emit no scroll event.
+			markReadIfEligible();
 		});
 	}
 
@@ -201,13 +212,12 @@
 	});
 
 	function handleKeydown(e: KeyboardEvent): void {
-		if (e.key === 'ArrowDown') {
-			e.preventDefault();
-			focusedIndex = Math.min(focusedIndex + 1, messages.length - 1);
-		} else if (e.key === 'ArrowUp') {
-			e.preventDefault();
-			focusedIndex = Math.max(focusedIndex - 1, 0);
-		}
+		if (e.target !== e.currentTarget) return;
+		if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+		e.preventDefault();
+		const index = messages.findIndex((m) => m.messageId === focusedMessageId);
+		const next = e.key === 'ArrowDown' ? Math.min(index + 1, messages.length - 1) : Math.max(index - 1, 0);
+		focusedMessageId = messages[next]?.messageId ?? null;
 	}
 
 	// ── typing row: this channel only, >2 collapses ──────────────────────────
@@ -254,9 +264,9 @@
 							message={m}
 							{channelId}
 							showHeader={!sameGroup(messages[i - 1], m)}
-							focused={i === focusedIndex}
+							focused={m.messageId === focusedMessageId}
 							authorName={authorName(m.authorId, m.federatedSenderAddr)}
-							isMine={m.authorId === selfUserId}
+							isMine={selfUserId != null && m.authorId === selfUserId}
 							{canModerate}
 							{roster}
 							{isFederatedRoom}

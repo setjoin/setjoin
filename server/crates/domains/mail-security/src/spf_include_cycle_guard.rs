@@ -273,10 +273,10 @@ impl Traversal<'_> {
             }
             _ => return Err(InvalidRecord),
         };
-        if hosts.len() > 10 {
+        if kind == DnsTerm::Mx && hosts.len() > 10 {
             return Err(EvalError::AddressLimit.into());
         }
-        for raw in hosts {
+        for raw in hosts.iter().take(10) {
             let host = hostname(raw)?;
             self.eval.begin_address(&host)?;
             match self.query(

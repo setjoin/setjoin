@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ChannelSettingsSheet from './ChannelSettingsSheet.svelte';
 import type { FederationRoomRoster } from '$lib/chat/api';
 import { jmapSession } from '$lib/stores/session';
@@ -69,6 +70,53 @@ afterEach(() => {
 });
 
 describe('ChannelSettingsSheet', () => {
+	it('keeps a late invitation warning and replacement target out of a new email preview', async () => {
+		jmapSession.set({
+			capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['access'], permissions: ['guests.manage'] } } },
+			effectiveCapabilities: { apps: {}, features: { guest_accounts: true, guest_invite: true } },
+		} as never);
+		const first = Promise.withResolvers<void>();
+		inviteGuest.mockReturnValueOnce(first.promise);
+		render(ChannelSettingsSheet, {
+			open: true, channelId: 5, kind: 'channel', canManage: true, notifLevel: 'all',
+			postPermission: 'all', broadcastPermission: 'admins', onClose: noop, onSaved: noop,
+		});
+		const email = screen.getByLabelText('Add guest by exact email');
+		await fireEvent.input(email, { target: { value: 'first@example.test' } });
+		await fireEvent.click(screen.getByText('Preview access'));
+		await fireEvent.input(await screen.findByLabelText('Display name'), { target: { value: 'First' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Invite guest' }));
+		expect(inviteGuest).toHaveBeenCalledTimes(1);
+		await fireEvent.input(email, { target: { value: 'second@example.test' } });
+		first.reject(new InviteDeliveryUnconfirmedError('8001', 9));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Preview access' })).toBeEnabled());
+		await fireEvent.click(screen.getByText('Preview access'));
+		await waitFor(() => expect(previewGuest).toHaveBeenCalledWith(5, 'second@example.test'));
+		expect(await screen.findByLabelText('Display name')).toHaveValue('');
+		expect(screen.queryByText('8001')).toBeNull();
+		expect(screen.queryByText('Create replacement invitation')).toBeNull();
+	});
+
+	it('does not erase a new email when an earlier member add resolves', async () => {
+		jmapSession.set({ effectiveCapabilities: { apps: {}, features: { guest_accounts: true } } } as never);
+		previewGuest.mockResolvedValue({ kind: 'activeGuest', userId: 9, displayName: 'Pat', historyFromJoin: true });
+		const pending = deferred<void>();
+		addMember.mockReturnValueOnce(pending.promise);
+		render(ChannelSettingsSheet, {
+			open: true, channelId: 5, kind: 'channel', canManage: true, notifLevel: 'all',
+			postPermission: 'all', broadcastPermission: 'admins', onClose: noop, onSaved: noop,
+		});
+		const email = screen.getByLabelText('Add guest by exact email');
+		await fireEvent.input(email, { target: { value: 'pat@example.test' } });
+		await fireEvent.click(screen.getByText('Preview access'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Add to channel' }));
+		expect(addMember).toHaveBeenCalledWith(5, 9);
+		await fireEvent.input(email, { target: { value: 'next@example.test' } });
+		pending.resolve();
+		await tick();
+		expect(email).toHaveValue('next@example.test');
+	});
+
 	it('shows exact-email member add for enabled members and hides it for guest callers', () => {
 		jmapSession.set({ effectiveCapabilities: { apps: {}, features: { assist: false, bundles: false, guest_accounts: true, guest_invite: true } } } as never);
 		const props = { open:true,channelId:5,kind:'channel',canManage:true,notifLevel:'all' as const,
@@ -104,6 +152,25 @@ describe('ChannelSettingsSheet', () => {
 		expect(screen.getByText('This guest will see messages sent after they join.')).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: 'Add to channel' }));
 		await waitFor(() => expect(addMember).toHaveBeenCalledWith(5, 9));
+	});
+
+	it.each([
+		{ userId: 0, historyFromJoin: true },
+		{ userId: Number.MAX_SAFE_INTEGER + 1, historyFromJoin: true },
+		{ userId: 9, historyFromJoin: 'false' },
+		{ userId: 9, historyFromJoin: null },
+	])('rejects a guest preview with an invalid identity or history policy %j', async (fields) => {
+		jmapSession.set({ effectiveCapabilities: { apps: {}, features: { guest_accounts: true } } } as never);
+		previewGuest.mockResolvedValueOnce({ kind: 'activeGuest', displayName: 'Pat', ...fields });
+		render(ChannelSettingsSheet, {
+			open: true, channelId: 5, kind: 'channel', canManage: true, notifLevel: 'all',
+			postPermission: 'all', broadcastPermission: 'admins', onClose: noop, onSaved: noop,
+		});
+		await fireEvent.input(screen.getByLabelText('Add guest by exact email'), { target: { value: 'pat@example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview access' }));
+		expect(await screen.findByRole('alert')).toBeTruthy();
+		expect(screen.queryByText(/This guest will see/)).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Add to channel' })).toBeNull();
 	});
 
 	it('ignores a late preview after the exact email changes, so it cannot drive member-add', async () => {
@@ -216,6 +283,9 @@ describe('ChannelSettingsSheet', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Invite guest' }));
 		await waitFor(() => expect(inviteGuest).toHaveBeenCalledWith({ email: 'pat@example.com', displayName: 'Pat External' }));
 		expect(screen.queryByText('Request guest access')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Invite guest' })).toBeNull();
+		expect(screen.getByLabelText('Add guest by exact email')).toHaveValue('pat@example.com');
+		expect(screen.getByRole('button', { name: 'Preview access' })).toBeEnabled();
 	});
 
 	it('never repeats an uncertain initial create and uses explicit re-invite for replacement', async () => {
@@ -224,6 +294,7 @@ describe('ChannelSettingsSheet', () => {
 			effectiveCapabilities: { apps: {}, features: { assist: false, bundles: false, guest_accounts: true, guest_invite: true } },
 		} as never);
 		inviteGuest.mockRejectedValueOnce(new InviteDeliveryUnconfirmedError('9007199254740993', 9));
+		reinviteGuest.mockRejectedValueOnce(new Error('lost receipt'));
 		render(ChannelSettingsSheet, {
 			open: true, channelId: 5, kind: 'channel', canManage: true, notifLevel: 'all',
 			postPermission: 'all', broadcastPermission: 'admins', onClose: noop, onSaved: noop,
@@ -237,7 +308,16 @@ describe('ChannelSettingsSheet', () => {
 		expect(inviteGuest).toHaveBeenCalledTimes(1);
 		await fireEvent.click(screen.getByRole('button', { name: 'Create replacement invitation' }));
 		await waitFor(() => expect(reinviteGuest).toHaveBeenCalledWith(9));
+		expect(await screen.findByRole('alert')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Create replacement invitation' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview access' }));
+		expect(await screen.findByRole('button', { name: 'Create replacement invitation' })).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Create replacement invitation' }));
+		expect(reinviteGuest).toHaveBeenCalledTimes(2);
 		expect(inviteGuest).toHaveBeenCalledTimes(1);
+		expect(screen.queryByText('Create replacement invitation')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Invite guest' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Preview access' })).toBeEnabled();
 	});
 
 	it('renders roster lifecycle badges only from external and removed server fields', () => {
@@ -409,6 +489,99 @@ describe('ChannelSettingsSheet — Pillar C2 Task 7: bind-to-federation + Q13 ar
 		onSaved: noop,
 	};
 
+	it('retires an unfinished save when switching channels and leaves the new edits intact', async () => {
+		const pending = deferred<void>();
+		setChannelNotif.mockReturnValueOnce(pending.promise);
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const { rerender } = render(ChannelSettingsSheet, { ...baseProps, canManage: true, onSaved, onClose });
+		await fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: 'mentions' } });
+		await fireEvent.change(screen.getByLabelText('Who can post'), { target: { value: 'admins' } });
+		await fireEvent.click(screen.getByText('Save'));
+		expect(setChannelNotif).toHaveBeenCalledWith(5, 'mentions');
+		await rerender({ channelId: 6 });
+		await fireEvent.change(screen.getByLabelText('Who can post'), { target: { value: 'admins' } });
+		pending.resolve();
+		await tick();
+		expect(updateChannel).not.toHaveBeenCalled();
+		expect(onSaved).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+		expect(screen.getByLabelText('Who can post')).toHaveValue('admins');
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+	});
+
+	it.each(['mentions', 'all'])('retries a failed policy save with notifications set to %s', async (level) => {
+		updateChannel.mockRejectedValueOnce(new Error('Policy update failed'));
+		const onClose = vi.fn();
+		render(ChannelSettingsSheet, { ...baseProps, canManage: true, onClose });
+		await fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: 'mentions' } });
+		await fireEvent.change(screen.getByLabelText('Who can post'), { target: { value: 'admins' } });
+		await fireEvent.click(screen.getByText('Save'));
+		await waitFor(() => expect(updateChannel).toHaveBeenCalledTimes(1));
+		expect(setChannelNotif).toHaveBeenCalledExactlyOnceWith(5, 'mentions');
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: level } });
+		await fireEvent.click(screen.getByText('Save'));
+		await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+		expect(updateChannel).toHaveBeenCalledTimes(2);
+		expect(setChannelNotif).toHaveBeenCalledTimes(level === 'all' ? 2 : 1);
+		expect(setChannelNotif).toHaveBeenLastCalledWith(5, level);
+	});
+
+	it('preserves an untouched permission refreshed during a pending save', async () => {
+		const pending = deferred<void>();
+		setChannelNotif.mockReturnValueOnce(pending.promise);
+		const { rerender } = render(ChannelSettingsSheet, { ...baseProps, canManage: true });
+		await fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: 'mentions' } });
+		await fireEvent.change(screen.getByLabelText('Who can post'), { target: { value: 'admins' } });
+		await fireEvent.click(screen.getByText('Save'));
+		await rerender({ broadcastPermission: 'all' });
+		expect(screen.getByLabelText('Who can post')).toBeDisabled();
+		pending.resolve();
+		await waitFor(() => expect(updateChannel).toHaveBeenCalledExactlyOnceWith(5, {
+			postPermission: 'admins', broadcastPermission: 'all',
+		}));
+	});
+
+	it('ignores an empty hub roster from a previous opening of the same sheet', async () => {
+		const old = deferred<FederationRoomRoster>();
+		getFederationRoomRoster.mockReturnValueOnce(old.promise).mockResolvedValueOnce(roster({
+			members: [{ domain: 'partner.test', state: 'active', invitedAt: '2026-07-01T00:00:00Z', parkedReason: null, depthWarn: false }],
+		}));
+		const { rerender } = render(ChannelSettingsSheet, {
+			...baseProps, canManage: true, federatedRoomId: 'room1@hub.test', isFederatedRoomHub: true,
+		});
+		await rerender({ open: false });
+		await rerender({ open: true });
+		expect(getFederationRoomRoster).toHaveBeenCalledTimes(2);
+		old.resolve(roster());
+		await tick();
+		expect(screen.getByRole('button', { name: 'Archive channel' })).toBeDisabled();
+	});
+
+	it.each(['bind', 'archive'])('keeps the %s lock across reopen without closing or refreshing a new sheet', async (action) => {
+		const pending = deferred<void>();
+		const write = action === 'bind' ? bindFederationRoom : updateChannel;
+		const label = action === 'bind' ? 'Make this a federated room…' : 'Archive channel';
+		write.mockReturnValueOnce(pending.promise);
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const { rerender } = render(ChannelSettingsSheet, {
+			...baseProps, canManage: true, onSaved, onClose,
+			federatedRoomId: action === 'bind' ? null : 'room1@hub.test', federatedRoomRemoved: true,
+		});
+		await fireEvent.click(screen.getByText(label));
+		expect(write).toHaveBeenCalledTimes(1);
+		await rerender({ open: false });
+		await rerender({ open: true });
+		expect(screen.queryByText(label)).toBeNull();
+		pending.resolve();
+		await screen.findByText(label);
+		expect(onSaved).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
+	});
+
 	it('an owner/admin on a not-yet-bound channel sees the bind button; clicking it calls bindFederationRoom + onSaved', async () => {
 		const onSaved = vi.fn();
 		render(ChannelSettingsSheet, { ...baseProps, canManage: true, onSaved });
@@ -442,6 +615,16 @@ describe('ChannelSettingsSheet — Pillar C2 Task 7: bind-to-federation + Q13 ar
 		await waitFor(() => expect((screen.getByText('Archive channel') as HTMLButtonElement).disabled).toBe(true));
 		expect(screen.getByText('Remove all member organizations before archiving this room')).toBeTruthy();
 		expect(updateChannel).not.toHaveBeenCalled();
+	});
+
+	it('keeps Archive blocked for a hub member with an unknown state', async () => {
+		const read = Promise.resolve({ ...roster(), members: [{ domain: 'partner.test', state: 'unknown' }] });
+		getFederationRoomRoster.mockReturnValueOnce(read);
+		render(ChannelSettingsSheet, { ...baseProps, canManage: true, federatedRoomId: 'room1@hub.test', isFederatedRoomHub: true });
+		expect(getFederationRoomRoster).toHaveBeenCalledWith(5);
+		await read;
+		await tick();
+		expect(screen.getByRole('button', { name: 'Archive channel' })).toBeDisabled();
 	});
 
 	it('a hub with an EMPTY roster enables Archive; clicking it archives and calls onSaved + onClose', async () => {

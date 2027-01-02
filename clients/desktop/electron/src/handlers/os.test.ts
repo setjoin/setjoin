@@ -9,6 +9,7 @@ describe('external_url_allowed (ported from bridge.rs)', () => {
 		expect(externalUrlAllowed('https://example.com/x?y=1')).toBe(true);
 		expect(externalUrlAllowed('http://example.com')).toBe(true);
 		expect(externalUrlAllowed('mailto:a@b.com?subject=hi')).toBe(true);
+		expect(externalUrlAllowed('mailto:?subject=Hello&body=some%20text')).toBe(true);
 		expect(externalUrlAllowed('HTTPS://EXAMPLE.COM')).toBe(true);
 	});
 	it('rejects dangerous or schemeless URLs', () => {
@@ -32,6 +33,13 @@ describe('os handlers', () => {
 		await h.open_external('https://ok.example');
 		expect(openExternalUrl).toHaveBeenCalledWith('https://ok.example');
 		await expect(h.open_external('file:///etc/passwd')).rejects.toThrow(/not allowed/);
+		for (const input of [
+			['https://ok.example'], {}, 'https:', 'https:relative', 'http:///other.example',
+			'https://u@ok.example', 'https://ok.example\\other', 'https://ok.example/%00',
+			'mailto://other.example', 'mailto:', 'mailto:a@example.org%0d%0abcc:x',
+		]) {
+			await expect(h.open_external(input)).rejects.toThrow(/not allowed/);
+		}
 		expect(openExternalUrl).toHaveBeenCalledTimes(1);
 	});
 
@@ -42,6 +50,8 @@ describe('os handlers', () => {
 		expect(showNotification).toHaveBeenCalledWith('Title', 'Body');
 		h.notify('Title', undefined);
 		expect(showNotification).toHaveBeenCalledWith('Title', '');
+		expect(() => h.notify(['Title'], undefined)).toThrow(/invalid arguments/);
+		expect(showNotification).toHaveBeenCalledTimes(2);
 	});
 
 	it('pick_file returns {name,type,dataBase64} the renderer reconstructs; null on cancel', async () => {

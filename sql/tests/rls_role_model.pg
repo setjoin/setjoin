@@ -22,7 +22,7 @@
 -- role instead of the owner role.
 -- ─────────────────────────────────────────────────────────────────────────────
 BEGIN;
-SELECT plan(11);
+SELECT plan(33);
 
 -- ── 1) The three roles exist ────────────────────────────────────────────────
 SELECT ok(
@@ -97,6 +97,470 @@ SELECT is(
   0,
   'role model: NO partition of messages/message_tags is owned by setjoin_app (no owner-bypass hole)'
 );
+
+-- Do not let a changed default hide behind an unchanged argument count.
+WITH expected(signature,defaults) AS (VALUES
+  ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', 'NULL::uuid'),
+  ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', 'NULL::jsonb, NULL::jsonb, 0, NULL::integer'),
+  ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)', 'NULL::jsonb, NULL::jsonb, ''0''::text')
+)
+SELECT is(
+  (SELECT count(*) FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+    WHERE pg_get_expr(p.proargdefaults,0)=e.defaults AND NOT p.proisstrict
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']),
+  3::bigint, 'batch staging and mailbox query defaults and paths survive installation');
+
+SELECT ok(
+  (SELECT p.pronargdefaults=0 AND p.proargdefaults IS NULL AND NOT p.proisstrict
+      AND p.prorettype='jsonb'::regtype AND NOT p.proretset
+     FROM pg_proc p WHERE p.oid='public.jmap_email_set_update(bigint,jsonb)'::regprocedure),
+  'Email/set still requires an authenticated mailbox and an explicit update map');
+
+SELECT is(
+  (SELECT count(*) FROM (VALUES
+      ('public.jmap_calendar_event_get(bigint,bigint[])',0,NULL::text),
+      ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)',
+       4,'''{}''::jsonb, NULL::bigint, NULL::integer, false')
+    ) expected(signature,defaults,expressions)
+    JOIN pg_proc p ON p.oid=to_regprocedure(expected.signature)
+    WHERE NOT p.proisstrict AND NOT p.proretset AND p.prorettype='jsonb'::regtype
+      AND p.pronargdefaults=expected.defaults
+      AND pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM expected.expressions
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']),
+  2::bigint, 'personal event reads and occurrence edits retain their call signatures and settings');
+
+-- V036 submission routines. Keep the declaration and privilege checks
+-- identical on the standalone fresh install and the populated upgrade.
+SELECT ok((
+WITH expected(signature,app_entry,worker_owned,utc,dispatch,defaults,expressions,result,body_hash) AS (VALUES
+    ('public.drain_outbound_hot()',
+     false, false, false, false, 0, NULL::text,
+     'void', '883bb5abcecc89993837ae364331951a6f0cbfe718effee711442aadb49ede4f'),
+    ('public.jmap_email_get(bigint,bigint[],text[])',
+     true, false, false, false, 1, 'NULL::text[]',
+     'jsonb', '8e943184db22017b04df5892247d8d8098e9bd1758ce123003895857ecbed2e5'),
+    ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)',
+     false, true, true, false, 2, 'NULL::jsonb, NULL::jsonb',
+     'jsonb', '79b02ec577173858ab57f5aab3da1f6c37e121f71d2e22d47cc7852c829825df'),
+    ('public.jmap_email_submission_get(bigint,bigint[])',
+     true, false, true, false, 1, 'NULL::bigint[]',
+     'jsonb', '52a8cbb2f8af4623e53423b94e4545e658aebdbd1d70f31772e2fa1bed81d630'),
+    ('public.jmap_email_submission_query(bigint,jsonb,integer,integer)',
+     true, false, false, false, 3, 'NULL::jsonb, 0, 50',
+     'jsonb', 'd9008b0c497ba7f596f1dcf14cdf1be8a26b4fc6b75864f6c2516ca9305a8407'),
+    ('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text)',
+     false, true, false, false, 0, NULL::text,
+     'jsonb', '6b4f9e491b795215fb482f7247c9cf5a2ce113b6a36e39411ebf30c1856ddfe8'),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text,bigint)',
+     true, true, false, false, 0, NULL::text,
+     'text', '1db685b52553eee005274e36c6fc2b18a8a80a9fc18c725945bd8d6245e916c7'),
+    ('public.mail_external_approval_decide(bigint,bigint,text,text)',
+     true, true, false, false, 0, NULL::text,
+     'text', '9c1c85d384e2b24d2a62d62dc56c574662264d3fc92cc1fdece55c42bef57fbc'),
+    ('public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)',
+     true, false, false, false, 0, NULL::text,
+     'boolean', 'ef418ea713a47bac72bc03f8f9b9ca7f90298b0d7d641804ed17235831b33d81'),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',
+     true, false, true, false, 5, 'NULL::timestamp with time zone, false, false, NULL::bigint, NULL::timestamp with time zone',
+     'bigint', '5daf82cf61655bb2eee42cefe14128a29aa8cd2851da0dbd9fdf6666789b1e60'),
+    ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)',
+     false, true, true, false, 0, NULL::text,
+     'bigint', 'c17f9257c38f0e62b0d98e7d7ba911f50287ac688d943065ff52d2901f882c60'),
+    ('public.smtp_submission_reserve(bigint,bigint,text,text,jsonb,text)',
+     false, true, true, false, 0, NULL::text,
+     'jsonb', '7417d60e96781102ac53986fa46ef78baed9fd6dce6bc80e7c7bad92b20bd52e'),
+    ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)',
+     false, true, false, true, 0, NULL::text,
+     'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)', '51acfe7a75df8ba846b0009d018115c7d54a28c9ef6d97d4687e70fcd431e8ff'),
+    ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)',
+     false, true, false, true, 0, NULL::text,
+     'TABLE(message_id bigint, subject_user_id bigint, subject_mailbox_id bigint, publication_enrolled boolean)', 'ed3874a3666b91d7f3c9c14487c30cef5bacc4c65c3964a86e224ea57ac5fbb0')
+), observed AS (
+    SELECT p.proname,p.pronargs,p.proconfig,
+        (p.prokind='f' AND NOT p.prosecdef AND NOT p.proisstrict AND p.provolatile='v'
+         AND p.proretset=e.dispatch AND pg_get_function_result(p.oid)=e.result
+         AND p.pronargdefaults=e.defaults
+         AND pg_get_expr(p.proargdefaults,0) IS NOT DISTINCT FROM e.expressions
+         AND encode(sha256(convert_to(replace(p.prosrc,chr(13),''),'UTF8')),'hex')=e.body_hash
+         AND p.proowner=CASE WHEN e.worker_owned THEN 'setjoin_worker'::regrole ELSE c.relowner END
+         AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+         AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=e.app_entry
+         AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+         AND (SELECT bool_and(g.grantor=p.proowner AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+                     AND array_agg(g.grantee ORDER BY g.grantee)=ARRAY(
+                        SELECT DISTINCT role_id FROM (VALUES
+                            (p.proowner,true),('setjoin_worker'::regrole::oid,true),
+                            ('setjoin_app'::regrole::oid,e.app_entry)
+                        ) AS allowed(role_id,admitted) WHERE admitted ORDER BY role_id)
+                FROM aclexplode(p.proacl) g)) IS TRUE AS valid,
+        (cardinality(p.proconfig)=1+e.utc::int+e.dispatch::int
+         AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+         AND (NOT e.utc OR EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc'))
+         AND (NOT e.dispatch OR 'app.smtp_submission_phase=dispatch'=ANY(p.proconfig))) IS TRUE AS settings
+      FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+      JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
+)
+SELECT count(*)=14 AND bool_and(valid AND settings) FROM observed
+), 'all submission, reply and transfer invokers retain their exact bodies, defaults, roles and settings');
+
+SELECT ok((
+SELECT count(*)=2 AND bool_and((
+    c.relnatts=17 AND a.attnum=17 AND NOT a.attisdropped AND a.attnotnull AND a.atthasdef
+    AND a.attidentity='' AND a.attgenerated='' AND a.atttypid='boolean'::regtype
+    AND pg_get_expr(d.adbin,d.adrelid)='false'
+    AND NOT EXISTS (SELECT FROM aclexplode(a.attacl) g WHERE g.grantee<>c.relowner
+                    OR g.grantor<>c.relowner OR g.is_grantable)
+) IS TRUE)
+FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='requires_binarymime'
+ JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+WHERE c.oid IN ('public.outbound_queue_hot'::regclass,'public.outbound_queue'::regclass)
+), 'hot and cold queues share the final non-null false BINARYMIME flag without column grants');
+
+-- V036 direct grants are distinct from inherited worker execution.
+WITH expected(signature, app_entry) AS (VALUES
+  ('public.admin_reset_password(bigint,bigint,bigint,text,boolean)', true),
+  ('public.agent_mail_draft_pending_approval(bigint,bigint,timestamptz)', true),
+  ('public.ca_revalidate_active_lockout_policies()', false),
+  ('public.chat_ediscovery_message_json(bigint)', false),
+  ('public.guest_active_preview(bigint,bigint,text)', true),
+  ('public.guest_transfer(bigint,bigint,bigint)', true),
+  ('public.revoke_user_sessions(bigint,text,text,bigint,text,text)', true),
+  ('public.rust_compliance_chat_command(bigint,boolean,text,jsonb,text)', true),
+  ('public.blob_live_catalog()', false),
+  ('public.chat_channel_set_classification(bigint,bigint,text)', false),
+  ('public.drive_bound_chunk_size_matches(bigint,bigint,bigint,bigint,text,text,bigint)', true),
+  ('public.drive_member_grant(bigint,bigint,bigint,text)', true),
+  ('public.agent_pending_action_execution_policy(bigint,uuid,jsonb)', true),
+  ('public.drive_export_approval_decide(bigint,bigint,text,text)', true),
+  ('public.drive_export_approval_decide(bigint,bigint,text,text,bigint)', true),
+  ('public.drive_share_approval_decide(bigint,bigint,text,text,bigint)', true),
+  ('public.exchange_assessment_delete_finalize(bigint,text,jsonb,text,text,bytea)', true),
+  ('public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea)', true),
+  ('public.identity_source_rebind_preview(bigint,bigint,bigint,text,uuid)', true),
+  ('public.identity_transition_execute(bigint,uuid,text,uuid,bigint,text,uuid)', true),
+  ('public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)', true),
+  ('public.office_wopi_lock_apply(uuid,text,text,text,text,integer)', true),
+  ('public.drive_share_approval_decide(bigint,bigint,text,text)', true),
+  ('public.drive_space_members_list(bigint,bigint)', true),
+  ('public.drive_worm_pending(bigint)', true),
+  ('public.eas_partnership_apply(bigint,bigint,text,bigint,bigint)', true),
+  ('public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)', true),
+  ('public.erp_bank_statement_import(bigint,bigint,text,date,bigint,text,text,bigint)', true),
+  ('public.erp_intercompany_elimination_post(bigint,bigint,bigint,bigint,text,bigint,bigint)', true),
+  ('public.guest_set_status(bigint,bigint,text,timestamptz)', true),
+  ('public.identity_source_batch_begin(bigint,bigint,uuid,jsonb,jsonb,uuid)', false),
+  ('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb,bigint,integer,boolean)', true),
+  ('public.calendar_lock_rsvp_grant(bigint,bigint)', true),
+  ('public.jmap_calendar_share_set(bigint,bigint,jsonb,jsonb)', true),
+  ('public.mail_draft_replace(bigint,bigint,uuid,uuid,bigint,bigint,jsonb,text)', true),
+  ('public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)', false),
+  ('public.imap_batch_copy(bigint,bigint,bigint,bigint[],timestamptz[],bigint[])', true),
+  ('public.meeting_join_request_create(text,text,bigint)', true),
+  ('public.meeting_join_request_poll(text,bigint,text)', true),
+  ('public.meeting_local_capture_lease_expire(integer)', false),
+  ('public.meeting_participant_event(uuid,text,text,timestamptz)', true),
+  ('public.migration_apply_mail_object_v2(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,timestamptz)', false),
+  ('public.migration_apply_mail_object(bigint,uuid,text,text,text,text,text,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz)', false),
+  ('public.trg_drive_vc_refcount_inc_fn()', true),
+  ('public.trg_drive_worm_policy_fn()', false)
+)
+SELECT is(
+  (SELECT count(*)
+     FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+    WHERE p.prosecdef AND p.proowner='setjoin_worker'::regrole
+      AND CASE WHEN p.proname='guest_active_preview' THEN 'search_path=pg_catalog, public'
+            ELSE 'search_path=pg_catalog, public, pg_temp' END=ANY(p.proconfig)
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=e.app_entry
+      AND (SELECT array_agg(g.grantee::regrole::text ORDER BY g.grantee::regrole::text)
+                   = CASE WHEN e.app_entry THEN ARRAY['setjoin_app','setjoin_owner','setjoin_worker']
+                          ELSE ARRAY['setjoin_owner','setjoin_worker'] END
+              AND bool_and(g.privilege_type='EXECUTE' AND NOT g.is_grantable AND g.grantor=p.proowner)
+             FROM aclexplode(p.proacl) g)),
+  (SELECT count(*) FROM expected),
+  'all worker definers have direct owner execution, no delegation and explicit callers');
+
+SELECT ok(
+  (SELECT NOT p.prosecdef AND p.proowner=c.relowner
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+      AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+      AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) g
+          WHERE g.is_grantable OR g.grantor<>p.proowner
+             OR g.grantee NOT IN (p.proowner,'setjoin_app'::regrole,'setjoin_worker'::regrole))
+    FROM pg_proc p CROSS JOIN pg_class c
+    WHERE p.oid='public.jmap_contact_query(bigint,jsonb,jsonb,integer,integer)'::regprocedure
+      AND c.oid='public.schema_migrations'::regclass),
+  'ContactCard/query is a pinned invoker for the app and worker');
+
+SELECT ok(
+  NOT has_schema_privilege('setjoin_worker','public','CREATE')
+  AND NOT has_schema_privilege('setjoin_app','public','CREATE')
+  AND NOT pg_has_role('setjoin_app','setjoin_worker','MEMBER')
+  AND NOT pg_has_role('setjoin_app','setjoin_owner','MEMBER')
+  AND NOT pg_has_role('setjoin_worker','setjoin_owner','MEMBER'),
+  'no ownership-transfer grants or reverse memberships leak to runtime roles');
+
+SELECT ok(
+  (SELECT NOT p.prosecdef AND p.proowner='setjoin_worker'::regrole
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+      AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+    FROM pg_proc p WHERE p.oid=
+      'public.revoke_user_sessions_internal(bigint,text,text,bigint,text,text)'::regprocedure),
+  'only worker authority can run the unscoped session revocation body');
+
+SELECT is((
+  SELECT count(*) FROM pg_proc p
+  JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
+  WHERE p.oid IN ('public.agent_pending_action_claim_and_execute(bigint,uuid,inet)'::regprocedure,
+                  'public.agent_pending_action_claim_and_execute(bigint,uuid,inet,jsonb,jsonb)'::regprocedure)
+    AND NOT p.prosecdef AND p.proowner=c.relowner
+    AND cardinality(p.proconfig)=2 AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+    AND EXISTS (SELECT FROM unnest(p.proconfig) AS cfg WHERE lower(cfg)='timezone=utc')
+    AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+    AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+    AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+), 2::bigint, 'both approval claim signatures retain scoped invoker rights and UTC');
+
+WITH expected(signature,app_entry,worker_entry) AS (VALUES
+  ('public.approval_decide(bigint,bigint,text,text)', true, true),
+  ('public.approval_decide(bigint,bigint,text,text,bigint)', true, true),
+  ('public.agent_mail_upsert_draft(bigint,bigint,bigint,jsonb)', true, true),
+  ('public.dmarc_report_settle(text,text,text[],text,text,text[],text)', false, true),
+  ('public.ca_policy_impact(bigint,text,text)', false, true),
+  ('public.ca_policy_promote(bigint,bigint)', false, true),
+  ('public.ca_signin_log_append(jsonb)', false, true),
+  ('public.ca_signin_log_prune(integer)', false, true),
+  ('public.ca_coverage_report()', false, true),
+  ('public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb)', false, true),
+  ('public.rust_ca_policy_impact_reach(bigint,bigint,text,text[])', false, true),
+  ('public.rust_platform_sod_mode_set(bigint,boolean,text)', true, true),
+  ('public.chat_messages_page(bigint,bigint,bigint,bigint,bigint)', true, true),
+  ('public.drive_branch_resolve(bigint,bigint,text,text)', true, true),
+  ('public.drive_file_lock(bigint,bigint,text,bigint,bigint,text,integer)', true, true),
+  ('public.drive_file_put_version(bigint,bigint,text,bigint,text,bigint,jsonb,text,text,bigint)', true, true),
+  ('public.drive_file_restore_prepare(bigint,bigint,jsonb)', true, true),
+  ('public.drive_file_restore_source(bigint,bigint,bigint)', true, true),
+  ('public.drive_file_restore_version(bigint,bigint,bigint,bigint,text,text,bigint)', true, true),
+  ('public.drive_file_restore_version_with_manifest(bigint,bigint,jsonb)', true, true),
+  ('public.drive_space_worm_pending(bigint)', false, true),
+  ('public.drive_worm_policy(text,text)', false, true),
+  ('public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])', true, true),
+  ('public.import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamptz,bigint,text,bigint,bigint,timestamptz)', true, true),
+  ('public.jmap_email_recover(bigint,bigint[])', true, true),
+  ('public.jmap_calendar_event_get(bigint,bigint[])', true, true),
+  ('public.jmap_email_set_update(bigint,jsonb)', true, true),
+  ('public.jmap_email_set_seen(bigint,bigint,text,bigint[],boolean[],text)', true, false),
+  ('public.jmap_mailbox_query(bigint,jsonb,jsonb,integer,integer)', true, true),
+  ('public.jmap_mailbox_query_changes(bigint,jsonb,jsonb,text)', true, true)
+)
+SELECT is(
+  (SELECT count(*) FROM expected e
+     JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+     JOIN pg_class c ON c.oid='public.schema_migrations'::regclass
+    WHERE NOT p.prosecdef AND p.proowner=c.relowner
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+      AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=e.app_entry
+      AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')=e.worker_entry
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND NOT EXISTS (SELECT FROM aclexplode(p.proacl) g
+                       WHERE g.is_grantable OR g.grantor<>p.proowner
+                          OR g.grantee NOT IN (p.proowner,'setjoin_app'::regrole,'setjoin_worker'::regrole))),
+  (SELECT count(*) FROM expected),
+  'Seen stays app-only, retention helpers worker-only, and mail, Drive and conditional access invokers keep their exact grants');
+
+SELECT ok((
+  SELECT count(*)=2 AND bool_and(
+    NOT has_table_privilege('setjoin_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+    AND NOT has_any_column_privilege('setjoin_app', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+    AND has_table_privilege('setjoin_worker', c.oid, 'SELECT')
+    AND has_table_privilege('setjoin_worker', c.oid, 'INSERT')
+    AND has_table_privilege('setjoin_worker', c.oid, 'UPDATE')
+    AND has_table_privilege('setjoin_worker', c.oid, 'DELETE')
+    AND NOT has_table_privilege('setjoin_worker', c.oid, 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+    AND NOT EXISTS (SELECT FROM pg_attribute a, LATERAL aclexplode(a.attacl) g
+      WHERE a.attrelid=c.oid AND g.grantee<>c.relowner)
+    AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) g
+      WHERE g.is_grantable OR g.grantor<>c.relowner
+         OR g.grantee NOT IN (c.relowner,'setjoin_worker'::regrole)))
+  FROM pg_class c
+  WHERE c.oid IN ('public.ca_signin_log'::regclass,'public.conditional_access_policies'::regclass)
+), 'only the worker can read and write raw conditional access data at runtime');
+
+SELECT ok((
+  SELECT count(*)=2 AND bool_and(
+    NOT has_sequence_privilege('setjoin_app', c.oid, 'USAGE,SELECT,UPDATE')
+    AND has_sequence_privilege('setjoin_worker', c.oid, 'USAGE')
+    AND has_sequence_privilege('setjoin_worker', c.oid, 'SELECT')
+    AND NOT has_sequence_privilege('setjoin_worker', c.oid, 'UPDATE')
+    AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) g
+      WHERE g.is_grantable OR g.grantor<>c.relowner
+         OR g.grantee NOT IN (c.relowner,'setjoin_worker'::regrole)))
+  FROM pg_class c
+  WHERE c.oid IN ('public.ca_signin_log_id_seq'::regclass,'public.conditional_access_policies_id_seq'::regclass)
+), 'conditional access sequences are unavailable to the application and PUBLIC');
+
+SELECT ok((
+  SELECT v.relkind='v' AND v.relowner=m.relowner
+     AND 'security_barrier=true'=ANY(v.reloptions)
+     AND pg_relation_is_updatable(v.oid,true)=0
+     AND has_table_privilege('setjoin_app', v.oid, 'SELECT')
+     AND NOT has_table_privilege('setjoin_app', v.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+     AND NOT EXISTS (SELECT FROM pg_attribute a, LATERAL aclexplode(a.attacl) g
+       WHERE a.attrelid=v.oid AND g.grantee<>v.relowner)
+     AND NOT has_any_column_privilege('setjoin_app', v.oid, 'INSERT,UPDATE,REFERENCES')
+     AND NOT EXISTS (SELECT FROM aclexplode(v.relacl) g
+       WHERE g.is_grantable OR g.grantor<>v.relowner
+          OR (g.grantee<>v.relowner AND (g.grantee<>'setjoin_app'::regrole OR g.privilege_type<>'SELECT')))
+     AND (SELECT array_agg(a.attname::text ORDER BY a.attnum)
+            FROM pg_attribute a WHERE a.attrelid=v.oid AND a.attnum>0 AND NOT a.attisdropped)
+         = ARRAY['id','name','priority','state','scope_type','scope_target',
+                 'exclude_users','exclude_groups','conditions','actions']
+  FROM pg_class v JOIN pg_class m ON m.oid='public.schema_migrations'::regclass
+  WHERE v.oid='public.ca_runtime_policies'::regclass
+), 'the app has SELECT only on the owner security barrier with exactly the evaluator columns');
+
+SELECT is(
+  (SELECT array_agg(split_part(pg_get_triggerdef(t.oid),' EXECUTE FUNCTION ',1) ORDER BY t.tgname)
+     FROM pg_trigger t
+    WHERE t.tgenabled='O' AND t.tgnargs=0 AND NOT t.tgisinternal
+      AND ((t.tgrelid='public.drive_spaces'::regclass
+            AND t.tgfoid='public.trg_drive_worm_policy_fn()'::regprocedure)
+        OR (t.tgrelid='public.drive_version_chunks'::regclass
+            AND t.tgfoid='public.trg_drive_vc_refcount_inc_fn()'::regprocedure))),
+  ARRAY[
+    'CREATE TRIGGER trg_drive_vc_refcount_inc AFTER INSERT ON public.drive_version_chunks FOR EACH ROW',
+    'CREATE TRIGGER trg_drive_worm_policy AFTER UPDATE OF classification, retention_days, worm_mode'
+    || ' ON public.drive_spaces FOR EACH ROW WHEN (((new.classification = ''gxp''::text)'
+    || ' AND (((old.classification IS DISTINCT FROM new.classification)'
+    || ' OR (old.retention_days IS DISTINCT FROM new.retention_days))'
+    || ' OR (old.worm_mode IS DISTINCT FROM new.worm_mode))))'
+  ],
+  'Drive retention triggers use the exact event, relation, function and policy condition');
+
+-- Both policy entry points run in the worker definer. Only that worker
+-- may enter the locked transition and its mailbox and wipe helpers.
+WITH expected(signature) AS (VALUES
+  ('public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric)'),
+  ('public.ex13_lock_mailbox(bigint,bigint,boolean,boolean)'),
+  ('public.eas_wipe_transition_guard()')
+)
+SELECT is(
+  (SELECT count(*) FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+    WHERE NOT p.prosecdef AND p.proowner='setjoin_worker'::regrole
+      AND p.proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']
+      AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND (SELECT count(*)=1 AND bool_and(g.grantee=p.proowner AND g.grantor=p.proowner
+                     AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+           FROM aclexplode(p.proacl) g)),
+  (SELECT count(*) FROM expected),
+  'EAS internal transition, mailbox lock and wipe guard are private worker invokers');
+
+SELECT ok(
+  (SELECT relrowsecurity AND relforcerowsecurity
+      AND has_table_privilege('setjoin_app',oid,'SELECT')
+      AND NOT has_table_privilege('setjoin_app',oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+      AND NOT has_any_column_privilege('setjoin_app',oid,'INSERT,UPDATE,REFERENCES')
+      AND (SELECT count(*)=1 AND bool_and(polcmd='r' AND polroles=ARRAY['setjoin_app'::regrole::oid])
+             FROM pg_policy WHERE polrelid=c.oid)
+    FROM pg_class c WHERE oid='public.eas_device_partnerships'::regclass),
+  'EAS partnerships retain one application read policy and no direct write path');
+
+SELECT ok(
+  (SELECT relrowsecurity AND relforcerowsecurity
+      AND (SELECT count(*)=1 AND bool_and(polcmd='r' AND polname='drive_upload_authorizations_self')
+             FROM pg_policy WHERE polrelid=c.oid)
+    FROM pg_class c WHERE oid='public.drive_upload_authorizations'::regclass),
+  'the manifest trigger consumes proofs without introducing an app write policy');
+
+-- APPEND and COPY share the parent table's existing mailbox authority.
+-- A default on even one leaf could invent headers for unrelated deliveries.
+SELECT ok(
+  (SELECT count(*)>0 AND bool_and((
+      a.attnum IS NOT NULL AND a.atttypid='text'::regtype AND a.atttypmod = -1
+      AND NOT (a.attnotnull OR a.atthasdef OR a.atthasmissing)
+      AND a.attidentity='' AND a.attgenerated=''
+      AND NOT EXISTS (SELECT FROM aclexplode(a.attacl) g WHERE g.grantee<>c.relowner)
+      AND NOT EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid
+                       AND i.indisunique AND a.attnum=ANY(i.indkey))
+      AND (p.level>0 OR (c.relkind='p' AND c.relrowsecurity AND c.relforcerowsecurity))
+    ) IS TRUE)
+    FROM pg_partition_tree('public.messages') p JOIN pg_class c ON c.oid=p.relid
+    LEFT JOIN pg_attribute a ON a.attrelid=c.oid AND NOT a.attisdropped
+      AND a.attname='imap_append_message_id'),
+  'the optional APPEND header has no default, uniqueness or direct column grants on any partition');
+
+WITH expected(field, typ, modifier) AS (VALUES
+  ('imap_internal_date', 'timestamp without time zone'::regtype, 0),
+  ('imap_internal_zone', 'text'::regtype, -1)
+)
+SELECT ok(
+  (SELECT count(*)>0 AND bool_and((
+      a.attnum IS NOT NULL AND a.atttypid=e.typ AND a.atttypmod=e.modifier
+      AND NOT (a.attnotnull OR a.atthasdef OR a.atthasmissing)
+      AND a.attidentity='' AND a.attgenerated=''
+      AND a.attacl IS NULL
+      AND NOT EXISTS (SELECT FROM pg_index i WHERE i.indrelid=p.relid
+                       AND (i.indisunique OR i.indisexclusion)
+                       AND (a.attnum=ANY(i.indkey) OR EXISTS (
+                         SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
+                           AND d.objid=i.indexrelid AND d.refclassid='pg_class'::regclass
+                           AND d.refobjid=p.relid AND d.refobjsubid=a.attnum)))
+      AND EXISTS (SELECT FROM pg_constraint k WHERE k.conrelid=p.relid
+                   AND k.conname='messages_imap_internal_date_check' AND k.contype='c'
+                   AND a.attnum=ANY(k.conkey) AND NOT k.connoinherit
+                   AND coalesce((to_jsonb(k)->>'conenforced')::boolean,true))
+    ) IS TRUE)
+    FROM pg_partition_tree('public.messages') p CROSS JOIN expected e
+    LEFT JOIN pg_attribute a ON a.attrelid=p.relid AND NOT a.attisdropped AND a.attname=e.field),
+  'every messages partition checks the optional date pair without defaults, unique keys or column grants');
+
+-- ARCH-049 keeps transition guards private to the worker. SMTP planning
+-- uses the same execution boundary and UTC session contract.
+WITH expected(signature) AS (VALUES
+  ('public.erp_migration_batch_guard()'),
+  ('public.erp_migration_mapping_guard()'),
+  ('public.smtp_submission_plan(bigint,bigint,text,text,jsonb)')
+)
+SELECT is(
+  (SELECT count(*) FROM expected e JOIN pg_proc p ON p.oid=to_regprocedure(e.signature)
+    WHERE p.proowner='setjoin_worker'::regrole AND NOT p.prosecdef
+      AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+      AND EXISTS (SELECT FROM unnest(p.proconfig) cfg WHERE lower(cfg)='timezone=utc')
+      AND cardinality(p.proconfig)=2
+      AND NOT has_function_privilege('public',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+      AND (SELECT count(*)=1 AND bool_and(g.grantee=p.proowner AND g.grantor=p.proowner
+                     AND NOT g.is_grantable AND g.privilege_type='EXECUTE')
+           FROM aclexplode(p.proacl) g)),
+  (SELECT count(*) FROM expected),
+  'ERP migration guards and SMTP planning retain worker-only invoker grants');
+
+SELECT ok(
+  (SELECT c.relrowsecurity AND c.relforcerowsecurity AND c.relowner='setjoin_owner'::regrole
+      AND has_table_privilege('setjoin_app',c.oid,'SELECT')
+      AND NOT has_any_column_privilege('setjoin_app',c.oid,'INSERT,UPDATE,REFERENCES')
+      AND NOT has_table_privilege('setjoin_app',c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+      AND NOT has_table_privilege('setjoin_worker',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+      AND has_column_privilege('setjoin_worker',c.oid,'reconciled_invoice_id','INSERT')
+      AND NOT has_column_privilege('setjoin_worker',c.oid,'statement_id','INSERT')
+      AND EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid
+                   AND i.indexrelid='public.erp_statement_invoice_idx'::regclass
+                   AND i.indisvalid AND i.indpred IS NULL AND NOT i.indisunique)
+      AND EXISTS (SELECT FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype='u'
+                   AND pg_get_constraintdef(k.oid)='UNIQUE (tenant_id, company_id, external_ref)')
+      AND EXISTS (SELECT FROM pg_index i WHERE i.indrelid=c.oid
+                   AND i.indexrelid='public.erp_bank_statement_full_invoice_uidx'::regclass
+                   AND i.indisvalid AND i.indisunique AND i.indimmediate AND i.indnkeyatts=3
+                   AND pg_get_indexdef(i.indexrelid,1,false)='tenant_id'
+                   AND pg_get_indexdef(i.indexrelid,2,false)='company_id'
+                   AND pg_get_indexdef(i.indexrelid,3,false)='reconciled_invoice_id'
+                   AND pg_get_expr(i.indpred,c.oid)='(reconciled_invoice_id IS NOT NULL)')
+    FROM pg_class c WHERE c.oid='public.erp_bank_statements'::regclass),
+  'one allocation per invoice preserves the reference constraint, FK index and scoped writes');
 
 SELECT * FROM finish();
 ROLLBACK;

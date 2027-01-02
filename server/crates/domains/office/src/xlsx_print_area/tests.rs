@@ -283,6 +283,63 @@ fn invalid_visibility_area_or_break_never_falls_back_to_the_used_range() {
 }
 
 #[test]
+fn empty_visible_detail_keeps_prior_report_and_allows_retry() {
+    let bytes = b"\xef\xbb\xbfItem,Units,Extra\r\n\
+        Alpha,,EdgeA\r\n\
+        Masked,Seven,EdgeB\r\n\
+        Beta,,EdgeC\r\n";
+    let live = Source {
+        hidden_rows: vec![3],
+        ..source(bytes)
+    };
+    let options = Import {
+        delimiter: b',',
+        encoding: SourceEncoding::Utf8Bom,
+        columns: vec![ColumnType::Text; 3],
+    };
+    let single_page = |range: &str| Layout {
+        area: CellRange::parse(range).unwrap(),
+        header_template: "Report {page}/{pages}".into(),
+        row_breaks: vec![],
+        expected_pages: 1,
+    };
+    let mut slot = ReportSlot::new(scope());
+    let initial = slot.preview(live.clone(), bytes, options.clone()).unwrap();
+    let report = initial.prepare(single_page("A1:A4")).unwrap();
+    let prior_review = report.review().clone();
+    let prior_pdf = report.pdf().to_vec();
+    assert_eq!(prior_review.generation, 1);
+    assert_eq!(occurrences(&prior_pdf, "(Alpha)"), 1);
+    assert_eq!(occurrences(&prior_pdf, "(Beta)"), 1);
+    slot.publish(&live, &prior_review, report).unwrap();
+
+    // Units is visible, but its only nonempty detail is in hidden row 3.
+    let next = slot.preview(live.clone(), bytes, options).unwrap();
+    assert_eq!(
+        next.prepare(single_page("B1:B4")).err(),
+        Some(Refusal::InvalidLayout)
+    );
+    let current = slot.current().unwrap();
+    assert_eq!(current.review(), &prior_review);
+    assert_eq!(current.pdf(), prior_pdf);
+
+    let retry = next.prepare(single_page("A1:B4")).unwrap();
+    let approval = retry.review().clone();
+    let pdf = retry.pdf().to_vec();
+    assert_eq!(approval.generation, 2);
+    for visible in ["(Item)", "(Units)", "(Alpha)", "(Beta)"] {
+        assert_eq!(occurrences(&pdf, visible), 1, "{visible}");
+    }
+    for excluded in ["Masked", "Seven", "Extra", "EdgeA", "EdgeB", "EdgeC"] {
+        assert_eq!(occurrences(&pdf, excluded), 0, "{excluded}");
+    }
+    slot.publish(&live, &approval, retry).unwrap();
+    let current = slot.current().unwrap();
+    assert_eq!(current.review(), &approval);
+    assert_eq!(current.pdf(), pdf);
+}
+
+#[test]
 fn cross_scope_preview_and_publication_are_denied_even_with_identical_bytes() {
     let original = ReportSlot::new(scope());
     let preview = preview(&original);

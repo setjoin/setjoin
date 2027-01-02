@@ -13,6 +13,7 @@
 // nodeId-keyed contract (`readLocalManifest`/`putLocal` take no relPath).
 import { boundedConflictSiblingName, branchSiblingName, conflictSiblingName, dedupeName, fitConflictSiblingParts, MAX_NODE_NAME_CHARS, parseOwnConflictSuffix, splitExt } from './names.js';
 import { DriveApiError, type PutVersionBody, type PutVersionResult, type VersionMeta } from './protocol.js';
+import { parseRetryAfterMs } from './resume.js';
 import type { SqlMirrorIndex } from './schema.js';
 import type {
 	AccessInvalidationPage,
@@ -165,7 +166,7 @@ export class SyncEngine {
 					branchId: branchMirror.branchId,
 				} satisfies UpsertPayload);
 				await this.d.index.quarantineOutbound(
-					branchMirror.nodeId, change.relPath, 'permission-denied', this.d.now(),
+					branchMirror.nodeId, change.relPath, 'permission-denied', this.d.now(), this.d.spaceId,
 				);
 				await this.d.store.revokePath(change.relPath, true);
 				await this.d.index.removeBranchMirror(branchMirror.nodeId, branchMirror.branchId);
@@ -175,7 +176,7 @@ export class SyncEngine {
 				);
 				return;
 			}
-			if (!(await this.d.index.hasPendingUpsert(branchMirror.nodeId, branchMirror.branchId))) {
+			if (!(await this.d.index.hasPendingUpsert(branchMirror.nodeId, branchMirror.branchId, this.d.spaceId))) {
 				await this.d.index.enqueue(this.d.spaceId, 'upsert', {
 					nodeId: branchMirror.nodeId,
 					branchId: branchMirror.branchId,
@@ -202,7 +203,7 @@ export class SyncEngine {
 				await this.quarantineExistingChange(change, existing.nodeId, 'modify_content');
 				return;
 			}
-			if (!(await this.d.index.hasPendingUpsert(existing.nodeId, null))) {
+			if (!(await this.d.index.hasPendingUpsert(existing.nodeId, null, this.d.spaceId))) {
 				await this.d.index.enqueue(this.d.spaceId, 'upsert', { nodeId: existing.nodeId } satisfies UpsertPayload);
 			}
 			return;
@@ -530,8 +531,11 @@ export class SyncEngine {
 		// visibility page creates its dc_nodes/access satellite. Its parent
 		// create_child decision already authorized intake; commit is rechecked by
 		// the server. Every known remote node fails closed on missing capability.
-		if ((await this.d.index.getNode(nodeId)) == null) return true;
-		return (await this.d.index.capabilities(nodeId)).includes(capability);
+		const node = await this.d.index.getNode(nodeId);
+		const mirror = await this.d.index.getMirror(nodeId);
+		if (mirror && mirror.spaceId !== this.d.spaceId) return false;
+		if (!node) return mirror != null;
+		return node.spaceId === this.d.spaceId && (await this.d.index.capabilities(nodeId)).includes(capability);
 	}
 
 	private async quarantineExistingChange(
@@ -540,7 +544,7 @@ export class SyncEngine {
 		requiredCapability: string,
 	): Promise<void> {
 		await this.d.index.enqueue(this.d.spaceId, change.kind, { nodeId });
-		await this.d.index.quarantineOutbound(nodeId, change.relPath, 'permission-denied', this.d.now());
+		await this.d.index.quarantineOutbound(nodeId, change.relPath, 'permission-denied', this.d.now(), this.d.spaceId);
 		if (change.kind === 'upsert') {
 			const outcome = await this.d.store.revoke(nodeId, true);
 			if (outcome === 'busy') {
@@ -559,8 +563,11 @@ export class SyncEngine {
 	}
 
 	private async restoreAuthoritativeNode(nodeId: number): Promise<void> {
-		await this.d.index.removeMirror(nodeId);
 		const [meta] = await this.d.http.nodesMeta([nodeId]);
+		if (meta && (meta.nodeId !== nodeId || meta.spaceId !== this.d.spaceId)) {
+			throw new Error('drive-sync: unexpected node metadata');
+		}
+		await this.d.index.removeMirror(nodeId);
 		if (meta) await this.applyNode(meta);
 	}
 
@@ -671,7 +678,7 @@ export class SyncEngine {
 	 */
 	async drainPendingRevocations(): Promise<{ resolved: number; remaining: number }> {
 		const pending = await this.d.index.listPendingRevocations(this.d.spaceId);
-		let resolved = 0;
+		const resolved: typeof pending = [];
 		let remaining = 0;
 		const resolvedNodeIds = new Set<number>();
 		const stillBusyNodeIds = new Set<number>();
@@ -692,16 +699,25 @@ export class SyncEngine {
 				);
 				continue;
 			}
-			await this.d.index.clearPendingRevocation(row.spaceId, row.nodeId, row.relPath);
 			if (row.nodeId > 0) resolvedNodeIds.add(row.nodeId);
-			resolved += 1;
+			resolved.push(row);
 		}
-		for (const nodeId of resolvedNodeIds) {
-			if (!stillBusyNodeIds.has(nodeId)) {
-				await this.d.index.removeNodeState(nodeId);
-			}
+		if (resolved.length) {
+			await this.d.index.transaction(async () => {
+				for (const nodeId of resolvedNodeIds) {
+					if (stillBusyNodeIds.has(nodeId)) continue;
+					// A busy snapshot rolled back the original quarantine. Retire
+					// that work before losing the node and its retry marker.
+					const path = (await this.d.index.getMirror(nodeId))?.relPath ?? '';
+					await this.d.index.quarantineOutbound(nodeId, path, 'access-revoked', this.d.now(), this.d.spaceId);
+					await this.d.index.removeNodeState(nodeId);
+				}
+				for (const row of resolved) {
+					await this.d.index.clearPendingRevocation(row.spaceId, row.nodeId, row.relPath);
+				}
+			});
 		}
-		return { resolved, remaining };
+		return { resolved: resolved.length, remaining };
 	}
 
 	/**
@@ -785,9 +801,12 @@ export class SyncEngine {
 	): Promise<{ uploaded: number; issues: number; hasMore: boolean }> {
 		const now = this.d.now();
 		const limit = exec?.budget ? Math.max(1, Math.min(50, exec.budget.maxRecords)) : 50;
-		const rows = await this.d.index.due(now, limit + 1);
+		const rows = await this.d.index.due(now, limit + 1, this.d.spaceId);
 		const hasMoreFromLimit = rows.length > limit;
 		const batch = hasMoreFromLimit ? rows.slice(0, limit) : rows;
+		// Quarantine removes every queued operation for the node, including
+		// later entries already read into this batch.
+		const quarantined: number[] = [];
 		let uploaded = 0;
 		let issues = 0;
 		let processed = 0;
@@ -799,8 +818,18 @@ export class SyncEngine {
 			}
 			this.assertAllowed(exec);
 			processed += 1;
+			const target = this.outboundNode(row);
+			if (!target) {
+				await this.d.index.bump(row.id, this.d.now(), this.d.spaceId);
+				await this.recordIssue('transfer-failed', '', 'queued operation has an invalid target');
+				issues++;
+				continue;
+			}
+			if (quarantined.includes(target.nodeId)) continue;
 			try {
-				if (await this.quarantineUnauthorizedOutbound(row)) {
+				if (!(await this.nodeAllows(target.nodeId, target.required))) {
+					quarantined.push(target.nodeId);
+					await this.quarantineRejectedOutbound(row, target.nodeId, target.required);
 					issues++;
 					continue;
 				}
@@ -815,19 +844,30 @@ export class SyncEngine {
 					const p = row.payload as MovePayload;
 					await this.d.http.moveNode(p.nodeId, p.newParentId);
 				}
-				await this.d.index.ack(row.id);
+				await this.d.index.ack(row.id, this.d.spaceId);
 			} catch (err) {
+				// Let the caller renew the session without consuming this batch.
+				if (err instanceof DriveApiError && err.status === 401) throw err;
 				if (err instanceof DriveApiError && err.status === 409 && err.code === 'BZ254') {
 					issues++;
-					await this.d.index.bump(row.id, now);
+					await this.d.index.bump(row.id, this.d.now(), this.d.spaceId);
 					await this.recordIssue(
 						'transfer-failed','',
 						'access generation changed during upload; will reconcile and retry',
 					);
 				} else if (err instanceof DriveApiError && (err.status === 403 || err.status === 404)) {
 					issues++;
-					await this.quarantineRejectedOutbound(row);
-				} else if (err instanceof DriveApiError && err.status < 500) {
+					quarantined.push(target.nodeId);
+					await this.quarantineRejectedOutbound(row, target.nodeId);
+				} else if (err instanceof DriveApiError && (err.status === 429 || err.status === 503)) {
+					const receivedAt = this.d.now();
+					const retryAfterMs = parseRetryAfterMs(err.retryAfter, receivedAt) ?? 0;
+					const retryAt = Math.min(Number.MAX_SAFE_INTEGER, receivedAt + retryAfterMs);
+					// SqlMirrorIndex.bump adds this backoff itself. Shift its start only
+					// by the excess so the two delays overlap instead of stacking.
+					const backoffMs = Math.min(2 ** (row.attempts + 1), 300) * 1000;
+					await this.d.index.bump(row.id, Math.max(receivedAt, retryAt - backoffMs), this.d.spaceId);
+				} else if (err instanceof DriveApiError && err.status >= 400 && err.status < 500) {
 					issues++;
 					const payload = row.payload as { nodeId?: number; branchId?: number };
 					let relPath = '';
@@ -838,9 +878,9 @@ export class SyncEngine {
 								: ((await this.d.index.getMirror(payload.nodeId))?.relPath ?? '');
 					}
 					await this.recordIssue(mapErrorToIssueCode(err), relPath, err.message);
-					await this.d.index.ack(row.id); // a 4xx never retry-loops
+					await this.d.index.ack(row.id, this.d.spaceId); // terminal client rejection
 				} else {
-					await this.d.index.bump(row.id, now); // 5xx / network — capped backoff
+					await this.d.index.bump(row.id, this.d.now(), this.d.spaceId); // 5xx / network — capped backoff
 				}
 			}
 		}
@@ -848,8 +888,8 @@ export class SyncEngine {
 	}
 
 	private outboundNode(row: OutboundRow): { nodeId: number; required: string } | null {
-		const nodeId = (row.payload as { nodeId?: number }).nodeId;
-		if (nodeId == null) return null;
+		const nodeId = (row.payload as { nodeId?: number } | null)?.nodeId;
+		if (nodeId == null || !Number.isSafeInteger(nodeId) || nodeId <= 0) return null;
 		const required = row.kind === 'upsert' ? 'modify_content'
 			: row.kind === 'delete' ? 'delete'
 			: row.kind === 'rename' ? 'rename'
@@ -858,24 +898,18 @@ export class SyncEngine {
 		return required ? { nodeId, required } : null;
 	}
 
-	private async quarantineUnauthorizedOutbound(row: OutboundRow): Promise<boolean> {
-		const target = this.outboundNode(row);
-		if (!target || await this.nodeAllows(target.nodeId, target.required)) return false;
-		await this.quarantineRejectedOutbound(row, target.required);
-		return true;
-	}
-
-	private async quarantineRejectedOutbound(row: OutboundRow, required = 'current access'): Promise<void> {
-		const target = this.outboundNode(row);
-		if (!target) {
-			await this.d.index.ack(row.id);
+	private async quarantineRejectedOutbound(row: OutboundRow, nodeId: number, required = 'current access'): Promise<void> {
+		const mirror = await this.d.index.getMirror(nodeId);
+		const node = await this.d.index.getNode(nodeId);
+		if ((node && node.spaceId !== this.d.spaceId) || (mirror && mirror.spaceId !== this.d.spaceId) || (!node && !mirror)) {
+			await this.d.index.quarantineOutbound(nodeId, '', 'permission-denied', this.d.now(), this.d.spaceId);
+			await this.recordIssue('permission-denied', '', 'queued operation has no matching node in this space');
 			return;
 		}
-		const mirror = await this.d.index.getMirror(target.nodeId);
-		const relPath = mirror?.relPath ?? (await this.d.index.relPath(target.nodeId)) ?? '';
-		await this.d.index.quarantineOutbound(target.nodeId, relPath, 'permission-denied', this.d.now());
+		const relPath = mirror?.relPath ?? (await this.d.index.relPath(nodeId)) ?? '';
+		await this.d.index.quarantineOutbound(nodeId, relPath, 'permission-denied', this.d.now(), this.d.spaceId);
 		if (row.kind === 'upsert') {
-			const outcome = await this.d.store.revoke(target.nodeId, true);
+			const outcome = await this.d.store.revoke(nodeId, true);
 			if (outcome === 'busy') {
 				await this.recordIssue(
 					'revocation-busy',relPath,
@@ -884,7 +918,7 @@ export class SyncEngine {
 				return;
 			}
 		}
-		await this.restoreAuthoritativeNode(target.nodeId);
+		await this.restoreAuthoritativeNode(nodeId);
 		await this.recordIssue(
 			'permission-denied',relPath,
 			`local operation was quarantined; ${required} permission is required`,
@@ -1029,6 +1063,7 @@ export class SyncEngine {
 
 		if (headVersionId == null) return;
 		const [head] = (await this.d.http.nodesMeta([nodeId])).filter((n) => n.nodeId === nodeId);
+		if (head && head.spaceId !== this.d.spaceId) throw new Error('drive-sync: unexpected node metadata');
 		if (!head?.contentSha256 || head.sizeBytes == null) return;
 		await this.d.store.putLocal(nodeId, {
 			contentSha256: head.contentSha256,
@@ -1097,6 +1132,9 @@ export class SyncEngine {
 		const ids = [...lastOpByNode.keys()];
 		const metas = await this.d.http.nodesMeta(ids);
 		this.assertAllowed(exec);
+		if (metas.some((meta) => meta.spaceId !== this.d.spaceId || !lastOpByNode.has(meta.nodeId))) {
+			throw new Error('drive-sync: unexpected node metadata');
+		}
 		const metaById = new Map(metas.map((m) => [m.nodeId, m]));
 
 		let downloaded = 0;
@@ -1220,7 +1258,6 @@ export class SyncEngine {
 			result = 'ok';
 		} else if (
 			mirror &&
-			mirror.diskSha256 !== null &&
 			(await this.isGenuinelyDirty(meta.nodeId, mirror.diskSha256))
 		) {
 			// Genuinely locally dirty — never clobber it. The next
@@ -1268,7 +1305,8 @@ export class SyncEngine {
 	 *  meta.contentSha256 here — the SAME check applyFile's echo branch
 	 *  already makes — silently dropping every remote update to an
 	 *  already-synced, untouched file. */
-	private async isGenuinelyDirty(nodeId: number, lastSyncedSha: string): Promise<boolean> {
+	private async isGenuinelyDirty(nodeId: number, lastSyncedSha: string | null): Promise<boolean> {
+		// A locally created file has no baseline until its first upload succeeds.
 		const current = await this.d.store.readLocalManifest(nodeId);
 		return current != null && current.contentSha256 !== lastSyncedSha;
 	}
@@ -1403,7 +1441,7 @@ export class SyncEngine {
 			const row = await this.d.index.getBranchMirror(meta.nodeId, b.id);
 			if (row && row.baseVersionId === b.headVersionId) continue; // already materialized at the current head
 			// A retry reads the sibling at drain time and needs its original base.
-			if (row && await this.d.index.hasPendingUpsert(row.nodeId, row.branchId)) {
+			if (row && await this.d.index.hasPendingUpsert(row.nodeId, row.branchId, this.d.spaceId)) {
 				await this.recordIssue(
 					'unsynced-local-edit', row.relPath,
 					'branch advanced server-side while a local upload was pending',
@@ -1468,10 +1506,11 @@ export class SyncEngine {
 	private async applyRemove(nodeId: number): Promise<'ok' | 'issue'> {
 		const mirror = await this.d.index.getMirror(nodeId);
 		if (!mirror) return 'ok'; // never synced on this device — nothing to remove
+		if (mirror.spaceId !== this.d.spaceId) throw new Error('drive-sync: unexpected mirror space');
 
 		// delete-vs-edit: edit wins (§4.4). A node this device has queued (but
 		// not yet uploaded) an edit for survives a remote trash/destroy.
-		if (await this.d.index.hasPendingUpsert(nodeId)) {
+		if (await this.d.index.hasPendingUpsert(nodeId, undefined, this.d.spaceId)) {
 			await this.recordIssue('unsynced-local-edit', mirror.relPath, 'kept a local edit instead of deleting');
 			return 'issue';
 		}
@@ -1514,6 +1553,8 @@ export class SyncEngine {
 					if (typeof page.epoch !== 'string' || !page.epoch || (epoch != null && page.epoch !== epoch) ||
 						typeof page.hasMore !== 'boolean' || typeof page.nextAfter !== 'string' ||
 						!Array.isArray(page.nodes) || !Array.isArray(page.rootCapabilities) ||
+						page.nodes.some((node) => node.spaceId !== this.d.spaceId ||
+							!Number.isSafeInteger(node.nodeId) || node.nodeId <= 0 || !Array.isArray(node.capabilities)) ||
 						(page.hasMore && (!page.nodes.length || page.nextAfter === after))) {
 						throw new Error('Incomplete visibility snapshot');
 					}
@@ -1609,7 +1650,7 @@ export class SyncEngine {
 	private async applyAccessRevocation(nodeId: number): Promise<number> {
 		const mirror=await this.d.index.getMirror(nodeId);
 		const relPath=mirror?.relPath ?? (await this.d.index.relPath(nodeId)) ?? '';
-		const pending=await this.d.index.quarantineOutbound(nodeId,relPath,'access-revoked',this.d.now());
+		const pending=await this.d.index.quarantineOutbound(nodeId,relPath,'access-revoked',this.d.now(),this.d.spaceId);
 		const branches=await this.d.index.branchMirrorsForNode(nodeId);
 		const busyItems: BusyRevocationItem[]=[];
 		// Revoke ALL branches + the main file even if one branch is busy so

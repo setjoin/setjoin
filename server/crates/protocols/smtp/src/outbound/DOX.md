@@ -6,17 +6,57 @@ recipients and raw references. The request pool has no write authority here.
 The worker waits ten seconds before its first tick, selects the oldest ten
 due pending or deferred entries and permits twenty concurrent deliveries across
 batches. Selection does not take a global singleton lock or atomically claim a
-batch. Shutdown cancels owned I/O and closes idle sessions.
+batch. Shutdown signals each delivery to stop I/O, finishes bounded database
+transitions and releases its own claims before closing idle sessions.
+
+## Claims and recovery
+
+The [claim reducer](../../../../../../sql/reducers/smtp_outbound_claim.sql)
+locks a due queue row by ID, mailbox (including NULL), attempt and selected
+`xmin`. It commits `sending` with an independent UUID, claim time, five-minute
+lease and one acceptance bit per recipient in `smtp_outbound_claims`. The
+separate logged table preserves the positional `outbound_queue_hot` drain.
+Only the winner receives the token and raw reference. A [heartbeat](lease.rs)
+renews once a minute during I/O. Every change locks queue then claim and
+checks the mailbox, attempt, token and current lease.
+Claim, checkpoint, settlement and recovery request `synchronous_commit=on`
+through transaction end, even when the worker session defaults to asynchronous
+commit. A checkpoint must reach durable storage before the next wire step.
+
+After DATA 354 or immediately before BDAT LAST, commit the recipient ordinal
+as [in flight](../../../../../../sql/reducers/smtp_outbound_progress.sql).
+A complete final 250 checkpoints that slot and first accepted MX. A complete
+4xx or 5xx clears the marker for another attempt. Shutdown can also clear it
+before the first transfer write begins. All other final responses,
+interrupted body writes and missed acknowledgements stop the entire envelope.
+Never fall back to a pooled, fresh or alternate MX with an unresolved body.
+
+[Startup and every tick](../../../../../../sql/reducers/smtp_outbound_recover.sql)
+lock up to 32 expired or legacy senders with `SKIP LOCKED`. Queue age never
+expires a claim. A shutdown release targets one matching live claim. Release
+before transfer returns the row to pending without consuming an attempt.
+Confirmed positions settle locally. An open transfer or missing legacy evidence
+puts the remaining envelope in terminal `uncertain`, visible in the jobs
+attention view. Reconcile manually before any new submission. This state
+never generates a failure DSN, a delivery claim for the unknown position,
+or an automatic retry.
+
+Recovery also holds historical pending and deferred rows marked
+`reset by startup_recovery after crash` or `failed to mark delivered`
+(including a colon and diagnostic). Preserve the original evidence and
+recognize zero-attempt uncertain handoffs during scheduled replay.
+Neither runtime role can delete sending or uncertain rows. The
+[administrative queue](../../../../domains/mail-security/DOX.md#slice-queue)
+rejects attempts to bounce or retry them. Ordinary pending submissions and
+undo of a future deferred message still use their existing paths.
 
 ## Delivery
 
 Decode every selected row before starting delivery. A failed projection stops
-the batch. Claim a due row with `UPDATE RETURNING` using its ID, mailbox,
-attempt count and selected row version. Only the winning worker reads the raw
-reference and new `xmin` claim token. Perform network I/O outside database
+the batch. Perform network I/O outside database
 transactions. A reference containing CR or LF is an inline message. Otherwise
 fetch the named object from the host's native S3 store. Never transmit a storage
-key in DATA.
+key in DATA or BDAT.
 An empty reference, a missing object or a malformed successful S3 response
 defers delivery. The host preserves the missing-key diagnostic and requires a
 valid Last-Modified header.
@@ -30,17 +70,23 @@ domain key, skips rule forwards and signs only messages whose From domain matche
 the sending domain. See [SMTP security](../../SECURITY.md).
 
 Resolve MX records in preference order for each recipient. Successful sessions
-can be reused for the same MX after RSET. A failed reuse gets a fresh connection.
+can be reused for the same MX after RSET. A failure before transfer or an
+explicit refusal permits a fresh connection.
 Idle lifetime is 60 seconds, with at most five idle sessions per host. The
-connect deadline is 30 seconds. Commands share a five-minute deadline and DATA
+connect deadline is 30 seconds. Commands share a five-minute deadline and DATA or BDAT
 gets ten minutes. Transport failures retain the failed stage, including when the
 peer times out without returning an SMTP status.
 
-EHLO recognizes STARTTLS on continuation and final capability lines. After TLS,
-send EHLO again before MAIL. RCPT TO 250 and 251 both continue to DATA. Only a
-successful final DATA reply counts as acceptance. Normalize line endings to
-CRLF, escape each initial dot, terminate an incomplete final line and send the
-separate dot line without appending a blank line to an already terminated body.
+After STARTTLS, replace capabilities with the new EHLO result. Before MAIL,
+require SMTPUTF8 for non-ASCII paths or headers and 8BITMIME for nonbinary
+eight-bit content. Binary MIME declarations, including nested parts, NUL,
+bare CR or lines over 998 octets require CHUNKING and BINARYMIME.
+After RCPT TO 250 or 251, send binary mail declared with BODY=BINARYMIME
+as one `BDAT <octets> LAST` with unchanged bytes. For DATA, wait for 354,
+normalize to CRLF, escape leading dots and terminate with a separate dot
+line without adding a blank line. Only a complete final 250 accepts either
+transfer. Replies allow up to 100 lines of 512 octets each including CRLF,
+all with the same status code.
 
 ## Commit and retry
 
@@ -63,11 +109,9 @@ separate dot line without appending a blank line to an already terminated body.
   changed claim confirm settlement. An absent receipt with the original
   sending claim proves rollback. On inconclusive evidence log the operation
   ID and stop. A receipt alone never authorizes another SMTP exchange.
-- Retry local settlement once on proven rollback. For partial acceptance,
-  the final fallback writes the same recipient positions and evidence. If
-  that fails, leave the claim unresolved for recovery. For full acceptance
-  the fallback retains the guarded defer or bounce policy. A future attempt can repeat remote delivery when local
-  settlement failed permanently, or when the final SMTP reply was lost.
+- Retry local settlement once on proven rollback. Partial acceptance gets
+  one additional local attempt. If all fail, keep the durable acceptance
+  checkpoints for the recovery worker. Never defer confirmed recipients.
 - Above 1000 pending or deferred rows, including future-due entries, log the
   depth and notify `admin:alert` with type queue_backlog and the numeric depth.
 - Submission owns publication of `mail.sent`. Transport adds no duplicate
@@ -103,12 +147,31 @@ change applies before reusing an idle connection.
   within the stored range. An omitted value defaults to one day. A successful
   none policy clears the cache. A failed persistence write leaves a valid
   in-process policy available.
-- TLS-RPT requires the exact TLSRPTv1 tag and uses the first nonempty rua.
-  Aggregate results by policy domain, MX, IP, result and UTC date, preserving
-  the first reason and URI. Record every attempted MX, including plaintext
-  success and fallback attempts. A skipped MX creates no session. An SMTP
-  refusal after successful TLS counts as transport success. A report write
-  failure is best effort. The active schema owns tls_rpt_sessions. The host
+- TLS-RPT uses the ASCII-lowercase domain for TXT discovery and recording.
+  Require the exact TLSRPTv1 tag and use the first nonempty rua. Record eligible
+  MX attempts, including plaintext success and fallback attempts. A skipped MX
+  creates no session. An SMTP refusal after successful TLS counts as transport
+  success.
+- Record one policy per attempt in `tls_rpt_sessions`. An authenticated nonempty
+  TLSA answer takes precedence for reporting. Keep every record in answer
+  order, including unsupported records and empty associations. Otherwise use
+  the effective testing or enforced MTA-STS policy, including the version,
+  mode, ordered MX patterns and effective max_age. A lookup error supplies
+  no TLSA evidence and retains its delivery failure. With neither policy,
+  store `no-policy-found`.
+- Before recording a session, [check the policy fields](../tls_rpt_parse_guard.rs).
+  The report allows up to 128 lines of 2048 bytes each and 128 MX patterns.
+  Strip a single DNS root dot from a reported MX host or pattern. Skip
+  the observation if either ends in multiple dots.
+  If the policy fails validation, log a fixed warning and skip only this
+  session. Keep the delivery decision and other sessions unchanged.
+- V036 groups sessions by domain, attempted MX, IP, result, UTC date,
+  policy type and exact JSON evidence. `policy_string` contains the policy
+  lines. `mx_host` contains only MTA-STS patterns. Strip terminal DNS dots
+  from the recorded MX and patterns. Explicit absence has two empty arrays.
+  The empty object identifies historical rows. Keep the first reason and
+  first nonempty URI per group. A fingerprint match with unequal evidence
+  leaves the aggregate unchanged. Report writes are best effort. The host
   report worker owns submission and scheduling.
 - Hybrid STARTTLS uses X25519MLKEM768 with a ten-second handshake bound clamped
   to the command deadline. Only eligible pre-certificate transport failures,
@@ -135,6 +198,9 @@ Tests check exact recipients, ACK and retry states, trace atomicity, schedule,
 mailbox isolation, report classifications, pooled reuse and DNS request counts.
 Scoped database faults exercise both COMMIT cuts, unavailable receipt lookup,
 deferred constraints and unavailable report writes.
-[pgTAP](../../../../../../sql/tests/smtp_outbound_settle.pg) checks worker
-authority, stale attempts, narrowing and atomic rollback. These checks do not
+[Settlement](../../../../../../sql/tests/smtp_outbound_settle.pg) and
+[recovery](../../../../../../sql/tests/smtp_outbound_recover.pg) pgTAP checks cover
+worker authority, expired leases, stale attempts, narrowing and atomic rollback.
+The lifecycle tests cover shutdown before and during transfer, claim renewal,
+competing workers, locked rows and lost DATA and BDAT replies. These checks do not
 change activation.

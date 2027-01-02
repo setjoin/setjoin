@@ -88,6 +88,19 @@ pub fn gate(what: Action) -> &'static [&'static str] {
     }
 }
 
+fn migration_target(query: Option<&str>) -> Option<String> {
+    let (fields, malformed) = parse_query(query);
+    if malformed {
+        return None;
+    }
+    let mut targets = fields.into_iter().filter(|(key, _)| key == "target");
+    match targets.next() {
+        None => Some(String::new()),
+        Some((_, value)) if !value.is_empty() && targets.next().is_none() => Some(value),
+        _ => None,
+    }
+}
+
 fn queue_filters(query: Option<&str>) -> Option<(String, i32, i32)> {
     let (pairs, invalid) = parse_query(query);
     if invalid {
@@ -201,14 +214,11 @@ pub async fn handle_authorized(
             let Some(storage) = storage else {
                 return db_error();
             };
-            let (fields, malformed) = parse_query(r.uri().query());
-            let mut targets = fields.iter().filter(|(key, _)| key == "target");
-            let requested = targets.next().map_or("", |(_, value)| value.as_str());
-            if malformed || targets.next().is_some() {
+            let Some(requested) = migration_target(r.uri().query()) else {
                 return problem(400, "invalid migration target");
-            }
+            };
             match storage
-                .start_migration(factory, user_principal, admin, operation, requested)
+                .start_migration(factory, user_principal, admin, operation, &requested)
                 .await
             {
                 Ok(body) => reply(body, 202),
@@ -350,6 +360,23 @@ pub async fn handle_authorized(
                 Ok(None) => problem(404, "migration not found"),
                 Err(_) => db_error(),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migration_target;
+
+    #[test]
+    fn only_an_omitted_migration_target_selects_the_default() {
+        assert_eq!(migration_target(None).as_deref(), Some(""));
+        assert_eq!(
+            migration_target(Some("target=posix")).as_deref(),
+            Some("posix")
+        );
+        for query in ["target=", "target", "target=oss&target=", "target=%zz"] {
+            assert_eq!(migration_target(Some(query)), None, "{query}");
         }
     }
 }

@@ -61,6 +61,36 @@ describe('OfficeWorkspaceShell', () => {
 		},
 	);
 
+	it.each(['unknown', 'constructor'])('blocks an unsupported editor family %s at a valid pin', async family => {
+		const { rerender, onSave } = openWorkspace();
+		const pending = Promise.withResolvers<void>();
+		onSave.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Save new version'));
+		await rerender({ family: family as Props['family'] });
+		expect(screen.getByRole('alert')).toHaveTextContent('Unsupported document format');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ family: 'word' });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		expect(button('Save new version')).toBeEnabled();
+	});
+
+	it('requires explicit ownership to write or release a checkout', async () => {
+		const { rerender, onRelease, onSave } = openWorkspace({ checkout: mine });
+		await fireEvent.click(button('Release checkout'));
+		await rerender({ checkout: { ownedByMe: 'false' as unknown as boolean, holderName: 'Jo' } });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Release checkout' })).toBeNull();
+		expect(button('Save new version')).toBeDisabled();
+		expect(button('Open in desktop app')).toBeDisabled();
+		await fireEvent.click(button('Save new version'));
+		expect(onSave).not.toHaveBeenCalled();
+		expect(onRelease).not.toHaveBeenCalled();
+	});
+
 	it('roves through the toolbar and dispatches every action against the same pin', async () => {
 		const { onSave, onVersionHistory, onExport, onOpenDesktop } = openWorkspace();
 		const bar = screen.getByRole('toolbar', { name: 'Document actions' });
@@ -126,6 +156,20 @@ describe('OfficeWorkspaceShell', () => {
 		expect(trigger).not.toBeInTheDocument();
 	});
 
+	it('requires a fresh release confirmation when the editor family changes at the same pin', async () => {
+		const { rerender, onRelease } = openWorkspace({ checkout: mine });
+		await fireEvent.click(button('Release checkout'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		const releaseSheet = vi.fn();
+		await rerender({ family: 'sheet', onRelease: releaseSheet });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onRelease).not.toHaveBeenCalled();
+		expect(releaseSheet).not.toHaveBeenCalled();
+		await fireEvent.click(button('Release checkout'));
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Release checkout' }));
+		expect(releaseSheet).toHaveBeenCalledExactlyOnceWith(21);
+	});
+
 	it('closes a stale release prompt and gates edits after checkout ownership changes', async () => {
 		const { rerender, onSave, onOpenDesktop, onRelease } = openWorkspace({ checkout: mine });
 		await fireEvent.click(button('Release checkout'));
@@ -172,6 +216,33 @@ describe('OfficeWorkspaceShell', () => {
 		expect(button('Save new version')).toBeEnabled();
 		expect(screen.queryByText(/Offline/)).toBeNull();
 		expect(editor()).toHaveValue('Local edits');
+	});
+
+	it('keeps desktop handoff unavailable through reconnect retries until the host confirms it is online', async () => {
+		const { rerender, onReconnect, onOpenDesktop, onSave } = openWorkspace({ offline: true });
+		const retry = button('Reconnect');
+		const desktop = button('Open in desktop app');
+		onReconnect.mockRejectedValueOnce(new Error('No connection')).mockResolvedValueOnce(undefined);
+		await activate(retry, 'Enter');
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not reconnect. Try again.');
+		expect(retry).toBeEnabled();
+		expect(desktop).toBeDisabled();
+
+		await activate(retry, ' ');
+		expect(await screen.findByText('Reconnect requested.')).toHaveAttribute('role', 'status');
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(onReconnect.mock.calls).toEqual([[], []]);
+		expect(desktop).toBeDisabled();
+		await fireEvent.click(desktop);
+		expect(onOpenDesktop).not.toHaveBeenCalled();
+
+		await rerender({ offline: false });
+		expect(retry).not.toBeInTheDocument();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		await activate(desktop, 'Enter');
+		expect(onOpenDesktop).toHaveBeenCalledExactlyOnceWith(21);
+		expect(screen.getByRole('status')).toHaveTextContent('Sent to the desktop app.');
+		expect(onSave).not.toHaveBeenCalled();
 	});
 
 	it('unmounts the editor, metadata and pending confirmation on revocation', async () => {

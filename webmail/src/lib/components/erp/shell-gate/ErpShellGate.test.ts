@@ -105,6 +105,23 @@ describe('ERP shell preview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Purchase orders');
 	});
 
+	it('clears a revoked preview even if the snapshot repeats the old grant', async () => {
+		const { rerender } = render(ErpShellGate, { props: { snapshot } });
+		const status = screen.getByRole('status');
+		await fireEvent.click(screen.getByRole('button', { name: 'Sales' }));
+		expect(status).toHaveTextContent('Quotations and sales orders.');
+
+		const bindings = [sales, { ...sales, active: false }, { ...sales, role: 'buyer' }];
+		await rerender({ snapshot: { ...snapshot, bindings } });
+		expect(screen.getAllByRole('button').map(button => button.textContent?.trim())).toEqual(['Purchasing']);
+		expect(status).toHaveTextContent('Please select');
+		expect(status).not.toHaveTextContent('Quotations');
+
+		await rerender({ snapshot });
+		expect(screen.getByRole('button', { name: 'Sales' })).not.toHaveAttribute('aria-current');
+		expect(status).toHaveTextContent('Please select');
+	});
+
 	it('withholds company and module metadata for a guest', () => {
 		const session = { ...snapshot.session, guest: true };
 		render(ErpShellGate, { props: { snapshot: { ...snapshot, session } } });

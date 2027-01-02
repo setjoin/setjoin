@@ -63,6 +63,9 @@ describe('XLSX print area and PDF export', () => {
 			await fireEvent.keyDown(submit, { key: 'Tab' });
 			expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus();
 			tab('Active sheet').focus();
+			expect(await fireEvent.keyDown(tab('Active sheet'), { key: 'ArrowLeft', altKey: true })).toBe(true);
+			expect(await fireEvent.keyDown(tab('Active sheet'), { key: 'ArrowRight', isComposing: true })).toBe(true);
+			expect(tab('Active sheet')).toHaveAttribute('aria-selected', 'true');
 			await fireEvent.keyDown(tab('Active sheet'), { key: 'ArrowLeft' });
 			expect(tab('Custom print area')).toHaveFocus();
 			expect(tab('Custom print area')).toHaveAttribute('aria-selected', 'true');
@@ -163,6 +166,21 @@ describe('XLSX print area and PDF export', () => {
 		}));
 	});
 
+	it('enforces the inclusive repeat-row budget independently of the starting row', async () => {
+		const { form, submit, onExport } = show();
+		const rows = screen.getByLabelText('Repeat header rows');
+		for (const invalid of ['1:257', '$1048320:$1048576']) {
+			await input(rows, invalid);
+			expect(rows).toHaveAccessibleDescription(/up to 256 rows/);
+			expect(submit).toBeDisabled();
+			await fireEvent.submit(form);
+			expect(onExport).not.toHaveBeenCalled();
+		}
+		await input(rows, '$1048321:$1048576');
+		await fireEvent.click(submit);
+		expect(onExport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ repeatHeaderRows: '1048321:1048576' }));
+	});
+
 	it('blocks silent submission and requires fresh approval after scope or error changes', async () => {
 		const { rerender, submit, form, onExport } = show({ formulaErrors: null });
 		expect(screen.getByRole('status')).toHaveTextContent('Waiting for the formula check');
@@ -194,6 +212,27 @@ describe('XLSX print area and PDF export', () => {
 		}));
 	});
 
+	it('keeps whole-sheet approval across selection changes but requires review of a new check', async () => {
+		const { rerender, submit } = show({ formulaErrors: ['#REF!'] });
+		await fireEvent.click(acknowledge());
+		await rerender({ selection: 'B2' });
+		expect(acknowledge()).toBeChecked();
+		expect(submit).toBeEnabled();
+		await rerender({ formulaErrors: ['#REF!'] });
+		expect(acknowledge()).not.toBeChecked();
+		expect(submit).toBeDisabled();
+	});
+
+	it('blocks export when the formula check has a missing result', async () => {
+		const formulaErrors = ['#REF!'];
+		Reflect.deleteProperty(formulaErrors, 0);
+		const { form, submit, onExport } = show({ formulaErrors });
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for the formula check');
+		expect(submit).toBeDisabled();
+		await fireEvent.submit(form);
+		expect(onExport).not.toHaveBeenCalled();
+	});
+
 	it('displays only recognized codes and clears approval when access changes', async () => {
 		const { rerender, submit, form, onExport, onCancel } = show({
 			formulaErrors: ['#REF!', '#DIV/0!', ' #spill! ', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#REF!', 'sensitive cell content']
@@ -220,6 +259,35 @@ describe('XLSX print area and PDF export', () => {
 		expect(onExport).not.toHaveBeenCalled();
 		await fireEvent.keyDown(form, { key: 'Escape' });
 		expect(onCancel).toHaveBeenCalledOnce();
+	});
+
+	it.each(['success', 'failure'])('ignores a late export %s after the active sheet changes', async outcome => {
+		const { submit, form, onExport, rerender } = show();
+		const pending = Promise.withResolvers<void>();
+		onExport.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(submit);
+		await rerender({ activeSheet: 'Costs' });
+		expect(submit).toBeDisabled();
+		if (outcome === 'success') pending.resolve();
+		else pending.reject(new Error('Previous sheet'));
+		await pending.promise.catch(() => {});
+		await tick();
+		expect(screen.getByRole('dialog')).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(form).toHaveAttribute('aria-busy', 'false');
+		expect(submit).toBeEnabled();
+		await fireEvent.click(submit);
+		expect(onExport).toHaveBeenLastCalledWith(expect.objectContaining({ activeSheet: 'Costs' }));
+	});
+
+	it('clears a failed export when another sheet becomes active', async () => {
+		const { submit, onExport, rerender } = show();
+		onExport.mockRejectedValueOnce(new Error('Previous sheet'));
+		await fireEvent.click(submit);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Try again');
+		await rerender({ activeSheet: 'Costs' });
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(submit).toBeEnabled();
 	});
 
 	it('keeps the revocation alert open when a pending export succeeds', async () => {

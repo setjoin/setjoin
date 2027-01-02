@@ -247,11 +247,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                 .await;
                 return c.problem(403, "Forbidden", &id);
             };
-            if roles::is_write(what)
-                && r.headers()
-                    .get("x-audit-reason")
-                    .is_none_or(|v| v.as_bytes().is_empty())
-            {
+            if roles::is_write(what) && missing_audit_reason(r.headers()) {
                 if let Err(failure) = setjoin_admin_identity::check_missing_reason(
                     &factory,
                     &admin_proof,
@@ -677,6 +673,13 @@ fn no_content(c: &RequestContext, id: &str) -> Response<Body> {
     setjoin_http_wire::response::no_content(c.identity.proto, id)
 }
 
+pub(crate) fn missing_audit_reason(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get("x-audit-reason")
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .is_none_or(|reason| reason.trim().is_empty())
+}
+
 pub(crate) fn reason_problem(
     failure: setjoin_admin_identity::ReasonFailure,
     c: &RequestContext,
@@ -691,11 +694,86 @@ pub(crate) fn reason_problem(
     }
 }
 
+pub(crate) fn protection_response<T, E>(
+    audit: CommandOutcome<T, E>,
+    c: &RequestContext,
+    id: &str,
+    denied: impl FnOnce() -> Response<Body>,
+) -> Response<Body> {
+    match audit {
+        CommandOutcome::Committed(_) => denied(),
+        CommandOutcome::RolledBack(_) => c.problem(500, "protection audit failed", id),
+        CommandOutcome::Unknown { .. } => crate::admin_identity_v2::unknown_outcome(c, id),
+    }
+}
+
 #[cfg(test)]
 mod response_projection {
-    use super::internal_problem;
+    use super::{internal_problem, missing_audit_reason};
     use crate::problems::response_projection::*;
     use serde_json::json;
+    use setjoin_pg::{CommandOutcome, Rejection};
+
+    #[tokio::test]
+    async fn protection_denial_requires_a_committed_audit() {
+        let ctx = context();
+        let path = "/admin/users/42";
+        let render = |audit| {
+            super::protection_response(audit, &ctx, REQUEST_ID, || {
+                super::reducer(403, "BZ065", "protected", "review", path, &ctx, REQUEST_ID)
+            })
+        };
+        assert_reducer(
+            render(CommandOutcome::Committed(())),
+            "BZ065",
+            403,
+            "protected",
+            path,
+            "review",
+        )
+        .await;
+        assert_problem(
+            render(CommandOutcome::RolledBack(Rejection::Body(failure(
+                "XX000",
+            )))),
+            500,
+            "protection audit failed",
+            "",
+            None,
+            json!({}),
+        )
+        .await;
+        assert_problem(
+            render(CommandOutcome::Unknown {
+                operation: setjoin_contracts::ids::OperationId([1; 16]),
+            }),
+            503,
+            "operation outcome unknown",
+            "",
+            None,
+            json!({}),
+        )
+        .await;
+    }
+
+    #[test]
+    fn blank_or_unreadable_audit_reason_requires_policy_check() -> Result<(), crate::BoxError> {
+        let mut headers = hyper::HeaderMap::new();
+        assert!(missing_audit_reason(&headers));
+        for reason in [b"".as_slice(), b" \t ", "\u{2003}".as_bytes(), b"\xff"] {
+            headers.insert(
+                "x-audit-reason",
+                hyper::header::HeaderValue::from_bytes(reason)?,
+            );
+            assert!(missing_audit_reason(&headers));
+        }
+        headers.insert(
+            "x-audit-reason",
+            hyper::header::HeaderValue::from_bytes(" révision ".as_bytes())?,
+        );
+        assert!(!missing_audit_reason(&headers));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn identity_service_failure_preserves_the_public_instance() {

@@ -95,13 +95,7 @@ fn inline_type(file: PreviewFile<'_>) -> Option<&'static str> {
     {
         Some("image/png")
     } else if is("image/jpeg", "jpg") || is("image/jpeg", "jpeg") {
-        // The first segment length includes the length field itself.
-        let [0xff, 0xd8, 0xff, 0xc0..=0xcf | 0xdb..=0xfe, segment @ .., 0xff, 0xd9] = body else {
-            return None;
-        };
-        let size = usize::from(u16::from_be_bytes(*segment.first_chunk()?));
-        (size >= 2 && matches!(segment.get(size..)?, [0xff, 0xc0..=0xfe, ..]))
-            .then_some("image/jpeg")
+        crate::upload_scan_gate::jpeg_framing(body).then_some("image/jpeg")
     } else if is("image/gif", "gif")
         && body.len() >= 24
         && matches!(body.first_chunk::<6>()?, b"GIF87a" | b"GIF89a")
@@ -133,22 +127,37 @@ fn sized_payload(bytes: &[u8]) -> Option<&[u8]> {
     (usize::try_from(u32::from_le_bytes(*size)).ok()? == payload.len()).then_some(payload)
 }
 
+// After the FourCC, the chunk length excludes the zero pad on odd-sized data.
+// The enclosing RIFF length includes that pad.
+fn riff_chunk(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (size, bytes) = bytes.split_first_chunk::<4>()?;
+    let size = usize::try_from(u32::from_le_bytes(*size)).ok()?;
+    let (data, rest) = bytes.split_at_checked(size)?;
+    let rest = if size.is_multiple_of(2) {
+        rest
+    } else {
+        rest.strip_prefix(b"\0")?
+    };
+    Some((data, rest))
+}
+
 fn riff_type(body: &[u8]) -> Option<&'static str> {
     let payload = sized_payload(body.strip_prefix(b"RIFF")?)?;
     if payload.starts_with(b"WAVEfmt \x10\0\0\0\x01\0") {
         // PCM with the standard 16-byte fmt chunk and one data chunk.
-        let data = sized_payload(payload.get(28..)?.strip_prefix(b"data")?)?;
-        return (!data.is_empty()).then_some("audio/wav");
+        let (data, rest) = riff_chunk(payload.get(28..)?.strip_prefix(b"data")?)?;
+        return (!data.is_empty() && rest.is_empty()).then_some("audio/wav");
     }
     let (kind, rest) = payload.strip_prefix(b"WEBP")?.split_first_chunk::<4>()?;
-    let (size, chunks) = rest.split_first_chunk::<4>()?;
-    let size = usize::try_from(u32::from_le_bytes(*size)).ok()?;
-    let first = chunks.get(..size)?;
+    let (first, mut rest) = riff_chunk(rest)?;
     match kind {
-        b"VP8 " if size >= 10 && first.get(3..6)? == b"\x9d\x01\x2a" => {}
-        b"VP8L" if size >= 5 && first.starts_with(b"\x2f") => {}
-        b"VP8X" if size == 10 && chunks.len() > 18 => {}
+        b"VP8 " if first.len() >= 10 && first.get(3..6)? == b"\x9d\x01\x2a" => {}
+        b"VP8L" if first.len() >= 5 && first.starts_with(b"\x2f") => {}
+        b"VP8X" if first.len() == 10 && rest.len() > 8 => {}
         _ => return None,
+    }
+    while !rest.is_empty() {
+        (_, rest) = riff_chunk(rest.get(4..)?)?;
     }
     Some("image/webp")
 }
@@ -321,6 +330,37 @@ mod tests {
             }
             attachment(file(name, mime, &[body, b"<html>"].concat()));
         }
+    }
+
+    #[test]
+    fn riff_padding_is_counted_only_in_the_container_length() -> Result<(), Denial> {
+        // One unsigned 8-bit PCM sample and an odd-sized lossless image chunk.
+        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\
+            \x40\x1f\0\0\x01\0\x08\0data\x01\0\0\0\x80\0";
+        let webp = b"RIFF\x12\0\0\0WEBPVP8L\x05\0\0\0\x2f\0\0\0\0\0";
+        for (name, mime, body) in [
+            ("a.wav", "audio/wav", wav.as_slice()),
+            ("a.webp", "image/webp", webp.as_slice()),
+        ] {
+            let plan = GUARD.plan_preview(file(name, mime, body))?;
+            assert_eq!(plan.content_disposition, "inline");
+            assert_eq!(plan.content_type, mime);
+
+            let mut invalid = body.to_vec();
+            let pad = invalid.len() - 1;
+            invalid[pad] = 1;
+            attachment(file(name, mime, &invalid));
+            invalid.pop();
+            invalid[4] -= 1; // Keep the outer length exact despite the missing pad.
+            attachment(file(name, mime, &invalid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn webp_rejects_incomplete_following_chunks_even_with_exact_riff_length() {
+        let truncated = b"RIFF\x1c\0\0\0WEBPVP8L\x06\0\0\0\x2f\0\0\0\0\0EXIF\x04\0\0\0ab";
+        attachment(file("a.webp", "image/webp", truncated));
     }
 
     #[test]

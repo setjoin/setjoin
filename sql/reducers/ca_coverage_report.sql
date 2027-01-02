@@ -26,15 +26,31 @@
 --
 -- Read-only: no BZ codes, no audit, no notify (same pattern as ca_policy_impact).
 
-CREATE OR REPLACE FUNCTION ca_coverage_report()
+-- The request pool evaluates only live policies. OFFSET 0 prevents
+-- PostgreSQL from treating this projection as an updatable view.
+CREATE OR REPLACE VIEW public.ca_runtime_policies
+WITH (security_barrier = true) AS
+SELECT id, name, priority, state, scope_type, scope_target,
+       exclude_users, exclude_groups, conditions, actions
+FROM public.conditional_access_policies
+WHERE deleted_at IS NULL AND state IN ('on', 'report_only')
+OFFSET 0;
+
+REVOKE ALL ON TABLE public.ca_runtime_policies FROM PUBLIC, setjoin_app, setjoin_worker;
+GRANT SELECT ON TABLE public.ca_runtime_policies TO setjoin_app;
+
+CREATE OR REPLACE FUNCTION public.ca_coverage_report()
 RETURNS JSONB AS $$
 DECLARE
     v_gaps     JSONB;
     v_shadowed JSONB;
 BEGIN
+    IF NOT public.rls_caller_is_privileged() THEN
+        RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+    END IF;
+
     -- ── Gap check ─────────────────────────────────────────────────────────────
     -- Live policy = state != 'off' AND deleted_at IS NULL
-    -- ponytail: VALUES list + LEFT JOIN lets us check all protocols in one scan.
     SELECT jsonb_agg(
         jsonb_build_object(
             'kind',     proto.kind,
@@ -52,7 +68,7 @@ BEGIN
         ('scope',       'group',  'warning')
     ) AS proto(kind, detail, severity)
     WHERE NOT EXISTS (
-        SELECT 1 FROM conditional_access_policies p
+        SELECT 1 FROM public.conditional_access_policies p
         WHERE p.deleted_at IS NULL
           AND p.state <> 'off'
           AND CASE proto.kind
@@ -78,16 +94,16 @@ BEGIN
         ) ORDER BY p.priority, q.priority
     )
     INTO v_shadowed
-    FROM conditional_access_policies p
-    JOIN conditional_access_policies q
+    FROM public.conditional_access_policies p
+    JOIN public.conditional_access_policies q
       ON q.deleted_at IS NULL
      AND q.state <> 'off'
      AND q.priority < p.priority
      -- P.conditions is a superset of Q.conditions → P @> Q
      AND p.conditions @> q.conditions
      -- same runtime-equivalent first action across canonical and schema-v1 forms
-     AND ca_policy_effective_action(p.actions)
-       = ca_policy_effective_action(q.actions)
+     AND public.ca_policy_effective_action(p.actions)
+       = public.ca_policy_effective_action(q.actions)
     WHERE p.deleted_at IS NULL
       AND p.state <> 'off';
 
@@ -96,4 +112,7 @@ BEGIN
         'shadowed', COALESCE(v_shadowed, '[]'::jsonb)
     );
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
+
+REVOKE ALL ON FUNCTION public.ca_coverage_report() FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.ca_coverage_report() TO setjoin_worker;

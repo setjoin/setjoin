@@ -285,14 +285,22 @@ impl Dispatcher {
         } else {
             Wakeup::Changed
         };
-        let delivery = if live(session.device) == Some(session) {
+        let current = live(session.device);
+        let delivery = if current == Some(session) {
             send(session, wakeup)
         } else {
             Delivery::Revoked
         };
         let result = match delivery {
             Delivery::Revoked => {
-                self.revoke(session)?;
+                // A replacement can skip generations between delivery attempts.
+                let mut revoked = session;
+                if let Some(newer) = current
+                    .filter(|s| s.device == session.device && s.generation > session.generation)
+                {
+                    revoked.generation = newer.generation - 1;
+                }
+                self.revoke(revoked)?;
                 Dispatch::Suppressed
             }
             Delivery::Retry if wakeup == Wakeup::Changed => {
@@ -557,6 +565,44 @@ mod tests {
         );
         assert_eq!(queue.next_due_utc(), None);
         assert_eq!(queue.arm(NEW, 60, 62), Err(Error::Revoked));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_fences_skipped_generations_only_for_the_same_device() -> Result<(), Error> {
+        for session in [EAS, MAPI] {
+            let current = Session {
+                generation: NEW.generation + 1,
+                ..session
+            };
+            let mut queue = Dispatcher::new(1)?;
+            queue.arm(EAS, 60, 0)?;
+            queue.enqueue(EAS, 1)?;
+            assert_eq!(
+                dispatch(&mut queue, 1, EAS, Delivery::Retry)?,
+                Some(Dispatch::RetryAt(2))
+            );
+            let mut sent = false;
+            assert_eq!(
+                queue.dispatch_next(
+                    2,
+                    |_| Some(current),
+                    |_, _| {
+                        sent = true;
+                        Delivery::Delivered
+                    }
+                )?,
+                Some(Dispatch::Suppressed)
+            );
+            assert!(!sent);
+            assert_eq!(queue.next_due_utc(), None);
+            if session == EAS {
+                assert_eq!(queue.arm(NEW, 60, 2), Err(Error::Revoked));
+                assert_eq!(queue.arm(current, 60, 2)?, 62);
+            } else {
+                assert_eq!(queue.arm(NEW, 60, 2)?, 62);
+            }
+        }
         Ok(())
     }
 

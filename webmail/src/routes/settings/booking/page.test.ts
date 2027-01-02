@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { t } from '$lib/i18n';
 import BookingSettingsPage from './+page.svelte';
 
 const { listBookingPages, upsertBookingPage, deleteBookingPage, BookingFeatureOffError } = vi.hoisted(() => {
@@ -168,6 +169,26 @@ describe('booking availability and save feedback (#897)', () => {
 		expect(upsertBookingPage).toHaveBeenCalledWith(expect.objectContaining({ availability: [] }));
 	});
 
+	it('keeps questions added in the same clock tick independently removable', async () => {
+		await edit();
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(1800000000000);
+		try {
+			await fireEvent.click(button(t('booking.settings.addQuestion')));
+			await fireEvent.click(button(t('booking.settings.addQuestion')));
+		} finally {
+			clock.mockRestore();
+		}
+		const labels = screen.getAllByLabelText(t('booking.settings.questionLabel'));
+		expect(labels).toHaveLength(2);
+		await fireEvent.input(labels[1], { target: { value: 'Topic' } });
+		await fireEvent.click(screen.getAllByRole('button', { name: t('common.remove') })[0]);
+		expect(screen.getByLabelText(t('booking.settings.questionLabel'))).toHaveValue('Topic');
+		await fireEvent.click(button('Save'));
+		expect(upsertBookingPage).toHaveBeenCalledWith(expect.objectContaining({
+			questions: [expect.objectContaining({ label: 'Topic' })]
+		}));
+	});
+
 	it('keeps every existing window of the same weekday in an unchanged schedule', async () => {
 		const availability = [
 			{ dow: 1, start: '09:00', end: '11:00' },
@@ -220,6 +241,16 @@ describe('booking availability and save feedback (#897)', () => {
 			expect(title).toHaveValue('Retained draft');
 			expect(screen.getByRole('status')).not.toHaveTextContent('Saved');
 			expect(button('Save')).toBeDisabled();
+			await fireEvent.click(button(t('booking.settings.editAfterCheck')));
+			const tuesday = screen.getByRole('switch', { name: 'Tuesday' });
+			await fireEvent.click(tuesday);
+			await fireEvent.input(field(/Tuesday.*end time/i), { target: { value: '16:45' } });
+			await fireEvent.click(tuesday);
+			expect(button('Save')).toBeDisabled();
+			await fireEvent.submit(button('Save').closest('form')!);
+			expect(upsertBookingPage).toHaveBeenCalledOnce();
+			await fireEvent.input(field(/Monday.*end time/i), { target: { value: '16:45' } });
+			expect(button('Save')).toBeEnabled();
 		} finally {
 			pending.resolve([]);
 		}

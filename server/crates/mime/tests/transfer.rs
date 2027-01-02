@@ -91,6 +91,29 @@ fn transfer_errors_are_distinguishable_and_opaque_identity_is_byte_exact() {
 }
 
 #[test]
+fn rewrite_preserves_implicit_digest_messages_and_edits_only_text() {
+    use setjoin_mime::rewrite_text_parts;
+
+    let digest = concat!(
+        "Content-Type: Multipart/Digest; boundary=d\r\n\r\n",
+        "--d\r\n\r\nSubject: enclosed\r\n\r\noriginal\r\n\r\n",
+        "--d\r\nContent-Type: text/plain\r\n\r\neditable\r\n",
+        "--d\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n",
+        "--m\r\n\r\neditable\r\n--m--\r\n--d--\r\n"
+    );
+    for wire in [
+        digest.to_owned(),
+        format!("Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\n{digest}--o--\r\n"),
+    ] {
+        let result = rewrite_text_parts(wire.as_bytes(), &mut |_, bytes| {
+            assert_eq!(bytes, b"editable");
+            Ok(Some(b"changed".to_vec()))
+        });
+        assert_eq!(result, Ok(wire.replace("editable", "changed").into_bytes()));
+    }
+}
+
+#[test]
 fn rewrite_preserves_headers_boundaries_and_nontext_parts() {
     use setjoin_mime::{rewrite_text_parts, TextPart};
     let head="Content-Type: multipart/mixed; boundary=MixedCase\r\n\r\npreamble\r\n--MixedCase\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n";

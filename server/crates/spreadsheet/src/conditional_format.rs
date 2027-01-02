@@ -1548,7 +1548,7 @@ pub(crate) fn apply_grid_edit_to_cf(
                         formula_sheet,
                         edited_sheet,
                         edit,
-                    );
+                    )?;
                 }
                 CfRuleKind::CellIs { formulas, .. } => {
                     for f in formulas.iter_mut() {
@@ -1557,7 +1557,7 @@ pub(crate) fn apply_grid_edit_to_cf(
                             formula_sheet,
                             edited_sheet,
                             edit,
-                        );
+                        )?;
                     }
                 }
                 CfRuleKind::ContainsText { .. }
@@ -1606,6 +1606,59 @@ mod tests {
         );
         let doc = parse_xml(&xml, "test")?;
         parse_conditional_formatting(doc.root_element(), "test", &mut 1, 0, &mut 0)
+    }
+
+    #[test]
+    fn grid_edits_propagate_expression_and_cell_is_translation_failures() -> Result<()> {
+        let expression = |text: &str| CfRuleKind::Expression {
+            formula: text.into(),
+        };
+        let between = |low: &str, high: &str| CfRuleKind::CellIs {
+            operator: CfOperator::Between,
+            formulas: vec![low.into(), high.into()],
+        };
+        for (sheet, kind, after_deletion) in [
+            (0, expression("=$A$1048576>0"), expression("=#REF!>0")),
+            (
+                1,
+                between("=Data!B2", "data!$XFD$4"),
+                between("=Data!B2", "#REF!"),
+            ),
+        ] {
+            let mut book = Workbook::with_sheet_name("Data")?;
+            book.add_sheet("Rules")?;
+            book.set_cell_value(0, a1("A1"), CellValue::Number(5.0))?;
+            for (owner, priority, predicate) in [(0, 1, expression("A1>0")), (sheet, 2, kind)] {
+                book.add_conditional_format(
+                    owner,
+                    ConditionalFormatRule::new(
+                        vec![(a1("B2"), a1("C4"))],
+                        priority,
+                        false,
+                        predicate,
+                        CfStyle::default(),
+                    ),
+                )?;
+            }
+            let before = book.to_bytes()?;
+            let result = if sheet == 0 {
+                book.insert_rows(0, 1, 1)
+            } else {
+                book.insert_columns(0, 1, 1)
+            };
+            assert!(matches!(result, Err(Error::Conflict(_))));
+            assert_eq!(book.to_bytes()?, before);
+            if sheet == 0 {
+                book.delete_rows(0, CellAddr::MAX_ROW, 1)?;
+            } else {
+                book.delete_columns(0, CellAddr::MAX_COLUMN, 1)?;
+            }
+            let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+            let rule = reopened.conditional_formats(sheet).last().expect("rule");
+            assert_eq!(rule.kind, after_deletion);
+            assert_eq!(rule.sqref, [(a1("B2"), a1("C4"))]);
+        }
+        Ok(())
     }
 
     #[test]

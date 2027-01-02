@@ -624,9 +624,29 @@ fn custom_properties_require_one_well_formed_xml_document() {
         "<Properties/><Properties/>",
         "<Properties/><?xml version='1.0'?>",
         "<Properties/>trailing",
+        "<Properties/>\x0c",
         "<?xml?><Properties/>",
     ] {
         let bytes = docx_with(&[("docProps/custom.xml", xml.as_bytes())]);
+        assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn invalid_xml_characters_cannot_clear_mark_as_final() {
+    for value in [
+        b"tr\xffue".as_slice(),
+        b"<![CDATA[tr\xffue]]>",
+        b"tr\0ue",
+        "tr\u{ffff}ue".as_bytes(),
+    ] {
+        let xml = [
+            br#"<Properties><property name="_MarkAsFinal"><bool>"#.as_slice(),
+            value,
+            b"</bool></property></Properties>",
+        ]
+        .concat();
+        let bytes = docx_with(&[("docProps/custom.xml", &xml)]);
         assert_blocked(&run("broken.docx", &bytes), AdmissionReason::InvalidXml);
     }
 }
@@ -986,6 +1006,9 @@ fn extension_and_declared_format_mismatches_are_blocked() {
 fn declared_mime_requires_an_exact_package_type_before_parameters() {
     let docx = docx_with(&[]);
     for mime in [
+        "",
+        " \t ",
+        "; charset=utf-8",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document.extra; x=y",
         "application/x-ms-word",
@@ -1528,6 +1551,61 @@ fn active_content_dominates_read_only_and_keeps_protection_evidence() {
 }
 
 #[test]
+fn internal_relationships_cannot_target_external_locations() {
+    let assess = |target: &str, mode: &str| {
+        let rels = format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}">
+                <Relationship Id="rId1" Type="{REL_NS}/hyperlink" Target="{target}" {mode}/>
+            </Relationships>"#
+        );
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", rels.as_bytes())]);
+        run("links.docx", &bytes)
+    };
+    for mode in ["", r#"TargetMode="Internal""#] {
+        for target in [
+            "https://example.invalid/reference",
+            "mailto&#58;user@example.invalid",
+            "//example.invalid/reference",
+            r"\\example.invalid\reference",
+        ] {
+            assert_blocked(&assess(target, mode), AdmissionReason::InvalidXml);
+        }
+        assert_eq!(
+            assess("document.xml#section:1", mode).outcome,
+            AdmissionOutcome::Editable
+        );
+    }
+}
+
+#[test]
+fn passive_external_relationships_require_a_recognized_type_uri() {
+    let assess = |kind: &str| {
+        let rels = external_relationship(kind, "https://example.invalid/reference");
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", &rels)]);
+        run("links.docx", &bytes)
+    };
+    for kind in [
+        "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+        "http://schemas.microsoft.com/office/2007/relationships/media",
+    ] {
+        assert_eq!(assess(kind).outcome, AdmissionOutcome::Editable);
+    }
+    for kind in [
+        "urn:unrelated/hyperlink",
+        "https://example.invalid/image",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/Hyperlink",
+    ] {
+        let report = assess(kind);
+        assert_external(&report, AdmissionReason::ActiveContentPresent);
+        assert!(report
+            .active_content
+            .iter()
+            .any(|finding| finding.kind == ActiveContentKind::ExternalReference));
+    }
+}
+
+#[test]
 fn passive_external_hyperlinks_do_not_make_a_file_active() {
     let hyperlink = external_relationship(
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
@@ -1702,6 +1780,33 @@ fn enforced_and_recommended_protection_is_read_only_and_keeps_the_original() {
         .protection
         .iter()
         .any(|finding| finding.kind == ProtectionKind::MarkedAsFinal));
+}
+
+#[test]
+fn namespace_declarations_cannot_mask_word_protection() {
+    let bytes = docx_with_settings(
+        r#"<w:documentProtection xmlns:enforcement="urn:example" w:enforcement="1"/>"#,
+    );
+    let report = run("protected.docx", &bytes);
+    assert_eq!(report.outcome, AdmissionOutcome::ReadOnly);
+    assert!(report
+        .protection
+        .iter()
+        .any(|finding| finding.kind == ProtectionKind::EditRestricted));
+    assert!(!report.writeback.permitted);
+}
+
+#[test]
+fn ambiguous_protection_attributes_are_blocked_in_either_order() {
+    for attributes in [
+        r#"x:enforcement="0" w:enforcement="1""#,
+        r#"w:enforcement="1" x:enforcement="0""#,
+    ] {
+        let bytes = docx_with_settings(&format!(
+            r#"<w:documentProtection xmlns:x="urn:example" {attributes}/>"#
+        ));
+        assert_blocked(&run("ambiguous.docx", &bytes), AdmissionReason::InvalidXml);
+    }
 }
 
 #[test]
@@ -2169,6 +2274,26 @@ fn xml_entity_smuggling_in_attributes_and_bool_text_is_resolved() {
 }
 
 #[test]
+fn ordinary_word_elements_require_well_formed_attributes() {
+    let assess = |body: &str| {
+        let xml =
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body>{body}</w:body></w:document>"#);
+        run("attributes.docx", &docx_with_main(xml.as_bytes()))
+    };
+    assert_eq!(
+        assess(r#"<w:p label="a &lt; b &amp; c"/>"#).outcome,
+        AdmissionOutcome::Editable
+    );
+    for body in [
+        r#"<w:p label="&bogus;"/>"#,
+        r#"<w:p label="a < b"></w:p>"#,
+        r#"<w:p label="one" label="two"/>"#,
+    ] {
+        assert_blocked(&assess(body), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
 fn malformed_xml_entities_fail_closed_as_invalid_xml() {
     let bad_attribute =
         docx_with_settings(r#"<w:documentProtection w:edit="readOnly" w:enforcement="&bogus;"/>"#);
@@ -2330,19 +2455,245 @@ fn malformed_secondary_xml_and_duplicate_content_type_overrides_are_blocked() {
 }
 
 #[test]
-fn main_part_target_edges_and_empty_zip_fail_closed() {
-    let traversal = zip(&[
-        (
-            "[Content_Types].xml".to_owned(),
-            content_types(&[("word/document.xml", WORD_CT)]),
-        ),
-        ("_rels/.rels".to_owned(), root_rels("../word/document.xml")),
-        ("word/document.xml".to_owned(), word_document()),
-    ]);
-    assert_blocked(
-        &run("traversal.docx", &traversal),
-        AdmissionReason::CorruptContent,
+fn duplicate_content_type_defaults_cannot_hide_active_content() {
+    let active = ("bin", "application/vnd.ms-office.vbaProject");
+    let generic = ("BIN", "application/octet-stream");
+    for defaults in [[active, generic], [generic, active], [generic, generic]] {
+        let types = content_types_with_defaults(&[("word/document.xml", WORD_CT)], &defaults);
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+            ("word/payload.bin".to_owned(), b"synthetic".to_vec()),
+        ]);
+        assert_blocked(&run("defaults.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn opc_content_types_require_bound_names_and_direct_entries() {
+    let assess = |types: &str| {
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types.as_bytes().to_vec()),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        run("types.docx", &bytes)
+    };
+    let mapping = format!(r#"PartName="/word/document.xml" ContentType="{WORD_CT}""#);
+    let valid = format!(
+        r#"<c:Types xmlns:c="{CT_NS}" xmlns:m="{CT_NS}"><m:Override {mapping}></m:Override></c:Types>"#
     );
+    assert_eq!(assess(&valid).outcome, AdmissionOutcome::Editable);
+    for types in [
+        format!(r#"<Types xmlns="{CT_NS}">unexpected<Override {mapping}/></Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><Override {mapping}>&#65;</Override></Types>"#),
+        format!(r#"<Types><Override {mapping}/></Types>"#),
+        format!(r#"<x:Types xmlns:x="urn:other" xmlns="{CT_NS}"><Override {mapping}/></x:Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><Override xmlns="" {mapping}/></Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><x:Override {mapping}/></Types>"#),
+        format!(r#"<Types xmlns="{CT_NS}"><Wrapper><Override {mapping}/></Wrapper></Types>"#),
+        format!(
+            r#"<Types xmlns="{CT_NS}"><Default xmlns="urn:other" Extension="xml" ContentType="{WORD_CT}"/></Types>"#
+        ),
+        format!(
+            r#"<Types xmlns="{CT_NS}"><Default Extension="bin" ContentType="application/octet-stream"><Override {mapping}/></Default></Types>"#
+        ),
+    ] {
+        assert_blocked(&assess(&types), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn opc_relationships_require_bound_names_and_direct_entries_in_every_part() {
+    let assess = |rels: &str| {
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml".to_owned(),
+                content_types(&[("word/document.xml", WORD_CT)]),
+            ),
+            ("_rels/.rels".to_owned(), rels.as_bytes().to_vec()),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        run("root.docx", &bytes)
+    };
+    let link = format!(r#"Id="r1" Type="{REL_NS}/officeDocument" Target="word/document.xml""#);
+    let valid = format!(
+        r#"<r:Relationships xmlns:r="{PKG_REL_NS}"><Relationship xmlns="{PKG_REL_NS}" {link}/></r:Relationships>"#
+    );
+    assert_eq!(assess(&valid).outcome, AdmissionOutcome::Editable);
+    for rels in [
+        format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}"><Relationship {link}><![CDATA[text]]></Relationship></Relationships>"#
+        ),
+        "<Relationships/>".to_owned(),
+        format!(r#"<Relationships xmlns="{REL_NS}"><Relationship {link}/></Relationships>"#),
+        format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}"><Wrapper><Relationship {link}/></Wrapper></Relationships>"#
+        ),
+        format!(
+            r#"<r:Relationships xmlns:r="{PKG_REL_NS}"><r:Relationship xmlns:r="urn:other" {link}/></r:Relationships>"#
+        ),
+        format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}"><Relationship Id="r2" Type="{REL_NS}/image" Target="a.png"><Relationship {link}></Relationship></Relationship></Relationships>"#
+        ),
+    ] {
+        assert_blocked(&assess(&rels), AdmissionReason::InvalidXml);
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", rels.as_bytes())]);
+        assert_blocked(&run("secondary.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn content_type_attributes_must_be_unqualified_and_case_sensitive() {
+    for mapping in [
+        format!(r#"<Override x:PartName="/word/document.xml" ContentType="{WORD_CT}"/>"#),
+        format!(r#"<Override PartName="/word/document.xml" contentType="{WORD_CT}"/>"#),
+        format!(r#"<Default x:Extension="xml" ContentType="{WORD_CT}"/>"#),
+    ] {
+        let types = format!(r#"<Types xmlns="{CT_NS}" xmlns:x="urn:other">{mapping}</Types>"#);
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types.into_bytes()),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        assert_blocked(&run("types.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn content_type_overrides_require_absolute_part_names() {
+    for part in [
+        "word/document.xml",
+        "//word/document.xml",
+        "/word//document.xml",
+        "/word/./document.xml",
+        "/word/../document.xml",
+    ] {
+        let types = format!(
+            r#"<Types xmlns="{CT_NS}"><Override PartName="{part}" ContentType="{WORD_CT}"/></Types>"#
+        );
+        let bytes = zip(&[
+            ("[Content_Types].xml".to_owned(), types.into_bytes()),
+            ("_rels/.rels".to_owned(), root_rels("word/document.xml")),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        assert_blocked(&run("override.docx", &bytes), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn main_part_requires_one_recognized_internal_office_relationship() {
+    let assess = |links: &str, main: Vec<u8>| {
+        let rels = format!(r#"<Relationships xmlns="{PKG_REL_NS}">{links}</Relationships>"#);
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml".to_owned(),
+                content_types(&[("word/document.xml", WORD_CT)]),
+            ),
+            ("_rels/.rels".to_owned(), rels.into_bytes()),
+            ("word/document.xml".to_owned(), main),
+        ]);
+        run("main.docx", &bytes)
+    };
+    let link = |id: u8, namespace: &str, mode: &str| {
+        format!(
+            r#"<Relationship Id="rId{id}" Type="{namespace}/officeDocument" Target="word/document.xml" TargetMode="{mode}"/>"#
+        )
+    };
+    let strict = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+    assert_eq!(
+        assess(&link(1, strict, "Internal"), strict_document()).outcome,
+        AdmissionOutcome::Editable
+    );
+    assert_blocked(
+        &assess(&link(1, "urn:unrelated", "Internal"), word_document()),
+        AdmissionReason::MissingRequiredPart,
+    );
+    assert_blocked(
+        &assess(&link(1, REL_NS, "Unknown"), word_document()),
+        AdmissionReason::InvalidXml,
+    );
+    let wrong_target =
+        link(1, REL_NS, "Internal").replace("Target=", r#"xmlns:x="urn:other" x:Target="#);
+    assert_blocked(
+        &assess(&wrong_target, word_document()),
+        AdmissionReason::InvalidXml,
+    );
+    let duplicate = link(1, REL_NS, "Internal") + &link(2, REL_NS, "Internal");
+    assert_blocked(
+        &assess(&duplicate, word_document()),
+        AdmissionReason::InvalidXml,
+    );
+    let conflicting_id = link(1, REL_NS, "Internal")
+        + &format!(
+            r#"<Relationship Id="rId1" Type="{REL_NS}/hyperlink" Target="https://example.invalid/" TargetMode="External"/>"#
+        );
+    assert_blocked(
+        &assess(&conflicting_id, word_document()),
+        AdmissionReason::InvalidXml,
+    );
+}
+
+#[test]
+fn relationships_require_complete_fields_and_unique_ids_per_part() {
+    let assess = |second: &str| {
+        let rels = format!(
+            r#"<Relationships xmlns="{PKG_REL_NS}">
+                <Relationship Id="rId1" Type="{REL_NS}/hyperlink" Target="https://example.invalid/a" TargetMode="External"/>
+                <Relationship {second}/>
+            </Relationships>"#
+        );
+        let bytes = docx_with(&[("word/_rels/document.xml.rels", rels.as_bytes())]);
+        run("links.docx", &bytes)
+    };
+    let link = format!(
+        r#"Id="rId2" Type="{REL_NS}/hyperlink" Target="https://example.invalid/b" TargetMode="External""#
+    );
+    // The package root also uses rId1. IDs are local to each relationships part.
+    assert_eq!(assess(&link).outcome, AdmissionOutcome::Editable);
+    for invalid in [
+        link.replace("rId2", "rId1"),
+        link.replace("rId2", "rId&#49;"),
+        link.replace("Id=", "id="),
+        link.replace("Type=", r#"xmlns:x="urn:other" x:Type="#),
+        link.replace("Target=", "target="),
+        link.replace("TargetMode=", r#"xmlns:x="urn:other" x:TargetMode="#),
+        link.replace(r#"Id="rId2""#, ""),
+        link.replace("rId2", " "),
+        link.replace(&format!(r#"Type="{REL_NS}/hyperlink""#), ""),
+        link.replace(r#"Target="https://example.invalid/b""#, ""),
+        link.replace("External", "Unknown"),
+    ] {
+        assert_blocked(&assess(&invalid), AdmissionReason::InvalidXml);
+    }
+}
+
+#[test]
+fn main_part_target_edges_and_empty_zip_fail_closed() {
+    let assess = |target: &str| {
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml".to_owned(),
+                content_types(&[("word/document.xml", WORD_CT)]),
+            ),
+            ("_rels/.rels".to_owned(), root_rels(target)),
+            ("word/document.xml".to_owned(), word_document()),
+        ]);
+        run("target.docx", &bytes)
+    };
+    for target in ["/word/document.xml", "./word/document.xml"] {
+        assert_eq!(assess(target).outcome, AdmissionOutcome::Editable);
+    }
+    for target in [
+        "../word/document.xml",
+        "//word/document.xml",
+        "word//document.xml",
+        "word/document.xml/",
+        "word/document.xml/.",
+    ] {
+        assert_blocked(&assess(target), AdmissionReason::CorruptContent);
+    }
 
     let external_only = format!(
         r#"<?xml version="1.0"?><Relationships xmlns="{PKG_REL_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="https://example.invalid/document.xml" TargetMode="External"/></Relationships>"#
@@ -2369,6 +2720,33 @@ fn main_part_target_edges_and_empty_zip_fail_closed() {
 }
 
 // ── Bounds ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn zip_part_aliases_cannot_duplicate_the_main_document() {
+    let types = content_types(&[("word/document.xml", WORD_CT)]);
+    let rels = root_rels("word/document.xml");
+    let main = word_document();
+    let assess = |name: &str, data: &[u8]| {
+        let bytes = raw_stored_zip(&[
+            ("[Content_Types].xml", &types),
+            ("_rels/.rels", &rels),
+            ("word/document.xml", &main),
+            (name, data),
+        ]);
+        run("parts.docx", &bytes)
+    };
+    assert_eq!(assess("word/", b"").outcome, AdmissionOutcome::Editable);
+    for alias in [
+        "word/./document.xml",
+        "word//document.xml",
+        "./word/document.xml",
+    ] {
+        assert_blocked(
+            &assess(alias, b"<other/>"),
+            AdmissionReason::ZipUnsafeEntryName,
+        );
+    }
+}
 
 #[test]
 fn size_and_zip_bounds_fail_closed_without_large_inputs() {
@@ -2674,6 +3052,88 @@ fn invalid_digest_format_is_reported_before_input_size_limit() {
     assert_eq!(report.integrity, Integrity::IdentityMismatch);
     assert_eq!(report.actual_sha256, None);
     assert!(!report.reasons.contains(&AdmissionReason::InputTooLarge));
+}
+
+#[test]
+fn preflight_decisions_keep_one_original_and_save_base_across_retries() {
+    use AdmissionOutcome::{Blocked, Editable, ExternalRequired, ReadOnly};
+    use AdmissionReason::{DownloadPermissionDenied, InputTooLarge};
+    use PermissionState::{Allowed, Denied, Unknown};
+
+    let bytes = docx_with(&[]);
+    let digest = sha256_hex(&bytes);
+    let original = OriginalLocator {
+        space_id: 17,
+        node_id: 23,
+        version_id: 57,
+        content_sha256: digest.to_ascii_uppercase(),
+    };
+    let inspect = |input: &[u8], facts, max_input_bytes, expected| {
+        let report = assess_office_open_with_limits(
+            &OfficePreflightRequest {
+                original: &original,
+                display_name: "proposal.docx",
+                declared_mime: None,
+                declared_size: Some(bytes.len() as u64),
+                bytes: input,
+                permissions: facts,
+            },
+            &OfficePreflightLimits {
+                max_input_bytes,
+                ..OfficePreflightLimits::default()
+            },
+        );
+        assert_eq!(report.outcome, expected, "{report:?}");
+        assert_eq!(report.original, original);
+        assert_eq!(report.permissions, facts);
+        assert_eq!(report.writeback.base_version_id, original.version_id);
+        assert!(!report.writeback.overwrite_original);
+        assert_eq!(report.writeback.permitted, expected == Editable);
+        report
+    };
+
+    let limit = bytes.len();
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    for (read, reason) in [
+        (Denied, AdmissionReason::ReadPermissionDenied),
+        (Unknown, AdmissionReason::ReadPermissionUnknown),
+    ] {
+        // Read refusal takes precedence even over the external size fallback.
+        let facts = permissions(read, Allowed, Allowed);
+        let denied = inspect(&changed, facts, limit - 1, Blocked);
+        assert_eq!(denied.integrity, Integrity::NotInspected);
+        assert_eq!(denied.reasons, [reason]);
+        assert_eq!(denied.actual_sha256, None);
+        assert!(denied.fallbacks.is_empty());
+    }
+
+    let rejected = inspect(&changed, all_allowed(), limit, Blocked);
+    assert_eq!(rejected.integrity, Integrity::IdentityMismatch);
+    assert_eq!(rejected.reasons, [AdmissionReason::ContentDigestMismatch]);
+    assert_eq!(rejected.actual_sha256, Some(sha256_hex(&changed)));
+    assert!(rejected.fallbacks.is_empty());
+
+    let no_download = permissions(Allowed, Denied, Allowed);
+    let external = inspect(&bytes, no_download, limit - 1, ExternalRequired);
+    assert_eq!(external.integrity, Integrity::LimitExceeded);
+    assert_eq!(external.actual_sha256, None);
+    assert_eq!(external.reasons, [InputTooLarge, DownloadPermissionDenied]);
+    assert!(external.fallbacks.is_empty());
+
+    let read_only = permissions(Allowed, Unknown, Unknown);
+    let view = inspect(&bytes, read_only, limit, ReadOnly);
+    assert_eq!(view.integrity, Integrity::Verified);
+    assert_eq!(view.actual_sha256.as_ref(), Some(&digest));
+    assert_eq!(view.reasons, [AdmissionReason::EditPermissionUnknown]);
+    assert_eq!(view.fallbacks, [FallbackPath::ViewReadOnly]);
+
+    let writable = permissions(Allowed, Unknown, Allowed);
+    let edit = inspect(&bytes, writable, limit, Editable);
+    assert_eq!(edit.integrity, Integrity::Verified);
+    assert_eq!(edit.actual_sha256, Some(digest));
+    assert!(edit.reasons.is_empty());
+    assert!(edit.fallbacks.is_empty());
 }
 
 #[test]

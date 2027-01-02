@@ -202,6 +202,11 @@ describe("Office provider qualification UI", () => {
     await fireEvent.click(within(dialog).getByRole("button", { name: "Save configuration" }));
     await waitFor(() => expect(api.configure).toHaveBeenCalled());
     await fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
+    for (const value of ["17.0000000000000001", "0x11", "1e2"]) {
+      await fireEvent.input(within(dialog).getByLabelText("Synthetic save receipt ID"), { target: { value } });
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Run qualification" }));
+      expect(api.qualify).not.toHaveBeenCalled();
+    }
     await fireEvent.input(within(dialog).getByLabelText("Synthetic save receipt ID"), { target: { value: "17" } });
     await fireEvent.input(within(dialog).getByLabelText("Audit reason"), { target: { value: "accept synthetic save" } });
     await fireEvent.click(within(dialog).getByRole("button", { name: "Run qualification" }));
@@ -298,10 +303,22 @@ describe("Office provider qualification UI", () => {
       expected: "Expired",
     },
     {
+      label: "a qualification with an impossible expiry date",
+      qualification: { ...validQualification, expiresAt: "2099-02-29T00:00:00Z" },
+      activeQualificationId: qualificationId,
+      expected: "Expired",
+    },
+    {
       label: "a failed qualification",
       qualification: { ...validQualification, status: "failed" },
       activeQualificationId: qualificationId,
       expected: "Failed",
+    },
+    {
+      label: "a fallback qualification with no valid creation time",
+      qualification: { ...validQualification, createdAt: "2026-02-29T12:00:00Z" },
+      activeQualificationId: null,
+      expected: "Not qualified",
     },
     {
       label: "a passed qualification that is not the active one",
@@ -351,6 +368,40 @@ describe("Office provider qualification UI", () => {
     expect(screen.getByText(expected)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Activate routing" })).not.toBeInTheDocument();
     expect(api.activate).not.toHaveBeenCalled();
+  });
+  it("selects the newest valid fallback even when an impossible date sorts first", async () => {
+    api.get.mockResolvedValue({
+      ...structuredClone(state),
+      qualifications: [
+        { ...validQualification, createdAt: "2026-02-29T12:00:00Z" },
+        { ...validQualification, qualificationId: passedQualificationId, createdAt: "2026-02-28T23:00:00Z", status: "failed" },
+        { ...validQualification, qualificationId: "33333333-3333-4333-8333-333333333333", createdAt: "2026-03-01T00:30:00+02:00" },
+      ],
+    });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    expect(await screen.findByText("Failed")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Activate routing" })).not.toBeInTheDocument();
+  });
+  it.each([
+    { action: "Configure", revoked: "office.manage" },
+    { action: "Activate routing", revoked: "office.manage" },
+    { action: "Enable", revoked: "system.config" },
+  ])("retires the $action dialog when $revoked is revoked", async ({ action, revoked }) => {
+    api.get.mockResolvedValue(structuredClone(qualifiedState));
+    await renderAsUser(Page, {}, { isAdmin: true });
+    const permissions = ["office.view", "office.manage", "system.config"];
+    grant(permissions);
+    await fireEvent.click((await screen.findAllByRole("button", { name: action }))[0]);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    grant(permissions.filter((permission) => permission !== revoked));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    grant(permissions);
+    await screen.findAllByRole("button", { name: action });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.configure).not.toHaveBeenCalled();
+    expect(api.activate).not.toHaveBeenCalled();
+    expect(api.feature).not.toHaveBeenCalled();
   });
   it("uses an audited dialog for feature changes", async () => {
     api.feature.mockResolvedValue({});
@@ -722,7 +773,10 @@ describe("Office provider qualification UI", () => {
     expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
   });
 
-  it("does not report activation success when the reloaded provider has a different generation", async () => {
+  it.each([
+    { field: "generation", patch: { generation: activeState.providers[0].generation + 1 } },
+    { field: "active qualification", patch: { activeQualificationId: passedQualificationId } },
+  ])("does not report activation success when the reloaded provider has a different $field", async ({ patch }) => {
     const eligibleState = {
       ...structuredClone(state),
       providers: [{ ...provider, activeQualificationId: qualificationId }],
@@ -732,7 +786,7 @@ describe("Office provider qualification UI", () => {
       ...structuredClone(activeState),
       providers: activeState.providers.map((candidate) => ({
         ...candidate,
-        generation: candidate.generation + 1,
+        ...patch,
       })),
     };
     api.get
@@ -911,11 +965,28 @@ describe("Office provider qualification UI", () => {
     expect(api.activate).not.toHaveBeenCalled();
   });
 
-  it("surfaces an unconfirmed qualification inside the wizard when the reloaded state lacks it", async () => {
+  it.each([
+    { label: "missing", reloaded: configuredState },
+    {
+      label: "superseded",
+      reloaded: {
+        ...qualifiedState,
+        providers: [{ ...configuredProvider, activeQualificationId: qualificationId }],
+        qualifications: [...qualifiedState.qualifications, { ...qualifiedState.qualifications[0], qualificationId }],
+      },
+    },
+    {
+      label: "expired",
+      reloaded: {
+        ...qualifiedState,
+        qualifications: [{ ...qualifiedState.qualifications[0], expiresAt: "2020-01-01T00:00:00Z" }],
+      },
+    },
+  ])("surfaces an unconfirmed qualification inside the wizard when it is $label on reload", async ({ reloaded }) => {
     api.get
       .mockResolvedValueOnce(structuredClone(state))
       .mockResolvedValueOnce(structuredClone(configuredState))
-      .mockResolvedValueOnce(structuredClone(configuredState));
+      .mockResolvedValueOnce(structuredClone(reloaded));
     await renderAsUser(Page, {}, { isAdmin: true });
     grant(["office.manage"]);
     await fireEvent.click(await screen.findByRole("button", { name: "Connect existing editor" }));

@@ -264,9 +264,19 @@ describe('OneDrive manifest boundaries', () => {
 		}
 	});
 
+	it('rejects missing page and item slots without exposing totals', () => {
+		const page = { ...whole, items: Array<OneDriveItem>(1) };
+		for (const pages of [Array<OneDrivePage>(1), [page]]) {
+			const result = assessOneDrivePreflightRisk(selection, pages);
+			expect(result).toMatchObject({ status: 'rejected', blocked: true });
+			expect(result).not.toHaveProperty('capacity');
+			expect(result).not.toHaveProperty('rows');
+		}
+	});
+
 	it('rejects empty or ambiguous approvals and invalid limits', () => {
 		for (const invalid of [
-			{ approvedObjectIds: [] }, { approvedObjectIds: ['file', 'file'] },
+			{ approvedObjectIds: [] }, { approvedObjectIds: ['file', 'file'] }, { approvedObjectIds: Array<string>(1) },
 			{ availableBytes: Number.NaN }, { maxVersions: 1.5 },
 		]) {
 			expect(assessOneDrivePreflightRisk({ ...selection, ...invalid }, [whole]))

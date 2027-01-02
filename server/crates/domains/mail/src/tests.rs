@@ -227,6 +227,30 @@ fn names_do_not_overwrite_another_template_or_rebase_a_stale_edit() -> Result<()
 }
 
 #[test]
+fn template_subject_line_breaks_block_save_and_refresh_without_losing_edits() -> Result<(), Error> {
+    let template = |subject| Row {
+        item: Item::Template {
+            subject,
+            html: "<p>First</p>\r\n<p>Second</p>",
+        },
+        ..TEMPLATE
+    };
+    let original = template("Received");
+    for subject in ["One\rTwo", "One\nTwo", "One\r\nCc: team@example.test"] {
+        let mut e = loaded(original)?;
+        let draft = template(subject);
+        e.edit(AUTH, draft)?;
+        assert_eq!(e.save(AUTH), Err(Error::Invalid));
+        let load = e.load(SCOPE)?;
+        assert_eq!(e.loaded(load, Some(&[draft])), Err(Error::Invalid));
+        assert_eq!(e.phase(), Phase::Failed);
+        assert_eq!(e.rows(), &[original]);
+        assert_eq!(e.draft(), Some(draft));
+    }
+    Ok(())
+}
+
+#[test]
 fn icon_and_action_names_are_bounded_and_target_specific() -> Result<(), Error> {
     assert!(ICONS
         .iter()
@@ -245,7 +269,10 @@ fn icon_and_action_names_are_bounded_and_target_specific() -> Result<(), Error> 
     assert_eq!(STEP.remove_label(SCOPE, usize::MAX), Err(Error::Invalid));
     for invalid in [
         Action::MoveToFolder(" "),
+        Action::MoveToFolder("Finance\r\n"),
+        Action::MoveToRole("\tinbox"),
         Action::Categorize(""),
+        Action::Categorize("\nInvoices"),
         Action::ForwardTo("a@@b"),
     ] {
         let actions = [invalid];
@@ -265,8 +292,153 @@ fn icon_and_action_names_are_bounded_and_target_specific() -> Result<(), Error> 
             e.navigate(SCOPE, Destination::Back, Decision::Ask),
             Err(Error::Dirty)
         );
+        let load = e.load(SCOPE)?;
+        assert_eq!(e.loaded(load, Some(&[step])), Err(Error::Invalid));
+        assert_eq!(e.rows(), &[STEP]);
         assert_eq!(e.draft(), Some(step));
     }
+    Ok(())
+}
+
+#[test]
+fn forwarding_enforces_smtp_octet_limits_on_save_and_reload() -> Result<(), Error> {
+    let local = "é".repeat(32);
+    let label = "b".repeat(63);
+    let domain = format!("{}.{label}.{label}.test", "a".repeat(56));
+    let limit = format!("{local}@{domain}");
+    assert_eq!(limit.len(), 254);
+    // A single é encodes to xn--9ca, eight octets with its DNS length byte.
+    let prefix = "é.".repeat(30);
+    for (address, error) in [
+        (format!("{local}a@example.test"), Some(Error::Limit)),
+        (format!("{local}@a{domain}"), Some(Error::Limit)),
+        (limit, None),
+        (format!("team@{}.test", "é".repeat(57)), None),
+        (
+            format!("team@{}.test", "é".repeat(58)),
+            Some(Error::Invalid),
+        ),
+        (format!("team@a{}.test", "é".repeat(55)), None),
+        (
+            format!("team@a{}.test", "é".repeat(56)),
+            Some(Error::Invalid),
+        ),
+        (format!("team@é{}.test", "ü".repeat(55)), None),
+        (
+            format!("team@é{}.test", "ü".repeat(56)),
+            Some(Error::Invalid),
+        ),
+        (format!("team@{prefix}abcdefgh.test"), None),
+        (format!("team@{prefix}abcdefghi.test"), Some(Error::Invalid)),
+    ] {
+        let actions = [Action::ForwardTo(&address)];
+        let draft = Row {
+            item: Item::Step {
+                position: 1,
+                icon: "Forward",
+                actions: &actions,
+            },
+            ..STEP
+        };
+        let mut e = loaded(STEP)?;
+        e.edit(AUTH, draft)?;
+        if let Some(error) = error {
+            assert_eq!(e.save(AUTH), Err(error));
+            let load = e.load(SCOPE)?;
+            assert_eq!(e.loaded(load, Some(&[draft])), Err(error));
+            assert_eq!(e.rows(), &[STEP]);
+            assert_eq!(e.draft(), Some(draft));
+        } else {
+            let save = e.save(AUTH)?;
+            e.finish(AUTH, save, true)?;
+            let load = e.load(SCOPE)?;
+            e.loaded(load, Some(&[draft]))?;
+            assert_eq!(e.rows(), &[draft]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn forwarding_rejects_empty_dot_components_on_save_and_reload() -> Result<(), Error> {
+    let oversized_label = format!("team@{}.test", "a".repeat(64));
+    let oversized_unicode = format!("team@{}.test", "é".repeat(60));
+    for address in [
+        "@example.test",
+        "team@",
+        ".team@example.test",
+        "te..am@example.test",
+        "team.@example.test",
+        "team@.example.test",
+        "team@example..test",
+        "team@example.test.",
+        "team@\u{3002}example.test",
+        "team@example.\u{ff0e}test",
+        "team@example.test\u{ff61}",
+        "team@-example.test",
+        "team@mail.example-.test",
+        "team@ab--é.test",
+        "team@mail.éa--b.test",
+        "team@xn--é.test",
+        "team@bad_name.test",
+        "team@example.test/path",
+        oversized_label.as_str(),
+        oversized_unicode.as_str(),
+        "\"team@example.test",
+        "team\"@example.test",
+        "\"te\"am\"@example.test",
+        "\"team\\\"@example.test",
+        "\"t\\éam\"@example.test",
+        "<team@example.test>",
+        "team@[example.test",
+        "team@example.test]",
+        "team@[]",
+        "team@[[example.test]]",
+        "team@[example.test]",
+        "team@[192.0.2.256]",
+        "team@[2001:db8::1]",
+        "team@[IPv6:2001:db8:::1]",
+        "team@[IPv6:]",
+        "team@[unknown:value]",
+    ] {
+        let actions = [Action::ForwardTo(address)];
+        let draft = Row {
+            item: Item::Step {
+                position: 1,
+                icon: "Forward",
+                actions: &actions,
+            },
+            ..STEP
+        };
+        let mut e = loaded(STEP)?;
+        e.edit(AUTH, draft)?;
+        assert_eq!(e.save(AUTH), Err(Error::Invalid));
+        let load = e.load(SCOPE)?;
+        assert_eq!(e.loaded(load, Some(&[draft])), Err(Error::Invalid));
+        assert_eq!(e.rows(), &[STEP]);
+        assert_eq!(e.draft(), Some(draft));
+    }
+    let unicode = format!("team@{}.test", "é".repeat(40));
+    loaded(Row {
+        item: Item::Step {
+            position: 1,
+            icon: "Forward",
+            actions: &[
+                Action::ForwardTo("team.mail@example.test"),
+                Action::ForwardTo("team_name+alerts@mail-2.example.test"),
+                Action::ForwardTo("team@bücher.test"),
+                Action::ForwardTo("team@xn--bcher-kva.test"),
+                Action::ForwardTo("team@é--a.test"),
+                Action::ForwardTo(&unicode),
+                Action::ForwardTo("\"team..mail\"@example.test"),
+                Action::ForwardTo("\"te\\\"am\"@example.test"),
+                Action::ForwardTo("\"téam\"@example.test"),
+                Action::ForwardTo("team@[192.0.2.1]"),
+                Action::ForwardTo("team@[IPv6:2001:db8::1]"),
+            ],
+        },
+        ..STEP
+    })?;
     Ok(())
 }
 
@@ -414,6 +586,78 @@ fn changed_rules_cannot_inherit_or_assert_recovery_evidence() -> Result<(), Erro
     };
     assert!(!oversized.controls(AUTH)?.can_undo);
     assert_eq!(e.edit(AUTH, oversized), Err(Error::ReadOnly));
+    Ok(())
+}
+
+#[test]
+fn successful_save_after_revocation_invalidates_the_old_delete_review() -> Result<(), Error> {
+    let original = Row {
+        item: Item::Rule(Rule {
+            flat_lossless: true,
+            conditions: "[]",
+            ..NESTED
+        }),
+        ..RULE
+    };
+    let mut e = loaded(original)?;
+    let review = e.review(AUTH, original.id)?;
+    assert!(review.undoable);
+    e.edit(
+        AUTH,
+        Row {
+            name: "Updated",
+            ..original
+        },
+    )?;
+    let changed = e.draft().ok_or(Error::Invalid)?;
+    let save = e.save(AUTH)?;
+    assert_eq!(e.finish(READ, save, true), Err(Error::Permission));
+    assert_eq!(e.draft(), Some(changed));
+    assert_eq!(e.rows(), &[original]);
+    e.navigate(SCOPE, Destination::Back, Decision::Discard)?;
+    assert_eq!(e.delete(AUTH, &review, false), Err(Error::ReadOnly));
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[changed]))?;
+    assert_eq!(e.delete(AUTH, &review, false), Err(Error::Stale));
+    let current = e.review(AUTH, changed.id)?;
+    assert_eq!(
+        e.delete(AUTH, &current, false),
+        Err(Error::ConfirmationRequired)
+    );
+    Ok(())
+}
+
+#[test]
+fn rule_draft_cannot_reuse_undo_evidence_from_an_intermediate_refresh() -> Result<(), Error> {
+    let row = |stop_processing| Row {
+        item: Item::Rule(Rule {
+            flat_lossless: true,
+            conditions: "[]",
+            stop_processing,
+            ..NESTED
+        }),
+        ..RULE
+    };
+    let original = row(true);
+    let changed = row(false);
+    let mut e = loaded(original)?;
+    e.edit(AUTH, original)?;
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[changed]))?;
+    e.edit(AUTH, changed)?;
+    assert_eq!(e.save(AUTH), Err(Error::Conflict));
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[original]))?;
+    let save = e.save(AUTH)?;
+    e.finish(AUTH, save, true)?;
+    let review = e.review(AUTH, changed.id)?;
+    assert_eq!(
+        e.delete(AUTH, &review, false),
+        Err(Error::ConfirmationRequired)
+    );
+    let load = e.load(SCOPE)?;
+    e.loaded(load, Some(&[changed]))?;
+    assert!(e.review(AUTH, changed.id)?.undoable);
     Ok(())
 }
 
@@ -659,6 +903,26 @@ fn bad_selections_permissions_and_oversized_expansions_never_redirect() -> Resul
 }
 
 #[test]
+fn welcome_preview_bounds_expanded_subject_separately_from_body() -> Result<(), Error> {
+    let mut original = config();
+    original.en.subject = "{{Username}}{{Username}}".into();
+    original.en.plain = "{{Username}}".repeat(3);
+    let value = "é".repeat(256);
+    let samples = [value.as_str(); 5];
+    let w = Welcome::new(AUTH, &original, Locale::En)?;
+    let preview = w.preview(AUTH, samples)?;
+    assert_eq!(preview.subject, value.repeat(2));
+    assert_eq!(preview.plain, value.repeat(3));
+    for subject in ["{{Username}}{{Username}}!", "!{{Username}}{{Username}}"] {
+        original.en.subject = subject.into();
+        let w = Welcome::new(AUTH, &original, Locale::En)?;
+        assert_eq!(w.preview(AUTH, samples), Err(Error::Limit));
+        assert_eq!(w.current(AUTH)?, &original.en);
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_load_retries_in_place_and_late_results_preserve_edits() -> Result<(), Error> {
     let original = config();
     let mut w = Welcome::new(AUTH, &original, Locale::De)?;
@@ -683,6 +947,36 @@ fn failed_load_retries_in_place_and_late_results_preserve_edits() -> Result<(), 
         w.finish(AUTH, fresh, Receipt::Load(Some(&original)))?,
         Outcome::Preserved
     );
+    Ok(())
+}
+
+#[test]
+fn welcome_load_denied_at_completion_requires_a_fresh_read() -> Result<(), Error> {
+    let original = config();
+    let revoked = Access {
+        welcome_admin: false,
+        ..AUTH
+    };
+    for data in [None, Some(&original)] {
+        let mut w = Welcome::new(AUTH, &original, Locale::De)?;
+        w.insert(AUTH, SELECTION, "{{Email}}")?;
+        let load = w.begin(AUTH, MailOp::Load)?;
+        assert_eq!(
+            w.finish(revoked, load, Receipt::Load(data)),
+            Err(Error::Permission)
+        );
+        assert!(w.load_failed());
+        assert_eq!(w.begin(AUTH, MailOp::Test), Err(Error::ReadOnly));
+        assert_eq!(w.begin(AUTH, MailOp::Save), Err(Error::ReadOnly));
+        let retry = w.begin(AUTH, MailOp::Load)?;
+        assert_eq!(
+            w.finish(AUTH, retry, Receipt::Load(Some(&original)))?,
+            Outcome::Preserved
+        );
+        assert_eq!(w.current(AUTH)?.html, "😀{{Email}}");
+        let save = w.begin(AUTH, MailOp::Save)?;
+        assert_eq!(w.finish(AUTH, save, Receipt::Save(true))?, Outcome::Success);
+    }
     Ok(())
 }
 

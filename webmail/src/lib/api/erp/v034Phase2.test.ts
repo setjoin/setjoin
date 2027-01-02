@@ -1,5 +1,6 @@
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest, problemFromResponse } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	createV034Phase2Client,
 	V034RequestError,
@@ -62,6 +63,7 @@ function contract<R extends V034Reducer, Result>(
 			method: 'POST',
 			cache: 'no-store',
 			headers: {
+				'X-Tenant-Id': scope.tenantId,
 				'X-Company-Id': scope.companyId,
 				'content-type': 'application/json',
 				...(reducer === 'erp_group_consolidation_totals' ? {} : { 'Idempotency-Key': options.idempotencyKey })
@@ -81,6 +83,11 @@ function contract<R extends V034Reducer, Result>(
 }
 
 describe('V034 CompanyTx wire contracts', () => {
+	it('maps the gateway path gap for V034', async () => {
+		await expectGatewayPathGap(34, routes, 'erp_migration_batch_create',
+			bindings => createV034Phase2Client(bindings).migrationBatchCreate(batch, options), send);
+	});
+
 	contract('erp_migration_batch_create', client.migrationBatchCreate, batch, maxId);
 	contract('erp_migration_mapping_add', client.migrationMappingAdd, mapping, '7');
 	contract('erp_migration_batch_transition', client.migrationBatchTransition,
@@ -110,7 +117,112 @@ describe('V034 CompanyTx wire contracts', () => {
 		{ ...scope, entityKind: 'party', fieldKey: 'region', fieldType: 'text' }, '11');
 });
 
+describe('V034 migration batch receipts', () => {
+	const enabled = { enabled: true };
+
+	it('keeps the staging batch ID through mapping, freeze and cutover with a fresh client', async () => {
+		send.mockResolvedValueOnce(Response.json(maxId))
+			.mockResolvedValueOnce(Response.json('7'))
+			.mockResolvedValueOnce(Response.json(null))
+			.mockResolvedValueOnce(Response.json(null))
+			.mockResolvedValueOnce(Response.json(null));
+
+		const batchId = await client.migrationBatchCreate(batch, enabled);
+		expect(batchId).toBe(maxId);
+		const row = Object.freeze({
+			...scope, batchId, entityKind: 'party', legacyId: '0007-北', targetId: '9007199254740995'
+		});
+		await expect(client.migrationMappingAdd(row, enabled)).resolves.toBe('7');
+		const frozen = { ...scope, batchId, state: 'frozen' };
+		await expect(client.migrationBatchTransition(frozen, enabled)).resolves.toBeNull();
+
+		const resumed = createV034Phase2Client(routes);
+		const cutover = { ...scope, batchId, state: 'cutover' };
+		const rollback = { ...scope, batchId, state: 'rolled_back' };
+		await expect(resumed.migrationBatchTransition(cutover, enabled)).resolves.toBeNull();
+		await expect(resumed.migrationBatchTransition(rollback, enabled)).resolves.toBeNull();
+
+		expect(send.mock.calls.map(([path, init]) => [path, init?.body])).toStrictEqual([
+			[routes.erp_migration_batch_create, JSON.stringify(batch)],
+			[routes.erp_migration_mapping_add, JSON.stringify(row)],
+			[routes.erp_migration_batch_transition, JSON.stringify(frozen)],
+			[routes.erp_migration_batch_transition, JSON.stringify(cutover)],
+			[routes.erp_migration_batch_transition, JSON.stringify(rollback)]
+		]);
+	});
+
+	it('keeps headers and JSON in sync when switching scopes and back', async () => {
+		const requests = [
+			batch,
+			{ tenantId: '9007199254740992', companyId: '9223372036854775805', sourceRef: 'import-02' },
+			{ ...batch, sourceRef: 'import-03' }
+		];
+		for (const [index, request] of requests.entries()) {
+			send.mockResolvedValueOnce(Response.json(String(index + 1)));
+			await client.migrationBatchCreate(request, enabled);
+		}
+		expect(send.mock.calls.map(([, init]) => [init?.headers, init?.body])).toStrictEqual(
+			requests.map(({ tenantId, companyId, sourceRef }) => [
+				{ 'X-Tenant-Id': tenantId, 'X-Company-Id': companyId, 'content-type': 'application/json' },
+				JSON.stringify({ tenantId, companyId, sourceRef })
+			])
+		);
+	});
+
+	it('never silently converts a dry run or scheduled cutover to an immediate command', async () => {
+		const preview = { ...batch, dryRun: true };
+		const scheduled = { ...scope, batchId: maxId, state: 'cutover', cutoff: '2026-12-31T00:00:00Z' };
+		await expect(client.migrationBatchCreate(preview, enabled)).rejects.toThrow('Unexpected ERP request field');
+		await expect(client.migrationBatchTransition(scheduled, enabled)).rejects.toThrow('Unexpected ERP request field');
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it.each([202, 206])('does not confirm cutover on HTTP %i even with a null receipt', async status => {
+		const change = { ...scope, batchId: maxId, state: 'cutover' };
+		const response = Response.json(null, { status });
+		send.mockResolvedValueOnce(response);
+		await expect(client.migrationBatchTransition(change, options)).rejects.toBeInstanceOf(V034RequestError);
+		expect(response.bodyUsed).toBe(false);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
+	it('requires an explicit null receipt to confirm cutover', async () => {
+		const change = { ...scope, batchId: maxId, state: 'cutover' };
+		for (const reply of [new Response(null, { status: 204 }), Response.json({ state: 'cutover' })]) {
+			send.mockResolvedValueOnce(reply);
+			await expect(client.migrationBatchTransition(change, enabled)).rejects.toBeInstanceOf(V034RequestError);
+		}
+		expect(send).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ detail: 'forbidden', problem: { status: 403 } },
+		{ detail: 'commit outcome unknown', problem: { status: 503, retryable: false } }
+	])('keeps cutover errors redacted without replay ($detail)', async ({ detail, problem }) => {
+		const change = { ...scope, batchId: maxId, state: 'cutover' };
+		send.mockRejectedValueOnce(await problemFromResponse(
+			Response.json({ ...problem, detail }, { status: problem.status })
+		));
+		const error = await client.migrationBatchTransition(change, options).catch((reason: unknown) => reason);
+		assert(error instanceof V034RequestError);
+		expect(error.problem).toStrictEqual(problem);
+		expect(JSON.stringify(error)).not.toContain(detail);
+		expect(send).toHaveBeenCalledExactlyOnceWith(routes.erp_migration_batch_transition,
+			expect.objectContaining({ body: JSON.stringify(change), onError: problemFromResponse }));
+	});
+});
+
 describe('V034 preflight', () => {
+	it('does not dispatch a command after cancellation or revocation', async () => {
+		const controller = new AbortController();
+		controller.abort();
+		for (const guard of [{ signal: controller.signal }, { stillCurrent: () => false }]) {
+			await expect(client.migrationBatchCreate(batch, { ...options, ...guard }))
+				.rejects.toMatchObject({ name: 'AbortError' });
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it('rechecks the session gate on every call and sends no implicit command key', async () => {
 		send.mockResolvedValueOnce(Response.json('1'));
 		await client.migrationBatchCreate(batch, { enabled: true });
@@ -133,6 +245,9 @@ describe('V034 preflight', () => {
 	});
 
 	it.each(['tenantId', 'companyId', 'batchId', 'targetId'])('requires a decimal string for %s', async (field) => {
+		const missing = { ...mapping };
+		Reflect.deleteProperty(missing, field);
+		await expect(client.migrationMappingAdd(missing, options)).rejects.toThrow(TypeError);
 		for (const invalid of ['0', '01', '-2', '+1', '1e3', ' 1', '9223372036854775808', 1, null]) {
 			await expect(client.migrationMappingAdd({ ...mapping, [field]: invalid }, options))
 				.rejects.toThrow(TypeError);
@@ -240,6 +355,19 @@ describe('V034 response validation and errors', () => {
 		for (const token of ['9223372036854775808', '-9223372036854775809', '01', '1e2']) {
 			send.mockResolvedValueOnce(new Response(token));
 			await expect(client.fixedAssetDepreciate(asset, options)).rejects.toBeInstanceOf(V034RequestError);
+		}
+	});
+
+	it('accepts only JSON whitespace around a depreciation token', async () => {
+		send.mockResolvedValueOnce(new Response(' \t42\r\n')).mockResolvedValueOnce(new Response('\u00a042'));
+		await expect(client.fixedAssetDepreciate(asset, options)).resolves.toBe(42);
+		await expect(client.fixedAssetDepreciate(asset, options)).rejects.toBeInstanceOf(V034RequestError);
+	});
+
+	it.each(['', '1.5', '1e3', 'NaN', ' 10'])('rejects nonintegral consolidation text %j', async value => {
+		for (const field of ['debitMinor', 'creditMinor']) {
+			send.mockResolvedValueOnce(Response.json([total, { ...total, [field]: value }]));
+			await expect(client.groupConsolidationTotals(group, options)).rejects.toBeInstanceOf(V034RequestError);
 		}
 	});
 

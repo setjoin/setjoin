@@ -213,13 +213,13 @@ describe('Project knowledge preview', () => {
 		expect(onBind).toHaveBeenCalledTimes(1);
 	});
 
-	it('returns focus when binding access is withdrawn and clears the draft', async () => {
+	it.each([false, 'false'])('returns focus and clears the draft when canBind becomes %j', async (canBind) => {
 		const onBind = vi.fn();
 		const { rerender } = render(ProjectKnowledgePreview, { ...props, onBind });
 		await stageAndSelectNext();
 		expect(onBind).toHaveBeenCalledTimes(1);
 		screen.getByRole('button').focus();
-		await rerender({ tx: { ...tx, canBind: false } });
+		await rerender({ tx: { ...tx, canBind: canBind as boolean } });
 		expect(screen.getByRole('region')).toHaveFocus();
 		expect(screen.getByRole('status')).toHaveTextContent('You can view links but cannot add them.');
 		expect(screen.queryByRole('combobox')).toBeNull();

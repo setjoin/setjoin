@@ -165,7 +165,7 @@ async fn harvest_is_best_effort_and_scoped_to_the_owner() {
                 },
             ),
             ("smime-anchor-read-failure-uses-bundle", UNTRUSTED),
-            ("smime-revocation-read-failure-is-unknown", SIGNED),
+            ("smime-revocation-read-failure-is-unknown", UNTRUSTED),
         ],
         true,
     )

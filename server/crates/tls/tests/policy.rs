@@ -13,15 +13,15 @@ struct Case {
     name: &'static str,
     version: u16,
     ciphers: Vec<SupportedCipherSuite>,
-    p384: bool,
+    only_group: Option<&'static dyn rustls::crypto::SupportedKxGroup>,
     alpn: &'static str,
 }
-fn cases() -> [Case; 9] {
+fn cases() -> [Case; 10] {
     let base = |name, version, ciphers| Case {
         name,
         version,
         ciphers,
-        p384: false,
+        only_group: None,
         alpn: "h2",
     };
     let mut cases = vec![
@@ -39,14 +39,14 @@ fn cases() -> [Case; 9] {
             "tls12-server-order",
             0x303,
             vec![
-                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
                 cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
             ],
         ),
         base(
             "tls13-server-order",
             0x304,
-            vec![cs::TLS13_AES_256_GCM_SHA384, cs::TLS13_AES_128_GCM_SHA256],
+            vec![cs::TLS13_AES_128_GCM_SHA256, cs::TLS13_AES_256_GCM_SHA384],
         ),
         base(
             "tls13-client-chacha-preference",
@@ -66,19 +66,22 @@ fn cases() -> [Case; 9] {
         ),
     ];
     let mut p384 = base(
-        "tls12-p384-refused",
+        "tls12-p384-only",
         0x303,
         vec![cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
     );
-    p384.p384 = true;
+    p384.only_group = Some(kx::SECP384R1);
     cases.push(p384);
-    let mut p384 = base(
-        "tls13-p384-refused",
+    let mut p384 = base("tls13-p384-only", 0x304, vec![cs::TLS13_AES_128_GCM_SHA256]);
+    p384.only_group = Some(kx::SECP384R1);
+    cases.push(p384);
+    let mut unsupported = base(
+        "tls13-unsupported-group",
         0x304,
         vec![cs::TLS13_AES_128_GCM_SHA256],
     );
-    p384.p384 = true;
-    cases.push(p384);
+    unsupported.only_group = Some(kx::SECP256R1MLKEM768);
+    cases.push(unsupported);
     let mut alpn = base(
         "unmatched-alpn-refused",
         0x304,
@@ -88,7 +91,7 @@ fn cases() -> [Case; 9] {
     cases.push(alpn);
     cases
         .try_into()
-        .unwrap_or_else(|_| panic!("nine TLS client offers required"))
+        .unwrap_or_else(|_| panic!("ten TLS client offers required"))
 }
 #[derive(Debug)]
 struct NoClientCert;
@@ -111,10 +114,10 @@ fn config(
 ) -> ClientConfig {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = c.ciphers.clone();
-    provider.kx_groups = if c.p384 {
-        vec![kx::SECP384R1]
+    provider.kx_groups = if let Some(group) = c.only_group {
+        vec![group]
     } else {
-        vec![kx::X25519, kx::SECP256R1]
+        vec![kx::X25519, kx::SECP384R1, kx::SECP256R1]
     };
     let versions = if c.version == 0x303 {
         &[&rustls::version::TLS12][..]
@@ -133,7 +136,7 @@ fn config(
 async fn connect(
     address: &str,
     cfg: ClientConfig,
-    version: u16,
+    case: &Case,
 ) -> Result<(CipherSuite, HandshakeKind), AlertDescription> {
     let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
     match tokio_rustls::TlsConnector::from(Arc::new(cfg))
@@ -149,7 +152,15 @@ async fn connect(
             assert_eq!(state.alpn_protocol(), Some(b"h2".as_slice()));
             assert_eq!(
                 state.protocol_version(),
-                Some(ProtocolVersion::from(version))
+                Some(ProtocolVersion::from(case.version))
+            );
+            // Rustls follows client group order even with server cipher preference.
+            let expected_group = case
+                .only_group
+                .map_or(rustls::NamedGroup::X25519, |group| group.name());
+            assert_eq!(
+                state.negotiated_key_exchange_group().unwrap().name(),
+                expected_group
             );
             let suite = state.negotiated_cipher_suite().unwrap().suite();
             let kind = state.handshake_kind().unwrap();
@@ -225,7 +236,7 @@ async fn negotiates_policy_and_resumes_only_the_same_cipher_suite() {
             assert!(tested.insert((c.name, aes)), "duplicate client offer");
             let (address, stop, task) = native(&work, aes).await;
             let cfg = config(&c, verifier.clone(), auth.clone());
-            let observed = connect(&address, cfg, c.version).await;
+            let observed = connect(&address, cfg, &c).await;
             let _ = stop.send(());
             task.await.unwrap();
             use AlertDescription::{HandshakeFailure, NoApplicationProtocol};
@@ -233,14 +244,14 @@ async fn negotiates_policy_and_resumes_only_the_same_cipher_suite() {
                 TLS13_AES_128_GCM_SHA256 as AES, TLS13_CHACHA20_POLY1305_SHA256 as CHACHA,
             };
             let expected = match c.name {
-                "tls12-chacha-refused" | "tls12-p384-refused" | "tls13-p384-refused" => {
-                    Err(HandshakeFailure)
-                }
+                "tls12-chacha-refused" | "tls13-unsupported-group" => Err(HandshakeFailure),
                 "unmatched-alpn-refused" => Err(NoApplicationProtocol),
-                "tls12-aes128" | "tls12-server-order" => {
+                "tls12-aes128" | "tls12-p384-only" => {
                     Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
                 }
-                "tls13-server-order" => Ok(AES),
+                "tls12-server-order" => Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384),
+                "tls13-server-order" => Ok(CipherSuite::TLS13_AES_256_GCM_SHA384),
+                "tls13-p384-only" => Ok(AES),
                 "tls13-client-chacha-preference" => Ok(CHACHA),
                 "tls13-hardware-preference" => Ok(if aes { AES } else { CHACHA }),
                 other => panic!("unknown client {other}"),
@@ -253,7 +264,7 @@ async fn negotiates_policy_and_resumes_only_the_same_cipher_suite() {
             );
         }
     }
-    assert_eq!(tested.len(), 18);
+    assert_eq!(tested.len(), 20);
 
     // Verify standard rustls in-process Ticketer behavior: same-suite TLS 1.3
     // resumes, while cross-suite (same HKDF hash) falls back cleanly to a full
@@ -262,21 +273,21 @@ async fn negotiates_policy_and_resumes_only_the_same_cipher_suite() {
         name: "tls13-resumption",
         version: 0x304,
         ciphers: vec![cs::TLS13_AES_128_GCM_SHA256],
-        p384: false,
+        only_group: None,
         alpn: "h2",
     };
     let (address, stop, task) = native(&work, true).await;
     let first_cfg = config(&probe, verifier.clone(), auth.clone());
     let resume = first_cfg.resumption.clone();
     assert_eq!(
-        connect(&address, first_cfg, probe.version).await,
+        connect(&address, first_cfg, &probe).await,
         Ok((CipherSuite::TLS13_AES_128_GCM_SHA256, HandshakeKind::Full))
     );
 
     let mut same_cfg = config(&probe, verifier.clone(), auth.clone());
     same_cfg.resumption = resume.clone();
     assert_eq!(
-        connect(&address, same_cfg, probe.version).await,
+        connect(&address, same_cfg, &probe).await,
         Ok((
             CipherSuite::TLS13_AES_128_GCM_SHA256,
             HandshakeKind::Resumed
@@ -288,7 +299,7 @@ async fn negotiates_policy_and_resumes_only_the_same_cipher_suite() {
     let mut cross_cfg = config(&cross, verifier.clone(), auth.clone());
     cross_cfg.resumption = resume;
     assert_eq!(
-        connect(&address, cross_cfg, probe.version).await,
+        connect(&address, cross_cfg, &cross).await,
         Ok((
             CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
             HandshakeKind::Full
@@ -343,13 +354,13 @@ fn centralized_providers_enforce_kx_groups_and_cipher_suites() {
         p.cipher_suites.iter().map(|s| s.suite()).collect()
     };
 
-    let pqc_groups = vec![G::X25519MLKEM768, G::X25519, G::secp256r1];
-    let classical_groups = vec![G::X25519, G::secp256r1];
+    let pqc_groups = vec![G::X25519MLKEM768, G::secp384r1, G::X25519, G::secp256r1];
+    let classical_groups = vec![G::secp384r1, G::X25519, G::secp256r1];
     let tls12_aes_suites = [
-        S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-        S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         S::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     ];
 
     let srv_aes_pqc = setjoin_tls::server_provider_with_pqc(false, true);
@@ -357,8 +368,8 @@ fn centralized_providers_enforce_kx_groups_and_cipher_suites() {
     assert_eq!(
         suite_ids(&srv_aes_pqc),
         vec![
-            S::TLS13_AES_128_GCM_SHA256,
             S::TLS13_AES_256_GCM_SHA384,
+            S::TLS13_AES_128_GCM_SHA256,
             S::TLS13_CHACHA20_POLY1305_SHA256,
             tls12_aes_suites[0],
             tls12_aes_suites[1],
@@ -373,8 +384,8 @@ fn centralized_providers_enforce_kx_groups_and_cipher_suites() {
         suite_ids(&srv_chacha_no_pqc),
         vec![
             S::TLS13_CHACHA20_POLY1305_SHA256,
-            S::TLS13_AES_128_GCM_SHA256,
             S::TLS13_AES_256_GCM_SHA384,
+            S::TLS13_AES_128_GCM_SHA256,
             tls12_aes_suites[0],
             tls12_aes_suites[1],
             tls12_aes_suites[2],
@@ -386,22 +397,27 @@ fn centralized_providers_enforce_kx_groups_and_cipher_suites() {
     assert_eq!(suite_ids(&srv_default), suite_ids(&srv_aes_pqc));
     let std_pqc = setjoin_tls::standard_server_provider_with_pqc(true);
     assert_eq!(kx_names(&std_pqc), pqc_groups);
-    assert_eq!(std_pqc.cipher_suites.len(), 7);
+    let expected_suites = if setjoin_tls::aes_gcm_hardware() {
+        suite_ids(&srv_aes_pqc)
+    } else {
+        suite_ids(&srv_chacha_no_pqc)
+    };
+    assert_eq!(suite_ids(&std_pqc), expected_suites);
     let std_default = setjoin_tls::standard_server_provider();
-    assert_eq!(std_default.cipher_suites.len(), 7);
+    assert_eq!(suite_ids(&std_default), expected_suites);
 
     let fed_pqc = setjoin_tls::federation_provider_with_pqc(true);
     assert_eq!(kx_names(&fed_pqc), pqc_groups);
-    assert_eq!(fed_pqc.cipher_suites.len(), 3);
+    assert_eq!(suite_ids(&fed_pqc), expected_suites[..3]);
     assert!(fed_pqc
         .cipher_suites
         .iter()
         .all(|s| s.version().version == rustls::ProtocolVersion::TLSv1_3));
     let fed_classical = setjoin_tls::federation_provider_with_pqc(false);
     assert_eq!(kx_names(&fed_classical), classical_groups);
-    assert_eq!(fed_classical.cipher_suites.len(), 3);
+    assert_eq!(suite_ids(&fed_classical), expected_suites[..3]);
     let fed_default = setjoin_tls::federation_provider();
-    assert_eq!(fed_default.cipher_suites.len(), 3);
+    assert_eq!(suite_ids(&fed_default), expected_suites[..3]);
 
     assert_eq!(kx_names(&setjoin_tls::hybrid_client_provider()), pqc_groups);
     assert_eq!(

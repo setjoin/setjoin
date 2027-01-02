@@ -20,9 +20,11 @@ owner-approved fixes of 2026-11-05 with `setjoind` target
   the failure and retry persistence before admitting another run.
   After resolving the remote state, the table owner can clear the fence.
   App and worker roles cannot delete it. The next start sees the change.
-- Authenticate client targets against `/etc/setjoin/offline-update-roots.json`
-  only. Check schema 1, purpose `offline-update`, key IDs, Ed25519 keys and
-  signatures. Reject test roots and other purposes. Verify signed size,
+- Authenticate client targets against the configured `OFFLINE_UPDATE_TRUST_ROOTS`
+  file, default `/etc/setjoin/offline-update-roots.json`. Check root schema 1,
+  purpose `offline-update`, key IDs and the Ed25519 or ML-DSA-65 key selected
+  by the [target format](operations.DOX.md#airgap-updates-455). Reject test
+  roots, other purposes and mismatched algorithms. Verify signed size,
   digest and expiry before publication in `/var/lib/setjoin/updates`.
 - Persist the per-slug rollback floor atomically in `<store dir>.floor`
   before exposing an upload. On startup use the maximum of the durable

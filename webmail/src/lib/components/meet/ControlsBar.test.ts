@@ -3,8 +3,12 @@
 // gates behind a confirm Dialog (Leave never does — design #18).
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ControlsBar from './ControlsBar.svelte';
 import type { MeetRoom } from '$lib/meet/room.svelte';
+import { saveBlurPref } from '$lib/meet/blur';
+
+vi.mock('$lib/meet/blur', () => ({ saveBlurPref: vi.fn() }));
 
 function fakeRoom(): MeetRoom {
 	return {
@@ -43,6 +47,54 @@ const baseProps = {
 };
 
 describe('ControlsBar', () => {
+	it.each(['unmount', 'replacement'])('ignores a pending blur change after room %s', async (exit) => {
+		vi.mocked(saveBlurPref).mockClear();
+		const pending = Promise.withResolvers<void>();
+		const toggleBlur = vi.fn(() => pending.promise);
+		const room = Object.assign(fakeRoom(), { blurSupported: true, blurEnabled: false, toggleBlur });
+		const props = { ...baseProps, room, selfRole: 'member' as const };
+		const { rerender, unmount } = render(ControlsBar, props);
+		const button = screen.getByRole('button', { name: /blur/i });
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		await fireEvent.click(button);
+		expect(toggleBlur).toHaveBeenCalledExactlyOnceWith(true);
+		if (exit === 'replacement') {
+			const next = Object.assign(fakeRoom(), { blurSupported: true, blurEnabled: true, toggleBlur: vi.fn() });
+			await rerender({ ...props, room: next });
+			const nextButton = screen.getByRole('button', { name: /blur/i });
+			expect(nextButton).toBeEnabled();
+			await fireEvent.click(nextButton);
+			expect(saveBlurPref).toHaveBeenCalledExactlyOnceWith(true);
+		} else {
+			unmount();
+		}
+		pending.resolve();
+		await pending.promise;
+		expect(saveBlurPref).toHaveBeenCalledTimes(exit === 'replacement' ? 1 : 0);
+	});
+
+	it('toggles media once per keypress and ignores typing and unrelated shortcuts', async () => {
+		const room = fakeRoom();
+		const { container } = render(ControlsBar, { ...baseProps, room, selfRole: 'member' });
+		const select = document.createElement('select');
+		container.append(select);
+		await fireEvent.keyDown(select, { key: 'm' });
+		await fireEvent.keyDown(document.body, { key: 'm', ctrlKey: true });
+		await fireEvent.keyDown(document.body, { key: 'm', isComposing: true });
+		await fireEvent.keyDown(document.body, { key: 'M', shiftKey: true });
+		await fireEvent.keyDown(document.body, { key: 'E', ctrlKey: true, shiftKey: true });
+		await fireEvent.keyDown(document.body, { key: 'e', ctrlKey: true, metaKey: true });
+		expect(room.toggleMic).not.toHaveBeenCalled();
+		expect(room.toggleCamera).not.toHaveBeenCalled();
+		for (const repeat of [false, true]) {
+			await fireEvent.keyDown(document.body, { key: 'm', repeat });
+			await fireEvent.keyDown(document.body, { key: 'e', ctrlKey: true, repeat });
+		}
+		expect(room.toggleMic).toHaveBeenCalledOnce();
+		expect(room.toggleCamera).toHaveBeenCalledOnce();
+	});
+
 	it('hides host-only controls (lock, end-for-all) for a plain member and shows Leave instead', () => {
 		render(ControlsBar, { ...baseProps, selfRole: 'member' });
 		expect(screen.queryByLabelText('Lock meeting')).toBeNull();
@@ -64,6 +116,88 @@ describe('ControlsBar', () => {
 		expect(onEndForAll).not.toHaveBeenCalled(); // not yet — only the dialog opened
 		await fireEvent.click(screen.getByTestId('end-for-all-confirm'));
 		expect(onEndForAll).toHaveBeenCalled();
+	});
+
+	it.each(['end-for-all', 'start-recording', 'kick'])('retires the %s confirmation on room replacement', async (action) => {
+		const props = {
+			...baseProps, selfRole: 'host' as const, recordingEnabled: true,
+			participants: [{ identity: 'u:2', displayName: 'Alice', role: 'member' as const }],
+		};
+		const { rerender } = render(ControlsBar, props);
+		if (action === 'kick') {
+			await fireEvent.click(screen.getByLabelText('Participants'));
+			await fireEvent.click(screen.getByText('Remove'));
+		} else if (action === 'start-recording') {
+			await fireEvent.click(screen.getByLabelText('Start recording'));
+		} else {
+			await fireEvent.click(screen.getByTestId('end-for-all'));
+		}
+		expect(screen.getByTestId(action + '-confirm')).toBeTruthy();
+		await rerender({ room: fakeRoom() });
+		expect(screen.queryByTestId(action + '-confirm')).toBeNull();
+	});
+
+	it('isolates pending caption and recording starts across room replacement', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		const onStartRecording = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const onStartCaptions = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const { rerender } = render(ControlsBar, {
+			...baseProps, selfRole: 'host', recordingEnabled: true, captionsEnabled: true,
+			captionsConfigured: true, onStartRecording, onStartCaptions,
+		});
+		const captions = () => screen.getByLabelText('Turn on live captions');
+		const recordButton = () => screen.getByTestId('start-recording-confirm');
+		async function startBoth() {
+			expect(captions()).toBeEnabled();
+			await fireEvent.click(captions());
+			await fireEvent.click(screen.getByLabelText('Start recording'));
+			expect(recordButton()).toBeEnabled();
+			await fireEvent.click(recordButton());
+		}
+		await startBoth();
+		await rerender({ locked: true });
+		expect(recordButton()).toBeDisabled();
+		await rerender({ room: fakeRoom() });
+		await startBoth();
+		expect(onStartRecording).toHaveBeenCalledTimes(2);
+		expect(onStartCaptions).toHaveBeenCalledTimes(2);
+		old.resolve();
+		await old.promise;
+		await tick();
+		expect(recordButton()).toBeDisabled();
+		expect(captions()).toBeDisabled();
+		current.resolve();
+		await current.promise;
+		await tick();
+		expect(screen.queryByTestId('start-recording-confirm')).toBeNull();
+		expect(captions()).toBeEnabled();
+	});
+
+	it('retires end-for-all confirmation when the host loses the role', async () => {
+		const props = { ...baseProps, selfRole: 'host' as const, onEndForAll: vi.fn() };
+		const { rerender } = render(ControlsBar, props);
+		await fireEvent.click(screen.getByTestId('end-for-all'));
+		expect(screen.getByTestId('end-for-all-confirm')).toBeTruthy();
+		await rerender({ ...props, selfRole: 'cohost' });
+		expect(screen.queryByTestId('end-for-all-confirm')).toBeNull();
+		await rerender(props);
+		expect(screen.queryByTestId('end-for-all-confirm')).toBeNull();
+		expect(props.onEndForAll).not.toHaveBeenCalled();
+	});
+
+	it('retires a removal confirmation when the participant leaves', async () => {
+		const props = {
+			...baseProps, selfRole: 'host' as const, onKick: vi.fn(),
+			participants: [{ identity: 'u:2', displayName: 'Alice', role: 'member' as const }],
+		};
+		const { rerender } = render(ControlsBar, props);
+		await fireEvent.click(screen.getByLabelText('Participants'));
+		await fireEvent.click(screen.getByText('Remove'));
+		expect(screen.getByTestId('kick-confirm')).toBeTruthy();
+		await rerender({ ...props, participants: [] });
+		expect(screen.queryByTestId('kick-confirm')).toBeNull();
+		expect(props.onKick).not.toHaveBeenCalled();
 	});
 
 	it('Leave calls onLeave immediately — no confirm dialog ever renders', async () => {
@@ -161,6 +295,22 @@ describe('ControlsBar — banned/re-admit (B1 live-gate ledger fix 2)', () => {
 });
 
 describe('ControlsBar — recording (Meet B2 Task 10)', () => {
+	it.each([
+		{ selfRole: 'member' as const },
+		{ recordingEnabled: false },
+		{ recordingState: 'recording' as const },
+	])('retires the start confirmation after a live change %j', async (change) => {
+		const props = { ...baseProps, selfRole: 'cohost' as const, recordingEnabled: true, onStartRecording: vi.fn() };
+		const { rerender } = render(ControlsBar, props);
+		await fireEvent.click(screen.getByLabelText('Start recording'));
+		expect(screen.getByTestId('start-recording-confirm')).toBeTruthy();
+		await rerender({ ...props, ...change });
+		expect(screen.queryByTestId('start-recording-confirm')).toBeNull();
+		await rerender(props);
+		expect(screen.queryByTestId('start-recording-confirm')).toBeNull();
+		expect(props.onStartRecording).not.toHaveBeenCalled();
+	});
+
 	it('hides the record button for a host when recordingEnabled is false', () => {
 		render(ControlsBar, { ...baseProps, selfRole: 'host', recordingEnabled: false });
 		expect(screen.queryByLabelText('Start recording')).toBeNull();
@@ -347,6 +497,25 @@ describe('ControlsBar — captions (Meet B3 Task 15)', () => {
 		expect(screen.queryByLabelText('Turn on live captions')).toBeNull();
 		await fireEvent.click(screen.getByLabelText('Turn off live captions'));
 		expect(onStopCaptions).toHaveBeenCalled();
+	});
+
+	it('allows Stop when live captions turn on before Start resolves', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onStartCaptions = vi.fn(() => pending.promise);
+		const onStopCaptions = vi.fn();
+		const { rerender } = render(ControlsBar, {
+			...baseProps, selfRole: 'host', captionsEnabled: true, captionsConfigured: true,
+			captionsOn: false, onStartCaptions, onStopCaptions,
+		});
+		await fireEvent.click(screen.getByLabelText('Turn on live captions'));
+		expect(onStartCaptions).toHaveBeenCalledOnce();
+		await rerender({ captionsOn: true });
+		const stop = screen.getByLabelText('Turn off live captions');
+		expect(stop).toBeEnabled();
+		await fireEvent.click(stop);
+		expect(onStopCaptions).toHaveBeenCalledOnce();
+		pending.resolve();
+		await pending.promise;
 	});
 
 	it('disables the button while the start call is in flight — never a second START from a double-click', async () => {

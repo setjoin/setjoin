@@ -139,11 +139,48 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
         let member_auth = bearer_for(member.user);
         let outsider_auth = bearer_for(outsider.user);
 
+        // A restored channel can have a lower head than a cached client.
+        // Require replacement only for the admitted member's bounded replay.
+        for (auth, expected) in [
+            (&member_auth, StatusCode::CONFLICT),
+            (&outsider_auth, StatusCode::FORBIDDEN),
+        ] {
+            let resp = common::send(
+                addr,
+                Request::builder()
+                    .uri(format!("/api/chat/channels/{ch_id}/messages/since?seq=4&limit=64&maxBytes=2097152"))
+                    .header("host", "mail.test")
+                    .header("authorization", auth)
+                    .body(common::full(""))?,
+            ).await;
+            assert_eq!(resp.status(), expected);
+            assert!(!resp.headers().contains_key("x-setjoin-chat-cursor"));
+            assert!(!resp.headers().contains_key("x-setjoin-chat-more"));
+            if expected == StatusCode::CONFLICT {
+                let error: Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+                assert_eq!(error, serde_json::json!({"type": "cannotCalculateChanges"}));
+            }
+        }
+        let legacy = common::send(
+            addr,
+            Request::builder()
+                .uri(format!("/api/chat/channels/{ch_id}/messages/since?seq=4"))
+                .header("host", "mail.test")
+                .header("authorization", &member_auth)
+                .body(common::full(""))?,
+        ).await;
+        assert_eq!(legacy.status(), StatusCode::OK);
+        assert_eq!(legacy.headers()["x-setjoin-chat-cursor"], "3");
+        assert!(!legacy.headers().contains_key("x-setjoin-chat-more"));
+        let legacy_rows: Vec<Value> = serde_json::from_slice(&common::body_bytes(legacy).await)?;
+        assert!(legacy_rows.is_empty());
+
         // The smallest budget excludes this row. A fresh budget returns the measured array
         // and committed sequence on both incremental and latest-root snapshot reads.
         for (path, budget, expected_more, expected_cursor, count) in [
             ("messages/since?seq=0&", 3, "1", "0", 0),
             ("messages/since?seq=0&", 2097152, "0", "3", 1),
+            ("messages/since?seq=3&", 3, "0", "3", 0),
             ("messages?", 3, "1", "0", 0),
             ("messages?", 2097152, "0", "3", 1),
         ] {

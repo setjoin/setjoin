@@ -1,0 +1,96 @@
+-- A repeated domain spelling shares one route. Distinct remote local-parts
+-- keep their own outcomes through transport retry and local DSN retry.
+BEGIN;
+SELECT plan(18);
+SELECT mk_account('smtp-dsn-case') AS mb \gset
+SELECT user_id AS actor, upper(email) AS sender FROM mailboxes WHERE id=:mb \gset
+SET LOCAL ROLE setjoin_worker;
+
+SELECT message_id AS sent FROM smtp_submission_send(:actor,:mb,'raw/dsn-case',
+  '<smtp-dsn-case@mk.test>',:'sender','[]','[]','[]','case retry',NULL,NULL,'body',NULL,4,false,NULL,
+  '["Case@DEST.test","case@dest.TEST","Later@DEST.test","Case@dest.test","Other@dest.test"]') \gset
+SELECT is((SELECT array_agg(payload->>'to' ORDER BY event_id) FROM webhook_publications
+  WHERE subject_mailbox_id=:mb AND subject_user_id=:actor AND event_type='mail.sent'
+    AND event_id LIKE 'mail-sent-'||:sent||'-%'),
+  ARRAY['Case@DEST.test','case@dest.TEST','Later@DEST.test','Case@dest.test','Other@dest.test'],
+  'publication retains every accepted envelope position and its spelling');
+SELECT drain_outbound_hot();
+SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:sent),
+  ARRAY['Case@dest.test','case@dest.test','Later@dest.test','Other@dest.test'],
+  'transport folds only the domain and preserves the first occurrence of each route');
+
+-- Jump to the last two attempts without waiting for the retry schedule.
+UPDATE outbound_queue SET attempt_count=18,status='deferred',next_attempt_at=now()
+  WHERE mailbox_id=:mb AND message_pk=:sent AND status='pending'
+  RETURNING id AS qid,xmin::text AS version \gset
+SELECT claim FROM smtp_outbound_claim(:qid,:mb,18,:'version') \gset
+SELECT ok(smtp_outbound_progress(:qid,:mb,18,:'claim','begin',2,NULL),
+  'open the lowercase recipient');
+SELECT ok(smtp_outbound_progress(:qid,:mb,18,:'claim','accepted',2,'mx.dest.test'),
+  'checkpoint only the lowercase recipient');
+SELECT ok(smtp_outbound_settle(:qid,:mb,18,:'claim',ARRAY[false,true,false,false],
+  'mx.dest.test','transient failure') IS NOT NULL,'partial acceptance records a receipt');
+SELECT is((SELECT rcpt_addrs FROM outbound_queue
+  WHERE id=:qid AND mailbox_id=:mb AND status='deferred' AND attempt_count=19),
+  ARRAY['Case@dest.test','Later@dest.test','Other@dest.test'],
+  'the retry keeps Case@dest.test and excludes the accepted case@dest.test');
+SELECT ok(NOT EXISTS (SELECT FROM scheduled_actions
+  WHERE mailbox_id=:mb AND action_kind='dsn' AND payload->>'queue_id'=:qid::text),
+  'deferral schedules no bounce');
+
+UPDATE outbound_queue SET next_attempt_at=now() WHERE id=:qid AND mailbox_id=:mb
+  RETURNING xmin::text AS retry_version \gset
+SELECT claim AS retry_claim FROM smtp_outbound_claim(:qid,:mb,19,:'retry_version') \gset
+SELECT ok(smtp_outbound_progress(:qid,:mb,19,:'retry_claim','begin',2,NULL),
+  'the same position now refers to Later');
+SELECT ok(smtp_outbound_progress(:qid,:mb,19,:'retry_claim','accepted',2,'mx.dest.test'),
+  'checkpoint Later on the narrowed envelope');
+SELECT ok(smtp_outbound_settle(:qid,:mb,19,:'retry_claim',ARRAY[false,true,false],
+  'mx.dest.test','final failure') IS NOT NULL,'the final partial attempt also records acceptance');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(rcpt_addr,details->'delivered',details->'total') ORDER BY id)
+  FROM message_trace WHERE message_id='<smtp-dsn-case@mk.test>' AND from_addr=:'sender' AND event='delivered'),
+  '[["case@dest.test",1,4],["Later@dest.test",1,3]]'::jsonb,
+  'each delivery trace counts only the recipients still awaiting delivery');
+SELECT is((SELECT rcpt_addr FROM message_trace
+  WHERE message_id='<smtp-dsn-case@mk.test>' AND from_addr=:'sender' AND event='bounced'),
+  'Case@dest.test','the bounce trace names the first failed position');
+
+-- Disable local receipt for the first dispatch only. Reuse the actual action
+-- created by settlement and derive the expected report ID from the queue ID.
+SELECT id AS action_id,format('<dsn-%s@mailserver.local>',:qid) AS report_id
+  FROM scheduled_actions WHERE mailbox_id=:mb AND action_kind='dsn'
+    AND payload->>'queue_id'=:qid::text AND dedup_key='dsn:'||:qid AND status='pending' \gset
+UPDATE mailboxes SET receive_enabled=false WHERE id=:mb AND user_id=:actor;
+SELECT dispatch_scheduled_actions('smtp-dsn-case',1);
+SELECT ok((SELECT status='pending' AND attempts=1 AND fire_at>now() FROM scheduled_actions
+    WHERE id=:'action_id' AND mailbox_id=:mb)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:mb AND message_id=:'report_id'),
+  'temporary local failure reschedules the report without delivering a copy');
+SELECT is((SELECT rcpt_addrs FROM outbound_queue
+  WHERE id=:qid AND mailbox_id=:mb AND status='bounced' AND attempt_count=20),
+  ARRAY['Case@dest.test','Other@dest.test'],'the failed DSN leaves the final envelope intact');
+
+UPDATE mailboxes SET receive_enabled=true WHERE id=:mb AND user_id=:actor;
+UPDATE scheduled_actions SET fire_at=now() WHERE id=:'action_id' AND mailbox_id=:mb;
+SELECT dispatch_scheduled_actions('smtp-dsn-case',1);
+SELECT is((SELECT array_agg(l.outcome ORDER BY l.id)
+  FROM scheduled_action_log l JOIN scheduled_actions a ON a.id=l.action_id
+  WHERE a.id=:'action_id' AND a.mailbox_id=:mb AND a.status='done' AND a.attempts=2),
+  ARRAY['claimed','retry','claimed','done'],'the same DSN action succeeds on its second dispatch');
+-- Compare the whole block so mixed-case domains cannot hide extra recipients.
+-- The report may use literal \r\n separators or actual line breaks.
+SELECT is((SELECT substring(
+    replace(replace(m.body_text, $$\r\n$$, E'\n'), E'\r\n', E'\n')
+    FROM E'Your message could not be delivered to:\n\n  (.*)\n\nError:')
+  FROM messages m
+  WHERE m.mailbox_id=:mb AND m.message_id=:'report_id' AND m.from_addr='mailer-daemon@mailserver.local'
+    AND m.to_addrs=jsonb_build_array(jsonb_build_object('email',:'sender'))),
+  'Case@dest.test, Other@dest.test',
+  'the sender sees exactly the two failed addresses in order, with original local-part case');
+SELECT is((SELECT scheduled_action_dsn(a)->>'status' FROM scheduled_actions a
+  WHERE a.id=:'action_id' AND a.mailbox_id=:mb),'ok','replaying the same report succeeds');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:mb AND message_id=:'report_id'),
+  1::bigint,'replay leaves exactly one report in the original mailbox');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

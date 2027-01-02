@@ -1,0 +1,265 @@
+-- W158 A7. An approval must still satisfy its actor's policy immediately
+-- before publication. A stale decision must leave the same proposal retryable.
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+DO $$
+BEGIN
+  PERFORM public.agent_pending_action_execution_policy(1, gen_random_uuid(), '{}');
+  RAISE EXCEPTION 'Agent approval accepted a repeatable-read snapshot';
+EXCEPTION WHEN SQLSTATE '25001' THEN
+  NULL;
+END;
+$$;
+ROLLBACK;
+
+BEGIN;
+SELECT plan(47);
+
+UPDATE public.feature_toggles SET enabled = (key = 'feature.agent_access')
+ WHERE key IN ('feature.agent_access','feature.conditional_access','feature.device_lockdown',
+               'feature.device_trust_enforcement','rbac.jit','feature.user_risk');
+SELECT mk_account('approve-ca') AS mb, mk_account('approve-other') AS other_mb \gset
+SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
+SELECT user_id AS other FROM public.mailboxes WHERE id = :other_mb \gset
+INSERT INTO public.agent_grants(user_id, name, token_hash, token_prefix, scopes, expires_at)
+VALUES (:actor, 'CA approval', repeat('a',64), 'sja_aaaa', ARRAY['mail:act'], now() + interval '1 day')
+RETURNING id AS grant_id \gset
+INSERT INTO public.devices(user_id, fingerprint, enroll_state)
+VALUES (:actor, 'approve-device', 'approved') RETURNING id AS device \gset
+INSERT INTO public.devices(user_id, fingerprint, enroll_state)
+VALUES (:other, 'other-device', 'approved') RETURNING id AS foreign_device \gset
+CREATE TEMP TABLE _approval AS
+SELECT :actor::bigint AS actor, :other::bigint AS other, :foreign_device::bigint AS other_device,
+       (public.agent_pending_action_stage(:actor, :'grant_id', 'personal_token', 'mail_send',
+         'mail:act', :mb, jsonb_build_object(
+           'mailboxId', :mb, 'fromAddr', a.email,
+           'to', jsonb_build_array(jsonb_build_object('email', b.email)),
+           'cc', '[]'::jsonb, 'bcc', '[]'::jsonb,
+           'subject', 'Execution CA check', 'bodyText', 'Send once'
+         ), repeat('b',64), 'Send once')->>'actionId')::uuid AS action_id,
+       jsonb_build_object('grant_id', :'grant_id', 'device_id', :device,
+         'device_hash', repeat('c',64), 'country', 'ZZ',
+         'session_device_hash', repeat('d',64)) AS ctx,
+       NULL::jsonb AS snap
+  FROM public.mailboxes a, public.mailboxes b WHERE a.id = :mb AND b.id = :other_mb;
+GRANT SELECT, UPDATE(snap) ON _approval TO setjoin_app, setjoin_worker;
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '';
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) FROM _approval$$,
+  '42501', NULL, 'the app cannot project without actor scope');
+SELECT set_config('app.current_user_id', :other::text, true);
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) FROM _approval$$,
+  '42501', NULL, 'a different actor cannot project the owner policy');
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(other,action_id,ctx) FROM _approval$$,
+  'BZ332', NULL, 'a foreign proposal is indistinguishable from a missing proposal');
+SELECT set_config('app.current_user_id', :actor::text, true);
+SET LOCAL app.current_agent_grant_id = :'grant_id';
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,
+  ctx || jsonb_build_object('grant_id',gen_random_uuid())) FROM _approval$$,
+  '42501', NULL, 'the context must match the actual grant');
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,
+  ctx || jsonb_build_object('device_id',other_device)) FROM _approval$$,
+  '42501', NULL, 'a foreign approved device cannot be bound');
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx - 'device_id') FROM _approval$$,
+  '42501', NULL, 'missing proof fields are not interpreted as absent devices');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"conditional_access":false,"policies":[],"roles":[],"groups":[]}' FROM _approval),
+  'disabled controls return no policy data');
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,
+  snap || '{"transaction_id":"previous"}') FROM _approval$$,
+  '42501', NULL, 'a projection from another transaction is refused');
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,
+  ctx || '{"country":"XY"}',snap) FROM _approval$$,
+  '42501', NULL, 'the same projection cannot be used with different gate context');
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,NULL) FROM _approval$$,
+  '42501', NULL, 'the guarded overload requires a snapshot');
+
+RESET ROLE;
+INSERT INTO public.user_risk(user_id,level,score) VALUES (:actor,'high',90), (:other,'medium',50);
+UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.user_risk';
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)
+                   @> '{"user_risk_enabled":false,"risk_level":"none"}' FROM _approval),
+  'user risk alone cannot enable conditional access');
+UPDATE public.feature_toggles SET enabled = false WHERE key = 'feature.user_risk';
+UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.device_trust_enforcement';
+INSERT INTO public.user_devices(user_id,device_name,platform,fingerprint_hash,offline_approval)
+VALUES (:other, 'other', 'web', decode(repeat('d',64),'hex'), 'revoked');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id) FROM _approval$$,
+  '42501', NULL, 'legacy approval cannot bypass device trust alone');
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)
+                     @> '{"session_revoked":false,"conditional_access":false}' FROM _approval),
+  'an app projection does not expose a different account sharing a device hash');
+RESET ROLE;
+INSERT INTO public.user_devices(user_id,device_name,platform,fingerprint_hash,offline_approval)
+VALUES (:actor, 'mine', 'web', decode(repeat('d',64),'hex'), 'approved');
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)
+                     @> '{"session_revoked":false}' FROM _approval),
+  'a matching active session for this actor remains valid');
+RESET ROLE;
+UPDATE public.user_devices SET offline_approval='revoked' WHERE user_id=:actor AND device_name='mine';
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)
+                     @> '{"session_revoked":true}' FROM _approval),
+  'a revocation on the current actor is immediately visible');
+RESET ROLE;
+UPDATE public.user_devices SET offline_approval='approved', wipe_requested=true
+ WHERE user_id=:actor AND device_name='mine';
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)
+                     @> '{"session_revoked":true}' FROM _approval),
+  'a pending wipe also bars the current session');
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'an old controls-off result cannot survive a trust toggle');
+
+RESET ROLE;
+UPDATE public.feature_toggles SET enabled = (key <> 'feature.device_trust_enforcement')
+ WHERE key IN ('feature.conditional_access','feature.device_lockdown','rbac.jit','feature.device_trust_enforcement');
+UPDATE public.system_config SET value=jsonb_build_array(:other::bigint) WHERE key='ca_break_glass_user_ids';
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT NOT (facts ? 'break_glass') AND facts @>
+                  '{"break_glass_active":true,"break_glass_actor":false}'
+           FROM (SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) AS facts
+                 FROM _approval) scoped), 'lockdown activation does not list the emergency accounts');
+RESET ROLE;
+UPDATE public.system_config SET value=jsonb_build_array(:actor::bigint) WHERE key='ca_break_glass_user_ids';
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)
+                     @> '{"break_glass_active":true,"break_glass_actor":true}' FROM _approval),
+  'the current emergency account can be recognized without disclosing the list');
+RESET ROLE;
+UPDATE public.system_config SET value='[]' WHERE key='ca_break_glass_user_ids';
+INSERT INTO public.user_group_members(user_id,group_id) VALUES (:actor,53101),(:other,53102);
+INSERT INTO public.admin_role_groups(name) VALUES ('Approval JIT') RETURNING id AS jit_role \gset
+INSERT INTO public.admin_role_assignments(user_id, role_group_id, eligible, activated_until)
+VALUES (:actor, :jit_role, true, clock_timestamp() + interval '1 hour');
+INSERT INTO public.conditional_access_policies(priority, name, scope_type, scope_target, state, actions)
+VALUES (8101, 'actor group', 'group', '53101', 'report_only', '{"action":"block"}'),
+       (8102, 'actor role', 'role', :jit_role::text, 'report_only', '{"action":"step_up"}'),
+       (8103, 'different user', 'user', :other::text, 'on', '{"action":"block"}'),
+       (8104, 'different group', 'group', '53102', 'on', '{"action":"block"}');
+INSERT INTO public.terms_of_use(name,body_md,version) VALUES ('Approval terms','Terms',2) RETURNING id AS terms \gset
+INSERT INTO public.terms_of_use_acceptance(user_id,tou_id,version) VALUES (:other,:terms,2),(:actor,:terms,1);
+INSERT INTO public.managed_devices(user_id,device_hash) VALUES (:actor,repeat('c',64));
+INSERT INTO public.geo_country_tiers(country_code,tier) VALUES ('ZZ','high')
+ ON CONFLICT (country_code) DO UPDATE SET tier = EXCLUDED.tier;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL) FROM _approval$$,
+  '42501', NULL, 'legacy approval cannot bypass conditional access');
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx || '{"country":"zZ"}')
+                     @> '{"geo_tier":"high"}' FROM _approval),
+  'mixed case country resolves the same high tier as its uppercase spelling');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"user_risk_enabled":false,"risk_level":"none"}' FROM _approval),
+  'disabled user risk ignores an elevated stored row');
+RESET ROLE;
+UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.user_risk';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'a risk enable invalidates a prior policy read');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"user_risk_enabled":true,"risk_level":"high"}' AND NOT (snap ? 'signals')
+             FROM _approval), 'active risk projects the current actor level without signal details');
+RESET ROLE;
+UPDATE public.user_risk SET signals='{}' WHERE user_id=:actor;
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) FROM _approval$$,
+  '42501', NULL, 'active risk requires an array of signals');
+UPDATE public.user_risk SET signals='[42]' WHERE user_id=:actor;
+SELECT throws_ok($$SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) FROM _approval$$,
+  '42501', NULL, 'active risk rejects a non-text signal');
+UPDATE public.user_risk SET signals='["reviewed"]' WHERE user_id=:actor;
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx) = snap
+             FROM _approval), 'valid text signals preserve the risk level without exposing details');
+DELETE FROM public.user_risk WHERE user_id=:actor;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'the same projection cannot outlive a change in the associated user risk');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"user_risk_enabled":true,"risk_level":"none"}' FROM _approval),
+  'missing user risk cannot borrow another account level');
+UPDATE public.feature_toggles SET enabled = false WHERE key = 'feature.user_risk';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'a risk disable invalidates a prior policy read even without a row');
+
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT snap @> '{"device_bound":true,"enroll_state":"approved","trust_tier":"managed",
+                          "geo_tier":"high","device_lockdown":true,"groups":[53101],"session_revoked":false}'
+                  AND snap->'groups' = '[53101]'::jsonb AND snap->'roles' = jsonb_build_array(:jit_role)
+                  AND snap->'unmet_terms' @> jsonb_build_array(:terms) FROM _approval),
+  'the approval uses current trust, actor groups, activated JIT role and exact-version terms');
+SELECT is((SELECT jsonb_agg(p->'name' ORDER BY ord)
+             FROM _approval, jsonb_array_elements(snap->'policies') WITH ORDINALITY AS policies(p,ord)
+            WHERE (p->>'priority')::int BETWEEN 8101 AND 8104),
+  '["actor group","actor role"]'::jsonb, 'only applicable policies are projected in priority order');
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx || '{"device_id":null}')
+                     @> '{"device_bound":false,"enroll_state":""}' FROM _approval),
+  'an unproven session does not inherit the actor device');
+
+RESET ROLE;
+UPDATE public.devices SET revoked_at = clock_timestamp() WHERE user_id = :actor AND id = :device;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'a revoked device invalidates the evaluated snapshot');
+UPDATE public.devices SET revoked_at = NULL WHERE user_id = :actor AND id = :device;
+UPDATE public.admin_role_assignments SET activated_until = clock_timestamp()
+ WHERE user_id = :actor AND role_group_id = :jit_role;
+SELECT ok((SELECT public.agent_pending_action_execution_policy(actor,action_id,ctx)->'roles' = '[]'::jsonb
+             FROM _approval), 'JIT expiry uses the wall clock after transaction start');
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'JIT expiry invalidates the evaluated snapshot');
+UPDATE public.terms_of_use_acceptance SET version = 2 WHERE user_id = :actor AND tou_id = :terms;
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT ok((SELECT NOT (snap->'unmet_terms' @> jsonb_build_array(:terms)) FROM _approval),
+  'the current actor acceptance satisfies the current terms version');
+UPDATE public.conditional_access_policies SET state = 'on' WHERE name = 'actor group' AND priority = 8101;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'promotion from report-only to blocking invalidates the evaluated snapshot');
+UPDATE public.conditional_access_policies SET state = 'report_only' WHERE name = 'actor group' AND priority = 8101;
+
+-- Inject drift after a successful domain write, when the proposal is already terminal.
+CREATE FUNCTION pg_temp.agent_approval_drift() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE public.feature_toggles SET enabled = false WHERE key = 'feature.device_lockdown';
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER agent_approval_drift AFTER INSERT ON public.rust_operation_receipts
+  FOR EACH ROW WHEN (NEW.family = 'agent') EXECUTE FUNCTION pg_temp.agent_approval_drift();
+SET LOCAL ROLE setjoin_worker;
+SET LOCAL app.current_user_id = '';
+SET LOCAL app.current_agent_grant_id = '';
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'late policy drift aborts a successful worker domain write');
+RESET ROLE;
+DROP TRIGGER agent_approval_drift ON public.rust_operation_receipts;
+SELECT is((SELECT status FROM public.agent_pending_actions WHERE user_id = :actor
+           AND id = (SELECT action_id FROM _approval)), 'pending', 'denial leaves the proposal pending');
+SELECT is((SELECT count(*) FROM public.messages WHERE mailbox_id IN (:mb,:other_mb)
+           AND subject = 'Execution CA check'), 0::bigint, 'neither delivery nor Sent copy survives refusal');
+SELECT is((SELECT count(*) FROM public.agent_audit_log WHERE user_id = :actor
+           AND confirmation_id = (SELECT action_id FROM _approval) AND tool_or_action = 'action.approve.mail_send'),
+           0::bigint, 'no approval audit survives refusal');
+
+SET LOCAL ROLE setjoin_worker;
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+SELECT is((SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap)->>'status'
+             FROM _approval), 'executed', 'a fresh worker approval executes the same proposal');
+SELECT is((SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap)->>'status'
+             FROM _approval), 'conflict', 'a second claim remains a conflict');
+SELECT is((SELECT count(*) FROM public.messages WHERE mailbox_id = :other_mb
+           AND subject = 'Execution CA check'), 1::bigint, 'the recipient receives one message');
+RESET ROLE;
+UPDATE _approval SET action_id = (public.agent_pending_action_stage(
+  actor, :'grant_id', 'personal_token', 'mail_send', 'mail:act', :mb,
+  '{}'::jsonb, repeat('e',64), 'No longer authorized')->>'actionId')::uuid;
+SELECT throws_ok($$SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap) FROM _approval$$,
+  '42501', NULL, 'the same grant cannot reuse a projection for a second action');
+UPDATE _approval SET snap = public.agent_pending_action_execution_policy(actor,action_id,ctx);
+UPDATE public.agent_grants SET expires_at = clock_timestamp() WHERE id = :'grant_id' AND user_id = :actor;
+SELECT ok((SELECT public.agent_pending_action_claim_and_execute(actor,action_id,NULL,ctx,snap)
+                   @> '{"status":"cancelled","reason":"grant_expired"}' FROM _approval),
+  'a fresh policy does not suppress the existing grant cancellation');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -8,21 +8,15 @@
 -- assignments (keyed by role_group_id). A reachable safety principal must have
 -- a permanent, non-JIT assignment: a finite expires_at or eligible activation
 -- window can lapse without a database write, so neither is a durable escape
--- path. "Excluded" tests that admin's user_id
--- against exclude_users / ca_break_glass_user_ids AND that admin's
--- user_group_members.group_id set against exclude_groups (the USER-group
--- namespace, NOT role_group_id).
+-- path. An exemption can come from exclude_users, the break-glass set
+-- or membership in an excluded user group (user_group_members.group_id).
 --
 -- Guarantee is honestly scoped to the HTTP-login seam — IMAP/SMTP break-glass
 -- enforcement is CA-F §F1.
 --
--- SECURITY DEFINER: user_group_members has FORCE ROW LEVEL SECURITY (policy
--- ugm_self, V025). Running as setjoin_app (RLS-enforced role), the exclusion
--- subquery would see ZERO rows for the current user and false-raise BZ080 on
--- valid policies that exclude an admin group. SECURITY DEFINER runs this guard
--- as the DB owner (BYPASSRLS) so it reads all ugm rows correctly. This is safe:
--- the function writes no business data, accepts only scalar/jsonb inputs, and
--- its only side effect is the transaction-scoped authority advisory fence.
+-- The worker checks candidate policies as invoker. Deferred checks can
+-- follow an app write, so only the no-argument revalidator runs as the
+-- worker to see all users and memberships under FORCE ROW LEVEL SECURITY.
 --
 -- Error codes:
 --   BZ080 / ca_admin_lockout — an on+global+block/step_up policy excludes no admin.
@@ -119,7 +113,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql IMMUTABLE;
 
-CREATE OR REPLACE FUNCTION ca_lockout_guard(
+CREATE OR REPLACE FUNCTION public.ca_lockout_guard(
     p_state          TEXT,
     p_scope_type     TEXT,
     p_actions        JSONB,
@@ -132,15 +126,24 @@ DECLARE
     v_has_dangerous   BOOLEAN := FALSE;
     v_grant           JSONB;
 BEGIN
+    -- Deferred app writes enter through a worker-owned definer. The effective
+    -- role must see every administrator, even after a stray EXECUTE grant.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles r
+        WHERE r.rolname = current_user AND (r.rolbypassrls OR r.rolsuper)
+    ) THEN
+        RAISE EXCEPTION 'insufficient privilege for worker-only reducer' USING ERRCODE = '42501';
+    END IF;
+
     -- Serialize the candidate policy tuple with every authority-side mutation.
     -- This must precede discriminator/state/scope fast paths: even an off or
     -- non-global policy write participates in the single lock-order contract.
-    PERFORM ca_reachability_fence();
+    PERFORM public.ca_reachability_fence();
 
     -- Reject ambiguous/malformed grant discriminators before the state/scope
     -- fast path. An off/report-only document can later be promoted, so storing
     -- a split-brain action shape is never safe.
-    IF NOT ca_grant_discriminators_valid(p_actions) THEN
+    IF NOT public.ca_grant_discriminators_valid(p_actions) THEN
         RAISE EXCEPTION 'invalid or conflicting conditional-access grant discriminator'
             USING ERRCODE = '22023',
                   HINT = 'use one non-empty grants[].type value, or a matching schema-v1 grants[].action value';
@@ -172,18 +175,18 @@ BEGIN
     END IF;
 
     SELECT COALESCE(value, '[]'::jsonb) INTO v_break_glass
-      FROM system_config WHERE key = 'ca_break_glass_user_ids';
+      FROM public.system_config WHERE key = 'ca_break_glass_user_ids';
     v_break_glass := COALESCE(v_break_glass, '[]'::jsonb);
 
     -- Count active admins that REMAIN reachable (i.e. are excluded).
     SELECT COUNT(*) INTO v_reachable_count
     FROM (
         SELECT DISTINCT ara.user_id
-        FROM admin_role_assignments ara
-        JOIN users u ON u.id = ara.user_id AND u.enabled
+        FROM public.admin_role_assignments ara
+        JOIN public.users u ON u.id = ara.user_id AND u.enabled
         WHERE ara.expires_at IS NULL
           AND ara.eligible = FALSE
-          AND admin_assignment_active(ara.eligible, ara.activated_until)
+          AND public.admin_assignment_active(ara.eligible, ara.activated_until)
     ) admins
     WHERE
         -- excluded directly by user id
@@ -193,7 +196,7 @@ BEGIN
         -- OR a member of an excluded USER group (two-namespace bridge)
         OR EXISTS (
             SELECT 1
-            FROM user_group_members ugm
+            FROM public.user_group_members ugm
             WHERE ugm.user_id = admins.user_id
               AND ugm.group_id IN (
                   SELECT (e)::bigint FROM jsonb_array_elements_text(p_exclude_groups) e
@@ -206,29 +209,29 @@ BEGIN
                   HINT = 'exclude a break-glass admin account (system_config.ca_break_glass_user_ids) or an admin group';
     END IF;
 END;
-$$ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp;
 
 -- Recheck the complete final reachability state. Constraint triggers invoke
 -- this at transaction end, rather than after each statement, so a safe
 -- remove-then-add role or group replacement is not rejected at its transient
 -- midpoint. Multiple affected rows may queue multiple calls; all calls observe
 -- the same final transaction state and the advisory lock is re-entrant.
-CREATE OR REPLACE FUNCTION ca_revalidate_active_lockout_policies()
+CREATE OR REPLACE FUNCTION public.ca_revalidate_active_lockout_policies()
 RETURNS VOID AS $$
 DECLARE
-    v_policy conditional_access_policies%ROWTYPE;
+    v_policy public.conditional_access_policies%ROWTYPE;
 BEGIN
-    PERFORM ca_reachability_fence();
+    PERFORM public.ca_reachability_fence();
 
     FOR v_policy IN
         SELECT *
-          FROM conditional_access_policies
+          FROM public.conditional_access_policies
          WHERE state = 'on'
            AND scope_type = 'global'
            AND deleted_at IS NULL
          ORDER BY id
     LOOP
-        PERFORM ca_lockout_guard(
+        PERFORM public.ca_lockout_guard(
             v_policy.state,
             v_policy.scope_type,
             v_policy.actions,
@@ -237,7 +240,12 @@ BEGIN
         );
     END LOOP;
 END;
-$$ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
+
+REVOKE ALL ON FUNCTION public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.ca_lockout_guard(text,text,jsonb,jsonb,jsonb) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.ca_revalidate_active_lockout_policies() FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.ca_revalidate_active_lockout_policies() TO setjoin_worker, setjoin_owner;
 
 CREATE OR REPLACE FUNCTION trg_ca_reachability_fence()
 RETURNS TRIGGER AS $$

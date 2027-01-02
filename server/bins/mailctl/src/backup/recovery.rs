@@ -7,6 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use setjoin_backup::recovery::{self as format, Counts, Envelope, Manifest, ProtectedKey};
+use setjoin_contracts::json::{parse_json, Object};
 use setjoin_pg::operator::OperatorConnection;
 use std::{
     collections::BTreeMap,
@@ -153,12 +154,13 @@ fn opts(action: &str, args: &[String]) -> Result<Opts, Failure> {
         json: f.boolean("json"),
     })
 }
-#[derive(Serialize, Deserialize, Default, PartialEq)]
-#[serde(default)]
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct ConfigEntry {
     value: String,
     encrypted: bool,
 }
+type ConfigInventory = BTreeMap<String, Object<ConfigEntry>>;
 #[derive(Serialize)]
 struct Toggle {
     key: String,
@@ -427,8 +429,8 @@ async fn snapshot(opts: &Opts, dump: &Path, list: &Path, schema: i32) -> Result<
         },
     })
 }
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Inventory {
     #[serde(rename = "timestamp")]
     _timestamp: String,
@@ -439,6 +441,11 @@ struct Inventory {
     _primary_keys: BTreeMap<String, String>,
     count: i64,
     total_size: i64,
+}
+fn parse_inventory(raw: &[u8]) -> Result<Inventory, Failure> {
+    parse_json::<Object<Inventory>>(raw)
+        .map(|inventory| inventory.0)
+        .map_err(|_| "backup blob inventory is malformed".into())
 }
 async fn read_object(store: &Store, key: &str) -> Result<Vec<u8>, Failure> {
     let size = store.head(key).await?;
@@ -460,8 +467,7 @@ async fn compare(
     let raw = read_object(store, blob_key)
         .await
         .map_err(|e| format!("read immutable blob inventory: {e}"))?;
-    let i: Inventory =
-        serde_json::from_slice(&raw).map_err(|_| "backup blob inventory is malformed")?;
+    let i = parse_inventory(&raw)?;
     let mut got = i.hashes;
     got.sort();
     if i.count != got.len() as i64
@@ -475,9 +481,13 @@ async fn compare(
     let raw = read_object(store, config_key)
         .await
         .map_err(|e| format!("read immutable configuration backup: {e}"))?;
-    let config: BTreeMap<String, ConfigEntry> =
+    let config: ConfigInventory =
         crate::offline::strict(&raw).map_err(|_| "backup configuration inventory is malformed")?;
-    if config != snapshot.config {
+    if config
+        .iter()
+        .map(|(key, entry)| (key, &entry.0))
+        .ne(&snapshot.config)
+    {
         return Err(Failure::from("gateway configuration backup and exported PostgreSQL snapshot differ; rerun after configuration changes settle").exit(2));
     }
     Ok((inventory_hash, setjoin_backup::digest(&raw)))
@@ -771,4 +781,29 @@ pub(super) fn run(
         &json!({"status":"verified","recoverySetId":e.manifest.recovery_set_id,"manifestDigest":e.manifest_sha256,"createdAt":e.manifest.created_at,"expiresAt":e.manifest.expires_at}),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_inventory_requires_named_fields_even_for_an_empty_snapshot() {
+        let valid = br#"{
+            "timestamp":"20260825T000000Z","type":"incr","hashes":[],"count":0,"total_size":0
+        }"#;
+        assert!(parse_inventory(valid).is_ok());
+        assert!(parse_inventory(br#"["20260825T000000Z","incr",[],{},0,0]"#).is_err());
+        assert!(parse_inventory(b"[]").is_err());
+        assert!(parse_inventory(b"{}").is_err());
+    }
+
+    #[test]
+    fn configuration_inventory_requires_named_value_and_encryption_flag() {
+        let parse = crate::offline::strict::<ConfigInventory>;
+        assert!(parse(br#"{"item":{"value":"1","encrypted":false}}"#).is_ok());
+        assert!(parse(br#"{"item":["1",false]}"#).is_err());
+        assert!(parse(br#"{"item":{"value":"1"}}"#).is_err());
+        assert!(parse(br#"{"item":{"value":"1","encrypted":false,"extra":0}}"#).is_err());
+    }
 }

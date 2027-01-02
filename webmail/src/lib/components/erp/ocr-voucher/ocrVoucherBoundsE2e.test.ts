@@ -143,17 +143,31 @@ describe('DriveSet OCR voucher review boundaries (#1978)', () => {
 		await rerender({ ...props, vouchers: [replacement], onDraft });
 		expect(screen.getByRole('combobox')).toHaveValue('');
 		await selectVoucher();
+		expectBlocked(copy.en.preparing);
 		expect(screen.getByRole('checkbox')).not.toBeChecked();
 		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onDraft).toHaveBeenCalledTimes(1);
 
 		finish();
 		await pending;
 		await tick();
+		expect(screen.getByRole('combobox')).toHaveDisplayValue(replacement.fileName);
+		expect(screen.getByRole('status')).toHaveTextContent(copy.en.unconfirmed);
+		expect(screen.getByRole('checkbox')).toBeEnabled();
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		expect(screen.getByRole('button')).toBeDisabled();
+
+		await fireEvent.click(screen.getByRole('checkbox'));
 		expect(screen.getByRole('status')).toHaveTextContent(copy.en.confirmed);
 		expect(screen.getByRole('button')).toBeEnabled();
+		expect(onDraft).toHaveBeenCalledTimes(1);
 		await fireEvent.click(screen.getByRole('button'));
 		expect(await screen.findByText(copy.en.prepared)).toBeInTheDocument();
 		expect(onDraft).toHaveBeenCalledTimes(2);
-		expect(onDraft).toHaveBeenLastCalledWith(expect.objectContaining({ sha256: replacement.sha256 }));
+		expect(onDraft).toHaveBeenLastCalledWith({
+			extractionId: voucher.extractionId, sha256: 'CD'.repeat(32),
+			supplier: 'Sample Supplies', reference: 'V-17', date: '2024-02-29', currency: 'EUR', total: '147.50',
+		});
 	});
 });

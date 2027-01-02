@@ -40,6 +40,14 @@ pub struct Worm {
     pub days: i64,
 }
 
+pub(crate) fn canonical_mode(mode: &str) -> Option<&'static str> {
+    match mode {
+        "governance" | "GOVERNANCE" => Some("governance"),
+        "compliance" | "COMPLIANCE" => Some("compliance"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Config {
     /// `WORM_MODE` empty: retention disabled (Go's nil registry).
@@ -91,10 +99,23 @@ pub fn parse(mode: Option<&str>, days: Option<&str>) -> Config {
 }
 
 pub fn config() -> Config {
-    parse(
-        std::env::var("WORM_MODE").ok().as_deref(),
-        std::env::var("WORM_RETENTION_DAYS").ok().as_deref(),
+    config_from_env(
+        std::env::var("WORM_MODE"),
+        std::env::var("WORM_RETENTION_DAYS"),
     )
+}
+
+fn config_from_env(
+    mode: Result<String, std::env::VarError>,
+    days: Result<String, std::env::VarError>,
+) -> Config {
+    use std::env::VarError;
+
+    match (mode.as_deref(), days.as_deref()) {
+        (Ok("") | Err(VarError::NotPresent), _) => Config::Off,
+        (Err(VarError::NotUnicode(_)), _) | (_, Err(VarError::NotUnicode(_))) => Config::Invalid,
+        (mode, days) => parse(mode.ok(), days.ok()),
+    }
 }
 
 /// Add `days` to `now`, saturating cleanly at `Timestamp::MIN` / `Timestamp::MAX` without panicking.
@@ -152,6 +173,24 @@ mod tests {
         assert_eq!(parse(Some("compliance"), Some("0")), Config::Invalid);
         assert_eq!(parse(Some("legal"), Some("30")), Config::Invalid);
         assert_eq!(parse(Some("compliance"), Some("x")), Config::Invalid);
+    }
+
+    #[test]
+    fn unreadable_worm_settings_cannot_disable_or_default_retention() {
+        use std::env::VarError::{NotPresent, NotUnicode};
+
+        let invalid = || Err(NotUnicode("invalid".into()));
+        assert_eq!(config_from_env(invalid(), Err(NotPresent)), Config::Invalid);
+        assert_eq!(
+            config_from_env(Ok("compliance".into()), invalid()),
+            Config::Invalid
+        );
+        assert_eq!(
+            config_from_env(Ok("compliance".into()), Err(NotPresent)),
+            parse(Some("compliance"), None)
+        );
+        assert_eq!(config_from_env(Err(NotPresent), invalid()), Config::Off);
+        assert_eq!(config_from_env(Ok(String::new()), invalid()), Config::Off);
     }
 
     #[test]

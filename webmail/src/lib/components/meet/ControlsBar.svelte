@@ -9,6 +9,7 @@
 	// Design #12: keyboard shortcuts `m` (mute) and Ctrl/Cmd+E (camera) —
 	// ignored while focus is inside a text input/textarea so typing an "m" in
 	// chat doesn't mute the call.
+	import { onDestroy } from 'svelte';
 	import type { MeetRoom } from '$lib/meet/room.svelte';
 	import type { MeetingRole } from '$lib/meet/api';
 	import { saveBlurPref } from '$lib/meet/blur';
@@ -172,6 +173,25 @@
 	 *  the double-DELETE race, the recording stopBusy precedent; no visible
 	 *  disabled state needed here for stop. */
 	let captionsStartBusy = $state(false);
+	const canStartRecording = $derived(isHostOrCohost && recordingEnabled && recordingState === 'idle');
+	const canKickTarget = $derived(isHostOrCohost && showKickConfirm !== null
+		&& participants.some((p) => p.identity === showKickConfirm?.identity && p.role !== 'host'));
+
+	// Retire open confirmations when a live update withdraws the action.
+	let prevKey: MeetRoom | undefined;
+	let roomGeneration = 0;
+	$effect.pre(() => {
+		const changedRoom = prevKey !== room;
+		prevKey = room;
+		if (changedRoom) {
+			roomGeneration++;
+			startBusy = false;
+			captionsStartBusy = false;
+		}
+		if (!isHost || changedRoom) showEndConfirm = false;
+		if (!canStartRecording || changedRoom) showRecordConfirm = false;
+		if (!canKickTarget || changedRoom) showKickConfirm = null;
+	});
 
 	const REACTION_EMOJI = ['👍', '❤️', '😂', '🎉', '👏', '🙌'] as const;
 
@@ -183,27 +203,28 @@
 	function isTypingTarget(el: EventTarget | null): boolean {
 		if (!(el instanceof HTMLElement)) return false;
 		const tag = el.tagName;
-		return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+		return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 	}
 
 	function handleKeydown(e: KeyboardEvent): void {
-		if (isTypingTarget(e.target)) return;
-		if (e.key === 'm' || e.key === 'M') {
+		if (e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey || isTypingTarget(e.target)) return;
+		if (!e.ctrlKey && !e.metaKey && (e.key === 'm' || e.key === 'M')) {
 			e.preventDefault();
-			void room.toggleMic();
-		} else if ((e.metaKey || e.ctrlKey) && (e.key === 'e' || e.key === 'E')) {
+			if (!e.repeat) void room.toggleMic();
+		} else if (e.metaKey !== e.ctrlKey && (e.key === 'e' || e.key === 'E')) {
 			e.preventDefault();
-			void room.toggleCamera();
+			if (!e.repeat) void room.toggleCamera();
 		}
 	}
 
 	function confirmEnd(): void {
+		if (!isHost || !showEndConfirm) return;
 		showEndConfirm = false;
 		onEndForAll();
 	}
 
 	function confirmKick(): void {
-		if (!showKickConfirm) return;
+		if (!showKickConfirm || !canKickTarget) return;
 		onKick(showKickConfirm.identity);
 		showKickConfirm = null;
 	}
@@ -212,12 +233,14 @@
 	 *  awaited call — neither a double-click nor a second concurrent start
 	 *  POST is possible from this control. */
 	async function confirmStartRecording(): Promise<void> {
+		if (!showRecordConfirm || !canStartRecording || startBusy) return;
+		const generation = roomGeneration;
 		startBusy = true;
 		try {
 			await onStartRecording();
-			showRecordConfirm = false;
+			if (generation === roomGeneration) showRecordConfirm = false;
 		} finally {
-			startBusy = false;
+			if (generation === roomGeneration) startBusy = false;
 		}
 	}
 
@@ -229,20 +252,32 @@
 			onStopCaptions();
 			return;
 		}
+		if (captionsStartBusy) return;
+		const generation = roomGeneration;
 		captionsStartBusy = true;
 		try {
 			await onStartCaptions();
 		} finally {
-			captionsStartBusy = false;
+			if (generation === roomGeneration) captionsStartBusy = false;
 		}
 	}
+
+	let pendingBlur = $state.raw<MeetRoom | null>(null);
+	onDestroy(() => { pendingBlur = null; });
 
 	/** Task 16b: mid-meeting blur toggle. room.toggleBlur only flips
 	 *  room.blurEnabled on a SUCCESSFUL attach/detach, so the preference is
 	 *  persisted from the post-toggle state, never the intended one. */
 	async function toggleBlur(): Promise<void> {
-		await room.toggleBlur(!room.blurEnabled);
-		saveBlurPref(room.blurEnabled);
+		const target = room;
+		if (pendingBlur === target) return;
+		pendingBlur = target;
+		try {
+			await target.toggleBlur(!target.blurEnabled);
+			if (pendingBlur === target && room === target) saveBlurPref(target.blurEnabled);
+		} finally {
+			if (pendingBlur === target) pendingBlur = null;
+		}
 	}
 </script>
 
@@ -308,6 +343,7 @@
 				label={room.blurEnabled ? t('meet.controls.blurOff') : t('meet.controls.blurOn')}
 				active={room.blurEnabled}
 				aria-pressed={room.blurEnabled}
+				disabled={pendingBlur === room}
 				onclick={toggleBlur}
 			>
 				<Icon name="Sparkles" size={18} />
@@ -419,7 +455,7 @@
 					label={captionsOn ? t('meet.captions.off') : t('meet.captions.on')}
 					active={captionsOn}
 					aria-pressed={captionsOn}
-					disabled={captionsStartBusy}
+					disabled={!captionsOn && captionsStartBusy}
 					onclick={() => void toggleCaptions()}
 				>
 					<Icon name={captionsOn ? 'CaptionsOff' : 'Captions'} size={18} />

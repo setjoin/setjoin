@@ -443,10 +443,11 @@ impl<'a, P: AudienceProvider> SamlAudienceRestrictPinGuard<'a, P> {
         }
         self.observe(live.binding, live.state)?;
         authorize(&self.provider, user, admin, self.binding.tenant_id)?;
+        let refreshed = self.refresh(live.policy, now);
         if live.state == State::Quarantined {
             return Err(Denial::Quarantined);
         }
-        self.refresh(live.policy, now)?;
+        refreshed?;
 
         let digest = request.assertion_sha256;
         let p = &self.provider;
@@ -1106,6 +1107,21 @@ mod tests {
             };
             assert_eq!(consume(&mut guard(), LIVE, req, 0), Err(InvalidAudience));
         }
+    }
+
+    #[test]
+    fn quarantine_preserves_audience_withdrawal() {
+        let mut g = guard();
+        let mut paused = LIVE;
+        paused.state = State::Quarantined;
+        paused.policy.allowed_audiences = &[SP, ALT];
+        let removed = Request {
+            audience_restrictions: &[&[SP, THIRD]],
+            ..FIRST
+        };
+        assert_eq!(consume(&mut g, paused, FIRST, 1), Err(Quarantined));
+        assert_eq!(consume(&mut g, LIVE, removed, 2), Err(InvalidAudience));
+        assert_eq!(consume(&mut g, LIVE, FIRST, 2), Ok(()));
     }
 
     #[test]

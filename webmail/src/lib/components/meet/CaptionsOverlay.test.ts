@@ -1,6 +1,8 @@
 // CaptionsOverlay.test.ts — Meet B3 Task 15.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within } from '@testing-library/svelte/svelte5';
+import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import CaptionsOverlay from './CaptionsOverlay.svelte';
 import type { CaptionSegment } from '$lib/meet/room.svelte';
 
@@ -63,10 +65,7 @@ describe('CaptionsOverlay — a11y live region (always mounted, finals-only, app
 		expect(log.children[0].textContent).toBe(firstRowText); // untouched, not rewritten
 	});
 
-	// B3 retro fix: keyed by sid (a stable per-utterance identity), not array
-	// index — a new final inserts exactly one new node; existing nodes' DOM
-	// identity (and therefore their text) is untouched, no SR re-announcement
-	// flood on a window shift.
+	// Segments without a local lineId still use the original sid key.
 	it('keys each region row by sid — a new final inserts one node, existing nodes are the SAME DOM node (untouched)', async () => {
 		const finals = ['a', 'b'].map((sid) => seg({ sid, text: `line-${sid}`, final: true }));
 		const { rerender } = render(CaptionsOverlay, { captionsOn: true, segments: finals, finalsLog: finals });
@@ -106,6 +105,46 @@ describe('CaptionsOverlay — styled transcript (interim replace-in-place, final
 		});
 		expect(screen.queryByText('Hel')).toBeNull();
 		expect(screen.getByText('Hello world')).toBeTruthy();
+	});
+
+	it('keeps repeated speech distinct in the transcript and the rolling live log', async () => {
+		const first = seg({ lineId: 's1:1', text: 'Yes', final: true });
+		const draft = seg({ lineId: 's1:2', text: 'Ye' });
+		const { rerender } = render(CaptionsOverlay, {
+			captionsOn: true, segments: [first, draft], finalsLog: [first],
+		});
+		const log = screen.getByRole('log');
+		const firstNode = log.children[0];
+		expect(screen.getByText('Yes')).toBeVisible();
+		expect(screen.getByText('Ye')).toBeVisible();
+		expect(log.children).toHaveLength(1);
+
+		const second = { ...draft, text: 'Yes', final: true };
+		await rerender({ segments: [first, draft, second], finalsLog: [first, second] });
+		expect(screen.queryByText('Ye')).toBeNull();
+		expect(screen.getAllByText('Yes')).toHaveLength(2);
+		expect(within(log).getAllByText('u:1: Yes')).toHaveLength(2);
+		expect(log.children[0]).toBe(firstNode);
+
+		const secondNode = log.children[1];
+		const third = { ...first, lineId: 's1:3' };
+		await rerender({ segments: [second, third], finalsLog: [second, third] });
+		expect(log.children[0]).toBe(secondNode);
+		expect(firstNode).not.toBeInTheDocument();
+	});
+
+	it('shows a final at its arrival position after other speakers fill both lines', () => {
+		const draft = seg({ text: 'Par' });
+		render(CaptionsOverlay, { captionsOn: true, segments: [
+			draft,
+			seg({ sid: 's2', identity: 'u:2', text: 'Earlier', final: true }),
+			seg({ sid: 's3', identity: 'u:3', text: 'Recent', final: true }),
+			{ ...draft, text: 'Paris', final: true },
+		] });
+		expect(screen.queryByText('Par')).toBeNull();
+		expect(screen.queryByText('Earlier')).toBeNull();
+		expect(screen.getByText('Recent')).toBeVisible();
+		expect(screen.getByText('Paris')).toBeVisible();
 	});
 
 	it('attributes each line to the speaker via the participant name map', () => {
@@ -164,6 +203,37 @@ describe('CaptionsOverlay — chip (server state, degrade/fade, D8)', () => {
 		await vi.advanceTimersByTimeAsync(15000);
 		expect(screen.queryByText('Live captions on')).toBeNull();
 		expect(screen.getByText('Live captions are not available')).toBeTruthy();
+	});
+
+	it('does not postpone or reverse guest fade when only the meeting layout changes', async () => {
+		const room = fromStore(writable({ on: true, segments: [seg({})], last: 1000, collapsed: false }));
+		const overlay = mount(CaptionsOverlay, {
+			target: document.body,
+			props: {
+				get captionsOn() { return room.current.on; },
+				get segments() { return room.current.segments; },
+				get lastAttestedCcAt() { return room.current.last; },
+				get hideTranscript() { return room.current.collapsed; },
+				fadeOnDegrade: true,
+			},
+		});
+		try {
+			await tick();
+			await vi.advanceTimersByTimeAsync(10000);
+			room.current = { ...room.current, collapsed: true };
+			await tick();
+			expect(screen.getByText('Live captions on')).toBeTruthy();
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(screen.queryByRole('status')).toBeNull();
+			room.current = { ...room.current, collapsed: false };
+			await tick();
+			expect(screen.queryByRole('status')).toBeNull();
+			room.current = { ...room.current, last: 2000 };
+			await tick();
+			expect(screen.getByText('Live captions on')).toBeTruthy();
+		} finally {
+			await unmount(overlay);
+		}
 	});
 
 	it('a new attested frame (even an in-place interim replace) resets the degrade timer', async () => {

@@ -48,7 +48,7 @@ fn body_cap_for_path(normalized_path: &str) -> usize {
 /// Co-located in-process [`AuthAuthority`] backed directly by [`AuthServer`].
 ///
 /// Zero loopback HTTP hop: `handle_http` streams directly through
-/// `AuthServer::handle`, `verifying_key` reads the in-memory ES256 [`KeySet`],
+/// `AuthServer::handle`, `verifying_key` reads the in-memory EC [`KeySet`],
 /// and privileged control-plane methods (`disable_user_sessions`,
 /// `introspect_token`, `revoke_token`) authenticate via the feature-sealed
 /// [`ClientProof::in_process()`].

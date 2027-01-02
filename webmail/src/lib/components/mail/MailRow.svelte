@@ -1,5 +1,6 @@
 <svelte:options runes={true} />
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { Tag, IconButton } from '$lib/components/ui';
 	import type { TagColor } from '$lib/components/ui/tag';
 	import Icon from '$lib/components/Icon.svelte';
@@ -93,6 +94,7 @@
 	}
 
 	function handleKeyDown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
 			handleRowClick();
@@ -172,6 +174,8 @@
 			longPressTimer = undefined;
 		}
 	}
+
+	onDestroy(clearLongPress);
 
 	function openTray() {
 		revealed = true;

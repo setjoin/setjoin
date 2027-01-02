@@ -10,6 +10,8 @@ use setjoin_presentation_format::{
     ObjectId, SlideId, FIRST_OBJECT_ID,
 };
 
+pub(crate) const SLIDE_IDS: std::ops::RangeInclusive<u32> = 256..=2_147_483_647;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeckScope {
     pub tenant_id: i64,
@@ -99,6 +101,8 @@ pub struct Comment {
 
 struct Shape {
     revision: u64,
+    changed_at_deck: u64,
+    changed_at_slide: u64,
     author: Option<ActorId>,
     text: String,
 }
@@ -129,7 +133,7 @@ impl Deck {
         }
         let mut slides = BTreeMap::new();
         for slide in source {
-            if slide.id.get() == 0 || slides.contains_key(&slide.id) {
+            if !SLIDE_IDS.contains(&slide.id.get()) || slides.contains_key(&slide.id) {
                 return Err(Error::InvalidSlide);
             }
             if slide.shapes.len() > MAX_SHAPES {
@@ -147,6 +151,8 @@ impl Deck {
                     shape.id,
                     Shape {
                         revision: 0,
+                        changed_at_deck: 0,
+                        changed_at_slide: 0,
                         author: None,
                         text: shape.text,
                     },
@@ -226,6 +232,8 @@ impl Deck {
             || base.shape_revision > shape.revision
             || base.shape_revision > base.slide_revision
             || base.slide_revision > base.version.revision
+            || shape.revision - base.shape_revision > slide.revision - base.slide_revision
+            || slide.revision - base.slide_revision > version.revision - base.version.revision
         {
             return Err(Error::InvalidRevision);
         }
@@ -234,6 +242,13 @@ impl Deck {
                 current: self.shape(version.scope, base.slide, base.object)?,
                 proposed: edit,
             });
+        }
+        if base.version.revision < shape.changed_at_deck
+            || base.slide_revision < shape.changed_at_slide
+            || base.slide_revision - shape.changed_at_slide
+                > base.version.revision - shape.changed_at_deck
+        {
+            return Err(Error::InvalidRevision);
         }
 
         let revision = ShapeRevision {
@@ -248,6 +263,8 @@ impl Deck {
         self.version = revision.version;
         slide.revision = revision.slide_revision;
         shape.revision = revision.shape_revision;
+        shape.changed_at_deck = revision.version.revision;
+        shape.changed_at_slide = revision.slide_revision;
         shape.author = Some(edit.author);
         shape.text = edit.text;
         Ok(EditOutcome::Applied(revision))
@@ -422,6 +439,89 @@ mod tests {
     }
 
     #[test]
+    fn impossible_revision_deltas_leave_independent_edits_available() {
+        let mut deck = deck();
+        let initial = title(&deck).revision;
+        let sibling = deck.shape(scope(), SLIDE, ObjectId(3)).unwrap().revision;
+        assert!(matches!(
+            deck.edit_shape(edit(sibling, 1, "updated")),
+            Ok(EditOutcome::Applied(_))
+        ));
+        let current = title(&deck);
+        let mismatched = ShapeRevision {
+            version: current.revision.version,
+            ..initial
+        };
+        assert_eq!(
+            deck.edit_shape(edit(mismatched, 2, "bad")),
+            Err(Error::InvalidRevision)
+        );
+        assert_eq!(title(&deck), current);
+        assert!(matches!(
+            deck.edit_shape(edit(initial, 2, "independent")),
+            Ok(EditOutcome::Applied(_))
+        ));
+        let updated = title(&deck);
+        let mismatched = ShapeRevision {
+            shape_revision: initial.shape_revision,
+            ..updated.revision
+        };
+        assert_eq!(
+            deck.edit_shape(edit(mismatched, 1, "bad")),
+            Err(Error::InvalidRevision)
+        );
+        assert_eq!(title(&deck), updated);
+    }
+
+    #[test]
+    fn mixed_shape_slide_and_deck_revisions_cannot_overwrite_text() -> Result<(), Error> {
+        let mut deck = deck();
+        let sibling = ObjectId(3);
+        let first = deck.shape(scope(), SLIDE, sibling)?.revision;
+        assert!(matches!(
+            deck.edit_shape(edit(first, 1, "first"))?,
+            EditOutcome::Applied(_)
+        ));
+        let comment = deck.add_comment(scope(), 1, ANCHOR, actor(1), "review")?;
+        let base = title(&deck).revision;
+        let EditOutcome::Applied(saved) = deck.edit_shape(edit(base, 2, "keep"))? else {
+            return Err(Error::InvalidRevision);
+        };
+        let second = deck.shape(scope(), SLIDE, sibling)?.revision;
+        assert!(matches!(
+            deck.edit_shape(edit(second, 1, "second"))?,
+            EditOutcome::Applied(_)
+        ));
+        deck.transition_comment(comment, actor(1), Resolved)?;
+        let before = title(&deck);
+        for mixed in [
+            ShapeRevision {
+                version: base.version,
+                ..saved
+            },
+            ShapeRevision {
+                slide_revision: base.slide_revision,
+                ..saved
+            },
+            ShapeRevision {
+                slide_revision: before.revision.slide_revision,
+                ..saved
+            },
+        ] {
+            assert_eq!(
+                deck.edit_shape(edit(mixed, 1, "overwrite")),
+                Err(Error::InvalidRevision)
+            );
+            assert_eq!(title(&deck), before);
+        }
+        assert!(matches!(
+            deck.edit_shape(edit(saved, 2, "next"))?,
+            EditOutcome::Applied(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_edit_returns_both_authored_branches_without_advancing() {
         let mut deck = deck();
         let base = title(&deck).revision;
@@ -591,6 +691,18 @@ mod tests {
         }
         assert_eq!(title(&deck), before);
         assert_eq!(deck.comment(scope(), 1).unwrap().revision, open);
+    }
+
+    #[test]
+    fn import_requires_presentationml_slide_ids() {
+        for id in [255, 2_147_483_648] {
+            assert!(matches!(
+                Deck::new(scope(), vec![slide(SlideId(id), &[TITLE])]),
+                Err(Error::InvalidSlide)
+            ));
+        }
+        let slides = vec![slide(SLIDE, &[]), slide(SlideId(2_147_483_647), &[])];
+        assert!(Deck::new(scope(), slides).is_ok());
     }
 
     #[test]

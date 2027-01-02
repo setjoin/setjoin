@@ -49,7 +49,7 @@ const reviewParts = {
 };
 
 // Build a fixed ZIP fixture, including a deflated main part and stored metadata.
-function fixture(first = 'First paragraph', body = '', extra: Record<string, string> = {}) {
+function fixture(first = 'First paragraph', body = '', extra: Record<string, string> = {}, descriptor?: 'signed' | 'unsigned') {
 	const parts = {
 		'[Content_Types].xml': `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 			<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -89,6 +89,16 @@ function fixture(first = 'First paragraph', body = '', extra: Record<string, str
 		entries.push(local, name, data);
 		directory.push(record, name);
 		offset += local.length + name.length + data.length;
+		if (descriptor && path === 'word/document.xml') {
+			local.writeUInt16LE(8, 6);
+			record.writeUInt16LE(8, 8);
+			const trailer = Buffer.alloc(descriptor === 'signed' ? 16 : 12);
+			if (descriptor === 'signed') trailer.writeUInt32LE(0x08074b50);
+			local.copy(trailer, trailer.length - 12, 14, 26);
+			local.fill(0, 14, 26);
+			entries.push(trailer);
+			offset += trailer.length;
+		}
 	}
 	const end = Buffer.alloc(22);
 	end.writeUInt32LE(0x06054b50);
@@ -218,6 +228,32 @@ describe('/office/word', () => {
 		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
+	it('keeps paragraphs, tabs and line breaks between numbers in comments and notes', async () => {
+		const paragraphs = `<w:p><w:r><w:t>12</w:t><w:tab/><w:t>34</w:t></w:r></w:p>
+			<w:p><w:r><w:t>56</w:t><w:br/><w:t>78</w:t></w:r></w:p>`;
+		await openFixture(fixture(undefined, '', {
+			'word/comments.xml': `<w:comments ${ns}><w:comment w:id="1" w:author="Sam" w:date="2026-01-05T12:00:00Z">
+				${paragraphs}</w:comment></w:comments>`,
+			'word/footnotes.xml': `<w:footnotes ${ns}><w:footnote w:id="1">${paragraphs}</w:footnote></w:footnotes>`
+		}));
+		expect(screen.getByText('12 34 56 78')).toBeVisible();
+		await fireEvent.click(button('Notes · Sources'));
+		expect(screen.getByRole('dialog', { name: 'References' })).toHaveTextContent('12 34 56 78');
+	});
+
+	it('includes explicitly normal footnotes and omits separators from References', async () => {
+		await openFixture(fixture(undefined, '', {
+			'word/footnotes.xml': `<w:footnotes ${ns}>
+				<w:footnote w:id="-1" w:type="separator"><w:p><w:r><w:t>Separator text</w:t></w:r></w:p></w:footnote>
+				<w:footnote w:id="1" w:type="normal"><w:p><w:r><w:t>Ordinary note</w:t></w:r></w:p></w:footnote>
+			</w:footnotes>`
+		}));
+		await fireEvent.click(button('Notes · Sources'));
+		const drawer = screen.getByRole('dialog', { name: 'References' });
+		expect(drawer).toHaveTextContent('Ordinary note');
+		expect(drawer).not.toHaveTextContent('Separator text');
+	});
+
 	it('shows one fixed compatibility mode and keeps the plain text preview read-only', async () => {
 		vi.mocked(listVersions).mockResolvedValue([{ ...driveVersion, id: 6, deleteProtected: true }, driveVersion]);
 		const region = await openFixture(fixture(undefined, '', {
@@ -252,6 +288,10 @@ describe('/office/word', () => {
 	});
 
 	it.each([
+		{ path: '_rels/.rels', xml: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+			<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+			<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+		</Relationships>` },
 		{ path: 'word/settings.xml', xml: `<w:settings ${ns}><w:documentProtection w:enforcement="1"/></w:settings>` },
 		{ path: 'word/header1.xml', xml: `<w:hdr ${ns}/>` },
 		{ path: 'word/_rels/document.xml.rels', xml: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -269,6 +309,41 @@ describe('/office/word', () => {
 		await openFixture(fixture(undefined, '', { 'word/vbaProject.bin': 'native_action_equivalent' }));
 		expect(screen.getByText('VBA macros never run')).toBeVisible();
 		expect(screen.queryByText(/native.action.equivalent|VBA compatib|supports VBA/i)).toBeNull();
+		expect(screen.getByText(/Read-only.*OOXML structures/)).toBeVisible();
+		expectReadOnly();
+	});
+
+	it('omits directly hidden runs from the editor, outline and notes while preserving explicit off values', async () => {
+		const runs = `<w:r><w:rPr><w:vanish/></w:rPr><w:t>Draft</w:t></w:r>
+			<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>Public</w:t></w:r>
+			<w:r><w:rPr><w:vanish w:val="true"/></w:rPr><w:t>Internal</w:t></w:r>`;
+		const region = await openFixture(fixture(undefined, '', {
+			'word/document.xml': `<w:document ${ns}><w:body><w:p>
+				<w:pPr><w:pStyle w:val="Heading2"/></w:pPr>${runs}
+			</w:p></w:body></w:document>`,
+			'word/footnotes.xml': `<w:footnotes ${ns}><w:footnote w:id="1"><w:p>${runs}</w:p></w:footnote></w:footnotes>`
+		}));
+		expect(within(region).getByRole('textbox')).toHaveValue('Public');
+		expect(screen.getByRole('treeitem', { name: 'Public, page 1' })).toBeVisible();
+		await fireEvent.click(button('Notes · Sources'));
+		const drawer = screen.getByRole('dialog', { name: 'References' });
+		expect(drawer).toHaveTextContent('Public');
+		expect(drawer).not.toHaveTextContent(/Draft|Internal/);
+	});
+
+	it('omits unresolved alternate runs without clearing the replacement block', async () => {
+		const region = await openFixture(fixture(undefined, '', {
+			'word/document.xml': `<w:document ${ns} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+				xmlns:feature="urn:example"><w:body><w:p>
+				<w:r><w:t>Before</w:t></w:r>
+				<mc:AlternateContent>
+					<mc:Choice Requires="feature"><w:r><w:t>Choice text</w:t></w:r></mc:Choice>
+					<mc:Fallback><w:r><w:t>Fallback text</w:t></w:r></mc:Fallback>
+				</mc:AlternateContent>
+				<w:r><w:t>After</w:t></w:r>
+			</w:p></w:body></w:document>`
+		}));
+		expect(within(region).getByRole('textbox')).toHaveValue('BeforeAfter');
 		expect(screen.getByText(/Read-only.*OOXML structures/)).toBeVisible();
 		expectReadOnly();
 	});
@@ -299,6 +374,7 @@ describe('/office/word', () => {
 		{ versions: [] },
 		{ versions: [{ ...driveVersion, id: 8 }] },
 		{ versions: [driveVersion, driveVersion] },
+		{ versions: [{ ...driveVersion, branchId: 3 }] },
 		{ versions: [{ ...driveVersion, effectiveDeleteProtected: undefined }] }
 	])('fails closed for missing or ambiguous version protection %#', async ({ versions }) => {
 		vi.mocked(listVersions).mockResolvedValue(versions);
@@ -330,6 +406,17 @@ describe('/office/word', () => {
 			expect(saveOfficeVersion).not.toHaveBeenCalled();
 		}
 	);
+
+	it('withdraws the replacement and retry when Drive denies the protection refresh', async () => {
+		render(WordPage);
+		await editor();
+		vi.mocked(listVersions).mockRejectedValueOnce({ status: 403 });
+		await submitReplacement(bytes);
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission'));
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
+	});
 
 	it('does not submit after a failed protection refresh', async () => {
 		render(WordPage);
@@ -374,6 +461,49 @@ describe('/office/word', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Export to PDF' }));
 		await waitFor(() => expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }), 'Brief.pdf'));
 		expect(exportOfficePdf).toHaveBeenCalledWith(version, expect.anything());
+	});
+
+	it('rejects markup before export and retries the clean copy on the original pin', async () => {
+		const originalVersion = { ...version };
+		const originalPackage = bytes.toString('base64');
+		function expectOriginalDocument() {
+			expect(openOfficeDocument).toHaveBeenCalledExactlyOnceWith(pin, expect.any(AbortSignal));
+			expect(saveOfficeVersion).not.toHaveBeenCalled();
+			expect(opened).toEqual({ ...originalVersion, contentBase64: originalPackage });
+		}
+
+		render(WordPage);
+		const region = await editor();
+		await fireEvent.click(button('Print'));
+		const dialog = screen.getByRole('dialog', { name: 'Print or export to PDF' });
+		const controls = within(dialog);
+		await fireEvent.click(controls.getByRole('tab', { name: 'Export to PDF' }));
+		const markup = controls.getByRole('checkbox', { name: 'Comments and tracked changes' });
+		const submit = controls.getByRole('button', { name: 'Export to PDF' });
+		await fireEvent.click(markup);
+		expect(controls.getByRole('status')).toHaveTextContent('With markup');
+		await fireEvent.click(submit);
+
+		expect(await controls.findByRole('alert')).toHaveTextContent('Could not export the PDF. Try again.');
+		expect(dialog).toBeVisible();
+		expect(markup).toBeChecked();
+		expect(submit).toBeEnabled();
+		expect(exportOfficePdf).not.toHaveBeenCalled();
+		expect(downloadBlob).not.toHaveBeenCalled();
+		expectOriginalDocument();
+
+		await fireEvent.click(markup);
+		expect(controls.getByRole('status')).toHaveTextContent('Clean copy');
+		await fireEvent.click(submit);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(exportOfficePdf).toHaveBeenCalledExactlyOnceWith(originalVersion, expect.any(AbortSignal));
+		expect(downloadBlob).toHaveBeenCalledExactlyOnceWith(expect.any(Blob), 'Brief.pdf');
+		expect(vi.mocked(downloadBlob).mock.calls[0][0].type).toBe('application/pdf');
+		expectOriginalDocument();
+		expect(screen.getByText(/Pinned Drive version/)).toHaveTextContent('Pinned Drive version 7');
+		expect(region).toBeVisible();
+		expect(within(region).getByRole('textbox')).toHaveValue('First paragraph');
+		expect(within(region).getByText('Next steps')).toBeVisible();
 	});
 
 	describe('Print', () => {
@@ -488,6 +618,27 @@ describe('/office/word', () => {
 		});
 	});
 
+	it('warns on unload from file selection through submission and stops after the save', async () => {
+		const canUnload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof saveOfficeVersion>>>();
+		vi.mocked(saveOfficeVersion).mockReturnValueOnce(pending.promise);
+		render(WordPage);
+		await editor();
+		expect(canUnload()).toBe(true);
+		const file = new File([new Uint8Array(bytes)], 'Revision.docx');
+		await fireEvent.change(screen.getByLabelText('Save a new version from a file'), { target: { files: [file] } });
+		expect(canUnload()).toBe(false);
+		await fireEvent.click(saveButton());
+		await waitFor(() => expect(saveOfficeVersion).toHaveBeenCalledOnce());
+		expect(canUnload()).toBe(false);
+		vi.mocked(getNodesMeta).mockResolvedValue([{ ...meta, headVersionId: 8 }]);
+		vi.mocked(listVersions).mockResolvedValue([{ ...driveVersion, id: 8 }]);
+		vi.mocked(openOfficeDocument).mockResolvedValue({ ...opened, versionId: 8, versionToken: 'next' });
+		pending.resolve({ ...pin, baseVersionId: 7, versionId: 8, versionToken: 'next' });
+		await screen.findByText('Version saved.');
+		expect(canUnload()).toBe(true);
+	});
+
 	it('saves the selected package against its original pin and reloads the Drive head', async () => {
 		vi.mocked(saveOfficeVersion).mockResolvedValue({ ...pin, baseVersionId: 7, versionId: 8, versionToken: 'next' });
 		render(WordPage);
@@ -507,6 +658,30 @@ describe('/office/word', () => {
 		expect(within(await editor()).getByRole('textbox')).toHaveValue('Updated paragraph');
 	});
 
+	it('locks the submitted file and ignores a late save receipt after PDF export revokes access', async () => {
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof saveOfficeVersion>>>();
+		vi.mocked(saveOfficeVersion).mockReturnValueOnce(pending.promise);
+		vi.mocked(exportOfficePdf).mockRejectedValueOnce(new OfficeApiError('revoked'));
+		render(WordPage);
+		await editor();
+		await submitReplacement(bytes);
+		await waitFor(() => expect(saveOfficeVersion).toHaveBeenCalledOnce());
+		expect(screen.getByLabelText('Save a new version from a file')).toBeDisabled();
+
+		await fireEvent.click(button('Print'));
+		const dialog = within(screen.getByRole('dialog', { name: 'Print or export to PDF' }));
+		await fireEvent.click(dialog.getByRole('tab', { name: 'Export to PDF' }));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Export to PDF' }));
+		await screen.findByText(/You no longer have permission/);
+		expect(vi.mocked(saveOfficeVersion).mock.calls[0][1]).toMatchObject({ aborted: true });
+		pending.resolve({ ...pin, baseVersionId: 7, versionId: 8, versionToken: 'next' });
+		await pending.promise;
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission');
+		expect(getNodesMeta).toHaveBeenCalledTimes(2);
+		expect(openOfficeDocument).toHaveBeenCalledOnce();
+	});
+
 	it('requires a fresh open and explicit file selection after a version conflict', async () => {
 		vi.mocked(saveOfficeVersion).mockRejectedValue(new OfficeApiError('conflict'));
 		render(WordPage);
@@ -520,6 +695,52 @@ describe('/office/word', () => {
 		expect(saveOfficeVersion).toHaveBeenCalledOnce();
 		const actions = within(screen.getByRole('toolbar', { name: 'Document actions' }));
 		expect(actions.getByRole('button', { name: 'Save new version' })).toBeDisabled();
+	});
+
+	it.each(['signed', 'unsigned'] as const)('accepts a matching %s ZIP data descriptor', async descriptor => {
+		await openFixture(fixture(undefined, '', {}, descriptor));
+		expect(screen.getByLabelText('Save a new version from a file')).toBeEnabled();
+	});
+
+	it.each(['local size', 'descriptor checksum'])('refuses a contradictory %s on a streamed part', async field => {
+		const data = fixture(undefined, '', {}, 'signed');
+		const trailer = data.indexOf(Buffer.from([0x50, 0x4b, 0x07, 0x08]));
+		expect(trailer).toBeGreaterThan(0);
+		const local = trailer - data.readUInt32LE(trailer + 8) - 'word/document.xml'.length - 30;
+		expect(data.readUInt32LE(local)).toBe(0x04034b50);
+		data[field === 'local size' ? local + 18 : trailer + 4] ^= 1;
+		vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: data.toString('base64') });
+		render(WordPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this file');
+		expect(screen.queryByLabelText('Save a new version from a file')).toBeNull();
+	});
+
+	it.each([
+		['local checksum', 14], ['disk number', bytes.length - 18],
+		['entries on disk', bytes.length - 14], ['comment length', bytes.length - 2],
+		['entry start disk', bytes.readUInt32LE(bytes.length - 6) + 34]
+	] as const)('withholds replacement for an inconsistent ZIP %s', async (_, offset) => {
+		const data = Buffer.from(bytes);
+		data[offset] ^= 1;
+		vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: data.toString('base64') });
+		render(WordPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this file');
+		expect(screen.queryByLabelText('Save a new version from a file')).toBeNull();
+	});
+
+	it('rejects a checksum mismatch even when the damaged settings still parse as unprotected', async () => {
+		const data = fixture(undefined, '', {
+			'word/settings.xml': `<w:settings ${ns}><w:documentProtection w:enforcement="1"/></w:settings>`
+		});
+		const offset = data.indexOf('w:enforcement="1"');
+		expect(offset).toBeGreaterThan(0);
+		data[offset + 'w:enforcement="'.length] = '0'.charCodeAt(0);
+		vi.mocked(openOfficeDocument).mockResolvedValueOnce({ ...opened, contentBase64: data.toString('base64') });
+		render(WordPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this file');
+		expect(screen.queryByRole('region', { name: 'Word document editor' })).toBeNull();
+		expect(screen.queryByLabelText('Save a new version from a file')).toBeNull();
+		expect(saveOfficeVersion).not.toHaveBeenCalled();
 	});
 
 	it('reports a malformed package without exposing bytes, then retries', async () => {
@@ -564,7 +785,7 @@ describe('/office/word', () => {
 		render(WordPage);
 		await editor();
 		await fireEvent.click(button('Export'));
-		expect(await screen.findByRole('alert')).toHaveTextContent('You no longer have permission');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission'));
 		expect(screen.queryByText('First paragraph')).toBeNull();
 		expect(downloadBlob).not.toHaveBeenCalled();
 	});

@@ -23,11 +23,9 @@ use setjoin_http_wire::{
     wbxml::{self, Document, Element, Node},
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{Arc, Mutex},
 };
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
@@ -59,6 +57,8 @@ pub trait SyncStore: Send + Sync {
     fn checkpoint(&self) -> Option<SyncState>;
     /// Resolve every target and case-sensitive ClientId within this grant.
     /// Return an empty delta for key zero. Never use request IDs as grants.
+    /// For pre-rendered bodies apply the selected BodyType::transfer_limit
+    /// to each full rendition before returning its data and truncation flag.
     fn collection(
         &self,
         request: sync::SyncRequest<'_>,
@@ -104,6 +104,8 @@ struct FolderInfo {
 pub(crate) struct Receipt {
     previous: SyncKey,
     next: SyncKey,
+    // Compare both fields verbatim, including when restoring older receipts.
+    // A process-local policy key cannot prove a match to a later wire key.
     generation: u64,
     policy: PolicyKey,
     version: String,
@@ -157,6 +159,13 @@ impl Exchange<'_> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct HierarchyReset {
+    generation: u64,
+    policy: PolicyKey,
+    version: String,
+}
+
 /// Host-owned checkpoint. The enrollment issuer survives device deletion.
 /// The private policy key is internal to the wire state machine. The live
 /// Provisioner still verifies every HTTP request, including retries.
@@ -171,7 +180,7 @@ pub struct SyncState {
     // A Status 9 hint shared only by snapshots of this hierarchy key. It
     // permits a subsequent zero baseline without rewinding any live cursor.
     // Losing the hint on reload costs one more Status 9.
-    hierarchy_reset: Arc<AtomicBool>,
+    hierarchy_reset: Arc<Mutex<Option<HierarchyReset>>>,
     pub(crate) items: BTreeMap<String, Receipt>,
 }
 
@@ -308,10 +317,23 @@ impl EasCommandAdapter {
         session: Option<Session<'_, '_>>,
         execute: impl FnOnce(Command<'_>) -> Option<Reply<'a>>,
     ) -> Response<Body> {
+        self.handle_with_receipt_policy(request, session, Some, execute)
+            .await
+    }
+
+    /// The dispatcher translates the verified local key back to its wire
+    /// identity after the body read. Standalone callers use the key as-is.
+    pub(crate) async fn handle_with_receipt_policy<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        session: Option<Session<'_, '_>>,
+        receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
+        execute: impl FnOnce(Command<'_>) -> Option<Reply<'a>>,
+    ) -> Response<Body> {
         let result = match session {
             _ if !self.enabled => Err(StatusCode::NOT_FOUND),
             None => Err(StatusCode::UNAUTHORIZED),
-            Some(session) => process(request, session, execute).await,
+            Some(session) => process(request, session, receipt_policy, execute).await,
         };
         let (status, bytes) = match result {
             Ok(bytes) => (StatusCode::OK, bytes),
@@ -397,6 +419,7 @@ async fn read(
 async fn process<'a>(
     mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     session: Session<'_, '_>,
+    receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
     execute: impl FnOnce(Command<'_>) -> Option<Reply<'a>>,
 ) -> Result<Vec<u8>> {
     let cmd = command(&request)?;
@@ -408,7 +431,7 @@ async fn process<'a>(
     } else {
         header(&request, "x-ms-policykey")
             .and_then(|s| provision::parse_policy_key(s).ok())
-            .map_or(PolicyKey(0), |key| key)
+            .unwrap_or(PolicyKey(0))
     };
     let device = session.provisioner;
     let evidence = &session.evidence;
@@ -490,7 +513,7 @@ async fn process<'a>(
                     context,
                     previous: req.sync_key,
                     version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
-                    policy: key,
+                    policy: receipt_policy(key).ok_or(DENIED)?,
                     bytes: &bytes,
                 };
                 return enrolled_folder(exchange, req, session.folder_key, session.folders);
@@ -523,10 +546,17 @@ fn enrolled_folder(
         folder::Command::FolderSync => None,
         _ => Some(exchange.context.store.folder_writer().ok_or(DENIED)?),
     };
+    // A stale caller's Status 9 must not turn another grant's exact retry
+    // into a new baseline. The shared hint already belongs to this key.
+    let authority = || HierarchyReset {
+        generation: exchange.context.grant_generation,
+        policy: exchange.policy,
+        version: exchange.version.to_owned(),
+    };
     let error = |e| {
         let bytes = req.encode_error(e).map_err(|_| UNAVAILABLE)?;
         if e == folder::Error::InvalidSyncKey {
-            state.hierarchy_reset.store(true, Ordering::Relaxed);
+            *state.hierarchy_reset.lock().map_err(|_| UNAVAILABLE)? = Some(authority());
         }
         Ok(bytes)
     };
@@ -535,7 +565,12 @@ fn enrolled_folder(
     }
     let refresh = writer.is_none()
         && req.sync_key == SyncKey(0)
-        && state.hierarchy_reset.load(Ordering::Relaxed);
+        && state
+            .hierarchy_reset
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .as_ref()
+            == Some(&authority());
     let baseline = if refresh { SyncKey(0) } else { current };
     if req.sync_key != baseline {
         let Some(bytes) = state.hierarchy.as_ref().and_then(|r| r.replay(&exchange)) else {
@@ -842,16 +877,25 @@ fn send_mail<'a>(
     let [Node::Opaque(mime)] = mime.ok_or(BAD)?.children.as_slice() else {
         return Err(BAD);
     };
+    // Check the original size and physical folds before validating logical
+    // fields. The envelope stops at the blank line, so avoid copying the body.
+    let (mut headers, _) = crate::eas_smart_reply_adapter::send_mail_parts(mime)?;
+    let validation_mime = match &mut headers {
+        Cow::Borrowed(_) => *mime,
+        Cow::Owned(headers) => {
+            headers.push_str("\r\n\r\n");
+            headers.as_bytes()
+        }
+    };
     let mail = meeting::MailEnvelope {
         command: meeting::MailCommand::SendMail,
         client_id: text(&doc, client_id.ok_or(BAD)?)?,
         save_in_sent_items: save.is_some(),
         replace_mime: false,
         source: None,
-        mime,
+        mime: validation_mime,
     };
     let client_id = mail.validate().map_err(|_| BAD)?;
-    crate::eas_smart_reply_adapter::send_mail_parts(mail.mime)?;
     match execute(Command::SendMail {
         client_id,
         save_in_sent_items: mail.save_in_sent_items,
@@ -866,6 +910,7 @@ fn send_mail<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     type TestResult<T = ()> = std::result::Result<T, String>;
     fn diagnostic(error: impl std::fmt::Debug) -> String {
         format!("{error:?}")
@@ -1264,6 +1309,7 @@ mod tests {
 
     struct FolderStore {
         state: std::sync::Mutex<SyncState>,
+        reserved_id: Mutex<String>,
         owner: AtomicBool,
         fail: AtomicBool,
     }
@@ -1311,7 +1357,7 @@ mod tests {
 
     impl FolderWriter for FolderStore {
         fn reserve_folder_id(&self) -> Option<String> {
-            Some("new".to_owned())
+            Some(self.reserved_id.lock().ok()?.clone())
         }
 
         fn commit_folder(
@@ -1343,6 +1389,7 @@ mod tests {
             let state = SyncState::enroll(binding, &mut enrollment).map_err(diagnostic)?;
             Ok(Arc::new(Self {
                 state: std::sync::Mutex::new(state),
+                reserved_id: Mutex::new("new".to_owned()),
                 owner: AtomicBool::new(true),
                 fail: AtomicBool::new(false),
             }))
@@ -1384,6 +1431,185 @@ mod tests {
         sync_key: SyncKey(0),
         command: folder::Command::FolderSync,
     };
+
+    #[tokio::test]
+    async fn invalid_folder_ids_leave_the_checkpoint_and_last_receipt_intact() -> TestResult {
+        let store = FolderStore::fixture()?;
+        let first = store.run(INITIAL, &[INBOX], 200).await?;
+        let key = store.saved()?.folder_key();
+        let create = folder::Request {
+            sync_key: key,
+            command: folder::Command::FolderCreate {
+                parent_id: "0",
+                display_name: "A B",
+                folder_type: 12,
+            },
+        };
+        let delta = folder::Request {
+            sync_key: key,
+            ..INITIAL
+        };
+        let too_long = format!("{}x", "é".repeat(128));
+        for id in ["A B", "A\u{2003}B", &too_long] {
+            *store.reserved_id.lock().map_err(diagnostic)? = id.to_owned();
+            assert!(store.run(create, &[INBOX], 503).await?.is_empty());
+            let snapshot = [
+                INBOX,
+                folder::Folder {
+                    server_id: id,
+                    folder_type: 12,
+                    ..INBOX
+                },
+            ];
+            if id == too_long {
+                // Oversized input is rejected by the existing snapshot check.
+                assert_eq!(
+                    store.run(delta, &snapshot, 200).await?,
+                    delta
+                        .encode_error(folder::Error::InvalidId)
+                        .map_err(diagnostic)?
+                );
+            } else {
+                assert!(store.run(delta, &snapshot, 503).await?.is_empty());
+            }
+            let saved = store.saved()?;
+            assert_eq!(saved.folder_key(), key);
+            assert_eq!(saved.high_water(), key);
+            assert_eq!(saved.folders().collect::<Vec<_>>(), [INBOX]);
+            assert_eq!(store.run(INITIAL, &[INBOX], 200).await?, first);
+        }
+        *store.reserved_id.lock().map_err(diagnostic)? = "new".to_owned();
+        let response = store.run(create, &[INBOX], 200).await?;
+        let added = folder::Folder {
+            server_id: "new",
+            display_name: "A B",
+            folder_type: 12,
+            ..INBOX
+        };
+        assert!(store.saved()?.folders().any(|row| row == added));
+        *store.reserved_id.lock().map_err(diagnostic)? = "bad reservation".to_owned();
+        assert_eq!(store.run(create, &[INBOX, added], 200).await?, response);
+        assert_eq!(store.saved()?.high_water(), SyncKey(key.0 + 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_folder_rename_delete_and_reset_preserve_the_exact_sibling() -> TestResult {
+        let store = FolderStore::fixture()?;
+        let peer = folder::Folder {
+            server_id: "AB",
+            folder_type: 12,
+            ..INBOX
+        };
+        let legacy = folder::Folder {
+            server_id: "A B",
+            ..peer
+        };
+        let other = folder::Folder {
+            server_id: "A\u{2003}B",
+            ..peer
+        };
+        store.run(INITIAL, &[INBOX, peer], 200).await?;
+        // Simulate a checkpoint saved by the older, space-tolerant issuer.
+        {
+            let mut saved = store.state.lock().map_err(diagnostic)?;
+            for row in [legacy, other] {
+                saved.folders.insert(
+                    row.server_id.to_owned(),
+                    FolderInfo {
+                        parent: row.parent_id.to_owned(),
+                        name: row.display_name.to_owned(),
+                        kind: row.folder_type,
+                    },
+                );
+            }
+        }
+        let rename = folder::Request {
+            sync_key: store.saved()?.folder_key(),
+            command: folder::Command::FolderUpdate {
+                server_id: legacy.server_id,
+                parent_id: "0",
+                display_name: "Renamed",
+            },
+        };
+        let original = [INBOX, peer, legacy, other];
+        let renamed = folder::Folder {
+            display_name: "Renamed",
+            ..legacy
+        };
+        let reply = store.run(rename, &original, 200).await?;
+        let after = [INBOX, peer, renamed, other];
+        assert_eq!(store.run(rename, &after, 200).await?, reply);
+        assert!(store.saved()?.folders().any(|row| row == renamed));
+        let key = SyncKey(rename.sync_key.0 + 1);
+        // A full refresh would issue those IDs as Adds again. Withhold the
+        // new baseline while keeping the previous key usable for cleanup.
+        assert_eq!(
+            store.run(INITIAL, &after, 200).await?,
+            INITIAL
+                .encode_error(folder::Error::InvalidSyncKey)
+                .map_err(diagnostic)?
+        );
+        assert!(store.run(INITIAL, &after, 503).await?.is_empty());
+        assert_eq!(store.saved()?.folder_key(), key);
+        let delta = folder::Request {
+            sync_key: key,
+            ..INITIAL
+        };
+        // The other client renamed one legacy ID and removed the other.
+        let changed = folder::Folder {
+            display_name: "Changed",
+            ..other
+        };
+        let current = [INBOX, peer, changed];
+        store.fail.store(true, Ordering::Relaxed);
+        assert!(store.run(delta, &current, 503).await?.is_empty());
+        assert_eq!(store.saved()?.high_water(), key);
+        assert_eq!(store.run(rename, &after, 200).await?, reply);
+        store.fail.store(false, Ordering::Relaxed);
+        let bytes = store.run(delta, &current, 200).await?;
+        assert_eq!(store.run(delta, &current, 200).await?, bytes);
+        let doc = wbxml::decode(&bytes).map_err(diagnostic)?;
+        let [_, _, Node::Element(changes)] = doc.root.children.as_slice() else {
+            return Err("missing FolderSync Changes".to_owned());
+        };
+        assert_eq!(changes.children.len(), 3);
+        for (node, tag, id) in [
+            (&changes.children[1], 0x11, other.server_id),
+            (&changes.children[2], 0x10, legacy.server_id),
+        ] {
+            let Node::Element(entry) = node else {
+                return Err("missing change".to_owned());
+            };
+            assert_eq!((entry.page, entry.tag), (7, tag));
+            let Node::Element(field) = &entry.children[0] else {
+                return Err("missing ServerId".to_owned());
+            };
+            assert_eq!((field.page, field.tag), (7, 8));
+            assert_eq!(field.children, [Node::Text(id)]);
+        }
+        let delete = folder::Request {
+            sync_key: SyncKey(key.0 + 1),
+            command: folder::Command::FolderDelete {
+                server_id: other.server_id,
+            },
+        };
+        let removed = store.run(delete, &current, 200).await?;
+        let survivors = [INBOX, peer];
+        assert_eq!(store.run(delete, &survivors, 200).await?, removed);
+        assert_eq!(store.saved()?.folders().collect::<Vec<_>>(), [peer, INBOX]);
+        assert_eq!(
+            store.run(delta, &survivors, 200).await?,
+            delta
+                .encode_error(folder::Error::InvalidSyncKey)
+                .map_err(diagnostic)?
+        );
+        let full = store.run(INITIAL, &survivors, 200).await?;
+        assert_eq!(store.run(INITIAL, &survivors, 200).await?, full);
+        assert_eq!(store.saved()?.high_water(), SyncKey(key.0 + 3));
+        assert_eq!(store.saved()?.folders().collect::<Vec<_>>(), [peer, INBOX]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn hierarchy_status_nine_allows_a_fresh_full_baseline_and_retry() -> TestResult {
@@ -1671,6 +1897,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_mail_validates_logical_fields_and_submits_original_folds() -> TestResult {
+        let mut device = active()?;
+        let mut message = b"To: a@b,\r\n c@d\r\nSubject: =?UTF-8?B?5L2g?=\r\n\
+            \t=?UTF-8?B?5aW9?=\r\nContent-Type: text/plain;\r\n charset=utf-8\r\n"
+            .to_vec();
+        // Both messages fit *after* unfolding. The physical CRLF separator
+        // must still fit in the original 32 KiB header budget.
+        let field = format!("X: {}\r\n", "x".repeat(995));
+        message.extend_from_slice(field.repeat(32).as_bytes());
+        message.extend_from_slice(b"X: ");
+        message.resize(meeting::MAX_HEADER_BYTES - 4, b'x');
+        message.extend_from_slice(b"\r\n\r\n\0\xff");
+        let reply = ON
+            .handle(
+                post("SendMail", mail("Fold1", &message)?)?,
+                Some(session(&mut device)),
+                |command| {
+                    let Command::SendMail {
+                        client_id,
+                        save_in_sent_items,
+                        mime,
+                    } = command
+                    else {
+                        return None;
+                    };
+                    assert_eq!(client_id.as_str(), "Fold1");
+                    assert!(save_in_sent_items);
+                    assert_eq!(mime, message.as_slice());
+                    Some(Reply::Sent)
+                },
+            )
+            .await;
+        assert!(body(reply, 200).await?.is_empty());
+        message.insert(meeting::MAX_HEADER_BYTES - 4, b'x');
+        let reply = ON
+            .handle(
+                post("SendMail", mail("Fold2", &message)?)?,
+                Some(session(&mut device)),
+                unexpected,
+            )
+            .await;
+        body(reply, 400).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_mail_refuses_invalid_folds_and_logical_headers_before_submission() -> TestResult {
+        let mut device = active()?;
+        for header in [
+            " Subject: missing field",
+            "Subject: one\r\n \t",
+            "Subject: one\r\n two\tthree",
+            "Subject: one\r\n two\r\nsUbJeCt: three",
+            "Subject: one\r\n two\r\nResent-To: a@b",
+            "To: a@b,\r\n c@d\r\ntO: e@f",
+            "Subject: hello\r\n =?UTF-8?Q?broken",
+            "Content-Type: text/plain;\r\n charset=utf-8; charset=ascii",
+        ] {
+            let message = format!("{header}\r\n\r\nbody");
+            let reply = ON
+                .handle(
+                    post("SendMail", mail("id", message.as_bytes())?)?,
+                    Some(session(&mut device)),
+                    unexpected,
+                )
+                .await;
+            body(reply, 400).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn malformed_and_oversize_requests_never_dispatch() -> TestResult {
         let mut device = active()?;
         let mut invalid = wbxml::decode(MEET).map_err(diagnostic)?;
@@ -1691,9 +1989,20 @@ mod tests {
             ("MeetingResponse", vec![0; MAX_COMMAND_BYTES + 1], 413),
             ("Search", vec![0; search::MAX_REQUEST_BYTES + 1], 413),
             ("Search&cmd=Search", GAL.to_vec(), 400),
+            ("SendMail", vec![0; wbxml::MAX_BODY_BYTES + 1], 413),
             ("SendMail", mail("bad id", b"Subject: Mail\r\n\r\n")?, 400),
             ("SendMail", mail("id", b"Subject: Mail\n\n")?, 400),
             ("SendMail", mail("id", b"Subject: a\tb\r\n\r\n")?, 400),
+            (
+                "SendMail",
+                mail("id", b"Subject: a\r\n Bcc: a@b\r\n\r\n")?,
+                400,
+            ),
+            (
+                "SendMail",
+                mail("id", b"Subject: a\r\n b\r\nTo: a@b\r\n\r\n")?,
+                400,
+            ),
             ("SendMail", mail("id", b"Content-Type: a/b/c\r\n\r\n")?, 400),
             ("SendMail", MEET.to_vec(), 400),
         ] {

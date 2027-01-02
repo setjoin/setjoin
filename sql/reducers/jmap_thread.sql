@@ -9,16 +9,9 @@ DECLARE
   v_result    JSONB := '[]'::JSONB;
   v_thread_id TEXT;
   v_email_ids BIGINT[];
-  v_state     BIGINT;
+  v_state     BIGINT := public.jmap_email_read_state(p_mailbox_id);
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
-  SELECT jmap_email_state INTO v_state
-  FROM mailboxes WHERE id = p_mailbox_id;
-  IF v_state IS NULL THEN
-    RAISE EXCEPTION 'Account not found'
-      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
-  END IF;
-
   -- RFC 8620 §5.1 (#261): NULL p_ids returns all threads in the mailbox;
   -- empty array returns an empty list (never crash on FOREACH NULL).
   IF p_ids IS NULL THEN
@@ -67,22 +60,9 @@ CREATE OR REPLACE FUNCTION jmap_thread_changes(
   p_since_state  TEXT
 ) RETURNS JSONB AS $$
 DECLARE
-  v_current BIGINT;
+  -- Thread/get and Thread/changes share the email counter and read grant.
+  v_current BIGINT := public.jmap_email_read_state(p_mailbox_id);
 BEGIN
-  -- Read the SAME counter jmap_thread_get returns (jmap_email_state), not the
-  -- never-bumped jmap_thread_state. A thread's content changes exactly when its
-  -- emails do, so thread state tracks the email counter. Reading the dead
-  -- jmap_thread_state here (its former value) desynced get≠changes: get handed the
-  -- client jmap_email_state (bumped), changes compared against jmap_thread_state
-  -- (always 0), so an up-to-date client's sinceState could NEVER equal v_current
-  -- and Thread/changes raised BZ011 on EVERY call — permanent forced resync.
-  SELECT jmap_email_state INTO v_current
-  FROM mailboxes WHERE id = p_mailbox_id;
-  IF v_current IS NULL THEN
-    RAISE EXCEPTION 'Account not found'
-      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
-  END IF;
-
   -- No thread journal yet (real per-thread delta deferred to F11): an up-to-date
   -- client (since == current) falls through to an empty delta; any advance forces
   -- a full resync via BZ011 (correct — coarse but never silently stale).
@@ -114,6 +94,8 @@ DECLARE
   v_row       RECORD;
   v_query     TEXT;
 BEGIN
+  PERFORM public.jmap_email_read_state(p_mailbox_id);
+
   -- Extract text query from filter
   IF p_filter ? 'text' THEN
     v_query := p_filter->>'text';

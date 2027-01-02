@@ -215,15 +215,13 @@ fn tags(input: &str, instance: usize) -> Result<BTreeMap<&str, &str>, ArcError> 
             "a" => matches!(value, "rsa-sha256" | "ed25519-sha256"),
             "d" => dns_name(value) && value.contains('.'),
             "s" => dns_name(value),
-            "t" => value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit()),
-            "b" | "bh" => {
-                let data = value.trim_end_matches('=');
-                !data.is_empty()
-                    && !value.ends_with("===")
-                    && data
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b' '))
+            "t" | "x" => value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit()),
+            "l" => value.len() <= 76 && value.bytes().all(|b| b.is_ascii_digit()),
+            "c" => {
+                let (header, body) = value.split_once('/').unwrap_or((value, "simple"));
+                canonicalization_name(header.trim()) && canonicalization_name(body.trim())
             }
+            "b" | "bh" => valid_base64_shape(value),
             _ => true,
         };
         if !valid {
@@ -231,6 +229,28 @@ fn tags(input: &str, instance: usize) -> Result<BTreeMap<&str, &str>, ArcError> 
         }
     }
     Ok(tags)
+}
+
+// RFC 6376 §3.5 permits extension names. Algorithm support belongs to the verifier.
+fn canonicalization_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !name.ends_with('-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_base64_shape(value: &str) -> bool {
+    let mut symbols = 0usize;
+    let mut padding = 0usize;
+    for byte in value.bytes() {
+        match byte {
+            b' ' => continue,
+            b'=' if padding < 2 => padding += 1,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if padding == 0 => {}
+            _ => return false,
+        }
+        symbols += 1;
+    }
+    symbols != 0 && symbols.is_multiple_of(4)
 }
 
 fn check_seal(input: &str, instance: usize) -> Result<(), ArcError> {
@@ -322,10 +342,18 @@ fn check_method(input: &str) -> Result<(), ArcError> {
     if method.eq_ignore_ascii_case("i") {
         return Err(ArcError::DuplicateTag);
     }
+    let method = if let Some((name, version)) = method.split_once('/') {
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ArcError::InvalidResults);
+        }
+        name
+    } else {
+        method
+    };
     if method.is_empty()
         || !method
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'/'))
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || result.trim().is_empty()
     {
         return Err(ArcError::InvalidResults);
@@ -530,6 +558,22 @@ mod tests {
     }
 
     #[test]
+    fn base64_quartets_ignore_spaces_without_rewriting_evidence() {
+        for (index, original) in [(0, "YQ=="), (1, "Yg=="), (1, "Yw==")] {
+            let mut fields = chain(1);
+            fields[index].1 = fields[index].1.replace(original, "Y Q= =");
+            let parsed = validate(&fields).unwrap().unwrap();
+            assert!(std::str::from_utf8(parsed.canonical_headers())
+                .unwrap()
+                .contains("Y Q= ="));
+            for bad in ["Y", "YQ=", "Y=Q=", "Y= = =", "YQ== YQ=="] {
+                fields[index].1 = FIRST[index].1.replace(original, bad);
+                assert_eq!(validate(&fields).unwrap_err(), InvalidTag);
+            }
+        }
+    }
+
+    #[test]
     fn seal_and_signature_have_distinct_tag_rules() {
         let mut valid = chain(2);
         valid[0].1.push_str("; t=12345;");
@@ -552,6 +596,19 @@ mod tests {
             let mut fields = chain(1);
             fields[index].1 = fields[index].1.replace(old, new);
             assert!(validate(&fields).is_err(), "{new}");
+        }
+    }
+
+    #[test]
+    fn results_method_version_requires_one_decimal_component() {
+        let mut fields = FIRST;
+        fields[2].1 = "i=1; mx.test; dkim/1=pass; spf=fail";
+        assert!(validate_arc_chain(&fields).is_ok());
+        for method in ["/1", "dkim/", "dkim/one", "dkim/1/2"] {
+            let value = format!("i=1; mx.test; spf=pass; {method}=fail");
+            let mut fields = FIRST;
+            fields[2].1 = &value;
+            assert_eq!(validate_arc_chain(&fields).unwrap_err(), InvalidResults);
         }
     }
 

@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
+	import { get } from 'svelte/store';
 	import {
 		Dialog, Table, Button, Input, Select,
 		Badge, EmptyState, Spinner, showToast, IconButton,
@@ -8,6 +10,7 @@
 	} from '$lib/components/ui';
 	import { listIPRules, createIPRule, deleteIPRule, type IPRule, type IPRuleCreateRequest } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import { parseError } from '$lib/errors';
 	import Icon from '$lib/components/Icon.svelte';
 
@@ -39,28 +42,39 @@
 	let saving = $state(false);
 	let formError = $state('');
 	let deleteConfirmId = $state<number | null>(null);
+	let confirmSession = get(jmapSession);
+	let deleting = $state(false);
+	const canWrite = $derived(hasPermission($adminPermissions, 'security.write'));
+	let loadGeneration = 0;
 
 	async function load() {
+		const request = ++loadGeneration;
+		deleteConfirmId = null;
 		loading = true;
 		error = '';
 		try {
 			const data = await listIPRules(200, 0);
-			rules = data.rows || [];
+			if (request === loadGeneration) rules = data.rows || [];
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === loadGeneration) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === loadGeneration) loading = false;
 		}
 	}
 
 	$effect(() => {
-		if (open) load();
+		if (open) void load();
+		return () => { loadGeneration++; };
+	});
+
+	$effect(() => {
+		if (!open || !canWrite) deleteConfirmId = null;
 	});
 
 	function formatExpires(iso: string | null): string {
 		if (!iso) return '—';
 		try {
-			const d = new Date(iso);
+			const d = new SvelteDate(iso);
 			if (isNaN(d.getTime())) return iso;
 			return d.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
 		} catch {
@@ -69,10 +83,11 @@
 	}
 
 	async function onAdd() {
+		if (!open || !canWrite || saving || deleting) return;
 		formError = '';
 		const cidr = newCidr.trim();
 		if (!cidr.includes('/')) {
-			formError = 'CIDR must include a prefix, e.g. 192.168.1.0/24';
+			formError = 'CIDR must include a prefix, e.g. 192.0.2.0/24';
 			return;
 		}
 		saving = true;
@@ -99,41 +114,46 @@
 	}
 
 	async function onDelete(id: number) {
+		if (!open || !canWrite || saving || deleting || loading) return;
 		if (deleteConfirmId === id) {
 			// Confirm — capture rule data before deletion for undo
 			const deletedRule = rules.find(r => r.id === id);
+			deleteConfirmId = null;
+			const session = get(jmapSession);
+			if (!deletedRule || !session || session !== confirmSession) return;
+			deleting = true;
 			try {
 				await deleteIPRule(id);
-					if (deletedRule) {
-						showToast(`IP rule deleted: ${deletedRule.cidr}`, {
-							actionLabel: 'Undo',
-							onAction: async () => {
-								try {
-									// Undo fidelity: recreate the rule exactly as it was —
-									// restoring expiresAt keeps a time-bounded rule from
-									// silently becoming permanent (the create path sets it
-									// only when present, mirroring onAdd).
-									const body: IPRuleCreateRequest = {
-										cidr: deletedRule.cidr,
-										action: deletedRule.action,
-										description: deletedRule.description,
-									};
-									if (deletedRule.expiresAt) body.expiresAt = deletedRule.expiresAt;
-									await createIPRule(body);
-								} catch { /* ignore */ }
-								await load();
-							},
-						});
-					} else {
-					showToast('IP rule deleted');
-				}
-				deleteConfirmId = null;
+				showToast(`IP rule deleted: ${deletedRule.cidr}`, {
+					actionLabel: 'Undo',
+					onAction: async () => {
+						if (get(jmapSession) !== session || !hasPermission(get(adminPermissions), 'security.write')) return;
+						try {
+							// Undo fidelity: recreate the rule exactly as it was —
+							// restoring expiresAt keeps a time-bounded rule from
+							// silently becoming permanent (the create path sets it
+							// only when present, mirroring onAdd).
+							const body: IPRuleCreateRequest = {
+								cidr: deletedRule.cidr,
+								action: deletedRule.action,
+								description: deletedRule.description,
+							};
+							if (deletedRule.expiresAt) body.expiresAt = deletedRule.expiresAt;
+							await createIPRule(body);
+						} catch (e) {
+							showToast(parseError(e).message);
+						}
+						await load();
+					},
+				});
 				await load();
 			} catch (e) {
 				error = parseError(e).message;
-				deleteConfirmId = null;
+			} finally {
+				deleting = false;
 			}
 		} else {
+			confirmSession = get(jmapSession);
 			deleteConfirmId = id;
 		}
 	}
@@ -147,7 +167,7 @@
 	{#snippet children()}
 		<div class="iprules-body">
 			<div class="iprules-toolbar">
-				<Button variant="primary" size="sm" onclick={() => { showForm = !showForm; formError = ''; }} disabled={!hasPermission($adminPermissions, 'security.write')}>
+				<Button variant="primary" size="sm" onclick={() => { showForm = !showForm; formError = ''; }} disabled={!canWrite || deleting || saving}>
 					<Icon name={showForm ? 'X' : 'Plus'} size={14} strokeWidth={1.75} />
 					{showForm ? 'Cancel' : 'Add rule'}
 				</Button>
@@ -161,7 +181,7 @@
 							<Input
 								id="ipr-cidr"
 								type="text"
-								placeholder="192.168.1.0/24"
+								placeholder="192.0.2.0/24"
 								mono={true}
 								bind:value={newCidr}
 							/>
@@ -199,7 +219,7 @@
 						<div class="form-error">{formError}</div>
 					{/if}
 					<div class="form-actions">
-						<Button variant="primary" size="sm" onclick={onAdd} disabled={saving || !newCidr.trim() || !hasPermission($adminPermissions, 'security.write')}>
+						<Button variant="primary" size="sm" onclick={onAdd} disabled={saving || deleting || !newCidr.trim() || !canWrite}>
 							{saving ? 'Adding...' : 'Add rule'}
 						</Button>
 					</div>
@@ -241,7 +261,7 @@
 								{#if deleteConfirmId === id}
 									<div class="delete-confirm">
 										<span class="delete-prompt">Delete?</span>
-										<Button variant="primary" size="sm" onclick={() => onDelete(id)} disabled={!hasPermission($adminPermissions, 'security.write')}>
+										<Button variant="primary" size="sm" onclick={() => onDelete(id)} disabled={!canWrite || saving || deleting}>
 											Yes, delete
 										</Button>
 										<Button variant="ghost" size="sm" onclick={() => { deleteConfirmId = null; }}>
@@ -254,7 +274,7 @@
 										size="sm"
 										label="Delete rule"
 										onclick={() => onDelete(id)}
-										disabled={!hasPermission($adminPermissions, 'security.write')}
+										disabled={!canWrite || saving || deleting}
 									>
 										<Icon name="Trash2" size={14} strokeWidth={1.75} />
 									</IconButton>

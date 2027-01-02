@@ -223,8 +223,8 @@ impl Guard {
         }
         let policy = live.policy.ok_or(Denial::InvalidPolicy)?;
         let floor = budget.validate(policy, now)?;
-        let sender = message.sender_key(self.binding.tenant_id, live.self_addresses)?;
         budget.observe(floor, now);
+        let sender = message.sender_key(self.binding.tenant_id, live.self_addresses)?;
         budget.charge(self.binding.mailbox_id, sender, floor, now)
     }
 }
@@ -524,6 +524,7 @@ mod tests {
             assert_eq!(check(path, &[]), Err(Suppressed(Reason::SystemSender)));
         }
         for path in [
+            "+tag@example.test",
             "u@0x08080808",
             "u@010.0.0.1",
             "u@xn--a.test",
@@ -555,6 +556,10 @@ mod tests {
         );
         assert_eq!(check("<OWNER@EXAMPLE.test>", &[]), Err(SelfReply));
         for name in ["From", "sEnDeR"] {
+            assert_eq!(
+                check(SENDER, &[(name, "+tag@example.test")]),
+                Err(Suppressed(Reason::InvalidHeaders))
+            );
             assert_eq!(
                 check(SENDER, &[(name, "Someone\t<Alias+tag@Example.test>")]),
                 Err(SelfReply)
@@ -840,6 +845,36 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_reply_at_expiry_does_not_consume_the_next_reservation() -> Result<(), Denial> {
+        let live = snapshot();
+        let mut guard = Guard::new(live.binding)?;
+        let mut budget = TenantBudget::new(live.binding.tenant_id)?;
+        let mut reserve = |mail: &Message<'_>, now| {
+            guard.admit(&live, &mut budget, mail, now, || owner(live.binding))
+        };
+        let manual = message(SENDER);
+        reserve(&manual, 0)?;
+        let suppressed = Message {
+            reverse_path: "<Person+tag@EXAMPLE.test>",
+            headers: &[
+                ("Auto-Submitted", "no"),
+                ("X-Auto-Response-Suppress", "None"),
+                ("x-auto-response-suppress", "DR, OoF"),
+            ],
+        };
+        let expiry = POLICY.cooldown_seconds;
+        for now in [expiry - 1, expiry] {
+            assert_eq!(
+                reserve(&suppressed, now),
+                Err(Suppressed(Reason::ResponseSuppressed))
+            );
+        }
+        reserve(&manual, expiry)?;
+        assert_eq!(reserve(&manual, expiry), Err(Cooldown));
+        Ok(())
+    }
+
+    #[test]
     fn cooldown_survives_rule_edits_and_retries_do_not_extend_it() {
         let mut live = snapshot();
         let mut budget = TenantBudget::new(7).unwrap();
@@ -887,6 +922,34 @@ mod tests {
             attempt(&live, &mut budget, SENDER, WINDOW_SECONDS + 1),
             Ok(())
         );
+    }
+
+    #[test]
+    fn suppressed_message_retains_tighter_limits_without_charging_a_reply() -> Result<(), Denial> {
+        let live = snapshot();
+        let strict = Snapshot {
+            policy: Some(Policy {
+                per_mailbox_hour: 1,
+                cooldown_seconds: MAX_COOLDOWN_SECONDS,
+                ..POLICY
+            }),
+            ..live
+        };
+        let mut budget = TenantBudget::new(7)?;
+        attempt(&live, &mut budget, SENDER, 0)?;
+        assert_eq!(
+            attempt(&strict, &mut budget, "<>", 1),
+            Err(Suppressed(Reason::NullReversePath))
+        );
+        assert_eq!(budget.replies.len(), 1);
+        assert_eq!(budget.active.len(), 1);
+        assert_eq!(attempt(&live, &mut budget, OTHER, 2), Err(MailboxLimit));
+        attempt(&live, &mut budget, OTHER, WINDOW_SECONDS)?;
+        assert_eq!(
+            attempt(&live, &mut budget, SENDER, POLICY.cooldown_seconds),
+            Err(Cooldown)
+        );
+        Ok(())
     }
 
     #[test]

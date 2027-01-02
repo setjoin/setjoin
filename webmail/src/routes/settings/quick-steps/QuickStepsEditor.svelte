@@ -34,6 +34,7 @@
 	let loaded = $state(false);
 	let loadError = $state('');
 	let reconcileError = $state('');
+	const staleList = $derived(!!loadError || !!reconcileError || (loaded && loading));
 	let pendingNotice = $state('');
 	let editing = $state<QuickStep | null>(null);
 	let draftBaseline = $state('');
@@ -53,7 +54,7 @@
 	let disposed = false;
 	type Review = { snapshot: string; name: string; recipients: string[] };
 	let review = $state.raw<Review | null>(null);
-	let editor: HTMLDivElement;
+	let editor = $state<HTMLDivElement>();
 	function expired() {
 		return disposed || !current();
 	}
@@ -190,7 +191,7 @@
 		startNew();
 	}
 	function requestEdit(s: QuickStep, e: MouseEvent) {
-		if (expired() || saving || review !== null || deletingId !== null) return;
+		if (expired() || staleList || saving || review !== null || deletingId !== null) return;
 		if (dirty) {
 			pendingTrigger = e.currentTarget as HTMLElement;
 			pendingIntent = { kind: 'edit', step: s };
@@ -297,7 +298,7 @@
 	}
 	async function save(approved?: Review) {
 		const draft = editing;
-		if (expired() || !draft || saving || deletingId !== null || deleteTarget || loadError) return;
+		if (expired() || !draft || saving || deletingId !== null || deleteTarget || staleList) return;
 		if ((approved ?? null) !== review) return;
 		const submittedSnapshot = serializeDraft(draft);
 		review = null;
@@ -362,7 +363,7 @@
 		deleteError = '';
 	}
 	function openDelete(s: QuickStep, e: MouseEvent) {
-		if (expired() || saving || review !== null || deletingId !== null) return;
+		if (expired() || staleList || saving || review !== null || deletingId !== null) return;
 		const trigger = e.currentTarget as HTMLElement;
 		if (dirty && editing && editing.id === s.id) {
 			pendingTrigger = trigger;
@@ -474,7 +475,7 @@
 									<Button
 										size="sm"
 										variant="ghost"
-										disabled={saving || deletingId !== null}
+										disabled={staleList || saving || deletingId !== null}
 										onclick={(e) => requestEdit(s, e)}
 									>
 										{t('quickSteps.edit')}
@@ -483,7 +484,7 @@
 										size="sm"
 										variant="ghost"
 										data-testid={`qs-delete-${s.id}`}
-										disabled={saving || deletingId !== null}
+										disabled={staleList || saving || deletingId !== null}
 										aria-label={deleteLabel(s)}
 										onclick={(e) => openDelete(s, e)}
 									>
@@ -588,7 +589,7 @@
 
 					<div class="sj-qs-editor-actions">
 						<Button size="sm" variant="ghost" disabled={saving || deletingId !== null} onclick={requestCancel}>{t('quickSteps.cancel')}</Button>
-						<Button size="sm" variant="primary" data-testid="qs-save-btn" disabled={saving || deletingId !== null || !!loadError} onclick={() => save()}>
+						<Button size="sm" variant="primary" data-testid="qs-save-btn" disabled={saving || deletingId !== null || staleList} onclick={() => save()}>
 							{t('quickSteps.save')}
 						</Button>
 					</div>

@@ -145,7 +145,7 @@ fn result(hurt: bool) -> RuleReplayResult {
         hurt_count: i32::from(hurt),
         hurt_matches: if hurt { vec![collision] } else { vec![] },
         suggested_exception: hurt.then(|| RuleConditionGroup {
-            operator: Some(RuleConditionOperator::NOT),
+            operator: Some(RuleConditionOperator::Not),
             conditions: vec![
                 setjoin_edge_contract::generated::RuleConditionNode::RuleConditionLeaf(
                     RuleConditionLeaf {
@@ -228,6 +228,114 @@ fn every_probe_must_scan_the_same_population_even_after_a_safe_prefix() {
 }
 
 #[test]
+fn replay_samples_must_fall_within_the_snapshot_window() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let safe = result(false);
+    let first = report(&inputs[0], &safe);
+    let mut hit = safe.clone();
+    hit.sample_matches[0].received_at = "1969-10-03T00:00:00.000000Z".into();
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &hit)]),
+        Some(&inputs[0])
+    );
+    for at in ["1969-10-02T23:59:59.999999Z", "1970-01-01T00:00:00.000001Z"] {
+        hit.sample_matches[0].received_at = at.into();
+        assert_eq!(probes.suggestion(&[report(&inputs[0], &hit)]), None);
+        assert_eq!(probes.suggestion(&[first, report(&inputs[1], &hit)]), None);
+    }
+}
+
+#[test]
+fn equal_counts_cannot_hide_disjoint_sender_and_domain_hits() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let sender = result(false);
+    let list = report(&inputs[0], &miss);
+    let address = report(&inputs[1], &sender);
+    let mut domain = sender.clone();
+    domain.sample_matches[0].message_id += 1;
+    for from in [SENDER, "other@example.org"] {
+        domain.sample_matches[0].from_addr = from.into();
+        assert_eq!(
+            probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+            None
+        );
+    }
+    domain.match_count = 2;
+    domain.sample_matches.push(sender.sample_matches[0].clone());
+    assert_eq!(
+        probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+        Some(&inputs[1])
+    );
+}
+
+#[test]
+fn domain_replay_must_cover_the_exact_sender_even_beyond_the_sample_cap() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let mut sender = result(false);
+    sender.match_count = 26;
+    sender.sample_matches = (1..=25)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            ..sender.sample_matches[0].clone()
+        })
+        .collect();
+    let mut domain = sender.clone();
+    let list = report(&inputs[0], &miss);
+    let address = report(&inputs[1], &sender);
+    assert_eq!(
+        probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+        Some(&inputs[1])
+    );
+    domain.match_count = 25;
+    assert_eq!(
+        probes.suggestion(&[list, address, report(&inputs[2], &domain)]),
+        None
+    );
+    sender.total_scanned = 26;
+    let mut sibling = result(false);
+    sibling.total_scanned = 26;
+    sibling.sample_matches[0].message_id = 26;
+    sibling.sample_matches[0].from_addr = "other@example.org".into();
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &sibling), report(&inputs[1], &sender)]),
+        None
+    );
+}
+
+#[test]
+fn equal_scan_counts_cannot_hide_incompatible_replay_samples() {
+    let rows = recent_filings_of_old_mail();
+    let probes = triage(NOW, rows[2], &rows, &Dismissals::new()).unwrap();
+    let inputs = probes.inputs();
+    let hit = RuleReplayResult {
+        total_scanned: 1,
+        ..result(false)
+    };
+    let first = report(&inputs[0], &hit);
+    let mut later = hit.clone();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        Some(&inputs[0])
+    );
+    later.sample_matches[0].message_id += 1;
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+    later.sample_matches[0].message_id -= 1;
+    later.sample_matches[0].subject = "changed".into();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+}
+
+#[test]
 fn a_dismissed_sibling_address_vetoes_only_the_shared_domain_in_its_mailbox() {
     // #768. The only recent domain hit is a sender the mailbox owner dismissed.
     let rows = recent_filings_of_old_mail();
@@ -265,6 +373,68 @@ fn a_dismissed_sibling_address_vetoes_only_the_shared_domain_in_its_mailbox() {
 }
 
 #[test]
+fn list_replay_respects_mailbox_opt_outs_absent_from_filing_history() {
+    let rows = recent_filings_of_old_mail();
+    let mut hit = result(false);
+    hit.sample_matches[0].from_addr = "other@example.net".into();
+    let mut exact = result(false);
+    exact.sample_matches[0].message_id += 1;
+    for key in [
+        Subject::FromAddr("other@example.net"),
+        Subject::SenderDomain("example.net"),
+    ] {
+        let local = Dismissals::from([(mailbox(), key)]);
+        let probes = triage(NOW, rows[2], &rows, &local).unwrap();
+        let inputs = probes.inputs();
+        let list = report(&inputs[0], &hit);
+        assert_eq!(probes.suggestion(&[list]), None);
+        assert_eq!(
+            probes.suggestion(&[list, report(&inputs[1], &exact)]),
+            Some(&inputs[1])
+        );
+        let foreign = Dismissals::from([(MailboxId::new(15).unwrap(), key)]);
+        let other = triage(NOW, rows[2], &rows, &foreign).unwrap();
+        assert_eq!(other.suggestion(&[list]), Some(&inputs[0]));
+    }
+}
+
+#[test]
+fn list_opt_out_check_requires_all_hits_but_allows_exact_sender_fallback() {
+    let rows = recent_filings_of_old_mail();
+    let dismissed = Dismissals::from([(mailbox(), Subject::FromAddr("other@example.net"))]);
+    let probes = triage(NOW, rows[2], &rows, &dismissed).unwrap();
+    let inputs = probes.inputs();
+    let mut hit = result(false);
+    hit.match_count = 25;
+    hit.sample_matches = (1..=25)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            ..hit.sample_matches[0].clone()
+        })
+        .collect();
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &hit)]),
+        Some(&inputs[0])
+    );
+    hit.match_count = 26;
+    let list = report(&inputs[0], &hit);
+    assert_eq!(probes.suggestion(&[list]), None);
+    assert_eq!(
+        probes.suggestion(&[list, report(&inputs[1], &hit)]),
+        Some(&inputs[1])
+    );
+}
+
+fn protected_list_hit() -> RuleReplayResult {
+    let mut hit = result(true);
+    hit.sample_matches[0].message_id = 10;
+    hit.hurt_matches[0].message_id = 10;
+    hit.sample_matches[0].from_addr = "editor@example.net".into();
+    hit.hurt_matches[0].from_addr = "editor@example.net".into();
+    hit
+}
+
+#[test]
 fn first_zero_hurt_result_wins_only_after_complete_ordered_probes() {
     let probes = worklist();
     let inputs = probes.inputs();
@@ -272,14 +442,222 @@ fn first_zero_hurt_result_wins_only_after_complete_ordered_probes() {
     let hurt = result(true);
     assert_eq!(probes.suggestion(&[]), None);
     assert_eq!(probes.suggestion(&[report(&inputs[1], &safe)]), None);
-    for safe_index in 0..=3 {
+    let mut list = safe.clone();
+    list.sample_matches[0].message_id = 11;
+    list.sample_matches[0].from_addr = "other@example.net".into();
+    let protected = protected_list_hit();
+    let miss = no_hits();
+    let mut sibling = safe.clone();
+    sibling.sample_matches[0].from_addr = "other@example.org".into();
+    for (safe_index, results) in [
+        (0, [&list, &hurt, &hurt]),
+        (1, [&protected, &safe, &safe]),
+        (2, [&protected, &miss, &sibling]),
+        (3, [&hurt, &hurt, &hurt]),
+    ] {
         let reports = inputs
             .iter()
-            .enumerate()
-            .map(|(index, input)| report(input, if index == safe_index { &safe } else { &hurt }))
+            .zip(results)
+            .map(|(input, result)| report(input, result))
             .collect::<Vec<_>>();
         assert_eq!(probes.suggestion(&reports), inputs.get(safe_index));
     }
+}
+
+#[test]
+fn conflicting_protection_vetoes_both_a_safe_prefix_and_a_fallback() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let safe = result(false);
+    let hurt = result(true);
+    for (first, second) in [(&safe, &hurt), (&hurt, &safe)] {
+        let list = report(&inputs[0], first);
+        assert_eq!(probes.suggestion(&[list, report(&inputs[1], second)]), None);
+        let reports = [
+            report(&inputs[0], &miss),
+            report(&inputs[1], first),
+            report(&inputs[2], second),
+        ];
+        assert_eq!(probes.suggestion(&reports), None);
+    }
+}
+
+#[test]
+fn unsampled_list_hits_must_leave_room_for_protected_mail() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut sender = result(true);
+    sender.total_scanned = 26;
+    let mut list = result(false);
+    list.total_scanned = 26;
+    list.match_count = 25;
+    list.sample_matches = (10..35)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            from_addr: "editor@example.net".into(),
+            ..list.sample_matches[0].clone()
+        })
+        .collect();
+    let address = report(&inputs[1], &sender);
+    let domain = report(&inputs[2], &sender);
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &list), address, domain]),
+        Some(&inputs[0])
+    );
+    list.match_count = 26;
+    assert_eq!(
+        probes.suggestion(&[report(&inputs[0], &list), address, domain]),
+        None
+    );
+}
+
+#[test]
+fn domain_must_include_each_protected_sender_hit_before_offering_a_safe_list() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    list.sample_matches[0].message_id = 11;
+    list.sample_matches[0].from_addr = "editor@example.net".into();
+    let sender = result(true);
+    let mut domain = sender.clone();
+    domain.match_count = 2;
+    domain.sample_matches.push(RuleReplayMatch {
+        message_id: 10,
+        from_addr: "other@example.org".into(),
+        ..sender.sample_matches[0].clone()
+    });
+    let first = report(&inputs[0], &list);
+    let address = report(&inputs[1], &sender);
+    assert_eq!(
+        probes.suggestion(&[first, address, report(&inputs[2], &domain)]),
+        Some(&inputs[0])
+    );
+    domain.hurt_matches[0].message_id = 10;
+    domain.hurt_matches[0].from_addr = "other@example.org".into();
+    assert_eq!(
+        probes.suggestion(&[first, address, report(&inputs[2], &domain)]),
+        None
+    );
+}
+
+fn capped_protected_hits(from: &str) -> RuleReplayResult {
+    let mut sender = result(true);
+    sender.match_count = 26;
+    sender.hurt_count = 25;
+    sender.sample_matches = (10..35)
+        .rev()
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            from_addr: from.into(),
+            ..sender.sample_matches[0].clone()
+        })
+        .collect();
+    sender.hurt_matches = (10..35)
+        .rev()
+        .map(|message_id| ProtectedRuleMatch {
+            message_id,
+            from_addr: from.into(),
+            ..sender.hurt_matches[0].clone()
+        })
+        .collect();
+    sender
+}
+
+#[test]
+fn domain_counts_must_cover_unsampled_sender_hits_by_protection_status() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    list.sample_matches[0].from_addr = "editor@example.net".into();
+    let first = report(&inputs[0], &list);
+    let sender = capped_protected_hits(SENDER);
+    let all_protected = RuleReplayResult {
+        hurt_count: 26,
+        ..sender.clone()
+    };
+    let check = |address: &RuleReplayResult, domain: &RuleReplayResult| {
+        probes.suggestion(&[
+            first,
+            report(&inputs[1], address),
+            report(&inputs[2], domain),
+        ])
+    };
+    assert_eq!(check(&sender, &sender), Some(&inputs[0]));
+    assert_eq!(check(&sender, &all_protected), None);
+    assert_eq!(check(&all_protected, &sender), None);
+}
+
+#[test]
+fn capped_sender_and_domain_counts_must_leave_room_for_safe_list_hits() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    let miss = no_hits();
+    // Message 9 is absent from both capped samples but matches the predicate.
+    for (index, from) in [(1, SENDER), (2, "other@example.org")] {
+        let mut later = capped_protected_hits(from);
+        list.sample_matches[0].from_addr = from.into();
+        for (matches, hurt, expected) in [
+            (26, 25, Some(&inputs[0])),
+            (26, 26, None),
+            (27, 26, Some(&inputs[0])),
+        ] {
+            later.match_count = matches;
+            later.hurt_count = hurt;
+            let mut reports = vec![report(&inputs[0], &list)];
+            if index == 2 {
+                reports.push(report(&inputs[1], &miss));
+            }
+            reports.push(report(&inputs[index], &later));
+            assert_eq!(probes.suggestion(&reports), expected);
+        }
+    }
+}
+
+#[test]
+fn domain_must_count_safe_sibling_and_unsampled_sender_separately() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let mut list = result(false);
+    list.sample_matches[0].from_addr = "other@example.org".into();
+    let sender = capped_protected_hits(SENDER);
+    let mut domain = sender.clone();
+    domain.match_count = 27;
+    let check = |domain: &RuleReplayResult| {
+        probes.suggestion(&[
+            report(&inputs[0], &list),
+            report(&inputs[1], &sender),
+            report(&inputs[2], domain),
+        ])
+    };
+    // Both the sibling and the 26th exact sender hit are unprotected.
+    assert_eq!(check(&domain), Some(&inputs[0]));
+    domain.hurt_count = 26;
+    assert_eq!(check(&domain), None);
+}
+
+#[test]
+fn protected_sender_hit_cannot_hide_beyond_the_domain_sample_cap() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let miss = no_hits();
+    let hurt = result(true);
+    let mut domain = result(false);
+    domain.match_count = 26;
+    domain.sample_matches = (10..35)
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            from_addr: "other@example.org".into(),
+            ..domain.sample_matches[0].clone()
+        })
+        .collect();
+    let reports = [
+        report(&inputs[0], &miss),
+        report(&inputs[1], &hurt),
+        report(&inputs[2], &domain),
+    ];
+    assert_eq!(probes.suggestion(&reports), None);
 }
 
 #[test]
@@ -493,6 +871,46 @@ fn no_hits_incomplete_samples_or_duplicate_reports_cannot_suggest_a_rule() {
 }
 
 #[test]
+fn protected_samples_must_fit_the_match_count_even_after_the_sample_cap() {
+    let probes = worklist();
+    let inputs = probes.inputs();
+    let safe = result(false);
+    let first = report(&inputs[0], &safe);
+    let mut later = result(true);
+    later.match_count = 26;
+    later.sample_matches = (3..=27)
+        .rev()
+        .map(|message_id| RuleReplayMatch {
+            message_id,
+            ..safe.sample_matches[0].clone()
+        })
+        .collect();
+    later.hurt_count = 2;
+    later.hurt_matches = [3, 2]
+        .map(|message_id| ProtectedRuleMatch {
+            message_id,
+            ..later.hurt_matches[0].clone()
+        })
+        .into();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        Some(&inputs[0])
+    );
+    later.hurt_matches[1].received_at = "1969-10-02T23:59:59.999999Z".into();
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+    later.hurt_matches[1].received_at = safe.sample_matches[0].received_at.clone();
+    later.hurt_matches[0].message_id = 2;
+    later.hurt_matches[1].message_id = 1;
+    assert_eq!(
+        probes.suggestion(&[first, report(&inputs[1], &later)]),
+        None
+    );
+}
+
+#[test]
 fn opted_out_senders_do_not_supply_evidence_under_a_shared_list() {
     let mut history = [event(1), event(2), event(4)];
     history[2].message.from_addr = "other@example.org";
@@ -528,7 +946,7 @@ fn triage_confirmation_uses_the_first_safe_predicate_and_exact_destination() {
     let empty = Dismissals::new();
     let probes = triage(NOW, rows[2], &rows, &empty).unwrap();
     let inputs = probes.inputs();
-    let hurt = result(true);
+    let hurt = protected_list_hit();
     let safe = result(false);
     let reports = [scoped(&inputs[0], &hurt), scoped(&inputs[1], &safe)];
     let current = snapshot();
@@ -612,6 +1030,51 @@ fn changed_owner_tenant_mailbox_or_snapshot_rejects_replay_and_confirmation() {
     let foreign = Dismissals::from([(MailboxId::new(22).unwrap(), Subject::ListId(LIST))]);
     assert!(current
         .triage_offer(event(3), &rows, &foreign, &[first])
+        .is_none());
+}
+
+#[test]
+fn ordinary_mail_engagement_blocks_direct_list_cleanup_through_day_thirty() {
+    let mut rows = [1, 2, 3, 4, 5, 6].map(delivery);
+    rows[5].bulk = false;
+    rows[5].message.list_id = None;
+    rows[5].message.received_at = NOW - NOISE_WINDOW;
+    rows[5].read = true;
+    let empty = Dismissals::new();
+    let offer = |rows: &[Delivery<'_>]| {
+        snapshot().cleanup_offer(Subject::ListId(LIST), rows, &empty, None, None)
+    };
+    assert!(offer(&rows).is_none());
+    rows.reverse();
+    assert!(offer(&rows).is_none());
+    rows[0].message.received_at -= Duration::from_micros(1);
+    assert!(offer(&rows).is_some());
+}
+
+#[test]
+fn archive_replay_checks_dismissed_list_senders_beyond_the_engagement_window() {
+    let rows = [1, 2, 3, 4, 5].map(delivery);
+    let list = Subject::ListId(LIST);
+    let draft = archive_probe(list).unwrap();
+    let mut hit = result(false);
+    hit.sample_matches[0].received_at = "1969-12-01T00:00:00.000000Z".into();
+    hit.sample_matches[0].from_addr = "other@example.net".into();
+    for message_id in 1..=5 {
+        hit.sample_matches.push(RuleReplayMatch {
+            message_id,
+            received_at: "1969-12-12T00:00:00.000000Z".into(),
+            from_addr: SENDER.into(),
+            subject: String::new(),
+        });
+    }
+    hit.match_count = 6;
+    let archive = Some(scoped(&draft, &hit));
+    let dismissed = Dismissals::from([(mailbox(), Subject::FromAddr("other@example.net"))]);
+    assert!(snapshot()
+        .cleanup_offer(list, &rows, &Dismissals::new(), archive, None)
+        .is_some());
+    assert!(snapshot()
+        .cleanup_offer(list, &rows, &dismissed, archive, None)
         .is_none());
 }
 

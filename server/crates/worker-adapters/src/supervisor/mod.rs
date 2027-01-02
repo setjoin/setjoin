@@ -14,15 +14,22 @@ pub mod worm;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use setjoin_pg::{ListenHub, WorkerPool};
 use setjoin_workqueue::{ScheduleStore, WorkQueue};
 use tokio::task::JoinSet;
+use tokio::time::{timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Default unified graceful shutdown budget for `WorkerSupervisor`.
 pub const DEFAULT_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);
+
+fn reap_deadlines(now: Instant, hard_deadline: Instant) -> (Instant, Instant) {
+    let end = hard_deadline.min(now + Duration::from_secs(2));
+    let grace = end.saturating_duration_since(now) / 2;
+    ((now + grace).min(end), end)
+}
 
 /// Boot configuration for [`WorkerSupervisor::boot`].
 #[derive(Clone)]
@@ -322,7 +329,7 @@ impl WorkerSupervisor {
     /// - Strictly bounded by `T0 + drain_timeout` (30s default ceiling).
     pub async fn shutdown(mut self) -> Result<(), String> {
         let t0 = Instant::now();
-        let hard_deadline = t0 + self.drain_timeout;
+        let hard_deadline = t0 + self.drain_timeout.min(DEFAULT_SHUTDOWN_DEADLINE);
         // Database commit latency does not shrink with the configured deadline.
         // Leave the normal five seconds for settlement, up to half a short drain.
         let settle_budget = (self.drain_timeout / 2).min(Duration::from_secs(5));
@@ -334,7 +341,7 @@ impl WorkerSupervisor {
         let mut first_error: Option<String> = None;
 
         // T0 -> T0 + coop_budget: cooperative join.
-        let coop_res = tokio::time::timeout(coop_budget, self.join_tasks(&mut first_error)).await;
+        let coop_res = timeout_at(t0 + coop_budget, self.join_tasks(&mut first_error)).await;
 
         // T0 + coop_budget: cancel abort_inflight first (giving in-flight tasks a
         // bounded grace slice to exit cleanly BEFORE abort_all). Only release
@@ -342,20 +349,18 @@ impl WorkerSupervisor {
         // `abort_all()`; forced-aborted stragglers leave leases to expire safely.
         let graceful_reaped = if coop_res.is_err() {
             self.ctx.abort_inflight.cancel();
-            let reap_budget = hard_deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(2));
-            let grace = (reap_budget / 2).min(Duration::from_secs(1));
-            let grace_done = tokio::time::timeout(grace, self.join_tasks(&mut first_error))
+            let (grace_end, reap_end) = reap_deadlines(Instant::now(), hard_deadline);
+            let grace_done = timeout_at(grace_end, self.join_tasks(&mut first_error))
                 .await
                 .is_ok();
             if !grace_done {
                 self.tasks.abort_all();
-                let rem_reap = hard_deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(reap_budget.saturating_sub(grace))
-                    .max(Duration::from_millis(50));
-                let _ = tokio::time::timeout(rem_reap, self.join_tasks(&mut first_error)).await;
+                if timeout_at(reap_end, self.join_tasks(&mut first_error))
+                    .await
+                    .is_err()
+                {
+                    first_error.get_or_insert_with(|| "worker task reap timed out".into());
+                }
                 false
             } else {
                 true
@@ -370,9 +375,7 @@ impl WorkerSupervisor {
             let schedule_leases = self.ctx.safe_leases.take_schedule_leases();
             let work_leases = self.ctx.safe_leases.take_work_leases();
             if !schedule_leases.is_empty() || !work_leases.is_empty() {
-                let release_budget = hard_deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(3));
+                let release_end = hard_deadline.min(Instant::now() + Duration::from_secs(3));
                 let release = async {
                     for (task_name, token) in schedule_leases {
                         if let Err(e) = self
@@ -398,7 +401,7 @@ impl WorkerSupervisor {
                         }
                     }
                 };
-                if tokio::time::timeout(release_budget, release).await.is_err() {
+                if timeout_at(release_end, release).await.is_err() {
                     first_error.get_or_insert_with(|| "worker lease release timed out".into());
                 }
             }
@@ -408,5 +411,58 @@ impl WorkerSupervisor {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_reports_a_worker_still_running_after_abort() {
+        let pool = WorkerPool::from_dsn("postgres://localhost/mailserver_test", 1).unwrap();
+        let mut supervisor = WorkerSupervisor {
+            ctx: TaskCtx {
+                cancel: CancellationToken::new(),
+                abort_inflight: CancellationToken::new(),
+                work_queue: WorkQueue::new(pool.clone()),
+                schedule_store: ScheduleStore::new(pool.clone()),
+                pool,
+                owner_pool: None,
+                listen_hub: None,
+                node_id: "test".into(),
+                safe_leases: SafeLeaseRegistry::default(),
+            },
+            verified_role: String::new(),
+            tasks: JoinSet::new(),
+            drain_timeout: Duration::ZERO,
+        };
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        supervisor.tasks.spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.blocking_recv();
+            ("blocked", Ok(()))
+        });
+        running.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), supervisor.shutdown()).await;
+        let _ = finish.send(());
+        assert_eq!(result.unwrap(), Err("worker task reap timed out".into()));
+    }
+
+    #[test]
+    fn forced_reap_never_extends_a_short_or_elapsed_deadline() {
+        let now = Instant::now();
+        let end = now + Duration::from_millis(8);
+        assert_eq!(
+            reap_deadlines(now, end),
+            (now + Duration::from_millis(4), end)
+        );
+        assert_eq!(reap_deadlines(end, end), (end, end));
+        assert_eq!(reap_deadlines(end, now), (now, now));
+        assert_eq!(
+            reap_deadlines(now, now + DEFAULT_SHUTDOWN_DEADLINE),
+            (now + Duration::from_secs(1), now + Duration::from_secs(2))
+        );
     }
 }

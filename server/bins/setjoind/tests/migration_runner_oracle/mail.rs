@@ -15,6 +15,7 @@ struct Mail<'a> {
     tag: &'static str,
     provider: bool,
     received: Option<&'static str>,
+    sent: Option<&'static str>,
     is_read: bool,
     is_flagged: bool,
 }
@@ -23,6 +24,7 @@ pub async fn imported(
     c: &Client,
     e: &mut Changes,
     fx: &Fx,
+    job: i64,
     label: &str,
 ) -> Result<Vec<Object>, BoxError> {
     let mut items = vec![];
@@ -36,10 +38,16 @@ pub async fn imported(
             tag: "Inbox",
             provider: true,
             received: Some("2026-11-07T09:00:00+00:00"),
+            // #19. Pin the sent instant independently of the partition key.
+            sent: match label {
+                "ews-contacts-only" => None,
+                _ if ews => Some("2026-11-07T08:58:33.123456+00:00"),
+                _ => Some("2026-11-07T08:59:00+00:00"),
+            },
             is_read: false,
             is_flagged: false,
         };
-        let target = verify(c, e, fx, &mail).await?;
+        let target = verify(c, e, fx, job, &mail).await?;
         items.push(Object {
             kind: "mail",
             key: if ews { "inbox-item" } else { "mail-1" }.into(),
@@ -72,10 +80,11 @@ pub async fn imported(
                     tag,
                     provider: false,
                     received: None,
+                    sent: None,
                     is_read,
                     is_flagged,
                 };
-                let target = verify(c, e, fx, &mail).await?;
+                let target = verify(c, e, fx, job, &mail).await?;
                 let hash = digest(mail.raw);
                 items.push(Object {
                     kind: "mail",
@@ -178,14 +187,24 @@ fn message_id(e: &Changes, mail: &Mail<'_>, row: &Value) -> Result<String, BoxEr
     Ok(id.to_owned())
 }
 
-async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result<i64, BoxError> {
+async fn verify(
+    c: &Client,
+    e: &mut Changes,
+    fx: &Fx,
+    job: i64,
+    mail: &Mail<'_>,
+) -> Result<i64, BoxError> {
     let mailbox = fx.b.mailbox;
     let row = e.next("messages")?;
     let id = e.identity("messages")?;
-    // The provider date identifies the message partition. Membership and
-    // tag counters still carry the import transaction timestamp.
+    // Receipt time keys the message, membership and UID ledger. Their
+    // added_at and allocated_at fields still record the import transaction.
     let imported = e.timestamp(&e.next("membership")?["added_at"])?;
     let at = mail.received.map_or_else(|| imported.clone(), Value::from);
+    let sent = mail.sent.map_or_else(|| at.clone(), Value::from);
+    if let Some(received) = mail.received {
+        times::verify_dates(fx, job, &row, received, mail.sent)?;
+    }
     let parent = if mail.tag == "Projects" {
         Some(tag_id(e, mailbox, "Work", None)?)
     } else {
@@ -210,11 +229,12 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
             json!([{"email":"bob@example.com"}]),
         )
     };
-    let modseq = check::row_mut(&mut e.expected["mailboxes"], "id", &json!(mailbox))?
-        ["jmap_email_state"]
+    let mb = check::row_mut(&mut e.expected["mailboxes"], "id", &json!(mailbox))?;
+    let modseq = mb["jmap_email_state"].as_i64().ok_or("no email state")? + 1;
+    let used = mb["used_bytes"]
         .as_i64()
-        .ok_or("no email state")?
-        + 1;
+        .ok_or("missing mailbox used_bytes")?;
+    mb["used_bytes"] = json!(used + size as i64);
     let t = check::row_mut(&mut e.expected["tags"], "id", &json!(tag))?;
     let uid = t["imap_uid_next"].as_i64().ok_or("missing next UID")?;
     t["imap_uid_next"] = json!(uid + 2);
@@ -233,7 +253,7 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
         "from_addr":from,"from_name":name,"to_addrs":to,"cc_addrs":[],"bcc_addrs":[],"in_reply_to":"","references_hdr":"",
         "body_text":mail.text,"body_html":"","body_tsv":tsv.get::<_,String>(0),"subject_tsv":tsv.get::<_,String>(1),
         "from_tsv":tsv.get::<_,String>(2),"size_bytes":size,"categories":[],"thread_id":mid.trim_matches(['<','>']),
-        "imap_uid":uid,"raw_ref":hash,"sent_at":at,"received_at":at,"priority":0,"is_first_time":true});
+        "imap_uid":uid,"raw_ref":hash,"sent_at":sent,"received_at":at,"priority":0,"is_first_time":true});
     expected["is_read"] = json!(mail.is_read);
     expected["is_flagged"] = json!(mail.is_flagged);
     for field in [
@@ -278,6 +298,10 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
         "reply_parent_id",
         "reply_parent_received_at",
         "submission_handed_off",
+        "imap_append_message_id",
+        "imap_internal_date",
+        "imap_internal_zone",
+        "sender_addr",
     ] {
         expected[field] = Value::Null;
     }

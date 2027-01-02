@@ -1,7 +1,8 @@
+import { SvelteMap } from 'svelte/reactivity';
 import { describe, expect, it } from 'vitest';
-import { validateBooking, visibleSchedule, type Booking } from './schedule';
+import { validateBooking, visibleSchedule, type Booking, type ScheduleSnapshot } from './schedule';
 
-const assets = new Map([['van', 'Van'], ['truck', 'Truck']]);
+const assets = new SvelteMap([['van', 'Van'], ['truck', 'Truck']]);
 const maintenance: Booking = {
 	assetId: 'van',
 	kind: 'maintenance',
@@ -70,6 +71,9 @@ describe('UTC asset bookings', () => {
 	it('does not treat an unreadable reservation as free time', () => {
 		const invalid = { ...maintenance, endUtc: '' };
 		expect(validateBooking(rental, assets, [invalid])).toBe('unavailable');
+		expect(validateBooking(rental, assets, [{ ...maintenance, assetId: '' }])).toBe('unavailable');
+		expect(validateBooking({ ...rental, assetId: null } as unknown as Booking, assets, []))
+			.toBe('assetRequired');
 	});
 });
 
@@ -103,5 +107,36 @@ describe('company schedule visibility', () => {
 		expect(visibleSchedule(scope, 'schedule', {
 			...snapshot, bookings: [{ ...rental, endUtc: rental.startUtc }]
 		})).toBeNull();
+	});
+
+	it('rejects incomplete snapshots and non-string fields without throwing or coercing them', () => {
+		const incomplete = { ...scope, companyId: null } as unknown as typeof scope;
+		expect(visibleSchedule(incomplete, 'read', { ...snapshot, scope: incomplete })).toBeNull();
+		for (const fields of [
+			{ scope: null },
+			{ assets: null },
+			{ assets: [null] },
+			{ assets: [{ id: 'van', name: 42 }] },
+			{ bookings: '' },
+			{ bookings: [null] },
+			{ bookings: [{ ...maintenance, startUtc: [maintenance.startUtc] }] }
+		]) {
+			const malformed = { ...snapshot, ...fields } as unknown as ScheduleSnapshot;
+			expect(visibleSchedule(scope, 'schedule', malformed)).toBeNull();
+		}
+	});
+
+	it('rejects duplicates and same-asset conflicts while preserving unsorted adjacent windows', () => {
+		const fleet = { ...snapshot, assets: [...snapshot.assets, { id: 'truck', name: 'Truck' }] };
+		const truck = { ...rental, assetId: 'truck' };
+		const next = { ...rental, startUtc: '2028-02-29T12:00Z', endUtc: '2028-02-29T13:00Z' };
+		const bookings = Object.freeze([next, truck, maintenance]);
+		expect(visibleSchedule(scope, 'read', { ...fleet, bookings })?.bookings).toEqual(bookings);
+
+		for (const conflict of [maintenance, rental, { ...next, startUtc: '2028-02-29T11:59:59Z' }]) {
+			expect(visibleSchedule(scope, 'read', {
+				...fleet, bookings: [conflict, truck, maintenance]
+			})).toBeNull();
+		}
 	});
 });

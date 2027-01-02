@@ -146,13 +146,17 @@ impl ChatLifecycleFacade {
                 .get("body")
                 .and_then(Value::as_str)
                 .ok_or(LifecycleError::InvalidSnapshot)?;
-            let content = match row.get("deletedAt") {
-                Some(Value::Null) if parent == Parent::Root => Content::Root(body.to_owned()),
-                Some(Value::Null) => Content::Reply(body.to_owned()),
-                Some(Value::String(at)) if !at.is_empty() => Content::Tombstone,
+            let applied = match row.get("deletedAt") {
+                Some(Value::Null) if parent == Parent::Root => {
+                    sync.reconcile(id, seq, Content::Root(body.to_owned()))
+                }
+                Some(Value::Null) => sync.reconcile(id, seq, Content::Reply(body.to_owned())),
+                Some(Value::String(at)) if !at.is_empty() => {
+                    sync.reconcile_deleted(id, seq, parent == Parent::Root)
+                }
                 _ => return Err(LifecycleError::InvalidSnapshot),
             };
-            if !sync.reconcile(id, seq, content) {
+            if !applied {
                 return Err(LifecycleError::InvalidSnapshot);
             }
             ids.push(id);
@@ -433,6 +437,17 @@ mod tests {
             })
         );
         assert_eq!(read(REQUEST, snapshot(), 9, true)?.thread, page.thread);
+        Ok(())
+    }
+
+    #[test]
+    fn replayed_tombstone_cannot_be_restored_as_a_root() -> Result<(), LifecycleError> {
+        let mut page = read(REQUEST, snapshot(), 15, false)?;
+        assert!(!page.sync.reconcile(13, 17, Content::Root("moved".into())));
+        assert_eq!(page.sync.watermark(), 15);
+        assert_eq!(page.sync.unread_count(), 2);
+        assert!(page.sync.reconcile(13, 16, Content::Reply("back".into())));
+        assert_eq!(page.sync.unread_count(), 2);
         Ok(())
     }
 

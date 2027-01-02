@@ -1,5 +1,7 @@
 //! Calendar content lines shared by booking, iMIP, and DAV. vCard also
 //! uses the 75-byte fold. iMIP has its own text and folding rules.
+use jiff::tz::TimeZone;
+use std::borrow::Cow;
 
 pub(crate) fn escape_text(value: &str) -> String {
     value
@@ -32,6 +34,15 @@ pub(crate) fn valid_tzid_syntax(tzid: &str) -> bool {
         && tzid
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
+}
+
+/// Timed invitations without a recognized named zone use UTC. All-day
+/// invitations keep their original civil dates regardless of the TZID.
+pub(crate) fn named_invite_zone(tzid: &str, all_day: bool) -> Option<TimeZone> {
+    if all_day || tzid == "UTC" || !valid_tzid_syntax(tzid) {
+        return None;
+    }
+    TimeZone::get(tzid).ok().filter(|tz| !tz.is_unknown())
 }
 
 pub(crate) fn strip_header_ctrl(s: &str) -> String {
@@ -75,20 +86,7 @@ fn quote_param(cleaned: &str) -> String {
 }
 
 fn cal_address_value(email: &str) -> Option<&str> {
-    let (local, domain) = email.split_once('@')?;
-    if local.is_empty() || domain.is_empty() {
-        return None;
-    }
-    let valid_char =
-        |c: char| c.is_ascii_alphanumeric() || c == '@' || "!#$%&'*+-/=?^_`{|}~.".contains(c);
-    if !email.chars().all(valid_char)
-        || domain.starts_with('-')
-        || domain.ends_with('-')
-        || domain.contains("..")
-    {
-        return None;
-    }
-    Some(email)
+    crate::imip::addr_spec(email).then_some(email)
 }
 
 /// Values from the two mail payloads. CalDAV accepts a different address
@@ -139,13 +137,16 @@ impl MailAttendee<'_> {
     }
 }
 
-/// Check the wire grammar before inserting an RRULE content line.
-pub(crate) fn clean_rrule(rule: &str) -> Option<&str> {
-    if rule.is_empty() {
-        return None;
-    }
-    let mut saw_freq = false;
-    for (idx, part) in rule.split(';').enumerate() {
+/// RFC 5545 section 3.3.10 accepts FREQ anywhere on input and puts it
+/// first on output. Keep the spelling and relative order of the other parts.
+pub(crate) fn clean_rrule(rule: &str) -> Option<Cow<'_, str>> {
+    // JMAP also accepts the property prefix. The renderer supplies its own.
+    let rule = match rule.get(..6) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("RRULE:") => &rule[6..],
+        _ => rule,
+    };
+    let mut freq = None;
+    for part in rule.split(';') {
         let (name, value) = part.split_once('=')?;
         if name.is_empty()
             || value.is_empty()
@@ -156,9 +157,22 @@ pub(crate) fn clean_rrule(rule: &str) -> Option<&str> {
         {
             return None;
         }
-        if idx == 0 && name.eq_ignore_ascii_case("FREQ") {
-            saw_freq = true;
+        if name.eq_ignore_ascii_case("FREQ") {
+            freq = Some(part);
         }
     }
-    saw_freq.then_some(rule)
+    let freq = freq?;
+    // The shared validator enforces a single supported frequency and rejects
+    // unsupported BY parts. The stricter wire checks above also reject CR/LF.
+    setjoin_calendar_format::validate_rrule(rule).ok()?;
+    if rule.starts_with(freq) {
+        return Some(Cow::Borrowed(rule));
+    }
+    let mut ordered = String::with_capacity(rule.len());
+    ordered.push_str(freq);
+    for part in rule.split(';').filter(|part| *part != freq) {
+        ordered.push(';');
+        ordered.push_str(part);
+    }
+    Some(Cow::Owned(ordered))
 }

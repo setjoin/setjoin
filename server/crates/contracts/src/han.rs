@@ -27,5 +27,15 @@ pub fn contains(c: char) -> bool {
     let n = c as u32;
     RANGES
         .iter()
-        .any(|&(lo, hi, stride)| n >= lo && n <= hi && (n - lo) % stride == 0)
+        .any(|&(lo, hi, stride)| n >= lo && n <= hi && (n - lo).is_multiple_of(stride))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn han_skips_the_ideographic_closing_mark() {
+        assert!(super::contains('\u{3005}'));
+        assert!(!super::contains('\u{3006}'));
+        assert!(super::contains('\u{3007}'));
+    }
 }

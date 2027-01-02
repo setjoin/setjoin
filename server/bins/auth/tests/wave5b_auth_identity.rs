@@ -363,7 +363,10 @@ async fn wave5b_286_expired_webauthn_cookie_refused() {
         cfg.worker_dsn = Some(db.worker_dsn().to_owned());
         cfg.webauthn_rp_id = "localhost".into();
         cfg.webauthn_rp_origin = "http://localhost".into();
-        let server = AuthServer::load(exec, cfg).await?;
+        let server = AuthServer::load(exec, cfg)
+            .await?
+            .with_threat_gate_dsns(app_dsn, db.worker_dsn())
+            .await?;
 
         let codec = setjoin_identity::webauthn::CookieCipher::new(secret.as_bytes());
         for bad_expires in ["0001-01-01T00:00:00Z", "2020-01-01T00:00:00Z"] {
@@ -458,17 +461,19 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
             "aal2",
             &["pwd", "otp"],
         );
-        let fresh_tok = access_jwt_full(
-            a.user,
-            &email,
-            &shared_fam,
-            now + 2,
-            Some(now + 2),
-            "aal2",
-            &["pwd", "otp"],
-        );
+        let fresh = |family: &str, explicit_time: bool| {
+            let issued = jiff::Timestamp::now().as_second();
+            let (level, methods): (_, &[&str]) = if explicit_time {
+                ("aal2", &["pwd", "otp"])
+            } else {
+                ("aal1", &["pwd"])
+            };
+            format!("Bearer {}",access_jwt_full(
+                a.user, &email, family, issued, explicit_time.then_some(issued), level, methods,
+            ))
+        };
         let stale_auth = format!("Bearer {stale_tok}");
-        let fresh_auth = format!("Bearer {fresh_tok}");
+        let fresh_auth = fresh(&shared_fam, true);
         let challenge =
             B64.encode(Sha256::digest(b"wave5b-verifier-0123456789012345678901234567890"));
 
@@ -528,7 +533,7 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
             "stale session must reauth, got {login_loc}"
         );
 
-        // Fresh session gets 200 consent page on GET
+        let fresh_auth = fresh(&shared_fam, true);
         let (st, _, page) = read(
             server
                 .handle(req("GET", &complete_url, "", &[("authorization", &fresh_auth)]))
@@ -597,10 +602,7 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
             "Bearer {}",
             access_jwt_full(a.user, &email, &iat_fam, now - 600, None, "aal1", &["pwd"])
         );
-        let iat_fresh = format!(
-            "Bearer {}",
-            access_jwt_full(a.user, &email, &iat_fam, now + 2, None, "aal1", &["pwd"])
-        );
+        let iat_fresh = fresh(&iat_fam, false);
 
         // prompt=none + max_age=60 with iat-only tokens
         let (st, hdrs, _) = read(
@@ -650,6 +652,7 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
             .unwrap_or("")
             .starts_with("/?continue="));
 
+        let iat_fresh = fresh(&iat_fam, false);
         let (st, _, page2) = read(
             server
                 .handle(req("GET", &complete_url2, "", &[("authorization", &iat_fresh)]))
@@ -1007,7 +1010,10 @@ async fn wave5b_331_oidc_providers_single_default_and_303_return_to() {
         cfg.oidc_rp_enabled = true;
         cfg.signing_alg = "ES256".into();
         let idp = Arc::new(MockOidcIdp::new(issuer));
-        let server = AuthServer::load_with_rp_http(exec, cfg, idp.clone()).await?;
+        let server = AuthServer::load_with_rp_http(exec, cfg, idp.clone())
+            .await?
+            .with_threat_gate_dsns(app_dsn, db.worker_dsn())
+            .await?;
 
         // 1. GET /auth/oidc/providers lists configured provider
         let (st, hdrs, raw) = read(server.handle(req("GET", "/auth/oidc/providers", "", &[])).await).await;

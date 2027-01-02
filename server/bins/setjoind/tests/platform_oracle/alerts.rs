@@ -1,7 +1,6 @@
 //! Health-check streaks include rows whose details are NULL. Compare JSONB
 //! config values as database text to catch decimal precision loss.
-use super::terms::Case;
-use super::{terms::RequestCheck, Effects};
+use super::terms::{Case, RequestCheck};
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -252,20 +251,10 @@ impl RequestCheck<'_> {
         }
         self.reply.expect(200, &json!(streaks))
     }
-    pub(super) async fn alerts(&self, state: &mut Value, e: &mut Effects) -> Result<(), BoxError> {
+    pub(super) async fn alerts(&self, state: &mut Value) -> Result<(), BoxError> {
         let (action, label) = (self.action, self.label);
         let rows = state.as_array_mut().ok_or("no health table")?;
         if action == "alerts-list" || action == "alerts-config-get" {
-            if label == "scoped" {
-                e.denied(
-                    self.path,
-                    &format!(
-                        "audit.read (domain-scoped principal; org-wide-only surface, domain={})",
-                        self.actor.b_domain
-                    ),
-                );
-                return self.fail(403, "Forbidden");
-            }
             if action == "alerts-list" {
                 return self.streaks().await;
             }

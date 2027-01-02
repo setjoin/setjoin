@@ -56,7 +56,7 @@ describe('PPTX media and narration', () => {
 		expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite');
 		expect(button('Save changes')).toBeDisabled();
 		first.focus();
-		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey', 'isComposing']) {
 			expect(await fireEvent.keyDown(first, { key: 'ArrowDown', [modifier]: true })).toBe(true);
 			expect(first).toHaveFocus();
 			expect(first).toHaveAttribute('aria-selected', 'true');
@@ -72,6 +72,82 @@ describe('PPTX media and narration', () => {
 		expect(second).toHaveFocus();
 		await fireEvent.keyDown(second, { key: 'Home' });
 		expect(first).toHaveFocus();
+	});
+
+	it('withholds media actions for invalid slide or clip IDs and discards the old draft', async () => {
+		const { rerender, onSave } = setup({ permission: 'granted' });
+		await input(trim('start'), '1');
+		for (const slideId of [0, 1.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+			await rerender({ slideId });
+			expect(screen.getByRole('alert')).toHaveTextContent('Media unavailable');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		for (const objectId of [0, -1, 1.5, 0x100000000, audio.objectId]) {
+			await rerender({ slideId: 42, clips: [audio, { ...video, objectId }] });
+			expect(screen.getByRole('alert')).toHaveTextContent('unique object ID');
+			expect(screen.queryByRole('tab')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		await rerender({ clips: [audio, video] });
+		expect(trim('start')).toHaveValue(0);
+		expect(button('Record narration')).toBeEnabled();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ startMs: null }, { endMs: '12000' }, { autoplay: 'false' }, { kind: 'unknown' },
+		{ volume: null }, { volume: '75000' }, { name: null }, { captions: { language: 'en', webvtt: null } }
+	])('blocks malformed clip settings before drafting %o', async change => {
+		const malformed = { ...video, ...change } as unknown as PptxMediaClip;
+		const { rerender, onSave } = setup({ clips: [audio, malformed], permission: 'granted' });
+		expect(screen.getByRole('alert')).toHaveTextContent('Media unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ clips: [audio, video] });
+		expect(button('Save changes')).toBeDisabled();
+		expect(button('Export')).toBeEnabled();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
+	it('aborts recording when a refresh makes clip identity ambiguous', async () => {
+		const { rerender, onRecord } = setup({ permission: 'granted' });
+		const take = Promise.withResolvers<void>();
+		onRecord.mockReturnValueOnce(take.promise);
+		await fireEvent.click(button('Record narration'));
+		await rerender({ clips: [audio, { ...video, objectId: audio.objectId }] });
+		expect(onRecord.mock.calls[0][1].aborted).toBe(true);
+		await rerender({ clips: [audio, video] });
+		take.resolve();
+		await take.promise;
+		expect(screen.getByRole('status')).not.toHaveTextContent('Narration saved.');
+	});
+
+	it.each([-1, 0.5, 100001, Number.NaN])('blocks invalid volume %s even on an unselected clip', async volume => {
+		const { onSave } = setup({ clips: [audio, { ...video, volume }], permission: 'granted' });
+		expect(button('Record narration')).toBeDisabled();
+		expect(button('Export')).toBeDisabled();
+		await input(trim('start'), '1');
+		expect(button('Save changes')).toBeDisabled();
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).not.toHaveBeenCalled();
+		const tab = screen.getByRole('tab', { name: /Demo/ });
+		expect(tab).toHaveTextContent('Check volume');
+		await fireEvent.click(tab);
+		expect(screen.getByRole('slider')).toHaveAttribute('aria-invalid', 'true');
+		await input(screen.getByRole('slider'), '0');
+		expect(button('Save changes')).toBeEnabled();
+		await input(screen.getByRole('slider'), '100000');
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith(42, [{ ...audio, startMs: 1000 }, { ...video, volume: 100000 }]);
+	});
+
+	it('keeps a volume repair when the host republishes the same nonfinite value', async () => {
+		const clip = { ...audio, startMs: -0, volume: Number.NaN };
+		const { rerender, onSave } = setup({ clips: [clip] });
+		await input(screen.getByRole('slider'), '40000');
+		expect(button('Save changes')).toBeEnabled();
+		await rerender({ clips: [{ ...clip, startMs: 0 }] });
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith(42, [{ ...audio, volume: 40000 }]);
 	});
 
 	it('preserves individual edits while switching clips and saves exact source units', async () => {
@@ -299,6 +375,25 @@ describe('PPTX media and narration', () => {
 		await rerender({ revoked: false });
 		expect(trim('start')).toHaveValue(0);
 		expect(button('Save changes')).toBeDisabled();
+	});
+
+	it('keeps trim and caption edits across equivalent refreshes and a delayed save echo', async () => {
+		const { rerender, onSave } = setup();
+		await input(trim('start'), '1');
+		await fireEvent.click(button('Save changes'));
+		expect(await screen.findByText('Media changes saved.')).toBeInTheDocument();
+		await input(trim('start'), '2');
+		await fireEvent.click(button('Attach captions'));
+		await input(screen.getByRole('textbox', { name: 'WebVTT track' }), webvtt);
+		await rerender({ clips: [{ ...audio }, { ...video }] });
+		expect(screen.getByRole('textbox', { name: 'WebVTT track' })).toHaveValue(webvtt);
+		await rerender({ clips: [{ ...audio, startMs: 1000 }, { ...video }] });
+		await fireEvent.click(button('Apply captions'));
+		expect(trim('start')).toHaveValue(2);
+		await fireEvent.click(button('Save changes'));
+		expect(onSave).toHaveBeenLastCalledWith(42, [
+			{ ...audio, startMs: 2000, captions: { language: 'en', webvtt } }, video
+		]);
 	});
 
 	it('keeps the save lock and uses the latest host clips when the save resolves', async () => {

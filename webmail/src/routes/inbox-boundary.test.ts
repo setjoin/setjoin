@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { setLocale } from '$lib/i18n';
+import { RESTRICTED_FRAME_CSP } from '$lib/sanitize';
 
 const readingCrashState = vi.hoisted(() => ({
 	crashEmailId: null as string | null,
@@ -185,8 +186,18 @@ describe('inbox/+page.svelte ReadingPane <svelte:boundary>', () => {
 			join(process.cwd(), 'src/lib/components/mail/MessageCard.svelte'),
 			'utf-8'
 		);
-		expect(src).toContain('renderEmailBodyHTML');
-		expect(src).toMatch(/<iframe[\s\S]*?sandbox=""[\s\S]*?srcdoc=\{displayHTML\}/);
+		expect(src).toContain('renderEmailBodyHTML(email, { allowRemoteImages: allowRemote, loadEverything }, out)');
+		expect(src).toMatch(/<iframe\b[^>]*\bsandbox=""\s+srcdoc=\{allowRemote \? displayHTML : RESTRICTED_FRAME_CSP \+ displayHTML\}/);
 		expect(src).not.toMatch(/sandbox\s*=\s*["'][^"']*allow-same-origin/);
+	});
+
+	it('restricts frame resources before the message body starts', () => {
+		const doc = new DOMParser().parseFromString(RESTRICTED_FRAME_CSP + '<p>Message</p>', 'text/html');
+		const policy = doc.head.querySelector<HTMLMetaElement>('meta[http-equiv="Content-Security-Policy"]');
+		expect(policy?.content.split('; ')).toEqual(expect.arrayContaining([
+			"default-src 'none'",
+			"img-src 'self' data: blob:",
+		]));
+		expect(doc.body.textContent).toBe('Message');
 	});
 });

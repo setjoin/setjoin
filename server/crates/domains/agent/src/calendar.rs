@@ -8,7 +8,7 @@ use crate::{
         MAX_ITEM_CONTENT_BYTES, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
     mailbox_envelope, map_principal_error, parse_reducer_json_owned, parse_strict_utc_secs,
-    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError,
+    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError, AuditTarget,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::{
@@ -51,8 +51,7 @@ pub(crate) async fn resolve_calendar_cap(
             tx,
             agent,
             tool_name,
-            Some("calendar"),
-            &[],
+            AuditTarget(Some("calendar"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": "calendar:read", "transport": transport}),
             client_ip,
@@ -74,8 +73,7 @@ pub(crate) async fn resolve_calendar_cap(
                     tx,
                     agent,
                     tool_name,
-                    Some("calendar"),
-                    &[raw_id.to_string()],
+                    AuditTarget(Some("calendar"), &[raw_id.to_string()]),
                     "denied",
                     &json!({"reason": "delegated_mailboxes_disabled", "transport": transport}),
                     client_ip,
@@ -106,11 +104,13 @@ fn privacy_from_classification(classification: &str) -> String {
     }
 }
 
-fn freebusy_status(status: &str, transp: &str) -> String {
-    if status == "tentative" {
-        "tentative".to_owned()
-    } else if transp == "TRANSPARENT" {
+fn freebusy_status(status: &str, explicit: Option<&str>) -> String {
+    if status.eq_ignore_ascii_case("cancelled") {
         "free".to_owned()
+    } else if let Some(value) = explicit {
+        value.to_owned()
+    } else if status.eq_ignore_ascii_case("tentative") {
+        "tentative".to_owned()
     } else {
         "busy".to_owned()
     }
@@ -122,17 +122,87 @@ fn non_empty_opt(v: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn shared_calendar_rows(rows: &[Value], calendar_id: Option<i64>) -> impl Iterator<Item = &Value> {
+    let requested = calendar_id.map(|id| id.to_string());
+    rows.iter()
+        .filter(move |row| {
+            requested
+                .as_deref()
+                .is_none_or(|id| row["id"].as_str() == Some(id))
+        })
+        .take(MAX_LIST_ITEMS)
+}
+
+fn cap_calendar_list(resp: &mut AgentCalendarListResponse) -> Result<(), AgentError> {
+    if resp.calendars.len() > MAX_LIST_ITEMS {
+        resp.calendars.truncate(MAX_LIST_ITEMS);
+        resp.truncated = true;
+    }
+    let invalid = || AgentError::Unavailable("invalid calendar list response".into());
+    while serde_json::to_vec(resp).map_err(|_| invalid())?.len() > MAX_RESPONSE_BYTES {
+        if resp.events.pop().is_some() {
+            resp.has_more = true;
+        } else if resp.calendars.pop().is_none() {
+            return Err(invalid());
+        }
+        resp.truncated = true;
+    }
+    Ok(())
+}
+
+fn shared_event_title(
+    event: &Value,
+    may_details: bool,
+    needle: Option<&str>,
+) -> Option<(String, bool)> {
+    let raw = event["title"].as_str().unwrap_or("");
+    let description = event["description"].as_str();
+    let redacted = !may_details
+        || (raw == "Busy"
+            && description.is_none()
+            && event["location"].as_str().is_none()
+            && event["recurrenceRule"].as_str().is_none());
+    let title = if redacted {
+        "Busy".to_owned()
+    } else {
+        sanitize_plain_text(raw)
+    };
+    if let Some(q) = needle {
+        let title_match = title.to_ascii_lowercase().contains(q);
+        let desc_match = !redacted
+            && description
+                .map(sanitize_plain_text)
+                .is_some_and(|d| d.to_ascii_lowercase().contains(q));
+        if !title_match && !desc_match {
+            return None;
+        }
+    }
+    Some((title, redacted))
+}
+
+struct SharedCalendarQuery<'a> {
+    calendar_id: Option<i64>,
+    after: Option<&'a str>,
+    before: Option<&'a str>,
+    query: Option<&'a str>,
+    limit: i32,
+    offset: i32,
+}
+
 async fn shared_calendar_list(
     tx: &TxFactory,
     agent: &AgentPrincipal,
     owner_email: &str,
-    calendar_id: Option<i64>,
-    after: Option<&str>,
-    before: Option<&str>,
-    query: Option<&str>,
-    limit: i32,
-    offset: i32,
+    params: SharedCalendarQuery<'_>,
 ) -> Result<AgentCalendarListResponse, AgentError> {
+    let SharedCalendarQuery {
+        calendar_id,
+        after,
+        before,
+        query,
+        limit,
+        offset,
+    } = params;
     let uid = agent.user().get();
     let owner_owned = owner_email.to_owned();
 
@@ -148,8 +218,10 @@ async fn shared_calendar_list(
 
     let mut may_read_details_by_cal: BTreeMap<String, bool> = BTreeMap::new();
     let mut calendars = Vec::new();
+    let mut truncated = false;
     if let Some(arr) = cal_json.get("list").and_then(Value::as_array) {
-        for c in arr.iter().take(MAX_LIST_ITEMS) {
+        truncated = calendar_id.is_none() && arr.len() > MAX_LIST_ITEMS;
+        for c in shared_calendar_rows(arr, calendar_id) {
             let cid = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let may_details = c
                 .get("myRights")
@@ -157,11 +229,6 @@ async fn shared_calendar_list(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             may_read_details_by_cal.insert(cid.clone(), may_details);
-            if let Some(filter_cid) = calendar_id {
-                if cid != filter_cid.to_string() {
-                    continue;
-                }
-            }
             calendars.push(AgentCalendarSummary {
                 id: cid,
                 name: sanitize_plain_text(c.get("name").and_then(Value::as_str).unwrap_or("")),
@@ -212,30 +279,14 @@ async fn shared_calendar_list(
                     continue;
                 }
             }
-            let title_raw = ev.get("title").and_then(Value::as_str).unwrap_or("");
-            let desc_raw = ev.get("description").and_then(Value::as_str);
-            let loc_raw = ev.get("location").and_then(Value::as_str);
-            let rrule_raw = ev.get("recurrenceRule").and_then(Value::as_str);
             let may_details = may_read_details_by_cal.get(&cid).copied().unwrap_or(false);
-            let redacted = !may_details
-                || (title_raw == "Busy"
-                    && desc_raw.is_none()
-                    && loc_raw.is_none()
-                    && rrule_raw.is_none());
+            let Some((clean_title, redacted)) =
+                shared_event_title(ev, may_details, needle.as_deref())
+            else {
+                continue;
+            };
 
-            let clean_title = sanitize_plain_text(title_raw);
-            if let Some(ref q) = needle {
-                // Only match against non-redacted visible fields; never probe hidden CONFIDENTIAL content.
-                let title_match = clean_title.to_ascii_lowercase().contains(q);
-                let desc_match = !redacted
-                    && desc_raw
-                        .map(sanitize_plain_text)
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(q));
-                if !title_match && !desc_match {
-                    continue;
-                }
-            }
-
+            let status = ev["status"].as_str().unwrap_or("confirmed");
             filtered.push(AgentCalendarEventSummary {
                 id: ev
                     .get("id")
@@ -252,16 +303,8 @@ async fn shared_calendar_list(
                     .get("timeZone")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                status: ev
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("confirmed")
-                    .to_owned(),
-                free_busy_status: if ev.get("status").and_then(Value::as_str) == Some("tentative") {
-                    "tentative".into()
-                } else {
-                    "busy".into()
-                },
+                status: status.to_owned(),
+                free_busy_status: freebusy_status(status, None),
                 privacy: if redacted {
                     "private".into()
                 } else {
@@ -283,7 +326,7 @@ async fn shared_calendar_list(
         calendars,
         events,
         has_more,
-        truncated: false,
+        truncated,
     })
 }
 
@@ -327,23 +370,24 @@ pub async fn calendar_list(
         .as_deref()
         .is_some_and(|e| !e.eq_ignore_ascii_case(caller_email));
 
+    let shared_query = SharedCalendarQuery {
+        calendar_id: params.calendar_id,
+        after: after.as_deref(),
+        before: before.as_deref(),
+        query: query.as_deref(),
+        limit,
+        offset,
+    };
     let mut resp = if is_foreign_owner {
         let target_owner = owner_email_opt.as_deref().unwrap_or("");
-        shared_calendar_list(
-            tx,
-            agent,
-            target_owner,
-            params.calendar_id,
-            after.as_deref(),
-            before.as_deref(),
-            query.as_deref(),
-            limit,
-            offset,
-        )
-        .await?
+        shared_calendar_list(tx, agent, target_owner, shared_query).await?
     } else {
         let cal_rows = tx
-            .run_calendar_read_contract(&cal_cap, &sql::CALENDAR_LIST_OWNED, &[&mb_id])
+            .run_calendar_read_contract(
+                &cal_cap,
+                &sql::CALENDAR_LIST_OWNED,
+                &[&mb_id, &params.calendar_id],
+            )
             .await
             .map_err(AgentError::from_failure)?;
 
@@ -385,26 +429,16 @@ pub async fn calendar_list(
                     .first()
                     .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten());
                 if let Some(target_owner) = shared_owner {
-                    let shared_resp = shared_calendar_list(
-                        tx,
-                        agent,
-                        &target_owner,
-                        Some(cid),
-                        after.as_deref(),
-                        before.as_deref(),
-                        query.as_deref(),
-                        limit,
-                        offset,
-                    )
-                    .await?;
+                    let mut shared_resp =
+                        shared_calendar_list(tx, agent, &target_owner, shared_query).await?;
+                    cap_calendar_list(&mut shared_resp)?;
                     let target_ids: Vec<String> =
                         shared_resp.events.iter().map(|e| e.id.clone()).collect();
                     let _ = record_agent_audit(
                         tx,
                         agent,
                         "calendar_list",
-                        Some("calendar"),
-                        &target_ids,
+                        AuditTarget(Some("calendar"), &target_ids),
                         "ok",
                         &json!({
                             "shared": true,
@@ -421,8 +455,7 @@ pub async fn calendar_list(
                         tx,
                         agent,
                         "calendar_list",
-                        Some("calendar"),
-                        &[cid.to_string()],
+                        AuditTarget(Some("calendar"), &[cid.to_string()]),
                         "error",
                         &json!({"reason": "not_found", "transport": transport}),
                         client_ip,
@@ -480,7 +513,10 @@ pub async fn calendar_list(
                 end,
                 all_day,
                 timezone,
-                free_busy_status: freebusy_status(&status, &transp),
+                free_busy_status: freebusy_status(
+                    &status,
+                    (transp == "TRANSPARENT").then_some("free"),
+                ),
                 status,
                 privacy: privacy_from_classification(&classification),
                 is_meeting,
@@ -497,21 +533,14 @@ pub async fn calendar_list(
         }
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
-        && !resp.events.is_empty()
-    {
-        resp.events.pop();
-        resp.has_more = true;
-        resp.truncated = true;
-    }
+    cap_calendar_list(&mut resp)?;
 
     let target_ids: Vec<String> = resp.events.iter().map(|e| e.id.clone()).collect();
     let _ = record_agent_audit(
         tx,
         agent,
         "calendar_list",
-        Some("calendar"),
-        &target_ids,
+        AuditTarget(Some("calendar"), &target_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -528,16 +557,25 @@ pub async fn calendar_list(
     Ok(resp)
 }
 
+pub struct CalendarGetQuery<'a> {
+    pub event_id: &'a str,
+    pub owner_email: Option<&'a str>,
+    pub mailbox_id: Option<i64>,
+}
+
 pub async fn calendar_get(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
     client_ip: &str,
     transport: &str,
-    event_id_raw: &str,
-    owner_email: Option<&str>,
-    mailbox_id: Option<i64>,
+    params: CalendarGetQuery<'_>,
 ) -> Result<AgentCalendarEventResponse, AgentError> {
+    let CalendarGetQuery {
+        event_id: event_id_raw,
+        owner_email,
+        mailbox_id,
+    } = params;
     let cal_cap = resolve_calendar_cap(
         tx,
         admission,
@@ -594,8 +632,7 @@ pub async fn calendar_get(
                 tx,
                 agent,
                 "calendar_get",
-                Some("calendar_event"),
-                &[event_id.to_string()],
+                AuditTarget(Some("calendar_event"), &[event_id.to_string()]),
                 "error",
                 &json!({"reason": "not_found", "transport": transport}),
                 client_ip,
@@ -648,8 +685,7 @@ pub async fn calendar_get(
                 tx,
                 agent,
                 "calendar_get",
-                Some("calendar_event"),
-                &[event_id.to_string()],
+                AuditTarget(Some("calendar_event"), &[event_id.to_string()]),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -714,11 +750,7 @@ pub async fn calendar_get(
             end,
             all_day,
             timezone,
-            free_busy_status: if status == "tentative" {
-                "tentative".into()
-            } else {
-                "busy".into()
-            },
+            free_busy_status: freebusy_status(&status, None),
             status,
             privacy: "private".to_owned(),
             recurrence_rule: None,
@@ -808,15 +840,7 @@ pub async fn calendar_get(
             end,
             all_day,
             timezone,
-            free_busy_status: ev_val
-                .get("freeBusyStatus")
-                .and_then(Value::as_str)
-                .unwrap_or(if status == "tentative" {
-                    "tentative"
-                } else {
-                    "busy"
-                })
-                .to_owned(),
+            free_busy_status: freebusy_status(&status, ev_val["freeBusyStatus"].as_str()),
             status,
             privacy: ev_val
                 .get("privacy")
@@ -844,24 +868,22 @@ pub async fn calendar_get(
         }
     };
 
-    if let Ok(encoded) = serde_json::to_vec(&resp) {
-        if encoded.len() > MAX_RESPONSE_BYTES {
-            let excess = encoded.len() - MAX_RESPONSE_BYTES;
-            if let Some(body) = resp.body.as_mut() {
-                let keep = body.content.len().saturating_sub(excess + 32);
-                let (sliced, _) = truncate_utf8(&body.content, keep);
-                body.content = sliced.to_owned();
-                body.truncated = true;
-            }
-        }
-    }
+    crate::framing::cap_response(&mut resp, |resp, excess| {
+        let Some(body) = resp.body.as_mut().filter(|b| !b.content.is_empty()) else {
+            return false;
+        };
+        let keep = body.content.len().saturating_sub(excess + 32);
+        let (sliced, _) = truncate_utf8(&body.content, keep);
+        body.content = sliced.to_owned();
+        body.truncated = true;
+        true
+    })?;
 
     let _ = record_agent_audit(
         tx,
         agent,
         "calendar_get",
-        Some("calendar_event"),
-        &[id],
+        AuditTarget(Some("calendar_event"), &[id]),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -874,6 +896,20 @@ pub async fn calendar_get(
     .await;
 
     Ok(resp)
+}
+
+fn calendar_time_order(start: &str, end: &str) -> Result<std::cmp::Ordering, AgentError> {
+    fn instant<'a>(raw: &'a str, field: &str) -> Result<(i64, &'a str), AgentError> {
+        let seconds = parse_strict_utc_secs(raw)
+            .ok_or_else(|| AgentError::InvalidArgument(format!("invalid {field} timestamp")))?;
+        // Fractional digits compare lexically once equivalent trailing zeros are removed.
+        let fraction = raw
+            .split_once('.')
+            .and_then(|(_, tail)| tail.split(['Z', 'z', '+', '-']).next())
+            .unwrap_or("");
+        Ok((seconds, fraction.trim_end_matches('0')))
+    }
+    Ok(instant(start, "start")?.cmp(&instant(end, "end")?))
 }
 
 pub async fn calendar_freebusy(
@@ -899,11 +935,7 @@ pub async fn calendar_freebusy(
         .ok_or_else(|| AgentError::InvalidArgument("start is required".into()))?;
     let end = validate_rfc3339_arg(Some(req.end.as_str()), "end")?
         .ok_or_else(|| AgentError::InvalidArgument("end is required".into()))?;
-    let start_secs = parse_strict_utc_secs(&start)
-        .ok_or_else(|| AgentError::InvalidArgument("invalid start timestamp".into()))?;
-    let end_secs = parse_strict_utc_secs(&end)
-        .ok_or_else(|| AgentError::InvalidArgument("invalid end timestamp".into()))?;
-    if end_secs <= start_secs {
+    if !calendar_time_order(&start, &end)?.is_lt() {
         return Err(AgentError::InvalidArgument(
             "end must be strictly after start".into(),
         ));
@@ -933,12 +965,12 @@ pub async fn calendar_freebusy(
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!([]));
         if let Some(intervals) = known_intervals(&fb_json[0]) {
-            entries.push(AgentCalendarFreeBusyEntry {
-                target_type: "user".to_owned(),
-                target_id: mb_id.to_string(),
-                email: Some(admission.email().to_owned()),
+            entries.push(default_freebusy_entry(
+                mb_id,
+                admission.primary_mailbox().map(MailboxId::get),
+                admission.email(),
                 intervals,
-            });
+            ));
         } else {
             truncated = true;
         }
@@ -1086,7 +1118,7 @@ pub async fn calendar_freebusy(
         truncated,
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
+    while serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_RESPONSE_BYTES)
         && !resp.entries.is_empty()
     {
         resp.entries.pop();
@@ -1098,8 +1130,7 @@ pub async fn calendar_freebusy(
         tx,
         agent,
         "calendar_freebusy",
-        Some("calendar_freebusy"),
-        &target_ids,
+        AuditTarget(Some("calendar_freebusy"), &target_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -1112,6 +1143,20 @@ pub async fn calendar_freebusy(
     .await;
 
     Ok(resp)
+}
+
+fn default_freebusy_entry(
+    mailbox_id: i64,
+    primary_mailbox: Option<i64>,
+    actor_email: &str,
+    intervals: Vec<AgentCalendarBusyInterval>,
+) -> AgentCalendarFreeBusyEntry {
+    AgentCalendarFreeBusyEntry {
+        target_type: "user".to_owned(),
+        target_id: mailbox_id.to_string(),
+        email: (primary_mailbox == Some(mailbox_id)).then(|| actor_email.to_owned()),
+        intervals,
+    }
 }
 
 fn known_intervals(item: &Value) -> Option<Vec<AgentCalendarBusyInterval>> {
@@ -1133,12 +1178,31 @@ fn known_intervals(item: &Value) -> Option<Vec<AgentCalendarBusyInterval>> {
         .collect()
 }
 
+fn cancels_event(action: &str, status: Option<&str>) -> bool {
+    action.trim().eq_ignore_ascii_case("cancel")
+        || (action.trim().eq_ignore_ascii_case("update")
+            && status.is_some_and(|s| s.trim().eq_ignore_ascii_case("cancelled")))
+}
+
+fn calendar_update_summary(
+    event_id: i64,
+    attendees: Option<&[AgentCalendarAttendeeInput]>,
+) -> String {
+    match attendees {
+        Some(list) => {
+            let count = list.len();
+            format!("Update calendar event #{event_id} ({count} attendee(s))")
+        }
+        None => format!("Update calendar event #{event_id} (attendee list not supplied)"),
+    }
+}
+
 fn precheck_calendar_mutate_request(
     req: &AgentCalendarMutateRequest,
-    own_mailbox_id: i64,
+    own_mailbox_id: Option<i64>,
 ) -> Result<(), (AgentError, &'static str)> {
     if let Some(req_mb) = req.mailbox_id {
-        if req_mb != own_mailbox_id {
+        if Some(req_mb) != own_mailbox_id {
             return Err((
                 AgentError::Forbidden(
                     "mutating shared or delegated calendars requires calendar:act confirmation"
@@ -1170,7 +1234,7 @@ fn precheck_calendar_mutate_request(
         ));
     }
     if req.action.trim().eq_ignore_ascii_case("delete")
-        || req.action.trim().eq_ignore_ascii_case("cancel")
+        || cancels_event(&req.action, req.status.as_deref())
     {
         return Err((
             AgentError::Forbidden(
@@ -1221,6 +1285,59 @@ fn encode_attendee_inputs(items: &[AgentCalendarAttendeeInput]) -> Result<Value,
     Ok(Value::Array(out))
 }
 
+fn existing_event_act_reason(
+    raw: Option<&str>,
+    actor_email: &str,
+) -> Result<Option<&'static str>, AgentError> {
+    let raw = raw.ok_or_else(|| AgentError::NotFound("calendar event not found".into()))?;
+    let invalid = || AgentError::Unavailable("malformed calendar event".into());
+    let wrapper: Value =
+        setjoin_contracts::json::parse_json(raw.as_bytes()).map_err(|_| invalid())?;
+    let owner = wrapper["isOwner"].as_bool().ok_or_else(invalid)?;
+    let event = wrapper["event"].as_object().ok_or_else(invalid)?;
+    if !owner {
+        return Ok(Some("shared_calendar_forbidden"));
+    }
+    let actor = actor_email.trim();
+    let organizer = match event.get("organizer") {
+        None | Some(Value::Null) => actor,
+        Some(Value::Object(org)) => match org.get("email") {
+            None | Some(Value::Null) => actor,
+            Some(Value::String(s)) if s.trim().is_empty() => actor,
+            Some(Value::String(s)) => s.trim(),
+            _ => return Err(invalid()),
+        },
+        _ => return Err(invalid()),
+    };
+    if let Some(attendees) = event.get("attendees").filter(|v| !v.is_null()) {
+        for attendee in attendees.as_array().ok_or_else(invalid)? {
+            let email = attendee["email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            if !actor.eq_ignore_ascii_case(email) {
+                return Ok(Some("attendees_forbidden"));
+            }
+        }
+    }
+    if actor.is_empty() || !organizer.eq_ignore_ascii_case(actor) {
+        return Ok(Some("attendees_forbidden"));
+    }
+    Ok(None)
+}
+
+fn target_calendar_act_reason(
+    requested: i64,
+    owned_id: Option<&str>,
+) -> Result<Option<&'static str>, AgentError> {
+    match owned_id {
+        None => Ok(Some("shared_calendar_forbidden")),
+        Some(id) if id == requested.to_string() => Ok(None),
+        Some(_) => Err(AgentError::Unavailable("unexpected calendar id".into())),
+    }
+}
+
 pub async fn calendar_propose_mutate(
     tx: &TxFactory,
     admission: &GateAdmission,
@@ -1237,8 +1354,7 @@ pub async fn calendar_propose_mutate(
             tx,
             agent,
             "calendar_propose_mutate",
-            Some("calendar_event"),
-            &[],
+            AuditTarget(Some("calendar_event"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": "calendar:write_local", "transport": transport}),
             client_ip,
@@ -1259,8 +1375,7 @@ pub async fn calendar_propose_mutate(
                     tx,
                     agent,
                     "calendar_propose_mutate",
-                    Some("calendar_event"),
-                    &[],
+                    AuditTarget(Some("calendar_event"), &[]),
                     "denied",
                     &json!({"mailbox_id": requested_mb, "reason": "delegated_mailboxes_disabled", "transport": transport}),
                     client_ip,
@@ -1287,10 +1402,7 @@ pub async fn calendar_propose_mutate(
         }
     };
     let mb_id = target_mb_id.mailbox().get();
-    let own_primary_mb = admission
-        .primary_mailbox()
-        .map(MailboxId::get)
-        .unwrap_or(mb_id);
+    let own_primary_mb = admission.primary_mailbox().map(MailboxId::get);
 
     let action = req.action.trim().to_ascii_lowercase();
     if !matches!(action.as_str(), "create" | "update" | "delete" | "cancel") {
@@ -1299,106 +1411,59 @@ pub async fn calendar_propose_mutate(
         ));
     }
 
-    let event_id_opt = match action.as_str() {
-        "create" => {
-            if req
-                .event_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            {
-                return Err(AgentError::InvalidArgument(
-                    "eventId must not be provided when action is 'create'".into(),
-                ));
-            }
-            None
-        }
-        "update" | "delete" | "cancel" => {
-            let raw = req
-                .event_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AgentError::InvalidArgument(format!(
-                        "eventId is required when action is '{action}'"
-                    ))
-                })?;
-            Some(crate::parse_positive_id_str(raw, "eventId")?)
-        }
-        _ => unreachable!(),
-    };
-
-    let cal_id_opt = match non_empty_opt(req.calendar_id.as_deref()) {
-        Some(raw) => Some(crate::parse_positive_id_str(&raw, "calendarId")?),
-        None => None,
-    };
+    let event_id_opt = crate::parse_optional_positive_id(req.event_id.as_deref(), "eventId")?;
+    if action == "create" && event_id_opt.is_some() {
+        return Err(AgentError::InvalidArgument(
+            "eventId must not be provided when action is 'create'".into(),
+        ));
+    }
+    if action != "create" && event_id_opt.is_none() {
+        return Err(AgentError::InvalidArgument(format!(
+            "eventId is required when action is '{action}'"
+        )));
+    }
+    let cal_id_opt = crate::parse_optional_positive_id(req.calendar_id.as_deref(), "calendarId")?;
 
     let mut requires_act_reason = precheck_calendar_mutate_request(&req, own_primary_mb)
         .err()
         .map(|(_, r)| r);
 
-    // If an update targets an existing event with non-organizer attendees or a shared
-    // calendar and caller holds calendar:act, stage it for confirmation rather than
-    // failing the write_local reducer guard.
+    // Only the actor's own organizer entry is exempt from attendee confirmation.
     let uid = agent.user().get();
-    if requires_act_reason.is_none() && has_act {
+    if requires_act_reason.is_none() {
         if let Some(ev_id) = event_id_opt {
-            if let Ok(rows) = tx
-                .run_agent_read_contract(agent, &sql::CALENDAR_GET_EVENT, &[&uid, &mb_id, &ev_id])
+            let rows = tx
+                .run_calendar_read_contract(
+                    &target_mb_id,
+                    &sql::CALENDAR_GET_EVENT,
+                    &[&uid, &mb_id, &ev_id],
+                )
                 .await
-            {
-                if let Some(wrapper) = rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                {
-                    let is_owner = wrapper
-                        .get("isOwner")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    let org_email = wrapper
-                        .pointer("/event/organizerEmail")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let has_non_org_att = wrapper
-                        .pointer("/event/attendees")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| {
-                            arr.iter().any(|a| {
-                                let em = a.get("email").and_then(Value::as_str).unwrap_or("");
-                                !em.is_empty() && !em.eq_ignore_ascii_case(org_email)
-                            })
-                        });
-                    if !is_owner {
-                        requires_act_reason = Some("shared_calendar_forbidden");
-                    } else if has_non_org_att {
-                        requires_act_reason = Some("attendees_forbidden");
-                    }
-                }
-            }
+                .map_err(AgentError::from_failure)?;
+            let invalid = || AgentError::Unavailable("invalid event lookup".into());
+            let [row] = rows.as_slice() else {
+                return Err(invalid());
+            };
+            let raw: Option<String> = row.try_get(0).map_err(|_| invalid())?;
+            requires_act_reason = existing_event_act_reason(raw.as_deref(), admission.email())?;
         }
-        if requires_act_reason.is_none() {
+        if requires_act_reason.is_none() && has_act {
             if let Some(cid) = cal_id_opt {
-                if let Ok(rows) = tx
-                    .run_agent_read_contract(agent, &sql::CALENDAR_LIST_OWNED, &[&mb_id])
+                let rows = tx
+                    .run_calendar_read_contract(
+                        &target_mb_id,
+                        &sql::CALENDAR_LIST_OWNED,
+                        &[&mb_id, &cid],
+                    )
                     .await
-                {
-                    let owned = rows
-                        .first()
-                        .and_then(|r| r.try_get::<_, String>(0).ok())
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                        .and_then(|v| v.get("list").cloned())
-                        .and_then(|l| l.as_array().cloned())
-                        .is_some_and(|arr| {
-                            arr.iter().any(|c| {
-                                c.get("id").and_then(Value::as_str) == Some(&cid.to_string())
-                            })
-                        });
-                    if !owned {
-                        requires_act_reason = Some("shared_calendar_forbidden");
-                    }
-                }
+                    .map_err(AgentError::from_failure)?;
+                let invalid = || AgentError::Unavailable("invalid calendar lookup".into());
+                let owned_id: Option<String> = match rows.as_slice() {
+                    [] => None,
+                    [row] => Some(row.try_get(0).map_err(|_| invalid())?),
+                    _ => return Err(invalid()),
+                };
+                requires_act_reason = target_calendar_act_reason(cid, owned_id.as_deref())?;
             }
         }
     }
@@ -1415,8 +1480,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &target_ids,
+                AuditTarget(Some("calendar_event"), &target_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
                 client_ip,
@@ -1429,8 +1493,7 @@ pub async fn calendar_propose_mutate(
             tx,
             agent,
             "calendar_propose_mutate",
-            Some("calendar_event"),
-            &[],
+            AuditTarget(Some("calendar_event"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": "calendar:write_local", "transport": transport}),
             client_ip,
@@ -1449,11 +1512,7 @@ pub async fn calendar_propose_mutate(
         ));
     }
     if let (Some(s), Some(e)) = (start.as_deref(), end.as_deref()) {
-        let s_secs = parse_strict_utc_secs(s)
-            .ok_or_else(|| AgentError::InvalidArgument("invalid start timestamp".into()))?;
-        let e_secs = parse_strict_utc_secs(e)
-            .ok_or_else(|| AgentError::InvalidArgument("invalid end timestamp".into()))?;
-        if e_secs < s_secs {
+        if calendar_time_order(s, e)?.is_gt() {
             return Err(AgentError::InvalidArgument(
                 "end must not precede start".into(),
             ));
@@ -1521,14 +1580,13 @@ pub async fn calendar_propose_mutate(
                 "Create calendar event \"{}\" ({att_count} attendee(s))",
                 clean_title.unwrap_or_default()
             ),
-            "update" => format!(
-                "Update calendar event #{} ({att_count} attendee(s))",
-                event_id_opt.unwrap_or_default()
-            ),
-            "cancel" => format!(
+            _ if cancels_event(&action, req.status.as_deref()) => format!(
                 "Cancel calendar event #{}",
                 event_id_opt.unwrap_or_default()
             ),
+            "update" => {
+                calendar_update_summary(event_id_opt.unwrap_or_default(), req.attendees.as_deref())
+            }
             "delete" => format!(
                 "Delete calendar event #{}",
                 event_id_opt.unwrap_or_default()
@@ -1552,7 +1610,7 @@ pub async fn calendar_propose_mutate(
     }
 
     let payload_json = Value::Object(payload).to_string();
-    let actor_email = "";
+    let actor_email = admission.email();
     let env = mailbox_envelope(
         agent.user(),
         target_mb_id.mailbox(),
@@ -1601,8 +1659,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                std::slice::from_ref(&event_id),
+                AuditTarget(Some("calendar_event"), std::slice::from_ref(&event_id)),
                 "ok",
                 &json!({
                     "mailbox_id": mb_id,
@@ -1627,8 +1684,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "attendees_forbidden", "transport": transport}),
                 client_ip,
@@ -1644,8 +1700,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "shared_calendar_forbidden", "transport": transport}),
                 client_ip,
@@ -1660,8 +1715,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "delete_requires_act", "transport": transport}),
                 client_ip,
@@ -1676,8 +1730,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -1696,8 +1749,7 @@ pub async fn calendar_propose_mutate(
                 tx,
                 agent,
                 "calendar_propose_mutate",
-                Some("calendar_event"),
-                &req_ids,
+                AuditTarget(Some("calendar_event"), &req_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
                 client_ip,
@@ -1714,12 +1766,267 @@ mod tests {
     use setjoin_edge_contract::generated::AgentCalendarAttendeeInput;
 
     #[test]
+    fn cancelled_and_transparent_events_do_not_block_time() {
+        assert_eq!(freebusy_status("cancelled", None), "free");
+        assert_eq!(freebusy_status("CANCELLED", Some("busy")), "free");
+        assert_eq!(freebusy_status("tentative", Some("free")), "free");
+        assert_eq!(freebusy_status("tentative", None), "tentative");
+        assert_eq!(freebusy_status("confirmed", None), "busy");
+    }
+
+    #[test]
+    fn calendar_time_order_preserves_fractions_across_offsets() {
+        use std::cmp::Ordering;
+
+        let early = "2026-01-01T00:00:00.1Z";
+        let late = "2026-01-01T05:30:00.101+05:30";
+        assert_eq!(calendar_time_order(early, late), Ok(Ordering::Less));
+        assert_eq!(calendar_time_order(late, early), Ok(Ordering::Greater));
+        assert_eq!(
+            calendar_time_order(early, "2025-12-31T19:00:00.100-05:00"),
+            Ok(Ordering::Equal)
+        );
+        assert_eq!(
+            calendar_time_order("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000Z"),
+            Ok(Ordering::Equal)
+        );
+    }
+
+    #[test]
+    fn default_freebusy_only_labels_the_primary_mailbox_with_the_actor_email() {
+        let actor = "owner@example.test";
+        let primary = default_freebusy_entry(42, Some(42), actor, vec![]);
+        assert_eq!(primary.email.as_deref(), Some(actor));
+        for primary_id in [Some(42), None] {
+            let delegated = default_freebusy_entry(99, primary_id, actor, vec![]);
+            assert_eq!(delegated.target_id, "99");
+            assert_eq!(delegated.email, None);
+        }
+    }
+
+    #[test]
     fn only_known_availability_can_have_an_empty_interval_list() {
         assert!(known_intervals(&json!({"state":"unknown","intervals":null})).is_none());
         assert!(known_intervals(&json!({"state":"unknown","intervals":[]})).is_none());
         assert!(known_intervals(&json!({"state":"known","intervals":[]}))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn shared_event_search_uses_only_visible_details() {
+        let event = json!({"title": "Budget review", "description": "Forecast"});
+        for query in [None, Some("busy")] {
+            assert_eq!(
+                shared_event_title(&event, false, query),
+                Some(("Busy".into(), true))
+            );
+        }
+        for query in ["budget", "forecast"] {
+            assert_eq!(shared_event_title(&event, false, Some(query)), None);
+            assert_eq!(
+                shared_event_title(&event, true, Some(query)),
+                Some(("Budget review".into(), false))
+            );
+        }
+    }
+
+    #[test]
+    fn shared_calendar_filter_precedes_the_list_cap() {
+        let rows: Vec<_> = (1..=26).map(|id| json!({"id":id.to_string()})).collect();
+        assert_eq!(shared_calendar_rows(&rows, None).count(), 25);
+        assert_eq!(
+            shared_calendar_rows(&rows, Some(26)).collect::<Vec<_>>(),
+            vec![&rows[25]]
+        );
+        assert_eq!(shared_calendar_rows(&rows, Some(27)).count(), 0);
+    }
+
+    #[test]
+    fn calendar_metadata_overflow_marks_truncation_without_more_events() {
+        let mut resp = AgentCalendarListResponse {
+            calendars: (1..=MAX_LIST_ITEMS)
+                .map(|id| AgentCalendarSummary {
+                    id: id.to_string(),
+                    name: "Calendar".into(),
+                    description: None,
+                    timezone: "UTC".into(),
+                    is_default: false,
+                    is_shared: false,
+                    is_read_only: false,
+                })
+                .collect(),
+            events: Vec::new(),
+            has_more: false,
+            truncated: false,
+        };
+        cap_calendar_list(&mut resp).unwrap();
+        assert!(!resp.truncated);
+        let mut extra = resp.calendars[0].clone();
+        extra.id = "26".into();
+        resp.calendars.push(extra);
+        cap_calendar_list(&mut resp).unwrap();
+        assert_eq!(resp.calendars.len(), 25);
+        assert_eq!(resp.calendars[24].id, "25");
+        assert!(resp.truncated);
+        assert!(!resp.has_more);
+    }
+
+    #[test]
+    fn calendar_list_caps_serialized_metadata_even_without_events() {
+        let mut resp = AgentCalendarListResponse {
+            calendars: vec![AgentCalendarSummary {
+                id: "1".into(),
+                name: "Shared".into(),
+                description: None,
+                timezone: "UTC".into(),
+                is_default: false,
+                is_shared: true,
+                is_read_only: true,
+            }],
+            events: Vec::new(),
+            has_more: false,
+            truncated: false,
+        };
+        let remaining = MAX_RESPONSE_BYTES - serde_json::to_vec(&resp).unwrap().len();
+        resp.calendars[0].name.push_str(&"a".repeat(remaining));
+        cap_calendar_list(&mut resp).unwrap();
+        assert!(!resp.truncated);
+        assert_eq!(serde_json::to_vec(&resp).unwrap().len(), MAX_RESPONSE_BYTES);
+        resp.calendars[0].name.push('b');
+        cap_calendar_list(&mut resp).unwrap();
+        assert!(resp.truncated);
+        assert!(!resp.has_more);
+        assert!(resp.calendars.is_empty());
+        assert!(serde_json::to_vec(&resp).unwrap().len() <= MAX_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn confirmation_uses_the_requested_calendar_id_column() {
+        assert_eq!(target_calendar_act_reason(42, Some("42")), Ok(None));
+        assert_eq!(
+            target_calendar_act_reason(42, None),
+            Ok(Some("shared_calendar_forbidden"))
+        );
+        for invalid in ["41", "", r#"{"list":[{"id":"42"}]}"#] {
+            assert!(matches!(
+                target_calendar_act_reason(42, Some(invalid)),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn foreign_organizer_requires_confirmation_without_attendee_rows() {
+        let mut wrapper = json!({
+            "isOwner": true,
+            "event": {"organizer": {"email": "owner@example.test"}}
+        });
+        for attendees in [None, Some(Value::Null), Some(json!([]))] {
+            if let Some(value) = attendees {
+                wrapper["event"]["attendees"] = value;
+            }
+            let raw = wrapper.to_string();
+            assert_eq!(
+                existing_event_act_reason(Some(&raw), "other@example.test"),
+                Ok(Some("attendees_forbidden"))
+            );
+            assert_eq!(
+                existing_event_act_reason(Some(&raw), "Owner@example.test"),
+                Ok(None)
+            );
+        }
+    }
+
+    #[test]
+    fn organizer_fallback_requires_a_nonblank_actor() {
+        for event in [
+            json!({}),
+            json!({"organizer": null, "attendees": []}),
+            json!({"organizer": {"email": " "}}),
+        ] {
+            let raw = json!({"isOwner": true, "event": event}).to_string();
+            for actor in ["", "  "] {
+                assert_eq!(
+                    existing_event_act_reason(Some(&raw), actor),
+                    Ok(Some("attendees_forbidden"))
+                );
+            }
+            assert_eq!(
+                existing_event_act_reason(Some(&raw), "owner@example.test"),
+                Ok(None)
+            );
+        }
+    }
+
+    #[test]
+    fn confirmation_checks_existing_event_ownership_and_attendees() {
+        let mut wrapper = json!({
+            "isOwner": true,
+            "event": {
+                "organizer": {"name": "Owner", "email": "owner@example.test"},
+                "attendees": [{"email":"Owner@example.test"}]
+            }
+        });
+        assert_eq!(
+            existing_event_act_reason(Some(&wrapper.to_string()), "owner@example.test"),
+            Ok(None)
+        );
+        for actor in ["other@example.test", ""] {
+            assert_eq!(
+                existing_event_act_reason(Some(&wrapper.to_string()), actor),
+                Ok(Some("attendees_forbidden"))
+            );
+        }
+        for organizer in [json!("owner@example.test"), json!({"email": false})] {
+            wrapper["event"]["organizer"] = organizer;
+            assert!(matches!(
+                existing_event_act_reason(Some(&wrapper.to_string()), "owner@example.test"),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+        // Empty organizer falls back to caller email (matches agent_calendar_propose_mutate.sql).
+        wrapper["event"]["organizer"] = json!({"email": "  "});
+        assert_eq!(
+            existing_event_act_reason(Some(&wrapper.to_string()), "owner@example.test"),
+            Ok(None)
+        );
+        wrapper["event"]["attendees"][0]["email"] = json!("guest@example.test");
+        assert_eq!(
+            existing_event_act_reason(Some(&wrapper.to_string()), "owner@example.test"),
+            Ok(Some("attendees_forbidden"))
+        );
+        wrapper["isOwner"] = json!(false);
+        assert_eq!(
+            existing_event_act_reason(Some(&wrapper.to_string()), "owner@example.test"),
+            Ok(Some("shared_calendar_forbidden"))
+        );
+        assert!(matches!(
+            existing_event_act_reason(None, "owner@example.test"),
+            Err(AgentError::NotFound(_))
+        ));
+        for invalid in [
+            "invalid",
+            r#"{"event":{}}"#,
+            r#"{"isOwner":true,"event":{"attendees":[{}]}}"#,
+        ] {
+            assert!(matches!(
+                existing_event_act_reason(Some(invalid), "owner@example.test"),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn update_confirmation_distinguishes_omitted_and_empty_attendees() {
+        assert_eq!(
+            calendar_update_summary(7, None),
+            "Update calendar event #7 (attendee list not supplied)"
+        );
+        assert_eq!(
+            calendar_update_summary(7, Some(&[])),
+            "Update calendar event #7 (0 attendee(s))"
+        );
     }
 
     #[test]
@@ -1752,7 +2059,7 @@ mod tests {
             role: None,
         }]);
         assert_eq!(
-            precheck_calendar_mutate_request(&with_attendees, 42)
+            precheck_calendar_mutate_request(&with_attendees, Some(42))
                 .unwrap_err()
                 .1,
             "attendees_forbidden"
@@ -1760,20 +2067,34 @@ mod tests {
 
         let mut cross_mbox = base.clone();
         cross_mbox.mailbox_id = Some(99);
-        assert_eq!(
-            precheck_calendar_mutate_request(&cross_mbox, 42)
-                .unwrap_err()
-                .1,
-            "shared_calendar_forbidden"
-        );
+        for primary in [None, Some(42)] {
+            assert_eq!(
+                precheck_calendar_mutate_request(&cross_mbox, primary)
+                    .unwrap_err()
+                    .1,
+                "shared_calendar_forbidden"
+            );
+        }
+        assert!(precheck_calendar_mutate_request(&cross_mbox, Some(99)).is_ok());
 
-        let mut delete_req = base;
-        delete_req.action = "delete".into();
-        assert_eq!(
-            precheck_calendar_mutate_request(&delete_req, 42)
-                .unwrap_err()
-                .1,
-            "delete_requires_act"
-        );
+        let mut mutation = base;
+        mutation.event_id = Some("7".into());
+        mutation.action = "update".into();
+        mutation.status = Some("confirmed".into());
+        assert!(precheck_calendar_mutate_request(&mutation, Some(42)).is_ok());
+        for (action, status) in [
+            ("delete", None),
+            ("cancel", None),
+            ("update", Some(" CANCELLED ")),
+        ] {
+            mutation.action = action.into();
+            mutation.status = status.map(str::to_owned);
+            assert_eq!(
+                precheck_calendar_mutate_request(&mutation, Some(42))
+                    .unwrap_err()
+                    .1,
+                "delete_requires_act"
+            );
+        }
     }
 }

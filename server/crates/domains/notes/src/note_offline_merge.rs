@@ -5,9 +5,7 @@
 //! drafts until that commit is confirmed and recheck access and head there.
 #![forbid(unsafe_code)]
 
-use crate::canonical::{
-    validate_color, CATEGORY_LEN_MAX, CATEGORY_MAX, CONTENT_BYTES_MAX, TITLE_MAX,
-};
+use crate::canonical::NotesError;
 use crate::conflict_merge_plan::{OfflineEdit, PageFields, PageScope, Provenance};
 use crate::recovery::{PageId, PageKey};
 use std::collections::BTreeMap;
@@ -43,6 +41,7 @@ pub enum QueueError {
     NotPending,
     DraftTooLarge,
     InvalidColor,
+    InvalidDraft,
     QueueFull,
 }
 
@@ -59,22 +58,16 @@ pub struct PageDraft {
 impl PageDraft {
     /// Bound the owned copy without normalizing or re-encoding any field.
     pub fn from_fields(fields: PageFields<'_>) -> Result<Self, QueueError> {
-        if fields.content_json.len() > CONTENT_BYTES_MAX
-            || fields.title.len() > TITLE_MAX * 4
-            || fields.categories.len() > CATEGORY_MAX
-            || fields
-                .categories
-                .iter()
-                .any(|c| c.len() > CATEGORY_LEN_MAX * 4)
-        {
-            return Err(QueueError::DraftTooLarge);
-        }
-        let color = validate_color(fields.color).map_err(|_| QueueError::InvalidColor)?;
+        let page = fields.decode().map_err(|error| match error {
+            NotesError::DocumentTooLarge => QueueError::DraftTooLarge,
+            NotesError::InvalidColor => QueueError::InvalidColor,
+            _ => QueueError::InvalidDraft,
+        })?;
         Ok(Self {
-            title: fields.title.to_owned(),
+            title: page.title,
             content_json: fields.content_json.to_vec(),
-            categories: fields.categories.to_vec(),
-            color,
+            categories: page.categories,
+            color: page.color,
         })
     }
 }
@@ -244,6 +237,7 @@ impl OfflineQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canonical::CONTENT_BYTES_MAX;
 
     const SESSION: Session = Session {
         tenant_id: 2,
@@ -534,6 +528,28 @@ mod tests {
             assert_eq!(wrong.revision, 1);
         }
         assert_eq!(queue.pending_count(), 1);
+    }
+
+    #[test]
+    fn invalid_drafts_cannot_consume_a_sequence_or_enter_a_conflict_copy() {
+        let mut queue = OfflineQueue::new(SESSION).unwrap();
+        let mut draft = edit(PAGE, 6);
+        for body in [
+            br#"{"type":"doc","content":[],"mail_ref":"private"}"#.as_slice(),
+            br#"{"type":"doc","content":[],"content":[]}"#,
+        ] {
+            draft.fields.content_json = body;
+            assert_eq!(queue.enqueue(1, draft), Err(QueueError::InvalidDraft));
+            assert_eq!(queue.pending_count(), 0);
+        }
+        queue.enqueue(1, edit(PAGE, 6)).unwrap();
+        let mut server = head(PAGE, 7);
+        let outcome = queue.reconnect(1, allow(PAGE), &mut server).unwrap();
+        assert!(matches!(
+            outcome.action,
+            MergeAction::ConflictCopy { local } if local.content_json == LOCAL.content_json
+        ));
+        assert_eq!(server.revision, 7);
     }
 
     #[test]

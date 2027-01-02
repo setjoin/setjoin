@@ -1,13 +1,14 @@
-//! Unmounted SOAP 1.1 GetStreamingEvents adapter. The host assigns unique
+//! SOAP 1.1 GetStreamingEvents adapter. The host assigns unique
 //! subscription IDs, filters changes by authorized folder and event type,
 //! and revokes the handle on loss of access. No background sender or registry.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::stream::{self, FuturesUnordered};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::header::{self, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
@@ -63,8 +64,48 @@ pub struct Subscription {
 
 struct State {
     subscription: wire::StreamingSubscription,
+    // The wire cursor advances when poll drains a page. Retain that page
+    // until the runtime requests another frame after its live access check.
     watermark: u64,
+    pending: Option<Arc<Delivery>>,
     last_frame_secs: u64,
+}
+
+struct Delivery {
+    kind: wire::FrameKind,
+    xml: Bytes,
+    // A successful reconnect takes over before its first body poll.
+    retired: AtomicBool,
+}
+
+enum FrameOrigin {
+    Open(Arc<Subscription>, wire::ConnectionId),
+    Terminal,
+}
+
+/// Response extension for hosts that await live access after polling the
+/// boxed body. Each frame carries its own origin, including on replay.
+#[derive(Clone)]
+pub struct DeliveryCheck(Arc<Mutex<Option<FrameOrigin>>>);
+
+impl DeliveryCheck {
+    /// Consume the check for the last frame before handing it to the client.
+    /// On failure drop the body without polling it again (which would ACK).
+    pub async fn can_deliver(&self) -> bool {
+        let origin = self.0.lock().await.take();
+        match origin {
+            Some(FrameOrigin::Open(subscription, id)) => {
+                let state = subscription.state.lock().await;
+                state
+                    .subscription
+                    .can_deliver(&id, subscription.created.elapsed().as_secs())
+            }
+            // Closed and Missed detach during poll. The host still checks
+            // the live account and all leases before returning either one.
+            Some(FrameOrigin::Terminal) => true,
+            None => false,
+        }
+    }
 }
 
 impl Subscription {
@@ -105,6 +146,7 @@ impl Subscription {
             state: Mutex::new(State {
                 subscription,
                 watermark,
+                pending: None,
                 last_frame_secs: 0,
             }),
             changed: Notify::new(),
@@ -137,62 +179,79 @@ impl Subscription {
         Ok(())
     }
 
+    /// Publish a complete journal page while the host serializes its cursor.
+    /// Contention returns Ok(false) without changing the queue. The caller
+    /// must leave its cursor untouched and retry on the next refresh.
+    pub fn try_enqueue_batch(
+        &self,
+        principal: &MailboxPrincipal,
+        events: &[Event<wire::Change<'_>>],
+    ) -> Result<bool, wire::Error> {
+        if self.owner != Owner::checked(principal)? {
+            return Err(wire::Error::MailboxScope);
+        }
+        let Ok(mut state) = self.state.try_lock() else {
+            return Ok(false);
+        };
+        state.subscription.enqueue_batch(
+            self.owner.mailbox.get(),
+            self.created.elapsed().as_secs(),
+            events,
+        )?;
+        drop(state);
+        if !events.is_empty() {
+            self.changed.notify_waiters();
+        }
+        Ok(true)
+    }
+
     /// The host can terminate delivery even after the principal loses access.
     pub async fn revoke(&self) -> Result<(), wire::Error> {
-        self.state
-            .lock()
-            .await
-            .subscription
-            .revoke(self.owner.mailbox.get())?;
+        let mut state = self.state.lock().await;
+        state.subscription.revoke(self.owner.mailbox.get())?;
+        state.pending = None;
+        drop(state);
         self.changed.notify_waiters();
         Ok(())
     }
 
     async fn open(
-        self: Arc<Self>,
+        &self,
         owner: Owner,
         request: wire::GetStreamingEvents<'_>,
-    ) -> Result<Body, StatusCode> {
+    ) -> Result<(wire::Connection, Option<Weak<Delivery>>), StatusCode> {
         if self.owner != owner {
             return Err(StatusCode::NOT_FOUND);
         }
-        let connection = {
-            let mut state = self.state.lock().await;
-            let watermark = state.watermark;
-            let now = self.created.elapsed().as_secs();
-            let connection = state
-                .subscription
-                .open(owner.mailbox.get(), request, watermark, now)
-                .map_err(|err| match err {
-                    wire::Error::AlreadyConnected => StatusCode::CONFLICT,
-                    wire::Error::UnknownSubscription
-                    | wire::Error::MailboxScope
-                    | wire::Error::Expired
-                    | wire::Error::Revoked => StatusCode::NOT_FOUND,
-                    _ => StatusCode::SERVICE_UNAVAILABLE,
-                })?;
-            state.last_frame_secs = now;
-            connection
-        };
-        // Only poll on downstream demand. Dropping the body drops the wire
-        // connection, including while it is waiting for a heartbeat.
-        let frames = stream::unfold(Some((self, connection)), |live| async move {
-            let (subscription, connection) = live?;
-            let frame = subscription.next_frame(&connection).await?;
-            let terminal = matches!(
-                frame.kind,
-                wire::FrameKind::Closed | wire::FrameKind::Status(wire::StatusEvent::Missed)
-            );
-            let data = hyper::body::Frame::data(Bytes::from(frame.xml));
-            Some((
-                Ok::<_, BoxError>(data),
-                (!terminal).then_some((subscription, connection)),
-            ))
-        });
-        Ok(StreamBody::new(frames).boxed())
+        let mut state = self.state.lock().await;
+        let watermark = state.watermark;
+        let now = self.created.elapsed().as_secs();
+        let connection = state
+            .subscription
+            .open(owner.mailbox.get(), request, watermark, now)
+            .map_err(|err| match err {
+                wire::Error::AlreadyConnected => StatusCode::CONFLICT,
+                wire::Error::UnknownSubscription
+                | wire::Error::MailboxScope
+                | wire::Error::Expired
+                | wire::Error::Revoked => StatusCode::NOT_FOUND,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            })?;
+        state.last_frame_secs = now;
+        Ok((connection, state.pending.as_ref().map(Arc::downgrade)))
     }
 
-    async fn next_frame(&self, connection: &wire::Connection) -> Option<wire::Frame> {
+    async fn acknowledge(&self, delivery: &Arc<Delivery>) {
+        let mut state = self.state.lock().await;
+        // A late poll of an old body cannot acknowledge a reconnect's replay.
+        if state.pending.as_ref().is_some_and(|pending| {
+            Arc::ptr_eq(pending, delivery) && !delivery.retired.load(Ordering::Acquire)
+        }) {
+            state.pending = None;
+        }
+    }
+
+    async fn next_frame(&self, connection: &wire::Connection) -> Option<Arc<Delivery>> {
         loop {
             // Register before checking the queue so a concurrent enqueue or
             // revoke cannot be lost between the check and the wait.
@@ -200,6 +259,20 @@ impl Subscription {
             let wake = {
                 let mut state = self.state.lock().await;
                 let now = self.created.elapsed().as_secs();
+                // Only a live, exclusively opened connection may replay.
+                // Revocation clears pending under this same lock and the
+                // connection deadline is capped by the subscription expiry.
+                if state.subscription.can_deliver(&connection.id(), now) {
+                    if let Some(pending) = state.pending.as_deref() {
+                        let replay = Arc::new(Delivery {
+                            kind: pending.kind,
+                            xml: pending.xml.clone(),
+                            retired: false.into(),
+                        });
+                        state.pending = Some(Arc::clone(&replay));
+                        return Some(replay);
+                    }
+                }
                 let watermark = state.watermark;
                 // Headers have already been sent. End the stream without
                 // exposing diagnostics on revocation, expiration or failure.
@@ -210,7 +283,15 @@ impl Subscription {
                 {
                     state.watermark = frame.watermark;
                     state.last_frame_secs = now;
-                    return Some(frame);
+                    let delivery = Arc::new(Delivery {
+                        kind: frame.kind,
+                        xml: Bytes::from(frame.xml),
+                        retired: false.into(),
+                    });
+                    if frame.watermark != frame.previous_watermark {
+                        state.pending = Some(Arc::clone(&delivery));
+                    }
+                    return Some(delivery);
                 }
                 // Backpressure between body polls must not restart the timer.
                 let due = state
@@ -224,16 +305,81 @@ impl Subscription {
     }
 }
 
+async fn wait_for_frame(
+    subscription: Arc<Subscription>,
+    connection: wire::Connection,
+) -> Option<(Arc<Subscription>, wire::Connection, Arc<Delivery>)> {
+    let frame = subscription.next_frame(&connection).await?;
+    Some((subscription, connection, frame))
+}
+
+async fn stream_body(
+    subscriptions: Vec<(Arc<Subscription>, wire::GetStreamingEvents<'_>)>,
+    owner: Owner,
+) -> Result<(Body, DeliveryCheck), StatusCode> {
+    // No future is polled until every open succeeds. On failure or cancellation
+    // dropping the set releases every exclusive connection already acquired.
+    let waits = FuturesUnordered::new();
+    let mut previous_deliveries = Vec::new();
+    for (subscription, request) in subscriptions {
+        let (connection, pending) = subscription.open(owner, request).await?;
+        previous_deliveries.extend(pending);
+        waits.push(wait_for_frame(subscription, connection));
+    }
+    // Commit only after every open succeeds. Weak references hold neither
+    // queue locks nor revoked pages while a sibling open is pending.
+    for previous in previous_deliveries {
+        if let Some(delivery) = previous.upgrade() {
+            delivery.retired.store(true, Ordering::Release);
+        }
+    }
+    let previous: Option<(Arc<Subscription>, Arc<Delivery>)> = None;
+    let check = DeliveryCheck(Arc::default());
+    let frames = stream::unfold(
+        (waits, previous, check.clone()),
+        |(mut waits, previous, check)| async move {
+            if let Some((subscription, delivery)) = previous {
+                subscription.acknowledge(&delivery).await;
+            }
+            let (subscription, connection, delivery) =
+                futures_util::StreamExt::next(&mut waits).await??;
+            let origin = if matches!(
+                delivery.kind,
+                wire::FrameKind::Closed | wire::FrameKind::Status(wire::StatusEvent::Missed)
+            ) {
+                // ConnectionStatus Closed applies to the whole HTTP response.
+                waits.clear();
+                FrameOrigin::Terminal
+            } else {
+                let id = connection.id();
+                waits.push(wait_for_frame(Arc::clone(&subscription), connection));
+                FrameOrigin::Open(Arc::clone(&subscription), id)
+            };
+            *check.0.lock().await = Some(origin);
+            let data = hyper::body::Frame::data(delivery.xml.clone());
+            Some((
+                Ok::<_, BoxError>(data),
+                (waits, Some((subscription, delivery)), check),
+            ))
+        },
+    );
+    Ok((StreamBody::new(frames).boxed(), check))
+}
+
 impl EwsStreamingNotifyAdapter {
-    /// Resolve only within the verified principal's live subscriptions.
-    /// The adapter independently checks the returned handle and opaque ID.
+    /// Resolve all distinct IDs in one request, in document order. The host
+    /// must track and recheck every lease before delivery. The adapter checks
+    /// cardinality, ownership and each opaque ID before polling any handle.
     pub async fn handle(
         &self,
         request: Request<Body>,
         principal: Option<&MailboxPrincipal>,
         ctx: &RequestContext,
         request_id: &str,
-        lookup: impl AsyncFnOnce(&MailboxPrincipal, &str) -> Result<Arc<Subscription>, LookupError>,
+        lookup: impl AsyncFnOnce(
+            &MailboxPrincipal,
+            &[&str],
+        ) -> Result<Vec<Arc<Subscription>>, LookupError>,
     ) -> Response<Body> {
         let reject = |status| response::empty_response(status, ctx.identity.proto, request_id);
         if !self.enabled {
@@ -250,8 +396,8 @@ impl EwsStreamingNotifyAdapter {
         let Ok(owner) = Owner::checked(principal) else {
             return reject(StatusCode::FORBIDDEN);
         };
-        authenticated(request, owner, ctx, request_id, async move |id| {
-            lookup(principal, id).await
+        authenticated(request, owner, ctx, request_id, async move |ids| {
+            lookup(principal, ids).await
         })
         .await
     }
@@ -298,7 +444,7 @@ async fn authenticated(
     owner: Owner,
     ctx: &RequestContext,
     request_id: &str,
-    lookup: impl AsyncFnOnce(&str) -> Result<Arc<Subscription>, LookupError>,
+    lookup: impl AsyncFnOnce(&[&str]) -> Result<Vec<Arc<Subscription>>, LookupError>,
 ) -> Response<Body> {
     let reject = |status| response::empty_response(status, ctx.identity.proto, request_id);
     if request.headers().contains_key(header::CONTENT_ENCODING) {
@@ -330,19 +476,22 @@ async fn authenticated(
         Err(413) => return reject(StatusCode::PAYLOAD_TOO_LARGE),
         _ => return reject(StatusCode::BAD_REQUEST),
     };
-    let Ok(operation) = wire::decode_request(&body) else {
+    let Ok(operations) = wire::decode_subscriptions(&body) else {
         return reject(StatusCode::BAD_REQUEST);
     };
-    let subscription = match lookup(operation.subscription_id).await {
-        Ok(subscription) => subscription,
+    let ids: Vec<_> = operations.iter().map(|op| op.subscription_id).collect();
+    let handles = match lookup(&ids).await {
+        Ok(handles) if handles.len() == ids.len() && !handles.is_empty() => handles,
         Err(LookupError::NotFound) => return reject(StatusCode::NOT_FOUND),
-        Err(LookupError::Unavailable) => return reject(StatusCode::SERVICE_UNAVAILABLE),
+        Ok(_) | Err(LookupError::Unavailable) => return reject(StatusCode::SERVICE_UNAVAILABLE),
     };
-    let stream = match subscription.open(owner, operation).await {
+    let subscriptions = handles.into_iter().zip(operations).collect();
+    let (stream, check) = match stream_body(subscriptions, owner).await {
         Ok(stream) => stream,
         Err(status) => return reject(status),
     };
     let mut reply = response::empty_response(StatusCode::OK, ctx.identity.proto, request_id);
+    reply.extensions_mut().insert(check);
     reply.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/xml; charset=utf-8"),
@@ -376,7 +525,11 @@ mod tests {
     }
 
     fn subscription() -> Arc<Subscription> {
-        Arc::new(Subscription::from_owner(owner(), ID, 0, 120, 1).unwrap())
+        subscription_with_id(ID)
+    }
+
+    fn subscription_with_id(id: &str) -> Arc<Subscription> {
+        Arc::new(Subscription::from_owner(owner(), id, 0, 120, 1).unwrap())
     }
 
     fn change(watermark: u64) -> Event<wire::Change<'static>> {
@@ -551,7 +704,7 @@ mod tests {
                 "<s:Body>",
                 "<s:Header><t:ExchangeImpersonation/></s:Header><s:Body>",
             ),
-            SOAP.replace(ID, "a</t:SubscriptionId><t:SubscriptionId>b"),
+            SOAP.replace(ID, "a</t:SubscriptionId><t:SubscriptionId>a"),
             SOAP.replace(ID, "&unknown;"),
         ] {
             refused(post(invalid), StatusCode::BAD_REQUEST).await;
@@ -559,16 +712,396 @@ mod tests {
     }
 
     async fn connect(sub: &Arc<Subscription>, current: Owner) -> Response<Body> {
-        authenticated(post(SOAP), current, &context(), REQUEST_ID, async |id| {
-            assert_eq!(id, ID);
-            Ok(Arc::clone(sub))
+        authenticated(post(SOAP), current, &context(), REQUEST_ID, async |ids| {
+            assert_eq!(ids, [ID]);
+            Ok(vec![Arc::clone(sub)])
         })
+        .await
+    }
+
+    fn pair_request() -> Request<Body> {
+        post(SOAP.replace(
+            "</m:SubscriptionIds>",
+            "<t:SubscriptionId>other</t:SubscriptionId></m:SubscriptionIds>",
+        ))
+    }
+
+    async fn connect_pair(first: &Arc<Subscription>, second: &Arc<Subscription>) -> Response<Body> {
+        authenticated(
+            pair_request(),
+            owner(),
+            &context(),
+            REQUEST_ID,
+            async |ids| {
+                assert_eq!(ids, [ID, "other"]);
+                Ok(vec![Arc::clone(first), Arc::clone(second)])
+            },
+        )
         .await
     }
 
     async fn read_xml(body: &mut Body) -> String {
         let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
         String::from_utf8(data.to_vec()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_check_is_per_frame_and_rechecks_time_after_queue_contention() {
+        let sub = subscription();
+        let mut reply = connect(&sub, owner()).await;
+        let check = reply.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        let mut body = reply.into_body();
+        assert!(!check.can_deliver().await);
+        assert!(read_xml(&mut body).await.contains("<t:StatusEvent>"));
+        assert!(check.can_deliver().await);
+        assert!(!check.can_deliver().await);
+
+        tokio::time::advance(Duration::from_secs(59 - wire::HEARTBEAT_SECS)).await;
+        sub.enqueue_for(owner(), change(1)).await.unwrap();
+        let page = read_xml(&mut body).await;
+        assert!(page.contains("<t:Watermark>1</t:Watermark>"));
+        let busy = sub.state.lock().await;
+        let mut waiting = Box::pin(check.can_deliver());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(busy);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!waiting.await);
+        drop(body);
+
+        let mut retry = connect(&sub, owner()).await;
+        let check = retry.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        assert_eq!(read_xml(retry.body_mut()).await, page);
+        sub.revoke().await.unwrap();
+        assert!(!check.can_deliver().await);
+        assert_empty(connect(&sub, owner()).await, StatusCode::NOT_FOUND).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_live_check_replays_before_new_events_until_next_demand() {
+        let sub = subscription();
+        sub.enqueue_for(owner(), change(1)).await.unwrap();
+        let mut body = connect(&sub, owner()).await.into_body();
+        let first = read_xml(&mut body).await;
+        assert!(first.contains("<t:Watermark>1</t:Watermark>"));
+        // The runtime has taken the frame but is still checking access.
+        drop(body);
+        sub.enqueue_for(owner(), change(2)).await.unwrap();
+        let mut retry = connect(&sub, owner()).await.into_body();
+        assert_eq!(read_xml(&mut retry).await, first);
+        let second = read_xml(&mut retry).await;
+        assert!(second.contains("<t:PreviousWatermark>1</t:PreviousWatermark>"));
+        assert!(second.contains("<t:Watermark>2</t:Watermark>"));
+        assert!(read_xml(&mut retry).await.contains("<t:StatusEvent>"));
+        drop(retry);
+        let mut resumed = connect(&sub, owner()).await.into_body();
+        let heartbeat = read_xml(&mut resumed).await;
+        assert!(heartbeat.contains("<t:StatusEvent>"));
+        assert!(heartbeat.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_or_expired_subscription_cannot_replay_a_pending_frame() {
+        for revoke in [true, false] {
+            let sub = subscription();
+            sub.enqueue_for(owner(), change(1)).await.unwrap();
+            let mut body = connect(&sub, owner()).await.into_body();
+            assert!(read_xml(&mut body).await.contains("private-item"));
+            drop(body);
+            let mut retry = connect(&sub, owner()).await.into_body();
+            if revoke {
+                sub.revoke().await.unwrap();
+            } else {
+                tokio::time::advance(Duration::from_secs(120)).await;
+            }
+            assert!(retry.frame().await.is_none());
+            assert_empty(connect(&sub, owner()).await, StatusCode::NOT_FOUND).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multiplexes_ready_subscriptions_and_releases_both_on_drop() {
+        let first = subscription();
+        let second = subscription_with_id("other");
+        let reply = connect_pair(&first, &second).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut body = reply.into_body();
+        let (xml, result) =
+            tokio::join!(biased; read_xml(&mut body), second.enqueue_for(owner(), change(7)));
+        result.unwrap();
+        assert!(xml.contains("<t:SubscriptionId>other</t:SubscriptionId>"));
+        assert!(xml.contains("<t:Watermark>7</t:Watermark>"));
+        first.enqueue_for(owner(), change(1)).await.unwrap();
+        let xml = read_xml(&mut body).await;
+        assert!(xml.contains(&format!("<t:SubscriptionId>{ID}</t:SubscriptionId>")));
+        assert!(xml.contains("<t:Watermark>1</t:Watermark>"));
+        assert_eq!(first.created.elapsed(), Duration::ZERO);
+        drop(body);
+        let mut retry = connect_pair(&first, &second).await.into_body();
+        assert_eq!(read_xml(&mut retry).await, xml);
+        assert!(read_xml(&mut retry).await.contains("<t:StatusEvent>"));
+        assert!(read_xml(&mut retry).await.contains("<t:StatusEvent>"));
+        assert!(read_xml(&mut retry)
+            .await
+            .contains("<m:ConnectionStatus>Closed</m:ConnectionStatus>"));
+        assert!(retry.frame().await.is_none());
+        assert_eq!(first.created.elapsed().as_secs(), 60);
+    }
+
+    #[tokio::test]
+    async fn later_lookup_or_open_failure_leaves_first_subscription_untouched() {
+        let first = subscription();
+        first.enqueue_for(owner(), change(1)).await.unwrap();
+        let reply = authenticated(
+            pair_request(),
+            owner(),
+            &context(),
+            REQUEST_ID,
+            async |ids| {
+                assert_eq!(ids, [ID, "other"]);
+                Err(LookupError::Unavailable)
+            },
+        )
+        .await;
+        assert_empty(reply, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_empty(connect_pair(&first, &first).await, StatusCode::NOT_FOUND).await;
+        let second = subscription_with_id("other");
+        let request = wire::GetStreamingEvents {
+            subscription_id: "other",
+            connection_timeout_minutes: 1,
+        };
+        let held = second.open(owner(), request).await.unwrap();
+        assert_empty(connect_pair(&first, &second).await, StatusCode::CONFLICT).await;
+        drop(held);
+        let mut body = connect_pair(&first, &second).await.into_body();
+        assert!(read_xml(&mut body)
+            .await
+            .contains("<t:Watermark>1</t:Watermark>"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bad_batch_receipts_and_invalid_siblings_never_consume_a_page() {
+        let first = subscription();
+        let second = subscription_with_id("other");
+        first.enqueue_for(owner(), change(1)).await.unwrap();
+        second.enqueue_for(owner(), change(2)).await.unwrap();
+        for handles in [
+            vec![],
+            vec![first.clone()],
+            vec![first.clone(), second.clone(), subscription_with_id("extra")],
+        ] {
+            let reply = authenticated(
+                pair_request(),
+                owner(),
+                &context(),
+                REQUEST_ID,
+                async move |ids| {
+                    assert_eq!(ids, [ID, "other"]);
+                    Ok(handles)
+                },
+            )
+            .await;
+            assert_empty(reply, StatusCode::SERVICE_UNAVAILABLE).await;
+        }
+        assert_empty(connect_pair(&second, &first).await, StatusCode::NOT_FOUND).await;
+        for foreign in [
+            Owner {
+                actor: ActorId::new(8).unwrap(),
+                ..owner()
+            },
+            Owner {
+                mailbox: MailboxId::new(9).unwrap(),
+                ..owner()
+            },
+            Owner {
+                generation: Generation(5),
+                ..owner()
+            },
+        ] {
+            let wrong = Arc::new(Subscription::from_owner(foreign, "other", 0, 120, 1).unwrap());
+            assert_empty(connect_pair(&first, &wrong).await, StatusCode::NOT_FOUND).await;
+        }
+        let revoked = subscription_with_id("other");
+        revoked.revoke().await.unwrap();
+        assert_empty(connect_pair(&first, &revoked).await, StatusCode::NOT_FOUND).await;
+        let mut body = connect_pair(&first, &second).await.into_body();
+        let both = read_xml(&mut body).await + &read_xml(&mut body).await;
+        for watermark in [1, 2] {
+            assert!(both.contains(&format!("<t:Watermark>{watermark}</t:Watermark>")));
+        }
+        assert_eq!(first.created.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_while_opening_a_sibling_releases_the_first_connection() {
+        fn assert_send<T: Send>(_: &T) {}
+        let first = subscription();
+        let second = subscription_with_id("other");
+        first.enqueue_for(owner(), change(1)).await.unwrap();
+        let blocked = second.state.lock().await;
+        let mut opening = Box::pin(connect_pair(&first, &second));
+        assert_send(&opening);
+        assert!(futures_util::poll!(&mut opening).is_pending());
+        assert_empty(connect(&first, owner()).await, StatusCode::CONFLICT).await;
+        drop(opening);
+        drop(blocked);
+        let mut body = connect_pair(&first, &second).await.into_body();
+        assert!(read_xml(&mut body)
+            .await
+            .contains("<t:Watermark>1</t:Watermark>"));
+        assert_eq!(first.created.elapsed(), Duration::ZERO);
+    }
+
+    // DOX "EWS streaming delivery": only subscriptions in the same HTTP
+    // response close together. A live retry replays Missed before new mail.
+    #[tokio::test(start_paused = true)]
+    async fn missed_replay_and_resync_leave_another_mailbox_stream_running() {
+        let first = subscription();
+        let peer = Owner {
+            actor: ActorId::new(8).unwrap(),
+            mailbox: MailboxId::new(9).unwrap(),
+            ..owner()
+        };
+        let second = Arc::new(Subscription::from_owner(peer, "peer", 0, 120, 1).unwrap());
+        let mut other = authenticated(
+            post(SOAP.replace(ID, "peer")),
+            peer,
+            &context(),
+            REQUEST_ID,
+            async |ids| {
+                assert_eq!(ids, ["peer"]);
+                Ok(vec![Arc::clone(&second)])
+            },
+        )
+        .await;
+        assert_eq!(other.status(), StatusCode::OK);
+        let check = other.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        let mut old = connect(&first, owner()).await;
+        let original_check = old.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        for watermark in [1, 2] {
+            first.enqueue_for(owner(), change(watermark)).await.unwrap();
+        }
+        let missed = read_xml(old.body_mut()).await;
+        assert!(original_check.can_deliver().await);
+        assert!(missed.contains("ErrorMissedNotificationEvents"));
+        assert!(missed.contains("<t:Watermark>2</t:Watermark>"));
+        assert!(missed.contains("<m:ConnectionStatus>Closed</m:ConnectionStatus>"));
+
+        let mut item = change(2);
+        item.payload.item.id = "peer-item";
+        second.enqueue_for(peer, item).await.unwrap();
+        let page = read_xml(other.body_mut()).await;
+        assert!(check.can_deliver().await);
+        assert!(page.contains("<t:SubscriptionId>peer</t:SubscriptionId>"));
+        assert!(page.contains("<t:PreviousWatermark>0</t:PreviousWatermark>"));
+        assert!(page.contains(r#"<t:ItemId Id="peer-item"/>"#));
+
+        first.enqueue_for(owner(), change(3)).await.unwrap();
+        let mut retry = connect(&first, owner()).await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let replay_check = retry.extensions_mut().remove::<DeliveryCheck>().unwrap();
+        // The old EOF arrives after the new headers, before any replay demand.
+        assert!(old.body_mut().frame().await.is_none());
+        assert_eq!(read_xml(retry.body_mut()).await, missed);
+        assert!(replay_check.can_deliver().await);
+        assert!(retry.body_mut().frame().await.is_none());
+        let mut resumed = connect(&first, owner()).await.into_body();
+        let next = read_xml(&mut resumed).await;
+        assert!(next.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+        assert!(next.contains("<t:Watermark>3</t:Watermark>"));
+        assert!(next.contains(r#"<t:ItemId Id="private-item"/>"#));
+
+        let heartbeat = read_xml(other.body_mut()).await;
+        assert!(check.can_deliver().await);
+        assert!(heartbeat.contains("<t:SubscriptionId>peer</t:SubscriptionId>"));
+        assert!(heartbeat.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+        assert!(heartbeat.contains("<t:StatusEvent><t:Watermark>2</t:Watermark>"));
+        assert_eq!(second.created.elapsed().as_secs(), wire::HEARTBEAT_SECS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_body_cannot_acknowledge_a_page_after_reconnect() {
+        for old_poll_first in [true, false] {
+            let sub = subscription();
+            sub.enqueue_for(owner(), change(1)).await.unwrap();
+            let mut old = connect(&sub, owner()).await.into_body();
+            let page = read_xml(&mut old).await;
+            assert!(page.contains("<t:Watermark>1</t:Watermark>"));
+            // The one-minute connection ends halfway through the lease.
+            tokio::time::advance(Duration::from_secs(60)).await;
+            sub.enqueue_for(owner(), change(2)).await.unwrap();
+            let mut retry = connect(&sub, owner()).await;
+            assert_eq!(retry.status(), StatusCode::OK);
+            let check = retry.extensions_mut().remove::<DeliveryCheck>().unwrap();
+            if old_poll_first {
+                assert!(old.frame().await.is_none());
+            }
+            assert_eq!(read_xml(retry.body_mut()).await, page);
+            assert!(check.can_deliver().await);
+            if !old_poll_first {
+                assert!(old.frame().await.is_none());
+            }
+            // Drop before the replacement acknowledges the replay. Even a
+            // later old poll must leave the replay available a second time.
+            drop(retry);
+            let mut resumed = connect(&sub, owner()).await.into_body();
+            assert_eq!(read_xml(&mut resumed).await, page);
+            let next = read_xml(&mut resumed).await;
+            assert!(next.contains("<t:PreviousWatermark>1</t:PreviousWatermark>"));
+            assert!(next.contains("<t:Watermark>2</t:Watermark>"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_pair_open_preserves_the_original_missed_acknowledgement() {
+        for cancel in [false, true] {
+            let first = subscription();
+            first.enqueue_for(owner(), change(1)).await.unwrap();
+            first.enqueue_for(owner(), change(2)).await.unwrap();
+            let mut old = connect(&first, owner()).await.into_body();
+            let missed = read_xml(&mut old).await;
+            assert!(missed.contains("ErrorMissedNotificationEvents"));
+            if cancel {
+                let second = subscription_with_id("other");
+                let blocked = second.state.lock().await;
+                let mut opening = Box::pin(connect_pair(&first, &second));
+                assert!(futures_util::poll!(&mut opening).is_pending());
+                drop(opening);
+                drop(blocked);
+            } else {
+                let rejected = connect_pair(&first, &first).await;
+                assert_empty(rejected, StatusCode::NOT_FOUND).await;
+            }
+            assert!(old.frame().await.is_none());
+            first.enqueue_for(owner(), change(3)).await.unwrap();
+            let mut resumed = connect(&first, owner()).await.into_body();
+            let page = read_xml(&mut resumed).await;
+            assert!(page.contains("<t:PreviousWatermark>2</t:PreviousWatermark>"));
+            assert!(page.contains("<t:Watermark>3</t:Watermark>"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_frame_closes_all_connections_and_survives_a_stale_acknowledgement() {
+        let first = subscription();
+        let second = subscription_with_id("other");
+        second.enqueue_for(owner(), change(1)).await.unwrap();
+        second.enqueue_for(owner(), change(2)).await.unwrap();
+        let mut body = connect_pair(&first, &second).await.into_body();
+        let missed = read_xml(&mut body).await;
+        assert!(missed.contains("ErrorMissedNotificationEvents"));
+        let mut retry = connect_pair(&first, &second).await.into_body();
+        assert_eq!(read_xml(&mut retry).await, missed);
+        assert!(body.frame().await.is_none());
+        drop(retry);
+        let mut resumed = connect_pair(&first, &second).await.into_body();
+        assert_eq!(read_xml(&mut resumed).await, missed);
+        assert!(resumed.frame().await.is_none());
+        let mut next = connect_pair(&first, &second).await.into_body();
+        for _ in 0..2 {
+            let heartbeat = read_xml(&mut next).await;
+            assert!(heartbeat.contains("<t:StatusEvent>"));
+            assert!(heartbeat.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+        }
     }
 
     #[tokio::test]
@@ -595,7 +1128,7 @@ mod tests {
             assert_empty(connect(&sub, foreign).await, StatusCode::NOT_FOUND).await;
         }
         for (result, status) in [
-            (Ok(Arc::clone(&sub)), StatusCode::NOT_FOUND),
+            (Ok(vec![Arc::clone(&sub)]), StatusCode::NOT_FOUND),
             (Err(LookupError::NotFound), StatusCode::NOT_FOUND),
             (
                 Err(LookupError::Unavailable),
@@ -631,7 +1164,7 @@ mod tests {
             HeaderValue::from(wire::MAX_REQUEST_BYTES),
         );
         let reply = authenticated(request, owner(), &context(), REQUEST_ID, async |_| {
-            Ok(Arc::clone(&sub))
+            Ok(vec![Arc::clone(&sub)])
         })
         .await;
         assert_eq!(reply.status(), StatusCode::OK);

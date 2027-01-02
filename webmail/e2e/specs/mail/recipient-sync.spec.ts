@@ -190,7 +190,7 @@ async function exerciseReceipt(
   expect(args.sinceState).toBe(reset.state);
   expect(result.oldState).toBe(reset.state);
   expect(result.newState).toBe(read.state);
-  expect(result.updated).toContain(Number(mail.id));
+  expect(result.updated).toContain(mail.id);
   await socket.connected(2);
   await bothUnread('false');
   expect(await documents()).toEqual(initial);

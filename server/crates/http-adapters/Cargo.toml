@@ -15,7 +15,6 @@ futures-lite = "=2.6.1"
 futures-util = "=0.3.34"
 getrandom = "=0.2.17"
 hmac = "=0.12.1"
-html-escape = "=0.3.0"
 html5gum = "=0.9.0"
 http-body-util = "=0.1.5"
 httpdate = "=1.0.3"
@@ -43,7 +42,7 @@ setjoin-calendar = { path = "../domains/calendar" }
 setjoin-calendar-format = { path = "../calendar-format" }
 setjoin-chat = { path = "../domains/chat" }
 setjoin-compliance = { path = "../domains/compliance" }
-setjoin-config-secret = { path = "../config-secret" }
+setjoin-config-secret = { path = "../config-secret", features = ["artifact-signing"] }
 setjoin-contracts = { path = "../contracts" }
 setjoin-directory-sync = { path = "../domains/directory-sync" }
 setjoin-drive = { path = "../domains/drive" }
@@ -77,6 +76,7 @@ url = "=2.5.9"
 zeroize = "=1.9.1"
 
 [dev-dependencies]
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["non-fips", "alloc"] }
 http-body-util = { version = "=0.1.5", features = ["channel"] }
 setjoin-conformance = { path = "../../tests/conformance" }
 tokio = { version = "=1.54.1", features = ["test-util"] }

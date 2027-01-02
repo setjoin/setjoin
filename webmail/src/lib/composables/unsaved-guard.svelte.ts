@@ -50,13 +50,19 @@ export function useUnsavedGuard(
 	let open = $state(false);
 	let pendingTarget = $state<string | null>(null);
 	let pendingExternal = $state(false);
-	let bypassNext = false;
+	let bypassTarget: string | null = null;
 
 	const beforeNav = getNavExport<BeforeNavigateFn>('beforeNavigate');
 	if (browser && beforeNav) {
 		beforeNav((nav) => {
-			if (bypassNext) {
-				bypassNext = false;
+			const url = nav.to?.url;
+			const external = !!url && typeof window !== 'undefined' && url.origin !== window.location.origin;
+			// A path starting with // would be interpreted as a new host by goto.
+			const target = url && !external && !url.pathname.startsWith('//')
+				? `${url.pathname}${url.search}${url.hash}`
+				: url?.href ?? null;
+			if (bypassTarget && nav.type === 'goto' && !external && target === bypassTarget) {
+				bypassTarget = null;
 				return;
 			}
 			if (!isDirty()) return;
@@ -66,17 +72,8 @@ export function useUnsavedGuard(
 			// Browser unload / external navigation triggers native leave prompt via cancel().
 			if (nav.type === 'leave') return;
 
-			if (nav.to?.url) {
-				const isSameOrigin =
-					typeof window === 'undefined' || nav.to.url.origin === window.location.origin;
-				pendingExternal = !isSameOrigin;
-				pendingTarget = isSameOrigin
-					? `${nav.to.url.pathname}${nav.to.url.search}${nav.to.url.hash}`
-					: nav.to.url.href;
-			} else {
-				pendingExternal = false;
-				pendingTarget = null;
-			}
+			pendingExternal = external;
+			pendingTarget = target;
 			open = true;
 		});
 	}
@@ -115,11 +112,11 @@ export function useUnsavedGuard(
 		}
 		const gotoFn = getNavExport<GotoFn>('goto');
 		if (gotoFn) {
-			bypassNext = true;
+			bypassTarget = target;
 			try {
 				await gotoFn(target);
 			} finally {
-				bypassNext = false;
+				if (bypassTarget === target) bypassTarget = null;
 			}
 		}
 	}

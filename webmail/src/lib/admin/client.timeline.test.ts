@@ -125,6 +125,18 @@ describe('message trace filters', () => {
 		expect(Object.fromEntries(csv.searchParams)).toEqual(times);
 	});
 
+	it('omits pagination when the committed search object is reused for export', async () => {
+		const fetch = vi.fn().mockImplementation(async () => Response.json({ records: [], total: 0 }));
+		vi.stubGlobal('fetch', fetch);
+		const params = Object.freeze({ subject: 'report', limit: 20, offset: 40 });
+		await adminTraceExport(params);
+		await adminTraceSearch(params);
+		expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+			'/api/admin/trace/export?subject=report',
+			'/api/admin/trace?subject=report&limit=20&offset=40'
+		]);
+	});
+
 	it('keeps an explicit offset and omits an empty bound', async () => {
 		const fetch = vi.fn().mockResolvedValue(new Response('{"records":[],"total":0}'));
 		vi.stubGlobal('fetch', fetch);

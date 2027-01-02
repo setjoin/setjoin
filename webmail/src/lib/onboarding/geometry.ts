@@ -125,14 +125,19 @@ export function positionCoachmark(
 
 	let best = ordered[0] ?? 'bottom';
 	let bestScore = Number.NEGATIVE_INFINITY;
+	let bestGap = Number.NEGATIVE_INFINITY;
 	for (const placement of ordered) {
 		const pos = candidate(placement, target, card, gap);
 		const depth = availableDepth(placement, target, viewport, margin);
+		// Preserve as much of the gap as possible before ranking by usable space.
+		const vertical = placement === 'top' || placement === 'bottom';
+		const remainingGap = Math.min(gap, depth - (vertical ? card.height : card.width));
 		const overflow = overflowArea(pos.top, pos.left, card, viewport, margin);
 		const score = depth * 1000 - overflow;
-		if (score > bestScore) {
+		if (remainingGap > bestGap || (remainingGap === bestGap && score > bestScore)) {
 			best = placement;
 			bestScore = score;
+			bestGap = remainingGap;
 		}
 	}
 

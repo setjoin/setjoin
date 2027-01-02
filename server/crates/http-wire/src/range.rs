@@ -1,17 +1,8 @@
 //! Go `net/http` byte-range and conditional precondition helpers.
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::{Request, Response, StatusCode};
-
-fn empty_body<E>() -> BoxBody<Bytes, E>
-where
-    E: Send + Sync + 'static,
-{
-    Full::new(Bytes::new())
-        .map_err(|never| match never {})
-        .boxed()
-}
+use http_body_util::combinators::BoxBody;
+use hyper::{Method, Request, Response, StatusCode};
 
 /// Same signed-64-bit grammar as Go `net/http`; the error distinguishes a valid
 /// but disjoint set (`Content-Range: bytes */size`, `Err(true)`) from a malformed
@@ -27,6 +18,9 @@ pub fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, bool> {
         let (start, end) = raw.split_once('-').ok_or(false)?;
         let start = start.trim();
         let end = end.trim();
+        if end.starts_with('-') {
+            return Err(false);
+        }
         let integer = |v: &str| {
             v.parse::<i64>()
                 .ok()
@@ -40,19 +34,19 @@ pub fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, bool> {
             continue;
         }
         let start = integer(start)?;
+        let end = if end.is_empty() {
+            u64::MAX
+        } else {
+            integer(end)?
+        };
+        if end < start {
+            return Err(false);
+        }
         if start >= size {
             no_overlap = true;
             continue;
         }
-        let end = if end.is_empty() {
-            size - 1
-        } else {
-            let end = integer(end)?;
-            if end < start {
-                return Err(false);
-            }
-            end.min(size - 1)
-        };
+        let end = end.min(size - 1);
         ranges.push((start, end - start + 1));
     }
     if no_overlap && ranges.is_empty() {
@@ -71,11 +65,23 @@ pub fn preconditions<E>(
 where
     E: Send + Sync + 'static,
 {
+    let retrieval = matches!(*req.method(), Method::GET | Method::HEAD);
     let get = |name: &str| {
-        req.headers()
-            .get(name)
+        let mut values = req.headers().get_all(name).iter();
+        values
+            .next()
+            .filter(|_| values.next().is_none())
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
             .unwrap_or_default()
+    };
+    let get_tags = |name: &str| {
+        let mut values = req.headers().get_all(name).iter();
+        let mut tags = String::from_utf8_lossy(values.next()?.as_bytes()).into_owned();
+        for value in values {
+            tags.push_str(", ");
+            tags.push_str(&String::from_utf8_lossy(value.as_bytes()));
+        }
+        Some(tags)
     };
     let etag = response
         .headers()
@@ -88,53 +94,60 @@ where
         .get("last-modified")
         .and_then(|v| v.to_str().ok())
         .and_then(http_timestamp);
-    let im = get("if-match");
-    let failed = if !im.is_empty() {
+    let failed = if let Some(im) = get_tags("if-match") {
         !etag_matches(&im, &etag, false)
     } else {
         modified
             .zip(http_timestamp(&get("if-unmodified-since")))
             .is_some_and(|(modified, since)| modified > since)
     };
-    if failed {
+    let not_modified = if failed {
+        false
+    } else if let Some(inm) = get_tags("if-none-match") {
+        etag_matches(&inm, &etag, true)
+    } else {
+        retrieval
+            && modified
+                .zip(http_timestamp(&get("if-modified-since")))
+                .is_some_and(|(modified, since)| modified <= since)
+    };
+    if failed || (not_modified && !retrieval) {
         *response.status_mut() = StatusCode::PRECONDITION_FAILED;
-        response.headers_mut().remove("content-length");
         response.headers_mut().insert(
             "cache-control",
             hyper::header::HeaderValue::from_static("no-store"),
         );
-        *response.body_mut() = empty_body();
+        crate::problem::set_body(response, String::new());
         return None;
     }
-    let inm = get("if-none-match");
-    let not_modified = if !inm.is_empty() {
-        etag_matches(&inm, &etag, true)
-    } else {
-        modified
-            .zip(http_timestamp(&get("if-modified-since")))
-            .is_some_and(|(modified, since)| modified <= since)
-    };
     if not_modified {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        for name in ["content-type", "content-length", "content-encoding"] {
+        for name in ["content-type", "content-encoding"] {
             response.headers_mut().remove(name);
         }
         if !etag.is_empty() {
             response.headers_mut().remove("last-modified");
         }
-        *response.body_mut() = empty_body();
+        crate::problem::set_body(response, String::new());
         return None;
     }
+    if !retrieval {
+        return Some(String::new());
+    }
     let range = get("range");
-    let ir = get("if-range");
-    let range_matches = if let Some((tag, _)) = scan_etag(&ir) {
-        !tag.starts_with("W/") && tag == etag
+    let mut validators = req.headers().get_all("if-range").iter();
+    let Some(value) = validators.next() else {
+        return Some(range);
+    };
+    let ir = value.to_str().unwrap_or("").trim_matches([' ', '\t']);
+    let range_matches = if let Some((tag, rest)) = scan_etag(ir) {
+        rest.is_empty() && !tag.starts_with("W/") && tag == etag
     } else {
         modified
-            .zip(http_timestamp(&ir))
+            .zip(http_timestamp(ir))
             .is_some_and(|(modified, since)| modified == since)
     };
-    if !range.is_empty() && !ir.is_empty() && !range_matches {
+    if validators.next().is_some() || !range_matches {
         return Some(String::new());
     }
     Some(range)
@@ -156,26 +169,27 @@ fn scan_etag(raw: &str) -> Option<(&str, &str)> {
     Some((&raw[..end], &raw[end..]))
 }
 fn etag_matches(mut raw: &str, expected: &str, weak: bool) -> bool {
+    if raw.trim_matches([' ', '\t']) == "*" {
+        return true;
+    }
+    let mut matched = false;
     loop {
-        raw = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-        if let Some(rest) = raw.strip_prefix(',') {
-            raw = rest;
-            continue;
-        }
-        if raw.starts_with('*') {
-            return true;
+        raw = raw.trim_start_matches([' ', '\t', ',']);
+        if raw.is_empty() {
+            return matched;
         }
         let Some((tag, rest)) = scan_etag(raw) else {
             return false;
         };
-        if if weak {
+        matched |= if weak {
             tag.strip_prefix("W/").unwrap_or(tag) == expected.strip_prefix("W/").unwrap_or(expected)
         } else {
             !tag.starts_with("W/") && tag == expected
-        } {
-            return true;
+        };
+        raw = rest.trim_start_matches([' ', '\t']);
+        if !raw.is_empty() && !raw.starts_with(',') {
+            return false;
         }
-        raw = rest;
     }
 }
 

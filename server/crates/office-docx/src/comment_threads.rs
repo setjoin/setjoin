@@ -1,14 +1,15 @@
 //! Bounded thread plans for the canonical [review](crate::review) fragments.
 //!
 //! Every comment has a final-paragraph `w14:paraId` and one matching
-//! `w15:commentEx`. Only roots own a range. Every member, including each
+//! `w15:commentEx`. Earlier paragraph IDs also remain reserved for replies.
+//! Only roots own a range. Every member, including each
 //! nested reply, has one reference at the root's end. Collapsed ranges are
 //! valid. Omitted `w15:done` means open. All members must agree on state.
 //! This module never opens a package or modifies the input fragments.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::package::{parse_xml, WML_NS};
 pub use crate::review::{CommentAnchor, OoxmlFragments};
@@ -95,6 +96,7 @@ pub struct ReplyPlan {
 pub struct CommentThreads {
     document: ReviewDocument,
     links: BTreeMap<CommentId, ThreadLink>,
+    used_para_ids: BTreeSet<u32>,
 }
 
 impl CommentThreads {
@@ -123,14 +125,21 @@ impl CommentThreads {
                 id,
                 ThreadLink {
                     id,
-                    para_id: *para_ids.get(&id).ok_or(Error::MissingFinalParaId)?,
+                    para_id: *para_ids
+                        .final_by_comment
+                        .get(&id)
+                        .ok_or(Error::MissingFinalParaId)?,
                     parent_id: comment.parent_id(),
                     root_id: root.id(),
                     depth,
                 },
             );
         }
-        Ok(Self { document, links })
+        Ok(Self {
+            document,
+            links,
+            used_para_ids: para_ids.all,
+        })
     }
 
     /// Stable comment-ID order, independent of XML and parent order.
@@ -173,7 +182,7 @@ impl CommentThreads {
         if !(1..=0x7fff_ffff).contains(&para_id) {
             return Err(ReviewError::InvalidCommentParaId(format!("{para_id:08X}")).into());
         }
-        if self.links().any(|link| link.para_id == para_id) {
+        if self.used_para_ids.contains(&para_id) {
             return Err(ReviewError::DuplicateCommentParaId(format!("{para_id:08X}")).into());
         }
         Ok(ReplyPlan {
@@ -234,9 +243,15 @@ fn reply_depth(parent: usize) -> Result<usize, Error> {
         .ok_or(Error::DepthLimit)
 }
 
+#[derive(Default)]
+struct ParagraphIds {
+    final_by_comment: BTreeMap<CommentId, u32>,
+    all: BTreeSet<u32>,
+}
+
 // Bound the inventories before review expands text into annotated characters.
 // Keep the original paragraph IDs because review's full export renumbers them.
-fn preflight(parts: &OoxmlFragments) -> Result<BTreeMap<CommentId, u32>, Error> {
+fn preflight(parts: &OoxmlFragments) -> Result<ParagraphIds, Error> {
     if parts.document_xml.len() > MAX_FRAGMENT_BYTES
         || parts.comments_xml.len() > MAX_FRAGMENT_BYTES
         || parts.comments_extended_xml.len() > MAX_EXTENDED_BYTES
@@ -255,36 +270,43 @@ fn preflight(parts: &OoxmlFragments) -> Result<BTreeMap<CommentId, u32>, Error> 
     if count > MAX_COMMENTS {
         return Err(Error::CommentLimit);
     }
-    if count != ids.len() {
+    if count != ids.final_by_comment.len() {
         return Err(Error::IncompleteExtension);
     }
     check_body_limits(&parts.document_xml)?;
     Ok(ids)
 }
 
-fn paragraph_ids(xml: &str) -> Result<BTreeMap<CommentId, u32>, Error> {
+fn paragraph_ids(xml: &str) -> Result<ParagraphIds, Error> {
     let comments = parse_xml("comments", xml).map_err(|_| Error::InvalidXml("comments"))?;
-    let mut ids = BTreeMap::new();
+    let mut ids = ParagraphIds::default();
     for comment in comments
         .root_element()
         .children()
         .filter(|n| n.has_tag_name((WML_NS, "comment")))
     {
-        if ids.len() >= MAX_COMMENTS {
+        if ids.final_by_comment.len() >= MAX_COMMENTS {
             return Err(Error::CommentLimit);
         }
         let id = comment
             .attribute((WML_NS, "id"))
             .and_then(|value| value.parse::<CommentId>().ok())
             .ok_or(Error::InvalidXml("comments"))?;
-        let para_id = comment
-            .children()
-            .rfind(|n| n.is_element())
-            .and_then(|p| p.attribute((W14, "paraId")))
-            .ok_or(Error::MissingFinalParaId)?;
-        let para_id =
-            u32::from_str_radix(para_id, 16).map_err(|_| Error::InvalidXml("comments"))?;
-        if ids.insert(id, para_id).is_some() {
+        // Only the last paragraph can identify a thread. An unnumbered
+        // last paragraph must clear any earlier ID.
+        let mut final_id = None;
+        for p in comment.children().filter(|n| n.has_tag_name((WML_NS, "p"))) {
+            final_id = p
+                .attribute((W14, "paraId"))
+                .map(|value| u32::from_str_radix(value, 16))
+                .transpose()
+                .map_err(|_| Error::InvalidXml("comments"))?;
+            if let Some(para_id) = final_id {
+                ids.all.insert(para_id);
+            }
+        }
+        let para_id = final_id.ok_or(Error::MissingFinalParaId)?;
+        if ids.final_by_comment.insert(id, para_id).is_some() {
             return Err(ReviewError::DuplicateCommentId(id).into());
         }
     }
@@ -401,6 +423,48 @@ mod tests {
         let reopened = CommentThreads::from_ooxml_fragments(&parts)?;
         assert!(!reopened.is_resolved(0)? && !reopened.is_resolved(1)?);
         assert_eq!(reopened.anchor(1)?, plan.anchor);
+        Ok(())
+    }
+
+    #[test]
+    fn replies_respect_nonfinal_paragraph_ids_after_extension_round_trip() -> Result<(), Error> {
+        let mut parts = fixture(2, false);
+        let last = r#"<w:p w14:paraId="0000000a">"#;
+        parts.comments_xml = parts.comments_xml.replace(
+            last,
+            &format!(
+                r#"<w:p w14:paraId="000000af"><w:pPr><w:pStyle w:val="CommentText"/></w:pPr>
+                <w:r><w:rPr><w:b/></w:rPr><w:t>First</w:t></w:r></w:p>
+                <w:p>{TEXT}</w:p><w:p w14:paraId="000000BC">{TEXT}</w:p>{last}"#
+            ),
+        );
+        let mut threads = CommentThreads::from_ooxml_fragments(&parts)?;
+        threads.resolve_thread(1)?;
+        let original = threads.clone();
+        parts.comments_extended_xml = threads.comments_extended_xml()?;
+        assert_eq!(
+            parts
+                .comments_extended_xml
+                .matches("<w15:commentEx ")
+                .count(),
+            2
+        );
+        let loaded = CommentThreads::from_ooxml_fragments(&parts)?;
+        for snapshot in [&threads, &loaded] {
+            for occupied in [0xAF, 0xBC, 10, 11] {
+                assert_eq!(
+                    snapshot.plan_reply(1, 2, occupied),
+                    Err(Error::Review(ReviewError::DuplicateCommentParaId(format!(
+                        "{occupied:08X}"
+                    ))))
+                );
+            }
+            let plan = snapshot.plan_reply(0, 2, 12)?;
+            assert_eq!(plan.para_id_parent, 10);
+            assert!(plan.done);
+        }
+        assert_eq!(loaded, original);
+        assert_eq!(threads, original);
         Ok(())
     }
 

@@ -497,6 +497,10 @@ impl Policy {
         if count > MAX_GRANTS {
             return Err(Denial::Unavailable);
         }
+        let mut bindings = HashSet::new();
+        bindings
+            .try_reserve(count)
+            .map_err(|_| Denial::AllocationFailed)?;
         let mut active = HashSet::new();
         active
             .try_reserve(count.min(self.max_delegates))
@@ -504,8 +508,11 @@ impl Policy {
         let mut expiry = None;
         for row in rows.iter().copied().chain(proposed) {
             row.validate(self.binding)?;
-            if row.binding == self.binding && expiry.replace(row.expires_at).is_some() {
+            if !bindings.insert((row.binding.delegate_id, row.binding.generation.0)) {
                 return Err(Denial::DuplicateDelegate);
+            }
+            if row.binding == self.binding {
+                expiry = Some(row.expires_at);
             }
             if row.expires_at <= now {
                 continue;
@@ -1140,6 +1147,33 @@ mod tests {
         assert_eq!(
             g.send_with(&live(&over), submission(), 2, allow),
             Err(Unavailable)
+        );
+    }
+
+    #[test]
+    fn conflicting_expiries_for_another_binding_reject_grant_and_handoff() {
+        let mut other = row();
+        other.binding.delegate_id = actor(2);
+        other.directory.delegate.actor_id = actor(2);
+        let mut expired = Grant {
+            expires_at: 1,
+            ..other
+        };
+        let mut g = granted();
+        for [a, b] in [[other, expired], [expired, other]] {
+            assert_eq!(
+                guard().grant_with(&live(&[a, b]), row(), 1, allow),
+                Err(DuplicateDelegate)
+            );
+            assert_eq!(
+                g.send_with(&live(&[row(), a, b]), submission(), 1, allow),
+                Err(DuplicateDelegate)
+            );
+        }
+        expired.binding.generation = Generation(9);
+        assert_eq!(
+            g.send_with(&live(&[row(), other, expired]), submission(), 1, allow),
+            Ok(())
         );
     }
 

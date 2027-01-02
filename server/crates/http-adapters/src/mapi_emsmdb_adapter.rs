@@ -5,7 +5,7 @@
 //!
 //! EX13-07 Stage B uses Reply::StoreConnect for a verified transport. Logon
 //! and property reads use the original dispatch callback. A plain Execute
-//! can chain store reads after Logon. Writes stay isolated. OpenFolder,
+//! can chain store reads and Release after Logon. Writes stay isolated. OpenFolder,
 //! GetContentsTable, OpenMessage and CreateMessage publish handles only
 //! after encoding succeeds. Release and
 //! confirmed SubmitMessage retire them. The host keeps the transport locked
@@ -13,7 +13,10 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    mapi_rop_table_adapter::{self as tables, Contents, ContentsBinding},
+    mapi_rop_table_adapter::{
+        self as tables, Contents, ContentsBinding, TableCommand, INBOX_SCHEMA, QUERY_ROWS,
+        SET_COLUMNS,
+    },
     mapi_submit_message_adapter::{Confirmed, SubmissionScope, SubmitTarget},
     Body,
 };
@@ -25,9 +28,9 @@ use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use setjoin_http_wire::{
     input::read_body, mapi_emsmdb_rop_table as table, mapi_freebusy as fb, mapi_http as mapi,
-    mapi_notification as notify, mapi_nspi as nspi, mapi_rop, mapi_rop_codec as rop,
-    mapi_session_engine::SessionScope, mapi_submit_message::ROP_SUBMIT_MESSAGE,
-    oab_binpatch as oab,
+    mapi_notification as notify, mapi_nspi as nspi, mapi_rop, mapi_rop_bounds::RetainedHandle,
+    mapi_rop_codec as rop, mapi_session_engine::SessionScope,
+    mapi_submit_message::ROP_SUBMIT_MESSAGE, oab_binpatch as oab,
 };
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -76,7 +79,7 @@ impl<'a> Owner<'a> {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     New,
     Connected,
@@ -125,6 +128,43 @@ impl<'a> Session<'a> {
             store: None,
         }
     }
+
+    /// The gateway must validate the final encoded Execute before exposing
+    /// objects or expiring leases. NSPI is never part of an Execute.
+    pub(crate) fn stage_execute(&self) -> Self {
+        Self {
+            phase: self.phase,
+            objects: self.objects.clone(),
+            last_handle: self.last_handle,
+            store: self.store.clone(),
+            grant: self.grant.clone(),
+            authority: self.authority.clone(),
+            ..Self::from_owner(self.owner)
+        }
+    }
+
+    pub(crate) fn publish_execute(&mut self, staged: Self) {
+        self.objects = staged.objects;
+        self.last_handle = staged.last_handle;
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.phase == Phase::Revoked
+    }
+
+    pub(crate) fn retained_handles(&self) -> Option<Vec<RetainedHandle>> {
+        self.store.as_ref()?;
+        Some(
+            self.objects
+                .iter()
+                .map(|object| RetainedHandle {
+                    handle: object.handle,
+                    logon: object.logon,
+                    root: matches!(object.kind, ObjectKind::Store),
+                })
+                .collect(),
+        )
+    }
 }
 
 /// A host binds this executor only after authenticating Connect. Recheck
@@ -132,6 +172,11 @@ impl<'a> Session<'a> {
 /// or writes the object. CreateMessage must commit a draft in the requested
 /// folder. SubmitMessage must use MapiSubmitMessageAdapter::submit_store.
 pub trait MailboxStore: Send + Sync {
+    /// Require a single GetPropertiesSpecific on a live read-only message.
+    fn resolve_message_properties(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         principal: &'a MailboxPrincipal,
@@ -141,7 +186,7 @@ pub trait MailboxStore: Send + Sync {
     ) -> BoxFuture<'a, Result<StoreReply>>;
 
     /// Resolve the retained cursor under the transport lock, reauthorize
-    /// its snapshot and pass it to TableRequest::execute.
+    /// its snapshot and pass it to TableRequest::execute or execute_flat.
     fn execute_table<'a>(
         &'a self,
         _principal: &'a MailboxPrincipal,
@@ -189,18 +234,115 @@ impl<'s> BoundTable<'s> {
     }
 }
 
+/// IDs are the private store's wire IDs, including the replica.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InboxRow {
+    pub tenant_id: i64,
+    pub mailbox_id: i64,
+    pub folder_id: u64,
+    pub message_id: u64,
+    pub is_read: bool,
+}
+
+impl InboxRow {
+    fn values(&self) -> [rop::PropertyValue<'_>; 3] {
+        use rop::PropertyValue::{PtypBoolean, PtypInteger64};
+        [
+            PtypInteger64(self.folder_id.cast_signed()),
+            PtypInteger64(self.message_id.cast_signed()),
+            PtypBoolean(self.is_read),
+        ]
+    }
+}
+
+fn inbox_rows<'s>(
+    rows: &[InboxRow],
+    values: &'s [[rop::PropertyValue<'s>; 3]],
+) -> Vec<table::Row<'s>> {
+    rows.iter()
+        .zip(values)
+        .map(|(row, values)| table::Row {
+            tenant_id: row.tenant_id,
+            mailbox_id: row.mailbox_id,
+            values,
+        })
+        .collect()
+}
+
+/// One flat Inbox snapshot. The host rechecks membership and versions before
+/// execution and delivery. Only the issuing EMSMDB session keeps the lease alive.
+pub struct FlatTable {
+    binding: tables::FlatBinding,
+    live: Weak<()>,
+    rows: Box<[InboxRow]>,
+    cursor: tables::FlatCursor,
+}
+
+impl FlatTable {
+    pub fn open(
+        binding: ContentsBinding<'_>,
+        scope: SessionScope<'_>,
+        rows: &[InboxRow],
+    ) -> Result<(Self, Contents)> {
+        if binding.flags != 0 || binding.folder_id == 0 || rows.len() > 16 {
+            return Err(DENIED);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if row.folder_id != binding.folder_id
+                || row.message_id == 0
+                || rows[..i]
+                    .iter()
+                    .any(|other| other.message_id == row.message_id)
+            {
+                return Err(DENIED);
+            }
+        }
+        let values: Vec<_> = rows.iter().map(InboxRow::values).collect();
+        let snapshot = inbox_rows(rows, &values);
+        let (bound, contents) = BoundTable::open(binding, scope, INBOX_SCHEMA, &snapshot)?;
+        Ok((
+            Self {
+                binding: bound.session.into_flat(scope),
+                live: bound.live,
+                rows: rows.into(),
+                cursor: tables::FlatCursor::default(),
+            },
+            contents,
+        ))
+    }
+
+    pub fn handle(&self) -> u32 {
+        self.binding.handle()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.strong_count() != 0
+    }
+}
+
+struct TableTarget {
+    handle: u32,
+    live: Weak<()>,
+    command: TableCommand,
+}
+
+impl TableTarget {
+    fn matches(&self, handle: u32, live: &Weak<()>) -> bool {
+        self.handle == handle && self.live.ptr_eq(live)
+    }
+}
+
 pub struct TableRequest<'a> {
     principal: &'a MailboxPrincipal,
     directory: nspi::SessionContext<'a>,
-    handle: u32,
-    live: Weak<()>,
+    target: TableTarget,
     request: Request<Body>,
     response: &'a mut Option<Response<Body>>,
 }
 
 impl TableRequest<'_> {
     pub fn handle(&self) -> u32 {
-        self.handle
+        self.target.handle
     }
 
     pub async fn execute(
@@ -208,9 +350,53 @@ impl TableRequest<'_> {
         current: SessionScope<'_>,
         table: &mut BoundTable<'_>,
     ) -> std::result::Result<(), DispatchError> {
+        self.execute_checked(current, table).await.map(|_| ())
+    }
+
+    pub async fn execute_flat(
+        self,
+        current: SessionScope<'_>,
+        table: &mut FlatTable,
+        rows: &[InboxRow],
+    ) -> std::result::Result<(), DispatchError> {
+        if table.rows.as_ref() != rows {
+            return Err(DispatchError::Forbidden);
+        }
+        let values: Vec<_> = rows.iter().map(InboxRow::values).collect();
+        let snapshot = inbox_rows(rows, &values);
+        let session = table
+            .binding
+            .resume(
+                table.live.clone(),
+                &snapshot,
+                &table.cursor,
+                &self.target.command,
+            )
+            .map_err(|_| DispatchError::Forbidden)?;
+        let mut bound = BoundTable {
+            session,
+            live: table.live.clone(),
+        };
+        match self.execute_checked(current, &mut bound).await? {
+            StatusCode::OK => {
+                table.cursor = bound
+                    .session
+                    .into_cursor(current)
+                    .map_err(|_| DispatchError::Forbidden)?;
+            }
+            DENIED => return Err(DispatchError::Forbidden),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn execute_checked(
+        self,
+        current: SessionScope<'_>,
+        table: &mut BoundTable<'_>,
+    ) -> std::result::Result<StatusCode, DispatchError> {
         if current.directory() != self.directory
-            || table.handle() != self.handle
-            || !self.live.ptr_eq(&table.live)
+            || !self.target.matches(table.handle(), &table.live)
         {
             return Err(DispatchError::Forbidden);
         }
@@ -219,12 +405,12 @@ impl TableRequest<'_> {
             current,
             session: &mut table.session,
         };
-        *self.response = Some(
-            tables::MapiRopTableAdapter { enabled: true }
-                .handle(self.request, Some(admission))
-                .await,
-        );
-        Ok(())
+        let response = tables::MapiRopTableAdapter { enabled: true }
+            .handle(self.request, Some(admission))
+            .await;
+        let status = response.status();
+        *self.response = Some(response);
+        Ok(status)
     }
 }
 
@@ -330,6 +516,22 @@ pub enum StoreData {
     Submitted(Confirmed),
 }
 
+/// Coordinates retained by this session after a successful read-only OpenMessage.
+pub struct ReadOnlyMessage {
+    folder_id: u64,
+    message_id: u64,
+}
+
+impl ReadOnlyMessage {
+    pub fn folder_id(&self) -> u64 {
+        self.folder_id
+    }
+
+    pub fn message_id(&self) -> u64 {
+        self.message_id
+    }
+}
+
 /// Resolve every DN, folder, MID and name within the verified mailbox and
 /// current policy. The host authorizes each operation before returning data.
 pub enum Operation<'a> {
@@ -339,6 +541,7 @@ pub enum Operation<'a> {
         flags: u32,
         requests: &'a [rop::Request<'a>],
         handles: &'a [u32],
+        message: Option<ReadOnlyMessage>,
         max_out: usize,
     },
     FreeBusy {
@@ -359,7 +562,7 @@ pub enum Reply<'a> {
     /// Only Connect, Disconnect or a protocol failure.
     Mailbox(mapi::Response<'a>),
     /// Return the complete resulting table. Only successful Logon and
-    /// OpenFolder operations may populate their reserved output slots.
+    /// local OpenFolder operations may populate their reserved output slots.
     Execute {
         responses: Vec<rop::Response<'a>>,
         handles: Vec<u32>,
@@ -527,6 +730,36 @@ enum Kind {
     Patch,
 }
 
+pub(crate) fn frame_length(
+    fields: &hyper::HeaderMap,
+    allow_chunked: bool,
+) -> Result<Option<usize>> {
+    if fields.contains_key(header::CONTENT_ENCODING) || fields.contains_key(header::TRAILER) {
+        return Err(BAD);
+    }
+    // Hyper already decoded HTTP/1.1 chunks. Reject ambiguous or stacked framing.
+    let mut encodings = fields.get_all(header::TRANSFER_ENCODING).iter();
+    if let Some(raw) = encodings.next() {
+        let encoding = raw.to_str().map_err(|_| BAD)?;
+        if !allow_chunked
+            || fields.contains_key(header::CONTENT_LENGTH)
+            || encodings.next().is_some()
+            || !encoding.trim_ascii().eq_ignore_ascii_case("chunked")
+        {
+            return Err(BAD);
+        }
+    }
+    let mut lengths = fields.get_all(header::CONTENT_LENGTH).iter();
+    let Some(raw) = lengths.next() else {
+        return Ok(None);
+    };
+    let value = raw.to_str().map_err(|_| BAD)?;
+    if lengths.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD);
+    }
+    value.parse().map(Some).map_err(|_| BAD)
+}
+
 fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kind, Option<usize>)> {
     let fields = request.headers();
     if fields.len() > mapi::MAX_HEADERS {
@@ -539,7 +772,6 @@ fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kin
     }
     let mut budget = mapi::MAX_HEADER_BYTES;
     let mut common = Vec::with_capacity(fields.len());
-    let mut length = None;
     let mut directory_kind = None;
     for (name, raw) in fields {
         budget = budget
@@ -548,21 +780,6 @@ fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kin
             .ok_or(HEADER_LIMIT)?;
         let value = raw.to_str().map_err(|_| BAD)?;
         match name.as_str() {
-            "content-length" => {
-                if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(BAD);
-                }
-                length = Some(value.parse::<usize>().map_err(|_| BAD)?);
-            }
-            // Hyper already decoded HTTP/1.1 chunks. Reject ambiguous or
-            // stacked framing and still bound every data frame in read_body.
-            "transfer-encoding"
-                if !patch
-                    && request.version() == hyper::Version::HTTP_11
-                    && !fields.contains_key(header::CONTENT_LENGTH)
-                    && fields.get_all(header::TRANSFER_ENCODING).iter().count() == 1
-                    && value.trim_ascii().eq_ignore_ascii_case("chunked") => {}
-            "content-encoding" | "transfer-encoding" | "trailer" => return Err(BAD),
             "content-type"
                 if !patch && !value.trim_ascii().eq_ignore_ascii_case(mapi::CONTENT_TYPE) =>
             {
@@ -584,6 +801,10 @@ fn headers(request: &Request<Body>, patch: bool, directory: bool) -> Result<(Kin
         }
         common.push((name.as_str(), value));
     }
+    let length = frame_length(
+        fields,
+        !patch && request.version() == hyper::Version::HTTP_11,
+    )?;
     if patch {
         return Ok((Kind::Patch, length));
     }
@@ -611,6 +832,26 @@ fn frame<T>(body: T) -> mapi::Frame<'static, T> {
     mapi::Frame {
         body,
         auxiliary: Vec::new(),
+    }
+}
+
+// parse_request reserves the exchange before dispatch can yield. If dispatch
+// is cancelled or its reply fails validation, a local failure clears only
+// that reservation. A failed Bind stays new and a failed Unbind stays bound.
+struct DirectoryExchange<'a, 's> {
+    handle: &'a mut nspi::SessionHandle<'s>,
+    context: nspi::SessionContext<'a>,
+    completed: bool,
+}
+
+impl Drop for DirectoryExchange<'_, '_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.handle.encode_response(
+                self.context,
+                &frame(nspi::Response::Failure { status_code: 1 }),
+            );
+        }
     }
 }
 
@@ -720,10 +961,15 @@ impl Session<'_> {
                     nspi::Error::InvalidSession | nspi::Error::InvalidScope => DENIED,
                     _ => INVALID_REPLY,
                 };
+                let mut exchange = DirectoryExchange {
+                    handle: &mut self.directory,
+                    context: scope.context,
+                    completed: false,
+                };
                 let active = nspi::DirectoryPrincipal::Active(book);
                 let result = match dispatch(Operation::Directory(input.body)).await {
-                    Ok(Reply::Directory(body)) => self
-                        .directory
+                    Ok(Reply::Directory(body)) => exchange
+                        .handle
                         .encode_response(scope.context, &frame(body))
                         .map_err(directory_error),
                     Ok(
@@ -735,37 +981,27 @@ impl Session<'_> {
                         columns,
                         candidates,
                         code_page,
-                    }) => self
-                        .directory
+                    }) => exchange
+                        .handle
                         .encode_lookup(scope.context, columns, candidates, code_page)
                         .map_err(directory_error),
-                    Ok(Reply::DirectoryPage { columns, page }) => self
-                        .directory
+                    Ok(Reply::DirectoryPage { columns, page }) => exchange
+                        .handle
                         .encode_query_page(scope.context, columns, page)
                         .map_err(directory_error),
                     Ok(Reply::DirectoryResolveNames {
                         columns,
                         groups,
                         code_page,
-                    }) => self
-                        .directory
+                    }) => exchange
+                        .handle
                         .encode_resolve_names(scope.context, columns, groups, code_page)
                         .map_err(directory_error),
                     Ok(_) => Err(INVALID_REPLY),
                     Err(error) => Err(error.into()),
-                };
-                if result.is_err() {
-                    // Finish the pending exchange without activating a failed
-                    // Bind or dropping a valid binding after a rejected row.
-                    // The HTTP error replaces this internal failure frame.
-                    self.directory
-                        .encode_response(
-                            scope.context,
-                            &frame(nspi::Response::Failure { status_code: 1 }),
-                        )
-                        .map_err(|_| INVALID_REPLY)?;
-                }
-                result?
+                }?;
+                exchange.completed = true;
+                result
             }
             Kind::Mailbox(kind) => {
                 let input = mapi::parse_request(kind, &bytes).map_err(|e| {
@@ -787,7 +1023,7 @@ impl Session<'_> {
                     encode_mailbox(mapi::Response::Failure {
                         status_code: 0x8004_0200, // MAPI_E_END_OF_SESSION
                     })?
-                } else if let Some((handle, live)) = self.table_target(&input.body)? {
+                } else if let Some(target) = self.table_target(&input.body)? {
                     let principal = principal.ok_or(DENIED)?;
                     let store = self.store.as_ref().ok_or(DENIED)?;
                     request.headers_mut().remove(header::TRANSFER_ENCODING);
@@ -799,8 +1035,7 @@ impl Session<'_> {
                     let op = TableRequest {
                         principal,
                         directory: scope.context,
-                        handle,
-                        live,
+                        target,
                         request,
                         response: &mut response,
                     };
@@ -872,7 +1107,7 @@ impl Session<'_> {
                     return Err(BAD);
                 }
                 if list.is_empty() {
-                    validate_handles(&handles, &self.objects)?;
+                    validate_handles(&handles, &self.objects, None)?;
                     return self.poll_notifications(handles, max_out);
                 }
                 let (legacy, calls) = if self.store.is_some() {
@@ -901,14 +1136,16 @@ impl Session<'_> {
                     {
                         return Err(BAD); // Never route a store open to the legacy resolver.
                     }
+                    let operation = batch.operation(flags, max_out, self, calls.is_empty())?;
+                    // Release has no response, even in the minimum failure budget.
+                    let replies = calls.iter().filter(|r| r.first() != Some(&RELEASE)).count();
                     if !fits(
                         max_out,
                         batch.handles.len(),
-                        6 * (batch.requests.len() + calls.len()),
+                        6 * (batch.requests.len() + replies),
                     ) {
                         return buffer_too_small();
                     }
-                    let operation = batch.operation(flags, max_out)?;
                     let result = self.mailbox_reply(dispatch(operation).await)?;
                     let Some(encoded) = batch.encode(result, &mut staged, &mut failed)? else {
                         return buffer_too_small();
@@ -1027,8 +1264,6 @@ const RELEASE: u8 = 0x01;
 const OPEN_MESSAGE: u8 = 0x03;
 const GET_CONTENTS_TABLE: u8 = 0x05;
 const CREATE_MESSAGE: u8 = 0x06;
-const SET_COLUMNS: u8 = 0x12;
-const QUERY_ROWS: u8 = 0x15;
 
 // The core framing decoder validates the entire read chain and dependent
 // indices. Keep leading Logons together for the host's all-DN admission.
@@ -1036,7 +1271,9 @@ const QUERY_ROWS: u8 = 0x15;
 fn store_parts<'a>(rgb: &'a [u8], list: &'a [u8]) -> Result<(&'a [u8], Vec<&'a [u8]>)> {
     use mapi_rop::RopCode;
     match list.first().copied() {
-        Some(rop::ROP_LOGON | rop::ROP_OPEN_FOLDER | OPEN_MESSAGE | GET_CONTENTS_TABLE) => {}
+        Some(
+            rop::ROP_LOGON | rop::ROP_OPEN_FOLDER | OPEN_MESSAGE | GET_CONTENTS_TABLE | RELEASE,
+        ) => {}
         Some(rop::ROP_GET_PROPERTIES_SPECIFIC) | None => return Ok((list, Vec::new())),
         _ => return Ok((&[], vec![list])),
     }
@@ -1060,9 +1297,10 @@ fn store_parts<'a>(rgb: &'a [u8], list: &'a [u8]) -> Result<(&'a [u8], Vec<&'a [
         let (record, tail) = rest.split_at_checked(size).ok_or(BAD)?;
         match request.opcode {
             RopCode::Logon if calls.is_empty() => prefix += size,
-            RopCode::OpenFolder | RopCode::OpenMessage | RopCode::GetContentsTable => {
-                calls.push(record)
-            }
+            RopCode::OpenFolder
+            | RopCode::OpenMessage
+            | RopCode::GetContentsTable
+            | RopCode::Release => calls.push(record),
             _ => return Err(BAD),
         }
         rest = tail;
@@ -1118,11 +1356,13 @@ enum Action {
     },
 }
 
-fn validate_handles(handles: &[u32], objects: &[Object]) -> Result<()> {
+fn validate_handles(handles: &[u32], objects: &[Object], logon: Option<u8>) -> Result<()> {
     for (i, &handle) in handles.iter().enumerate() {
         if handle != mapi_rop::EMPTY_HANDLE
             && (handles.iter().take(i).any(|h| *h == handle)
-                || !objects.iter().any(|o| o.handle == handle))
+                || !objects
+                    .iter()
+                    .any(|o| o.handle == handle && logon.is_none_or(|id| id == o.logon)))
         {
             return Err(DENIED);
         }
@@ -1151,7 +1391,7 @@ impl StoreStep {
         {
             return Err(DENIED);
         }
-        validate_handles(&handles, &session.objects)?;
+        validate_handles(&handles, &session.objects, None)?;
         let handle = *handles.get(usize::from(input)).ok_or(BAD)?;
         let failed_input = handle == mapi_rop::EMPTY_HANDLE;
         let kind = if failed_input {
@@ -1317,7 +1557,7 @@ fn identifier(bytes: &[u8]) -> Result<u64> {
 }
 
 impl Session<'_> {
-    fn table_target(&self, input: &mapi::Request<'_>) -> Result<Option<(u32, Weak<()>)>> {
+    fn table_target(&self, input: &mapi::Request<'_>) -> Result<Option<TableTarget>> {
         let mapi::Request::Execute {
             flags: 0,
             rop_buffer,
@@ -1351,24 +1591,16 @@ impl Session<'_> {
         };
         // Keep malformed input and oversized counts distinct from a valid
         // query whose first complete row does not fit MaxRopOut.
-        match (*opcode, args) {
-            (SET_COLUMNS, [0, lo, hi, tags @ ..]) => {
-                let count = usize::from(u16::from_le_bytes([*lo, *hi]));
-                if count > table::MAX_COLUMNS {
-                    return Err(LARGE);
-                }
-                if tags.len() != 4 * count {
-                    return Err(BAD);
-                }
-            }
-            (QUERY_ROWS, [0 | 1, 0 | 1, lo, hi]) => {
-                if u16::from_le_bytes([*lo, *hi]) > table::MAX_PAGE_ROWS {
-                    return Err(LARGE);
-                }
-            }
-            _ => return Err(BAD),
+        let command = TableCommand::parse(*opcode, args)?;
+        if matches!(command, TableCommand::QueryRows { count, .. } if count > table::MAX_PAGE_ROWS)
+        {
+            return Err(LARGE);
         }
-        Ok(Some((handle, Arc::downgrade(lease))))
+        Ok(Some(TableTarget {
+            handle,
+            live: Arc::downgrade(lease),
+            command,
+        }))
     }
 
     fn poll_notifications(&self, handles: Vec<u32>, max_out: usize) -> Result<Vec<u8>> {
@@ -1455,6 +1687,8 @@ impl Session<'_> {
                 binding: ContentsBinding {
                     principal,
                     directory: self.owner.scope.context,
+                    folder_id: call.folder_id,
+                    flags,
                     logon: call.logon,
                     handle: self.next_handle()?,
                     live: Arc::downgrade(&lease),
@@ -1766,17 +2000,66 @@ impl<'a> Batch<'a> {
         })
     }
 
-    fn operation(&self, flags: u32, max_out: usize) -> Result<Operation<'_>> {
-        if let Some((index, status)) = self.free_busy {
+    fn operation(
+        &self,
+        flags: u32,
+        max_out: usize,
+        session: &Session<'_>,
+        complete_list: bool,
+    ) -> Result<Operation<'_>> {
+        let message = if self
+            .requests
+            .iter()
+            .any(|r| matches!(r, rop::Request::GetPropertiesSpecific { .. }))
+            && session
+                .store
+                .as_ref()
+                .is_some_and(|store| store.resolve_message_properties())
+        {
+            let [rop::Request::GetPropertiesSpecific {
+                logon_id,
+                input_handle_index,
+                ..
+            }] = self.requests.as_slice()
+            else {
+                return Err(BAD);
+            };
+            if !complete_list || self.free_busy.is_some() {
+                return Err(BAD);
+            }
+            validate_handles(&self.handles, &session.objects, Some(*logon_id))?;
+            let index = usize::from(*input_handle_index);
+            let handle = *self.handles.get(index).ok_or(BAD)?;
+            let object = session
+                .objects
+                .iter()
+                .find(|o| o.handle == handle)
+                .ok_or(DENIED)?;
+            let ObjectKind::Message {
+                folder_id,
+                message_id,
+                writable: false,
+            } = object.kind
+            else {
+                return Err(DENIED);
+            };
+            Some(ReadOnlyMessage {
+                folder_id,
+                message_id,
+            })
+        } else if let Some((index, status)) = self.free_busy {
             return Ok(Operation::FreeBusy {
                 handle: *self.handles.get(usize::from(index)).ok_or(BAD)?,
                 status,
             });
-        }
+        } else {
+            None
+        };
         Ok(Operation::Execute {
             flags,
             requests: &self.requests,
             handles: &self.handles,
+            message,
             max_out,
         })
     }
@@ -1846,6 +2129,12 @@ impl<'a> Batch<'a> {
                             ..
                         } => {
                             require_assigned(&expected, *input_handle_index)?;
+                            if matches!(response, rop::Response::OpenFolder { ghost: Some(_), .. })
+                            {
+                                // A referral names a remote server. It cannot supply a
+                                // handle to a dependent read or enter the local session.
+                                continue;
+                            }
                             (*output_handle_index, *logon_id)
                         }
                         rop::Request::GetPropertiesSpecific {
@@ -2117,11 +2406,40 @@ mod tests {
                 .collect::<Vec<_>>(),
             [rop::ROP_LOGON, rop::ROP_OPEN_FOLDER, GET_CONTENTS_TABLE]
         );
+        // The very same records followed by Release still produce exactly
+        // three replies. Releasing this logon also retires its table lease.
+        let list = [list, &[RELEASE, 4, 0]].concat();
+        let input = rgb_out(&list, &[mapi_rop::EMPTY_HANDLE; 3], 512).ok_or(BAD)?;
+        let (prefix, records) = store_parts(&input, &list)?;
+        assert_eq!(prefix, logon);
+        assert_eq!(records, [FOLDER, &table[..], &[RELEASE, 4, 0]]);
+        let ObjectKind::Table { lease } = &staged.objects[2].kind else {
+            return Err(INVALID_REPLY);
+        };
+        let live = Arc::downgrade(lease);
+        let StoreStep::Call(release) =
+            StoreStep::parse(records[2], out.handles, &staged, &authority, &mut failed)?
+        else {
+            return Err(INVALID_REPLY);
+        };
+        assert!(release.fits_after(out.list.len(), rgb.len()));
+        assert!(!release.fits_after(out.list.len(), rgb.len() - 1));
+        let released = staged.release(release)?;
+        assert!(released.list.is_empty());
+        assert_eq!(released.handles, [mapi_rop::EMPTY_HANDLE; 3]);
+        assert!(live.upgrade().is_none());
+        assert!(staged.objects.is_empty());
+        assert_eq!(staged.next_handle()?, 45);
         let handles = [42, mapi_rop::EMPTY_HANDLE, mapi_rop::EMPTY_HANDLE];
         for tail in [&table[..4], CREATE, SUBMIT] {
             let list = [FOLDER, tail].concat();
             let input = rgb_out(&list, &handles, 512).ok_or(BAD)?;
             assert!(store_parts(&input, &list).is_err());
+        }
+        for tail in [&[RELEASE, 4, 2][..], &[RELEASE, 4, 1, RELEASE, 4, 1]] {
+            let list = [FOLDER, tail].concat();
+            let input = rgb_out(&list, &handles, 512).ok_or(BAD)?;
+            assert_eq!(store_parts(&input, &list), Err(DENIED));
         }
         Ok(())
     }
@@ -2312,10 +2630,12 @@ mod tests {
         };
         let columns = [SET_COLUMNS, 4, 0, 0, 1, 0, 0x1f, 0, 0x37, 0];
         let rows = [QUERY_ROWS, 4, 0, 0, 1, 7, 0];
+        let other = Arc::new(());
         for list in [columns.as_slice(), rows.as_slice()] {
-            let (handle, binding) = target(&session, list, 43)?.ok_or(BAD)?;
-            assert_eq!(handle, 43);
-            assert!(binding.ptr_eq(&live));
+            let binding = target(&session, list, 43)?.ok_or(BAD)?;
+            assert!(binding.matches(43, &live));
+            assert!(!binding.matches(43, &Arc::downgrade(&other)));
+            assert!(!binding.matches(44, &live));
             assert!(matches!(target(&session, list, 42), Err(DENIED)));
             assert!(matches!(
                 target(&session, &list[..list.len() - 1], 43),
@@ -2330,6 +2650,118 @@ mod tests {
         assert!(live.upgrade().is_none());
         assert!(matches!(target(&session, &rows, 43), Err(DENIED)));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn flat_table_checks_inbox_rows_and_forbids_snapshot_or_session_changes() {
+        use futures_util::FutureExt;
+        use setjoin_conformance::{fixture, harness};
+        use std::panic::{resume_unwind, AssertUnwindSafe};
+
+        let Some(db) = harness::Db::for_case("mapi-flat") else {
+            return;
+        };
+        let tx = harness::request_tx(db.app_dsn(), 2).unwrap();
+        let owner = db.connect().await.unwrap();
+        let account = fixture::account(&owner, "mapi-flat").await.unwrap();
+        let result = AssertUnwindSafe(async {
+            let principal = tx
+                .mint_capability_mailbox(
+                    ActorId::new(account.user).unwrap(),
+                    MailboxId::new(account.mailbox).unwrap(),
+                    "owner@example.test",
+                    "192.0.2.23",
+                )
+                .await
+                .unwrap();
+            let directory = nspi::SessionContext::new(account.domain, "staff", [1; 16]).unwrap();
+            let scope = |session_id| {
+                let mailbox = notify::Session {
+                    mailbox_id: account.mailbox,
+                    session_id,
+                };
+                SessionScope::new(directory, mailbox, "/o=Example/cn=Owner", [2; 16]).unwrap()
+            };
+            let lease = Arc::new(());
+            let open = |flags, folder_id, rows: &[InboxRow]| {
+                let binding = ContentsBinding {
+                    principal: &principal,
+                    directory,
+                    folder_id,
+                    flags,
+                    logon: 4,
+                    handle: 43,
+                    live: Arc::downgrade(&lease),
+                };
+                FlatTable::open(binding, scope(1), rows)
+            };
+            let fid = u64::try_from(account.inbox).unwrap();
+            let rows: Vec<_> = (1..=17)
+                .map(|message_id| InboxRow {
+                    tenant_id: account.domain,
+                    mailbox_id: account.mailbox,
+                    folder_id: fid,
+                    message_id,
+                    is_read: false,
+                })
+                .collect();
+            let row = rows[0];
+            let no_folder = InboxRow {
+                folder_id: 0,
+                ..row
+            };
+            let no_message = InboxRow {
+                message_id: 0,
+                ..row
+            };
+            assert_eq!(open(0x10, fid, &[row]).err(), Some(DENIED));
+            assert_eq!(open(0, 0, &[no_folder]).err(), Some(DENIED));
+            assert_eq!(open(0, fid, &[no_message]).err(), Some(DENIED));
+            assert_eq!(open(0, fid + 1, &[row]).err(), Some(DENIED));
+            assert_eq!(open(0, fid, &[row, row]).err(), Some(DENIED));
+            assert_eq!(open(0, fid, &rows).err(), Some(DENIED));
+
+            let snapshot = &rows[..16];
+            let (mut table, contents) = open(0, fid, snapshot).unwrap();
+            assert_eq!(contents.rows, 16);
+            let mut changed = snapshot.to_vec();
+            changed[15].is_read = true;
+            let columns = [SET_COLUMNS, 4, 0, 0, 1, 0, 0x0b, 0, 0x69, 0x0e];
+            let mut set_columns = async |current, rows: &[InboxRow]| {
+                let mut response = None;
+                let request = TableRequest {
+                    principal: &principal,
+                    directory,
+                    target: TableTarget {
+                        handle: 43,
+                        live: Arc::downgrade(&lease),
+                        command: TableCommand::parse(SET_COLUMNS, &columns[3..]).unwrap(),
+                    },
+                    request: execute_list(&columns, &[43], 512).unwrap(),
+                    response: &mut response,
+                };
+                let outcome = request.execute_flat(current, &mut table, rows).await;
+                (outcome, response.as_ref().map(Response::status))
+            };
+            assert!(matches!(
+                set_columns(scope(1), &changed).await,
+                (Err(DispatchError::Forbidden), None)
+            ));
+            assert!(matches!(
+                set_columns(scope(2), snapshot).await,
+                (Err(DispatchError::Forbidden), Some(StatusCode::FORBIDDEN))
+            ));
+            assert!(matches!(
+                set_columns(scope(1), snapshot).await,
+                (Ok(()), Some(StatusCode::OK))
+            ));
+        })
+        .catch_unwind()
+        .await;
+        fixture::remove(&owner, &account).await.unwrap();
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
     }
 
     #[test]
@@ -2979,6 +3411,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ghost_folder_referral_keeps_the_output_slot_empty() -> Result<()> {
+        let mut session = logged_on()?;
+        let input = [42, mapi_rop::EMPTY_HANDLE];
+        let ghost = rop::Response::OpenFolder {
+            has_rules: true,
+            ghost: Some(rop::GhostServers {
+                cheap_servers: 1,
+                servers: vec!["remote.example.test"],
+            }),
+        };
+        for handle in [43, mapi_rop::EMPTY_HANDLE] {
+            let result = session
+                .serve(
+                    execute_list(FOLDER, &input, 512)?,
+                    owner()?,
+                    None,
+                    async |_| {
+                        Ok(Reply::Execute {
+                            responses: vec![ghost.clone()],
+                            handles: vec![42, handle],
+                        })
+                    },
+                )
+                .await;
+            if handle == mapi_rop::EMPTY_HANDLE {
+                let done = result?;
+                let (list, handles) = split_buffer(rgb(&done)?)?;
+                assert_eq!(handles, input);
+                let requests = rop::decode_requests(FOLDER).map_err(|_| BAD)?;
+                assert_eq!(
+                    rop::decode_responses(list, &requests).map_err(|_| BAD)?,
+                    std::slice::from_ref(&ghost)
+                );
+            } else {
+                assert_eq!(result, Err(INVALID_REPLY));
+            }
+            assert_eq!(session.objects.len(), 1);
+            assert_eq!(session.last_handle, 42);
+        }
+        // A successful dependent read would require a local object.
+        let mut next = FOLDER.to_vec();
+        next[2..4].copy_from_slice(&[1, 2]);
+        let list = [FOLDER, &next].concat();
+        let result = session
+            .serve(
+                execute_list(
+                    &list,
+                    &[42, mapi_rop::EMPTY_HANDLE, mapi_rop::EMPTY_HANDLE],
+                    512,
+                )?,
+                owner()?,
+                None,
+                async |_| {
+                    Ok(Reply::Execute {
+                        responses: vec![
+                            ghost,
+                            rop::Response::OpenFolder {
+                                has_rules: false,
+                                ghost: None,
+                            },
+                        ],
+                        handles: vec![42, mapi_rop::EMPTY_HANDLE, 43],
+                    })
+                },
+            )
+            .await;
+        assert_eq!(result, Err(INVALID_REPLY));
+        assert_eq!(session.objects.len(), 1);
+        assert_eq!(session.last_handle, 42);
+        Ok(())
+    }
+
+    const READ_MID: &[u8] = &[7, 4, 1, 0, 0, 1, 0, 1, 0, 0x14, 0, 0x4a, 0x67];
+    const FID: u64 = 0x8000_0000_0000_0009;
+    const MID: u64 = 0xfedc_ba98_7654_3210;
+
+    fn property_session() -> Result<Session<'static>> {
+        struct Reader;
+        impl MailboxStore for Reader {
+            fn resolve_message_properties(&self) -> bool {
+                true
+            }
+
+            fn execute<'a>(
+                &'a self,
+                _: &'a MailboxPrincipal,
+                _: Scope<'a>,
+                _: u64,
+                _: StoreOperation<'a>,
+            ) -> BoxFuture<'a, Result<StoreReply>> {
+                panic!("property read reached the store operation callback")
+            }
+        }
+
+        let mut session = logged_on()?;
+        session.store = Some(Arc::new(Reader));
+        for (handle, logon, message_id, writable) in [
+            (43, 4, MID, false),
+            (44, 4, 11, false),
+            (45, 4, 12, true),
+            (46, 5, 13, false),
+        ] {
+            session.objects.push(Object {
+                handle,
+                logon,
+                kind: ObjectKind::Message {
+                    folder_id: FID,
+                    message_id,
+                    writable,
+                },
+            });
+            session.last_handle = handle;
+        }
+        Ok(session)
+    }
+
+    #[tokio::test]
+    async fn message_properties_bind_the_indexed_read_only_message() -> Result<()> {
+        let mut session = property_session()?;
+        let handles = [42, 43, 44, mapi_rop::EMPTY_HANDLE];
+        let request = execute_list(READ_MID, &handles, 41)?;
+        let done = session
+            .serve(request, owner()?, None, async |op| {
+                let Operation::Execute {
+                    message: Some(message),
+                    handles,
+                    ..
+                } = op
+                else {
+                    return Err(DispatchError::Forbidden);
+                };
+                assert_eq!(message.folder_id(), FID);
+                assert_eq!(message.message_id(), MID);
+                Ok(Reply::Execute {
+                    responses: vec![rop::Response::GetPropertiesSpecific {
+                        flagged: false,
+                        values: vec![rop::PropertyValue::PtypInteger64(i64::from_le_bytes(
+                            message.message_id().to_le_bytes(),
+                        ))],
+                    }],
+                    handles: handles.to_vec(),
+                })
+            })
+            .await?;
+        let (list, returned) = split_buffer(rgb(&done)?)?;
+        assert_eq!(returned, handles);
+        assert_eq!(
+            list,
+            &[7, 1, 0, 0, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn message_properties_check_the_whole_table_before_budget_or_dispatch() -> Result<()> {
+        let mut session = property_session()?;
+        let release = call(&session, &[RELEASE, 4, 0], 44, &MailboxAuthority::Owner, 14)?;
+        session.release(release)?;
+        for max in [0, 512] {
+            for handles in [
+                [43, 43], // duplicate
+                [43, 42], // store
+                [43, 45], // writable
+                [43, 46], // foreign logon at the input
+                [46, 43], // foreign logon outside the input
+                [44, 43], // released unused handle
+                [42, 44],
+                [43, mapi_rop::EMPTY_HANDLE],
+            ] {
+                let request = execute_list(READ_MID, &handles, max)?;
+                reject(&mut session, request, owner()?, DENIED).await;
+            }
+            let request = execute_list(READ_MID, &[42, 43, 42], max)?;
+            reject(&mut session, request, owner()?, DENIED).await;
+            let request = execute_list(READ_MID, &[43], max)?;
+            reject(&mut session, request, owner()?, BAD).await;
+            let busy = vec![
+                7, 4, 1, 0, 0, 1, 0, 2, 0, 3, 16, 0x53, 0x68, 2, 17, 0x54, 0x68,
+            ];
+            let logon: &[u8] = &[0xfe, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            for list in [
+                busy,
+                [READ_MID, READ_MID].concat(),
+                [READ_MID, &[RELEASE, 4, 0]].concat(),
+                [logon, READ_MID].concat(),
+            ] {
+                let request = execute_list(&list, &[mapi_rop::EMPTY_HANDLE, 43], max)?;
+                reject(&mut session, request, owner()?, BAD).await;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn free_busy_requires_matching_scope_and_encodes_paired_values() -> Result<()> {
         let mut session = Session::from_owner(owner()?);
         session.phase = Phase::Connected;
@@ -3099,6 +3725,110 @@ mod tests {
             )
             .map_err(|_| BAD)?;
         Ok((session, client))
+    }
+
+    #[tokio::test]
+    async fn cancelled_nspi_dispatch_retries_bind_lookup_and_unbind() -> Result<()> {
+        let mut current = owner()?;
+        let context = current
+            .scope
+            .context
+            .with_principal(nspi::DirectoryPrincipal::Active(BOOK));
+        current.scope.context = context;
+        let mut session = Session::from_owner(current);
+        let mut client = nspi::SessionHandle::new(context);
+        for (verb, request) in [
+            (
+                "Bind",
+                nspi::Request::Bind {
+                    flags: 0,
+                    state: None,
+                },
+            ),
+            (
+                "QueryRows",
+                nspi::Request::QueryRows {
+                    flags: 0,
+                    state: None,
+                    explicit_table: None,
+                    row_count: 1,
+                    columns: Some(vec![0x3001_001f]),
+                },
+            ),
+            ("Unbind", nspi::Request::Unbind { reserved: 0 }),
+        ] {
+            let bytes = client
+                .encode_request(context, &frame(request))
+                .map_err(|_| BAD)?;
+            let mut entered = false;
+            {
+                let mut pending = Box::pin(session.serve(
+                    post(DIRECTORY, verb, bytes.clone())?,
+                    current,
+                    None,
+                    async |op| {
+                        assert!(matches!(op, Operation::Directory(_)));
+                        entered = true;
+                        std::future::pending().await
+                    },
+                ));
+                assert!(futures_util::poll!(&mut pending).is_pending());
+            }
+            assert!(entered, "cancel {verb} while the backend is pending");
+            let done = session
+                .serve(post(DIRECTORY, verb, bytes)?, current, None, async |op| {
+                    Ok(match op {
+                        Operation::Directory(nspi::Request::Bind { .. }) => {
+                            Reply::Directory(nspi::Response::Bind {
+                                error_code: 0,
+                                server_guid: [7; 16],
+                            })
+                        }
+                        Operation::Directory(nspi::Request::QueryRows { row_count: 1, .. }) => {
+                            Reply::DirectoryLookup {
+                                columns: vec![0x3001_001f],
+                                candidates: vec![Some(candidate(7, false, "Alice"))],
+                                code_page: 1252,
+                            }
+                        }
+                        Operation::Directory(nspi::Request::Unbind { .. }) => {
+                            Reply::Directory(nspi::Response::Unbind { error_code: 1 })
+                        }
+                        _ => return Err(DispatchError::Unavailable),
+                    })
+                })
+                .await?;
+            let reply = client
+                .parse_response(
+                    context,
+                    done.bytes.strip_prefix(b"DONE\r\n\r\n").ok_or(BAD)?,
+                )
+                .map_err(|_| BAD)?;
+            match (verb, reply.body) {
+                ("Bind", nspi::Response::Bind { error_code: 0, .. })
+                | ("Unbind", nspi::Response::Unbind { error_code: 1 }) => {}
+                (
+                    "QueryRows",
+                    nspi::Response::QueryRows {
+                        error_code: 0,
+                        rows: Some(rows),
+                        ..
+                    },
+                ) => {
+                    assert_eq!(rows.rows.len(), 1);
+                    assert_eq!(rows.rows[0].values, [nspi::Value::Unicode("Alice".into())]);
+                }
+                _ => return Err(INVALID_REPLY),
+            }
+        }
+        reject(
+            &mut session,
+            post(DIRECTORY, "Unbind", vec![0; 8])?,
+            current,
+            DENIED,
+        )
+        .await;
+        Ok(())
     }
 
     #[tokio::test]

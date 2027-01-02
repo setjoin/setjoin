@@ -93,20 +93,38 @@ fn secret_key(secret: &str) -> Option<Vec<u8>> {
         .filter(|k| !k.is_empty())
 }
 pub fn code(secret: &str, unix: i64) -> Option<String> {
+    let counter = u64::try_from(unix).ok()? / 30;
     let key = secret_key(secret)?;
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key);
-    let counter = (unix / 30) as u64;
     let tag = ring::hmac::sign(&key, &counter.to_be_bytes());
     let mac = tag.as_ref();
     let at = (mac[19] & 15) as usize;
     let binary = u32::from_be_bytes(mac[at..at + 4].try_into().ok()?) & 0x7fff_ffff;
     Some(format!("{:06}", binary % 1_000_000))
 }
+fn window(unix: i64) -> impl Iterator<Item = i64> {
+    [-30, 0, 30]
+        .into_iter()
+        .filter_map(move |offset| unix.checked_add(offset))
+        .filter(move |&at| unix >= 0 && at >= 0)
+}
+
+pub(crate) fn unix_seconds(now: std::time::SystemTime) -> Result<i64, StatementFailure> {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .ok_or_else(|| StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid TOTP clock".into(),
+        })
+}
+
 pub fn validate(presented: &str, secret: &str, unix: i64) -> bool {
     use subtle::ConstantTimeEq;
     let mut matched = subtle::Choice::from(0);
-    for offset in [-30, 0, 30] {
-        if let Some(expected) = code(secret, unix + offset) {
+    for at in window(unix) {
+        if let Some(expected) = code(secret, at) {
             matched |= presented.as_bytes().ct_eq(expected.as_bytes());
         }
     }
@@ -125,10 +143,10 @@ pub(crate) fn counter_proof(presented: &str, secret: &str, unix: i64) -> Option<
     }
     let mut found = subtle::Choice::from(0);
     let mut counter = 0u64;
-    for offset in [-30, 0, 30] {
-        if let Some(expected) = code(secret, unix + offset) {
+    for at in window(unix) {
+        if let Some(expected) = code(secret, at) {
             let hit = presented.as_bytes().ct_eq(expected.as_bytes());
-            counter = u64::conditional_select(&counter, &(((unix + offset) / 30) as u64), hit);
+            counter = u64::conditional_select(&counter, &((at / 30) as u64), hit);
             found |= hit;
         }
     }
@@ -156,6 +174,15 @@ pub async fn cycle(
     cycle_for(exec, session.user(), presented).await
 }
 
+fn cycle_read_refusal(status: &str) -> Option<&'static str> {
+    match status {
+        "evaluate" => None,
+        "locked" => Some("locked"),
+        "invalid" => Some("invalid"),
+        _ => Some("bookkeeping"),
+    }
+}
+
 /// Recovery can call this only after its server-side credential lookup.
 pub(crate) async fn cycle_for(
     exec: &AuthDb,
@@ -181,9 +208,9 @@ pub(crate) async fn cycle_for(
                 .ok_or_else(bad)?
                 .try_get(0)
                 .map_err(|_| bad())?;
-            if outcome != "evaluate" {
+            if let Some(refusal) = cycle_read_refusal(&outcome) {
                 return Ok(setjoin_pg::ProvenContract::new(&crate::sql::ECHO_TEXT)
-                    .bind(outcome, Type::TEXT));
+                    .bind(refusal.to_owned(), Type::TEXT));
             }
             let secret: Option<String> = rows
                 .first()
@@ -194,10 +221,7 @@ pub(crate) async fn cycle_for(
                 return Ok(setjoin_pg::ProvenContract::new(&crate::sql::ECHO_TEXT)
                     .bind("bookkeeping".to_owned(), Type::TEXT));
             };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let now = unix_seconds(std::time::SystemTime::now())?;
             let proof = counter_proof(presented, &secret, now);
             let counter = proof.as_ref().map(|p| p.0);
             let factor = proof.map(|p| p.1);
@@ -485,10 +509,7 @@ pub async fn confirm(
                 return Ok(setjoin_pg::ProvenContract::new(&crate::sql::ECHO_TEXT)
                     .bind(result.to_string(), Type::TEXT));
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let now = unix_seconds(std::time::SystemTime::now())?;
             let Some((counter, factor)) = counter_proof(presented, ready_secret(&result)?, now)
             else {
                 return Ok(setjoin_pg::ProvenContract::new(&crate::sql::ECHO_TEXT)
@@ -810,10 +831,7 @@ where
                     return Ok(setjoin_pg::ProvenContract::new(&crate::sql::ECHO_TEXT)
                         .bind(result.to_string(), Type::TEXT));
                 }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
+                let now = unix_seconds(std::time::SystemTime::now())?;
                 let Some((counter, factor)) = counter_proof(presented, ready_secret(&result)?, now)
                 else {
                     return Ok(setjoin_pg::ProvenContract::new(&crate::sql::TOTP_L862)
@@ -868,6 +886,40 @@ mod fail_closed {
         let at = (mac[19] & 15) as usize;
         let binary = u32::from_be_bytes(mac[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
         format!("{:06}", binary % 1_000_000)
+    }
+
+    #[test]
+    fn cycle_read_cannot_report_factor_acceptance() {
+        use super::cycle_read_refusal;
+        assert_eq!(cycle_read_refusal("evaluate"), None);
+        for status in ["invalid", "locked", "bookkeeping"] {
+            assert_eq!(cycle_read_refusal(status), Some(status));
+        }
+        for status in ["accepted", "", "unknown"] {
+            assert_eq!(cycle_read_refusal(status), Some("bookkeeping"));
+        }
+    }
+
+    #[test]
+    fn skew_window_never_wraps_or_accepts_pre_epoch_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert!(super::unix_seconds(UNIX_EPOCH - Duration::from_secs(1)).is_err());
+        assert_eq!(super::unix_seconds(UNIX_EPOCH).unwrap(), 0);
+        for unix in [i64::MIN, -30, -1] {
+            assert!(code(SECRET, unix).is_none());
+            assert!(!validate("755224", SECRET, unix));
+            assert!(counter_proof("755224", SECRET, unix).is_none());
+        }
+        for (unix, presented, counter) in [(0, "755224", 0), (0, "287082", 1), (30, "755224", 0)] {
+            assert!(validate(presented, SECRET, unix));
+            assert_eq!(counter_proof(presented, SECRET, unix).unwrap().0, counter);
+        }
+        let last = code(SECRET, i64::MAX).unwrap();
+        assert!(validate(&last, SECRET, i64::MAX));
+        assert_eq!(
+            counter_proof(&last, SECRET, i64::MAX).unwrap().0,
+            i64::MAX / 30
+        );
     }
 
     #[test]

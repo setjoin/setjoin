@@ -28,6 +28,11 @@ pub fn reply(
 
 pub(super) const SYNC_TOKEN: &str = "https://setjoin.invalid/ns/sync/";
 
+// Legacy rows may lack validators. Never advertise a shared empty tag.
+pub(super) fn quoted_etag(tag: &str) -> Option<String> {
+    crate::dav::valid_etag(tag).then(|| format!("\"{tag}\""))
+}
+
 /// CalDAV and CardDAV use the same collection reducer. A resync demand
 /// carries no usable token. Never let a client advance past a broken row.
 pub(super) fn sync_response(
@@ -57,14 +62,18 @@ pub(super) fn sync_response(
         .new_token
         .parse::<i64>()
         .map_err(|_| crate::invalid())?;
-    if seq < 0 {
+    if seq < 0
+        || changes.changed.iter().any(|row| row.uid.is_empty())
+        || changes.removed.iter().any(String::is_empty)
+    {
         return Err(crate::invalid());
     }
     let mut responses = Vec::with_capacity(changes.changed.len() + changes.removed.len());
     for row in changes.changed {
+        let tag = quoted_etag(&row.etag).ok_or_else(crate::invalid)?;
         responses.push(xml::response(
             &href(&row.uid),
-            vec![xml::text("getetag", format!("\"{}\"", row.etag))],
+            vec![xml::text("getetag", tag)],
             vec![],
             false,
         ));
@@ -113,6 +122,11 @@ impl Mount {
         (format!("/{}", parts.join("/")), parts)
     }
 
+    pub(super) fn propfind_path(&self, r: &Request<Body>) -> Option<(String, Vec<String>)> {
+        let (path, parts) = self.path(r);
+        (parts.len() <= 2).then_some((path, parts))
+    }
+
     pub(super) fn body_error(
         &self,
         status: u16,
@@ -144,5 +158,68 @@ impl Mount {
             response.headers_mut().insert("content-language", lang);
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::caldav::xml;
+
+    #[test]
+    fn propfind_never_selects_a_resource_for_a_descendant_path() {
+        for (mount, resource) in [
+            (Mount("/caldav"), "42/day.ics"),
+            (Mount("/carddav"), "42/person.vcf"),
+            (Mount("/carddav"), "gal/u42.vcf"),
+        ] {
+            let target = |suffix: &str| {
+                let request = Request::builder()
+                    .method("PROPFIND")
+                    .uri(format!("{}/{resource}{suffix}", mount.0))
+                    .body(reply(200, String::new(), None, "https", "test".into()).into_body())
+                    .unwrap();
+                mount.propfind_path(&request)
+            };
+            assert!(target("").is_some());
+            assert!(target("/child").is_none());
+        }
+    }
+
+    #[test]
+    fn sync_withholds_the_delta_for_an_empty_resource_uid() {
+        for (uid, removed) in [("", "old"), ("two", "")] {
+            let raw = serde_json::json!({
+                "resync": false, "newToken": "9", "removed": [removed],
+                "changed": [{"uid": "one", "etag": "v1"}, {"uid": uid, "etag": "v2"}]
+            });
+            assert!(sync_response(
+                &raw.to_string(),
+                |uid| format!("/1/{uid}.ics"),
+                xml::multistatus,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn sync_withholds_the_entire_delta_for_an_unusable_etag() {
+        let render = |tag: &str| {
+            let raw = serde_json::json!({
+                "resync": false, "newToken": "9", "removed": [],
+                "changed": [{"uid": "one", "etag": "v1"}, {"uid": "two", "etag": tag}]
+            });
+            sync_response(
+                &raw.to_string(),
+                |uid| format!("/1/{uid}.ics"),
+                xml::multistatus,
+            )
+        };
+        for tag in ["", "a b", "a\"b", "a\nb"] {
+            assert!(render(tag).is_err(), "{tag:?}");
+        }
+        let response = render("a,b").unwrap().unwrap();
+        assert!(response.contains("/1/two.ics"));
+        assert!(response.contains(&format!("{SYNC_TOKEN}9")));
     }
 }

@@ -19,6 +19,9 @@ use std::{
 };
 use tokio_postgres::{Client, NoTls, Transaction};
 
+#[path = "erp_1934_bank_allocation.rs"]
+mod bank_allocation;
+
 fn skip_or_fail(test: &str, reason: &str) {
     if std::env::var("REQUIRE_DB").as_deref() == Ok("1") {
         panic!("REQUIRE_DB=1 but {test} cannot run: {reason}");
@@ -479,6 +482,46 @@ async fn seed_invoice_and_subscription(fx: &Fixture) -> (i64, i64) {
         .unwrap()
         .get(0);
     (invoice, sub)
+}
+
+#[tokio::test]
+async fn non_iso_work_and_bank_dates_abort_company_writes() {
+    with_fixture("non_iso_work_and_bank_dates", async |fx| {
+        let employee = fx.approver.actor().get();
+        let work = fx
+            .write(&fx.admin, fx.a, async |mut tx| {
+                tx.erp_timesheet_log(employee, "today", 75, true, None)
+                    .await
+            })
+            .await;
+        let bank = fx
+            .write(&fx.admin, fx.a, async |mut tx| {
+                let id = tx
+                    .erp_timesheet_log(employee, "2026-02-01", 75, true, None)
+                    .await?;
+                let _ = tx
+                    .erp_bank_statement_import("REF", "2026-2-02", 1200, "CNY", "csv", None)
+                    .await;
+                Ok(id)
+            })
+            .await;
+        for outcome in [work, bank] {
+            assert!(matches!(
+                outcome,
+                CommandOutcome::RolledBack(Rejection::Statement(error))
+                    if error.sqlstate.is_none() && error.message.contains("YYYY-MM-DD")
+            ));
+        }
+        let rows = fx
+            .read(
+                fx.a,
+                "SELECT 1 FROM public.erp_timesheets WHERE tenant_id=$1 AND company_id=$2",
+                &[(&fx.tenant, Type::INT8), (&fx.a, Type::INT8)],
+            )
+            .await;
+        assert!(rows.is_empty());
+    })
+    .await;
 }
 
 #[tokio::test]

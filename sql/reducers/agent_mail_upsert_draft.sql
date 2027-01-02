@@ -3,6 +3,27 @@
 -- delegated mailbox when grant.allow_delegated_mailboxes is true) and attributes
 -- mailbox_audit_log.details with app.current_agent_grant_id in the same txn.
 
+-- Approval visibility follows the requester and reviewer. Another authorized
+-- mailbox editor must respect the same hold without seeing its payload.
+CREATE OR REPLACE FUNCTION public.agent_mail_draft_pending_approval(
+  p_mailbox_id bigint, p_draft_id bigint, p_received_at timestamptz
+) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT (public.rls_caller_is_privileged() OR (
+           NULLIF(current_setting('app.current_user_id', true), '')::bigint IS NOT NULL
+           AND public.rls_mailbox_in_scope(p_mailbox_id)))
+     AND EXISTS (
+       SELECT 1 FROM public.approval_requests a
+        WHERE a.consumer_type = 'mail.external_send' AND a.status = 'pending'
+          AND a.payload->>'p_mailbox_id' = p_mailbox_id::text
+          AND a.payload->>'p_source_message_id' = p_draft_id::text
+          AND CASE WHEN pg_input_is_valid(a.payload->>'p_source_received_at', 'timestamptz')
+                   THEN (a.payload->>'p_source_received_at')::timestamptz = p_received_at
+                   ELSE true END
+     )
+$$;
+SELECT public.apply_worker_ownership('public.agent_mail_draft_pending_approval(bigint,bigint,timestamptz)'::regprocedure);
+
 CREATE OR REPLACE FUNCTION agent_mail_upsert_draft(
   p_mailbox_id    BIGINT,
   p_actor_user_id BIGINT,
@@ -157,6 +178,10 @@ BEGIN
 
   IF NOT v_msg.is_draft THEN
     RETURN jsonb_build_object('status', 'not_draft');
+  END IF;
+
+  IF public.agent_mail_draft_pending_approval(p_mailbox_id, v_msg.id, v_msg.received_at) THEN
+    RETURN jsonb_build_object('status', 'forbidden', 'reason', 'pending_approval');
   END IF;
 
   v_to := CASE WHEN p_draft ? 'to' AND jsonb_typeof(p_draft->'to') = 'array'

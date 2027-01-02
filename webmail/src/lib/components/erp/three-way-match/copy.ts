@@ -13,6 +13,7 @@ interface Copy {
 	status: Record<MatchResult, string>;
 	request: string;
 	requested: string;
+	unconfirmed: string;
 }
 
 export const copy: Record<Locale, Copy> = {
@@ -40,7 +41,8 @@ export const copy: Record<Locale, Copy> = {
 			tolerance: 'Payment blocked. Please specify a tolerance of 0 to 10,000 whole basis points.'
 		},
 		request: 'Request payment release',
-		requested: 'Payment release requested. No payment has been made.'
+		requested: 'Payment release requested. No payment has been made.',
+		unconfirmed: 'Payment release request unconfirmed. Check the bill status before trying again.'
 	},
 	zh: {
 		title: '三单匹配',
@@ -66,7 +68,8 @@ export const copy: Record<Locale, Copy> = {
 			tolerance: '付款已暂停。请您将允许偏差设为 0 至 10,000 之间的整数基点。'
 		},
 		request: '申请付款放行',
-		requested: '已申请付款放行。尚未付款。'
+		requested: '已申请付款放行。尚未付款。',
+		unconfirmed: '无法确认付款放行申请。请先核对发票状态再重试。'
 	},
 	de: {
 		title: 'Drei-Wege-Abgleich',
@@ -92,6 +95,7 @@ export const copy: Record<Locale, Copy> = {
 			tolerance: 'Zahlung gesperrt. Bitte geben Sie 0 bis 10.000 ganze Basispunkte als Toleranz an.'
 		},
 		request: 'Zahlungsfreigabe beantragen',
-		requested: 'Zahlungsfreigabe beantragt. Es wurde keine Zahlung ausgeführt.'
+		requested: 'Zahlungsfreigabe beantragt. Es wurde keine Zahlung ausgeführt.',
+		unconfirmed: 'Antrag auf Zahlungsfreigabe unbestätigt. Prüfen Sie vor einem erneuten Versuch den Rechnungsstatus.'
 	}
 };

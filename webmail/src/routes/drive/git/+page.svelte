@@ -7,7 +7,7 @@
 	import { ListSkeleton } from '$lib/components/ui';
 	import { locale, t, type Locale } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, authIdentity, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authIdentity, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 	const copy = {
@@ -23,7 +23,8 @@
 		const id = Number(ids[0]);
 		return Number.isSafeInteger(id) ? id : null;
 	});
-	const owner = $derived($sessionResolved && $user?.accountType === 'member'
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const owner = $derived(!checking && $authenticated && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive') ? authIdentity($user) : null);
 
 	// Svelte aborts the listener on account replacement, auth refresh or unmount.
@@ -46,7 +47,7 @@
 
 <div class="git" lang={$locale}>
 	<h1 class="sr-only">{labels.title}</h1>
-	{#if !$sessionResolved}
+	{#if checking}
 		<ListSkeleton label={t('common.loading')} />
 	{:else if !owner || !session}
 		<p role="alert">{t('drive.errors.BZ140')}</p>

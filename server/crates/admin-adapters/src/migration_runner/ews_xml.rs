@@ -15,10 +15,12 @@ pub(super) struct Element {
 }
 
 impl Element {
+    pub fn optional_attr(&self, name: &str) -> Option<&str> {
+        self.attrs.get(name).map(String::as_str)
+    }
+
     pub fn attr(&self, name: &str) -> Result<&str, String> {
-        self.attrs
-            .get(name)
-            .map(String::as_str)
+        self.optional_attr(name)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("missing EWS {name} attribute"))
     }
@@ -131,6 +133,13 @@ fn envelope(input: &str) -> Result<Element, String> {
             } else if let Some(value) = child.text() {
                 text.push_str(value);
             }
+        }
+        if matches!(
+            name.as_str(),
+            "t:ItemId" | "t:FolderId" | "t:ParentFolderId"
+        ) && (!children.is_empty() || !text.trim().is_empty())
+        {
+            return Err(format!("invalid EWS {} content", node.tag_name().name()));
         }
         if !text.trim().is_empty()
             && (!children.is_empty()

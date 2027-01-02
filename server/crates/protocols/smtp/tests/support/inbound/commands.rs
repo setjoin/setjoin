@@ -30,6 +30,44 @@ async fn greeting_and_reset() {
 }
 
 #[tokio::test]
+async fn helo_disables_esmtp_envelope_parameters_and_chunking() {
+    let case = json!({
+        "name": "helo-after-ehlo",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO peer.test\r\n"},
+            {"send": "MAIL FROM:<> SIZE=20\r\n"},
+            {"send": "HELO peer.test\r\n"},
+            {"send": "RSET\r\n"},
+            {"send": "MAIL FROM:<> SIZE=20\r\n"},
+            {"send": "MAIL FROM:<>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test> NOTIFY=NEVER\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "BDAT 6 LAST\r\nNOOP\r\n"},
+            {"send": ""}
+        ]
+    });
+    let helo = Code(250, "mailserver");
+    conversation(
+        &case,
+        one(&[
+            HELLO,
+            Capabilities,
+            OK,
+            helo,
+            OK,
+            SYNTAX,
+            OK,
+            SYNTAX,
+            OK,
+            WRONG_PHASE,
+            End,
+        ]),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn sequencing_and_bounds() {
     group(
         include_str!("../../../oracle/commands-requests.json"),
@@ -57,16 +95,7 @@ async fn sequencing_and_bounds() {
             (
                 "command-token",
                 one(&[
-                    HELLO,
-                    Capabilities,
-                    OK,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    UNKNOWN,
-                    BYE,
+                    HELLO, SYNTAX, OK, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, BYE,
                 ]),
             ),
             (
@@ -77,6 +106,36 @@ async fn sequencing_and_bounds() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn malformed_commands_preserve_the_chunked_transaction() {
+    let case = json!({
+        "name": "malformed-commands-during-bdat",
+        "steps": [
+            {"send": ""},
+            {"send": "HELO\r\n"},
+            {"send": "MAIL FROM:<>\r\n"},
+            {"send": "ehlo remote.test\r\n"},
+            {"send": "MAIL FROM:<>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "BDAT 1\r\nx"},
+            {"send": concat!(
+                "EHLO a b\r\nHELO a\tb\r\nRSET extra\r\n",
+                "DATA \r\nSTARTTLS extra\r\nQUIT extra\r\n"
+            )},
+            {"send": format!("BDAT 998 LAST\r\n{}", "x".repeat(998))},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    let mut replies = one(&[HELLO, SYNTAX, NEED_EHLO, Capabilities, OK, OK, OK]);
+    replies.push(vec![SYNTAX; 6]);
+    replies.push(vec![Code(
+        550,
+        "Line too long: line 1 exceeds 998 characters (999)",
+    )]);
+    replies.push(vec![BYE]);
+    conversation(&case, replies).await;
 }
 
 #[tokio::test]
@@ -310,7 +369,11 @@ async fn accepted_recipient_enforces_frame_size_and_completion() {
                     OK,
                     READ,
                     Code(550, "Line too long: line 1 exceeds 998 characters (999)"),
-                    NEED_EHLO,
+                    // SMTP DOX allows MAIL immediately after this 550. The
+                    // new envelope needs a fresh recipient before DATA.
+                    OK,
+                    NO_RCPT,
+                    NEED_EHLO, // Nested MAIL before RSET.
                     OK,
                     OK,
                     BYE,

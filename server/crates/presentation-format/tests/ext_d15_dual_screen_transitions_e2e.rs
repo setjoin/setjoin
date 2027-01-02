@@ -9,9 +9,9 @@ use setjoin_presentation_format::{
     presenter_notes_isolator::{project_audience, ProjectionError, ProjectionRole},
     AudienceContent, AudienceSlide, DisplayEvent, DisplayId, FocusTarget, OutputLayout,
     ShieldReason, SlideId, SlidePreview, SlideTransition, SlideshowController, SlideshowDeck,
-    SlideshowError, SlideshowSlide, SlideshowTransition, SoundAction, TransitionCancelReason,
-    TransitionCapability, TransitionEffect, TransitionEvent, TransitionLayerKind,
-    TransitionPlaybackMode, TransitionPlaybackStatus,
+    SlideshowError, SlideshowSlide, SlideshowTransition, SoundAction, TransitionAudioCue,
+    TransitionCancelReason, TransitionCapability, TransitionEffect, TransitionEvent,
+    TransitionLayerKind, TransitionPlaybackMode, TransitionPlaybackStatus,
 };
 
 const DESK: DisplayId = DisplayId(41);
@@ -20,6 +20,10 @@ const OPEN: SlideId = SlideId(310);
 const CLOSE: SlideId = SlideId(280);
 
 fn deck(delay_ms: u32) -> SlideshowDeck {
+    deck_with_close_sound(delay_ms, SoundAction::None)
+}
+
+fn deck_with_close_sound(delay_ms: u32, sound: SoundAction) -> SlideshowDeck {
     let fade = SlideTransition::new(TransitionEffect::Fade { thru_blk: false })
         .with_duration_ms(100)
         .with_advance_on_click(false)
@@ -34,7 +38,9 @@ fn deck(delay_ms: u32) -> SlideshowDeck {
             .with_transition(fade),
         SlideshowSlide::new(SlideId(290), true, vec!["Draft".into()], "Skip figures"),
         SlideshowSlide::new(CLOSE, false, vec!["Star".into()], "Invite questions").with_transition(
-            SlideTransition::new(TransitionEffect::Dissolve).with_duration_ms(200),
+            SlideTransition::new(TransitionEffect::Dissolve)
+                .with_duration_ms(200)
+                .with_sound(sound),
         ),
     ])
 }
@@ -56,7 +62,9 @@ fn verify(deck: &SlideshowDeck, trace: &[SlideshowTransition]) -> Result<(), Pla
 
 #[test]
 fn fractional_ticks_arm_the_delay_then_carry_only_excess_time_to_the_next_visible_slide() {
-    let source = deck(25);
+    // A loop crosses silent slides. Author an explicit stop on the destination
+    // so this trace also checks its order relative to the dissolve.
+    let source = deck_with_close_sound(25, SoundAction::StopPreviousSound);
     let mut show = controller(&source);
     let start = show.enter_fullscreen().unwrap();
     let presenter = &start.presenter_frames[0];
@@ -141,6 +149,10 @@ fn fractional_ticks_arm_the_delay_then_carry_only_excess_time_to_the_next_visibl
                 effect_label: "dissolve",
                 duration_ms: 200,
             },
+            TransitionEvent::SoundCueTriggered {
+                slide_id: CLOSE,
+                cue: TransitionAudioCue::StopPrevious,
+            },
             TransitionEvent::TransitionProgressed {
                 slide_id: CLOSE,
                 elapsed_ms: 1,
@@ -161,6 +173,55 @@ fn fractional_ticks_arm_the_delay_then_carry_only_excess_time_to_the_next_visibl
         verify(&source, &[start, before, finish, waiting, next]),
         Ok(())
     );
+}
+
+#[test]
+fn silent_auto_advance_keeps_the_original_loop_until_cancellation() {
+    // Same slide order and timing, but the destination has no sound action.
+    let source = deck(25);
+    let mut show = controller(&source);
+    let start = show.enter_fullscreen().unwrap();
+    let waiting = show.tick(Duration::from_micros(124_999));
+    let sound = waiting.transition_state.active_sound.as_ref().unwrap();
+    assert_eq!(sound.slide_id, OPEN);
+    assert!(sound.loop_sound);
+    let next = show.tick(Duration::from_micros(1_001));
+    assert_eq!(next.transition_state.active_sound.as_ref(), Some(sound));
+    assert_eq!(
+        next.transition_events,
+        [
+            TransitionEvent::AutoAdvanceTriggered { from_slide: OPEN },
+            TransitionEvent::TransitionStarted {
+                mode: TransitionPlaybackMode::ActualPlayback,
+                layer: TransitionLayerKind::SlideTransition,
+                slide_id: CLOSE,
+                effect_label: "dissolve",
+                duration_ms: 200,
+            },
+            TransitionEvent::TransitionProgressed {
+                slide_id: CLOSE,
+                elapsed_ms: 1,
+                duration_ms: 200,
+                progress_per_mille: 5,
+            },
+        ]
+    );
+    let cancelled = show.cancel_transition().unwrap();
+    assert_eq!(
+        cancelled.transition_events,
+        [
+            TransitionEvent::TransitionCancelled {
+                slide_id: CLOSE,
+                reason: TransitionCancelReason::ExplicitCancel,
+            },
+            TransitionEvent::SoundStopped {
+                slide_id: Some(OPEN),
+                reason: TransitionCancelReason::ExplicitCancel,
+            },
+        ]
+    );
+    assert!(cancelled.transition_state.is_clean());
+    assert_eq!(verify(&source, &[start, waiting, next, cancelled]), Ok(()));
 }
 
 #[test]
@@ -355,6 +416,60 @@ fn matching_frame_numbers_cannot_join_two_fullscreen_sessions() {
         verify(&source, &[start, tick, restart]),
         Err(PlaybackError::Sequence)
     );
+}
+
+#[test]
+fn presenter_only_update_must_preview_the_exact_next_visible_slide() {
+    let source = deck(25);
+    let mut show = controller(&source);
+    let elapsed = Duration::from_millis(1);
+    let trace = [
+        show.enter_fullscreen().unwrap(),
+        show.tick(elapsed),
+        show.next_slide().unwrap(),
+    ];
+    assert!(trace[1].audience_frames.is_empty());
+    assert_eq!(verify(&source, &trace), Ok(()));
+
+    let mut renamed = source.slides().to_vec();
+    renamed[2].lines = vec!["Revised closing title".into()];
+    let mut replaced = source.slides().to_vec();
+    replaced[2].id = SlideId(281);
+    let mut moved = source.slides().to_vec();
+    moved.remove(1);
+    let mut revealed = source.slides().to_vec();
+    revealed[1].hidden = false;
+    let mut missing = source.slides().to_vec();
+    missing[2].hidden = true;
+    for slides in [renamed, replaced, moved, revealed, missing] {
+        let mut other = controller(&SlideshowDeck::new(slides));
+        other.enter_fullscreen().unwrap();
+        let mut mixed = trace.clone();
+        mixed[1].presenter_frames = other.tick(elapsed).presenter_frames;
+        assert_eq!(verify(&source, &mixed), Err(PlaybackError::Presenter));
+    }
+}
+
+#[test]
+fn last_visible_slide_rejects_a_preview_of_a_hidden_continuation() {
+    let mut slides = deck(25).slides().to_vec();
+    slides.push(SlideshowSlide::new(
+        SlideId(320),
+        true,
+        vec!["Appendix".into()],
+        "Backup material",
+    ));
+    let source = SlideshowDeck::new(slides.clone());
+    let mut show = controller(&source);
+    let mut trace = [show.enter_fullscreen().unwrap(), show.next_slide().unwrap()];
+    assert_eq!(trace[1].presenter_frames[0].next_slide_preview(), None);
+    assert_eq!(verify(&source, &trace), Ok(()));
+
+    slides[3].hidden = false;
+    let mut other = controller(&SlideshowDeck::new(slides));
+    other.enter_fullscreen().unwrap();
+    trace[1].presenter_frames = other.next_slide().unwrap().presenter_frames;
+    assert_eq!(verify(&source, &trace), Err(PlaybackError::Presenter));
 }
 
 #[test]

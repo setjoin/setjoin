@@ -74,14 +74,7 @@ fn response_checks<'a, 'i>(root: Node<'a, 'i>, expect: &Expect<'_>) -> Result<No
     if root.attribute("Destination") != Some(expect.acs_url) {
         return Err(bad("destination", "Destination is not this ACS"));
     }
-    let status = root
-        .children()
-        .find(|c| is_el(*c, SAMLP, "Status"))
-        .and_then(|s| s.children().find(|c| is_el(*c, SAMLP, "StatusCode")))
-        .and_then(|c| c.attribute("Value"));
-    if status != Some(SUCCESS) {
-        return Err(bad("status", "the IdP did not report success"));
-    }
+    check_response_status(root)?;
     if let Some(issuer) = child_els(root, SAML, "Issuer").next() {
         if xml::text_of(issuer) != expect.idp_entity_id {
             return Err(bad("issuer", "Response Issuer is not the registered IdP"));
@@ -93,6 +86,23 @@ fn response_checks<'a, 'i>(root: Node<'a, 'i>, expect: &Expect<'_>) -> Result<No
         (Some(a), None) => Ok(a),
         _ => Err(bad("structure", "exactly one Assertion is required")),
     }
+}
+
+pub(super) fn check_response_status(root: Node<'_, '_>) -> Result<(), Fail> {
+    if root.attribute("Version") != Some("2.0") {
+        return Err(bad("structure", "unsupported SAML response version"));
+    }
+    let invalid = || bad("status", "the IdP did not report success");
+    let mut statuses = child_els(root, SAMLP, "Status");
+    let status = statuses.next().ok_or_else(invalid)?;
+    let mut codes = child_els(status, SAMLP, "StatusCode");
+    if statuses.next().is_some()
+        || codes.next().and_then(|c| c.attribute("Value")) != Some(SUCCESS)
+        || codes.next().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// `InResponseTo` on the Response, when present, must be the expected request.
@@ -154,21 +164,22 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
             "bearer confirmation must not carry NotBefore",
         ));
     }
+    let nanos = |seconds: i64| i128::from(seconds) * 1_000_000_000;
     let scd_end = data
         .attribute("NotOnOrAfter")
-        .and_then(time)
+        .and_then(|value| value.parse::<jiff::Timestamp>().ok())
         .ok_or_else(|| {
             bad(
                 "conditions",
                 "bearer confirmation has no valid NotOnOrAfter",
             )
         })?;
-    if expect.now >= scd_end.saturating_add(skew) {
+    if expect.now >= scd_end.as_second().saturating_add(skew) {
         return Err(bad("conditions", "the assertion has expired"));
     }
     // The replay cache keeps a row until the assertion can no longer be presented, so
     // an assertion that could be presented for years is refused instead.
-    if scd_end > expect.now.saturating_add(MAX_LIFETIME + skew) {
+    if scd_end.as_nanosecond() > nanos(expect.now.saturating_add(MAX_LIFETIME + skew)) {
         return Err(bad(
             "conditions",
             "the assertion's validity is unreasonably long",
@@ -188,19 +199,28 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
     }
     // Conditions: window, audience, nothing unknown.
     let conditions = one(a, "Conditions")?;
-    if let Some(end) = conditions.attribute("NotOnOrAfter") {
-        let end = time(end).ok_or_else(|| bad("conditions", "invalid NotOnOrAfter"))?;
-        if expect.now >= end.saturating_add(skew) {
-            return Err(bad("conditions", "the assertion has expired"));
-        }
+    let bound = |name: &str| {
+        conditions
+            .attribute(name)
+            .map(str::parse::<jiff::Timestamp>)
+            .transpose()
+            .map_err(|_| bad("conditions", "invalid condition timestamp"))
+    };
+    let start = bound("NotBefore")?;
+    let end = bound("NotOnOrAfter")?;
+    // SAML Core 2.5.1.2 requires a strictly ordered interval before clock skew.
+    let effective_end = end.map_or(scd_end, |t| t.min(scd_end));
+    if start.is_some_and(|t| t >= effective_end) {
+        return Err(bad("conditions", "empty assertion validity interval"));
     }
-    if let Some(start) = conditions.attribute("NotBefore") {
-        let start = time(start).ok_or_else(|| bad("conditions", "invalid NotBefore"))?;
-        if expect.now < start.saturating_sub(skew) {
-            return Err(bad("conditions", "the assertion is not yet valid"));
-        }
+    if end.is_some_and(|t| t.as_nanosecond() <= nanos(expect.now.saturating_sub(skew))) {
+        return Err(bad("conditions", "the assertion has expired"));
+    }
+    if start.is_some_and(|t| t.as_nanosecond() > nanos(expect.now.saturating_add(skew))) {
+        return Err(bad("conditions", "the assertion is not yet valid"));
     }
     let mut restrictions = 0;
+    let mut one_time_use = false;
     for condition in conditions.children().filter(Node::is_element) {
         if is_el(condition, SAML, "AudienceRestriction") {
             restrictions += 1;
@@ -213,7 +233,12 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
             if !accepted {
                 return Err(bad("audience", "the assertion is not for this SP"));
             }
-        } else if !is_el(condition, SAML, "OneTimeUse") {
+        } else if is_el(condition, SAML, "OneTimeUse") {
+            if one_time_use {
+                return Err(bad("conditions", "duplicate OneTimeUse"));
+            }
+            one_time_use = true;
+        } else {
             return Err(bad("conditions", "unknown condition"));
         }
     }
@@ -260,7 +285,7 @@ fn assertion_claims(a: Node<'_, '_>, expect: &Expect<'_>) -> Result<Claims, Fail
         assertion_id: id.to_owned(),
         name_id,
         in_response_to: irt.map(str::to_owned),
-        not_on_or_after: scd_end,
+        not_on_or_after: scd_end.as_second(),
         attributes,
     })
 }

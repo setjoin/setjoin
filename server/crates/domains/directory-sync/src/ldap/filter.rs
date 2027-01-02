@@ -1,10 +1,7 @@
-//! Search-filter admission mirroring go-ldap v3.4.14 `CompileFilter`.
-//!
-//! The Go sync accepts an operator filter only when `CompileFilter` accepts it.
-//! This port reproduces that grammar (including its quirks: a lone attribute
-//! with no operator, `\xx` escapes that must be two hex digits) and re-emits
-//! the accepted filter as canonical RFC 4515 text in which every value byte is
-//! hex-escaped, so the wire client builds the same BER Go would send.
+//! Admit bounded LDAP filters and hex-escape assertion bytes for RFC 4515.
+
+// Bound recursive parsing, rendering and destruction of the filter tree.
+const MAX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
@@ -116,28 +113,28 @@ fn rune_at(filter: &str, pos: usize) -> Option<char> {
     filter.get(pos..)?.chars().next()
 }
 
-fn set(filter: &str, mut pos: usize, children: &mut Vec<Node>) -> Option<usize> {
+fn set(filter: &str, mut pos: usize, children: &mut Vec<Node>, depth: usize) -> Option<usize> {
     while pos < filter.len() && filter.as_bytes()[pos] == b'(' {
-        let (child, next) = node(filter, pos + 1)?;
+        let (child, next) = node(filter, pos + 1, depth + 1)?;
         pos = next;
         children.push(child);
     }
-    if pos == filter.len() {
+    if children.is_empty() || filter.as_bytes().get(pos) != Some(&b')') {
         return None;
     }
     Some(pos + 1)
 }
 
-fn node(filter: &str, pos: usize) -> Option<(Node, usize)> {
+fn node(filter: &str, pos: usize, depth: usize) -> Option<(Node, usize)> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     let c = rune_at(filter, pos)?;
     match c {
-        '(' => {
-            let (n, next) = node(filter, pos + 1)?;
-            Some((n, next + 1))
-        }
+        '(' => None,
         '&' | '|' => {
             let mut children = vec![];
-            let next = set(filter, pos + 1, &mut children)?;
+            let next = set(filter, pos + 1, &mut children, depth)?;
             Some((
                 if c == '&' {
                     Node::And(children)
@@ -148,11 +145,44 @@ fn node(filter: &str, pos: usize) -> Option<(Node, usize)> {
             ))
         }
         '!' => {
-            let (child, next) = node(filter, pos + 1)?;
-            Some((Node::Not(Box::new(child)), next))
+            if filter.as_bytes().get(pos + 1) != Some(&b'(') {
+                return None;
+            }
+            let (child, next) = node(filter, pos + 2, depth + 1)?;
+            if filter.as_bytes().get(next) != Some(&b')') {
+                return None;
+            }
+            Some((Node::Not(Box::new(child)), next + 1))
         }
         _ => leaf(filter, pos),
     }
+}
+
+fn key_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+// RFC 4512 allows a descriptor or a dotted numeric OID in both positions.
+fn valid_oid(value: &str) -> bool {
+    if value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return value.bytes().all(key_char);
+    }
+    value.contains('.')
+        && value.split('.').all(|part| {
+            !part.is_empty()
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn valid_attribute(value: &str) -> bool {
+    let mut parts = value.split(';');
+    parts.next().is_some_and(valid_oid)
+        && parts.all(|option| !option.is_empty() && option.bytes().all(key_char))
 }
 
 fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
@@ -181,12 +211,24 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
         if c == ')' {
             break;
         }
+        if matches!(c, '(' | '\0') || (c == '*' && !matches!(kind, Some(Kind::Eq))) {
+            return None;
+        }
         match state {
             State::Attr => {
-                if c == ':' && rest.starts_with(":dn:=") {
-                    (kind, dn, state, pos) = (Some(Kind::Ext), true, State::Condition, pos + 5);
-                } else if c == ':' && rest.starts_with(":dn:") {
-                    (kind, dn, state, pos) = (Some(Kind::Ext), true, State::Rule, pos + 4);
+                if rest
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(":dn:"))
+                {
+                    kind = Some(Kind::Ext);
+                    dn = true;
+                    pos += 4;
+                    if rest.as_bytes().get(4) == Some(&b'=') {
+                        state = State::Condition;
+                        pos += 1;
+                    } else {
+                        state = State::Rule;
+                    }
                 } else if c == ':' && rest.starts_with(":=") {
                     (kind, state, pos) = (Some(Kind::Ext), State::Condition, pos + 2);
                 } else if c == ':' {
@@ -205,7 +247,10 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
                 }
             }
             State::Rule => {
-                if c == ':' && rest.starts_with(":=") {
+                if c == ':' {
+                    if rule.is_empty() || !rest.starts_with(":=") {
+                        return None;
+                    }
                     (state, pos) = (State::Condition, pos + 2);
                 } else {
                     rule.push(c);
@@ -219,7 +264,12 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
             }
         }
     }
-    if pos == filter.len() {
+    if pos == filter.len()
+        || state != State::Condition
+        || (attribute.is_empty() && rule.is_empty())
+        || (!attribute.is_empty() && !valid_attribute(&attribute))
+        || (!rule.is_empty() && !valid_oid(&rule))
+    {
         return None;
     }
     let kind = kind?;
@@ -268,16 +318,22 @@ fn leaf(filter: &str, start: usize) -> Option<(Node, usize)> {
     Some((built, pos + width))
 }
 
-/// `Some(canonical)` when go-ldap `CompileFilter` accepts `filter`.
-pub fn compile(filter: &str) -> Option<String> {
+fn parse(filter: &str, depth: usize) -> Option<Node> {
     if !filter.starts_with('(') {
         return None;
     }
-    let (n, pos) = node(filter, 1)?;
-    if pos != filter.len() {
-        return None;
-    }
-    Some(render(&n))
+    let (n, pos) = node(filter, 1, depth)?;
+    (pos == filter.len()).then_some(n)
+}
+
+/// Reserve the outer AND added by both delta search clients.
+pub(super) fn valid_sync_base(filter: &str) -> bool {
+    parse(filter, 2).is_some()
+}
+
+/// Return the canonical spelling of a complete filter.
+pub fn compile(filter: &str) -> Option<String> {
+    Some(render(&parse(filter, 1)?))
 }
 
 #[cfg(test)]
@@ -314,6 +370,97 @@ mod tests {
             "(=)x",
         ] {
             assert!(compile(f).is_none(), "{f}");
+        }
+    }
+
+    #[test]
+    fn filter_leaves_require_a_complete_assertion() {
+        for invalid in [
+            "(cn:caseExactMatch)",
+            "(cn:dn:)",
+            "(cn::=x)",
+            "(cn:rule:other:=x)",
+            "(:=x)",
+            "(:dn:=x)",
+            "(=*)",
+            "(cn=a(b)",
+            "(cn=a\0b)",
+            "(cn:caseExactMatch:=*)",
+            "(cn>=*)",
+        ] {
+            assert!(crate::ldap::admit_filter(invalid).is_err(), "{invalid:?}");
+            assert_eq!(compile(invalid), None, "{invalid:?}");
+        }
+        for valid in [
+            "(cn=)",
+            "(cn:dn:=)",
+            "(:caseExactMatch:=x)",
+            "(userAccountControl:1.2.840.113556.1.4.803:=2)",
+            r"(cn>=\2a)",
+            r"(cn=a\28\00b)",
+        ] {
+            assert!(crate::ldap::admit_filter(valid).is_ok(), "{valid}");
+            assert!(compile(valid).is_some(), "{valid}");
+        }
+    }
+
+    #[test]
+    fn extensible_dn_flag_is_case_insensitive() {
+        for (input, canonical) in [
+            ("(cn:DN:=x)", r"(cn:dn:=\78)"),
+            ("(cn:Dn:2.5.13.5:=x)", r"(cn:dn:2.5.13.5:=\78)"),
+            ("(:dN:caseExactMatch:=x)", r"(:dn:caseExactMatch:=\78)"),
+        ] {
+            assert!(crate::ldap::admit_filter(input).is_ok());
+            assert_eq!(compile(input).as_deref(), Some(canonical));
+        }
+        assert!(crate::ldap::admit_filter("(:DN:=x)").is_err());
+        assert_eq!(compile("(:DN:=x)"), None);
+    }
+
+    #[test]
+    fn filter_descriptions_and_matching_rules_follow_ldap_syntax() {
+        for invalid in [
+            "(cn =Alice)",
+            "(cn!=Alice)",
+            "(cn;=*)",
+            "(cn;lang_en=Alice)",
+            "(1..2=*)",
+            "(cn:1.02.3:=Alice)",
+            "(:case ExactMatch:=Alice)",
+            "(cn:dn:rule;option:=Alice)",
+        ] {
+            assert!(crate::ldap::admit_filter(invalid).is_err(), "{invalid}");
+            assert_eq!(compile(invalid), None, "{invalid}");
+        }
+        for valid in [
+            "(cn;lang-en=Alice)",
+            "(2.5.4.3;binary=*)",
+            "(:dn:caseExactMatch:=Alice)",
+            "(memberOf:1.2.840.113556.1.4.1941:=cn=team,dc=example)",
+        ] {
+            assert!(crate::ldap::admit_filter(valid).is_ok(), "{valid}");
+            assert!(compile(valid).is_some(), "{valid}");
+        }
+    }
+
+    #[test]
+    fn logical_filters_require_complete_bounded_children() {
+        for invalid in [
+            "(&(a=1)x", "(|(a=1)x", "(!(a=1)x", "(!a=1)", "(&)", "(|)", "((a=1))",
+        ] {
+            assert_eq!(compile(invalid), None, "{invalid}");
+        }
+        for op in ["(!", "(&", "(|"] {
+            let nested = |n| format!("{}(cn=*){}", op.repeat(n), ")".repeat(n));
+            let limit = nested(MAX_DEPTH - 1);
+            assert_eq!(compile(&limit).as_ref(), Some(&limit));
+            assert_eq!(compile(&nested(MAX_DEPTH)), None);
+            assert!(crate::ldap::admit_filter(&limit).is_err());
+            let base = nested(MAX_DEPTH - 2);
+            assert!(crate::ldap::admit_filter(&base).is_ok());
+            let delta = crate::ldap::build_sync_filter(&base, "20260101000000Z");
+            assert!(compile(&delta).is_some());
         }
     }
 

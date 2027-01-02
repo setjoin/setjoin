@@ -186,7 +186,7 @@ impl Delivery<'_> {
                     .ok_or("queue identifier")?;
                 let at = window.timestamp(&row["queued_at"]).await?;
                 let next = window.timestamp(&row["next_attempt_at"]).await?;
-                expected.push(json!({"id":pk,"attempt_count":0,"dedup_key":null,"delivered_at":null,"dkim_signed":false,"forward_unwrap_links":false,"from_addr":"invite@host.test","last_error":null,"mailbox_id":null,"message_id":id,"message_pk":null,"next_attempt_at":next,"queued_at":at,"raw_ref":reference,"rcpt_addrs":[self.email],"status":"pending"}));
+                expected.push(json!({"id":pk,"attempt_count":0,"dedup_key":null,"delivered_at":null,"dkim_signed":false,"forward_unwrap_links":false,"requires_binarymime":false,"from_addr":"invite@host.test","last_error":null,"mailbox_id":null,"message_id":id,"message_pk":null,"next_attempt_at":next,"queued_at":at,"raw_ref":reference,"rcpt_addrs":[self.email],"status":"pending"}));
             }
         }
         check::same("outbound queue", &json!(expected), &json!(actual))?;

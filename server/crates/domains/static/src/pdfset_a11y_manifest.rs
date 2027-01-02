@@ -99,9 +99,9 @@ impl ShellManifest<'_> {
     pub fn content_security_policy(&self) -> Result<String, Rejection> {
         let script = self.dom_script;
         script.check("text/javascript; charset=utf-8", MAX_SCRIPT_BYTES)?;
-        if !std::str::from_utf8(script.bytes)
-            .is_ok_and(|text| !text.trim().is_empty() && !text.contains('\0'))
-        {
+        if !std::str::from_utf8(script.bytes).is_ok_and(|text| {
+            !text.contains('\0') && text.chars().any(|c| c != '\u{feff}' && !c.is_whitespace())
+        }) {
             return Err(Rejection::InvalidScript);
         }
         let (compilation, workers) = match self.wasm_viewport {
@@ -185,13 +185,17 @@ impl Labels {
                 || !label.chars().any(char::is_alphanumeric)
                 || label.chars().any(|c| {
                     c.is_control()
-                        || matches!(c, '<' | '>' | '\u{061c}' | '\u{200b}'..='\u{200f}'
-                            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                        || matches!(c, '<' | '>' | '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                            // Hangul fillers are alphabetic but render as blank space.
+                            | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
                 })
             {
                 return Err(Rejection::InvalidLabel);
             }
-            if !seen.insert(label.to_lowercase()) {
+            let name = label.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !seen.insert(name.to_lowercase()) {
                 return Err(Rejection::AmbiguousLabel);
             }
         }
@@ -393,7 +397,7 @@ mod tests {
             SCRIPT.check("text/javascript; charset=utf-8", SCRIPT.bytes.len() - 1),
             Err(Rejection::AssetSize)
         );
-        for bytes in [b"".as_slice(), b" \t", b"\xff", b"a\0"] {
+        for bytes in [b"".as_slice(), b" \t", b"\xef\xbb\xbf \t", b"\xff", b"a\0"] {
             let integrity = sha256_sri(bytes);
             let shell = ShellManifest {
                 dom_script: Asset {
@@ -410,6 +414,16 @@ mod tests {
             };
             assert_eq!(shell.content_security_policy(), Err(error));
         }
+        let bytes = b"\xef\xbb\xbfstart();";
+        let shell = ShellManifest {
+            dom_script: Asset {
+                bytes,
+                integrity: &sha256_sri(bytes),
+                ..SCRIPT
+            },
+            ..DOM
+        };
+        assert!(shell.content_security_policy().is_ok());
         for bytes in [b"\0asm".as_slice(), b"\0asm\x02\0\0\0"] {
             let integrity = sha256_sri(bytes);
             let wasm = Asset {
@@ -531,6 +545,25 @@ mod tests {
     }
 
     #[test]
+    fn status_labels_must_remain_distinct_after_accessible_name_whitespace_collapse() {
+        let mut data = bundle();
+        for label in [
+            "Live  captions",
+            "Live\u{00a0}captions",
+            "Live \u{202f}\u{3000}captions",
+        ] {
+            data["en"]["unavailable"] = json!(label);
+            assert_eq!(
+                check_bundle(data.to_string().as_bytes()),
+                Err(Rejection::AmbiguousLabel),
+                "{label:?}"
+            );
+        }
+        data["en"]["unavailable"] = json!("Service\u{00a0}lost");
+        assert_eq!(check_bundle(data.to_string().as_bytes()), Ok(()));
+    }
+
+    #[test]
     fn labels_are_unambiguous_bounded_plain_text_in_every_locale() {
         let mut data = bundle();
         for invalid in [
@@ -540,7 +573,13 @@ mod tests {
             "Join\nnow",
             "<b>Join</b>",
             "J\u{202e}oin",
+            "Jo\u{00ad}in",
+            "Mu\u{034f}te",
             "\u{200b}",
+            "\u{115f}",
+            "\u{1160}",
+            "\u{3164}",
+            "\u{ffa0}",
         ] {
             data["en"]["join"] = json!(invalid);
             assert_eq!(

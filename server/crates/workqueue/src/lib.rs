@@ -42,6 +42,9 @@ pub use worker::{
 /// `work_dead_letters.last_error` (matching the V290 `CHECK` constraint).
 pub const MAX_ERROR_BYTES: usize = 4096;
 
+#[cfg(feature = "worker")]
+const UNDECODABLE_PAYLOAD: &str = "undecodable work payload";
+
 /// Content-free wakeup bus channel for durable work queue notifications.
 pub const WORK_WAKEUP_CHANNEL: &str = "work";
 
@@ -61,6 +64,12 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &input[..end]
+}
+
+// PostgreSQL text rejects embedded NULs. Keep the replacement one byte wide.
+#[cfg(feature = "worker")]
+fn error_text(error: &str) -> String {
+    truncate_utf8_bytes(error, MAX_ERROR_BYTES).replace('\0', "?")
 }
 
 /// Receipt returned by `work_enqueue` / `work_enqueue_app`.
@@ -175,6 +184,7 @@ pub struct DeadLetter {
     pub id: i64,
     pub work_item_id: i64,
     pub kind: String,
+    /// For undecodable work, a string preserving PostgreSQL's JSONB text for inspection.
     pub payload: serde_json::Value,
     pub idempotency_key: Option<String>,
     pub priority: i16,
@@ -260,28 +270,41 @@ impl BackoffPolicy {
 
     /// Compute the unjittered capped exponential delay for 1-based `attempt`.
     pub fn uncapped_base_delay(&self, attempt: i32) -> Duration {
-        let shift = attempt.saturating_sub(1).clamp(0, 20) as u32;
-        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-        self.base.saturating_mul(factor).min(self.max)
+        let mut delay = self.base.min(self.max);
+        // Even a 1 ns base reaches Duration::MAX within 94 doublings.
+        for _ in 1..attempt {
+            if delay.is_zero() || delay == self.max {
+                break;
+            }
+            delay = delay.saturating_mul(2).min(self.max);
+        }
+        delay
     }
 
     /// Compute a jittered delay uniformly distributed in `[0.5 * d, 1.0 * d]`
     /// using `ring::rand::SystemRandom`, capped at `self.max`.
     pub fn jittered_delay(&self, attempt: i32) -> Duration {
         let ceiling = self.uncapped_base_delay(attempt);
-        let max_nanos = ceiling.as_nanos().min(u64::MAX as u128) as u64;
-        if max_nanos <= 1 {
+        let choices = ceiling.as_nanos() / 2 + 1;
+        if choices == 1 {
             return ceiling;
         }
-        let half = max_nanos / 2;
-        let span = max_nanos - half;
-        let mut bytes = [0u8; 8];
-        let sample = match SystemRandom::new().fill(&mut bytes) {
-            Ok(()) => u64::from_le_bytes(bytes),
-            Err(_) => span,
-        };
-        let offset = sample % (span.saturating_add(1).max(1));
-        Duration::from_nanos((half + offset).min(max_nanos))
+        // Reject the incomplete final range to avoid modulo bias.
+        let limit = u128::MAX - u128::MAX % choices;
+        let rng = SystemRandom::new();
+        loop {
+            let mut bytes = [0u8; 16];
+            if rng.fill(&mut bytes).is_err() {
+                return ceiling;
+            }
+            let sample = u128::from_le_bytes(bytes);
+            if sample < limit {
+                let offset = sample % choices;
+                let secs = (offset / 1_000_000_000) as u64;
+                let nanos = (offset % 1_000_000_000) as u32;
+                return ceiling - Duration::new(secs, nanos);
+            }
+        }
     }
 }
 
@@ -289,6 +312,12 @@ pub(crate) fn sanitize_delay_secs(delay_secs: f64) -> Result<f64, WorkQueueError
     if !delay_secs.is_finite() {
         return Err(WorkQueueError::InvalidArgument(
             "delay_secs must be finite".into(),
+        ));
+    }
+    // make_interval stores seconds as signed microseconds.
+    if delay_secs * 1_000_000.0 >= i64::MAX as f64 {
+        return Err(WorkQueueError::InvalidArgument(
+            "delay_secs exceeds the PostgreSQL interval range".into(),
         ));
     }
     Ok(delay_secs.max(0.0))
@@ -385,8 +414,9 @@ pub(crate) fn parse_stats_row(rows: &[Row]) -> Result<WorkQueueStats, WorkQueueE
 #[cfg(feature = "operator")]
 pub(crate) fn parse_dead_letter_row(row: &Row) -> Result<DeadLetter, String> {
     let payload_str: String = row.try_get(3).map_err(|e| format!("payload: {e}"))?;
-    let payload: serde_json::Value =
-        serde_json::from_str(&payload_str).map_err(|e| format!("parse payload json: {e}"))?;
+    let last_error: String = row.try_get(8).map_err(|e| format!("last_error: {e}"))?;
+    let payload =
+        serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::String(payload_str));
     Ok(DeadLetter {
         id: row.try_get(0).map_err(|e| format!("id: {e}"))?,
         work_item_id: row.try_get(1).map_err(|e| format!("work_item_id: {e}"))?,
@@ -398,7 +428,7 @@ pub(crate) fn parse_dead_letter_row(row: &Row) -> Result<DeadLetter, String> {
         priority: row.try_get(5).map_err(|e| format!("priority: {e}"))?,
         attempts: row.try_get(6).map_err(|e| format!("attempts: {e}"))?,
         max_attempts: row.try_get(7).map_err(|e| format!("max_attempts: {e}"))?,
-        last_error: row.try_get(8).map_err(|e| format!("last_error: {e}"))?,
+        last_error,
         failed_by: row.try_get(9).map_err(|e| format!("failed_by: {e}"))?,
         enqueued_at: row.try_get(10).map_err(|e| format!("enqueued_at: {e}"))?,
         dead_lettered_at: row
@@ -434,6 +464,36 @@ mod tests {
         let truncated = truncate_utf8_bytes(&cjk, MAX_ERROR_BYTES);
         assert!(truncated.len() <= MAX_ERROR_BYTES);
         assert_eq!(truncated.len(), 4095);
+    }
+
+    #[test]
+    fn rejects_delays_that_overflow_postgres_interval_microseconds() {
+        for delay in [Duration::MAX.as_secs_f64(), f64::MAX, 9_223_372_036_855.0] {
+            assert!(matches!(
+                sanitize_delay_secs(delay),
+                Err(WorkQueueError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(sanitize_delay_secs(3600.5), Ok(3600.5));
+    }
+
+    #[test]
+    fn backoff_reaches_the_configured_cap_across_the_full_duration_range() {
+        let cap = Duration::from_secs(3600);
+        let policy = BackoffPolicy::new(Duration::from_millis(1), cap);
+        assert_eq!(policy.uncapped_base_delay(i32::MIN), policy.base);
+        assert_eq!(
+            policy.uncapped_base_delay(22),
+            Duration::from_millis(1 << 21)
+        );
+        assert_eq!(policy.uncapped_base_delay(23), cap);
+        assert_eq!(policy.uncapped_base_delay(i32::MAX), cap);
+
+        let zero = BackoffPolicy::new(Duration::ZERO, Duration::MAX);
+        assert_eq!(zero.jittered_delay(i32::MAX), Duration::ZERO);
+        let wide = BackoffPolicy::new(Duration::from_nanos(1), Duration::MAX);
+        assert_eq!(wide.uncapped_base_delay(i32::MAX), Duration::MAX);
+        assert!(wide.jittered_delay(i32::MAX) > Duration::MAX / 2);
     }
 
     #[test]

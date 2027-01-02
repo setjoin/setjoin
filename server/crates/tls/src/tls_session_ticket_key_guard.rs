@@ -214,7 +214,12 @@ impl<C: Checks, W: FnMut(u64)> Guard<C, W> {
     /// that fail admission. A terminal issuer permits immediate replacement.
     pub fn rotate(&mut self, epoch: &Epoch<'_>, now: i64) -> Result<(), Denial> {
         let binding = self.binding(epoch)?;
-        if self.installed(&binding)?
+        let installed = self.installed(&binding)?;
+        let expires_at = self.clock(now, self.policy.max_lifetime_secs)?;
+        let rotate_at = self.clock(now, self.policy.rotation_secs)?;
+        // A failed replacement must not let clock rollback reopen issuance.
+        self.last_now = now;
+        if installed
             || self
                 .history
                 .last()
@@ -222,8 +227,6 @@ impl<C: Checks, W: FnMut(u64)> Guard<C, W> {
         {
             return Err(Denial::StaleGeneration);
         }
-        let expires_at = self.clock(now, self.policy.max_lifetime_secs)?;
-        let rotate_at = self.clock(now, self.policy.rotation_secs)?;
         if self.history.len() >= MAX_EPOCHS_PER_TENANT {
             return Err(Denial::Capacity);
         }
@@ -422,6 +425,10 @@ mod tests {
             guard.rotate(&epoch(2, &a), 10),
             Err(Denial::StaleGeneration)
         );
+        assert_eq!(
+            guard.authorize(&epoch(2, &a), Status::Live, ISSUE, 9),
+            Err(Denial::InvalidClock)
+        );
         assert_eq!(guard.rotate(&epoch(2, &b), 10), Err(Denial::InvalidBinding));
         assert_eq!(
             guard.rotate(&epoch(1, &b), 10),
@@ -465,6 +472,14 @@ mod tests {
         );
         guard.authorize(&b, Status::Live, ISSUE, 10).unwrap();
         assert_eq!(guard.rotate(&c, 20), Err(Denial::OverlapLimit));
+        assert_eq!(
+            guard.authorize(&b, Status::Live, ISSUE, 19),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(
+            guard.authorize(&b, Status::Live, ISSUE, 20),
+            Err(Denial::CannotIssue)
+        );
         guard
             .authorize(&a, Status::Live, Usage::Decrypt, 29)
             .unwrap();
@@ -576,6 +591,10 @@ mod tests {
         assert_eq!(
             guard.rotate(&epoch(limit + 1, &b), 20),
             Err(Denial::Capacity)
+        );
+        assert_eq!(
+            guard.authorize(&current, Status::Live, ISSUE, 19),
+            Err(Denial::InvalidClock)
         );
         guard.retire(&current).unwrap();
         assert_eq!(guard.retire(&current), Err(Denial::Retired));

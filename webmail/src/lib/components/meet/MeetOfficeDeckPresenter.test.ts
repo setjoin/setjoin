@@ -82,6 +82,12 @@ describe('Meet Office deck controls', () => {
 		expect(badge).toHaveTextContent('Recording cues synced');
 	});
 
+	it.each(['synced', null])('rejects a cue without a checkpoint acknowledgment: %s', (recordingCue) => {
+		setup({}, { recordingCue: recordingCue as unknown as Props['recordingCue'] });
+		expect(screen.getByText('Recording sync unavailable')).toBeVisible();
+		expect(screen.queryByText('Recording cues synced')).toBeNull();
+	});
+
 	it.each([NaN, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1])('reports malformed cue sequence %s as unavailable', (checkpointSeq) => {
 		setup({}, { recordingCue: { presentationId: 42, checkpointSeq } });
 		expect(screen.getByText('Recording sync unavailable')).toBeVisible();
@@ -158,6 +164,19 @@ describe('Meet Office deck controls', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		await fireEvent.click(button('Stop presenting'));
 		expect(presentation.end).toHaveBeenCalledTimes(1);
+	});
+
+	it('withdraws ambiguous handoff controls when a second name claims the same participant ID', async () => {
+		const { rerender, presentation } = setup();
+		await fireEvent.click(button('Hand off'));
+		expect(button('Sam')).toBeVisible();
+		await rerender({ handoffTargets: [
+			{ participantId: 8, displayName: 'Sam' },
+			{ participantId: 8, displayName: 'Pat' },
+		] });
+		expect(screen.getByText(/No one is available/)).toBeVisible();
+		expect(screen.queryByText(/Sam|Pat/)).toBeNull();
+		expect(presentation.grantPresenter).not.toHaveBeenCalled();
 	});
 
 	it('names a handoff target with its participant ID when the display name is blank', async () => {

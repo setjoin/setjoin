@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { SvelteURL } from 'svelte/reactivity';
 	import { firstEnabledApp } from '$lib/stores/session';
 	import { homeLabelFor } from '$lib/nav/pageTitle';
 	import { goto } from '$app/navigation';
@@ -86,7 +87,8 @@
 	function readOAuthParams() {
 		const sp = page.url.searchParams;
 		const scope = sp.get('scope')?.trim() || undefined;
-		const state = sp.get('state')?.trim() || undefined;
+		// OAuth state is opaque and must round-trip exactly (RFC 6749 §4.1.2).
+		const state = sp.get('state') || undefined;
 		return {
 			client_id: sp.get('client_id') ?? '',
 			redirect_uri: sp.get('redirect_uri') ?? '',
@@ -97,6 +99,33 @@
 			scope,
 			state,
 		};
+	}
+
+	function matchesApprovalRedirect(
+		{ redirectTo, code }: { redirectTo?: unknown; code?: unknown },
+		consent: OAuthPreview
+	): boolean {
+		if (typeof redirectTo !== 'string') return false;
+		const target = new SvelteURL(redirectTo);
+		const expected = new SvelteURL(consent.redirectUri);
+		const codes = target.searchParams.getAll('code');
+		const states = target.searchParams.getAll('state');
+		if (codes.length !== 1 || !codes[0] || target.searchParams.has('error')) return false;
+		if (code !== undefined && code !== codes[0]) return false;
+		if (consent.state ? states.length !== 1 || states[0] !== consent.state : states.length !== 0) {
+			return false;
+		}
+		// Keep the registered query intact while allowing OAuth response extensions.
+		for (const name of expected.searchParams.keys()) {
+			const original = expected.searchParams.getAll(name);
+			const returned = target.searchParams.getAll(name);
+			if (original.length !== returned.length || original.some((value, i) => value !== returned[i])) {
+				return false;
+			}
+		}
+		target.search = '';
+		expected.search = '';
+		return target.href === expected.href;
 	}
 
 	function isUnknownOutcomeProblem(
@@ -168,6 +197,7 @@
 
 		const query = readOAuthParams();
 		if (
+			Object.keys(query).some((name) => page.url.searchParams.getAll(name).length > 1) ||
 			!query.client_id ||
 			!query.redirect_uri ||
 			query.response_type !== 'code' ||
@@ -197,7 +227,23 @@
 				: false;
 
 			if (previewRes.data) {
-				preview = previewRes.data;
+				const data = previewRes.data;
+				if (
+					data.clientId !== query.client_id ||
+					data.redirectUri !== query.redirect_uri ||
+					data.resource !== query.resource ||
+					data.codeChallengeMethod !== query.code_challenge_method ||
+					(data.state || undefined) !== query.state ||
+					!Array.isArray(data.scopes) ||
+					!data.scopes.every((scope) => typeof scope === 'string' && scope.trim().length > 0) ||
+					// Approval resubmits the requested scope, so every submitted scope must be visible.
+					query.scope?.split(' ').some((scope) => !data.scopes.includes(scope))
+				) {
+					errorState = 'error';
+					errorMessage = t('agent.oauth.load_error');
+					return;
+				}
+				preview = data;
 				return;
 			}
 
@@ -331,7 +377,7 @@
 				return;
 			}
 
-			if (data?.redirectTo) {
+			if (data?.redirectTo && matchesApprovalRedirect(data, submittedPreview)) {
 				reauthOpen = false;
 				window.location.assign(data.redirectTo);
 				receipt = 'approved';

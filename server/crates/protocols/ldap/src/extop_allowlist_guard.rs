@@ -5,7 +5,7 @@
 //! enforce the password policy, verify credentials and recheck authority.
 #![forbid(unsafe_code)]
 
-use crate::control_allowlist::MAX_OID_BYTES;
+use crate::control_allowlist::numeric_oid;
 use crate::password_modify_policy_guard::{Account, MAX_ATTEMPTS, MAX_WINDOW_SECONDS};
 use crate::sasl_ssf_floor_guard::{Tls, MIN_SENSITIVE_SSF};
 use ldap3_proto::proto::{OID_PASSWORD_MODIFY, OID_WHOAMI};
@@ -316,14 +316,7 @@ fn classify(
         actor.require_direct_user(tenant)?;
     }
     let oid = request.oid;
-    if oid.len() > MAX_OID_BYTES
-        || !oid.contains('.')
-        || !oid.split('.').all(|arc| {
-            !arc.is_empty()
-                && (arc.len() == 1 || !arc.starts_with('0'))
-                && arc.bytes().all(|b| b.is_ascii_digit())
-        })
-    {
+    if !numeric_oid(oid) {
         return Err(Denied::InvalidOid);
     }
     if request.value.is_some_and(|bytes| bytes.len() > cap) {
@@ -425,6 +418,7 @@ fn take(input: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Denied> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control_allowlist::MAX_OID_BYTES;
     use Denied::*;
     use Operation::*;
 
@@ -515,6 +509,9 @@ mod tests {
             "1.2.",
             "01.2",
             "1.00",
+            "3.0",
+            "0.40",
+            "1.40.1",
             "1.+2",
             " 1.2",
             "1.2\n",
@@ -524,7 +521,8 @@ mod tests {
             "1.2\u{115f}",
             "1.\u{fe00}2",
             "1.3.6.1.4.1.4203.1.11.03",
-            &format!("1.{}", "9".repeat(MAX_OID_BYTES - 1)),
+            &format!("1.{}", "9".repeat(MAX_OID_BYTES - 2)),
+            &format!("2.{}", "9".repeat(MAX_OID_BYTES - 1)),
         ] {
             assert_eq!(check(Request { oid, ..WHO }, TLS), Err(InvalidOid));
         }
@@ -533,7 +531,7 @@ mod tests {
             "1.3.6.1.1.8",
             "1.3.6.1.4.1.4203.1.11.3.0",
             "1.3.6.1.4.1.1466.200370",
-            &format!("1.{}", "9".repeat(MAX_OID_BYTES - 2)),
+            &format!("2.{}", "9".repeat(MAX_OID_BYTES - 2)),
         ] {
             assert_eq!(check(Request { oid, ..WHO }, TLS), Err(NotAllowed));
         }

@@ -4,6 +4,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
+use setjoin_office_docx::review::{Attribution, ReviewDocument};
 use setjoin_office_docx::{
     apply_user_draft_edit, compute_data_table_content_sha256, export_document_pdf, generate_batch,
     parse_csv, retry_failed_rows, BatchConfigError, BatchError, BatchGenerationConfig,
@@ -129,6 +130,87 @@ fn each_pass_matches_its_full_document_and_addressed_draft() {
         assert_eq!(draft.draft_version, 1);
         assert!(!draft.is_protected_from_overwrite());
     }
+}
+
+#[test]
+fn review_merge_selects_the_same_page_as_the_reopened_accepted_copy() {
+    let (_, table, mut config) = passes();
+    let mut review = ReviewDocument::from_paragraphs([
+        "Route to {{address}}",
+        "Pass {{code}} for {{name}}",
+        "Doors open at noon",
+        "Archive {{code}}",
+    ])
+    .expect("review");
+    let author =
+        |id| Attribution::parse(id, "PrivateReviewer", "2024-06-15T09:15:00Z").expect("author");
+    // Establish the old version with a break on the instructions and archive.
+    review
+        .track_paragraph_format_change(
+            1,
+            r#"<w:pageBreakBefore w:val="off"/><w:spacing w:before="777"/>"#,
+            author(1),
+        )
+        .expect("old pass");
+    for i in [2, 3] {
+        review
+            .track_paragraph_format_change(i, "<w:pageBreakBefore/>", author(i as u32))
+            .expect("initial break");
+    }
+    review.accept_all();
+    let old = review.clone();
+    // Move one break to the pass. The last static break must remain in place.
+    review
+        .track_paragraph_format_change(
+            1,
+            r#"<w:keepLines/><w:pageBreakBefore/><w:spacing w:before="80"/>
+               <w:jc w:val="center"/><w:rPr><w:vanish w:val="PrivateData"/></w:rPr>"#,
+            author(4),
+        )
+        .expect("new pass");
+    review
+        .track_paragraph_format_change(2, r#"<w:pageBreakBefore w:val="0"/>"#, author(5))
+        .expect("no break before instructions");
+    let before = review.clone();
+    let mut accepted = review.clone();
+    accepted.accept_all();
+    let mut rejected = review.clone();
+    rejected.reject_all();
+    assert_eq!(rejected, old);
+
+    for (source, show_pass) in [(&review, true), (&accepted, true), (&rejected, false)] {
+        let template = MailMergeTemplate::from_review_document(source).expect("review template");
+        config.expected_template_sha256 = Some(template.template_sha256().to_owned());
+        let batch = generate_batch(&template, &table, &config, &BTreeMap::new()).expect("page two");
+        assert_eq!(batch.generated_count(), 3, "{:?}", batch.rows);
+        for (row, code) in batch.rows.iter().zip(["0017", "0042", "0098"]) {
+            let item = row.item.as_ref().expect("recipient");
+            let xml = support::document_text(&item.docx.bytes);
+            assert!(
+                !xml.contains("Private")
+                    && !xml.contains("pPrChange")
+                    && !xml.contains("2024-06-15")
+            );
+            assert_eq!(xml.contains(r#"<w:spacing w:before="80"/>"#), show_pass);
+            assert_eq!(xml.contains(r#"<w:spacing w:before="777"/>"#), !show_pass);
+            let reopened = Document::open(&item.docx.bytes).expect("reopen full letter");
+            assert_eq!(
+                support::paragraph_texts(&reopened)[3],
+                format!("Archive {code}")
+            );
+            let selected = export_document_pdf(&reopened, &config.pdf_options).expect("re-export");
+            assert_eq!(selected.total_pages, 3);
+            assert_eq!(selected.exported_pages, [2]);
+            assert_eq!(selected.bytes, item.pdf.bytes);
+            let pdf = String::from_utf8_lossy(&item.pdf.bytes);
+            assert_eq!(pdf.contains(&format!("Pass {code} for")), show_pass);
+            assert!(pdf.contains("Doors open at noon"));
+            assert!(
+                !pdf.contains("Route to") && !pdf.contains("Archive") && !pdf.contains("Private")
+            );
+        }
+    }
+    assert_eq!(review, before);
 }
 
 #[test]

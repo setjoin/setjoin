@@ -52,7 +52,7 @@ impl FlowDocument {
             return Err(Limit("XML bytes"));
         }
         xml.push_str(&self.xml[cursor..]);
-        self.body = parse::body(&xml, self.package.as_ref().map(|p| &p.images))?;
+        self.body = parse::body(&xml, self.package.as_ref())?;
         self.xml = xml;
         self.modified = true;
         Ok(())
@@ -120,10 +120,14 @@ impl FlowDocument {
                     .find(|c| c.column == col && c.merge == Some(VerticalMerge::Continue))
             });
             let span = through.map_or(1, |c| c.span);
-            if through.is_some() && values[col..col + span].iter().any(|v| !v.is_empty()) {
-                return Err(Invalid("covered cell value"));
+            if through.is_some() {
+                if values[col..col + span].iter().any(|v| !v.is_empty()) {
+                    return Err(Invalid("covered cell value"));
+                }
+                row.push_str(&cell_xml(span, true, "<w:p/>"));
+            } else {
+                row.push_str(&cell_xml(span, false, &plain(values[col])?));
             }
-            row.push_str(&cell_xml(span, through.is_some(), &plain(values[col])?));
             if row.len() > MAX_XML {
                 return Err(Limit("row XML"));
             }
@@ -151,16 +155,17 @@ impl FlowDocument {
                     .iter()
                     .find(|r| r.column == c.column && r.merge == Some(VerticalMerge::Restart))
                 {
+                    if source.scoped || c.scoped {
+                        return Err(Invalid("row promotion would change XML scope"));
+                    }
                     patches.push((
                         c.merge_tag.clone().ok_or(Invalid("merge tag"))?,
                         r#"<w:vMerge w:val="restart"/>"#.into(),
                     ));
                     let mut content = self.xml[source.contents.clone()].to_owned();
-                    if c.paragraphs
-                        .iter()
-                        .flat_map(|p| &p.runs)
-                        .any(|run| !run.text.is_empty())
-                    {
+                    // A hidden label is still source content. Only discard
+                    // a continuation's mandatory empty paragraph.
+                    if !c.placeholder {
                         content.push_str(&self.xml[c.contents.clone()]);
                     }
                     patches.push((c.contents.clone(), content));
@@ -254,7 +259,11 @@ impl FlowDocument {
                 .iter()
                 .find(|c| c.column == column)
                 .ok_or(Invalid("column"))?;
-            if !cell.simple || cell.merge.is_some() || span.is_some_and(|s| s != cell.span) {
+            if !cell.simple
+                || cell.scoped
+                || cell.merge.is_some()
+                || span.is_some_and(|s| s != cell.span)
+            {
                 return Err(Invalid("unsafe vertical merge"));
             }
             span = Some(cell.span);
@@ -300,6 +309,26 @@ impl FlowDocument {
     pub fn move_image(&mut self, id: u32, block: usize) -> Result<()> {
         let source = self.image(id)?.range.clone();
         let p = self.paragraph(block)?.range.clone();
+        {
+            let doc =
+                package::parse_xml(package::DOCUMENT_PART, &self.xml).map_err(FlowError::Open)?;
+            let parent = doc
+                .descendants()
+                .find(|n| n.is_element() && n.range() == source)
+                .and_then(|n| n.parent_element())
+                .ok_or(Invalid("drawing run"))?;
+            let dest = doc
+                .descendants()
+                .find(|n| n.is_element() && n.range() == p)
+                .ok_or(Invalid("drawing destination"))?;
+            if parent
+                .namespaces()
+                .any(|ns| dest.lookup_namespace_uri(ns.name()) != Some(ns.uri()))
+                || parent.default_namespace() != dest.default_namespace()
+            {
+                return Err(Invalid("drawing move would change XML scope"));
+            }
+        }
         let run = format!("<w:r>{}</w:r>", &self.xml[source.clone()]);
         let (target, insert) = if let Some(i) = self.xml[p.clone()].rfind("</") {
             let at = p.start + i;
@@ -386,5 +415,36 @@ impl FlowDocument {
             }
         }
         self.replace(patches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::WML_NS;
+
+    #[test]
+    fn incomplete_grid_rolls_back_all_patches() -> Result<()> {
+        let xml = format!(
+            "<w:document xmlns:w='{WML_NS}'><w:body><w:tbl>\
+             <w:tblGrid><w:gridCol w:w='600'/><w:gridCol w:w='600'/></w:tblGrid>\
+             <w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>\
+             </w:tbl></w:body></w:document>"
+        );
+        let mut doc = FlowDocument::from_xml(&xml)?;
+        // A valid first patch must not leak through when the second leaves a gap.
+        let cells = &doc.table(0)?.rows[0].cells;
+        let patches = vec![
+            (cells[0].contents.clone(), plain("changed")?),
+            (cells[1].range.clone(), String::new()),
+        ];
+        let result = doc.replace(patches);
+        assert!(matches!(result, Err(Invalid("incomplete grid"))));
+        assert_eq!(doc.xml(), xml);
+        assert!(!doc.modified);
+        assert_eq!(doc.table(0)?.rows[0].cells.len(), 2);
+        doc.insert_row(0, 1, &["A", "B"])?;
+        assert_eq!(doc.table(0)?.rows.len(), 2);
+        Ok(())
     }
 }

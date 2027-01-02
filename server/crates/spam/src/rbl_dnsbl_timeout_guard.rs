@@ -232,9 +232,17 @@ fn valid_zone(zone: &str, reverse_len: usize) -> bool {
     };
     suffix.len() >= 2
         && suffix.bytes().all(|b| b.is_ascii_alphabetic())
-        && !["localhost", "local", "internal", "arpa"]
-            .iter()
-            .any(|s| suffix.eq_ignore_ascii_case(s))
+        && ![
+            "localhost",
+            "local",
+            "internal",
+            "arpa",
+            "onion",
+            "invalid",
+            "alt",
+        ]
+        .iter()
+        .any(|s| suffix.eq_ignore_ascii_case(s))
         && zone.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -339,7 +347,9 @@ impl<'a> Batch<'a> {
                     return Poll::Ready(Answer::Timeout);
                 }
                 let reply = query.as_mut().poll(cx);
-                if start.elapsed() >= self.timeout {
+                if start.elapsed() >= self.timeout
+                    || (reply.is_ready() && timer.as_mut().poll(cx).is_ready())
+                {
                     Poll::Ready(Answer::Timeout)
                 } else {
                     reply
@@ -584,6 +594,9 @@ mod tests {
             "bl.example.",
             "bl",
             "bl.local",
+            "bl.OnIoN",
+            "bl.INVALID",
+            "bl.alt",
             "1.1.1.1",
             "-bl.example",
             "bl-.example",
@@ -693,6 +706,35 @@ mod tests {
             result.as_mut().poll(&mut cx),
             Poll::Ready(Verdict::TempFail)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_reached_during_lookup_poll_prevents_a_clean_verdict() -> Result<(), Denial> {
+        use std::cell::Cell;
+
+        for (strict, expected) in [(true, Verdict::TempFail), (false, Verdict::Inconclusive)] {
+            let elapsed = Cell::new(false);
+            let batch = guard()?.admit(7, 0, Policy { strict, ..POLICY }, PEER, ONE)?;
+            let result = poll(batch.resolve(
+                |_, _| {
+                    poll_fn(|_| {
+                        elapsed.set(true);
+                        Poll::Ready(Answer::NoData)
+                    })
+                },
+                |_| {
+                    poll_fn(|_| {
+                        if elapsed.get() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                },
+            ));
+            assert_eq!(result, Poll::Ready(expected));
+        }
         Ok(())
     }
 

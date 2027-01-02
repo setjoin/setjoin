@@ -2,6 +2,7 @@
 // overflow tile; the live region announces join/leave.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
+import { SvelteMap } from 'svelte/reactivity';
 import type { Participant } from 'livekit-client';
 
 const getPresence = vi.fn<(...args: unknown[]) => Promise<Record<string, boolean>>>();
@@ -23,8 +24,8 @@ function fakeParticipant(identity: string): Participant {
 		isCameraEnabled: false,
 		isMicrophoneEnabled: true,
 		isScreenShareEnabled: false,
-		videoTrackPublications: new Map(),
-		audioTrackPublications: new Map(),
+		videoTrackPublications: new SvelteMap(),
+		audioTrackPublications: new SvelteMap(),
 	} as unknown as Participant;
 }
 
@@ -57,6 +58,18 @@ describe('MeetingRoom gallery cap', () => {
 });
 
 describe('MeetingRoom a11y live region', () => {
+	it('announces joins and departures together on a single roster update', async () => {
+		const bob = fakeParticipant('u:2');
+		bob.name = 'Bob';
+		const alice = fakeParticipant('u:3');
+		alice.name = 'Alice';
+		const { rerender } = render(MeetingRoom, { localParticipant: local, remoteParticipants: [bob] });
+		await rerender({ localParticipant: local, remoteParticipants: [alice] });
+		const text = screen.getAllByRole('status')[0].textContent;
+		expect(text).toContain('Alice joined');
+		expect(text).toContain('Bob left');
+	});
+
 	it('announces when a participant joins', async () => {
 		const { rerender } = render(MeetingRoom, { localParticipant: local, remoteParticipants: [], view: 'gallery' });
 		expect(screen.getByRole('status', { name: '' }).textContent).toBe('');
@@ -176,6 +189,45 @@ describe('MeetingRoom — captions mount (B3 Task 15)', () => {
 });
 
 describe('MeetingRoom — local presence wiring (#740)', () => {
+	it('never queries presence under a rounded or aliased member ID', async () => {
+		getPresence.mockResolvedValue({ '2': false });
+		render(MeetingRoom, {
+			localParticipant: local,
+			remoteParticipants: ['u:2', 'u:02', 'u:0', 'u:9007199254740993'].map(fakeParticipant),
+		});
+		expect(getPresence).toHaveBeenCalledExactlyOnceWith([1, 2]);
+		await vi.waitFor(() => expect(screen.getByTestId('tile-u:2').querySelector('[data-presence="offline"]')).not.toBeNull());
+		expect(screen.getByTestId('tile-u:02').querySelector('[data-presence="offline"]')).toBeNull();
+	});
+
+	it('drops departed presence even if roster refreshes fail while a member leaves and returns', async () => {
+		getPresence.mockResolvedValueOnce({ '2': false, '3': false }).mockRejectedValue(new Error('offline'));
+		const steady = fakeParticipant('u:3');
+		const { rerender } = render(MeetingRoom, {
+			localParticipant: local, remoteParticipants: [fakeParticipant('u:2'), steady],
+		});
+		const offline = (id: string) => screen.getByTestId('tile-' + id).querySelector('[data-presence="offline"]');
+		await vi.waitFor(() => expect(offline('u:2')).not.toBeNull());
+		await rerender({ localParticipant: local, remoteParticipants: [steady] });
+		expect(screen.queryByTestId('tile-u:2')).toBeNull();
+		await rerender({ localParticipant: local, remoteParticipants: [fakeParticipant('u:2'), steady] });
+		expect(getPresence.mock.calls).toEqual([[[1, 2, 3]], [[1, 3]], [[1, 2, 3]]]);
+		expect(offline('u:2')).toBeNull();
+		expect(offline('u:3')).not.toBeNull();
+	});
+
+	it.each(['g:9', 'u:9'])('omits organization presence for a guest viewer %s', (identity) => {
+		const viewer = {
+			...fakeParticipant(identity),
+			attributes: identity === 'u:9' ? { 'setjoin.external': 'true' } : {},
+		} as unknown as Participant;
+		const { container } = render(MeetingRoom, {
+			localParticipant: viewer, remoteParticipants: [fakeParticipant('u:2')],
+		});
+		expect(getPresence).not.toHaveBeenCalled();
+		expect(container.querySelector('[data-presence]')).toBeNull();
+	});
+
 	it('passes presence="available" to intra-org tiles in gallery and speaker views while omitting presence for guests and external participants', async () => {
 		const orgRemote = fakeParticipant('u:2');
 		orgRemote.name = 'Alice';

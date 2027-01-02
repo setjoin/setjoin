@@ -7,6 +7,7 @@
 use setjoin_contracts::ids::{parse_nonzero_uuid, ActorId, MeetingId, ReferenceId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_PENDING: usize = 100;
@@ -176,7 +177,6 @@ pub struct Lobby {
     meetings: BTreeMap<MeetingId, Meeting>,
     revoked: BTreeSet<Identity>,
     sealed: bool,
-    last_knock: u64,
 }
 
 impl Lobby {
@@ -241,6 +241,18 @@ impl Lobby {
         applicant: Applicant<'_>,
         now: Instant,
     ) -> Result<Admission, Error> {
+        // A delayed decision must not resolve to another applicant after a lobby rebuild.
+        static LAST_KNOCK: AtomicU64 = AtomicU64::new(0);
+        self.request_with_counter(id, applicant, now, &LAST_KNOCK)
+    }
+
+    fn request_with_counter(
+        &mut self,
+        id: MeetingId,
+        applicant: Applicant<'_>,
+        now: Instant,
+        last_knock: &AtomicU64,
+    ) -> Result<Admission, Error> {
         let (identity, verified) = match applicant {
             Applicant::Authenticated {
                 user,
@@ -274,12 +286,15 @@ impl Lobby {
         if meeting.pending.len() >= MAX_PENDING {
             return Err(Error::QueueFull);
         }
+        let expires_at = now.checked_add(KNOCK_TTL).ok_or(Error::InvalidTime)?;
+        let previous = last_knock
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Capacity)?;
         let knock = Knock {
-            id: self.last_knock.checked_add(1).ok_or(Error::Capacity)?,
+            id: previous + 1,
             identity,
-            expires_at: now.checked_add(KNOCK_TTL).ok_or(Error::InvalidTime)?,
+            expires_at,
         };
-        self.last_knock = knock.id;
         meeting.pending.push(knock);
         Ok(Admission::Waiting(knock))
     }
@@ -312,6 +327,9 @@ impl Lobby {
             .find(|k| k.id == knock_id)
             .ok_or(Error::StaleKnock)?
             .identity;
+        if target == Identity::User(actor) {
+            return Err(Error::Forbidden);
+        }
         match decision {
             Decision::Admit if meeting.policy.locked => return Err(Error::Locked),
             Decision::Admit => meeting.admit(target)?,
@@ -571,6 +589,45 @@ mod tests {
     }
 
     #[test]
+    fn stale_decisions_cannot_target_a_new_applicant_after_lobby_replacement() {
+        let now = Instant::now();
+        let stale = knock(&mut lobby(), 1, 4, now);
+        let mut current = lobby();
+        let live = knock(&mut current, 1, 5, now);
+        let id = meeting(1);
+        for decision in [Decision::Admit, Decision::Deny] {
+            assert_eq!(
+                current.decide(id, user(1), stale.id, decision, now),
+                Err(Error::StaleKnock)
+            );
+        }
+        assert_eq!(current.pending(id, user(1), now).unwrap(), &[live]);
+        assert!(!current.is_admitted(id, live.identity));
+    }
+
+    #[test]
+    fn promotion_cannot_authorize_a_decision_on_the_moderators_own_knock() {
+        let mut lobby = lobby();
+        let id = meeting(1);
+        let now = Instant::now();
+        let pending = knock(&mut lobby, 1, 4, now);
+        let policy = MeetingPolicy::new(user(1), &[user(4)], &[], false, MAIN, &[CHILD]).unwrap();
+        lobby.apply_policy(id, policy).unwrap();
+        for decision in [Decision::Admit, Decision::Deny] {
+            assert_eq!(
+                lobby.decide(id, user(4), pending.id, decision, now),
+                Err(Error::Forbidden)
+            );
+            assert!(!lobby.is_admitted(id, pending.identity));
+            assert_eq!(lobby.pending(id, user(1), now).unwrap(), &[pending]);
+        }
+        lobby
+            .decide(id, user(1), pending.id, Decision::Admit, now)
+            .unwrap();
+        assert!(lobby.is_admitted(id, pending.identity));
+    }
+
+    #[test]
     fn duplicate_does_not_extend_ttl_and_expiry_frees_capacity_at_deadline() {
         let mut lobby = lobby();
         let id = meeting(1);
@@ -656,14 +713,14 @@ mod tests {
         let mut lobby = lobby();
         let now = Instant::now();
         let id = meeting(1);
-        lobby.last_knock = u64::MAX;
+        let exhausted = AtomicU64::new(u64::MAX);
         assert_eq!(
-            lobby.request(id, member(4, None), now),
+            lobby.request_with_counter(id, member(4, None), now, &exhausted),
             Err(Error::Capacity)
         );
         assert!(lobby.pending(id, user(1), now).unwrap().is_empty());
         lobby
-            .request(id, member(5, Some("example.org")), now)
+            .request_with_counter(id, member(5, Some("example.org")), now, &exhausted)
             .unwrap();
         for n in 1..=MAX_REVOKED {
             let guest = ReferenceId::new(i64::try_from(n).unwrap()).unwrap();

@@ -3,7 +3,7 @@
 //! the media and owns access checks. This module performs no media I/O.
 #![forbid(unsafe_code)]
 
-use crate::caption_sync_guard::MAX_CUE_BYTES;
+use crate::caption_sync_guard::{has_caption_text, MAX_CUE_BYTES};
 use crate::transcript_cue_order_guard::MAX_DURATION_MS;
 use std::collections::BTreeSet;
 
@@ -191,7 +191,7 @@ impl CaptionBudget {
             if text.len() > MAX_CUE_BYTES
                 || text.contains(['\r', '\0'])
                 || text.contains("-->")
-                || text.split('\n').any(|line| line.trim().is_empty())
+                || text.split('\n').any(|line| !has_caption_text(line))
             {
                 return Err(ExportError::CaptionText { slide, cue });
             }
@@ -431,7 +431,16 @@ mod tests {
 
     #[test]
     fn blank_or_malformed_cues_cannot_supply_missing_captions() {
-        for text in ["", "  ", "a\n\nb", "a\0", "a\rb", "a --> b"] {
+        for text in [
+            "",
+            "  ",
+            "a\n\nb",
+            "a\0",
+            "a\rb",
+            "a --> b",
+            "\u{200b}",
+            "a\n\u{200d}\u{ad}",
+        ] {
             let captions = [CaptionCue {
                 text,
                 ..cue(0, 400)

@@ -1,7 +1,8 @@
 //! Drive F15 (#1004). Only member issuance uses the disposable database.
 //! Media, live access decisions and scan outputs are supplied in memory.
 
-use setjoin_authz::principals::{TxFactory, UserPrincipal};
+use setjoin_authz::principals::UserPrincipal;
+use setjoin_conformance::harness::request_tx;
 use setjoin_contracts::ids::{ActorId, Generation, NodeId, SpaceId, VersionId};
 use setjoin_drive::{
     photo_scan_index::{
@@ -11,7 +12,6 @@ use setjoin_drive::{
     recent_shared_favorites::Access,
     sharing_views_guard::{timeline, Binding, Day, Denied, ReadGrant},
 };
-use setjoin_pg::AppPool;
 use tokio::sync::OnceCell;
 
 const LOCAL: Capabilities = Capabilities {
@@ -33,7 +33,8 @@ fn window<'a>() -> Query<'a> {
 
 async fn issue_member() -> UserPrincipal {
     let app = std::env::var("DB_APP_DSN").expect("test app connection");
-    let factory = TxFactory::new(AppPool::from_dsn(&app, 1).expect("open test app pool"));
+    let factory = request_tx(&app, 1).expect("open test request transactions");
+    assert!(!factory.has_admin_worker_pool());
     let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
     let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await

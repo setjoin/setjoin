@@ -5,10 +5,10 @@
 //! a failed refresh keeps serving the previous keys (serve-stale); with no
 //! keys at all every lookup misses (fail closed — the route forwards to Go).
 //!
-//! Admitted keys: `kid` set, `use` absent or `sig`, `alg` absent or `ES256`,
-//! `kty` `EC` on `P-256`, public only (no `d`). A document with none fails.
+//! Public EC signing keys have unique IDs. If present, `alg` must match
+//! the curve. A document with no usable keys fails.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,8 @@ use base64::Engine;
 use hyper::{StatusCode, Uri};
 use serde_json::Value;
 
-use super::token::{KeySource, VerifyingKey};
+use super::es256::{EcAlgorithm, VerifyingKey};
+use super::token::KeySource;
 
 pub const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 pub const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(30);
@@ -189,36 +190,40 @@ impl KeySource for Jwks {
     }
 }
 
-/// Parses a JWKS document into its admissible ES256 verification keys.
+pub(crate) fn parse_key(k: &Value) -> Option<VerifyingKey> {
+    let algorithm = EcAlgorithm::from_curve(k.get("crv")?.as_str()?)?;
+    if k["kty"] != "EC"
+        || k.get("d").is_some()
+        || k.get("use").is_some_and(|v| v != "sig")
+        || k.get("alg").is_some_and(|v| v != algorithm.as_str())
+    {
+        return None;
+    }
+    let coordinate = |name: &str| URL_SAFE_NO_PAD.decode(k.get(name)?.as_str()?).ok();
+    VerifyingKey::from_affine_for(algorithm, &coordinate("x")?, &coordinate("y")?)
+}
+
+/// Skip unusable keys, but never resolve an ambiguous ID by document order.
 pub fn parse(raw: &[u8]) -> Result<HashMap<String, VerifyingKey>, String> {
-    let doc: Value = serde_json::from_slice(raw).map_err(|e| format!("jwks: {e}"))?;
+    let doc: Value = setjoin_contracts::json::parse_json(raw).map_err(|e| format!("jwks: {e}"))?;
     let keys = doc
         .get("keys")
         .and_then(Value::as_array)
         .ok_or("jwks: no keys array")?;
+    let mut ids = HashSet::new();
     let mut out = HashMap::new();
     for k in keys {
-        let field = |name: &str| k.get(name).and_then(Value::as_str).unwrap_or("");
-        let kid = field("kid");
-        if kid.is_empty()
-            || !matches!(field("use"), "" | "sig")
-            || !matches!(field("alg"), "" | "ES256")
-            || field("kty") != "EC"
-            || field("crv") != "P-256"
-            || k.get("d").is_some()
-        {
+        let Some(kid) = k
+            .get("kid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
+        };
+        if !ids.insert(kid) {
+            return Err("jwks: duplicate key ID".into());
         }
-        let coord = |name: &str| {
-            URL_SAFE_NO_PAD
-                .decode(field(name))
-                .ok()
-                .filter(|b| b.len() == 32)
-        };
-        let (Some(x), Some(y)) = (coord("x"), coord("y")) else {
-            continue;
-        };
-        if let Some(key) = VerifyingKey::from_affine(&x, &y) {
+        if let Some(key) = parse_key(k) {
             out.insert(kid.to_owned(), key);
         }
     }
@@ -231,7 +236,8 @@ pub fn parse(raw: &[u8]) -> Result<HashMap<String, VerifyingKey>, String> {
 /// The public JWK of `key` (tests and fixtures).
 pub fn jwk(kid: &str, key: &VerifyingKey) -> Value {
     serde_json::json!({
-        "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256", "kid": kid,
+        "kty": "EC", "crv": key.algorithm().curve(), "use": "sig",
+        "alg": key.algorithm().as_str(), "kid": kid,
         "x": URL_SAFE_NO_PAD.encode(key.x()),
         "y": URL_SAFE_NO_PAD.encode(key.y()),
     })
@@ -240,7 +246,8 @@ pub fn jwk(kid: &str, key: &VerifyingKey) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::tests::{public_key, signing_key};
+    use crate::token::tests::{es384_fixture, public_key, signing_key};
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -355,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn only_public_es256_signing_keys_are_admitted() {
+    fn only_public_ec_signing_keys_are_admitted() {
         let k = public_key(&signing_key(1));
         let mut private = jwk("priv", &k);
         private["d"] = "AAAA".into();
@@ -370,6 +377,61 @@ mod tests {
         let keys = parse(&doc(&[jwk("ok", &k), private, enc, rs, p384, no_kid])).unwrap();
         assert_eq!(keys.keys().collect::<Vec<_>>(), vec!["ok"]);
         assert!(parse(&doc(&[])).is_err());
+    }
+
+    #[test]
+    fn es384_public_points_round_trip_and_legacy_constructors_remain_p256_only() {
+        let (signer, public) = es384_fixture();
+        let point = signer.verifying_key().to_sec1_point(false);
+        let key = parse(&doc(std::slice::from_ref(&public))).unwrap()["k2"];
+        assert_eq!(key.algorithm(), EcAlgorithm::Es384);
+        assert_eq!(key.sec1(), point.as_bytes());
+        assert_eq!(jwk("k2", &key), public);
+        assert!(VerifyingKey::from_sec1(key.sec1()).is_none());
+        assert!(VerifyingKey::from_affine(key.x(), key.y()).is_none());
+        let mut bad = key.sec1().to_vec();
+        bad[0] = 0x02;
+        assert!(VerifyingKey::from_sec1_for(EcAlgorithm::Es384, &bad).is_none());
+
+        let mut inferred = public.clone();
+        inferred.as_object_mut().unwrap().remove("alg");
+        inferred.as_object_mut().unwrap().remove("use");
+        assert_eq!(parse(&doc(&[inferred])).unwrap()["k2"], key);
+
+        let mut off_curve = key.y().to_vec();
+        off_curve[47] ^= 1;
+        for (field, value) in [
+            ("alg", json!("ES256")),
+            ("alg", json!("")),
+            ("alg", Value::Null),
+            ("alg", json!(384)),
+            ("kty", json!("RSA")),
+            ("crv", json!("P-256")),
+            ("crv", json!("P-521")),
+            ("use", Value::Null),
+            ("use", json!("enc")),
+            ("d", Value::Null),
+            ("x", json!(URL_SAFE_NO_PAD.encode(&key.x()[1..]))),
+            ("x", json!(URL_SAFE_NO_PAD.encode([0xff; 48]))),
+            ("y", json!(URL_SAFE_NO_PAD.encode(off_curve))),
+            ("y", json!(URL_SAFE_NO_PAD.encode([0; 49]))),
+        ] {
+            let mut invalid = public.clone();
+            invalid[field] = value;
+            assert!(parse(&doc(&[invalid])).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_ids_and_duplicate_members_fail_the_document() {
+        let (_, new) = es384_fixture();
+        let old = jwk("k2", &public_key(&signing_key(1)));
+        assert!(parse(&doc(&[old.clone(), new.clone()])).is_err());
+        assert!(parse(&doc(&[new.clone(), old])).is_err());
+        let duplicate = new
+            .to_string()
+            .replace(r#""kid":"k2""#, r#""kid":"k1","kid":"k2""#);
+        assert!(parse(format!(r#"{{"keys":[{duplicate}]}}"#).as_bytes()).is_err());
     }
 
     /// A JWK whose coordinates are not a P-256 point is never a verifier:

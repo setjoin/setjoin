@@ -131,7 +131,7 @@ pub struct MailboxMovePlan<'m> {
     staged_holds: Option<Holds>,
     bad_item_limit: u32,
     bad_items: u32,
-    synced_through: u64,
+    source_head: u64,
     state: MoveState,
 }
 
@@ -155,7 +155,7 @@ impl<'m> MailboxMovePlan<'m> {
             staged_holds: None,
             bad_item_limit,
             bad_items: 0,
-            synced_through: 0,
+            source_head: 0,
             state: MoveState::Queued,
         })
     }
@@ -247,10 +247,14 @@ impl<'m> MailboxMovePlan<'m> {
 
     pub fn mark_synced(&mut self, point: SyncPoint) -> Result<(), MoveError> {
         self.require(MoveState::InitialSeeding)?;
+        if point.source < self.source_head || point.copied_through > point.source {
+            return Err(MoveError::SyncIncomplete);
+        }
+        // A lagging copy still establishes how far a retry must catch up.
+        self.source_head = point.source;
         if point.source != point.copied_through {
             return Err(MoveError::SyncIncomplete);
         }
-        self.synced_through = point.source;
         self.state = MoveState::Synced;
         Ok(())
     }
@@ -311,7 +315,7 @@ impl Cutover<'_, '_> {
     ) -> Result<(), MoveError> {
         self.plan.check(&live)?;
         self.plan.count_bad_items(additional_bad_items)?;
-        if point.source < self.plan.synced_through || point.copied_through != point.source {
+        if point.source < self.plan.source_head || point.copied_through != point.source {
             return Err(MoveError::SyncIncomplete);
         }
         self.placement.store_id = self.plan.route.target_store_id;
@@ -407,6 +411,8 @@ mod tests {
             }),
             Err(SyncIncomplete)
         );
+        assert_eq!(plan.mark_synced(synced(4)), Err(SyncIncomplete));
+        assert_eq!(plan.state(), InitialSeeding);
         plan.mark_synced(synced(5)).unwrap();
         assert_eq!(plan.state(), Synced);
         assert!(matches!(plan.begin_cutover(), Err(InvalidTransition)));

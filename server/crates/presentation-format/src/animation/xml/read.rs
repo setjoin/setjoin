@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use super::super::{
     AnimationEffect as Effect, AnimationError, AnimationStartMode as Mode, AnimationStep,
-    AnimationTimeline, MotionPath, MAX_ANIMATION_STEPS, MAX_DELAY_MS,
+    AnimationTimeline, MotionPath, MAX_ANIMATION_STEPS, MAX_DELAY_MS, MAX_REPEAT_COUNT,
 };
-use super::write::effect_id;
-use crate::ooxml::{child, is_el, A_NS, PM_NS};
+use super::TimingXml;
+use crate::ooxml::{child, is_el, parse_xml, A_NS, PM_NS};
 use crate::ObjectId;
 use roxmltree::Node;
 use AnimationError::{InvalidTiming, UnsupportedTiming};
@@ -34,6 +34,38 @@ fn auto_reverse(ct: Node<'_, '_>) -> Result<bool, AnimationError> {
     }
 }
 
+fn parse_scale(
+    class: &str,
+    preset: Option<u32>,
+    behavior: Node<'_, '_>,
+) -> Result<Effect, AnimationError> {
+    // The sampler has fixed, uniform endpoints for each supported preset.
+    let (effect, from, to) = match (class, preset) {
+        ("entr", Some(23)) => (Effect::Zoom, 0, 100_000),
+        ("emph", Some(6)) => (Effect::GrowShrink, 100_000, 150_000),
+        ("emph", Some(26)) => (Effect::Pulse, 100_000, 110_000),
+        _ => return Err(UnsupportedTiming),
+    };
+    if behavior.attributes().any(|a| {
+        a.namespace().is_none()
+            && (a.name() != "zoomContents" || !matches!(a.value(), "0" | "false"))
+    }) || timing_children(behavior).count() != 3
+    {
+        // step already requires one cBhvr. No relative by or extra points.
+        return Err(UnsupportedTiming);
+    }
+    for (name, value) in [("from", from), ("to", to)] {
+        let point = unique_child(behavior, name)?.ok_or(UnsupportedTiming)?;
+        if number(point, "x")? != value
+            || number(point, "y")? != value
+            || timing_children(point).next().is_some()
+        {
+            return Err(UnsupportedTiming);
+        }
+    }
+    Ok(effect)
+}
+
 fn parse_effect(ct: Node<'_, '_>, behavior: Node<'_, '_>) -> Result<Effect, AnimationError> {
     let preset = ct
         .attribute("presetID")
@@ -51,9 +83,7 @@ fn parse_effect(ct: Node<'_, '_>, behavior: Node<'_, '_>) -> Result<Effect, Anim
         }
         (Some("entr"), "anim") if preset == Some(2) => Effect::FlyIn,
         (Some("exit"), "anim") if preset == Some(2) => Effect::FlyOut,
-        (Some("entr"), "animScale") => Effect::Zoom,
-        (Some("emph"), "animScale") if preset == Some(26) => Effect::Pulse,
-        (Some("emph"), "animScale") => Effect::GrowShrink,
+        (Some(class), "animScale") => parse_scale(class, preset, behavior)?,
         // Spin samples one positive revolution relative to the authored angle.
         (Some("emph"), "animRot")
             if !behavior.has_attribute("from")
@@ -155,6 +185,83 @@ fn unique_child<'a, 'b>(
     Ok(first)
 }
 
+impl TimingXml<'_> {
+    pub(crate) fn require_forward(node: Node<'_, '_>) -> Result<(), AnimationError> {
+        if auto_reverse(node)? {
+            return Err(UnsupportedTiming);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_repetition(node: Node<'_, '_>) -> bool {
+        node.has_attribute("repeatCount") || node.has_attribute("repeatDur")
+    }
+
+    // Both the flat decoder and the grouped planner need the same full cycle.
+    pub(crate) fn effect_timing(
+        ct: Node<'_, '_>,
+        behavior: Node<'_, '_>,
+        timing: Node<'_, '_>,
+    ) -> Result<(u32, u32), AnimationError> {
+        // Recording can retain unrecognized forward effects. A reverse
+        // traversal, however, must be the supported two-way Pulse preset.
+        let reverse = auto_reverse(timing)?;
+        if reverse {
+            if parse_effect(ct, behavior)? != Effect::Pulse {
+                return Err(UnsupportedTiming);
+            }
+        } else if is_el(behavior, PM_NS, "animScale")
+            && ct.attribute("presetClass") == Some("emph")
+            && number(ct, "presetID") == Ok(26)
+        {
+            return Err(UnsupportedTiming);
+        }
+        let duration_ms = cycle_duration(ct, timing, reverse)?;
+        Ok((duration_ms, repeat_count(ct, timing, duration_ms)?))
+    }
+}
+
+fn repeat_count(
+    ct: Node<'_, '_>,
+    timing: Node<'_, '_>,
+    duration_ms: u32,
+) -> Result<u32, AnimationError> {
+    use AnimationError::InvalidRepeat;
+
+    // A flat step has one repeat rule. Never shadow a nested rule or
+    // round a partial final cycle up to a different end time.
+    let source = if TimingXml::has_repetition(ct) {
+        if TimingXml::has_repetition(timing) {
+            return Err(UnsupportedTiming);
+        }
+        ct
+    } else {
+        timing
+    };
+    let (raw, unit) = match (
+        source.attribute("repeatCount"),
+        source.attribute("repeatDur"),
+    ) {
+        (None, None) => return Ok(1),
+        (Some(count), None) => (count, 1000),
+        (None, Some(span)) => (span, duration_ms),
+        (Some(_), Some(_)) => return Err(UnsupportedTiming),
+    };
+    let value = raw.parse::<u32>().map_err(|_| InvalidRepeat)?;
+    if !raw.bytes().all(|b| b.is_ascii_digit())
+        || (source.has_attribute("repeatDur") && value > MAX_DELAY_MS)
+        || unit == 0
+        || !value.is_multiple_of(unit)
+    {
+        return Err(InvalidRepeat);
+    }
+    let count = value / unit;
+    (1..=MAX_REPEAT_COUNT)
+        .contains(&count)
+        .then_some(count)
+        .ok_or(InvalidRepeat)
+}
+
 fn step(
     decoder: &mut Decoder,
     ct: Node<'_, '_>,
@@ -176,7 +283,8 @@ fn step(
     // PowerPoint often emits a visibility set before the actual behavior.
     if is_el(behavior, PM_NS, "set") {
         if let Some((next, next_timing, next_target)) = behaviors.next().transpose()? {
-            if auto_reverse(timing)? {
+            TimingXml::require_forward(timing)?;
+            if TimingXml::has_repetition(timing) {
                 return Err(UnsupportedTiming);
             }
             if target_id != next_target {
@@ -190,12 +298,25 @@ fn step(
         return Err(UnsupportedTiming);
     }
     let effect = parse_effect(ct, behavior)?;
-    let duration_ms = if auto_reverse(timing)? {
+    let (duration_ms, repeat_count) = TimingXml::effect_timing(ct, behavior, timing)?;
+    Ok(AnimationStep {
+        target: target_id,
+        effect,
+        start,
+        delay_ms,
+        duration_ms,
+        repeat_count,
+    })
+}
+
+fn cycle_duration(
+    ct: Node<'_, '_>,
+    timing: Node<'_, '_>,
+    reverse: bool,
+) -> Result<u32, AnimationError> {
+    let duration_ms = if reverse {
         // Pulse already samples both directions. The writer stores the full
         // cycle on the preset and rounds its half-cycle up on the behavior.
-        if effect != Effect::Pulse {
-            return Err(UnsupportedTiming);
-        }
         let half = number(timing, "dur")?;
         if ct.has_attribute("dur") {
             let cycle = number(ct, "dur")?;
@@ -211,23 +332,13 @@ fn step(
     } else {
         number(timing, "dur")?
     };
-    let repeats = ct
-        .attribute("repeatCount")
-        .or_else(|| timing.attribute("repeatCount"))
-        .unwrap_or("1000")
-        .parse::<u32>()
-        .map_err(|_| AnimationError::InvalidRepeat)?;
-    if !repeats.is_multiple_of(1000) {
-        return Err(AnimationError::InvalidRepeat);
+    if timing.has_attribute("repeatDur") && ct.has_attribute("dur") {
+        let directions = if reverse { 2 } else { 1 };
+        if number(timing, "dur")?.checked_mul(directions) != Some(duration_ms) {
+            return Err(UnsupportedTiming);
+        }
     }
-    Ok(AnimationStep {
-        target: target_id,
-        effect,
-        start,
-        delay_ms,
-        duration_ms,
-        repeat_count: repeats / 1000,
-    })
+    Ok(duration_ms)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -246,32 +357,31 @@ struct Group {
     origin: Start,
     sequential: bool,
     interactive: bool,
-    previous: Option<Span>,
+    previous: Option<(u32, Span)>,
+    emitted: bool,
 }
 
 impl Group {
-    // The first leaf consumes the shape trigger. Further leaves must explicitly
-    // follow it, even across sibling wrappers. Keep any intervening group delay.
+    // A bare wrapper defers its dependency to the first leaf. Keep any
+    // intervening group delay and reject additional clicks in this sequence.
     fn interactive_start(
         &self,
         last: Span,
         explicit: Option<Mode>,
         preset: bool,
     ) -> Result<(Mode, u64), AnimationError> {
-        if matches!(explicit, Some(Mode::OnShapeClick(_))) {
+        if matches!(explicit, Some(Mode::OnShapeClick(_) | Mode::OnClick))
+            || (preset && explicit.is_none())
+        {
             return Err(UnsupportedTiming);
         }
-        let head = self.previous.is_none();
-        if head && matches!(self.origin.mode, Mode::OnShapeClick(_)) {
-            return Ok((self.origin.mode, self.origin.at));
+        if self.emitted {
+            return Ok((Mode::WithPrevious, last.start));
         }
-        if explicit == Some(Mode::OnClick) || (preset && explicit.is_none()) {
-            return Err(UnsupportedTiming);
-        }
-        if head && self.origin.mode == Mode::AfterPrevious {
+        if self.origin.mode == Mode::AfterPrevious {
             return Ok((Mode::AfterPrevious, self.origin.at));
         }
-        let base = if head { self.origin.at } else { last.start };
+        let base = self.origin.at;
         if explicit == Some(Mode::AfterPrevious) {
             let at = base
                 .checked_add(last.end - last.start)
@@ -289,16 +399,31 @@ impl Group {
         preset: bool,
     ) -> Result<Start, AnimationError> {
         use Mode::*;
-        let (mode, base) = if self.interactive {
+        // Resolve the named sibling's own boundaries, including empty wrappers
+        // and parallel groups whose final leaf finishes before another branch.
+        let relative = match (explicit, self.previous) {
+            (Some(WithPrevious), Some((_, span))) => Some((WithPrevious, span.start)),
+            (Some(AfterPrevious), Some((_, span))) => Some((AfterPrevious, span.end)),
+            _ => None,
+        };
+        // An empty sibling can be referenced, but only a leaf consumes a click.
+        let (mode, base) = if !self.emitted
+            && matches!(self.origin.mode, OnClick | OnShapeClick(_))
+            && !matches!(explicit, Some(OnShapeClick(_)))
+        {
+            let at = relative.map_or(self.origin.at, |(_, at)| at);
+            (self.origin.mode, at)
+        } else if let Some(relative) = relative {
+            relative
+        } else if self.interactive {
             self.interactive_start(decoder.last, explicit, preset)?
         } else if let Some(mode @ (OnClick | OnShapeClick(_))) = explicit {
             (mode, decoder.end.max(self.origin.at))
-        } else if let Some(previous) = self.previous {
-            match explicit {
-                Some(WithPrevious) => (WithPrevious, previous.start),
-                Some(AfterPrevious) => (AfterPrevious, previous.end),
-                _ if self.sequential => (AfterPrevious, previous.end),
-                _ => (WithPrevious, self.origin.at),
+        } else if let Some((_, previous)) = self.previous {
+            if self.sequential {
+                (AfterPrevious, previous.end)
+            } else {
+                (WithPrevious, self.origin.at)
             }
         } else {
             // Carry a parent's gate or sequential dependency to its first leaf.
@@ -383,8 +508,8 @@ impl Decoder {
             sequential,
             interactive: in_interactive,
             previous: None,
+            emitted: false,
         };
-        let mut previous_id = None;
         let mut end = origin.at;
         for node in timing_children(list) {
             let seq = is_el(node, PM_NS, "seq");
@@ -394,13 +519,10 @@ impl Decoder {
             let ct = unique_child(node, "cTn")?.ok_or(InvalidTiming)?;
             let children = unique_child(ct, "childTnLst")?;
             let id = self.register(ct)?;
-            if auto_reverse(ct)? {
-                return Err(UnsupportedTiming);
-            }
+            TimingXml::require_forward(ct)?;
             let before = self.steps.len();
             let preset = ct.has_attribute("presetClass");
-            let (explicit, delay) = condition(ct, previous_id)?;
-            previous_id = Some(id);
+            let (explicit, delay) = condition(ct, group.previous.map(|(id, _)| id))?;
             let interactive = ct.attribute("nodeType") == Some("interactiveSeq")
                 || node.attribute("nodeType") == Some("interactiveSeq");
             let shape = matches!(explicit, Some(Mode::OnShapeClick(_)));
@@ -412,7 +534,7 @@ impl Decoder {
             let until = if preset {
                 self.push(id, ct, children.ok_or(InvalidTiming)?, start)?
             } else {
-                if ct.has_attribute("repeatCount") {
+                if TimingXml::has_repetition(ct) {
                     return Err(UnsupportedTiming);
                 }
                 let mut until = match children {
@@ -431,16 +553,37 @@ impl Decoder {
                 }
                 until
             };
-            if before != self.steps.len() {
-                group.previous = Some(Span {
-                    start: at,
-                    end: until,
-                });
-            }
+            let span = Span {
+                start: at,
+                end: until,
+            };
+            group.previous = Some((id, span));
+            group.emitted |= before != self.steps.len();
             end = end.max(until);
         }
         Ok(end)
     }
+}
+
+// Compare the writer's live PresentationML structure, including wrapper IDs,
+// gates and predecessor references. Extensions and foreign markup stay inert.
+fn matches_writer(actual: Node<'_, '_>, written: Node<'_, '_>) -> bool {
+    let structural = matches!(written.tag_name().name(), "par" | "seq" | "cTn" | "cond");
+    let local_attrs = actual.attributes().filter(|a| a.namespace().is_none());
+    if actual.tag_name() != written.tag_name()
+        || (structural && local_attrs.count() != written.attributes().len())
+        || !written
+            .attributes()
+            .all(|a| actual.attribute(a.name()) == Some(a.value()))
+    {
+        return false;
+    }
+    let mut children = timing_children(actual);
+    timing_children(written).all(|expected| {
+        children
+            .next()
+            .is_some_and(|node| matches_writer(node, expected))
+    }) && children.next().is_none()
 }
 
 pub(super) fn decode(list: Node<'_, '_>) -> Result<AnimationTimeline, AnimationError> {
@@ -454,30 +597,36 @@ pub(super) fn decode(list: Node<'_, '_>) -> Result<AnimationTimeline, AnimationE
         },
         false,
     )?;
-    let mut steps = decoder.steps;
-    // Only the reserved dense authoring pattern implies interleaved order.
-    // Arbitrary imported IDs are identities, never ordering instructions.
-    let has_triggers = steps
-        .iter()
-        .any(|(_, s)| matches!(s.start, Mode::OnShapeClick(_)));
-    if has_triggers
-        && steps.iter().all(|(id, _)| {
-            let id = *id as usize;
-            id >= effect_id(0)
-                && id < effect_id(steps.len())
-                && (id - effect_id(0)).is_multiple_of(4)
-        })
-    {
-        steps.sort_by_key(|entry| entry.0);
+    let (ids, steps): (Vec<_>, Vec<_>) = decoder.steps.into_iter().unzip();
+    let timeline = AnimationTimeline::new(steps)?;
+    // IDs can only interleave whole groups across main and interactive
+    // sequences. Never move a relative follower away from its predecessor.
+    let mut groups: Vec<_> = timeline.groups().collect();
+    if groups.is_sorted_by_key(|&(first, _)| ids[first]) || super::managed_list(list).is_err() {
+        return Ok(timeline);
     }
-    AnimationTimeline::new(steps.into_iter().map(|(_, s)| s).collect())
+    groups.sort_by_key(|&(first, _)| ids[first]);
+    let candidate = AnimationTimeline::new(
+        groups
+            .into_iter()
+            .flat_map(|(_, group)| group.iter().cloned())
+            .collect(),
+    )?;
+    let xml = candidate.to_xml();
+    let doc = parse_xml("p:timing", &xml).map_err(|_| InvalidTiming)?;
+    let written = child(doc.root_element(), PM_NS, "tnLst").ok_or(InvalidTiming)?;
+    if matches_writer(list, written) {
+        Ok(candidate)
+    } else {
+        Ok(timeline)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::animation_timeline::TimelinePlan;
-    use crate::{AnimationPlayer, SlideId, TimingXml};
+    use crate::{AnimationPlayer, SlideId};
 
     fn leaf(id: u32, duration: u32) -> String {
         format!(
@@ -486,6 +635,162 @@ mod tests {
                 <tgtEl><spTgt spid="{id}"/></tgtEl></cBhvr></set>
             </childTnLst></cTn></par>"#
         )
+    }
+
+    fn triggered(effects: &str) -> String {
+        format!(
+            r#"<timing xmlns="{PM_NS}"><tnLst>
+              <seq><cTn id="1" nodeType="interactiveSeq">
+                <stCondLst><cond evt="onClick"><tgtEl><spTgt spid="4"/></tgtEl></cond></stCondLst>
+                <childTnLst>{effects}</childTnLst>
+              </cTn></seq>
+            </tnLst></timing>"#
+        )
+    }
+
+    #[test]
+    fn dense_imported_ids_cannot_release_a_shape_follower_on_entry() {
+        for (kind, delay) in [("withEffect", 0), ("afterEffect", 10)] {
+            let follower =
+                leaf(5, 10).replace("presetClass", &format!(r#"nodeType="{kind}" presetClass"#));
+            let xml = triggered(&format!("{}{follower}", leaf(9, 10)));
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            let plan = TimelinePlan::from_xml(&xml).unwrap();
+            assert!(!plan.frame_at(0, u64::MAX).unwrap().is_visible(ObjectId(5)));
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), timeline)]);
+            assert!(player.starts().is_empty());
+            assert!(player.fire_trigger(ObjectId(4)));
+            player.tick(10);
+            let starts: Vec<_> = player
+                .starts()
+                .iter()
+                .map(|event| (event.target.0, event.started_ms))
+                .collect();
+            assert_eq!(starts, [(9, 0), (5, delay)]);
+        }
+    }
+
+    fn appear(id: u32, start: Mode) -> AnimationStep {
+        AnimationStep {
+            target: ObjectId(id),
+            effect: Effect::Appear,
+            start,
+            duration_ms: 10,
+            delay_ms: 0,
+            repeat_count: 1,
+        }
+    }
+
+    #[test]
+    fn only_writer_sequences_restore_interleaved_groups() {
+        let head = appear(2, Mode::OnShapeClick(ObjectId(4)));
+        let follower = appear(3, Mode::WithPrevious);
+        let main = appear(5, Mode::OnClick);
+        let timeline =
+            AnimationTimeline::new(vec![head.clone(), follower.clone(), main.clone()]).unwrap();
+        let xml = timeline.to_xml();
+        assert_eq!(TimingXml::parse(&xml).unwrap().timeline, timeline);
+
+        // Even dense, internally ordered groups need the writer's wrappers.
+        let imported = xml.replace(r#"id="3" restart="#, r#"id="33" restart="#);
+        assert_eq!(
+            TimingXml::parse(&imported).unwrap().timeline.steps(),
+            [main, head, follower]
+        );
+    }
+
+    #[test]
+    fn shape_trigger_follower_uses_the_referenced_parallel_group_boundaries() {
+        let long = leaf(3, 100).replace("dur=", r#"repeatCount="3000" dur="#);
+        let short = leaf(6, 20)
+            .replace("presetClass", r#"nodeType="withEffect" presetClass"#)
+            .replace(
+                "<childTnLst>",
+                r#"<stCondLst><cond delay="40"/></stCondLst><childTnLst>"#,
+            );
+        // The group runs from 7 to 307 ms. Its last leaf runs from 47 to 67 ms.
+        // A referenced empty sibling can have a different start and end.
+        let empty = r#"<par><cTn id="8">
+          <stCondLst><cond evt="onBegin" delay="40"><tn val="2"/></cond></stCondLst>
+          <childTnLst/></cTn></par>"#;
+        let later = empty.replace(r#"delay="40""#, r#"delay="80""#);
+        for (event, sibling, reference, expected) in [
+            ("onBegin", "", 2, 57),
+            ("onEnd", "", 2, 357),
+            ("onBegin", empty, 8, 97),
+            ("onEnd", later.as_str(), 8, 137),
+        ] {
+            let follower = leaf(5, 30).replace(
+                "<childTnLst>",
+                &format!(
+                    r#"<stCondLst><cond evt="{event}" delay="50"><tn val="{reference}"/></cond></stCondLst><childTnLst>"#
+                ),
+            );
+            let xml = triggered(&format!(
+                r#"<par><cTn id="2"><stCondLst><cond delay="7"/></stCondLst>
+                  <childTnLst>{long}{short}</childTnLst></cTn></par>{sibling}{follower}"#
+            ));
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            let plan = TimelinePlan::from_xml(&xml).unwrap();
+            let visible = |ms| {
+                plan.frame_after_shape_click(0, ObjectId(4), ms)
+                    .unwrap()
+                    .is_visible(ObjectId(5))
+            };
+            assert!(!visible(expected - 1));
+            assert!(visible(expected));
+            let reopened = TimingXml::parse(&timeline.to_xml()).unwrap().timeline;
+            assert_eq!(reopened, timeline);
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), reopened)]);
+            assert!(player.fire_trigger(ObjectId(4)));
+            assert!(!player.fire_trigger(ObjectId(4)));
+            player.tick(expected - 1);
+            assert!(player.awaiting_entrance(ObjectId(5)));
+            player.tick(1);
+            assert!(!player.awaiting_entrance(ObjectId(5)));
+            let starts: Vec<_> = player
+                .starts()
+                .iter()
+                .map(|event| (event.target.0, event.started_ms))
+                .collect();
+            assert_eq!(starts, [(3, 7), (6, 47), (5, expected)]);
+        }
+    }
+
+    #[test]
+    fn referenced_empty_sibling_does_not_consume_the_first_click() {
+        let first = leaf(5, 30).replace(
+            "<childTnLst>",
+            r#"<stCondLst><cond evt="onBegin" delay="50"><tn val="8"/></cond></stCondLst><childTnLst>"#,
+        );
+        let effects = format!(
+            r#"<par><cTn id="8"><stCondLst><cond delay="47"/></stCondLst>
+              <childTnLst/></cTn></par>{first}"#
+        );
+        let main = main_sequence(&format!(
+            r#"<par><cTn id="9" nodeType="clickPar"><childTnLst>{effects}</childTnLst></cTn></par>"#
+        ));
+        for (xml, trigger) in [
+            (main, Mode::OnClick),
+            (triggered(&effects), Mode::OnShapeClick(ObjectId(4))),
+        ] {
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            assert_eq!(timeline.steps().len(), 1);
+            assert_eq!(timeline.steps()[0].start, trigger);
+            assert_eq!(timeline.steps()[0].delay_ms, 97);
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), timeline)]);
+            player.tick(200);
+            assert!(player.starts().is_empty());
+            if trigger == Mode::OnClick {
+                assert!(player.advance_click());
+            } else {
+                assert!(player.fire_trigger(ObjectId(4)));
+            }
+            player.tick(96);
+            assert!(player.starts().is_empty());
+            player.tick(1);
+            assert_eq!(player.starts()[0].started_ms, 297);
+        }
     }
 
     #[test]
@@ -577,6 +882,36 @@ mod tests {
     }
 
     #[test]
+    fn scale_presets_require_the_sampled_endpoints_on_both_axes() {
+        for (effect, from, to) in [
+            (Effect::Zoom, 0, 100_000),
+            (Effect::GrowShrink, 100_000, 150_000),
+            (Effect::Pulse, 100_000, 110_000),
+        ] {
+            let timeline = AnimationTimeline::new(vec![AnimationStep {
+                effect,
+                ..appear(3, Mode::OnClick)
+            }])
+            .unwrap();
+            let xml = timeline.to_xml();
+            assert_eq!(TimingXml::parse(&xml).unwrap().timeline, timeline);
+            let start = format!(r#"<p:from x="{from}" y="{from}"/>"#);
+            let end = format!(r#"<p:to x="{to}" y="{to}"/>"#);
+            for bad in [
+                xml.replace(r#"presetID=""#, r#"presetID="9"#),
+                xml.replace(&start, ""),
+                xml.replace(&start, r#"<p:from x="50000" y="100000"/>"#),
+                xml.replace(&end, r#"<p:to x="50000" y="50000"/>"#),
+                xml.replace(&end, &format!(r#"<p:to x="{to}" y="50000"/>"#)),
+                xml.replace("</p:animScale>", r#"<p:by x="1" y="1"/></p:animScale>"#),
+                xml.replace(&end, &start),
+            ] {
+                assert!(TimingXml::parse(&bad).is_err(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
     fn pulse_round_trip_keeps_the_full_cycle() {
         let mut timeline = TimingXml::parse(&spin()).unwrap().timeline;
         let mut pulse = timeline.steps()[0].clone();
@@ -588,10 +923,116 @@ mod tests {
         follower.delay_ms = 7;
         timeline.replace(0, pulse).unwrap();
         timeline.insert(1, follower).unwrap();
+        let forward = timeline
+            .to_xml()
+            .replace(r#"autoRev="1""#, r#"autoRev="0""#);
+        assert_eq!(TimingXml::parse(&forward).unwrap_err(), UnsupportedTiming);
         assert_eq!(
             TimingXml::parse(&timeline.to_xml()).unwrap().timeline,
             timeline
         );
+    }
+
+    #[test]
+    fn repeat_duration_holds_followers_until_the_last_whole_cycle() {
+        for marker in ["presetClass=", "dur="] {
+            let head = leaf(3, 10).replace(marker, &format!(r#"repeatDur="1000" {marker}"#));
+            let follower =
+                leaf(5, 20).replace("presetClass", r#"nodeType="afterEffect" presetClass"#);
+            let xml = triggered(&format!("{head}{follower}"));
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            assert_eq!(timeline.steps()[0].repeat_count, 100);
+            let plan = TimelinePlan::from_xml(&xml).unwrap();
+            assert_eq!(plan.total_duration_ms(), 1020);
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), timeline)]);
+            assert!(player.fire_trigger(ObjectId(4)));
+            player.tick(999);
+            assert_eq!(player.starts().len(), 1);
+            player.tick(1);
+            assert_eq!(player.starts()[1].started_ms, 1000);
+        }
+    }
+
+    fn main_sequence(effects: &str) -> String {
+        format!(
+            r#"<timing xmlns="{PM_NS}"><tnLst>
+              <seq><cTn id="1" nodeType="mainSeq"><childTnLst>{effects}</childTnLst></cTn></seq>
+            </tnLst></timing>"#
+        )
+    }
+
+    #[test]
+    fn main_sequence_plan_uses_the_decoded_repeat_span() {
+        for marker in ["presetClass=", "dur="] {
+            let head = leaf(3, 10).replace(marker, &format!(r#"repeatDur="1000" {marker}"#));
+            let xml = main_sequence(&format!("{head}{}", leaf(5, 20)));
+            let plan = TimelinePlan::from_xml(&xml).unwrap();
+            assert_eq!(plan.steps()[0].effects[1].start_ms, 1000);
+            assert_eq!(plan.total_duration_ms(), 1020);
+            let timeline = TimingXml::parse(&xml).unwrap().timeline;
+            assert_eq!(TimelinePlan::from_timeline(&timeline), Ok(plan));
+            let mut player = AnimationPlayer::new(vec![(SlideId(256), timeline)]);
+            player.tick(1000);
+            assert_eq!(player.starts()[1].started_ms, 1000);
+        }
+    }
+
+    #[test]
+    fn main_sequence_repeat_duration_counts_full_pulse_cycles() {
+        let pulse = AnimationStep {
+            effect: Effect::Pulse,
+            ..appear(3, Mode::OnClick)
+        };
+        let xml = AnimationTimeline::new(vec![pulse])
+            .unwrap()
+            .to_xml()
+            .replace(r#"dur="10" repeatCount="1000""#, "")
+            .replace(r#"dur="5""#, r#"dur="5" repeatDur="20""#);
+        let plan = TimelinePlan::from_xml(&xml).unwrap();
+        assert_eq!(plan.total_duration_ms(), 20);
+        let partial = xml.replace(r#"repeatDur="20""#, r#"repeatDur="15""#);
+        assert_eq!(
+            TimelinePlan::from_xml(&partial),
+            Err(AnimationError::InvalidRepeat)
+        );
+    }
+
+    #[test]
+    fn unrepresentable_repeat_rules_are_never_ignored() {
+        let effect = leaf(3, 10);
+        for xml in [main_sequence(&effect), triggered(&effect)] {
+            check_invalid_repeats(&xml);
+        }
+    }
+
+    fn check_invalid_repeats(xml: &str) {
+        for raw in ["indefinite", "0", "15", "1010", "+10", "4294967296"] {
+            let bad = xml.replace("dur=", &format!(r#"repeatDur="{raw}" dur="#));
+            assert_eq!(
+                TimingXml::parse(&bad).unwrap_err(),
+                AnimationError::InvalidRepeat
+            );
+            assert_eq!(
+                TimelinePlan::from_xml(&bad),
+                Err(AnimationError::InvalidRepeat)
+            );
+        }
+        for bad in [
+            xml.replace("nodeType=", r#"repeatDur="1000" nodeType="#),
+            xml.replace("dur=", r#"repeatCount="2000" repeatDur="10" dur="#),
+            xml.replace("presetClass=", r#"repeatCount="1000" presetClass="#)
+                .replace("dur=", r#"repeatDur="indefinite" dur="#),
+            xml.replace("dur=", r#"repeatDur="1000" dur="#)
+                .replace("presetClass=", r#"dur="20" presetClass="#),
+            xml.replace(
+                "<set>",
+                r#"<set><cBhvr><cTn id="7" dur="1" repeatDur="10"/>
+                  <tgtEl><spTgt spid="3"/></tgtEl></cBhvr></set><set>"#,
+            ),
+        ] {
+            assert_eq!(TimingXml::parse(&bad).unwrap_err(), UnsupportedTiming);
+            assert_eq!(TimelinePlan::from_xml(&bad), Err(UnsupportedTiming));
+        }
     }
 
     #[test]

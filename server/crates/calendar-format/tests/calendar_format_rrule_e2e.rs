@@ -134,16 +134,18 @@ fn malformed_components_are_isolated_but_bad_encoding_invalidates_the_feed() {
 
 #[test]
 fn subscription_json_round_trips_folded_text_and_all_day_boundaries() {
+    // The all-day event ends at the next midnight. Its next yearly
+    // occurrence is four years later, on the leap day of 2000.
     let event = parse_component(
         "BEGIN:VEVENT\r\nUID:leap@example.org\r\n\
-         DTSTART;VALUE=DATE:20240229\r\nDTEND;VALUE=DATE:20240301\r\n\
+         DTSTART;VALUE=DATE:19960229\r\nDTEND;VALUE=DATE:19960301\r\n\
          SUMMARY:Café\\, \"Plan\r\n\tning\"\r\n\
          DESCRIPTION:One\\nTwo\\; A\\\\B\r\nLOCATION:Room\\, East\r\n\
          STATUS:TENTATIVE\r\nRRULE:FREQ=YEARLY;COUNT=3\r\n\
-         EXDATE;VALUE=DATE:20280229\r\nSEQUENCE:4\r\nEND:VEVENT\r\n",
+         EXDATE;VALUE=DATE:20000229\r\nSEQUENCE:4\r\nEND:VEVENT\r\n",
     )
     .unwrap();
-    assert_eq!(event.exdates, [utc("2028-02-29T00:00:00Z")]);
+    assert_eq!(event.exdates, [utc("2000-02-29T00:00:00Z")]);
     let decoded: Value = serde_json::from_str(&events_to_json(&[event])).unwrap();
     // Subscription JSON deliberately excludes exception and revision metadata.
     assert_eq!(
@@ -151,7 +153,7 @@ fn subscription_json_round_trips_folded_text_and_all_day_boundaries() {
         json!([{
             "uid": "leap@example.org", "title": "Café, \"Planning\"",
             "description": "One\nTwo; A\\B", "location": "Room, East",
-            "start": "2024-02-29T00:00:00Z", "end": "2024-03-01T00:00:00Z",
+            "start": "1996-02-29T00:00:00Z", "end": "1996-03-01T00:00:00Z",
             "isAllDay": true, "timeZone": "UTC", "status": "tentative",
             "recurrenceRule": "FREQ=YEARLY;COUNT=3"
         }])

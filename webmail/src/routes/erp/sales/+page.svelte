@@ -12,6 +12,8 @@
 	import CreditNotePanel from '$lib/components/erp/credit-notes/CreditNotePanel.svelte';
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import { locale } from '$lib/i18n';
+	import { isPlainData } from '../documentIdentity.svelte';
+	import { isAccessDenied, ownData as own, routeEnabled, validLiveScope } from '../ownData';
 
 	interface SalesSnapshot {
 		pipeline?: Omit<ComponentProps<typeof CrmLeadPipeline>, 'enabled'>;
@@ -29,45 +31,34 @@
 		liveClient?: Pick<ReturnType<typeof createV032TradeClient>, 'salesOrderConfirm'>;
 	}
 
-	function own<T extends object, K extends keyof T>(source: T | undefined, key: K): T[K] | undefined {
-		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && 'value' in desc ? desc.value : undefined;
-	}
-
-	// Child validators read nested fields directly. Accept only plain data throughout each preview.
-	function isPlainData(value: unknown, seen = new WeakSet<object>()): boolean {
-		if (value === null || typeof value !== 'object') return typeof value !== 'function';
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== null && proto !== (Array.isArray(value) ? Array.prototype : Object.prototype)) return false;
-		if (seen.has(value)) return true;
-		seen.add(value);
-		return Object.getOwnPropertyNames(value).every(key => {
-			const desc = Object.getOwnPropertyDescriptor(value, key);
-			return desc && 'value' in desc && isPlainData(desc.value, seen);
-		});
-	}
-
 	function preview<K extends keyof SalesSnapshot>(source: SalesSnapshot, key: K) {
 		const value = own(source, key);
 		return isPlainData(value) ? value : undefined;
 	}
 
 	let { data = { enabled: false } }: { data?: SalesData } = $props();
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const title = $derived(copy[$locale].modules.sales[0]);
-	const available = $derived(enabled && !own(data, 'revoked'));
+	const available = $derived(enabled && (own(data, 'revoked') === false || !Object.hasOwn(data, 'revoked')));
 	const client = $derived(available ? own(data, 'liveClient') : undefined);
 	const salesOrderConfirm = $derived(own(client, 'salesOrderConfirm'));
+	const company = $derived.by(() => {
+		if (!enabled) return undefined;
+		const id = own(data, 'activeCompanyId');
+		return id === undefined && Object.hasOwn(data, 'activeCompanyId') ? null : id;
+	});
+	let companyRequired = $state(false);
+	$effect.pre(() => {
+		if (company !== undefined) companyRequired = true;
+	});
 	const snapshot = $derived.by((): SalesSnapshot => {
 		if (!available) return {};
-		const company = own(data, 'activeCompanyId');
 		// Only a local preview can omit the current company.
 		if (client && (!company || typeof salesOrderConfirm !== 'function')) return {};
-		if (company === null || company === '') return {};
+		if (company === null || company === '' || (companyRequired && company === undefined)) return {};
 		// A cleared snapshot must not resurrect older, individually supplied previews.
 		const supplied = own(data, 'snapshot');
-		const source = supplied === undefined ? data : supplied;
+		const source = supplied === undefined && !Object.hasOwn(data, 'snapshot') ? data : supplied;
 		if (!source) return {};
 		const pipeline = preview(source, 'pipeline');
 		const quotation = preview(source, 'quotation');
@@ -76,10 +67,12 @@
 		const reconciliation = preview(source, 'reconciliation');
 		if (company === undefined) return { pipeline, quotation, salesOrder, invoicing, reconciliation };
 		const session = own(reconciliation, 'session');
+		const access = own(salesOrder, 'access');
 		return {
 			pipeline: own(pipeline, 'scope')?.companyId === company ? pipeline : undefined,
 			quotation: own(quotation, 'access')?.activeCompanyId === company ? quotation : undefined,
-			salesOrder: own(salesOrder, 'access')?.companyId === company ? salesOrder : undefined,
+			salesOrder: access?.companyId === company && (!client || validLiveScope(access.tenantId, company))
+				? salesOrder : undefined,
 			invoicing: own(invoicing, 'activeCompanyId') === company ? invoicing : undefined,
 			reconciliation: session && !session.revoked && session.activeCompanyId === company
 				? reconciliation : undefined
@@ -112,8 +105,8 @@
 		]);
 	});
 	const command = $derived.by(() => {
-		if (!client || !salesOrderConfirm || !grant || !revision) return null;
-		return { client, salesOrderConfirm, grant, controller: new AbortController(), idempotencyKey: '' };
+		if (!salesOrderConfirm || !grant || !revision) return null;
+		return { salesOrderConfirm, grant, controller: new AbortController(), idempotencyKey: '' };
 	});
 	$effect.pre(() => {
 		const current = command;
@@ -123,8 +116,9 @@
 	// The panel owns localized progress and failure messages. Only a current reply may resolve.
 	async function confirmOrder({ orderId }: ConfirmationRequest) {
 		const current = command;
+		const sender = client;
 		const access = own(salesOrder, 'access');
-		if (!current || !access || orderId !== own(salesOrder, 'order')?.orderId) {
+		if (!current || !sender || !access || orderId !== own(salesOrder, 'order')?.orderId) {
 			throw new DOMException('Operation expired', 'AbortError');
 		}
 		const { signal } = current.controller;
@@ -135,11 +129,11 @@
 		};
 		current.idempotencyKey ||= crypto.randomUUID();
 		try {
-			await current.salesOrderConfirm.call(current.client, request, {
+			await current.salesOrderConfirm.call(sender, request, {
 				enabled, signal, stillCurrent, idempotencyKey: current.idempotencyKey
 			});
 		} catch (error) {
-			if (stillCurrent() && error instanceof TradeError && [401, 403].includes(error.problem.status)) {
+			if (stillCurrent() && isAccessDenied(error instanceof TradeError ? error.problem : error)) {
 				denied.add(current.grant);
 			}
 			throw error;

@@ -83,7 +83,7 @@ impl Desktop {
             root,
             grant: Grant {
                 scope: SCOPE,
-                editor: Editor::LibreOffice,
+                editor: Editor::Libre,
                 family: Family::Word,
                 name: NAME,
                 size: bytes.len() as u64,
@@ -123,7 +123,7 @@ impl Desktop {
 
     fn admitted_scope(&self, now: i64) -> Scope {
         let handoff = self.check(SCOPE, Some(&self.grant), now).unwrap();
-        assert_eq!(handoff.editor(), Editor::LibreOffice);
+        assert_eq!(handoff.editor(), Editor::Libre);
         assert!(handoff.argument() == self.root.join(NAME));
         let receipt = handoff.receipt();
         assert_eq!(receipt.outcome, Ok(Family::Word));

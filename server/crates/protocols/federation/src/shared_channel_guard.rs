@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use setjoin_contracts::ids::{ActorId, Generation};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,20 +57,6 @@ pub struct Policy<'a> {
     pub scope: Scope,
     pub enabled: bool,
     pub grants: &'a [Grant],
-}
-
-impl Policy<'_> {
-    fn allows(self, member: Member) -> bool {
-        let permits = |from, to| {
-            self.grants.iter().any(|grant| {
-                grant.scope == self.scope
-                    && grant.from_org == from
-                    && grant.to_org == to
-                    && grant.member_generation == member.generation
-            })
-        };
-        permits(self.scope.hub_org, member.org_id) && permits(member.org_id, self.scope.hub_org)
-    }
 }
 
 /// An organization on the roster. The hub uses the room generation.
@@ -183,7 +169,6 @@ pub struct Room {
 /// One accepted message. Keep its roster and policy locked through the enqueue decisions.
 pub struct Accepted<'a> {
     room: &'a mut Room,
-    policy: Policy<'a>,
     origin: Member,
 }
 
@@ -197,7 +182,7 @@ impl Accepted<'_> {
         {
             return Err(Denial::WrongRecipient);
         }
-        self.room.require_recipient(self.policy, recipient)
+        self.room.require_recipient(recipient)
     }
 }
 
@@ -230,28 +215,53 @@ impl Room {
         Ok(())
     }
 
-    fn check_policy(&self, policy: Policy<'_>) -> Result<(), Denial> {
+    fn observe_policy(
+        &mut self,
+        policy: Policy<'_>,
+    ) -> Result<BTreeSet<(i64, Generation)>, Denial> {
         self.check_scope(policy.scope)?;
-        if !policy.enabled {
-            return Err(Denial::Disabled);
+        let hub = self.scope.hub_org;
+        let mut outbound = BTreeSet::new();
+        let mut inbound = BTreeSet::new();
+        for grant in policy.grants.iter().filter(|g| g.scope == self.scope) {
+            if grant.from_org == hub {
+                outbound.insert((grant.to_org, grant.member_generation));
+            }
+            if grant.to_org == hub {
+                inbound.insert((grant.from_org, grant.member_generation));
+            }
         }
-        Ok(())
+        outbound.retain(|key| inbound.contains(key));
+        // The snapshot covers the entire roster, even if delivery stops before fanout.
+        for (&org, entry) in &mut self.members {
+            if !outbound.contains(&(org, entry.generation)) {
+                entry.state = State::Revoked;
+            }
+        }
+        Ok(outbound)
     }
 
     /// Only a trusted owner action can admit a member or close a coverage gap.
     pub fn invite(&mut self, policy: Policy<'_>, member: Member) -> Result<(), Denial> {
-        self.check_policy(policy)?;
+        let existing = self
+            .members
+            .get(&member.org_id)
+            .map(|e| (e.state, e.generation));
+        let approved = self.observe_policy(policy)?;
+        if !policy.enabled {
+            return Err(Denial::Disabled);
+        }
         if member.org_id <= 0 || member.org_id == self.scope.hub_org || member.generation.0 == 0 {
             return Err(Denial::InvalidBinding);
         }
-        if !policy.allows(member) {
+        if !approved.contains(&(member.org_id, member.generation)) {
             return Err(Denial::NotAllowed);
         }
-        if let Some(old) = self.members.get(&member.org_id) {
-            if member.generation <= old.generation {
+        if let Some((prior, old)) = existing {
+            if member.generation <= old {
                 return Err(Denial::StaleMembership);
             }
-            if old.state == State::Active {
+            if prior == State::Active {
                 return Err(Denial::InvalidTransition);
             }
         }
@@ -306,25 +316,21 @@ impl Room {
         Ok(())
     }
 
-    fn require_member(&mut self, policy: Policy<'_>, member: Member) -> Result<State, Denial> {
+    fn require_member(&self, member: Member) -> Result<State, Denial> {
         if member.org_id == self.scope.hub_org {
             if member.generation != self.scope.generation {
                 return Err(Denial::StaleMembership);
             }
             return Ok(State::Active);
         }
-        let entry = self.entry(member)?;
-        if !policy.allows(member) {
-            entry.state = State::Revoked;
+        match self.state(self.scope, member)? {
+            State::Revoked => Err(Denial::Revoked),
+            state => Ok(state),
         }
-        if entry.state == State::Revoked {
-            return Err(Denial::Revoked);
-        }
-        Ok(entry.state)
     }
 
-    fn require_recipient(&mut self, policy: Policy<'_>, member: Member) -> Result<(), Denial> {
-        if self.require_member(policy, member)? == State::Parked {
+    fn require_recipient(&self, member: Member) -> Result<(), Denial> {
+        if self.require_member(member)? == State::Parked {
             return Err(Denial::Parked);
         }
         Ok(())
@@ -339,13 +345,13 @@ impl Room {
         current_author: Option<AuthorGrant>,
         envelope: Envelope,
     ) -> Result<Accepted<'a>, Denial> {
-        self.check_policy(policy)?;
-        self.check_scope(envelope.scope)?;
+        self.observe_policy(policy)?;
         let scope = self.scope;
         let origin = envelope.origin;
         if peer.tenant_id != scope.tenant_id || peer.local_org != scope.local_org {
             return Err(Denial::WrongPeer);
         }
+        self.check_scope(envelope.scope)?;
         if envelope.recipient.org_id != scope.local_org {
             return Err(Denial::WrongRecipient);
         }
@@ -361,6 +367,9 @@ impl Room {
         if peer.peer_org != expected_peer {
             return Err(Denial::WrongPeer);
         }
+        if !policy.enabled {
+            return Err(Denial::Disabled);
+        }
         let required = AuthorGrant {
             scope,
             member: origin,
@@ -369,14 +378,10 @@ impl Room {
         if current_author != Some(required) || envelope.author.generation.0 == 0 {
             return Err(Denial::UnauthorizedAuthor);
         }
-        self.require_member(policy, origin)?;
-        self.require_recipient(policy, envelope.recipient)?;
+        self.require_member(origin)?;
+        self.require_recipient(envelope.recipient)?;
         peer.advance(envelope.peer_seq)?;
-        Ok(Accepted {
-            room: self,
-            policy,
-            origin,
-        })
+        Ok(Accepted { room: self, origin })
     }
 }
 
@@ -774,6 +779,132 @@ mod tests {
                 c.room.park(c.scope, affected),
                 Err(Denial::InvalidTransition)
             );
+        }
+    }
+
+    #[test]
+    fn denied_invitation_records_withdrawal_for_the_stored_generation() {
+        for enabled in [true, false] {
+            let mut c = Case::new(HUB, EAST);
+            if !enabled {
+                c.room.park(c.scope, EAST).unwrap();
+            }
+            let stale = Member {
+                generation: Generation(1),
+                ..EAST
+            };
+            let withdrawn = Policy {
+                enabled,
+                ..policy(c.scope, &c.grants[1..])
+            };
+            let denial = if enabled {
+                Denial::NotAllowed
+            } else {
+                Denial::Disabled
+            };
+            assert_eq!(c.room.invite(withdrawn, stale), Err(denial));
+            assert_eq!(c.room.state(c.scope, EAST), Ok(State::Revoked));
+            c.denied(Denial::Revoked);
+        }
+    }
+
+    #[test]
+    fn replacement_cannot_revoke_and_reinvite_an_active_member_in_one_step() {
+        let mut c = Case::new(HUB, EAST);
+        let next = Member {
+            generation: Generation(9),
+            ..EAST
+        };
+        let approvals = grants(c.scope, next);
+        let live = policy(c.scope, &approvals);
+        assert_eq!(c.room.invite(live, next), Err(Denial::InvalidTransition));
+        assert_eq!(c.room.state(c.scope, EAST), Ok(State::Revoked));
+        c.denied(Denial::Revoked);
+        c.room.invite(live, next).unwrap();
+    }
+
+    #[test]
+    fn stale_envelope_scope_preserves_live_withdrawals_without_consuming_sequence() {
+        for (local, affected, index) in [(HUB, EAST, 0), (WEST, WEST, 2)] {
+            let mut c = Case::new(local, EAST);
+            let removed = c.grants.remove(index);
+            c.message.scope.generation = Generation(1);
+            c.denied(Denial::InvalidBinding);
+            assert_eq!(c.room.state(c.scope, affected), Ok(State::Revoked));
+            c.grants.push(removed);
+            c.message.scope = c.scope;
+            c.denied(Denial::Revoked);
+        }
+    }
+
+    #[test]
+    fn wrong_origin_cannot_mask_the_authenticated_spokes_withdrawal() {
+        let mut c = Case::new(HUB, EAST);
+        let removed = c.grants.remove(0);
+        let original = c.message;
+        c.message = Case::new(HUB, WEST).message;
+        c.denied(Denial::WrongPeer);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Active));
+        c.grants.push(removed);
+        c.message = original;
+        c.denied(Denial::Revoked);
+    }
+
+    #[test]
+    fn wrong_recipient_cannot_mask_local_withdrawal() {
+        let mut c = Case::new(WEST, EAST);
+        let removed = c.grants.remove(2);
+        c.message.recipient = HUB;
+        c.denied(Denial::WrongRecipient);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Revoked));
+        c.grants.push(removed);
+        c.message.recipient = WEST;
+        c.denied(Denial::Revoked);
+    }
+
+    #[test]
+    fn stale_recipient_cannot_mask_a_live_grant_withdrawal() {
+        let mut c = Case::new(WEST, EAST);
+        c.message.recipient.generation = Generation(6);
+        c.denied(Denial::StaleMembership);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Active));
+
+        let removed = c.grants.remove(2);
+        c.denied(Denial::StaleMembership);
+        assert_eq!(c.room.state(c.scope, WEST), Ok(State::Revoked));
+        c.grants.push(removed);
+        c.message.recipient = WEST;
+        c.denied(Denial::Revoked);
+    }
+
+    #[test]
+    fn denied_relay_records_both_withdrawals_without_consuming_sequence() {
+        for reason in [
+            Denial::Revoked,
+            Denial::Disabled,
+            Denial::UnauthorizedAuthor,
+        ] {
+            let mut c = Case::new(WEST, EAST);
+            let withdrawn = Policy {
+                enabled: reason != Denial::Disabled,
+                ..policy(c.scope, &[])
+            };
+            if reason == Denial::UnauthorizedAuthor {
+                c.current = None;
+            }
+            assert_eq!(
+                c.room
+                    .verify(withdrawn, &mut c.peer, c.current, c.message)
+                    .map(|_| ()),
+                Err(reason)
+            );
+            assert_eq!(c.peer.last_applied(), 0);
+            assert_eq!(c.room.state(c.scope, EAST), Ok(State::Revoked));
+            assert_eq!(c.room.state(c.scope, WEST), Ok(State::Revoked));
+            let from_hub = Case::new(WEST, HUB);
+            c.message = from_hub.message;
+            c.current = from_hub.current;
+            c.denied(Denial::Revoked);
         }
     }
 

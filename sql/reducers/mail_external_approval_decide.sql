@@ -12,7 +12,8 @@ CREATE OR REPLACE FUNCTION mail_external_approval_decide(
   p_request_id bigint,
   p_actor      bigint,
   p_decision   text,
-  p_comment    text
+  p_comment    text,
+  p_signed_exp bigint
 ) RETURNS text
 SET search_path = pg_catalog, public, pg_temp
 AS $$
@@ -27,6 +28,12 @@ DECLARE
   v_ordinal bigint;
   v_origin text;
   v_previous_request text;
+  v_plan jsonb;
+  v_envelope jsonb;
+  v_recipients jsonb;
+  v_mode text;
+  v_mailbox_id bigint;
+  v_previous_skip text := current_setting('app.skip_vacation',true);
 BEGIN
   -- Preserve consumer mismatch semantics without letting an app session
   -- apply a real mail decision outside the worker transaction.
@@ -37,11 +44,16 @@ BEGIN
     END IF;
     RAISE EXCEPTION 'Mail release requires worker authority' USING ERRCODE='42501';
   END IF;
-  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
+  -- A decision (including a denial) must never borrow a pending dispatch
+  -- or clear its declaration and let it continue as a legacy submission.
+  IF NULLIF(current_setting('app.smtp_submission_transfer',true),'') IS NOT NULL THEN
+    RAISE serialization_failure USING MESSAGE='Unexpected SMTP transfer during approval';
+  END IF;
+  v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment, p_signed_exp);
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'mail.external_send'
-     AND status = v_status AND decided_by_user_id = p_actor;
+     AND status = v_status AND decided_by_user_id = p_actor FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'approval request does not match mail.external_send' USING ERRCODE = 'BZ108';
   END IF;
@@ -54,11 +66,62 @@ BEGIN
 
     -- Replay the original submission. p_skip_approval => true bypasses the hold so this
     -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
+    v_origin := v_p->>'p_webhook_origin';
+    IF v_origin='smtp_submission' THEN
+      -- Legacy SMTP holds have no declaration. A corrupt present verdict
+      -- must never silently downgrade an accepted binary object to DATA.
+      IF v_p ? 'requires_binarymime' AND (
+           jsonb_typeof(v_p->'requires_binarymime') IS DISTINCT FROM 'boolean'
+           OR (v_p->'requires_binarymime'='true'::jsonb AND (
+             jsonb_typeof(v_p->'p_message_id') IS DISTINCT FROM 'string'
+             OR v_p->>'p_message_id'=''))) THEN
+        RAISE EXCEPTION 'Invalid SMTP transfer mode' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+      END IF;
+      -- A held submission cannot be reparsed here. Older requests without
+      -- the automatic-submission verdict still release but cannot answer.
+      IF v_p->'suppress_vacation' IS DISTINCT FROM 'false'::jsonb THEN
+        PERFORM set_config('app.skip_vacation','true',true);
+      END IF;
+      -- The approved payload supplies the actual destinations. Publication
+      -- ordinals can differ, and an encrypted replay uses the saved verdict.
+      v_mode := COALESCE(v_p#>>'{authority,mode}','owner');
+      v_mailbox_id := (v_p->>'p_mailbox_id')::bigint;
+      -- Normalize legacy null lists in memory only. Never rewrite evidence.
+      v_p := v_p || jsonb_build_object(
+        'p_to_addrs',COALESCE(NULLIF(v_p->'p_to_addrs','null'::jsonb),'[]'::jsonb),
+        'p_cc_addrs',COALESCE(NULLIF(v_p->'p_cc_addrs','null'::jsonb),'[]'::jsonb),
+        'p_bcc_addrs',COALESCE(NULLIF(v_p->'p_bcc_addrs','null'::jsonb),'[]'::jsonb));
+      IF (v_p->>'p_is_encrypted')::boolean AND v_p#>'{evidence,effective}' IS NOT NULL THEN
+        v_recipients := COALESCE(NULLIF(v_p#>'{evidence,effective,to_addrs}','null'::jsonb),'[]'::jsonb)
+          || COALESCE(NULLIF(v_p#>'{evidence,effective,cc_addrs}','null'::jsonb),'[]'::jsonb)
+          || COALESCE(NULLIF(v_p#>'{evidence,effective,bcc_addrs}','null'::jsonb),'[]'::jsonb);
+      ELSE
+        v_recipients := (v_p->'p_to_addrs') || (v_p->'p_cc_addrs') || (v_p->'p_bcc_addrs');
+      END IF;
+      IF jsonb_array_length(v_recipients)>1000 THEN
+        RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+      END IF;
+      SELECT COALESCE(jsonb_agg(addr->>'email' ORDER BY n),'[]'::jsonb) INTO v_envelope
+        FROM jsonb_array_elements(v_recipients) WITH ORDINALITY AS recipients(addr,n);
+      -- approval_decide already owns the request. Contention and fence
+      -- errors escape the authority handler and undo the decision itself.
+      PERFORM set_config('app.smtp_submission_phase','replay',true);
+      v_plan := public.smtp_submission_reserve(v_submitter,v_mailbox_id,v_p->>'p_from_addr',
+        v_mode,v_envelope,v_p->>'p_raw_ref');
+      IF v_p->'requires_binarymime'='true'::jsonb THEN
+        PERFORM set_config('app.smtp_submission_transfer',jsonb_build_object(
+          'xid',pg_current_xact_id()::text,'raw_ref',v_p->>'p_raw_ref',
+          'message_id',v_p->>'p_message_id','requires_binarymime',true)::text,true);
+      END IF;
+    END IF;
     v_rcpts := COALESCE(NULLIF(v_p->'p_webhook_envelope_rcpts','null'::jsonb),
       COALESCE(v_p->'p_to_addrs','[]'::jsonb)
         || COALESCE(v_p->'p_cc_addrs','[]'::jsonb)
         || COALESCE(v_p->'p_bcc_addrs','[]'::jsonb));
-    v_origin := v_p->>'p_webhook_origin';
+    IF v_origin='smtp_submission' AND (jsonb_typeof(v_rcpts)<>'array' OR v_rcpts='[]'::jsonb
+        OR jsonb_array_length(v_rcpts)>1000) THEN
+      RAISE EXCEPTION 'Invalid envelope' USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
+    END IF;
     PERFORM set_config('app.webhook_origin',COALESCE(v_origin,''),true);
     PERFORM set_config('app.webhook_envelope_rcpts',v_rcpts::text,true);
     -- Pass only the row handle. send() checks the approved row and original
@@ -119,6 +182,16 @@ BEGIN
       (v_p->>'p_source_received_at')::timestamptz
     );
     END IF;
+    IF v_origin='smtp_submission' THEN
+      PERFORM set_config('app.smtp_submission_transfer','',true);
+      IF public.smtp_submission_plan(v_submitter,v_mailbox_id,v_p->>'p_from_addr',v_mode,v_envelope)
+         IS DISTINCT FROM v_plan THEN
+        RAISE serialization_failure USING MESSAGE='SMTP approval routing changed';
+      END IF;
+      PERFORM set_config('app.smtp_submission_reservation','',true);
+      PERFORM set_config('app.smtp_submission_phase','',true);
+      PERFORM set_config('app.skip_vacation',COALESCE(v_previous_skip,''),true);
+    END IF;
     PERFORM set_config('app.mail_approval_request_id',COALESCE(v_previous_request,''),true);
 
     IF v_sent_id IS NULL THEN
@@ -178,7 +251,19 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
 
+CREATE OR REPLACE FUNCTION mail_external_approval_decide(
+  p_request_id bigint, p_actor bigint, p_decision text, p_comment text
+) RETURNS text LANGUAGE plpgsql VOLATILE
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  RETURN public.mail_external_approval_decide(p_request_id, p_actor, p_decision, p_comment, NULL::bigint);
+END;
+$$;
+
 -- V017 execution boundary (also enforced after role provisioning).
 ALTER FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) TO setjoin_app, setjoin_worker;
+ALTER FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text,bigint) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text,bigint) TO setjoin_app, setjoin_worker;

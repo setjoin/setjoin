@@ -149,11 +149,12 @@
   "exchange assess report": {
     "flags": {
       "output": "String",
-      "format": "String"
+      "format": "String",
+      "inventory": "String"
     },
     "mode": "silent",
     "help": "",
-    "override_error": "usage: mailctl exchange assess report <bundle.sja> --output <new-dir> [--format html,json]",
+    "override_error": "usage: mailctl exchange assess report <bundle.sja> --output <new-dir> [--format html,json] [--inventory <independent-counts.json>]",
     "status": 2
   },
   "exchange assess import": {

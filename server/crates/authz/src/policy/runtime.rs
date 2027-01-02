@@ -20,7 +20,20 @@ struct State {
     break_glass: Vec<i64>,
     loaded: bool,
     cache: Option<(Instant, Arc<Snapshot>)>,
+    role_epoch: u64,
     roles: HashMap<i64, (Instant, Vec<i64>)>,
+}
+impl State {
+    fn invalidate_roles(&mut self, user_id: i64) {
+        self.role_epoch = self.role_epoch.wrapping_add(1);
+        self.roles.remove(&user_id);
+    }
+
+    fn cache_roles_if_current(&mut self, epoch: u64, user_id: i64, roles: &[i64]) {
+        if self.role_epoch == epoch {
+            self.roles.insert(user_id, (Instant::now(), roles.to_vec()));
+        }
+    }
 }
 pub struct Engine {
     pool: AppPool,
@@ -108,13 +121,13 @@ impl Engine {
     /// Clear one user's cached group/role membership (e.g. after SSO group settlement).
     pub async fn invalidate_user_scope(&self, user_id: i64) {
         self.groups.invalidate_user(user_id);
-        self.state.lock().await.roles.remove(&user_id);
+        self.state.lock().await.invalidate_roles(user_id);
     }
     pub async fn evaluate(&self, mut c: Context) -> Result {
         // Hold `self.state` only to read/refresh the shared policy snapshot and
         // check break-glass; release it before per-user DB I/O (groups, roles,
         // trust, geo) so concurrent CA evaluations never serialize on DB queries.
-        let (snapshot, cached_roles) = {
+        let (snapshot, cached_roles, role_epoch) = {
             let mut s = self.state.lock().await;
             self.initialize_state(&mut s).await;
             // This must precede every policy/scope/error branch.
@@ -159,7 +172,7 @@ impl Engine {
             } else {
                 None
             };
-            (snapshot, cached_roles)
+            (snapshot, cached_roles, s.role_epoch)
         };
 
         if c.user_id > 0 {
@@ -174,8 +187,7 @@ impl Engine {
                         self.state
                             .lock()
                             .await
-                            .roles
-                            .insert(c.user_id, (Instant::now(), roles.clone()));
+                            .cache_roles_if_current(role_epoch, c.user_id, &roles);
                         roles
                     }
                     Err(_) => return failure(&*self.state.lock().await),
@@ -223,13 +235,17 @@ fn enforcing(actions: &serde_json::Value) -> bool {
             || matches!(
                 kind,
                 "block"
+                    | "limited_web"
                     | "require_acr"
                     | "require_strength"
                     | "require_terms"
                     | "require_risk_remediation"
             )
     };
-    if actions["require_compliant_device"] == true || is(text(actions, "action")) {
+    if actions["require_compliant_device"] == true
+        || is(text(actions, "action"))
+        || is(text(actions, "type"))
+    {
         return true;
     }
     if let Some(value) = actions.get("grants") {
@@ -252,6 +268,8 @@ fn enforcing(actions: &serde_json::Value) -> bool {
                 return true;
             }
         }
+    } else {
+        return !matches!(text(actions, "action"), "allow" | "notify");
     }
     false
 }
@@ -310,6 +328,81 @@ pub fn risk_score(tier: &str, feed_hits: i32, vpn: i32) -> (i32, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::eval::Policy;
+    use serde_json::json;
+
+    #[test]
+    fn invalidation_prevents_an_in_flight_role_lookup_from_refilling_the_cache() {
+        let mut state = State::default();
+        let before = state.role_epoch;
+        state.invalidate_roles(7);
+        state.cache_roles_if_current(before, 7, &[]);
+        assert!(!state.roles.contains_key(&7));
+
+        state.cache_roles_if_current(state.role_epoch, 7, &[42]);
+        state.cache_roles_if_current(before, 7, &[]);
+        assert_eq!(state.roles[&7].1, [42]);
+    }
+
+    #[test]
+    fn evaluation_failure_preserves_empty_grant_denials() {
+        for (actions, decision, fallback) in [
+            (json!({}), "block", "block"),
+            (json!({"operator": "all"}), "block", "block"),
+            (json!({"action": "unknown"}), "block", "block"),
+            (json!({"action": "allow"}), "allow", "allow"),
+            (json!({"action": "notify"}), "notify", "allow"),
+            (json!({"grants": [{"type": "allow"}]}), "allow", "allow"),
+        ] {
+            let snapshot = Snapshot {
+                policies: vec![Policy::from_document(json!({
+                    "id": 1, "state": "on", "scope_type": "global", "actions": actions
+                }))],
+                ..Default::default()
+            };
+            let result = evaluate(&snapshot, &Context::default());
+            assert_eq!(result.decision, decision, "{actions}");
+            let cached = State {
+                loaded: true,
+                cache: Some((Instant::now(), Arc::new(snapshot))),
+                ..Default::default()
+            };
+            assert_eq!(failure(&cached).decision, fallback, "{actions}");
+        }
+    }
+
+    #[test]
+    fn evaluation_failure_respects_enforced_limited_web() {
+        for actions in [
+            json!({"action": "limited_web"}),
+            json!({"type": "limited_web"}),
+            json!({"grants": [{"type": "limited_web"}]}),
+        ] {
+            for (state, open, expected) in [
+                ("on", false, "block"),
+                ("report_only", false, "allow"),
+                ("on", true, "allow"),
+            ] {
+                let snapshot = Snapshot {
+                    policies: vec![Policy::from_document(json!({
+                        "state": state, "actions": actions
+                    }))],
+                    ..Default::default()
+                };
+                let cached = State {
+                    loaded: true,
+                    open,
+                    cache: Some((Instant::now(), Arc::new(snapshot))),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    failure(&cached).decision,
+                    expected,
+                    "{actions} {state} {open}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn stamp_correlation_mints_per_event_id_only_for_enforcing_block_or_step_up() {

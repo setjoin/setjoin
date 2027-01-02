@@ -235,17 +235,20 @@ impl<C: Checks> Guard<C> {
             _ => None,
         };
         let index = self.observe_bound(binding, evidence, presentation)?;
-        let listener = self.listeners.get(index).ok_or(Denial::InvalidBinding)?;
-        policy.check_clock(listener.last_now, now)?;
-        if let Operation::Rotate(pins) = operation {
-            self.validate_fresh(&pins)?;
-        }
         let listener = self
             .listeners
             .get_mut(index)
             .ok_or(Denial::InvalidBinding)?;
+        policy.check_clock(listener.last_now, now)?;
+        // A rejected operation cannot undo trusted time or policy tightening.
+        listener.advance(policy, now)?;
         match operation {
             Operation::Rotate(pins) => {
+                self.validate_fresh(&pins)?;
+                let listener = self
+                    .listeners
+                    .get_mut(index)
+                    .ok_or(Denial::InvalidBinding)?;
                 if listener.history.len() >= self.epochs_per_listener {
                     return Err(Denial::Capacity);
                 }
@@ -255,7 +258,6 @@ impl<C: Checks> Guard<C> {
                     .try_reserve(1)
                     .map_err(|_| Denial::Capacity)?;
                 // Commit only after all fallible allocation and clock checks.
-                listener.advance(policy, now)?;
                 listener.history.push(pins);
                 let old = listener.issuer.replace(key);
                 if policy.max_decryption_keys == MAX_DECRYPTION_KEYS {
@@ -268,12 +270,10 @@ impl<C: Checks> Guard<C> {
             } => {
                 let entry =
                     listener.prepare_issue(&self.checks, ticket, lifetime_secs, policy, now)?;
-                listener.advance(policy, now)?;
                 let issuer = listener.current_issuer(now)?;
                 issuer.insert(&self.checks, entry, self.tickets_per_key)?;
             }
             Operation::Resume(ticket) => {
-                listener.advance(policy, now)?;
                 listener.current_issuer(now)?;
                 // Recheck after expiry and policy retirement, then consume exactly once.
                 listener.entry(&self.checks, &ticket)?.terminal = Some(Denial::Replayed);
@@ -747,6 +747,30 @@ mod tests {
                 assert_eq!(g.checks.0.get(), 3 + 4 * 3);
             }
         }
+    }
+
+    #[test]
+    fn failed_rotation_cannot_reopen_issuance_or_undo_a_shorter_deadline() {
+        let mut g = guard(1);
+        let first = pins(1, 2);
+        apply(&mut g, Rotate(first), 0).unwrap();
+        let old = ticket(first, 7, 0);
+        apply(&mut g, issue(old, 30), 0).unwrap();
+        let tight = Policy {
+            rotation_secs: 3,
+            ..POLICY
+        };
+        assert_eq!(
+            g.authorize(A, LIVE, tight, Rotate(first), 3),
+            Err(Denial::ReusedKey)
+        );
+        assert_eq!(apply(&mut g, Resume(old), 2), Err(Denial::InvalidClock));
+        assert_eq!(
+            apply(&mut g, issue(ticket(first, 8, 3), 1), 3),
+            Err(Denial::RotationRequired)
+        );
+        apply(&mut g, Rotate(pins(3, 4)), 3).unwrap();
+        assert_eq!(apply(&mut g, Resume(old), 3), Ok(()));
     }
 
     #[test]

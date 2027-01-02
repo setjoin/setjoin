@@ -31,7 +31,7 @@ struct Watermark {
 struct Inner {
     next: u64,
     sessions: HashMap<i64, HashMap<u64, Entry>>,
-    all_before: HashMap<i64, Watermark>,
+    all_before: HashMap<i64, Vec<Watermark>>,
 }
 
 #[derive(Default)]
@@ -65,7 +65,10 @@ impl ProtocolSessionRegistry {
     }
 
     fn prune(inner: &mut Inner, now: SystemTime) {
-        inner.all_before.retain(|_, w| w.expires_at > now);
+        inner.all_before.retain(|_, marks| {
+            marks.retain(|w| w.expires_at > now);
+            !marks.is_empty()
+        });
     }
 
     /// Records one authenticated connection. An already-revoked authentication
@@ -86,12 +89,14 @@ impl ProtocolSessionRegistry {
         }
         let mut inner = self.lock();
         Self::prune(&mut inner, SystemTime::now());
-        if let Some(w) = inner.all_before.get(&user) {
-            if authenticated_at <= w.not_before {
-                drop(inner);
-                let _ = conn.send(true);
-                return none;
-            }
+        if inner
+            .all_before
+            .get(&user)
+            .is_some_and(|marks| marks.iter().any(|w| authenticated_at <= w.not_before))
+        {
+            drop(inner);
+            conn.send_replace(true);
+            return none;
         }
         inner.next += 1;
         let id = inner.next;
@@ -123,18 +128,17 @@ impl ProtocolSessionRegistry {
         {
             let mut inner = self.lock();
             Self::prune(&mut inner, now);
-            if inner
-                .all_before
-                .get(&row.user_id)
-                .is_none_or(|w| row.not_before > w.not_before)
+            // A later cutoff supersedes an earlier one only if it lasts at least as long.
+            let marks = inner.all_before.entry(row.user_id).or_default();
+            if !marks
+                .iter()
+                .any(|w| w.not_before >= row.not_before && w.expires_at >= expires_at)
             {
-                inner.all_before.insert(
-                    row.user_id,
-                    Watermark {
-                        not_before: row.not_before,
-                        expires_at,
-                    },
-                );
+                marks.retain(|w| w.not_before > row.not_before || w.expires_at > expires_at);
+                marks.push(Watermark {
+                    not_before: row.not_before,
+                    expires_at,
+                });
             }
             if let Some(map) = inner.sessions.get_mut(&row.user_id) {
                 map.retain(|_, e| {
@@ -151,7 +155,7 @@ impl ProtocolSessionRegistry {
             }
         }
         for conn in close {
-            let _ = conn.send(true);
+            conn.send_replace(true);
         }
     }
 
@@ -178,7 +182,7 @@ impl ProtocolSessionRegistry {
             }
         }
         for conn in close {
-            let _ = conn.send(true);
+            conn.send_replace(true);
         }
     }
 }
@@ -227,6 +231,25 @@ mod tests {
     }
 
     #[test]
+    fn close_survives_a_gap_before_the_session_subscribes() {
+        let registry = Arc::new(ProtocolSessionRegistry::default());
+        let now = SystemTime::now();
+        let (active, _) = closer();
+        let (late, _) = closer();
+        let (other, _) = closer();
+        let _a = registry.register(7, now, active.clone());
+        let _b = registry.register(8, now, other.clone());
+        registry.apply(&row(7, now));
+        let _c = registry.register(7, now, late.clone());
+
+        assert!(*active.subscribe().borrow());
+        assert!(*late.subscribe().borrow());
+        assert!(!*other.subscribe().borrow());
+        registry.evict_all();
+        assert!(*other.subscribe().borrow());
+    }
+
+    #[test]
     fn watermark_closes_a_late_registration_and_expires() {
         let registry = Arc::new(ProtocolSessionRegistry::default());
         let now = SystemTime::now();
@@ -243,6 +266,43 @@ mod tests {
         let (conn, rx) = closer();
         let _release = registry.register(7, now, conn);
         assert!(!*rx.borrow());
+    }
+
+    #[test]
+    fn overlapping_revocations_expire_independently_in_either_order() {
+        let now = SystemTime::now();
+        let earlier = now - Duration::from_secs(60);
+        let first_expiry = now + Duration::from_secs(3600);
+        let last_expiry = now + Duration::from_secs(7200);
+        for reverse in [false, true] {
+            let registry = Arc::new(ProtocolSessionRegistry::default());
+            let mut rows = [
+                RevocationRow {
+                    expires_at: Some(last_expiry),
+                    ..row(7, earlier)
+                },
+                RevocationRow {
+                    expires_at: Some(first_expiry),
+                    ..row(7, now)
+                },
+            ];
+            if reverse {
+                rows.reverse();
+            }
+            registry.reconcile(&rows);
+            registry.reconcile(&rows);
+            assert_eq!(registry.lock().all_before[&7].len(), 2);
+
+            ProtocolSessionRegistry::prune(&mut registry.lock(), first_expiry);
+            let (old, old_rx) = closer();
+            let (new, new_rx) = closer();
+            let _a = registry.register(7, earlier, old);
+            let _b = registry.register(7, now, new);
+            assert!(*old_rx.borrow());
+            assert!(!*new_rx.borrow());
+            ProtocolSessionRegistry::prune(&mut registry.lock(), last_expiry);
+            assert!(registry.lock().all_before.is_empty());
+        }
     }
 
     #[test]

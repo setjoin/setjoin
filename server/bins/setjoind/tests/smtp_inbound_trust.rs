@@ -1,6 +1,5 @@
 //! Native SMTP consumes the exact cache invalidated by the real config listener.
-#[path = "../../../crates/protocols/smtp/tests/support/inbound_host.rs"]
-mod incoming;
+use crate::incoming;
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};

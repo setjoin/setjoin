@@ -125,17 +125,21 @@ fn failure_ordering(cmd: &str, activation: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn printf(template: &str, args: &[String]) -> String {
+fn printf(template: &str, args: &[String]) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = template;
     for arg in args {
-        let p = rest.find('%').expect("frozen template argument");
-        out.push_str(&rest[..p]);
+        let (prefix, tail) = rest
+            .split_once('%')
+            .ok_or("missing SeaweedFS template placeholder")?;
+        out.push_str(prefix);
         out.push_str(arg);
-        rest = &rest[p + 2..];
+        rest = tail
+            .strip_prefix(['s', 'd'])
+            .ok_or("invalid SeaweedFS template placeholder")?;
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 fn artifact(config: &Config) -> Result<String, String> {
     let digest = config.checksum.trim();
@@ -182,7 +186,7 @@ fn s3_config(access: &str, secret: &str) -> Result<String, String> {
             actions: vec!["Admin", "Read", "Write", "List", "Tagging"],
         }],
     })
-    .unwrap()
+    .map_err(|_| "could not serialize the S3 identity config")?
     .replace('&', "\\u0026")
     .replace('<', "\\u003c")
     .replace('>', "\\u003e")
@@ -207,6 +211,14 @@ fn s3_config(access: &str, secret: &str) -> Result<String, String> {
         }
     }
     Ok(text)
+}
+fn seaweed_master(ssh_address: &str) -> String {
+    let host = super::host_only(ssh_address);
+    if host.contains(':') {
+        format!("[{host}]:9333")
+    } else {
+        format!("{host}:9333")
+    }
 }
 pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec<Job>, String> {
     let mut jobs = vec![];
@@ -301,14 +313,18 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                 }
             }
             .map_err(|e| e.to_string())?;
+            // Failover looks up the backend names supplied by Pgpool.
+            let hosts = nodes
+                .iter()
+                .map(|n| super::host_only(&n.host))
+                .collect::<Vec<_>>();
             let mut known = String::new();
-            let mut hosts = std::collections::BTreeSet::new();
-            for n in nodes {
-                let host = n.host.trim();
+            let mut pinned_hosts = std::collections::BTreeSet::new();
+            for &host in &hosts {
                 if host.is_empty() {
                     return Err("pgpool failover provisioning: empty node host in deployment inventory — refusing to write /etc/pgpool2/known_hosts".into());
                 }
-                if hosts.insert(host) {
+                if pinned_hosts.insert(host) {
                     known += &format!("{host} {pin}\n");
                 }
             }
@@ -318,26 +334,27 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
-            let pattern = regex::Regex::new(r"\{\{\.([A-Za-z0-9]+)\}\}").unwrap();
+            let pattern =
+                regex::Regex::new(r"\{\{\.([A-Za-z0-9]+)\}\}").map_err(|e| e.to_string())?;
             for (i, n) in nodes.iter().enumerate() {
-                let peers = nodes
+                let peers = hosts
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != i)
-                    .map(|(_, n)| n.host.clone())
+                    .map(|(_, &host)| host)
                     .collect::<Vec<_>>();
                 let values = std::collections::BTreeMap::from([
-                    ("MyHost", n.host.clone()),
-                    ("Node1", nodes[0].host.clone()),
-                    ("Node2", nodes[1].host.clone()),
-                    ("Node3", nodes[2].host.clone()),
-                    ("Peer1", peers[0].clone()),
-                    ("Peer2", peers[1].clone()),
-                    ("PgpoolPass", pass.clone()),
+                    ("MyHost", hosts[i]),
+                    ("Node1", hosts[0]),
+                    ("Node2", hosts[1]),
+                    ("Node3", hosts[2]),
+                    ("Peer1", peers[0]),
+                    ("Peer2", peers[1]),
+                    ("PgpoolPass", pass.as_str()),
                 ]);
                 let conf = pattern.replace_all(
                     include_str!("assets/pgpool.conf"),
-                    |m: &regex::Captures<'_>| values.get(&m[1]).cloned().unwrap_or_default(),
+                    |m: &regex::Captures<'_>| values.get(&m[1]).copied().unwrap_or_default(),
                 );
                 let failover = include_str!("assets/failover.sh");
                 let command=format!("set -e\ninstall -d -o root -g root -m 0755 /etc/pgpool2\ncat > /etc/pgpool2/failover.sh << 'ENDOFFAILOVER'\n{failover}\nENDOFFAILOVER\nchown root:root /etc/pgpool2/failover.sh\nchmod 0700 /etc/pgpool2/failover.sh\ncat > /etc/pgpool2/known_hosts << 'ENDOFKNOWNHOSTS'\n{known}ENDOFKNOWNHOSTS\nchown root:root /etc/pgpool2/known_hosts\nchmod 0644 /etc/pgpool2/known_hosts\ncat > /etc/pgpool2/pgpool.conf << 'ENDOFCONFIG'\n{conf}\nENDOFCONFIG\nchown root:postgres /etc/pgpool2/pgpool.conf\nchmod 0640 /etc/pgpool2/pgpool.conf\nsystemctl restart pgpool2 2>/dev/null || systemctl restart pgpool 2>/dev/null");
@@ -366,11 +383,12 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
             }
             let body = s3_config(&access, &secret)
                 .map_err(|e| format!("seaweedfs s3 identity (no node contacted): {e}"))?;
-            let peers = nodes
+            let masters = nodes
                 .iter()
-                .map(|n| format!("{}:9333", n.host))
-                .collect::<Vec<_>>()
-                .join(",");
+                .map(|n| seaweed_master(&n.host))
+                .collect::<Vec<_>>();
+            let master = masters.first().ok_or("no SeaweedFS master node found")?;
+            let peers = masters.join(",");
             for (i, n) in nodes.iter().enumerate() {
                 let unit = printf(
                     include_str!("assets/seaweedfs.service"),
@@ -379,9 +397,9 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                         format!("  -master.peers={peers} \\\n"),
                         "9000".into(),
                         "100".into(),
-                        format!("rack1-{}", n.host),
+                        format!("rack1-{}", super::host_only(&n.host)),
                     ],
-                );
+                )?;
                 let body = body.trim_end_matches('\n');
                 let command=format!("set -e\ninstall -d -o root -g mail -m 0750 /etc/mail\ncat > /etc/mail/seaweedfs-s3.json << 'ENDOFS3CONFIG'\n{body}\nENDOFS3CONFIG\nchown root:mail /etc/mail/seaweedfs-s3.json\nchmod 0640 /etc/mail/seaweedfs-s3.json\ncat > /etc/systemd/system/seaweedfs.service << 'ENDOFUNIT'\n{unit}\nENDOFUNIT\nsystemctl daemon-reload\nsystemctl enable seaweedfs\nsystemctl restart seaweedfs");
                 failure_ordering(&command, "systemctl restart seaweedfs").map_err(|e| {
@@ -400,19 +418,14 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                 task.secrets = vec![access.clone(), secret.clone()];
                 jobs.push(task);
             }
-            let master = &nodes[0].host;
+            let master_arg = format!("-master={master}");
+            let master_arg = super::sh_quote(&master_arg);
             for command in [
-                format!(
-                    "weed shell {} volume.configure.replication 001",
-                    super::sh_quote(&format!("-master={master}:9333"))
-                ),
-                format!(
-                    "weed shell {} volume.balance",
-                    super::sh_quote(&format!("-master={master}:9333"))
-                ),
+                format!("weed shell {master_arg} volume.configure.replication 001"),
+                format!("weed shell {master_arg} volume.balance"),
                 format!(
                     "curl -s {}",
-                    super::sh_quote(&format!("http://{master}:9333/cluster/status"))
+                    super::sh_quote(&format!("http://{master}/cluster/status"))
                 ),
             ] {
                 let mut task = job(0, 0, command, String::new(), "", "");
@@ -460,4 +473,22 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
         _ => unreachable!(),
     }
     Ok(jobs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seaweed_master;
+
+    #[test]
+    fn seaweed_master_uses_only_the_service_port() {
+        for (address, expected) in [
+            ("node.test", "node.test:9333"),
+            ("node.test:2222", "node.test:9333"),
+            ("192.0.2.1:2222", "192.0.2.1:9333"),
+            ("[2001:db8::1]", "[2001:db8::1]:9333"),
+            ("[2001:db8::1]:2222", "[2001:db8::1]:9333"),
+        ] {
+            assert_eq!(seaweed_master(address), expected);
+        }
+    }
 }

@@ -1,6 +1,6 @@
 -- #767. Use actual delivery and the leased, cursor-based sweep entry points.
 BEGIN;
-SELECT plan(47);
+SELECT plan(50);
 SELECT mk_account('rule-owner') AS mb, mk_account('rule-neighbor') AS other_mb \gset
 SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id = :mb \gset
 
@@ -180,8 +180,26 @@ SELECT ok(rule_was_rescued(:mb,:quick,now(),NULL)
     'an owner QuickStep returning an archived message to Inbox rescues it exactly once');
 RESET ROLE;
 
-DELETE FROM messages WHERE mailbox_id=:mb AND id=:last_live;
+SELECT throws_ok(format('DELETE FROM messages WHERE mailbox_id=%s AND id=%s AND received_at=now()',:mb,:last_live),
+    'BZ015','Held mail cannot be purged','active retention prevents purging the rescued message');
+-- Expire only this delivery's default delete tag, leaving the rescue window open.
+WITH expired_tag AS (
+    UPDATE message_retention_tags t SET expires_at=now()-interval '1 second'
+      FROM messages m, retention_policies p
+     WHERE m.mailbox_id=:mb AND m.id=:last_live AND m.received_at=now()
+       AND (t.message_id,t.received_at)=(m.id,m.received_at)
+       AND p.id=t.policy_id AND p.domain_id IS NULL AND p.is_default
+       AND p.action='delete' AND p.retain_days=30
+       AND t.expires_at=m.received_at+interval '30 days'
+    RETURNING t.message_id
+)
+SELECT is((SELECT message_id FROM expired_tag),:last_live::bigint,
+    'the rescued message had the default 30-day retention tag');
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:last_live AND received_at=now();
 DELETE FROM rules WHERE mailbox_id=:mb AND id=:rule_id;
+SELECT ok(NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:last_live AND received_at=now())
+    AND NOT EXISTS (SELECT 1 FROM rules WHERE mailbox_id=:mb AND id=:rule_id),
+    'the rescued message and its rule are both gone after retention expires');
 SET LOCAL ROLE setjoin_app;
 SELECT is(rule_was_rescued(:mb,NULL,NULL,'Last@SHOP.test'),true,
     'sender protection survives removal of the parent message and its rule until expiry');

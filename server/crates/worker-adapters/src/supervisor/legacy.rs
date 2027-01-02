@@ -14,6 +14,7 @@ use setjoin_workqueue::{
     BackoffPolicy, ClaimSpec, EnqueueReceipt, WorkQueue, WorkQueueError, WorkRequest,
     WORK_WAKEUP_CHANNEL,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::admin_job_workers::{BulkRoleJobs, EapJobs};
 use crate::push_drain::PushIntentDrain;
@@ -95,6 +96,19 @@ impl LegacyJobDrainConsumer {
         queue: &WorkQueue,
         worker_id: &str,
     ) -> Result<usize, WorkQueueError> {
+        self.drain(queue, worker_id, &CancellationToken::new())
+            .await
+    }
+
+    async fn drain(
+        &self,
+        queue: &WorkQueue,
+        worker_id: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<usize, WorkQueueError> {
+        if shutdown.is_cancelled() {
+            return Ok(0);
+        }
         let mut kinds = Vec::new();
         if self.bulk.is_some() {
             kinds.push(WORK_KIND_BULK_ROLE_APPLY.to_owned());
@@ -137,31 +151,25 @@ impl LegacyJobDrainConsumer {
                                 .await;
                             continue;
                         };
-                        match bulk.process_job_by_id(job_id).await {
-                            Ok(_) => {
+                        let result = bulk.process_job_by_id(job_id).await;
+                        let terminal = is_job_terminal(queue, "public.bulk_role_jobs", job_id);
+                        match admin_settlement(result, terminal).await {
+                            Ok(()) => {
                                 let _ = queue
                                     .complete(item.id, item.claim_generation, worker_id)
                                     .await;
                             }
                             Err(err) => {
-                                if is_job_terminal(queue, "public.bulk_role_jobs", job_id).await {
-                                    // Status table already recorded terminal 'error' / 'done'.
-                                    let _ = queue
-                                        .complete(item.id, item.claim_generation, worker_id)
-                                        .await;
-                                } else {
-                                    // Transient DB/connect/timeout error: keep queued and retry.
-                                    let delay = self.backoff.jittered_delay(item.attempts);
-                                    let _ = queue
-                                        .fail_transient(
-                                            item.id,
-                                            item.claim_generation,
-                                            worker_id,
-                                            &err,
-                                            delay,
-                                        )
-                                        .await;
-                                }
+                                let delay = self.backoff.jittered_delay(item.attempts);
+                                let _ = queue
+                                    .fail_transient(
+                                        item.id,
+                                        item.claim_generation,
+                                        worker_id,
+                                        &err,
+                                        delay,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -187,31 +195,25 @@ impl LegacyJobDrainConsumer {
                                 .await;
                             continue;
                         };
-                        match eap.process_job_by_id(job_id).await {
-                            Ok(_) => {
+                        let result = eap.process_job_by_id(job_id).await;
+                        let terminal = is_job_terminal(queue, "public.eap_apply_jobs", job_id);
+                        match admin_settlement(result, terminal).await {
+                            Ok(()) => {
                                 let _ = queue
                                     .complete(item.id, item.claim_generation, worker_id)
                                     .await;
                             }
                             Err(err) => {
-                                if is_job_terminal(queue, "public.eap_apply_jobs", job_id).await {
-                                    // Status table already recorded terminal 'error' / 'done'.
-                                    let _ = queue
-                                        .complete(item.id, item.claim_generation, worker_id)
-                                        .await;
-                                } else {
-                                    // Transient DB/connect/timeout error: retry via WorkQueue.
-                                    let delay = self.backoff.jittered_delay(item.attempts);
-                                    let _ = queue
-                                        .fail_transient(
-                                            item.id,
-                                            item.claim_generation,
-                                            worker_id,
-                                            &err,
-                                            delay,
-                                        )
-                                        .await;
-                                }
+                                let delay = self.backoff.jittered_delay(item.attempts);
+                                let _ = queue
+                                    .fail_transient(
+                                        item.id,
+                                        item.claim_generation,
+                                        worker_id,
+                                        &err,
+                                        delay,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -287,13 +289,17 @@ impl LegacyJobDrainConsumer {
         // Legacy drain-then-retire leg: sweep pre-upgrade 'queued' rows via SKIP LOCKED
         // and keep mail/chat push intent draining + guest reaping active when supervised.
         if let Some(bulk) = &self.bulk {
-            let _ = bulk.tick().await;
+            if let Err(error) = drain_pending(shutdown, || bulk.process_once()).await {
+                eprintln!("bulkroles: processOnce error: {error}");
+            }
         }
         if let Some(eap) = &self.eap {
-            let _ = eap.tick().await;
+            if drain_pending(shutdown, || eap.process_one()).await.is_err() {
+                eprintln!("eapjobs: process failed");
+            }
         }
         if let Some(push) = &self.push_drain {
-            push.tick().await;
+            push.tick_until(shutdown).await;
         }
 
         Ok(handled)
@@ -319,17 +325,43 @@ impl LegacyJobDrainConsumer {
                 } => {
                     match ev {
                         Some(ListenEvent::Notification(_)) | Some(ListenEvent::ResyncRequired { .. }) => {
-                            let _ = self.drain_once(&ctx.work_queue, &ctx.node_id).await;
+                            let _ = self.drain(&ctx.work_queue, &ctx.node_id, &ctx.cancel).await;
                         }
                         None => { sub = None; }
                     }
                 }
                 _ = poll.tick() => {
-                    let _ = self.drain_once(&ctx.work_queue, &ctx.node_id).await;
+                    let _ = self.drain(&ctx.work_queue, &ctx.node_id, &ctx.cancel).await;
                 }
             }
         }
     }
+}
+
+// Finish the current claim before observing shutdown at the next claim boundary.
+pub(crate) async fn drain_pending<F: std::future::Future<Output = Result<bool, String>>>(
+    shutdown: &CancellationToken,
+    mut process_one: impl FnMut() -> F,
+) -> Result<(), String> {
+    while !shutdown.is_cancelled() {
+        if !process_one().await? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// SKIP LOCKED can miss a queued job whose current owner later rolls back.
+async fn admin_settlement(
+    result: Result<bool, String>,
+    terminal: impl std::future::Future<Output = bool>,
+) -> Result<(), String> {
+    if matches!(result, Ok(true)) || terminal.await {
+        return Ok(());
+    }
+    Err(result
+        .err()
+        .unwrap_or_else(|| "admin job not confirmed terminal".to_owned()))
 }
 
 async fn is_job_terminal(queue: &WorkQueue, table: &'static str, job_id: i64) -> bool {
@@ -419,14 +451,18 @@ async fn settle_guest_digest_tx(
         }
     };
 
-    if drained_any {
-        if let Err(err) =
-            WorkQueue::complete_tx(&mut tx, item_id, claim_generation, worker_id).await
-        {
-            let _ = tx.rollback().await;
-            return Err(format!("guest digest complete_tx: {}", err.message));
-        }
-        if has_pending {
+    if drained_any || !has_pending {
+        let completed = WorkQueue::complete_tx(&mut tx, item_id, claim_generation, worker_id)
+            .await
+            .map_err(|err| format!("guest digest complete_tx: {}", err.message));
+        let reenqueue = match digest_followup(completed, has_pending) {
+            Ok(reenqueue) => reenqueue,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        if reenqueue {
             let payload = serde_json::json!({ "user_id": user_id }).to_string();
             let idem = format!("guest.digest:{user_id}");
             let priority = 0_i16;
@@ -449,7 +485,7 @@ async fn settle_guest_digest_tx(
                 return Err(format!("guest digest re-enqueue: {}", err.message));
             }
         }
-    } else if has_pending {
+    } else {
         let msg = "guest digest deferred (active, throttled, or locked)";
         let delay = Some(10.0_f64);
         let permanent = false;
@@ -474,14 +510,72 @@ async fn settle_guest_digest_tx(
                 err.message
             ));
         }
-    } else if let Err(err) =
-        WorkQueue::complete_tx(&mut tx, item_id, claim_generation, worker_id).await
-    {
-        let _ = tx.rollback().await;
-        return Err(format!("guest digest complete empty tx: {}", err.message));
     }
 
     tx.commit()
         .await
         .map_err(|e| format!("guest digest settle commit: {}", e.message))
+}
+
+fn digest_followup(completed: Result<bool, String>, has_pending: bool) -> Result<bool, String> {
+    if !completed? {
+        return Err("guest digest lease lost".to_owned());
+    }
+    Ok(has_pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn shutdown_finishes_current_job_without_claiming_another() {
+        let shutdown = CancellationToken::new();
+        let settled = CancellationToken::new();
+        let mut claims = 0;
+        let result = drain_pending(&shutdown, || {
+            claims += 1;
+            let first = claims == 1;
+            let stop = shutdown.clone();
+            let done = settled.clone();
+            async move {
+                stop.cancel();
+                tokio::task::yield_now().await;
+                done.cancel();
+                Ok(first)
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert!(settled.is_cancelled());
+        assert_eq!(claims, 1);
+        assert_eq!(
+            drain_pending(&shutdown, || ready(Err("claimed".into()))).await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn skipped_admin_claim_requires_committed_terminal_evidence() {
+        assert!(admin_settlement(Ok(false), ready(false)).await.is_err());
+        assert_eq!(admin_settlement(Ok(false), ready(true)).await, Ok(()));
+        assert_eq!(admin_settlement(Ok(true), ready(false)).await, Ok(()));
+        let failed = Err("apply failed".to_owned());
+        assert_eq!(
+            admin_settlement(failed.clone(), ready(false)).await,
+            Err("apply failed".to_owned())
+        );
+        assert_eq!(admin_settlement(failed, ready(true)).await, Ok(()));
+    }
+
+    #[test]
+    fn guest_followup_requires_fenced_completion() {
+        for pending in [true, false] {
+            assert!(digest_followup(Ok(false), pending).is_err());
+            let failed = Err("completion failed".to_owned());
+            assert_eq!(digest_followup(failed.clone(), pending), failed);
+            assert_eq!(digest_followup(Ok(true), pending), Ok(pending));
+        }
+    }
 }

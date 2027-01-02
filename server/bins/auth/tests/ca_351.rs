@@ -209,18 +209,32 @@ async fn insert_managed_device(
     Ok(hash)
 }
 
-async fn insert_policy(
-    c: &Client,
-    policy_ids: &mut Vec<i64>,
+struct TestPolicy<'a> {
     priority: i32,
-    name: &str,
-    state: &str,
-    scope_type: &str,
-    scope_target: &str,
+    name: &'a str,
+    state: &'a str,
+    scope_type: &'a str,
+    scope_target: &'a str,
     conditions: Value,
     actions: Value,
     session_control: Value,
+}
+
+async fn insert_policy(
+    c: &Client,
+    policy_ids: &mut Vec<i64>,
+    policy: TestPolicy<'_>,
 ) -> Result<i64, Err> {
+    let TestPolicy {
+        priority,
+        name,
+        state,
+        scope_type,
+        scope_target,
+        conditions,
+        actions,
+        session_control,
+    } = policy;
     let cond = conditions.to_string();
     let act = actions.to_string();
     let sc = session_control.to_string();
@@ -468,8 +482,10 @@ fn access_cookie_headers(headers: &hyper::HeaderMap) -> Vec<String> {
         .collect()
 }
 
-fn load_config(secret: String, dsn: &str) -> Config {
+fn load_config(secret: String, dsn: &str, proxy_ip: &str) -> Config {
     let mut cfg = Config::for_secret(secret);
+    cfg.trusted_proxies
+        .push(format!("{proxy_ip}/32").parse().unwrap());
     cfg.signing_alg = "ES256".into();
     cfg.dsn = dsn.to_owned();
     cfg.direct_dsn = dsn.to_owned();
@@ -478,9 +494,11 @@ fn load_config(secret: String, dsn: &str) -> Config {
     cfg
 }
 
+type OidcCode = (String, String, String, String, Vec<String>);
+
 struct FakeOidcHttp {
     key: setjoin_identity::oidc::SigningKey,
-    codes: Mutex<BTreeMap<String, (String, String, String, String, Vec<String>)>>,
+    codes: Mutex<BTreeMap<String, OidcCode>>,
 }
 
 impl FakeOidcHttp {
@@ -587,6 +605,44 @@ impl setjoin_identity::rp::Http for FakeOidcHttp {
 
 #[tokio::test]
 async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() -> Result<(), Err> {
+    // Only the parent holds the database lock. Each child has its own worker setting.
+    let ip = "127.0.51.10";
+    if let Ok(email) = std::env::var("CA351_WORKER_LOGIN") {
+        let app = std::env::var("DB_APP_DSN")?;
+        let worker = std::env::var("CA351_GATE_WORKER")?;
+        let case = std::env::var("CA351_WORKER_CASE")?;
+        check!(std::env::var_os("TEST_DB_DSN").is_none());
+        check!(std::env::var_os("CA351_AMBIENT_PROBE").is_none());
+        // In negative cases the supplied connection can append a row.
+        let dsn = if case == "environment" { &app } else { &worker };
+        let mut cfg = load_config(master_secret(), dsn, ip);
+        if case == "missing" {
+            check!(cfg.worker_dsn.is_none());
+        } else if case == "padded" {
+            cfg.dsn = format!("  {worker} ");
+            cfg.worker_dsn = Some(worker.clone());
+        } else {
+            cfg.worker_dsn = Some(" \t ".into());
+        }
+        let srv = AuthServer::load(setjoin_pg::AppPool::from_dsn(&app, 4)?, cfg)
+            .await?
+            .with_threat_gate_dsns(&app, &worker)
+            .await?;
+        let request = build_request(
+            "POST",
+            "/auth/login",
+            ip,
+            UA,
+            json!({"email": email, "password": PASSWORD})
+                .to_string()
+                .into_bytes(),
+            &[],
+        )?;
+        let (status, _, raw) = read_body(srv.handle(request).await).await?;
+        check_eq!(status, 200);
+        check!(serde_json::from_str::<Value>(&raw)?["access_token"].is_string());
+        return Ok(());
+    }
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("CA351-password") else {
         return Ok(());
@@ -609,36 +665,48 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         &[&bcrypt::hash(PASSWORD, 4)?, &a.user],
     )
     .await?;
-    let ip = "127.0.51.10";
     let mut device_hashes = Vec::new();
     let mut policy_ids = Vec::new();
     let secret = master_secret();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let app = db.app_dsn();
+    let worker = db.worker.as_deref().ok_or("DB_WORKER_DSN required")?;
+    check!(
+        app != worker,
+        "separate request and worker credentials required"
+    );
+    let mk_cfg = || {
+        let mut cfg = load_config(secret.clone(), app, ip);
+        cfg.worker_dsn = Some(worker.to_owned());
+        cfg.direct_dsn = db.direct.clone();
+        cfg
+    };
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, true).await?;
         let dh = insert_managed_device(&c, a.user, UA, ip, "compliant").await?;
         device_hashes.push(dh.clone());
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(app, 4)
             .map_err(|e| e.0)?;
 
         // 1. Report-only block alone: does NOT block, logs report_only=true + would_decision='block'.
         insert_policy(
             &c,
             &mut policy_ids,
-            90001,
-            "ca351-ro-block",
-            "report_only",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"block","reason":"ro-only"}),
-            json!({}),
+            TestPolicy {
+                priority: 90001,
+                name: "ca351-ro-block",
+                state: "report_only",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"block","reason":"ro-only"}),
+                session_control: json!({}),
+            },
         )
         .await?;
         let srv_ro = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let body_no_stay = json!({"email": email, "password": PASSWORD, "stay_signed_in": false}).to_string();
         let (st_ro, _, raw_ro) = read_body(
@@ -658,23 +726,72 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
             .map(|r| (r.get(0), r.get(1)))?;
         check_eq!(ro_row, (true, Some("block".into())));
 
+        for (case, env_worker, expected_logs) in [
+            ("missing", None, 1),
+            ("padded", None, 1),
+            ("environment", Some(worker), 2),
+            ("blank", Some(" \t "), 2),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe()?);
+            cmd.env_clear()
+                .envs(setjoin_conformance::coverage_env())
+                .args(["--exact", "ca_351::ca_351_password_decisions_session_controls_refresh_and_threat_gate"])
+                .env("DB_APP_DSN", app)
+                .env("CA351_GATE_WORKER", worker)
+                .env("CA351_WORKER_LOGIN", &email)
+                .env("CA351_WORKER_CASE", case);
+            if let Some(dsn) = env_worker {
+                cmd.env("DB_WORKER_DSN", dsn);
+            }
+            let probe = cmd.output()?;
+            check!(probe.status.success() && String::from_utf8_lossy(&probe.stdout).contains("1 passed"),
+                "{case} worker login must pass exactly once");
+            check_eq!(ca_log_count(&c, a.user).await?, expected_logs,
+                "unexpected sign-in log count for {case} worker");
+        }
+
+        // Refuse only the worker append, then confirm the same shared pool
+        // records exactly once when writes resume.
+        let sep = if worker.contains('?') { "&" } else { "?" };
+        let bounded = format!("{worker}{sep}options=-c%20lock_timeout%3D100ms");
+        let shared = setjoin_pg::AdminWorkerPool::from_dsn(&bounded, 4)?;
+        let srv = AuthServer::load_shared(exec.clone(), Some(shared.clone()), mk_cfg(), false)
+            .await?
+            .with_threat_gate_dsns(app, worker)
+            .await?;
+        let mut blocker = db.connect().await?;
+        let lock = blocker.transaction().await?;
+        lock.batch_execute("LOCK TABLE public.ca_signin_log IN SHARE MODE").await?;
+        let (status, _, raw) = read_body(
+            srv.handle(build_request("POST", "/auth/login", ip, UA, body_no_stay.clone().into_bytes(), &[])?).await,
+        ).await?;
+        lock.rollback().await?;
+        check_eq!(status, 200, "telemetry failure must not block login");
+        check!(serde_json::from_str::<Value>(&raw)?["access_token"].is_string());
+        check_eq!(ca_log_count(&c, a.user).await?, 2, "failed append must not persist");
+
         // 2. Active allow with user_choice + 4h sif.
         insert_policy(
             &c,
             &mut policy_ids,
-            90002,
-            "ca351-pw-allow-uc",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"allow"}),
-            json!({"sign_in_frequency":{"value":4,"unit":"hours"},"persistent_session":"user_choice"}),
+            TestPolicy {
+                priority: 90002,
+                name: "ca351-pw-allow-uc",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"allow"}),
+                session_control: json!({
+                    "sign_in_frequency": {"value": 4, "unit": "hours"},
+                    "persistent_session": "user_choice"
+                }),
+            },
         )
         .await?;
-        let server = AuthServer::load(exec.clone(), mk_cfg())
+        let server = AuthServer::load_shared(exec.clone(), Some(shared), mk_cfg(), false)
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
 
         // 2a. stay_signed_in: false + user_choice => NO Max-Age; BOTH tokens have sif=14400, auth_time, compliant device.
@@ -685,7 +802,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         )
         .await?;
         check_eq!(st, 200, "allow login: {raw}");
-        check_eq!(ca_log_count(&c, a.user).await?, 2);
+        check_eq!(ca_log_count(&c, a.user).await?, 3);
         let cookies = access_cookie_headers(&hdrs);
         check_eq!(cookies.len(), 1);
         check!(!cookies[0].contains("Max-Age="), "user_choice unchecked must omit Max-Age: {}", cookies[0]);
@@ -719,7 +836,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         check_eq!(ac2["auth_time"], ac["auth_time"]);
         check_eq!(rc2["auth_time"], ac["auth_time"]);
         check_eq!(ac2["device"]["trust_tier"], json!("compliant"));
-        check_eq!(ca_log_count(&c, a.user).await?, 2, "refresh must not re-evaluate login CA");
+        check_eq!(ca_log_count(&c, a.user).await?, 3, "refresh must not re-evaluate login CA");
 
         // 2b. stay_signed_in: true + user_choice => sets Max-Age={access_secs}.
         let body_stay = json!({"email": email, "password": PASSWORD, "stay_signed_in": true}).to_string();
@@ -734,26 +851,28 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
             access_cookie_headers(&hdrs)[0].contains(&format!("Max-Age={access_secs}")),
             "stay_signed_in=true must set Max-Age"
         );
-        check_eq!(ca_log_count(&c, a.user).await?, 3);
+        check_eq!(ca_log_count(&c, a.user).await?, 4);
 
         // 2. persistent_session: "never" omits Max-Age even when stay_signed_in: true.
         delete_policies(&c, &mut policy_ids).await?;
         insert_policy(
             &c,
             &mut policy_ids,
-            90003,
-            "ca351-pw-never",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"allow"}),
-            json!({"persistent_session":"never"}),
+            TestPolicy {
+                priority: 90003,
+                name: "ca351-pw-never",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"allow"}),
+                session_control: json!({"persistent_session":"never"}),
+            },
         )
         .await?;
         let server_never = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let (st, hdrs, _) = read_body(
             server_never
@@ -769,19 +888,21 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         insert_policy(
             &c,
             &mut policy_ids,
-            90004,
-            "ca351-pw-remediable",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"require_terms"}),
-            json!({}),
+            TestPolicy {
+                priority: 90004,
+                name: "ca351-pw-remediable",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"require_terms"}),
+                session_control: json!({}),
+            },
         )
         .await?;
         let server_rem = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let (st, _, raw_rem) = read_body(
             server_rem
@@ -797,19 +918,21 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         insert_policy(
             &c,
             &mut policy_ids,
-            90005,
-            "ca351-pw-hard-block",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"block","reason":"hard block test"}),
-            json!({}),
+            TestPolicy {
+                priority: 90005,
+                name: "ca351-pw-hard-block",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"block","reason":"hard block test"}),
+                session_control: json!({}),
+            },
         )
         .await?;
         let server_blk = AuthServer::load(exec.clone(), mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         let before_logs = ca_log_count(&c, a.user).await?;
         let (st, hdrs, raw_blk) = read_body(
@@ -831,19 +954,21 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         insert_policy(
             &c,
             &mut policy_ids,
-            90006,
-            "ca351-pw-stepup",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"step_up","reason":"step up required","methods":["totp"]}),
-            json!({}),
+            TestPolicy {
+                priority: 90006,
+                name: "ca351-pw-stepup",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"step_up","reason":"step up required","methods":["totp"]}),
+                session_control: json!({}),
+            },
         )
         .await?;
         let server_su = AuthServer::load(exec, mk_cfg())
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate_dsns(app, worker)
             .await?;
         for attempt in 0..6 {
             let before = ca_log_count(&c, a.user).await?;
@@ -877,10 +1002,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
     .await;
 
     let clean = cleanup_ca(&c, &policy_ids, &[a.user], &[email], &device_hashes).await;
-    let rem = fixture::remove(&c, &a)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
+    let rem = fixture::remove(&c, &a).await;
     let _ = restore_toggles(&c, &saved).await;
     result.and(clean).and(rem)
 }
@@ -914,7 +1036,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
     let mut device_hashes = Vec::new();
     let mut policy_ids = Vec::new();
     let secret = master_secret();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
@@ -926,14 +1048,19 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
         insert_policy(
             &c,
             &mut policy_ids,
-            90010,
-            "ca351-mfa-stepup",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"step_up","reason":"mfa stepup","methods":["totp"]}),
-            json!({"sign_in_frequency":{"value":2,"unit":"days"},"persistent_session":"never"}),
+            TestPolicy {
+                priority: 90010,
+                name: "ca351-mfa-stepup",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"step_up","reason":"mfa stepup","methods":["totp"]}),
+                session_control: json!({
+                    "sign_in_frequency": {"value": 2, "unit": "days"},
+                    "persistent_session": "never"
+                }),
+            },
         )
         .await?;
         let server = AuthServer::load(exec.clone(), mk_cfg())
@@ -1017,14 +1144,16 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
         insert_policy(
             &c,
             &mut policy_ids,
-            90011,
-            "ca351-push-always",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"allow"}),
-            json!({"persistent_session":"always"}),
+            TestPolicy {
+                priority: 90011,
+                name: "ca351-push-always",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"allow"}),
+                session_control: json!({"persistent_session":"always"}),
+            },
         )
         .await?;
         let server_push = AuthServer::load(exec.clone(), mk_cfg())
@@ -1106,14 +1235,16 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
         insert_policy(
             &c,
             &mut policy_ids,
-            90012,
-            "ca351-stepup-hard-block",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({"auth_method":"totp"}),
-            json!({"action":"block","reason":"blocked during completion"}),
-            json!({}),
+            TestPolicy {
+                priority: 90012,
+                name: "ca351-stepup-hard-block",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({"auth_method":"totp"}),
+                actions: json!({"action":"block","reason":"blocked during completion"}),
+                session_control: json!({}),
+            },
         )
         .await?;
         c.execute("UPDATE users SET last_totp_used_at=NULL WHERE id=$1", &[&a.user])
@@ -1158,16 +1289,13 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
     .await;
 
     let clean = cleanup_ca(&c, &policy_ids, &[a.user], &[email], &device_hashes).await;
-    let rem = fixture::remove(&c, &a)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
+    let rem = fixture::remove(&c, &a).await;
     let _ = restore_toggles(&c, &saved).await;
     result.and(clean).and(rem)
 }
 
 #[tokio::test]
-async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), Err> {
+async fn ca_351_webauthn_threat_gate_before_ca_mfa_and_device_claim() -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("CA351-webauthn") else {
         return Ok(());
@@ -1215,43 +1343,50 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
     };
     let mut device_hashes = Vec::new();
     let mut policy_ids = Vec::new();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
         let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
 
-        // 1. gate == None: blocking CA policy STILL blocks with 403 + X-CA-Correlation-Id AND runs BEFORE second-factor challenge.
+        // 1. A missing threat gate refuses before CA. With admission, CA blocks before MFA.
         insert_policy(
             &c,
             &mut policy_ids,
-            90020,
-            "ca351-wa-block",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"block","reason":"wa gate-none block"}),
-            json!({}),
+            TestPolicy {
+                priority: 90020,
+                name: "ca351-wa-block",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"block","reason":"wa block"}),
+                session_control: json!({}),
+            },
         )
         .await?;
         let server_nogate = AuthServer::load(exec.clone(), mk_cfg()).await?;
         let wa_body = vec0["assertions"]["success"]["request"].to_string();
-        let (st, hdrs, raw) = read_body(
-            server_nogate
-                .handle(build_request(
-                    "POST",
-                    "/auth/webauthn/login/finish",
-                    ip,
-                    UA,
-                    wa_body.clone().into_bytes(),
-                    &[("cookie", &make_cookies()?)],
-                )?)
-                .await,
-        )
-        .await?;
-        check_eq!(st, 403, "gate=None block before second-factor: {raw}");
+        let finish = || {
+            build_request(
+                "POST",
+                "/auth/webauthn/login/finish",
+                ip,
+                UA,
+                wa_body.clone().into_bytes(),
+                &[("cookie", &make_cookies()?)],
+            )
+        };
+        let (st, _, raw) = read_body(server_nogate.handle(finish()?).await).await?;
+        check_eq!(st, 503, "missing threat gate: {raw}");
+        check!(raw.contains("threat admission unavailable"));
+        check_eq!(ca_log_count(&c, a.user).await?, 0);
+        let server = server_nogate
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let (st, hdrs, raw) = read_body(server.handle(finish()?).await).await?;
+        check_eq!(st, 403, "CA block before second-factor: {raw}");
         check!(hdrs.get("x-ca-correlation-id").is_some());
         check!(
             !raw.contains("mfa_token"),
@@ -1274,30 +1409,23 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
         insert_policy(
             &c,
             &mut policy_ids,
-            90021,
-            "ca351-wa-stepup",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"step_up","reason":"wa stepup","methods":["totp"]}),
-            json!({}),
+            TestPolicy {
+                priority: 90021,
+                name: "ca351-wa-stepup",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"step_up","reason":"wa stepup","methods":["totp"]}),
+                session_control: json!({}),
+            },
         )
         .await?;
-        let server_su = AuthServer::load(exec.clone(), mk_cfg()).await?;
-        let (st_su, hdrs_su, raw_su) = read_body(
-            server_su
-                .handle(build_request(
-                    "POST",
-                    "/auth/webauthn/login/finish",
-                    ip,
-                    UA,
-                    wa_body.clone().into_bytes(),
-                    &[("cookie", &make_cookies()?)],
-                )?)
-                .await,
-        )
-        .await?;
+        let server_su = AuthServer::load(exec.clone(), mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let (st_su, hdrs_su, raw_su) = read_body(server_su.handle(finish()?).await).await?;
         check_eq!(st_su, 202, "CA stepup precedes standard 2FA: {raw_su}");
         check!(hdrs_su.get("x-ca-correlation-id").is_some());
         check_eq!(ca_log_count(&c, a.user).await?, 2);
@@ -1323,30 +1451,26 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
         insert_policy(
             &c,
             &mut policy_ids,
-            90022,
-            "ca351-wa-allow",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"allow"}),
-            json!({"sign_in_frequency":{"value":1,"unit":"hours"},"persistent_session":"never"}),
+            TestPolicy {
+                priority: 90022,
+                name: "ca351-wa-allow",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"allow"}),
+                session_control: json!({
+                    "sign_in_frequency": {"value": 1, "unit": "hours"},
+                    "persistent_session": "never"
+                }),
+            },
         )
         .await?;
-        let server_allow = AuthServer::load(exec, mk_cfg()).await?;
-        let (st_ok, hdrs_ok, raw_ok) = read_body(
-            server_allow
-                .handle(build_request(
-                    "POST",
-                    "/auth/webauthn/login/finish",
-                    ip,
-                    UA,
-                    wa_body.into_bytes(),
-                    &[("cookie", &make_cookies()?)],
-                )?)
-                .await,
-        )
-        .await?;
+        let server_allow = AuthServer::load(exec, mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
+        let (st_ok, hdrs_ok, raw_ok) = read_body(server_allow.handle(finish()?).await).await?;
         check_eq!(st_ok, 200, "direct webauthn allow: {raw_ok}");
         check_eq!(ca_log_count(&c, a.user).await?, 3);
         check!(access_cookie_headers(&hdrs_ok)[0].contains(&format!("Max-Age={access_secs}")));
@@ -1362,10 +1486,7 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
     .await;
 
     let clean = cleanup_ca(&c, &policy_ids, &[a.user], &[email], &device_hashes).await;
-    let rem = fixture::remove(&c, &a)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
+    let rem = fixture::remove(&c, &a).await;
     let _ = restore_toggles(&c, &saved).await;
     result.and(clean).and(rem)
 }
@@ -1437,7 +1558,7 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
     let mut policy_ids = Vec::new();
     let secret = master_secret();
     let mk_cfg = || {
-        let mut cfg = load_config(secret.clone(), &db.dsn);
+        let mut cfg = load_config(secret.clone(), &db.dsn, ip);
         cfg.oidc_rp_enabled = true;
         cfg
     };
@@ -1451,14 +1572,16 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
         insert_policy(
             &c,
             &mut policy_ids,
-            90030,
-            "ca351-oidc-role-block",
-            "on",
-            "role",
-            &auditor_role_id.to_string(),
-            json!({}),
-            json!({"action":"block","reason":"settled role blocked"}),
-            json!({}),
+            TestPolicy {
+                priority: 90030,
+                name: "ca351-oidc-role-block",
+                state: "on",
+                scope_type: "role",
+                scope_target: &auditor_role_id.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"block","reason":"settled role blocked"}),
+                session_control: json!({}),
+            },
         )
         .await?;
         let server = AuthServer::load_with_rp_http(exec.clone(), mk_cfg(), fake_idp.clone())
@@ -1503,18 +1626,22 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
         insert_policy(
             &c,
             &mut policy_ids,
-            90031,
-            "ca351-oidc-stepup",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"step_up","reason":"oidc stepup","methods":["totp"]}),
-            json!({}),
+            TestPolicy {
+                priority: 90031,
+                name: "ca351-oidc-stepup",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"step_up","reason":"oidc stepup","methods":["totp"]}),
+                session_control: json!({}),
+            },
         )
         .await?;
-        let server2 =
-            AuthServer::load_with_rp_http(exec.clone(), mk_cfg(), fake_idp.clone()).await?;
+        let server2 = AuthServer::load_with_rp_http(exec.clone(), mk_cfg(), fake_idp.clone())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st_su, hdrs_su, raw_su) =
             start_oidc_flow(&server2, &fake_idp, ip, &email, vec![]).await?;
         check_eq!(st_su, 202, "oidc step-up: {raw_su}");
@@ -1533,17 +1660,25 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
         insert_policy(
             &c,
             &mut policy_ids,
-            90032,
-            "ca351-oidc-allow",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"allow"}),
-            json!({"sign_in_frequency":{"value":1,"unit":"hours"},"persistent_session":"never"}),
+            TestPolicy {
+                priority: 90032,
+                name: "ca351-oidc-allow",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"allow"}),
+                session_control: json!({
+                    "sign_in_frequency": {"value": 1, "unit": "hours"},
+                    "persistent_session": "never"
+                }),
+            },
         )
         .await?;
-        let server3 = AuthServer::load_with_rp_http(exec, mk_cfg(), fake_idp.clone()).await?;
+        let server3 = AuthServer::load_with_rp_http(exec, mk_cfg(), fake_idp.clone())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st_ok, hdrs_ok, raw_ok) =
             start_oidc_flow(&server3, &fake_idp, ip, &email, vec![]).await?;
         check_eq!(st_ok, 303, "oidc allow: {raw_ok}");
@@ -1568,10 +1703,7 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
         None => c.execute("DELETE FROM system_config WHERE key=$1", &[&cfg_key]).await,
     };
     let clean = cleanup_ca(&c, &policy_ids, &[a.user], &[email], &device_hashes).await;
-    let rem = fixture::remove(&c, &a)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
+    let rem = fixture::remove(&c, &a).await;
     cleanup_identity_source(&c, "oidc:ca351").await;
     let _ = restore_toggles(&c, &saved).await;
     result.and(clean).and(rem)
@@ -1628,7 +1760,7 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
     let saml_cert = saml_dir.join("sp-cert.pem").display().to_string();
     let saml_key = saml_dir.join("sp-key.pem").display().to_string();
     let mk_cfg = || {
-        let mut cfg = load_config(secret.clone(), &db.dsn);
+        let mut cfg = load_config(secret.clone(), &db.dsn, ip);
         cfg.saml_enabled = true;
         cfg.saml_cert_file = saml_cert.clone();
         cfg.saml_key_file = saml_key.clone();
@@ -1645,17 +1777,22 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
         insert_policy(
             &c,
             &mut policy_ids,
-            90040,
-            "ca351-saml-allow",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"allow"}),
-            json!({"persistent_session":"never"}),
+            TestPolicy {
+                priority: 90040,
+                name: "ca351-saml-allow",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"allow"}),
+                session_control: json!({"persistent_session":"never"}),
+            },
         )
         .await?;
-        let srv1 = AuthServer::load(exec.clone(), mk_cfg()).await?;
+        let srv1 = AuthServer::load(exec.clone(), mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st1, hdrs1, raw1) = post_saml_flow(&srv1, ip, &email).await?;
         check_eq!(st1, 303, "saml allow: {raw1}");
         let scs = access_cookie_headers(&hdrs1);
@@ -1668,17 +1805,22 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
         insert_policy(
             &c,
             &mut policy_ids,
-            90041,
-            "ca351-saml-block",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"block","reason":"saml blocked"}),
-            json!({}),
+            TestPolicy {
+                priority: 90041,
+                name: "ca351-saml-block",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"block","reason":"saml blocked"}),
+                session_control: json!({}),
+            },
         )
         .await?;
-        let srv2 = AuthServer::load(exec.clone(), mk_cfg()).await?;
+        let srv2 = AuthServer::load(exec.clone(), mk_cfg())
+            .await?
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await?;
         let (st2, hdrs2, raw2) = post_saml_flow(&srv2, ip, &email).await?;
         check_eq!(st2, 403, "saml block: {raw2}");
         check!(hdrs2.get("x-ca-correlation-id").is_some());
@@ -1704,10 +1846,7 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
         .execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&reg_id])
         .await;
     let clean = cleanup_ca(&c, &policy_ids, &[a.user], &[email], &[]).await;
-    let rem = fixture::remove(&c, &a)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
+    let rem = fixture::remove(&c, &a).await;
     cleanup_identity_source(&c, &format!("saml:{reg_id}")).await;
     let _ = restore_toggles(&c, &saved).await;
     result.and(clean).and(rem)
@@ -1818,7 +1957,7 @@ async fn ca_351_foreign_fingerprint_isolation_and_fail_closed_faults() -> Result
     };
     let mut flag_guard: Option<revoke::Revoked> = None;
     let secret = master_secret();
-    let mk_cfg = || load_config(secret.clone(), &db.dsn);
+    let mk_cfg = || load_config(secret.clone(), &db.dsn, ip);
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
         let dh = insert_managed_device(&c, a.user, UA, ip, "compliant").await?;
@@ -1891,14 +2030,16 @@ async fn ca_351_foreign_fingerprint_isolation_and_fail_closed_faults() -> Result
         insert_policy(
             &c,
             &mut policy_ids,
-            90050,
-            "ca351-fault-session-view",
-            "on",
-            "user",
-            &a.user.to_string(),
-            json!({}),
-            json!({"action":"allow"}),
-            json!({}),
+            TestPolicy {
+                priority: 90050,
+                name: "ca351-fault-session-view",
+                state: "on",
+                scope_type: "user",
+                scope_target: &a.user.to_string(),
+                conditions: json!({}),
+                actions: json!({"action":"allow"}),
+                session_control: json!({}),
+            },
         )
         .await?;
         let srv_sv = AuthServer::load(exec.clone(), mk_cfg())
@@ -1974,14 +2115,8 @@ async fn ca_351_foreign_fingerprint_isolation_and_fail_closed_faults() -> Result
         &device_hashes,
     )
     .await;
-    let ra = fixture::remove(&c, &a)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
-    let rb = fixture::remove(&c, &b)
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
+    let ra = fixture::remove(&c, &a).await;
+    let rb = fixture::remove(&c, &b).await;
     let _ = restore_toggles(&c, &saved).await;
     result.and(clean).and(ra).and(rb)
 }

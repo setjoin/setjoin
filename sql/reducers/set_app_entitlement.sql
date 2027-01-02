@@ -9,7 +9,8 @@
 --           existing row in users. Raised before any DML so the transaction is clean.
 --
 -- No state bump (user_app_entitlements is not a JMAP resource; capabilities are
--- re-read on the next /jmap/session request). No pg_notify.
+-- re-read on the next /jmap/session request). V039 attaches a narrow AFTER trigger
+-- emitting `exchange_authority_changed` via `public.app_notify`.
 -- VOLATILE (writes to user_app_entitlements + admin_audit_log).
 
 CREATE OR REPLACE FUNCTION set_app_entitlement(

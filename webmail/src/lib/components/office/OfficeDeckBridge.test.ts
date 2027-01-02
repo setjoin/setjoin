@@ -46,6 +46,62 @@ describe('OfficeDeckBridge', () => {
 		expect(bridge.audienceFrame).toStrictEqual({ pageIndex: 1, pageCount: 2, lines: ['Closing', 'Questions'] });
 	});
 
+	it('projects the same slide that passed the visibility check', () => {
+		const bridge = start();
+		const deck = [slides[1]];
+		let reads = 0;
+		Object.defineProperty(deck, 0, {
+			get: () => reads++ === 0 ? slides[1] : slides[0]
+		});
+		expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(true);
+		expect(bridge.audienceFrame?.lines).toEqual(['public']);
+		expect(reads).toBe(1);
+	});
+
+	it('cannot restore a frame or presenter controls after revocation during a slide read', () => {
+		const bridge = start();
+		const deck = [{
+			id: 1,
+			get lines() {
+				bridge.revoke();
+				return ['withdrawn'];
+			}
+		}];
+		expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.reconnect()).toBeNull();
+	});
+
+	it('keeps a same-sequence viewer update received during a slide read', () => {
+		const bridge = start();
+		const viewer = { ...checkpoint, amPresenter: false };
+		const deck = [{
+			id: 1,
+			get lines() {
+				expect(bridge.applyCheckpoint(bridge.connection, viewer, slides)).toBe(true);
+				return ['superseded'];
+			}
+		}];
+		expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(false);
+		expect(bridge.audienceFrame?.lines).toEqual(['public']);
+		expect(bridge.presenterEpoch).toBeNull();
+		expect(bridge.currentIndex).toBeNull();
+	});
+
+	it('keeps revocation terminal when another checkpoint arrives during the status read', () => {
+		const bridge = start();
+		const terminal = {
+			...checkpoint,
+			get status() {
+				bridge.applyCheckpoint(bridge.connection, checkpoint, slides);
+				return 'REVOKED';
+			}
+		};
+		expect(bridge.applyCheckpoint(bridge.connection, terminal, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.reconnect()).toBeNull();
+	});
+
 	it('detaches and freezes audience content', () => {
 		const bridge = start();
 		const lines = ['shown'];
@@ -89,6 +145,30 @@ describe('OfficeDeckBridge', () => {
 		expectBlank(bridge);
 	});
 
+	it.each([0, 12])('keeps older reads fenced after rejecting presenter %s', presenterParticipantId => {
+		const bridge = start();
+		const connection = bridge.connection;
+		const denied = { ...checkpoint, checkpointSeq: 6, presenterParticipantId };
+		expect(bridge.applyCheckpoint(connection, denied, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.applyCheckpoint(connection, { ...checkpoint, checkpointSeq: 5 }, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.applyCheckpoint(connection, {
+			...checkpoint, checkpointSeq: 7, presenterGeneration: 3,
+		}, slides)).toBe(true);
+		expect(bridge.currentIndex).toBe(1);
+	});
+
+	it('retains a new generation while waiting for its presenter identity', () => {
+		const bridge = start();
+		const next = { ...checkpoint, checkpointSeq: 5, presenterGeneration: 3 };
+		expect(bridge.applyCheckpoint(bridge.connection, { ...next, presenterParticipantId: 0 }, slides)).toBe(false);
+		expect(bridge.applyCheckpoint(bridge.connection, { ...checkpoint, checkpointSeq: 6 }, slides)).toBe(false);
+		expectBlank(bridge);
+		expect(bridge.applyCheckpoint(bridge.connection, { ...next, checkpointSeq: 7 }, slides)).toBe(true);
+		expect(bridge.currentIndex).toBe(1);
+	});
+
 	it('requires a fresh read after reconnect even if Meet reuses the generation', () => {
 		const bridge = start();
 		const old = bridge.connection;
@@ -121,7 +201,8 @@ describe('OfficeDeckBridge', () => {
 	});
 
 	it('blanks invalid or unavailable projections instead of retaining the previous frame', () => {
-		for (const deck of [[], [slides[0]], [{ id: 1, lines: [{ notes: 'secret' } as unknown as string] }],
+		for (const deck of [null as unknown as typeof slides, {} as unknown as typeof slides,
+			[], [slides[0]], [{ id: 1, lines: [{ notes: 'secret' } as unknown as string] }],
 			[{ id: 1, lines: ['private'], hidden: 0 as unknown as boolean }], Array(501).fill(slides[1])]) {
 			const bridge = start();
 			expect(bridge.applyCheckpoint(bridge.connection, checkpoint, deck)).toBe(false);

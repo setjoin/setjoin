@@ -4,7 +4,10 @@ use crate::common::{self, mailbox::*, peer::*};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::watch;
 use tokio_postgres::Client;
 
@@ -15,21 +18,54 @@ async fn check(owner: &Client, model: &Mailbox) {
     let queries: BTreeMap<String, String> =
         serde_json::from_str(include_str!("../oracle/session-observe.json")).unwrap();
     assert_eq!(queries.len(), 7);
+    let mut observed = BTreeMap::new();
     for (key, query) in queries {
-        let mut actual: Vec<Value> = projection(owner, &query, &[]).await;
-        let mut expected=match key.as_str(){
-            "messages"=>model.letters.values().map(|m|json!(m)).collect(),
-            "tags"=>model.folders.values().map(|f|json!(f)).collect(),
-            "memberships"=>model.memberships.iter().map(|m|json!({
+        let rows: Vec<Value> = projection(owner, &query, &[]).await;
+        observed.insert(key, rows);
+    }
+    // A new database may start its sequence anywhere. Rank distinct generated
+    // IDs once, including purged creations, then use that same identity in all
+    // three projections. Reusing a source or swapping two copies must fail.
+    let generated: BTreeSet<i64> = observed["journal"]
+        .iter()
+        .filter(|row| row["op"] == "created")
+        .map(|row| row["entity"].as_i64().unwrap())
+        .filter(|id| !(9345100..=9345199).contains(id))
+        .collect();
+    let ids: BTreeMap<_, _> = generated
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            assert!(id > 0);
+            (id, -(i as i64 + 1))
+        })
+        .collect();
+    for (key, mut actual) in observed {
+        if matches!(key.as_str(), "messages" | "memberships" | "journal") {
+            for row in &mut actual {
+                if let Some(id) = ids.get(&row["entity"].as_i64().unwrap()) {
+                    row["entity"] = json!(id);
+                }
+            }
+        }
+        let mut expected = match key.as_str() {
+            "messages" => model.letters.values().map(|m| {
+                let mut row = json!(m);
+                row["entity"] = json!(m.id);
+                row
+            }).collect(),
+            "tags" => model.folders.values().map(|f| json!(f)).collect(),
+            "memberships" => model.memberships.iter().map(|m| json!({
+                "entity":m.message_id,
                 "message_id":model.letters[&m.message_id].message_id,
                 "tag":model.folders[&m.tag_id].name,"is_primary":m.is_primary,"imap_uid":m.imap_uid,
                 "added_by":m.added_by,
             })).collect(),
-            "mailboxes"=>model.accounts.values().map(|a|json!(a)).collect(),
-            "journal"=>model.journal.clone(),
-            "orphans"=>model.orphans.clone(),
-            "audit"=>model.audit.clone(),
-            _=>panic!("unknown observation {key}"),
+            "mailboxes" => model.accounts.values().map(|a| json!(a)).collect(),
+            "journal" => model.journal.clone(),
+            "orphans" => model.orphans.clone(),
+            "audit" => model.audit.clone(),
+            _ => panic!("unknown observation {key}"),
         };
         // Rows carry identifiers and state sequence numbers. Only the audit
         // requires implicit order. Avoid depending on the database collation.
@@ -48,9 +84,6 @@ async fn fixture(owner: &Client, model: &mut Mailbox, action: &Value) {
     assert_eq!(action["kind"], "sql");
     let sql = action["sql"].as_str().unwrap();
     owner.batch_execute(sql).await.unwrap();
-    if sql.contains("feature.imap_membership_uid") {
-        return;
-    }
     if sql.contains("9345199") {
         model.inserted_fixture(owner, 9345199).await;
         return;
@@ -152,6 +185,7 @@ impl Connection {
             "IDLE" if model.actor.is_none() => {
                 Err("NO [AUTHENTICATIONREQUIRED] Authenticate before IDLE")
             }
+            "IDLE" if !args.is_empty() => Err("BAD Invalid arguments"),
             "IDLE" => {
                 self.idle = Some(tag.into());
                 Ok(vec!["+ idling".into()])
@@ -169,6 +203,9 @@ impl Connection {
         let (mailbox, n) = without_end
             .rsplit_once('{')
             .ok_or("BAD Invalid literal size")?;
+        if n.len() > 10 || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("BAD Invalid literal size");
+        }
         let len = n
             .parse::<usize>()
             .ok()
@@ -177,8 +214,25 @@ impl Connection {
         if mailbox.trim().is_empty() {
             return Err("BAD mailbox required");
         }
-        if mailbox.contains(") (") {
-            return Err("BAD Invalid flag list");
+        // The replay's destinations contain no spaces. Its only valid date
+        // is the fixed date sent by the client in the APPEND forms case.
+        let prefix = mailbox.trim();
+        let (name, mut rest) = prefix.split_once(' ').unwrap_or((prefix, ""));
+        if name.contains(['(', ')']) {
+            return Err("BAD Invalid mailbox name");
+        }
+        if rest.contains(['(', ')']) {
+            let (list, tail) = rest
+                .strip_prefix('(')
+                .and_then(|s| s.split_once(')'))
+                .ok_or("BAD Invalid flag list")?;
+            if list.contains('(') || tail.contains(['(', ')']) {
+                return Err("BAD Invalid flag list");
+            }
+            rest = tail.trim_start();
+        }
+        if !rest.is_empty() && rest != r#""04-Mar-2025 10:20:30 +0000""# {
+            return Err("BAD Invalid APPEND arguments");
         }
         self.literal = Some((tag.into(), mailbox.trim().into(), len));
         Ok(vec!["+ Ready for literal data".into()])
@@ -247,6 +301,7 @@ async fn exercise(db: &Db, owner: &Client, name: &str, session: &Value) {
         let idx = step["conn"].as_u64().unwrap_or(0) as usize;
         let conn = &mut connections[idx];
         if let Some(action) = step.get("action") {
+            assert!(conn.peer.is_some(), "{at} unexpected SQL setup");
             conn.swap(&mut model);
             fixture(owner, &mut model, action).await;
             conn.swap(&mut model);
@@ -293,7 +348,7 @@ client_sessions! {
     status_forms => 27;
     expunge_and_close => 28;
     expunge_other_folder_and_project => 11;
-    expunge_membership_uid => 8;
+    expunge_membership_uid => 7;
     create_delete_rename => 64;
     delete_and_rename_selected_folder => 18;
     copy_forms => 28;
@@ -301,12 +356,12 @@ client_sessions! {
     move_forms => 33;
     uid_move_forms => 17;
     copy_move_read_only_and_isolation => 25;
-    copy_move_membership_uid => 19;
+    copy_move_membership_uid => 18;
     copy_move_with_null_message_uid => 10;
     append_forms => 59;
     append_before_select_and_selected_elsewhere => 13;
     append_quota_and_isolation => 14;
-    append_membership_uid => 12;
+    append_membership_uid => 11;
     idle_forms => 30;
     idle_eof_ends_session => 5;
     idle_line_limit => 4;

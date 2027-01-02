@@ -10,7 +10,7 @@ CREATE OR REPLACE FUNCTION identity_transition_execute(
 ) RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
     v_t identity_transitions%ROWTYPE;
@@ -24,6 +24,8 @@ DECLARE
     v_recovery BOOLEAN;
     v_protected BOOLEAN;
     v_before JSONB;
+    v_attributes JSONB;
+    v_fields JSONB;
     v_rows INTEGER;
     v_generation BIGINT;
 BEGIN
@@ -180,6 +182,26 @@ BEGIN
                   HINT='{"type":"identity_preview_stale"}';
     END IF;
 
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+               'field',a.field,
+               'generation',a.generation::text,
+               'localOverride',a.local_override_state
+           ) ORDER BY a.field),'[]'::jsonb),
+           COALESCE(jsonb_agg(a.field ORDER BY a.field),'[]'::jsonb)
+      INTO v_attributes,v_fields
+      FROM (
+        SELECT field,generation,local_override_state
+          FROM identity_attribute_authority
+         WHERE user_id=v_t.user_id AND source_id=v_t.source_id AND link_id=v_t.link_id
+         ORDER BY field
+         FOR UPDATE
+      ) a;
+    IF v_attributes IS DISTINCT FROM v_t.preview_snapshot->'attributeChanges' THEN
+        RAISE EXCEPTION 'identity attributes changed after preview'
+            USING ERRCODE='BZ235',
+                  HINT='{"type":"identity_preview_stale"}';
+    END IF;
+
     v_recovery := identity_recovery_available(v_t.user_id,v_l.id);
     IF NOT v_recovery THEN
         RAISE EXCEPTION 'alternate authentication and recovery are required'
@@ -242,13 +264,7 @@ BEGIN
         'mailboxInvariant',identity_mailbox_invariant_snapshot(v_t.user_id),
         'targetLinkState',CASE WHEN v_t.kind='source_to_source' THEN v_target_l.state ELSE NULL END,
         'targetLinkGeneration',CASE WHEN v_t.kind='source_to_source' THEN v_target_l.generation::text ELSE NULL END,
-        'attributeFields',COALESCE((
-            SELECT jsonb_agg(a.field ORDER BY a.field)
-              FROM identity_attribute_authority a
-             WHERE a.user_id=v_t.user_id
-               AND a.source_id=v_t.source_id
-               AND a.link_id=v_t.link_id
-        ),'[]'::jsonb),
+        'attributeFields',v_fields,
         'grantIds',COALESCE((
             SELECT jsonb_agg(g.id::text ORDER BY g.id)
               FROM identity_entitlement_grants g

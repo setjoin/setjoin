@@ -136,6 +136,10 @@ impl Discovery {
                     _ => None,
                 })
                 .collect();
+            // RFC 2782 requires discovery to stop when the sole target is the root.
+            if matches!(records.as_slice(), [record] if record.target.to_utf8() == ".") {
+                return None;
+            }
             records.sort_by_key(|s| (s.priority, s.weight));
             let mut at = 0;
             while at < records.len() {

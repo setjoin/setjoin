@@ -103,11 +103,10 @@ fn gs2(header: &str) -> Option<Option<String>> {
         if let Some(rest) = part.strip_prefix("2C") {
             decoded.push(',');
             decoded.push_str(rest);
-        } else if let Some(rest) = part.strip_prefix("3D") {
+        } else {
+            let rest = part.strip_prefix("3D")?;
             decoded.push('=');
             decoded.push_str(rest);
-        } else {
-            return None;
         }
     }
     Some(Some(decoded))

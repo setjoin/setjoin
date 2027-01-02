@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 	import {
 		Table,
 		Badge,
@@ -32,16 +33,18 @@
 	let error = $state('');
 	let filter = $state<'all' | 'undecided' | 'keep' | 'revoke'>('undecided');
 	let search = $state('');
-	let selected = $state<Set<number>>(new Set());
-	let busyItems = $state<Set<number>>(new Set());
+	const selected = new SvelteSet<number>();
+	const busyItems = new SvelteSet<number>();
 	let bulkBusy = $state(false);
 	let closeOpen = $state(false);
 	let closeBusy = $state(false);
+	const campaignBusy = $derived(bulkBusy || closeBusy || busyItems.size > 0);
 	let headingEl = $state<HTMLElement | null>(null);
 
 	// Progress derived values
 	let kept = $derived(detail?.items.filter((i) => i.decision === 'keep').length ?? 0);
 	let revoked = $derived(detail?.items.filter((i) => i.decision === 'revoke').length ?? 0);
+	const applied = $derived(detail?.items.filter(appliedRevoke).length ?? 0);
 	let undecided = $derived(detail?.items.filter((i) => i.decision === 'undecided').length ?? 0);
 	let total = $derived(detail?.items.length ?? 0);
 	let reviewed = $derived(kept + revoked);
@@ -70,7 +73,8 @@
 		filteredItems.length > 0 && filteredItems.every((i) => selected.has(i.id))
 	);
 	let someSelectedOnPage = $derived(filteredItems.some((i) => selected.has(i.id)));
-	let selectedCount = $derived(selected.size);
+	const selectedItems = $derived(filteredItems.filter((item) => selected.has(item.id)));
+	let selectedCount = $derived(selectedItems.length);
 
 	// Undecided ids for "Keep all remaining"
 	let undecidedIds = $derived(
@@ -87,76 +91,78 @@
 		{ key: 'decision', label: t('admin.access_reviews.col_decision') }
 	];
 
-	async function load() {
+	function appliedRevoke(item: AccessReviewItem) {
+		return item.decision === 'revoke' && typeof item.appliedAt === 'string' &&
+			Number.isFinite(SvelteDate.parse(item.appliedAt));
+	}
+
+	async function load(requireClosed = false) {
 		loading = true;
+		selected.clear();
 		error = '';
 		try {
-			detail = await getAccessReview(id);
-			await tick();
-			headingEl?.focus();
+			const next = await getAccessReview(id);
+			if (next?.campaign?.id !== id || !Array.isArray(next.items) ||
+				(requireClosed && (next.campaign.status !== 'closed' || next.items.length !== next.campaign.total))) {
+				throw new Error(t('common.error'));
+			}
+			detail = next;
 		} catch (e) {
+			detail = null;
 			error = parseError(e).message;
 		} finally {
 			loading = false;
 		}
+		await tick();
+		headingEl?.focus();
 	}
 
 	onMount(load);
 
 	function toggleSelectAll() {
 		if (allSelectedOnPage) {
-			const next = new Set(selected);
-			filteredItems.forEach((i) => next.delete(i.id));
-			selected = next;
+			selected.clear();
 		} else {
-			const next = new Set(selected);
-			filteredItems.forEach((i) => next.add(i.id));
-			selected = next;
+			filteredItems.forEach((i) => selected.add(i.id));
 		}
 	}
 
 	function toggleItem(itemId: number) {
-		const next = new Set(selected);
-		if (next.has(itemId)) next.delete(itemId);
-		else next.add(itemId);
-		selected = next;
+		if (selected.has(itemId)) selected.delete(itemId);
+		else selected.add(itemId);
 	}
 
 	async function decide(item: AccessReviewItem, decision: 'keep' | 'revoke') {
-		if (isClosed) return;
+		if (isClosed || bulkBusy || closeBusy || busyItems.has(item.id)) return;
 		if (decision === 'revoke' && item.isSso) return;
 		const prev = item.decision;
 		// Svelte 5 $state proxy — direct mutation is reactive
 		item.decision = decision;
-		busyItems = new Set(busyItems).add(item.id);
+		busyItems.add(item.id);
 		try {
 			await decideAccessReviewItem(id, item.id, decision);
+			selected.delete(item.id);
 		} catch {
 			// Revert
 			item.decision = prev as typeof item.decision;
 			showToast(t('admin.access_reviews.decide_error'));
 		} finally {
-			const next = new Set(busyItems);
-			next.delete(item.id);
-			busyItems = next;
+			busyItems.delete(item.id);
 		}
 	}
 
-	async function doBulk(decision: 'keep' | 'revoke') {
-		const ids = [...selected].filter((sid) => {
-			const item = detail?.items.find((i) => i.id === sid);
-			return item && !(decision === 'revoke' && item.isSso);
-		});
+	async function doBulk(
+		decision: 'keep' | 'revoke',
+		ids = selectedItems.filter((item) => decision !== 'revoke' || !item.isSso).map((item) => item.id)
+	) {
+		if (isClosed || campaignBusy) return;
 		if (ids.length === 0) return;
 		bulkBusy = true;
 		try {
 			const result = await decideAccessReviewBulk(id, ids, decision);
-			ids.forEach((itemId) => {
-				const item = detail?.items.find((i) => i.id === itemId);
-				if (item) item.decision = decision;
-			});
-			selected = new Set();
-			if (result.skipped > 0) {
+			if (result.skipped !== 0 || result.applied !== ids.length) {
+				// Aggregate counts cannot identify which decisions actually changed.
+				await load();
 				showToast(
 					t('admin.access_reviews.bulk_done', {
 						applied: String(result.applied),
@@ -164,6 +170,11 @@
 					})
 				);
 			} else {
+				const applied = new SvelteSet(ids);
+				for (const item of detail?.items ?? []) {
+					if (applied.has(item.id)) item.decision = decision;
+				}
+				selected.clear();
 				showToast(
 					decision === 'keep'
 						? t('admin.access_reviews.bulk_kept', { n: String(result.applied) })
@@ -177,36 +188,16 @@
 		}
 	}
 
-	async function doKeepAllRemaining() {
-		if (undecidedIds.length === 0) return;
-		bulkBusy = true;
-		try {
-			const result = await decideAccessReviewBulk(id, undecidedIds, 'keep');
-			undecidedIds.forEach((itemId) => {
-				const item = detail?.items.find((i) => i.id === itemId);
-				if (item) item.decision = 'keep';
-			});
-			selected = new Set();
-			showToast(t('admin.access_reviews.bulk_kept', { n: String(result.applied) }));
-		} catch (e) {
-			showToast(parseError(e).message);
-		} finally {
-			bulkBusy = false;
-		}
-	}
-
 	async function doClose() {
+		if (isClosed || !closeOpen || campaignBusy) return;
 		closeBusy = true;
 		try {
 			await closeAccessReview(id);
-			showToast(
-				t('admin.access_reviews.close_done', {
-					revoked: String(revoked),
-					applied: String(revoked)
-				})
-			);
 			closeOpen = false;
-			await load();
+			await load(true);
+			if (isClosed) {
+				showToast(t('admin.access_reviews.close_done', { revoked: String(applied) }));
+			}
 		} catch (e) {
 			const msg = parseError(e).message;
 			if (msg.includes('409') || msg.toLowerCase().includes('closed')) {
@@ -262,7 +253,7 @@
 						})}
 						·
 						{t('admin.access_reviews.close_summary', {
-							revoked: String(revoked),
+							revoked: String(applied),
 							kept: String(kept),
 							not_reviewed: String(undecided)
 						})}
@@ -303,7 +294,11 @@
 					<button
 						class="sj-arc-filter"
 						class:sj-arc-filter--active={filter === f}
-						onclick={() => (filter = f)}
+						aria-pressed={filter === f}
+						onclick={() => {
+							if (filter !== f) selected.clear();
+							filter = f;
+						}}
 					>
 						{t(`admin.access_reviews.filter_${f}`)}
 					</button>
@@ -312,15 +307,17 @@
 			<Input
 				placeholder={t('admin.access_reviews.search_placeholder')}
 				bind:value={search}
+				oninput={() => selected.clear()}
 			/>
 			{#if !isClosed}
 				{#if undecidedIds.length > 0}
-					<Button variant="ghost" onclick={doKeepAllRemaining} disabled={bulkBusy}>
+					<Button variant="ghost" onclick={() => doBulk('keep', undecidedIds)} disabled={campaignBusy}>
 						{t('admin.access_reviews.keep_all_remaining')}
 					</Button>
 				{/if}
 				<Button
 					variant={readyToClose ? 'primary' : 'ghost'}
+					disabled={campaignBusy}
 					onclick={() => (closeOpen = true)}
 				>
 					{t('admin.access_reviews.close')}
@@ -351,10 +348,10 @@
 				<span class="sj-arc-bulk-count"
 					>{t('admin.access_reviews.selected', { n: String(selectedCount) })}</span
 				>
-				<Button variant="ghost" size="sm" onclick={() => doBulk('keep')} disabled={bulkBusy}
+				<Button variant="ghost" size="sm" onclick={() => doBulk('keep')} disabled={campaignBusy}
 					>{t('admin.access_reviews.keep_selected')}</Button
 				>
-				<Button variant="ghost" size="sm" onclick={() => doBulk('revoke')} disabled={bulkBusy}
+				<Button variant="ghost" size="sm" onclick={() => doBulk('revoke')} disabled={campaignBusy || selectedItems.every((item) => item.isSso)}
 					>{t('admin.access_reviews.revoke_selected')}</Button
 				>
 			</div>
@@ -419,7 +416,7 @@
 										<span class="sj-arc-dec-keep">{t('admin.access_reviews.keep')}</span>
 									{:else if item.decision === 'revoke'}
 										<span class="sj-arc-dec-revoke">{t('admin.access_reviews.revoke')}</span>
-										{#if item.appliedAt == null}
+										{#if !appliedRevoke(item)}
 											<Tag
 												label={t('admin.access_reviews.not_applied')}
 												color="gray"
@@ -446,7 +443,7 @@
 										class="sj-arc-toggle"
 										class:sj-arc-toggle--active={item.decision === 'keep'}
 										aria-pressed={item.decision === 'keep'}
-										disabled={busyItems.has(item.id)}
+										disabled={bulkBusy || closeBusy || busyItems.has(item.id)}
 										onclick={() => decide(item, 'keep')}
 									>
 										{t('admin.access_reviews.keep')}
@@ -469,7 +466,7 @@
 											class="sj-arc-toggle"
 											class:sj-arc-toggle--active={item.decision === 'revoke'}
 											aria-pressed={item.decision === 'revoke'}
-											disabled={busyItems.has(item.id)}
+											disabled={bulkBusy || closeBusy || busyItems.has(item.id)}
 											onclick={() => decide(item, 'revoke')}
 										>
 											{t('admin.access_reviews.revoke')}

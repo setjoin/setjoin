@@ -71,7 +71,8 @@ fn valid_omml(text: &str) -> bool {
                 .map(|child| child.tag_name().name())
                 .peekable();
             if node.tag_name().name() == "t" {
-                return names.peek().is_none() && has_non_whitespace_text(node);
+                return names.peek().is_none()
+                    && node.text().is_some_and(|text| !text.trim().is_empty());
             }
             if names.peek().is_none() || has_non_whitespace_text(node) {
                 return false;
@@ -274,6 +275,7 @@ mod tests {
             r"\frac{1}{2}".to_owned(),
             format!(r#"<m:oMath xmlns:m="{MATH_NS}">"#),
             valid.replace(STRICT_MATH_NS, "urn:other"),
+            valid.replace("<t>x</t>", "<t>&#160;</t>"),
             format!(r#"<oMath xmlns="{MATH_NS}">\frac{{1}}{{2}}</oMath>"#),
             format!(r#"<oMath xmlns="{MATH_NS}"><f><num><r><t>1</t></r></num></f></oMath>"#),
         ] {

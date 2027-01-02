@@ -3,6 +3,7 @@
 //! Keep the engine across deliveries and apply every settings transition.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,11 +121,20 @@ impl<'a> OofEngine<'a> {
             return Err(Suppression::Inactive);
         }
         let to = sender_address(message.reverse_path).ok_or(Suppression::InvalidReversePath)?;
-        if to.eq_ignore_ascii_case(self.mailbox) {
+        let sender = identity(to).ok_or(Suppression::InvalidReversePath)?;
+        let mailbox = identity(self.mailbox).ok_or(Suppression::InvalidReversePath)?;
+        if sender.eq_ignore_ascii_case(&mailbox) {
             return Err(Suppression::SelfSend);
         }
+        let mut seen_auto = false;
         for &(name, value) in message.headers {
-            if let Some(reason) = header_suppression(name.trim(), value.trim()) {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("Auto-Submitted") {
+                if seen_auto || !crate::oof_suppression_ledger::explicitly_manual(value) {
+                    return Err(Suppression::AutoSubmitted);
+                }
+                seen_auto = true;
+            } else if let Some(reason) = header_suppression(name, value.trim()) {
                 return Err(reason);
             }
         }
@@ -140,7 +150,7 @@ impl<'a> OofEngine<'a> {
             return Err(Suppression::EmptyBody);
         }
 
-        let key = to.to_ascii_lowercase();
+        let key = sender.to_ascii_lowercase();
         if self.replied.contains(&key) {
             return Err(Suppression::AlreadyReplied);
         }
@@ -155,7 +165,7 @@ impl<'a> OofEngine<'a> {
 // The SMTP layer parses paths. Bound each stored key to the 256-octet SMTP
 // path limit minus angle brackets and reject null or malformed envelope input.
 fn sender_address(path: &str) -> Option<&str> {
-    let path = path.trim();
+    let path = path.trim_matches(' ');
     let address = match path.strip_prefix('<') {
         Some(inner) => inner.strip_suffix('>')?,
         None => path,
@@ -168,23 +178,34 @@ fn sender_address(path: &str) -> Option<&str> {
         return None;
     }
     let (local, domain) = address.split_once('@')?;
-    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+    if !(1..=64).contains(&local.len()) || domain.is_empty() || domain.contains('@') {
         return None;
     }
     Some(address)
 }
 
+// RFC 5321 quoted forms compare equally. Keep the original path for delivery.
+fn identity(address: &str) -> Option<Cow<'_, str>> {
+    if !address.starts_with('"') {
+        return Some(Cow::Borrowed(address));
+    }
+    let parsed = crate::mimeutil::parse_address(address.as_bytes()).ok()?;
+    if !parsed.name.is_empty() {
+        return None;
+    }
+    String::from_utf8(parsed.address).ok().map(Cow::Owned)
+}
+
 fn header_suppression(name: &str, value: &str) -> Option<Suppression> {
-    if name.eq_ignore_ascii_case("Auto-Submitted") {
-        // RFC 3834 permits parameters after the keyword.
-        let keyword = value.split_once(';').map_or(value, |(word, _)| word.trim());
-        if !keyword.eq_ignore_ascii_case("no") {
-            return Some(Suppression::AutoSubmitted);
-        }
-    } else if name.eq_ignore_ascii_case("List-Id") {
+    if name
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("List-"))
+        || name.eq_ignore_ascii_case("Mailing-List")
+        || name.eq_ignore_ascii_case("X-Mailing-List")
+    {
         return Some(Suppression::MailingList);
     } else if name.eq_ignore_ascii_case("Precedence") {
-        if has_token(value, &["bulk", "list", "junk"]) {
+        if has_token(value, &["bulk", "list", "junk", "auto_reply"]) {
             return Some(Suppression::Precedence);
         }
     } else if name.eq_ignore_ascii_case("X-Auto-Response-Suppress")
@@ -310,6 +331,8 @@ mod tests {
             "< >",
             "bad",
             "a@b\r\nBcc: c@d",
+            "other@example.org\r\n",
+            "\n<other@example.org>",
             &oversized,
         ] {
             assert_eq!(
@@ -327,6 +350,70 @@ mod tests {
     }
 
     #[test]
+    fn quoted_paths_cannot_bypass_self_or_repeat_suppression() {
+        let mut engine = OofEngine::new(MAILBOX, SETTINGS, 2);
+        assert_eq!(
+            engine.evaluate(0, incoming(r#""OWNER"@example.org"#)),
+            Err(Suppression::SelfSend)
+        );
+        assert_eq!(
+            engine.evaluate(0, incoming(r#""broken@example.net"#)),
+            Err(Suppression::InvalidReversePath)
+        );
+        let first = r#""First"@example.net"#;
+        assert_eq!(
+            engine.evaluate(1, incoming(first)).map(|reply| reply.to),
+            Ok(first)
+        );
+        assert_eq!(
+            engine.evaluate(2, incoming("first@example.net")),
+            Err(Suppression::AlreadyReplied)
+        );
+        assert!(engine.evaluate(3, incoming("second@example.net")).is_ok());
+        assert_eq!(
+            engine.evaluate(4, incoming(r#"<"second"@example.net>"#)),
+            Err(Suppression::AlreadyReplied)
+        );
+    }
+
+    #[test]
+    fn oversized_local_part_does_not_reserve_a_reply() {
+        let mut engine = OofEngine::new(MAILBOX, SETTINGS, 1);
+        let local = "x".repeat(64);
+        let oversized = format!("<{local}x@example.net>");
+        assert_eq!(
+            engine.evaluate(0, incoming(&oversized)),
+            Err(Suppression::InvalidReversePath)
+        );
+        let valid = format!("{local}@example.net");
+        assert_eq!(
+            engine.evaluate(0, incoming(&valid)).map(|reply| reply.to),
+            Ok(valid.as_str())
+        );
+    }
+
+    #[test]
+    fn ambiguous_auto_submitted_does_not_reserve_a_reply() {
+        let mut engine = OofEngine::new(MAILBOX, SETTINGS, 1);
+        let manual = ("Auto-Submitted", "no; x=y");
+        for headers in [
+            &[("Auto-Submitted", "no; x=y, auto-replied")][..],
+            &[manual, ("AUTO-SUBMITTED", "no")],
+        ] {
+            let message = Incoming {
+                headers,
+                ..incoming("sender@example.net")
+            };
+            assert_eq!(engine.evaluate(0, message), Err(Suppression::AutoSubmitted));
+        }
+        let message = Incoming {
+            headers: &[manual],
+            ..incoming("sender@example.net")
+        };
+        assert!(engine.evaluate(0, message).is_ok());
+    }
+
+    #[test]
     fn loop_headers_suppress_even_after_a_benign_field() {
         use Suppression::*;
         let mut engine = OofEngine::new(MAILBOX, SETTINGS, 1);
@@ -338,8 +425,13 @@ mod tests {
             ("Precedence", "  BuLk ", Precedence),
             ("precedence", "list", Precedence),
             ("PRECEDENCE", "junk", Precedence),
+            ("Precedence", "normal, Auto_Reply", Precedence),
             ("list-ID", "", MailingList),
             ("List-Id", "<list.example.org>", MailingList),
+            ("lIsT-Post", "<mailto:list@example.org>", MailingList),
+            ("List-Unsubscribe", "", MailingList),
+            ("Mailing-List", "list", MailingList),
+            ("X-Mailing-List", "yes", MailingList),
             ("X-Auto-Response-Suppress", "ALL", ResponseSuppressed),
             (
                 "x-auto-response-suppress",

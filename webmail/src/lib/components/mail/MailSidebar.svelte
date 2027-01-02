@@ -24,6 +24,10 @@
 	export function viewLabel(view: (typeof VIEWS)[number]): string {
 		return t(`inbox.view.${view.id}`);
 	}
+
+	export function tagLabel(name: string): string {
+		return VIEWS.some(v => viewLabel(v) === name) ? name + ' · ' + t('inbox.tag') : name;
+	}
 </script>
 
 <script lang="ts">
@@ -142,6 +146,7 @@
 	]);
 
 	function moveFocus(event: KeyboardEvent) {
+		if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
 		const group = (event.currentTarget as HTMLButtonElement).parentElement;
 		if (!group) return;
 		const buttons = [...group.querySelectorAll('button')];
@@ -189,6 +194,7 @@
 	}
 
 	function handleNewTagKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter') {
 			submitNewTag();
 		} else if (e.key === 'Escape') {
@@ -201,6 +207,19 @@
 	let editingTagId = $state<string | null>(null);
 	let editName = $state('');
 	let editColor = $state<Hue>('blue');
+
+	let previousTagOwner: string | undefined;
+	$effect.pre(() => {
+		const owner = primaryId || primaryEmail;
+		if (owner === previousTagOwner) return;
+		previousTagOwner = owner;
+		showNewTag = false;
+		newTagName = '';
+		newTagColor = 'blue';
+		editingTagId = null;
+		editName = '';
+		editColor = 'blue';
+	});
 
 	function startEdit(tag: Mailbox) {
 		editingTagId = tag.id;
@@ -226,6 +245,7 @@
 	}
 
 	function handleEditKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Enter') commitEdit();
 		else if (e.key === 'Escape') cancelEdit();
 	}
@@ -352,7 +372,7 @@
 			{:else}
 				<div class="sj-mail-sidebar__tag-row">
 					<SidebarItem
-						label={tag.name}
+						label={tagLabel(tag.name)}
 						dotColor={safeTagHue(tag.color)}
 						depth={tag.depth}
 						count={counts.tagCounts[tag.id] ?? null}

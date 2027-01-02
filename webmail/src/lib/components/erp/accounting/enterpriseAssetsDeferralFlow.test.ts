@@ -1,17 +1,18 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createV031AccountingClient, type JournalEntryPostRequest } from '$lib/api/erp/v031Accounting';
-import { typedFetch } from '$lib/http';
+import { httpRequest } from '$lib/http';
 import { switchLocale } from '$lib/i18n';
+import { previewReversal, type Voucher } from '../double-entry/voucher';
 import { exampleDraft, validateAccounting } from '../enterprise-accounting/accounting';
 import EnterpriseAccountingPreview from '../enterprise-accounting/EnterpriseAccountingPreview.svelte';
 
 vi.mock('$lib/http', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/http')>();
-	return { ...actual, typedFetch: vi.fn() };
+	return { ...actual, httpRequest: vi.fn() };
 });
 
-const send = vi.mocked(typedFetch);
+const send = vi.mocked(httpRequest);
 
 beforeEach(() => {
 	send.mockReset();
@@ -120,6 +121,39 @@ describe('enterprise accounting worksheet (#1972)', () => {
 	});
 });
 
+it.each([
+	{ kind: 'revenue', amount: '10.01', original: 1001n, charges: [334n, 334n, 333n] },
+	{ kind: 'expense', amount: '0.01', original: 1n, charges: [1n, 0n, 0n] }
+] as const)('previews reversals only for positive deferred $kind installments', ({
+	kind, amount, original, charges
+}) => {
+	const preview = validateAccounting({ ...exampleDraft(), kind, amount, start: '2024-01', months: '3' });
+	if (!('rows' in preview)) throw new Error('Expected a monthly schedule');
+	expect(preview.kind).toBe(kind);
+	expect(preview.rows.map(row => row.charge)).toEqual(charges);
+	let net: bigint = original;
+	for (const { end, charge } of preview.rows) {
+		const voucher: Voucher = {
+			companyId: '2', reference: end, date: end, currency: 'USD', status: 'posted',
+			lines: [
+				{ account: '5', debit: String(charge), credit: '' },
+				{ account: '6', debit: '', credit: String(charge) }
+			]
+		};
+		const red = previewReversal(voucher, 'red-storno');
+		if (charge === 0n) {
+			expect(red).toBeNull();
+			continue;
+		}
+		if (!red) throw new Error('Expected a reversal preview');
+		expect(red.totals).toEqual({ debit: -charge, credit: -charge });
+		expect(previewReversal({ ...voucher, lines: red.lines }, 'red-storno')).toBeNull();
+		net += red.totals.debit;
+	}
+	expect(net).toBe(0n);
+	expect(send).not.toHaveBeenCalled();
+});
+
 it('keeps asset schedule fields out of an explicit V031 journal entry', async () => {
 	const client = createV031AccountingClient({
 		erp_account_create: '/api/fixtures/accounts',
@@ -154,7 +188,7 @@ it('keeps asset schedule fields out of an explicit V031 journal entry', async ()
 		.rejects.toThrow('Unexpected accounting field');
 	expect(send).not.toHaveBeenCalled();
 
-	send.mockResolvedValueOnce('7');
+	send.mockResolvedValueOnce(Response.json('7'));
 	await expect(client.journalEntryPost(entry, { enabled: true })).resolves.toBe('7');
 	expect(send).toHaveBeenCalledOnce();
 	const [path, options] = send.mock.calls[0];

@@ -526,6 +526,137 @@ async fn file_fixture(a: &Client, owner: i64) -> File {
     }
 }
 
+async fn admin_reads_respect_domain_scope(a: &Client, b: &Client, domain: i64, owner: i64) {
+    use setjoin_drive::sql;
+    let other = id(
+        a,
+        "WITH d AS (INSERT INTO domains(name,is_local) VALUES('dpv-other.test',true) RETURNING id)
+         INSERT INTO users(username,domain_id,email,display_name)
+         SELECT 'dpv-other',id,'dpv-other@dpv-other.test','other' FROM d RETURNING id",
+        &[],
+    )
+    .await;
+    const CREATE: &str = "SELECT drive_space_create($1,gen_random_uuid()::text,'regular')";
+    let local = id(a, CREATE, &[owner]).await;
+    let foreign = id(a, CREATE, &[other]).await;
+    for actor in [owner, other] {
+        run(
+            a,
+            (
+                "SELECT audit_write($1,'mailbox_delegate_granted','mailbox',NULL,NULL,NULL,
+                                    NULL,'sharing.manage','core')",
+                &[actor],
+            ),
+        )
+        .await;
+    }
+    let contains = |rows: &[Row], key: &str, expected: i64| {
+        rows.iter().any(|row| {
+            let item: serde_json::Value = serde_json::from_str(row.get(0)).unwrap();
+            item[key].as_i64() == Some(expected)
+        })
+    };
+    for scope in [Some(domain), None] {
+        let spaces = checked(b.query(sql::ADMIN_SPACES.sql, &[&scope]).await);
+        assert!(contains(&spaces, "id", local));
+        assert_eq!(contains(&spaces, "id", foreign), scope.is_none());
+
+        let audit = sql::ADMIN_SHARING_AUDIT.sql;
+        let rows = checked(
+            b.query(audit, &[&None::<i64>, &10_i64, &0_i64, &scope])
+                .await,
+        );
+        assert!(contains(&rows, "userId", owner));
+        assert_eq!(contains(&rows, "userId", other), scope.is_none());
+        let selected = checked(b.query(audit, &[&other, &1_i64, &0_i64, &scope]).await);
+        assert_eq!(selected.is_empty(), scope.is_some());
+    }
+}
+
+#[test]
+fn delegate_writes_lock_actor_then_primary_mailbox_for_update() {
+    use setjoin_drive::sql;
+    for contract in [sql::DELEGATE_GRANT, sql::DELEGATE_REVOKE] {
+        let (actor, mailbox) = contract.sql.split_once("FROM actor").unwrap();
+        assert!(actor.contains("FROM users WHERE id=$1 AND enabled FOR SHARE"));
+        assert!(mailbox.contains("FROM mailboxes"));
+        assert!(mailbox.contains("id=$2 AND user_id=actor.id AND is_primary FOR UPDATE"));
+    }
+}
+
+async fn lock_watch_requires_the_nodes_space(a: &Client, b: &Client, owner: i64) {
+    let f = file_fixture(a, owner).await;
+    let other = id(
+        a,
+        "SELECT drive_space_create($1,gen_random_uuid()::text,'regular')",
+        &[owner],
+    )
+    .await;
+    let ops: Option<Vec<String>> = None;
+    checked(
+        a.query(setjoin_drive::sql::WATCH_PUT.sql, &[&owner, &f.node, &ops])
+            .await,
+    );
+    // The lock key is node_id alone. Each mode must leave exactly one row.
+    for mode in ["soft", "hard"] {
+        checked(
+            a.query_one(
+                "SELECT drive_file_lock($1,$2,$3,NULL)",
+                &[&owner, &f.node, &mode],
+            )
+            .await,
+        );
+        let lock = checked(
+            a.query_one(
+                "SELECT user_id,mode::text FROM drive_file_locks WHERE node_id=$1",
+                &[&f.node],
+            )
+            .await,
+        );
+        assert_eq!(lock.get::<_, i64>(0), owner);
+        assert_eq!(lock.get::<_, String>(1), mode);
+    }
+    let lookup = setjoin_drive::sql::WATCH_MATCHING_USERS.sql;
+    let wrong = checked(b.query(lookup, &[&f.node, &"lock", &other]).await);
+    assert!(wrong.is_empty());
+    let watcher = checked(b.query_one(lookup, &[&f.node, &"lock", &f.space]).await);
+    assert_eq!(watcher.get::<_, i64>(0), owner);
+}
+
+async fn watch_list_after_revocation(a: &Client, b: &Client, owner: i64, member: i64) {
+    use setjoin_drive::sql;
+    let f = acl_file(a, owner).await;
+    run(
+        a,
+        (
+            "SELECT drive_member_grant($1,$2,$3,'editor')",
+            &[owner, f.space, member],
+        ),
+    )
+    .await;
+    let ops: Option<Vec<String>> = None;
+    checked(a.query(sql::WATCH_PUT.sql, &[&member, &f.node, &ops]).await);
+    let watched = checked(b.query_one(sql::WATCHES_LIST.sql, &[&member]).await);
+    assert_eq!(watched.get::<_, i64>(0), f.node);
+    let recipient = checked(
+        b.query_one(sql::WATCH_MATCHING_USERS.sql, &[&f.node, &"lock", &f.space])
+            .await,
+    );
+    assert_eq!(recipient.get::<_, i64>(0), member);
+    let delivery: &[&(dyn ToSql + Sync)] = &[&member, &"{}", &f.node, &f.space, &"lock"];
+    checked(b.query_one(sql::WATCH_PG_NOTIFY.sql, delivery).await);
+    run(
+        a,
+        (
+            "SELECT drive_member_revoke($1,$2,$3)",
+            &[owner, f.space, member],
+        ),
+    )
+    .await;
+    assert!(checked(b.query(sql::WATCHES_LIST.sql, &[&member]).await).is_empty());
+    assert!(checked(b.query(sql::WATCH_PG_NOTIFY.sql, delivery).await).is_empty());
+}
+
 async fn age_sibling(a: &Client, owner: i64, space: i64) -> i64 {
     let sibling = id(
         a,
@@ -762,6 +893,58 @@ async fn branch_and_audit_races(a: &Client, b: &Client, owner: i64) {
         .await,
         1
     );
+}
+
+async fn preview_rechecks_chat_history(a: &Client, b: &Client, owner: i64) {
+    use setjoin_drive::sql;
+    let f = file_fixture(a, owner).await;
+    let bound = channel(a, owner).await;
+    let source = channel(a, owner).await;
+    run(
+        a,
+        (
+            "SELECT drive_preview_attach($1,repeat('c',64),
+             jsonb_build_array(jsonb_build_object('sha256',repeat('c',64),'size',8)))",
+            &[f.version],
+        ),
+    )
+    .await;
+    run(
+        a,
+        (
+            "UPDATE drive_spaces SET chat_channel_id=$1 WHERE id=$2 AND owner_user_id=$3",
+            &[bound, f.space, owner],
+        ),
+    )
+    .await;
+    run(
+        a,
+        (
+            "WITH msg AS (INSERT INTO chat_messages(channel_id,seq,author_id,body)
+             VALUES($1,1,$2,'preview') RETURNING id)
+             INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+             SELECT $1,id,$3,$4,'source.bin',13 FROM msg",
+            &[source, owner, f.node, f.version],
+        ),
+    )
+    .await;
+    let metadata: Call<'_> = (sql::PREVIEW_QUERY.sql, &[owner, f.version]);
+    let manifest: Call<'_> = (sql::PREVIEW_MANIFEST.sql, &[f.version, owner]);
+    assert_eq!(run(b, metadata).await.len(), 1);
+    let raw: String = run(b, manifest).await[0].get(0);
+    let chunks: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(chunks[0]["size"], 8);
+
+    run(
+        a,
+        (
+            "UPDATE chat_channel_members SET history_floor_seq=1 WHERE channel_id=$1 AND user_id=$2",
+            &[source, owner],
+        ),
+    )
+    .await;
+    assert!(run(b, metadata).await.is_empty());
+    assert_eq!(run(b, manifest).await[0].get::<_, String>(0), "[]");
 }
 
 async fn preview_races(a: &Client, b: &Client, owner: i64) {
@@ -1189,6 +1372,204 @@ async fn upload_and_office_races(a: &Client, b: &Client, owner: i64, member: i64
     );
 }
 
+async fn restore_and_worm_races(a: &Client, b: &Client, owner: i64, member: i64) {
+    let f = acl_file(a, owner).await;
+    run(
+        a,
+        (
+            "SELECT drive_member_grant($1,$2,$3,'editor')",
+            &[owner, f.space, member],
+        ),
+    )
+    .await;
+    contend_result(
+        a,
+        b,
+        (TREE, &[f.space]),
+        (
+            "SELECT drive_member_revoke($1,$2,$3)",
+            &[owner, f.space, member],
+        ),
+        (
+            "SELECT drive_file_restore_source($1,$2,$3)",
+            &[member, f.node, f.version],
+        ),
+        Some("BZ139"),
+    )
+    .await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT head_version_id FROM drive_files WHERE node_id=$1 AND space_id=$2",
+            &[f.node, f.space]
+        )
+        .await,
+        f.version
+    );
+
+    // An upgrade blocked behind a first application must not use the old
+    // pre-lock NULL retention snapshot or inherit its governance evidence.
+    contend(
+        a,b,
+        ("SELECT 1 FROM drive_chunks WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0') FOR UPDATE",&[f.node]),
+        ("UPDATE drive_chunks SET retain_until=now()+interval '90 days',worm_applied_until=now()+interval '90 days'
+          WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0')",&[f.node]),
+        ("UPDATE drive_spaces SET classification='gxp',retention_days=30,worm_mode='compliance'
+          WHERE id=$1 AND owner_user_id=$2",&[f.space,owner]),
+    ).await;
+    assert_eq!(
+        id(
+            a,
+            "SELECT count(*) FROM drive_chunks c
+        CROSS JOIN LATERAL drive_worm_policy(c.scope_key,c.sha256) p
+        WHERE c.scope_key='g' AND c.sha256=lpad(to_hex($1::bigint),64,'0')
+          AND c.worm_pending AND c.worm_applied_until IS NULL
+          AND p.mode='compliance' AND p.deadline>now()+interval '89 days'",
+            &[f.node]
+        )
+        .await,
+        1
+    );
+}
+
+async fn mixed_chat_worm_races(a: &Client, b: &Client, owner: i64) {
+    use setjoin_drive::sql;
+    let grant = id(
+        a,
+        "INSERT INTO admin_role_groups(name,permissions)
+        VALUES(gen_random_uuid()::text,ARRAY['chat.compliance_manage']) RETURNING id",
+        &[],
+    )
+    .await;
+    run(
+        a,
+        (
+            "INSERT INTO admin_role_assignments(user_id,role_group_id) VALUES($1,$2)",
+            &[owner, grant],
+        ),
+    )
+    .await;
+    const CLASSIFY: &str = "SELECT rust_chat_classify_channel($1,$2,'gxp',60,'compliance')";
+    const LOCK: &str = "SELECT 1 FROM drive_chunks WHERE scope_key='g'
+        AND sha256=lpad(to_hex($1::bigint),64,'0') FOR UPDATE";
+    for ack_first in [true, false] {
+        let drive = file_fixture(a, owner).await;
+        let chat = file_fixture(a, owner).await;
+        let cid = channel(a, owner).await;
+        let version = id(
+            a,
+            "WITH data AS (SELECT lpad(to_hex($4::bigint),64,'0') AS sha)
+            SELECT (drive_file_put_version($1,$2,sha,13,NULL,$3,
+            jsonb_build_array(jsonb_build_object('sha256',sha,'size',13)),NULL,NULL)
+            ->>'versionId')::bigint FROM data",
+            &[owner, chat.node, chat.version, drive.node],
+        )
+        .await;
+        let message = id(
+            a,
+            "INSERT INTO chat_messages(channel_id,seq,author_id,body)
+            VALUES($1,1,$2,'carrier') RETURNING id",
+            &[cid, owner],
+        )
+        .await;
+        run(a,("INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+            VALUES($1,$2,$3,$4,'mixed',13)",&[cid,message,chat.node,version])).await;
+        run(a,("UPDATE drive_spaces SET classification='gxp',retention_days=90,worm_mode='governance'
+            WHERE id=$1 AND owner_user_id=$2",&[drive.space,owner])).await;
+        run(
+            a,
+            (
+                "UPDATE drive_chunks SET retain_until='2100-06-07 08:09:10.5+00'
+            WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0')",
+                &[drive.node],
+            ),
+        )
+        .await;
+        let sha = format!("{:064x}", drive.node);
+        if ack_first {
+            // The classifier must observe the slightly longer ACK committed
+            // while its ordered chunk SELECT is waiting.
+            contend(a,b,(LOCK,&[drive.node]),
+                ("UPDATE drive_chunks SET worm_applied_until=retain_until+interval '1 microsecond'
+                  WHERE scope_key='g' AND sha256=lpad(to_hex($1::bigint),64,'0')",&[drive.node]),
+                (CLASSIFY,&[owner,cid])).await;
+        }
+        checked(
+            b.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await,
+        );
+        checked(b.query_one(sql::WORM_KEY_LOCK.sql, &[&"g", &sha]).await);
+        if !ack_first {
+            // Keep the transaction open across the row-lock wait and read
+            // policy in the next statement, just like the retry worker.
+            contend(
+                a,
+                b,
+                (CLASSIFY, &[owner, cid]),
+                ("SELECT 1", &[]),
+                (LOCK, &[drive.node]),
+            )
+            .await;
+        }
+        let lock = checked(
+            b.query_one(
+                sql::WORM_CHUNK_LOCK.sql,
+                &[&owner, &drive.node, &drive.version, &"g", &sha],
+            )
+            .await,
+        );
+        assert!(lock.get::<_, bool>(0));
+        let policy = checked(b.query_one(sql::WORM_POLICY.sql, &[&"g", &sha]).await);
+        let until = policy.get::<_, &str>(1);
+        assert_eq!(policy.get::<_, &str>(0), "compliance");
+        assert_eq!(
+            until,
+            if ack_first {
+                "2100-06-07T08:09:10.500001Z"
+            } else {
+                "2100-06-07T08:09:10.500000Z"
+            }
+        );
+        for mode in ["governance", "compliance"] {
+            let receipts = checked(
+                b.query(
+                    sql::WORM_APPLIED.sql,
+                    &[
+                        &owner,
+                        &drive.node,
+                        &drive.version,
+                        &"g",
+                        &sha,
+                        &mode,
+                        &until,
+                    ],
+                )
+                .await,
+            );
+            if mode == "governance" {
+                assert!(
+                    receipts.is_empty(),
+                    "a stale governance ACK cannot settle compliance"
+                );
+            } else {
+                assert_eq!(receipts.len(), 1);
+                assert!(receipts[0].get::<_, bool>(0));
+            }
+        }
+        checked(b.batch_execute("COMMIT").await);
+        assert_eq!(
+            id(
+                a,
+                "SELECT count(*) FROM chat_audit_log WHERE channel_id=$1
+            AND user_id=$2 AND action='classification.change'",
+                &[cid, owner]
+            )
+            .await,
+            1
+        );
+    }
+}
+
 async fn leased_file(a: &Client, owner: i64, member: i64) -> (File, i64) {
     let f = acl_file(a, owner).await;
     let grant = id(
@@ -1355,6 +1736,12 @@ async fn exercise(config: Config) {
     preview_races(&a, &b, owner).await;
     manifest_races(&a, &b, owner).await;
     hold_races(&a, &b, owner, case_id).await;
+    restore_and_worm_races(&a, &b, owner, member).await;
+    mixed_chat_worm_races(&a, &b, owner).await;
+    lock_watch_requires_the_nodes_space(&a, &b, owner).await;
+    watch_list_after_revocation(&a, &b, owner, member).await;
+    admin_reads_respect_domain_scope(&a, &b, domain, owner).await;
+    preview_rechecks_chat_history(&a, &b, owner).await;
 }
 
 #[tokio::test]

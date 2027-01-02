@@ -27,13 +27,13 @@ const EVENT_KEYS: Record<string, string> = {
 	queued: 'admin.trace_review.event_queued',
 	pending: 'admin.trace_review.event_pending',
 	sending: 'admin.trace_review.event_sending',
+	uncertain: 'admin.device_review.unconfirmed',
 	failed: 'admin.trace_review.event_failed',
 };
 
 /** Localize known trace events; unknown machine values stay visible verbatim. */
 export function traceEventLabel(event: string): string {
-	const key = EVENT_KEYS[event];
-	return key ? t(key) : event;
+	return Object.hasOwn(EVENT_KEYS, event) ? t(EVENT_KEYS[event]) : event;
 }
 
 export type TraceEventVariant = 'success' | 'info' | 'danger' | 'warning' | 'neutral';
@@ -47,6 +47,7 @@ export function traceEventVariant(event: string): TraceEventVariant {
 		case 'bounced':
 			return 'danger';
 		case 'deferred':
+		case 'uncertain':
 		case 'queued':
 			return 'warning';
 		case 'pending':

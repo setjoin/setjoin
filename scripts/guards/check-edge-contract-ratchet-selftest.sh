@@ -39,14 +39,18 @@ for case, addition in {
     (out / (case + ".rs")).write_text(source.replace(anchor, (anchor if addition else "") + addition))
 PY
 
-reject() {
-  local example="$1" reason="$2" output
+expect_failure() {
+  local example="$1" reason="$2" output status=0
   shift 2
-  if output="$(bash "$GUARD" --catalog "$tmp/$example.rs" "$@" 2>&1)" ||
-    ! grep -Fq "$reason" <<<"$output"; then
-    printf 'SELF-TEST FAIL: %s expected %s, got %s\n' "$example" "$reason" "$output" >&2
+  output="$(bash "$GUARD" "$@" 2>&1)" || status=$?
+  if [[ "$status" != 1 ]] || ! grep -Fq -- "$reason" <<<"$output"; then
+    printf 'SELF-TEST FAIL: %s expected exit 1 and %s, got exit %s and %s\n' "$example" "$reason" "$status" "$output" >&2
     exit 1
   fi
+}
+
+reject() {
+  expect_failure "$1" "$2" --catalog "$tmp/$1.rs" "${@:3}"
 }
 
 reject added 'entry: POST /settings/brand-new-uncovered-route'
@@ -125,10 +129,7 @@ del doc["paths"]["/api/user/quota"]
 pathlib.Path(sys.argv[2]).write_text(json.dumps(doc), encoding="utf-8")
 PY
 
-if bash "$GUARD" --openapi "$tmp/spec_dropped.json" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" >/dev/null 2>&1; then
-  echo "SELF-TEST FAIL: dropping a covered route was NOT caught" >&2
-  exit 1
-fi
+expect_failure "dropped operation" 'GET /user/quota' --openapi "$tmp/spec_dropped.json"
 
 # Build a clean copy of the bound webmail files (all current bindings intact!) so
 # the raw-fetch regression tests isolate the raw-fetch check from the binding floor.
@@ -175,11 +176,8 @@ async function bad() {
 </script>
 EOF
 
-out_raw_svelte="$(bash "$GUARD" --openapi "$SPEC" --webmail-src "$tmp/webmail_raw_svelte" --ratchet "$RATCHET" 2>&1 || true)"
-if ! grep -q "raw fetch/httpRequest/typedFetch call to contracted path \`/api/settings/view\`" <<<"$out_raw_svelte"; then
-  echo "SELF-TEST FAIL: raw fetch() in .svelte route did not trigger raw-fetch violation: $out_raw_svelte" >&2
-  exit 1
-fi
+expect_failure "raw fetch" 'raw fetch/httpRequest/typedFetch call to contracted path `/api/settings/view`' \
+  --webmail-src "$tmp/webmail_raw_svelte"
 
 # Plant an interpolated template-literal raw fetch `/api/messages/${id}/trace`
 setup_bound_webmail "$tmp/webmail_raw_tpl"
@@ -191,17 +189,19 @@ async function badTemplate(id: string) {
 </script>
 EOF
 
-out_raw_tpl="$(bash "$GUARD" --openapi "$SPEC" --webmail-src "$tmp/webmail_raw_tpl" --ratchet "$RATCHET" 2>&1 || true)"
-if ! grep -q "raw fetch/httpRequest/typedFetch call to contracted path \`/api/messages/\${id}/trace\`" <<<"$out_raw_tpl"; then
-  echo "SELF-TEST FAIL: interpolated template-literal raw fetch was NOT caught: $out_raw_tpl" >&2
-  exit 1
-fi
+expect_failure "template fetch" 'raw fetch/httpRequest/typedFetch call to contracted path `/api/messages/${id}/trace`' \
+  --webmail-src "$tmp/webmail_raw_tpl"
+
+for suffix in '?mode=full' '#details'; do
+  url="/api/settings/view$suffix"
+  printf 'fetch("%s", { method: "PUT" });\n' "$url" >"$tmp/webmail_clean/routes/settings/probe.ts"
+  expect_failure "URL suffix" "raw fetch/httpRequest/typedFetch call to contracted path \`$url\`" \
+    --webmail-src "$tmp/webmail_clean"
+done
 
 # Invalid --diff-base MUST fail closed
-if bash "$GUARD" --openapi "$SPEC" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" --diff-base "nonexistent-ref-selftest-561" >/dev/null 2>&1; then
-  echo "SELF-TEST FAIL: invalid --diff-base did not fail closed" >&2
-  exit 1
-fi
+expect_failure "invalid ref" "cannot resolve --diff-base" --diff-base "nonexistent-ref-selftest-561"
+expect_failure "empty ref" "--diff-base must not be blank" --diff-base ""
 
 # Verify shared adminEdgeClient preset counts as a valid binding
 mkdir -p "$tmp/webmail_admin_preset/lib/admin"

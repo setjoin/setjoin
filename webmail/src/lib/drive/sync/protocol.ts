@@ -4,6 +4,8 @@
 // bearer-wrapping wrapper around it; tests pass fakes; P3's VaultStore passes
 // the renderer fetch. No retries happen inside these methods except via the
 // exported `withBackoff` — callers decide what is worth retrying.
+import { CHUNK_SIZE } from './types.js';
+import { parseRetryAfterMs } from './resume.js';
 import type {
 	AccessInvalidationPage,
 	BranchMeta,
@@ -20,7 +22,8 @@ export class DriveApiError extends Error {
 	constructor(
 		readonly status: number,
 		readonly type: string,
-		readonly code?: string
+		readonly code?: string,
+		readonly retryAfter: string | null = null
 	) {
 		super(`drive api error ${status}${code ? ` (${code})` : ''}: ${type}`);
 		this.name = 'DriveApiError';
@@ -35,14 +38,18 @@ interface ProblemBody {
 	code?: string;
 }
 
-async function throwProblem(res: Response): Promise<never> {
-	let body: ProblemBody = {};
+async function readProblem(res: Response): Promise<DriveApiError> {
+	let body: ProblemBody | null = null;
 	try {
-		body = (await res.json()) as ProblemBody;
+		body = (await res.json()) as ProblemBody | null;
 	} catch {
 		/* non-JSON error body — fall through with a bare status */
 	}
-	throw new DriveApiError(res.status, body.type ?? 'about:blank', body.code);
+	return new DriveApiError(res.status, body?.type ?? 'about:blank', body?.code, res.headers.get('Retry-After'));
+}
+
+async function throwProblem(res: Response): Promise<never> {
+	throw await readProblem(res);
 }
 
 async function okJson<T>(res: Response): Promise<T> {
@@ -51,6 +58,7 @@ async function okJson<T>(res: Response): Promise<T> {
 }
 async function okVoid(res: Response): Promise<void> {
 	if (!res.ok) await throwProblem(res);
+	if (res.redirected || res.status === 202 || res.status === 206) throw new Error('Unconfirmed Drive write');
 }
 
 // ── wire row shapes (mirror mailserver/internal/drive/*.go response structs) ─
@@ -191,16 +199,11 @@ export class DriveHttp {
 		for (let page = 0; page < pageLimit; page++) {
 			const res = await this.fetchFn(this.url(`/changes?space=${spaceId}&since=${cursor}&max=${max}`));
 			if (!res.ok) {
-				let body: ProblemBody = {};
-				try {
-					body = (await res.json()) as ProblemBody;
-				} catch {
-					/* non-JSON body */
-				}
-				if (res.status === 409 && (body.type ?? '').includes('cannot-calculate-changes')) {
+				const problem = await readProblem(res);
+				if (problem.status === 409 && problem.type.includes('cannot-calculate-changes')) {
 					return { resync: true };
 				}
-				throw new DriveApiError(res.status, body.type ?? 'about:blank', body.code);
+				throw problem;
 			}
 			const wire = (await res.json()) as ChangesPageWire | CannotCalculateWire;
 			if ('cannotCalculateChanges' in wire) return { resync: true };
@@ -255,6 +258,8 @@ export class DriveHttp {
 		const out: NodeMeta[] = [];
 		for (const batch of chunked(ids, 500)) {
 			const res = await this.fetchFn(this.url(`/nodes?ids=${batch.join(',')}`));
+			// The engine interprets absent rows as removals.
+			if (res.status !== 200 || res.redirected) return throwProblem(res);
 			out.push(...(await okJson<NodeMeta[]>(res)));
 		}
 		return out;
@@ -329,7 +334,12 @@ export class DriveHttp {
 			headers: JSON_HEADERS,
 			body: JSON.stringify(body),
 		});
-		return okJson<PutVersionResult>(res);
+		const receipt = await okJson<PutVersionResult>(res);
+		if (res.redirected || res.status === 202 || res.status === 206 || !Number.isSafeInteger(receipt?.versionId) ||
+			receipt.versionId <= 0 || typeof receipt.conflict !== 'boolean') {
+			throw new Error('Unconfirmed Drive version write');
+		}
+		return receipt;
 	}
 
 	/** C2: resolves conflict-sibling materialization — lists every known
@@ -374,12 +384,60 @@ export class DriveHttp {
 		return okJson<LockAcquireResult>(res);
 	}
 
-	async contentRange(versionId: number, start: number, endIncl: number): Promise<Uint8Array> {
+	/** One mirror chunk of a known version. Playback has an independent
+	 *  streaming contract in drive/api.ts and can request open-ended ranges. */
+	async contentRange(
+		versionId: number, start: number, endIncl: number, size: number, signal?: AbortSignal,
+	): Promise<Uint8Array> {
+		signal?.throwIfAborted();
+		if (!Number.isSafeInteger(versionId) || versionId < 1 ||
+			!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endIncl) ||
+			endIncl < start || !Number.isSafeInteger(size) || endIncl >= size || endIncl - start >= CHUNK_SIZE) {
+			throw new Error('Invalid Drive range request');
+		}
+		const length = endIncl - start + 1;
 		const res = await this.fetchFn(this.url(`/versions/${versionId}/content`), {
 			headers: { Range: `bytes=${start}-${endIncl}` },
+			redirect: 'error',
+			signal,
 		});
+		if (signal?.aborted) {
+			void res.body?.cancel().catch(() => {});
+			signal.throwIfAborted();
+		}
 		if (!res.ok) return throwProblem(res);
-		return new Uint8Array(await res.arrayBuffer());
+		if (res.status !== 206 || res.redirected ||
+			res.headers.get('Content-Range') !== `bytes ${start}-${endIncl}/${size}` ||
+			res.headers.get('Content-Length') !== String(length) ||
+			![null, 'identity'].includes(res.headers.get('Content-Encoding')) || !res.body) {
+			void res.body?.cancel().catch(() => {});
+			throw new Error('Invalid Drive range response');
+		}
+		// Bound allocation by the request. Even matching headers cannot prove
+		// that a stream ended at the requested byte or made progress.
+		const bytes = new Uint8Array(length);
+		const reader = res.body.getReader();
+		const cancel = () => { void reader.cancel().catch(() => {}); };
+		signal?.addEventListener('abort', cancel, { once: true });
+		let received = 0;
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				signal?.throwIfAborted();
+				if (done) break;
+				if (!value.byteLength || value.byteLength > length - received) {
+					cancel();
+					throw new Error('Invalid Drive range length');
+				}
+				bytes.set(value, received);
+				received += value.byteLength;
+			}
+		} finally {
+			signal?.removeEventListener('abort', cancel);
+			reader.releaseLock();
+		}
+		if (received !== length) throw new Error('Invalid Drive range length');
+		return bytes;
 	}
 
 	async createNode(
@@ -430,10 +488,8 @@ export interface BackoffOptions {
 	sleep?: (ms: number) => Promise<void>;
 }
 
-/** Retries 5xx DriveApiErrors and non-DriveApiError throws (network/timeout);
- *  a 4xx DriveApiError is a client-side mistake and is never retried (an
- *  invalid request looping forever is worse than failing fast). Capped
- *  exponential backoff with jitter. */
+/** Retries 5xx and network failures with capped exponential backoff and jitter.
+ *  Pass 4xx responses through so the caller can schedule throttled work. */
 export async function withBackoff<T>(fn: () => Promise<T>, opts: BackoffOptions = {}): Promise<T> {
 	const maxRetries = opts.maxRetries ?? 5;
 	const baseDelayMs = opts.baseDelayMs ?? 200;
@@ -445,10 +501,15 @@ export async function withBackoff<T>(fn: () => Promise<T>, opts: BackoffOptions 
 		try {
 			return await fn();
 		} catch (err) {
+			if (err instanceof Error && err.name === 'AbortError') throw err;
 			const retryable = !(err instanceof DriveApiError) || err.status >= 500;
 			if (!retryable || attempt >= maxRetries) throw err;
+			const retryAfter = err instanceof DriveApiError && err.status === 503
+				? parseRetryAfterMs(err.retryAfter, Date.now()) ?? 0 : 0;
+			// Leave long waits to the durable queue instead of shortening them.
+			if (retryAfter > capDelayMs) throw err;
 			const delay = Math.min(capDelayMs, baseDelayMs * 2 ** attempt) * (0.5 + Math.random() * 0.5);
-			await sleep(delay);
+			await sleep(Math.max(delay, retryAfter));
 			attempt++;
 		}
 	}

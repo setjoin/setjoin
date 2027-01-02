@@ -14,6 +14,8 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+#[path = "submission_cleanup.rs"]
+mod cleanup;
 #[path = "submission_state.rs"]
 mod state;
 use state::{Expected, Hooks};
@@ -66,6 +68,8 @@ enum Message {
     First,
     Second,
     Dots,
+    Encoded,
+    SmtpUtf8,
 }
 use Message::*;
 
@@ -253,7 +257,7 @@ async fn run_with_post_locked<F>(
         )
     };
     let mut server = setjoin_smtp::Submission::new(pool)
-        .with_tx_factory(tx_factory(&db))
+        .with_tx_factory(tx_factory(db))
         .with_auth_webhooks(hooks.clone())
         .with_events(hooks.clone());
     if case.cert {
@@ -273,7 +277,7 @@ async fn run_with_post_locked<F>(
             _=>panic!("unknown gate: {kind}"),
         };
         owner.batch_execute(sql).await.unwrap();
-        server = server.with_threat_gate(gate(&db, kind).await);
+        server = server.with_threat_gate(gate(db, kind).await);
     }
     if let Some(max) = case.per_user_max {
         server = server.with_per_user_max(max);
@@ -287,7 +291,7 @@ async fn run_with_post_locked<F>(
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
     let mut sockets: HashMap<u64, (Peer, bool)> = HashMap::new();
     let mut expected = Expected::default();
-    let before = crate::smtp_receipts(&owner, "submission").await;
+    let before = crate::smtp_receipts(owner, "submission").await;
     let mut submissions = 0;
     for (step, exchange) in case.steps.iter().zip(commands) {
         if matches!(exchange, Greeting) {
@@ -378,7 +382,7 @@ async fn run_with_post_locked<F>(
         "{}: each committed submission has exactly one receipt",
         case.name
     );
-    post(&owner).await;
+    post(owner).await;
     })
     .catch_unwind()
     .await;
@@ -417,6 +421,62 @@ async fn malformed_quota_hint_cannot_claim_a_full_mailbox() {
 }
 
 #[tokio::test]
+async fn international_subjects_and_recipients_round_trip_through_sent() {
+    // RFC 2047 §6.2 drops only the whitespace between adjacent encoded words.
+    // The next envelope uses SMTPUTF8 (RFC 6531) and native UTF-8 headers.
+    let mut case = scripts()["send-two-messages-one-connection"].clone();
+    case.steps[8].send = concat!(
+        "From: alice@smtp5.test\r\n",
+        "To: =?UTF-8?Q?M=C3=BC?=\r\n\t=?US-ASCII?Q?ller=2C_Jo?= <bob@smtp5.test>\r\n",
+        "Subject: =?UTF-8?Q?R=C3=A9union_?=\r\n\t=?UTF-8?B?5piO5aSp?=\r\n",
+        "Message-Id: <3@smtp5.test>\r\n",
+        "Date: Fri, 02 Jan 2026 10:00:00 +0000\r\n\r\nbody text\r\n.\r\n"
+    )
+    .into();
+    case.steps[9].send = "MAIL FROM:<alice@smtp5.test> SMTPUTF8\r\n".into();
+    case.steps[10].send = "RCPT TO:<金慧@example.org>\r\n".into();
+    case.steps[12].send = concat!(
+        "From: alice@smtp5.test\r\n",
+        "To: \"金, 慧\" <金慧@example.org>\r\n",
+        "Subject: 已确认 ✓\r\n",
+        "Message-Id: <4@smtp5.test>\r\n",
+        "Date: Fri, 02 Jan 2026 10:00:00 +0000\r\n\r\nbody text\r\n.\r\n"
+    )
+    .into();
+    run_with_post(
+        &case,
+        session(&[
+            AUTH,
+            OK,
+            OK,
+            SUBMIT,
+            Delivered(Encoded),
+            OK,
+            OK,
+            SUBMIT,
+            Delivered(SmtpUtf8),
+        ]),
+        |db| {
+            Box::pin(async move {
+                let sent = db
+                    .query_one(
+                        "SELECT array_agg(m.subject ORDER BY m.message_id)
+                         FROM messages m
+                         JOIN message_tags mt ON mt.message_id=m.id AND mt.received_at=m.received_at
+                         JOIN tags t ON t.id=mt.tag_id AND t.mailbox_id=m.mailbox_id
+                         WHERE m.mailbox_id=9501021 AND t.name='Sent' AND t.exclusive_group='location'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(sent.get::<_, Vec<String>>(0), ["Réunion 明天", "已确认 ✓"]);
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn identical_submission_data_gets_a_distinct_receipt_each_time() {
     let mut case = scripts()["send-local"].clone();
     // Repeat the complete MAIL, RCPT, DATA and payload before QUIT.
@@ -440,14 +500,129 @@ async fn identical_submission_data_gets_a_distinct_receipt_each_time() {
 }
 
 #[tokio::test]
-async fn lost_submission_commit_never_acknowledges_or_resubmits() {
-    for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
-        let mut case = scripts()["send-local"].clone();
-        case.capture_blobs = cut == CommitCut::AfterCommit;
-        run(
-            &case,
-            session(&[AUTH, OK, OK, SUBMIT, Unconfirmed(cut, Local)]),
+async fn local_submission_cleanup_removes_sender_and_recipient_uid_ledgers() {
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("smtp-submission").expect("requires test database");
+    let owner = db.connect().await.unwrap();
+    run_with_post_locked(
+        &owner,
+        &db,
+        &scripts()["send-local"],
+        session(&[AUTH, OK, OK, SUBMIT, Delivered(Local)]),
+        |owner| {
+            Box::pin(async move {
+                // V001 cascades UIDs through tags and retention through messages.
+                // Keep the actual keys so a deleted parent cannot hide an orphan.
+                owner
+                    .batch_execute(
+                        "CREATE TEMP TABLE smtp5_uid_keys AS
+                         SELECT DISTINCT t.mailbox_id, t.id AS tag_id, l.message_id, l.received_at
+                         FROM tags t JOIN imap_membership_uid_ledger l ON l.tag_id=t.id
+                         JOIN messages m ON (m.id,m.received_at)=(l.message_id,l.received_at)
+                             AND m.mailbox_id=t.mailbox_id
+                         JOIN message_retention_tags r ON (r.message_id,r.received_at)=(m.id,m.received_at)
+                         WHERE t.mailbox_id IN (9501021,9501022) AND m.message_id='<1@smtp5.test>'
+                           AND r.policy_id=1 AND r.expires_at=m.received_at+interval '30 days'
+                           AND r.expires_at>now()",
+                    )
+                    .await
+                    .unwrap();
+            })
+        },
+    )
+    .await;
+
+    let remaining = owner
+        .query_one(
+            "SELECT ARRAY(SELECT DISTINCT mailbox_id FROM pg_temp.smtp5_uid_keys ORDER BY mailbox_id),
+                    (SELECT count(*) FROM tags WHERE id IN (SELECT tag_id FROM pg_temp.smtp5_uid_keys)),
+                    (SELECT count(*) FROM imap_membership_uid_ledger
+                      WHERE tag_id IN (SELECT tag_id FROM pg_temp.smtp5_uid_keys)),
+                    (SELECT count(*) FROM message_retention_tags
+                      WHERE (message_id,received_at) IN
+                            (SELECT message_id,received_at FROM pg_temp.smtp5_uid_keys)),
+                    (SELECT count(*) FROM push_intents WHERE mailbox_id IN (9501021,9501022))",
+            &[],
         )
+        .await
+        .unwrap();
+    assert_eq!(remaining.get::<_, Vec<i64>>(0), [9501021, 9501022]);
+    assert_eq!(remaining.get::<_, i64>(1), 0, "fixture tags survived");
+    assert_eq!(remaining.get::<_, i64>(2), 0, "orphaned membership UIDs");
+    assert_eq!(remaining.get::<_, i64>(3), 0, "orphaned retention tags");
+    assert_eq!(
+        remaining.get::<_, i64>(4),
+        0,
+        "fixture push intents survived"
+    );
+    owner
+        .batch_execute(include_str!("../../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lost_submission_commit_never_acknowledges_or_resubmits() {
+    for (cut, binary) in [
+        (CommitCut::BeforeCommit, false),
+        (CommitCut::AfterCommit, false),
+        (CommitCut::BeforeCommit, true),
+        (CommitCut::AfterCommit, true),
+    ] {
+        let (mut case, commands) = if binary {
+            let mut case = scripts()["send-external-sender-header"].clone();
+            case.steps[5].send = "MAIL FROM:<alice@smtp5.test> BODY=BINARYMIME\r\n".into();
+            let data = case.steps.remove(9).send;
+            let raw = data.strip_suffix(".\r\n").unwrap();
+            case.steps[8].send = format!("BDAT {} LAST\r\n{raw}", raw.len());
+            (case, session(&[AUTH, OK, OK, OK, Unconfirmed(cut, Alias)]))
+        } else {
+            (
+                scripts()["send-local"].clone(),
+                session(&[AUTH, OK, OK, SUBMIT, Unconfirmed(cut, Local)]),
+            )
+        };
+        let binary_rows = i64::from(binary && cut == CommitCut::AfterCommit);
+        case.capture_blobs = cut == CommitCut::AfterCommit;
+        // Sequence advancement survives the before-COMMIT disconnect. An
+        // attempted replay must fail even if it too would have rolled back.
+        case.setup_sql = Some(
+            "
+            CREATE SEQUENCE public.smtp36_commit_attempts;
+            GRANT USAGE ON SEQUENCE public.smtp36_commit_attempts TO setjoin_worker;
+            CREATE FUNCTION public.smtp36_count_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('public.smtp36_commit_attempts'); RETURN NEW; END $$;
+            CREATE TRIGGER smtp36_count_commit BEFORE INSERT ON public.rust_operation_receipts
+              FOR EACH ROW WHEN (NEW.family='smtp' AND NEW.command='submission')
+              EXECUTE FUNCTION public.smtp36_count_commit();"
+                .into(),
+        );
+        case.teardown_sql = Some(
+            "
+            DROP TRIGGER smtp36_count_commit ON public.rust_operation_receipts;
+            DROP FUNCTION public.smtp36_count_commit();
+            DROP SEQUENCE public.smtp36_commit_attempts;"
+                .into(),
+        );
+        run_with_post(&case, commands, move |db| {
+            Box::pin(async move {
+                let row = db
+                    .query_one(
+                        "SELECT is_called AND last_value=1,
+                           (SELECT count(*) FROM outbound_queue_hot q
+                             WHERE q.mailbox_id=9501021 AND q.message_id='<2@smtp5.test>'
+                               AND q.requires_binarymime AND EXISTS (
+                                 SELECT FROM rust_operation_receipts r
+                                 WHERE r.family='smtp' AND r.command='submission' AND r.xmin=q.xmin))
+                         FROM public.smtp36_commit_attempts",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert!(row.get::<_, bool>(0), "ambiguous COMMIT must not replay");
+                assert_eq!(row.get::<_, i64>(1), binary_rows);
+            })
+        })
         .await;
     }
 }
@@ -908,4 +1083,32 @@ async fn incomplete_submission_results_roll_back_real_sent_and_inbox_copies() {
         )
         .await;
     }
+}
+
+// Reuse the script fixture's serialization and runtime principal factory.
+// The fence scenarios use several DATA transactions on one signed session.
+macro_rules! fence_cases {
+    ($($test:ident => $check:ident;)+) => { $(
+        #[tokio::test]
+        async fn $test() {
+            let _serial = SERIAL.lock().await;
+            let db = Db::for_case(stringify!($test)).expect("requires test database");
+            crate::submission_fence::run(
+                &db, tx_factory(&db), crate::submission_fence::Check::$check,
+            ).await;
+        }
+    )+ };
+}
+fence_cases! {
+    smtp_signed_sender_recipient_replay_and_capacity => Signed;
+    smtp_fence_rejects_invalid_or_missing_evidence => Refusals;
+    smtp_fence_requires_independent_keys => MissingKeys;
+    smtp_fence_append_and_recipient_quota_roll_back_every_copy => Rollback;
+    smtp_fence_retry_budget_and_receipt_boundary => Retry;
+    smtp_fence_hold_and_nonblocking_approval_replay => Approval;
+    smtp_fence_alias_catchall_vacation_redirect_discard_and_group => Fanout;
+    smtp_fence_delegated_sent_destinations => Delegation;
+    smtp_submission_exact_remote_local_parts => RecipientCase;
+    smtp_submission_delegated_alias_copy_and_release => SenderCopy;
+    smtp_queue_survives_restart => Durability;
 }

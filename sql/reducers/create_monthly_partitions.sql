@@ -1,5 +1,5 @@
 -- create_monthly_partitions(p_months_ahead): ensure monthly range partitions
--- exist (offsets 0..p_months_ahead from the current month) for EVERY
+-- exist (offsets 0..p_months_ahead from the current UTC month) for EVERY
 -- month-partitioned table, derived from the catalog — no hand list to drift.
 --
 -- Covered set = every RANGE-partitioned parent in `public` whose partition key
@@ -19,13 +19,17 @@
 -- partitions); the cron monthly task calls the same. DDL requires parent-table
 -- ownership — native-RLS W4 moves the cron call to DB_OWNER_DSN.
 DROP FUNCTION IF EXISTS create_monthly_partitions();  -- pre-c11 zero-arg overload; kept would make no-arg calls ambiguous
-CREATE OR REPLACE FUNCTION create_monthly_partitions(p_months_ahead INT DEFAULT 1) RETURNS void AS $$
+CREATE OR REPLACE FUNCTION public.create_monthly_partitions(p_months_ahead INT DEFAULT 1)
+RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
   v_tbl               TEXT;
   v_has_default       BOOLEAN;
   v_offset            INT;
-  v_start             DATE;
-  v_end               DATE;
+  v_month_utc         CONSTANT TIMESTAMP := date_trunc('month', now() AT TIME ZONE 'UTC');
+  v_start             TIMESTAMP;
+  v_end               TIMESTAMP;
   v_name              TEXT;
   v_prev_lock_timeout TEXT;
   v_lock_timeout_ms   BIGINT;
@@ -58,8 +62,8 @@ BEGIN
       c.relname
   LOOP
     FOR v_offset IN 0..p_months_ahead LOOP
-      v_start := date_trunc('month', now() + make_interval(months => v_offset))::DATE;
-      v_end   := (v_start + INTERVAL '1 month')::DATE;
+      v_start := v_month_utc + make_interval(months => v_offset);
+      v_end   := v_start + INTERVAL '1 month';
       v_name  := v_tbl || '_' || to_char(v_start, 'YYYY_MM');
       IF NOT EXISTS (
         SELECT 1
@@ -88,8 +92,11 @@ BEGIN
           IF v_lock_timeout_ms = 0 OR v_lock_timeout_ms > 2000 THEN
             PERFORM set_config('lock_timeout', '2s', TRUE);
           END IF;
-          EXECUTE format('CREATE TABLE %I PARTITION OF %I FOR VALUES FROM (%L) TO (%L)',
-            v_name, v_tbl, v_start, v_end);
+          -- Match the seeded UTC bounds even when the session uses a different time zone.
+          EXECUTE format('CREATE TABLE public.%I PARTITION OF public.%I FOR VALUES FROM (%L) TO (%L)',
+            v_name, v_tbl,
+            to_char(v_start, 'YYYY-MM-DD"T"00:00:00+00'),
+            to_char(v_end, 'YYYY-MM-DD"T"00:00:00+00'));
           -- V287/V307 defense-in-depth: revoke direct-leaf app grants on newly rolled
           -- audit partitions (via-parent access stays governed by the parent's
           -- FORCE RLS policy).
@@ -123,4 +130,4 @@ BEGIN
       array_to_string(v_failures, '; ');
   END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$;

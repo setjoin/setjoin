@@ -92,7 +92,7 @@ pub struct DriveTokenResponse {
     pub raw_json: String,
 }
 
-/// Verified caller inputs for minting a 15-minute ES256 Agent OAuth 2.1 access JWT (#720).
+/// Verified caller inputs for minting a 15-minute EC Agent OAuth 2.1 access JWT (#720).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTokenMintRequest {
     pub user_id: i64,
@@ -104,7 +104,7 @@ pub struct AgentTokenMintRequest {
     pub jti: String,
 }
 
-/// Minted 15-minute ES256 Agent OAuth 2.1 access JWT response (#720).
+/// Minted 15-minute EC Agent OAuth 2.1 access JWT response (#720).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTokenMintResponse {
     pub access_token: String,
@@ -158,7 +158,7 @@ pub trait AuthAuthority: Send + Sync {
         meta: AuthRequestMeta,
     ) -> AuthFuture<'a, Result<Response<AuthBody>, AuthAuthorityError>>;
 
-    /// Resolve a first-party ES256 verifying key by `kid`.
+    /// Resolve a first-party EC verifying key by `kid`.
     fn verifying_key<'a>(&'a self, kid: &'a str) -> AuthFuture<'a, Option<VerifyingKey>>;
 
     /// Optional deployment-owned profile verifier (public-only SM2 and/or Drive-native).
@@ -191,7 +191,7 @@ pub trait AuthAuthority: Send + Sync {
         req: DriveTokenRequest,
     ) -> AuthFuture<'a, Result<DriveTokenResponse, AuthAuthorityError>>;
 
-    /// Mint a 15-minute ES256 agent access JWT with `sub` and RFC 8693 `act` claims (#720).
+    /// Mint a 15-minute EC agent access JWT with `sub` and RFC 8693 `act` claims (#720).
     fn mint_agent_token<'a>(
         &'a self,
         req: AgentTokenMintRequest,
@@ -820,7 +820,10 @@ mod tests {
         use ring::hmac;
         let h = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);
         let signed = format!("{h}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
-        let sig = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), signed.as_bytes());
+        let sig = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, secret),
+            signed.as_bytes(),
+        );
         let hs_tok = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
         assert!(
             crate::token::verify(&hs_tok, "mailserver", 1_800_000_000.0, &source)

@@ -460,11 +460,7 @@ impl<K: KeySource + 'static> Intercept for SidecarAdminRoute<K> {
                 if let Err(error) = SidecarAdmin::writable_app(app_id) {
                     return refuse(error);
                 }
-                let reason = req
-                    .headers()
-                    .get("x-audit-reason")
-                    .and_then(|v| v.to_str().ok());
-                if reason.is_none_or(|v| v.trim().is_empty())
+                if crate::admin_identity::missing_audit_reason(req.headers())
                     && setjoin_platform::reason_required(&factory, &proof, "apps").await
                 {
                     setjoin_platform::missing_reason(&factory, &user, &ip, "apps.manage", random)

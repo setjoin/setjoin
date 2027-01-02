@@ -5,6 +5,7 @@
 // while the legacy UI fixture used { policy_name, scope_type, first_failed_key }.
 // Why and simulate both consume this module so their wire mapping cannot drift
 // apart again. This is display-only normalisation: it never decides a policy.
+import { SvelteSet } from 'svelte/reactivity';
 import type { TraceRow } from './PolicyTraceRow.svelte';
 import { OUTCOME_LEGEND } from '../admin/signin-trace';
 
@@ -78,8 +79,8 @@ export function mapFirstFailed(
  * authoritative evidence. Order is preserved exactly as the service returned it.
  *
  * `matched` follows the authoritative matched_policy_id when present. Without
- * one, explicit legacy flags win; otherwise the first deciding row (applied or
- * would_*) is highlighted so a report-only result points at its would-hit row.
+ * one, explicit legacy flags win; otherwise highlight the applied row, falling
+ * back to the first would_* row only when no policy was enforced.
  */
 export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): TraceRow[] {
 	if (!Array.isArray(raw)) return [];
@@ -87,13 +88,13 @@ export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): Tr
 	const matchedId = typeof matchedPolicyId === 'number' ? matchedPolicyId : null;
 	for (const item of raw) {
 		if (!isRecord(item)) continue;
-		const policyId = item.policy_id;
+		const policyId = safePositiveInt(item.policy_id);
 		const priority = item.priority;
 		const name = typeof item.name === 'string' ? item.name : item.policy_name;
 		const outcome = item.outcome;
-		if (typeof policyId !== 'number' || !Number.isSafeInteger(policyId)) continue;
-		if (typeof priority !== 'number' || !Number.isFinite(priority)) continue;
-		if (typeof name !== 'string' || typeof outcome !== 'string') continue;
+		if (policyId === undefined) continue;
+		if (typeof priority !== 'number' || !Number.isSafeInteger(priority)) continue;
+		if (typeof name !== 'string' || typeof outcome !== 'string' || !outcome.trim()) continue;
 
 		const row: TraceRow = {
 			policy_id: policyId,
@@ -123,8 +124,9 @@ export function readTraceRows(raw: unknown, matchedPolicyId?: number | null): Tr
 		rows.push(row);
 	}
 	if (matchedId === null && !rows.some((row) => row.matched === true)) {
-		const deciding = rows.find((row) => row.outcome === 'applied' || row.outcome.startsWith('would_'));
-		if (deciding) deciding.matched = true;
+		const deciding = rows.find((row) => row.outcome === 'applied') ??
+			rows.find((row) => row.outcome.startsWith('would_'));
+		if (deciding && deciding.matched === undefined) deciding.matched = true;
 	}
 	return rows;
 }
@@ -198,10 +200,8 @@ export function readReportOnlyFinding(trace: TraceRow[]): ReportOnlyFinding | nu
 	};
 }
 
-const TRACE_OUTCOMES = new Set(OUTCOME_LEGEND.map((o) => o.outcome));
-
 export function isTraceOutcome(value: string): boolean {
-	return TRACE_OUTCOMES.has(value);
+	return OUTCOME_LEGEND.some((o) => o.outcome === value);
 }
 
 /** Legacy fixtures called the record outcome blocked/allowed; map only those verbs. */
@@ -231,17 +231,43 @@ export function readSimulateEvidence(value: unknown): SimulateEvidence | null {
 		if (id === undefined) return null;
 		matchedPolicyId = id;
 	}
-	if (typeof value.decision !== 'string' || !value.decision.trim()) return null;
+	if (typeof value.decision !== 'string' || !value.decision || value.decision !== value.decision.trim()) return null;
 	if (!Array.isArray(value.evaluated)) return null;
 	// Contract: simulate_json emits "applied" when matched_policy is null and
 	// the enforced decision otherwise. Contradictory evidence is incomplete,
 	// never silently reported as a no-match or a matched decision.
 	if (matchedPolicyId === null ? value.decision !== 'applied' : value.decision === 'applied') return null;
+	if (value.decision.startsWith('would_') || value.decision === 'skipped' || value.decision === 'excluded') return null;
+	// The display parser drops malformed flags and failure fields before inferring a match.
+	for (const row of value.evaluated) {
+		if (!isRecord(row)) return null;
+		if (row.matched != null) {
+			if (typeof row.matched !== 'boolean') return null;
+			if (matchedPolicyId !== null && row.matched !== (row.policy_id === matchedPolicyId)) return null;
+		}
+		for (const field of [row.first_failed, row.first_failed_key, row.first_failed_detail]) {
+			if (field != null && typeof field !== 'string') return null;
+		}
+	}
 	const trace = readTraceRows(value.evaluated, matchedPolicyId);
-	const matchedRow =
-		matchedPolicyId === null
-			? undefined
-			: trace.find((row) => row.policy_id === matchedPolicyId);
+	// Dropping a row can change the first would_* decision or fabricate an empty trace.
+	if (trace.length !== value.evaluated.length) return null;
+	if (trace.some((row) => row.outcome !== row.outcome.trim())) return null;
+	if (trace.some((row) => row.outcome === 'applied'
+		? row.policy_id !== matchedPolicyId
+		: Object.hasOwn(DECISION_KEYS, mapLegacyOutcome(row.outcome)))) return null;
+	if (trace.some((row) => (row.first_failed_key || row.first_failed_detail?.trim()) &&
+		(row.policy_id === matchedPolicyId || row.outcome.startsWith('would_')))) return null;
+	if (new SvelteSet(trace.map((row) => row.policy_id)).size !== trace.length) return null;
+	if (matchedPolicyId === null) {
+		const deciding = trace.find((row) => row.outcome.startsWith('would_'));
+		if (deciding && deciding.outcome !== 'would_allow' && !Object.hasOwn(WOULD_DECISIONS, deciding.outcome)) return null;
+		if (deciding?.matched === false) return null;
+		if (trace.some((row) => row.matched && row !== deciding)) return null;
+	}
+	const matchedRow = trace.find((row) => row.policy_id === matchedPolicyId);
+	if (matchedRow && (matchedRow.outcome === 'skipped' || matchedRow.outcome === 'excluded' ||
+		matchedRow.outcome.startsWith('would_'))) return null;
 	return {
 		matchedPolicyId,
 		decision: value.decision,

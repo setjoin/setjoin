@@ -103,7 +103,7 @@ def build_bundle(source):
     return result
 
 
-def upload(case, got, raw, doc):
+def upload_calls(case, raw, doc, run):
     assert doc["importable"]
     project = flag(case["args"], "project-id")
     attrs = {
@@ -126,7 +126,6 @@ def upload(case, got, raw, doc):
             "x-audit-reason": "Import verified Exchange assessment bundle",
         },
     )
-    run, artifact = (json.loads(r["body"]) for r in case["responses"])
     second = admin(
         "PUT",
         f"exchange-replacement/runs/{run['id']}/bundle",
@@ -138,6 +137,11 @@ def upload(case, got, raw, doc):
             "x-content-sha256": sha(raw),
         },
     )
+    return [first, second]
+
+
+def upload(case, got, raw, doc):
+    run, artifact = (json.loads(r["body"]) for r in case["responses"])
     output = ordered(
         dict(
             run,
@@ -146,16 +150,340 @@ def upload(case, got, raw, doc):
             originDigest=doc["originDigest"],
         )
     )
-    check(got, calls=[first, second], out=pretty(output))
+    check(got, calls=upload_calls(case, raw, doc, run), out=pretty(output))
+
+
+def check_a0_objects(binary, observe, fixtures):
+    for action, name, context in (
+        ("validate", "input.json", "A0 input"),
+        ("report", "input.json", "A0 input"),
+        ("attest", "report.json", "A0 report"),
+        ("verify-receipt", "report.json", "bound A0 report"),
+        ("verify-receipt", "receipt.json", "A0 receipt"),
+    ):
+        case = fixtures[f"c-exchange-a0-{action}"]
+        document = json.loads(case["files"][name])
+        positional = [list(document.values())]
+        if "source" in document:
+            positional.append(dict(document, source=list(document["source"].values())))
+            key = "probes" if "probes" in document else "rows"
+            first, *rest = document[key]
+            row = [first["capabilityId"]]
+            if key == "rows":
+                row.extend([first["title"], first["outcome"]])
+            row.extend([first["status"], "", "", first["facts"]])
+            positional.append({**document, key: [row, *rest]})
+        for malformed in positional:
+            files = {**case["files"], name: compact(malformed)}
+            got = observe(binary, dict(case, files=files))
+            assert got["exit"] == 1
+            assert got["stderr"].startswith(f"Error: decode {context}:")
+            assert not got["requests"] and not got["stdout"]
+            assert got.get("files", {}) == dict.fromkeys(case.get("capture_files", []))
+
+
+def check_a0_reports(binary, observe, fixtures):
+    case = fixtures["c-exchange-a0-report"]
+    renderer = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+pdf = Path(next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--print-to-pdf=")))
+"""
+    for operation, error in (
+        ('pdf.symlink_to("report.html")', "Microsoft Edge did not produce report.pdf"),
+        ('pdf.with_name("report.json").rename(pdf)', "cannot read report.json for report manifest"),
+    ):
+        broken = dict(
+            case,
+            args=[*case["args"], "--pdf"],
+            files={**case["files"], "renderer": renderer + operation + "\n"},
+            file_modes={"renderer": 0o700},
+            env={"SETJOIN_A0_EDGE": "$HOME/renderer"},
+            capture_files=[*case["capture_files"], "report/report.pdf"],
+        )
+        failed(observe(binary, broken), error, files=dict.fromkeys(broken["capture_files"]))
+
+    attest = fixtures["c-exchange-a0-attest"]
+    verify = fixtures["c-exchange-a0-verify-receipt"]
+    report = json.loads(attest["files"]["report.json"])
+    first = report["rows"][0]
+
+    def with_first_row(**fields):
+        row = {k: first[k] for k in ("capabilityId", "title", "outcome")}
+        row.update(fields)
+        row["facts"] = first["facts"]
+        rows = [row, *report["rows"][1:]]
+        return dict(report, rows=rows, rowSetDigest=sha(canonical(compact(rows))))
+
+    empty = with_first_row(status="blocked", diagnosticId="A0-MISSING", detail="No data")
+    empty["complete"] = 0
+    valid = dict(attest, files={"report.json": compact(empty)})
+    a0(valid, observe(binary, valid))
+    for field in ("importable", "complete"):
+        incomplete = empty.copy()
+        del incomplete[field]
+        raw = compact(incomplete)
+        failed(
+            observe(binary, dict(attest, files={"report.json": raw})),
+            f"decode A0 report: missing field `{field}`",
+            files={"receipt.json": None},
+        )
+        receipt = json.loads(verify["files"]["receipt.json"])
+        receipt.update(reportDigest=sha(raw), receiptId="")
+        receipt["receiptId"] = sha(canonical(compact(receipt)))
+        files = {"report.json": raw, "receipt.json": compact(receipt)}
+        failed(
+            observe(binary, dict(verify, files=files)),
+            f"decode bound A0 report: missing field `{field}`",
+        )
+    for detail in ("a" * 1025, "bad\ntext"):
+        invalid = with_first_row(status="observed", detail=detail)
+        failed(
+            observe(binary, dict(attest, files={"report.json": compact(invalid)})),
+            "receipt requires a valid non-importable A0/v0 report",
+            files={"receipt.json": None},
+        )
+
+
+def check_assessment_boundaries(binary, observe, cases):
+    fixtures = {c["name"]: c for c in cases}
+    check_a0_objects(binary, observe, fixtures)
+    check_a0_reports(binary, observe, fixtures)
+    attest = fixtures["c-exchange-a0-attest"]
+    args = attest["args"]
+    retention = args.index("--retention-days")
+    omitted = [*args[:retention], *args[retention + 2 :]]
+    failed(
+        observe(binary, dict(attest, args=omitted)),
+        "--retention-days is required",
+        files={"receipt.json": None},
+    )
+    reason = "--retention-days must be an integer in 0..3650"
+    flags = json.loads((DOCS / "flags_c.json").read_text())
+    usage = reason + "\n" + flags["exchange-a0 attest"]["help"]
+    for value, prefix in (
+        ("abc", usage),
+        ("9223372036854775808", usage),
+        ("-1", ""),
+        ("3651", ""),
+    ):
+        invalid = args.copy()
+        invalid[retention + 1] = value
+        failed(
+            observe(binary, dict(attest, args=invalid)),
+            reason,
+            prefix=prefix,
+            files={"receipt.json": None},
+        )
+    zero_args = args.copy()
+    zero_args[retention + 1] = "0"
+    zero = dict(attest, args=zero_args)
+    issued = observe(binary, zero)
+    a0(zero, issued)
+    raw_receipt = issued["files"]["receipt.json"]["body"]
+    files = {**attest["files"], "receipt.json": raw_receipt}
+    verify = dict(fixtures["c-exchange-a0-verify-receipt"], files=files)
+    a0(verify, observe(binary, verify))
+    for field in ("retentionDays", "importable"):
+        receipt = json.loads(raw_receipt)
+        del receipt[field]
+        incomplete = {**files, "receipt.json": compact(receipt)}
+        failed(
+            observe(binary, dict(verify, files=incomplete)),
+            f"decode A0 receipt: missing field `{field}`",
+        )
+    kind = args.index("--kind")
+    for replacement in ([], ["--kind", "unknown"], ["--kind", "decision-use"]):
+        invalid_args = [*args[:kind], *replacement, *args[kind + 2 :]]
+        failed(
+            observe(binary, dict(attest, args=invalid_args)),
+            "invalid receipt kind or decision",
+            files={"receipt.json": None},
+        )
+    decision_args = args.copy()
+    decision_args[kind + 1] = "decision-use"
+    decision_args[args.index("--decision") + 1] = "defer"
+    decision = dict(attest, args=decision_args)
+    a0(decision, observe(binary, decision))
+
+    def with_facts(case, facts):
+        ((name, raw),) = case["files"].items()
+        raw = compact(json.loads(raw))
+        assert raw.count('{"servers":2}') == 1
+        return dict(case, files={name: raw.replace('{"servers":2}', facts)})
+
+    report = fixtures["c-exchange-a0-report"]
+    source = json.loads(report["files"]["input.json"])
+    source["source"].update(
+        organization="Example <{{.Report.Source.Topology}}>",
+        topology="site {{.Report.Complete}}",
+    )
+    literal = dict(report, files={"input.json": compact(source)})
+    got = observe(binary, literal)
+    assert got["exit"] == 0 and not got["requests"] and not got["stderr"]
+    page = got["files"]["report/report.html"]["body"]
+    assert (
+        "Example &lt;{{.Report.Source.Topology}}&gt; · site {{.Report.Complete}} · 1/4 observed"
+        in page
+    )
+    for facts in ('{"servers":2,"servers":3}', "[" * 62 + "0" + "]" * 62):
+        for action in ("validate", "report"):
+            case = with_facts(fixtures[f"c-exchange-a0-{action}"], facts)
+            failed(
+                observe(binary, case),
+                "probe EX-A0-TOPOLOGY facts must be valid JSON",
+                files=dict.fromkeys(case.get("capture_files", [])) or None,
+            )
+        failed(
+            observe(binary, with_facts(attest, facts)),
+            "receipt requires a valid non-importable A0/v0 report",
+            files={"receipt.json": None},
+        )
+    for facts in ('{"z":null,"a":2}', "[" * 61 + "0" + "]" * 61):
+        case = with_facts(report, facts)
+        a0(case, observe(binary, case))
+
+    def repeated_fields(facts):
+        case = with_facts(report, facts)
+        raw = case["files"]["input.json"]
+        raw = raw.replace(
+            '"status":"observed"', '"status":"blocked","status":"observed"'
+        )
+        case["files"]["input.json"] = '{"artifactKind":"old",' + raw[1:]
+        return case
+
+    case = repeated_fields('{"z":null,"a":2}')
+    a0(case, observe(binary, case))
+    failed(
+        observe(binary, repeated_fields('{"servers":2,"servers":3}')),
+        "probe EX-A0-TOPOLOGY facts must be valid JSON",
+        files=dict.fromkeys(report["capture_files"]),
+    )
+
+    for action, usage in (
+        ("preflight", "[--offline] [--doctor] [--json] [--write-config <new-file>]"),
+        ("sample", "--output <new-dir> [--json]"),
+        ("inspect", "<bundle.sja> [--json]"),
+        ("diagnose", "<bundle.sja> --output <new-file>"),
+        ("report", "<bundle.sja> --output <new-dir> [--format html,json] [--inventory <independent-counts.json>]"),
+        ("collect", "--input collector.json --output DIR [--resume checkpoint.json]"),
+    ):
+        case = fixtures[f"c-exchange-{action}"]
+        failed(
+            observe(binary, dict(case, args=[*case["args"], "extra.sja"])),
+            f"usage: mailctl exchange assess {action} {usage}",
+            code=2,
+            files=dict.fromkeys(case.get("capture_files", [])) or None,
+        )
+
+    for action, name, diagnostic in (
+        ("collect", "collector.json", "COLLECT-001"),
+        ("import", "bundle.sja", "IMPORT-003"),
+    ):
+        case = fixtures[f"c-exchange-{action}"]
+        document = json.loads(case["files"][name])
+        first, *rest = document["probes"]
+        for malformed in (
+            list(document.values()),
+            dict(document, probes=[list(first.values()), *rest]),
+        ):
+            got = observe(binary, dict(case, files={name: compact(malformed)}))
+            assert got["exit"] == 5 and got["stderr"].startswith(f"Error: {diagnostic}:")
+            assert not got["requests"] and not got["stdout"]
+            assert got.get("files", {}) == dict.fromkeys(case.get("capture_files", []))
+
+    case = fixtures["c-exchange-import"]
+    prefix = ["exchange", "assess", "import"]
+    path = "$HOME/bundle.sja"
+    for args in (
+        [path, "--project-id", "17", "other.sja"],
+        ["--project-id", "17", path, "--server", "$SERVER"],
+        [path, "--project-id", "17", "--server="],
+    ):
+        failed(
+            observe(binary, dict(case, args=[*prefix, *args])),
+            "usage: mailctl exchange assess import <bundle.sja> --project-id ID [--server URL] [--json]",
+            code=2,
+        )
+
+    raw = case["files"]["bundle.sja"]
+    run = case["responses"][0]
+    receipt = json.loads(run["body"])
+    generation = receipt["generation"]
+    calls = upload_calls(case, raw, json.loads(raw), receipt)
+    valid = dict(case, args=[*prefix, "--project-id", "17", "--json", path])
+    upload(valid, observe(binary, valid), raw, json.loads(raw))
+    denied = {"body": compact(dict(receipt, error="denied"))}
+    failed(
+        observe(binary, dict(case, responses=[denied])),
+        "IMPORT-004: server returned an invalid run receipt",
+        calls=calls[:1],
+        code=10,
+    )
+    artifact = {"runId": receipt["id"], "runGeneration": generation + 1}
+    reducer_artifact = {"run_id": receipt["id"], "runGeneration": generation + 1}
+    for committed in (
+        artifact,
+        reducer_artifact,
+        dict(artifact, run_id=receipt["id"]),
+        dict(artifact, runGeneration=generation + 2),
+    ):
+        imported = dict(case, responses=[run, {"body": compact(committed)}])
+        upload(imported, observe(binary, imported), raw, json.loads(raw))
+    invalid = "IMPORT-004: server returned an invalid artifact receipt"
+    for body, code, error in (
+        ('{"stored":false,"stored":true}', 6, 'duplicate JSON key "stored"'),
+        ("null", 10, invalid),
+        ("{}", 10, invalid),
+        ('{"stored":false}', 10, invalid),
+        ('{"stored":"true"}', 10, invalid),
+        (compact({"runId": receipt["id"]}), 10, invalid),
+        (compact({"runGeneration": generation + 1}), 10, invalid),
+        (compact({"runGeneration": generation + 2, "stored": True}), 10, invalid),
+        ('{"error":"denied"}', 10, invalid),
+        ('{"stored":true,"error":"denied"}', 10, invalid),
+        (compact(dict(artifact, error="denied")), 10, invalid),
+        (compact(dict(artifact, stored=False)), 10, invalid),
+        (compact(dict(artifact, runId=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(reducer_artifact, run_id=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(reducer_artifact, run_id=str(receipt["id"]))), 10, invalid),
+        (compact(dict(reducer_artifact, run_id=None)), 10, invalid),
+        (compact(dict(artifact, run_id=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(reducer_artifact, runId=receipt["id"] + 1)), 10, invalid),
+        (compact(dict(artifact, runGeneration=generation)), 10, invalid),
+        (compact(dict(artifact, runGeneration=generation - 1, stored=True)), 10, invalid),
+        (compact(dict(artifact, runGeneration=str(generation + 1))), 10, invalid),
+    ):
+        failed(
+            observe(binary, dict(case, responses=[run, {"body": body}])),
+            error,
+            calls=calls,
+            code=code,
+        )
+
+    maximum = 2**63 - 1
+    last_run = dict(receipt, generation=maximum)
+    responses = [
+        {"body": compact(last_run)},
+        {"body": compact(dict(artifact, runGeneration=maximum))},
+    ]
+    failed(
+        observe(binary, dict(case, responses=responses)),
+        invalid,
+        calls=upload_calls(case, raw, json.loads(raw), last_run),
+        code=10,
+    )
 
 
 def verify_report_landmarks(page, locale):
     assert f'<html lang="{locale}">' in page
-    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
+    assert (
+        '<meta name="viewport" content="width=device-width, initial-scale=1">' in page
+    )
     assert page.count("<main>") == page.count("</main>") == 1
     main = page.split("<main>")[1].split("</main>")[0]
     assert main.count("<h1>") == main.count("<table>") == 1
-    region = re.search(r'<div\b([^>]*)>\s*<table>', main)
+    region = re.search(r"<div\b([^>]*)>\s*<table>", main)
     assert region is not None
     assert 'role="region"' in region[1] and 'tabindex="0"' in region[1]
     assert re.search(r'aria-label="[^"]+"', region[1])
@@ -163,14 +491,13 @@ def verify_report_landmarks(page, locale):
     assert "<script" not in page and "<link" not in page
 
 
-def verify_v1_html(raw, digest, rows):
+def verify_v1_html(raw, digest, rows, inventory_digest=None):
     verify_report_landmarks(raw, "zh-CN")
     # CSS is presentation. Validate the encoded text, metadata, table header,
     # all cells and document boundaries independently of its layout.
     before, rest = raw.split("<style>")
     assert (
-        before
-        == '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        before == '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         "<title>Exchange replacement assessment</title>"
     )
@@ -178,6 +505,8 @@ def verify_v1_html(raw, digest, rows):
     assert "<" not in style and ".warning{" in style and "table{" in style
     warning = PHASE + "。未知不是零；本报告不构成替代就绪声明。"
     intro = f'<h1>Exchange 替代评估 / Exchange replacement assessment</h1><p class="warning">{warning}</p><p>Origin digest: <code>{digest}</code></p>'
+    if inventory_digest:
+        intro += f"<p>Inventory digest: <code>{inventory_digest}</code></p>"
     header = "<table><thead><tr><th>ID</th><th>Outcome</th><th>State</th></tr></thead><tbody>"
 
     def cells(row):
@@ -198,8 +527,6 @@ def verify_v1_html(raw, digest, rows):
 
 
 def reports(got, doc, output, out, include_bundle):
-    directory = output.removeprefix("$HOME/") + "/"
-    digest = doc["originDigest"]
     probe_by_id = {p["capabilityId"]: p for p in doc["probes"]}
     assert len(probe_by_id) == len(doc["probes"]) == len(CAPABILITIES) == 31
     rows = []
@@ -219,12 +546,18 @@ def reports(got, doc, output, out, include_bundle):
                 diagnosticId=probe["diagnosticId"],
             )
         )
+    check_reports(got, doc, output, out, include_bundle, rows, complete=False)
+
+
+def check_reports(got, doc, output, out, include_bundle, rows, *, complete, proof=None):
+    directory = output.removeprefix("$HOME/") + "/"
+    digest = doc["originDigest"]
     report = {
         "schemaVersion": "setjoin.exchange.report/v1",
         "originDigest": digest,
         "registryDigest": V1["sourceDigest"],
         "phase": PHASE,
-        "complete": False,
+        "complete": complete,
         "replacementReady": False,
         "rows": rows,
     }
@@ -244,6 +577,9 @@ def reports(got, doc, output, out, include_bundle):
         if doc["importable"]
         else "unsigned_fixture",
     }
+    if proof:
+        for artifact in (report, manifest, receipt):
+            artifact["inventoryDigest"] = sha(proof)
     files = {
         directory + name + ".json": pretty(ordered(data))
         for name, data in zip(
@@ -255,8 +591,150 @@ def reports(got, doc, output, out, include_bundle):
     remaining = dict(got["files"])
     page = remaining.pop(directory + "report.html")
     assert page["mode"] == 0o600
-    verify_v1_html(page["body"], digest, rows)
+    verify_v1_html(page["body"], digest, rows, sha(proof) if proof else None)
     check(dict(got, files=remaining), out=out, files=files)
+
+
+def check_inventory(binary, observe):
+    """Discovery catalog, COLLECT-004. Empty reads require independent proof."""
+    first, second = "EX-PUBLIC-FOLDERS", "EX-ROOM-LISTS"
+    probes = [
+        {
+            "capabilityId": c["id"],
+            "state": "complete_zero" if c["id"] == first else "complete",
+            "diagnosticId": "COLLECT-OK",
+            "safeFacts": {"count": 0 if c["id"] in (first, second) else 1},
+        }
+        for c in CAPABILITIES
+    ]
+    source = {
+        "schemaVersion": "setjoin.exchange.collector-output/v1",
+        "supportCellId": CELL["id"],
+        "collectedAt": "2026-08-23T00:00:00Z",
+        "probes": probes,
+    }
+    bundle = build_bundle(source)
+    raw = serialized(bundle, True)
+    output = "$HOME/check"
+    prefix = ["exchange", "assess"]
+    artifacts = [
+        "check/report.json",
+        "check/report.html",
+        "check/receipt.json",
+        "check/manifest.json",
+    ]
+
+    def rows(unknown):
+        result = []
+        for c in CAPABILITIES:
+            key = c["id"]
+            state = "complete_zero" if key in (first, second) else "complete"
+            result.append(
+                {
+                    "capabilityId": key,
+                    "category": c["category"],
+                    "outcome": c["outcome"],
+                    "claimMaximum": c["claimMaximum"],
+                    "mappingMaximum": c["mappingMaximum"],
+                    "state": "unassessed" if key in unknown else state,
+                    "diagnosticId": "COLLECT-004" if key in unknown else "COLLECT-OK",
+                }
+            )
+        return result
+
+    got = observe(
+        binary,
+        {
+            "args": [*prefix, "collect", "--input", "$HOME/source", "--output", output],
+            "files": {"source": compact(source)},
+            "capture_files": [*artifacts, "check/bundle.sja"],
+        },
+    )
+    out = f"Importable V1A bundle written to {output} on {RUNTIME}; live Exchange evidence remains unassessed until the collector output is captured in an approved support cell.\n"
+    check_reports(got, bundle, output, out, True, rows({first, second}), complete=False)
+
+    def read(*args, proof=None, capture=()):
+        files = {"bundle.sja": raw}
+        if proof is not None:
+            files["proof"] = proof
+            args = (*args, "--inventory", "$HOME/proof")
+        return observe(
+            binary,
+            {"args": [*prefix, *args], "files": files, "capture_files": capture},
+        )
+
+    path = "$HOME/bundle.sja"
+    info = read("inspect", path, "--json")
+    assert info["exit"] == 0 and not info["requests"] and not info["stderr"]
+    assert json.loads(info["stdout"])["counts"] == {"complete": 29, "unassessed": 2}
+    info = read("diagnose", path, "--output", "$HOME/support", capture=["support"])
+    assert info["exit"] == 0 and not info["requests"] and not info["stderr"]
+    assert json.loads(info["files"]["support"]["body"])["diagnosticCounts"] == {
+        "COLLECT-OK": 29,
+        "COLLECT-004": 2,
+    }
+    args = ("report", path, "--output", output)
+    all_zero = build_bundle(
+        dict(
+            source,
+            probes=[
+                dict(p, state="complete_zero", safeFacts={"count": 0}) for p in probes
+            ],
+        )
+    )
+    check_reports(
+        observe(
+            binary,
+            {
+                "args": [*prefix, *args],
+                "files": {"bundle.sja": serialized(all_zero, True)},
+                "capture_files": artifacts,
+            },
+        ),
+        all_zero,
+        output,
+        f"Reports written to {output}\n",
+        False,
+        rows({c["id"] for c in CAPABILITIES}),
+        complete=False,
+    )
+    inventory = {
+        "schemaVersion": "setjoin.exchange.inventory-check/v1",
+        "originDigest": bundle["originDigest"],
+        "counts": {first: 0, second: 0},
+    }
+    for counts, unknown in [
+        (None, {first, second}),
+        ({first: 0}, {second}),
+        ({first: 1, second: 0}, {first}),
+        ({first: 0, second: 0}, set()),
+        # The same evidence must reproduce every byte in a fresh output directory.
+        ({first: 0, second: 0}, set()),
+    ]:
+        proof = pretty(dict(inventory, counts=counts)) if counts else None
+        check_reports(
+            read(*args, proof=proof, capture=artifacts),
+            bundle,
+            output,
+            f"Reports written to {output}\n",
+            False,
+            rows(unknown),
+            complete=not unknown,
+            proof=proof,
+        )
+
+    stale = pretty(dict(inventory, originDigest=all_zero["originDigest"]))
+    for invalid, reason in [
+        (stale, "inventory does not match bundle"),
+        (raw, "invalid independent inventory"),
+        (" " * 16385, "cannot read independent inventory"),
+    ]:
+        failed(
+            read(*args, proof=invalid, capture=artifacts),
+            f"COLLECT-004: {reason}",
+            code=5,
+            files=dict.fromkeys(artifacts),
+        )
 
 
 def assess(case, got):

@@ -105,6 +105,39 @@ fn zip_error(error: ZipError) -> String {
     error.to_string()
 }
 
+// A ZIP64 directory can accompany ordinary (non-sentinel) EOCD counts.
+// Only follow a locator whose record ends exactly at the locator itself.
+fn zip64_entry_count(before_eocd: &[u8], search_budget: &mut usize) -> Option<usize> {
+    let (data, locator) = before_eocd.split_last_chunk::<20>()?;
+    if !locator.starts_with(b"PK\x06\x07") {
+        return None;
+    }
+    let offset = u64::from_le_bytes(locator[8..16].try_into().ok()?);
+    // The locator offset is relative to the archive after any SFX prefix.
+    // Extensible data can put the record more than 56 bytes before the locator.
+    let tail = data.get(usize::try_from(offset).ok()?..)?;
+    let candidates = tail.windows(56);
+    // Locator lookalikes in a comment must not cause repeated full-file scans.
+    if candidates.len() > *search_budget {
+        return Some(usize::MAX);
+    }
+    *search_budget -= candidates.len();
+    let mut count = None;
+    for (archive_offset, record) in candidates.enumerate() {
+        if !record.starts_with(b"PK\x06\x06") {
+            continue;
+        }
+        let size = u64::from_le_bytes(record[4..12].try_into().ok()?);
+        if size != (tail.len() - archive_offset - 12) as u64 {
+            continue;
+        }
+        let on_disk = u64::from_le_bytes(record[24..32].try_into().ok()?);
+        let total = u64::from_le_bytes(record[32..40].try_into().ok()?);
+        count = count.max(Some(on_disk.max(total)));
+    }
+    count.map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+}
+
 /// Pre-read the EOCD entry count so a huge central directory is rejected
 /// before the ZIP reader allocates its entry table. A ZIP64 marker (`0xFFFF`)
 /// is treated as over the limit because any package that needs ZIP64 entry
@@ -112,14 +145,27 @@ fn zip_error(error: ZipError) -> String {
 pub(crate) fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
     let start = bytes.len().saturating_sub(65_557);
     let mut pos = bytes.len();
+    let mut declared = None;
+    let mut fallback = None;
+    let mut search_budget = bytes.len();
     while pos > start {
         pos -= 1;
         if pos + 22 <= bytes.len() && bytes[pos..pos + 4] == *b"PK\x05\x06" {
-            let count = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]) as usize;
-            return Some(if count == 0xFFFF { usize::MAX } else { count });
+            let on_disk = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+            let total = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
+            let count = usize::from(on_disk.max(total));
+            let count = if count == 0xFFFF { usize::MAX } else { count };
+            let zip64 = zip64_entry_count(&bytes[..pos], &mut search_budget);
+            let count = count.max(zip64.unwrap_or(0));
+            let comment = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if bytes.len() - pos - 22 == comment {
+                // A second plausible record in the comment must never lower the bound.
+                declared = declared.max(Some(count));
+            }
+            fallback.get_or_insert(count);
         }
     }
-    None
+    declared.or(fallback)
 }
 
 pub(crate) fn validate_entry_name(name: &str) -> Result<(), OpenError> {
@@ -128,6 +174,7 @@ pub(crate) fn validate_entry_name(name: &str) -> Result<(), OpenError> {
         || name.contains('\0')
         || name.contains('\\')
         || name.starts_with('/')
+        || matches!(name.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..])
         || name
             .split('/')
             .any(|component| component == ".." || component == ".")
@@ -425,7 +472,12 @@ pub(crate) fn checked_archive<'a>(
         if !names.insert(name.clone()) {
             return Err(OpenError::DuplicateEntry(name));
         }
-        declared_total = declared_total.saturating_add(file.size());
+        declared_total = declared_total.checked_add(file.size()).ok_or(
+            OpenError::TotalUncompressedTooLarge {
+                bytes: u64::MAX,
+                limit: limits.max_total_uncompressed_bytes as u64,
+            },
+        )?;
         if declared_total > limits.max_total_uncompressed_bytes as u64 {
             return Err(OpenError::TotalUncompressedTooLarge {
                 bytes: declared_total,
@@ -456,10 +508,20 @@ pub(crate) fn inspect(
         _ => None,
     };
     let (mut archive, names) = checked_archive(bytes, limits)?;
+    if archive
+        .has_overlapping_entries()
+        .map_err(|error| OpenError::InvalidZip(error.to_string()))?
+    {
+        return Err(OpenError::InvalidZip("overlapping entries".into()));
+    }
     let mut reasons = Vec::new();
     let mut stories = Vec::new();
+    let mut part_names = BTreeSet::new();
     for name in archive.file_names() {
         let name = name.map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
+        if !part_names.insert(name.to_ascii_lowercase()) {
+            return Err(OpenError::DuplicateEntry(name.into_owned()));
+        }
         if toc && header_footer_part(&name) {
             stories.push(name.into_owned());
             continue;
@@ -547,7 +609,9 @@ pub(crate) fn inspect(
             document_xml = None;
         }
     }
-    let styles_xml = if toc && reasons.is_empty() {
+    // Body, Flow and TOC all need the style sheet to distinguish hidden
+    // runs. Charge it to the same actual-byte budget as the document.
+    let styles_xml = if reasons.is_empty() {
         budget.read_part(
             &mut archive,
             "word/styles.xml",
@@ -563,6 +627,13 @@ pub(crate) fn inspect(
     })
 }
 
+// roxmltree's bare attribute lookup matches the local name in any namespace.
+// OPC binding attributes must be unqualified, even on prefixed elements.
+pub(crate) fn qualified_binding(node: Node<'_, '_>, names: &[&str]) -> bool {
+    node.attributes()
+        .any(|attr| attr.namespace().is_some() && names.contains(&attr.name()))
+}
+
 pub(crate) fn inspect_content_types(
     document: &XmlDocument<'_>,
     reasons: &mut Vec<ReadOnlyReason>,
@@ -574,10 +645,18 @@ pub(crate) fn inspect_content_types(
             detail: "root element is not a content-types Types element".to_string(),
         });
     }
-    let mut main_type: Option<String> = None;
+    let mut defaults = BTreeSet::new();
+    let mut overrides = BTreeSet::new();
+    let mut main_type = None;
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
             continue;
+        }
+        if qualified_binding(child, &["PartName", "ContentType", "Extension"]) {
+            return Err(OpenError::InvalidXml {
+                part: CONTENT_TYPES_PART.into(),
+                detail: "content type attributes must be unqualified".into(),
+            });
         }
         let (part_name, content_type) = match child.tag_name().name() {
             "Override" => (
@@ -602,8 +681,40 @@ pub(crate) fn inspect_content_types(
                 )),
             );
         }
-        if child.tag_name().name() == "Override" && part_name == "/word/document.xml" {
-            main_type = Some(content_type.to_string());
+        if child.tag_name().name() == "Override" {
+            let part = part_name
+                .strip_prefix('/')
+                .filter(|name| {
+                    validate_entry_name(name).is_ok()
+                        && !name.ends_with('/')
+                        && !name.contains("//")
+                        && !content_type.trim().is_empty()
+                })
+                .ok_or_else(|| OpenError::InvalidXml {
+                    part: CONTENT_TYPES_PART.into(),
+                    detail: "Override requires an absolute PartName and a ContentType".into(),
+                })?;
+            // OPC part names compare without regard to ASCII case. Check all
+            // declarations before using the main type, regardless of order.
+            if !overrides.insert(part.to_ascii_lowercase()) {
+                return Err(OpenError::InvalidXml {
+                    part: CONTENT_TYPES_PART.into(),
+                    detail: format!("duplicate Override for {part_name}"),
+                });
+            }
+            if part == DOCUMENT_PART {
+                main_type = Some(content_type);
+            }
+        } else if part_name.trim().is_empty() || content_type.trim().is_empty() {
+            return Err(OpenError::InvalidXml {
+                part: CONTENT_TYPES_PART.into(),
+                detail: "Default requires an Extension and a ContentType".into(),
+            });
+        } else if !defaults.insert(part_name.to_ascii_lowercase()) {
+            return Err(OpenError::InvalidXml {
+                part: CONTENT_TYPES_PART.into(),
+                detail: format!("duplicate Default for {part_name}"),
+            });
         }
     }
     let Some(main_type) = main_type else {
@@ -625,7 +736,10 @@ pub(crate) fn inspect_content_types(
         return Ok(());
     }
     if lower.contains("wordprocessingml") && lower.ends_with(".main+xml") {
-        push_reason(reasons, ReadOnlyReason::UnsupportedContentType(main_type));
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedContentType(main_type.into()),
+        );
         return Ok(());
     }
     Err(OpenError::NotWordDocument(format!(
@@ -642,6 +756,8 @@ fn inspect_relationships(
     mut images: Option<&mut BTreeSet<String>>,
 ) -> Result<(), OpenError> {
     let document = parse_xml(rels_part, text)?;
+    let package = rels_part == PACKAGE_RELS_PART;
+    let mut main_count = 0;
     let mut ids = BTreeSet::new();
     let root = document.root_element();
     if root.tag_name().namespace() != Some(PACKAGE_RELS_NS)
@@ -661,6 +777,15 @@ fn inspect_relationships(
                 ReadOnlyReason::UnsupportedStructure(format!(
                     "{rels_part}: unexpected relationship element {}",
                     child.tag_name().name()
+                )),
+            );
+            continue;
+        }
+        if qualified_binding(child, &["Id", "Type", "Target", "TargetMode"]) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: relationship attributes must be unqualified"
                 )),
             );
             continue;
@@ -697,10 +822,22 @@ fn inspect_relationships(
             continue;
         }
         let id = child.attribute("Id").unwrap_or_default();
-        if images.is_some() && (id.is_empty() || id.len() > 256 || !ids.insert(id)) {
-            return Err(OpenError::InvalidDocument(
-                "invalid or duplicate relationship Id".into(),
-            ));
+        if id.is_empty()
+            || id.contains(char::is_whitespace)
+            || ((package || images.is_some()) && id.len() > 256)
+            || !ids.insert(id)
+        {
+            if !package && images.is_some() {
+                return Err(OpenError::InvalidDocument(
+                    "invalid or duplicate relationship Id".into(),
+                ));
+            }
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: invalid or duplicate relationship Id"
+                )),
+            );
         }
         let image = images.is_some()
             && rel_type
@@ -731,7 +868,32 @@ fn inspect_relationships(
             );
             continue;
         };
-        if rels_part == PACKAGE_RELS_PART && header_footer_part(&resolved) {
+        let expected = match rel_type.rsplit('/').next() {
+            Some("styles") => Some("word/styles.xml"),
+            Some("settings") => Some(SETTINGS_PART),
+            Some("numbering") => Some("word/numbering.xml"),
+            _ => None,
+        };
+        if expected.is_some_and(|part| resolved != part) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: unexpected target for {rel_type}: {resolved}"
+                )),
+            );
+        }
+        if package && rel_type == OFFICE_DOCUMENT_REL {
+            main_count += 1;
+            if resolved != DOCUMENT_PART {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{rels_part}: officeDocument must target {DOCUMENT_PART}, found {resolved}"
+                    )),
+                );
+            }
+        }
+        if package && header_footer_part(&resolved) {
             push_reason(
                 reasons,
                 ReadOnlyReason::UnsupportedRelationship(format!(
@@ -758,6 +920,14 @@ fn inspect_relationships(
                 )),
             );
         }
+    }
+    if package && main_count != 1 {
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedStructure(format!(
+                "{rels_part}: expected exactly one internal officeDocument relationship"
+            )),
+        );
     }
     Ok(())
 }
@@ -790,7 +960,10 @@ pub(crate) fn relationship_source(part: &str) -> Option<(&str, &str)> {
 pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
     let (base, _) = relationship_source(rels_part)?;
     let target = target.trim();
-    if target.is_empty() || target.contains('\\') || target.contains(':') || target.contains('#') {
+    if target.contains("//")
+        || target.contains(['\\', ':', '#'])
+        || matches!(target.rsplit('/').next(), Some("" | "." | ".."))
+    {
         return None;
     }
     let relative = if let Some(stripped) = target.strip_prefix('/') {
@@ -803,7 +976,7 @@ pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Opti
     let mut components: Vec<&str> = Vec::new();
     for component in relative.split('/') {
         match component {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 components.pop()?;
             }
@@ -827,7 +1000,9 @@ pub(crate) fn inspect_settings(
             detail: "root element is not a WordprocessingML settings element".to_string(),
         });
     }
-    for child in root.children().filter(Node::is_element) {
+    // We cannot predict which compatibility branch a reader will select.
+    // Honor restrictions in both mc:Choice and mc:Fallback.
+    for child in root.descendants().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(WML_NS) {
             continue;
         }
@@ -1049,6 +1224,114 @@ mod tests {
             assert!(matches!(
                 Engine::default().refresh(&toc_package(FOOTER_LINK, &field)),
                 Err(Error::ReadOnly(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn zip_entry_limit_checks_both_directory_counts() {
+        let mut bytes = archive(&[("a", b"x")]);
+        let end = bytes.len() - 22;
+        let limits = Limits {
+            max_entries: 1,
+            ..Limits::default()
+        };
+        for (on_disk, total) in [(2u16, 1u16), (1, 2)] {
+            bytes[end + 8..end + 10].copy_from_slice(&on_disk.to_le_bytes());
+            bytes[end + 10..end + 12].copy_from_slice(&total.to_le_bytes());
+            assert!(matches!(
+                open_archive(&bytes, &limits),
+                Err(OpenError::TooManyEntries {
+                    declared: 2,
+                    limit: 1
+                })
+            ));
+        }
+    }
+
+    fn zip64_archive(extension: &[u8]) -> (Vec<u8>, usize) {
+        let mut bytes = archive(&[("a", b"x"), ("b", b"y")]);
+        let mut classic = bytes.split_off(bytes.len() - 22);
+        let offset = bytes.len() as u64;
+        bytes.extend_from_slice(b"PK\x06\x06");
+        bytes.extend_from_slice(&(44 + extension.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&[45, 0, 45, 0]);
+        bytes.extend_from_slice(&[0; 8]);
+        let counts = bytes.len();
+        bytes.extend_from_slice(&[0; 16]);
+        for field in [&classic[12..16], &classic[16..20]] {
+            bytes.extend_from_slice(field);
+            bytes.extend_from_slice(&[0; 4]);
+        }
+        bytes.extend_from_slice(extension);
+        bytes.extend_from_slice(b"PK\x06\x07");
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        classic[8..12].copy_from_slice(&[1, 0, 1, 0]);
+        bytes.extend_from_slice(&classic);
+        (bytes, counts)
+    }
+
+    #[test]
+    fn zip64_counts_cannot_be_masked_by_smaller_classic_counts() {
+        let (mut bytes, counts) = zip64_archive(&[]);
+        let limits = Limits {
+            max_entries: 1,
+            ..Limits::default()
+        };
+        for (on_disk, total, expected) in [(2u64, 2u64, 2), (2, 1, 2), (1, 65_537, 65_537)] {
+            bytes[counts..counts + 8].copy_from_slice(&on_disk.to_le_bytes());
+            bytes[counts + 8..counts + 16].copy_from_slice(&total.to_le_bytes());
+            assert_eq!(declared_entry_count(&bytes), Some(expected));
+            assert!(matches!(
+                open_archive(&bytes, &limits),
+                Err(OpenError::TooManyEntries { declared, .. }) if declared == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn zip64_counts_respect_archive_relative_offsets_after_sfx_prefix() {
+        for extension in [b"".as_slice(), b"\x01\x00\x00\x00\x00\x00"] {
+            let (bytes, counts) = zip64_archive(extension);
+            let prefix = b"MZ-SFX";
+            let mut prefixed = [prefix.as_slice(), bytes.as_slice()].concat();
+            let counts = prefix.len() + counts;
+            prefixed[counts..counts + 8].copy_from_slice(&2u64.to_le_bytes());
+            prefixed[counts + 8..counts + 16].copy_from_slice(&2u64.to_le_bytes());
+            assert_eq!(declared_entry_count(&prefixed), Some(2));
+
+            prefixed[counts + 8..counts + 16].copy_from_slice(&65_537u64.to_le_bytes());
+            assert_eq!(declared_entry_count(&prefixed), Some(65_537));
+            assert!(matches!(
+                open_archive(&prefixed, &Limits::default()),
+                Err(OpenError::TooManyEntries {
+                    declared: 65_537,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn zip_comments_cannot_lower_the_declared_entry_count() {
+        let mut bytes = archive(&[("a", b"x"), ("b", b"y")]);
+        let end = bytes.len();
+        let mut comment = [0u8; 23];
+        comment[..4].copy_from_slice(b"PK\x05\x06");
+        let limits = Limits {
+            max_entries: 1,
+            ..Limits::default()
+        };
+        for length in [22u16, 23] {
+            bytes.truncate(end);
+            bytes[end - 2..].copy_from_slice(&length.to_le_bytes());
+            bytes.extend_from_slice(&comment[..usize::from(length)]);
+            assert_eq!(declared_entry_count(&bytes), Some(2));
+            assert!(matches!(
+                open_archive(&bytes, &limits),
+                Err(OpenError::TooManyEntries { declared: 2, .. })
             ));
         }
     }

@@ -66,9 +66,6 @@ fn expect_reason<T>(result: napi::Result<T>, fragment: &str, what: &str) {
     }
 }
 
-/// One ordered pass over the boundary contract the shared wrappers owe the
-/// shells: locked fail-closed matrix → unlock semantics → per-plane
-/// round-trips → drive AsyncTask denial delegation. See the phase fns.
 #[test]
 fn napi_boundary_delegation_contract() {
     let _lane = lane_guard();
@@ -78,11 +75,11 @@ fn napi_boundary_delegation_contract() {
     unlock_is_fail_closed_replacing(&format!("{}/guard.db", dir.path()));
     secure_store_round_trip();
     vault_surfaces_on_fresh_vault();
-    mam_projection_and_wipe_latch();
     db_plane_allows_and_refuses(&format!("{}/cache.db", dir.path()));
     batch_and_migration_plane(&dir);
     attachment_cache_plane(&format!("{}/blob.db", dir.path()));
     drive_tasks_delegate_to_the_floor(&dir);
+    mam_projection_and_wipe_latch();
 }
 
 /// Before any unlock, every session-guarded export must throw "vault locked";
@@ -158,29 +155,29 @@ fn locked_session_fails_closed() {
         "locked transaction batch",
     );
     expect_reason(
-        db_migrate_store("app".into(), 2),
+        db_migrate_store("app".into(), 2.0),
         "vault locked",
         "locked migrate store",
     );
 
     // Wrapper-level argument validation precedes the session check.
     expect_reason(
-        attachment_cache_offset("a".repeat(64), 0),
+        attachment_cache_offset("a".repeat(64), 0.0),
         "attachment size must be positive",
         "locked attachment size=0",
     );
     expect_reason(
-        attachment_cache_append("a".repeat(64), 5, -1, vec![1u8].into()),
+        attachment_cache_append("a".repeat(64), 5.0, -1.0, vec![1u8].into()),
         "invalid attachment size or offset",
         "locked negative offset",
     );
     expect_reason(
-        attachment_cache_offset("a".repeat(64), 8),
+        attachment_cache_offset("a".repeat(64), 8.0),
         "vault locked",
         "locked attachment offset",
     );
     expect_reason(
-        attachment_cache_append("a".repeat(64), 5, 0, vec![1u8].into()),
+        attachment_cache_append("a".repeat(64), 5.0, 0.0, vec![1u8].into()),
         "vault locked",
         "locked attachment append",
     );
@@ -193,11 +190,39 @@ fn locked_session_fails_closed() {
 fn unlock_is_fail_closed_replacing(vault_path: &str) {
     let store = guard_core::securestore::fake::FakeSecureStore::new();
     let wrong_store = guard_core::securestore::fake::FakeSecureStore::new();
+    let mut push = DrivePushChunkTask {
+        session: drive_session(),
+        app_key: "drive".into(),
+        url: String::new(),
+        bearer: Zeroizing::new("b".into()),
+        sha256: "a".repeat(64),
+    };
+    expect_reason(push.compute(), "vault locked", "locked push");
+    assert!(push.bearer.is_empty());
+    let mut pending = DriveServeStartTask {
+        session: drive_session(),
+        app_key: "drive".into(),
+    };
     assert!(
         vault_open_with_store(vault_path.to_string(), &store).unwrap(),
         "first open on a fresh path must provision + unlock"
     );
     assert!(vault_is_unlocked().unwrap());
+    expect_reason(
+        pending.compute(),
+        "stale drive session",
+        "queued while locked",
+    );
+    let completed = drive_session();
+    assert_eq!(with_drive_session(&completed, |_| Ok(7)).unwrap(), 7);
+    let mut fetch = DriveFetchChunkTask {
+        session: drive_session(),
+        app_key: "drive".into(),
+        url: String::new(),
+        bearer: Zeroizing::new("b".into()),
+        sha256: "a".repeat(64),
+        size: 1.0,
+    };
 
     assert!(
         vault_open_with_store(vault_path.to_string(), &wrong_store).is_err(),
@@ -210,6 +235,17 @@ fn unlock_is_fail_closed_replacing(vault_path: &str) {
 
     assert!(vault_open_with_store(vault_path.to_string(), &store).unwrap());
     assert!(vault_is_unlocked().unwrap());
+    expect_reason(
+        with_drive_session(&completed, |_| Ok(7)),
+        "stale drive session",
+        "result delivered after reopen",
+    );
+    expect_reason(
+        fetch.compute(),
+        "stale drive session",
+        "queued before reopen",
+    );
+    assert!(fetch.bearer.is_empty());
 }
 
 /// Vault-backed key/value plane: set → get → remove → absent.
@@ -237,9 +273,6 @@ fn vault_surfaces_on_fresh_vault() {
     assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
 }
 
-/// MAM value cache through the wrappers: DTO-shaped JSON round-trips,
-/// malformed policy is refused at the boundary, and the durable wipe latch
-/// cycles mark → is → clear.
 fn mam_projection_and_wipe_latch() {
     mam_store_device_id("device-lane-1".into()).unwrap();
     mam_store_policy(
@@ -253,17 +286,36 @@ fn mam_projection_and_wipe_latch() {
         "round-tripped policy: {policy}"
     );
 
-    expect_reason(
-        mam_store_policy("not-json".into()),
-        "bad policy JSON",
-        "malformed policy",
-    );
+    for invalid in [
+        "not-json".to_string(),
+        r#"[43,"block_external","block","required",true,"silent",7]"#.to_string(),
+        policy.replace("42", r#""wrong type""#),
+        policy.replace("42", "9007199254740993"),
+        policy.replace("42", "-9007199254740993"),
+    ] {
+        assert_eq!(
+            mam_store_policy(invalid).unwrap_err().reason,
+            "mam_store_policy: bad policy JSON"
+        );
+        assert_eq!(mam_get_policy().unwrap().as_deref(), Some(policy.as_str()));
+    }
 
+    assert!(db_is_open("mail".into()).unwrap());
+    secure_store_set("wipe-probe".into(), "live".into()).unwrap();
+    assert_eq!(
+        secure_store_get("wipe-probe".into()).unwrap().as_deref(),
+        Some("live")
+    );
+    mam_clear_wiped().unwrap();
     assert!(!mam_is_wiped().unwrap());
     mam_mark_wiped().unwrap();
     assert!(mam_is_wiped().unwrap());
-    mam_clear_wiped().unwrap();
-    assert!(!mam_is_wiped().unwrap());
+    assert!(!vault_is_unlocked().unwrap());
+    assert!(mam_get_policy().unwrap().is_none());
+    assert!(secure_store_get("wipe-probe".into()).unwrap().is_none());
+    expect_reason(db_is_open("mail".into()), "vault locked", "wiped store");
+    expect_reason(mam_clear_wiped(), "vault locked", "wiped device");
+    assert!(mam_is_wiped().unwrap());
 }
 
 /// The SQL plane's native floor as the wrappers surface it: single allowlisted
@@ -377,14 +429,22 @@ fn batch_and_migration_plane(dir: &LaneDir) {
     )
     .unwrap();
 
+    // A fractional target must never be coerced into the bundled v3.
+    for target in [3.5, f64::NAN, f64::INFINITY, 9_007_199_254_740_992.0] {
+        expect_reason(
+            db_migrate_store(app.clone(), target),
+            "migration refused: invalid target version",
+            "invalid JS migration target",
+        );
+    }
     // Migration through the bundled manifest: fresh → v3, JSON-version result.
     assert_eq!(
-        db_migrate_store(app.clone(), 3).unwrap(),
+        db_migrate_store(app.clone(), 3.0).unwrap(),
         r#"{"version":3}"#
     );
     // A current store re-migrating is a clean no-op at the same version.
     assert_eq!(
-        db_migrate_store(app.clone(), 3).unwrap(),
+        db_migrate_store(app.clone(), 3.0).unwrap(),
         r#"{"version":3}"#
     );
 
@@ -497,11 +557,11 @@ fn batch_and_migration_plane(dir: &LaneDir) {
     )
     .unwrap();
     expect_reason(
-        db_migrate_store(drive, 2),
+        db_migrate_store(drive.clone(), 2.0),
         "foreign-app",
         "migrate foreign app",
     );
-    for target in [0, 4, 1, 2] {
+    for target in [0.0, 4.0, 1.0, 2.0] {
         let what = format!("migrate target {target}");
         expect_reason(
             db_migrate_store(app.clone(), target),
@@ -511,30 +571,54 @@ fn batch_and_migration_plane(dir: &LaneDir) {
     }
 
     db_wipe(app).unwrap();
-    db_wipe("lane-drive".into()).unwrap();
+    db_wipe(drive.clone()).unwrap();
+    assert!(!db_is_open(drive).unwrap());
 }
 
 /// Host-only, bounded attachment caching through the same N-API exports.
 fn attachment_cache_plane(db_path: &str) {
     db_open(db_path.to_string(), "mail".into(), "standard".into()).unwrap();
     let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".to_string();
-    assert_eq!(attachment_cache_offset(sha.clone(), 5).unwrap(), Some(0.0));
+    for value in [0.5, -0.5, f64::NAN, f64::INFINITY, 9_007_199_254_740_992.0] {
+        expect_reason(
+            attachment_cache_offset(sha.clone(), value),
+            "attachment size must be positive",
+            "invalid JS attachment size",
+        );
+        expect_reason(
+            attachment_cache_append(sha.clone(), value, 0.0, vec![1u8].into()),
+            "invalid attachment size or offset",
+            "invalid JS append size",
+        );
+        expect_reason(
+            attachment_cache_append(sha.clone(), 5.0, value, vec![1u8].into()),
+            "invalid attachment size or offset",
+            "invalid JS append offset",
+        );
+    }
     assert_eq!(
-        attachment_cache_append(sha.clone(), 5, 0, b"he".to_vec().into()).unwrap(),
+        attachment_cache_offset(sha.clone(), 5.0).unwrap(),
+        Some(0.0)
+    );
+    assert_eq!(
+        attachment_cache_append(sha.clone(), 5.0, 0.0, b"he".to_vec().into()).unwrap(),
         2.0
     );
     expect_reason(
-        attachment_cache_append(sha.clone(), 5, 0, b"XX".to_vec().into()),
+        attachment_cache_append(sha.clone(), 5.0, 0.0, b"XX".to_vec().into()),
         "overlapping",
         "overlap denied",
     );
-    assert_eq!(attachment_cache_offset(sha.clone(), 5).unwrap(), Some(2.0));
     assert_eq!(
-        attachment_cache_append(sha.clone(), 5, 2, b"llo".to_vec().into()).unwrap(),
+        attachment_cache_offset(sha.clone(), 5.0).unwrap(),
+        Some(2.0)
+    );
+    assert_eq!(
+        attachment_cache_append(sha.clone(), 5.0, 2.0, b"llo".to_vec().into()).unwrap(),
         5.0
     );
-    assert_eq!(attachment_cache_offset(sha.clone(), 5).unwrap(), None);
-    assert!(attachment_cache_offset(sha, 6).is_err());
+    assert_eq!(attachment_cache_offset(sha.clone(), 5.0).unwrap(), None);
+    assert!(attachment_cache_offset(sha, 6.0).is_err());
     assert!(db_query(
         "mail".into(),
         "SELECT bytes FROM oc_attachment_chunks".into(),
@@ -543,11 +627,11 @@ fn attachment_cache_plane(db_path: &str) {
     .is_err());
     let wrong = "b".repeat(64);
     expect_reason(
-        attachment_cache_append(wrong.clone(), 4, 0, b"abcd".to_vec().into()),
+        attachment_cache_append(wrong.clone(), 4.0, 0.0, b"abcd".to_vec().into()),
         "hash/size verification failed",
         "bad payload never published",
     );
-    assert_eq!(attachment_cache_offset(wrong, 4).unwrap(), Some(0.0));
+    assert_eq!(attachment_cache_offset(wrong, 4.0).unwrap(), Some(0.0));
 }
 
 /// The drive AsyncTask bodies (`compute()` — the exact code the libuv
@@ -571,6 +655,7 @@ fn drive_tasks_delegate_to_the_floor(dir: &LaneDir) {
     std::fs::write(&src, b"importable").unwrap();
     expect_reason(
         DriveImportFileTask {
+            session: drive_session(),
             app_key: app.clone(),
             src_path: src.to_string_lossy().to_string(),
         }
@@ -578,23 +663,32 @@ fn drive_tasks_delegate_to_the_floor(dir: &LaneDir) {
         "no trusted import roots",
         "task import, empty policy",
     );
-    expect_reason(
-        DriveFetchChunkTask {
-            app_key: app.clone(),
-            url: "https://drive.example.org/v1/chunks/aa".into(),
-            bearer: "b".into(),
-            sha256: "aa".into(),
-            size: 1,
-        }
-        .compute(),
-        "no approved chunk origins",
-        "task fetch, empty policy",
-    );
+    let fetch = |size| DriveFetchChunkTask {
+        session: drive_session(),
+        app_key: app.clone(),
+        url: "https://drive.example.org/v1/chunks/aa".into(),
+        bearer: Zeroizing::new("b".into()),
+        sha256: "aa".into(),
+        size,
+    };
+    for size in [-1.0, 1.5, f64::NAN, f64::INFINITY, 4_194_305.0] {
+        let mut task = fetch(size);
+        expect_reason(task.compute(), "invalid drive chunk size", "invalid fetch");
+        assert!(task.bearer.is_empty());
+    }
+    for size in [1.0, 4_194_304.0] {
+        expect_reason(
+            fetch(size).compute(),
+            "no approved chunk origins",
+            "task fetch, empty policy",
+        );
+    }
     expect_reason(
         DrivePushChunkTask {
+            session: drive_session(),
             app_key: app.clone(),
             url: "https://drive.example.org/v1/chunks/aa".into(),
-            bearer: "b".into(),
+            bearer: Zeroizing::new("b".into()),
             sha256: "aa".into(),
         }
         .compute(),
@@ -612,6 +706,7 @@ fn drive_tasks_delegate_to_the_floor(dir: &LaneDir) {
     );
     expect_reason(
         DriveImportFileTask {
+            session: drive_session(),
             app_key: app.clone(),
             src_path: src.to_string_lossy().to_string(),
         }
@@ -624,11 +719,12 @@ fn drive_tasks_delegate_to_the_floor(dir: &LaneDir) {
     // connect — the error is network-shaped, not a URL rejection.
     drive_set_confinement(vec![], vec!["http://127.0.0.1:9".into()]);
     let net_err = DriveFetchChunkTask {
+        session: drive_session(),
         app_key: app.clone(),
         url: "http://127.0.0.1:9/v1/chunks/aa".into(),
-        bearer: "b".into(),
+        bearer: Zeroizing::new("b".into()),
         sha256: "aa".into(),
-        size: 1,
+        size: 1.0,
     }
     .compute()
     .expect_err("nothing listens on the discard port");
@@ -641,6 +737,7 @@ fn drive_tasks_delegate_to_the_floor(dir: &LaneDir) {
     // Loopback serve bookkeeping through the task + sync export; stop is
     // idempotent.
     let serve = DriveServeStartTask {
+        session: drive_session(),
         app_key: app.clone(),
     }
     .compute()

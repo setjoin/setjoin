@@ -94,6 +94,91 @@ describe('ConfirmDestructive', () => {
 		expect(onConfirm).toHaveBeenCalledTimes(1);
 	});
 
+	it('requires fresh input when the required word changes while open', async () => {
+		const initial = props();
+		const { rerender } = render(ConfirmDestructive, initial);
+		const input = screen.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: 'general' } });
+		await rerender({ ...initial, confirmWord: 'general' });
+		expect(input).toHaveValue('');
+		expect(screen.getByRole('button', { name: 'Destroy' })).toBeDisabled();
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(initial.onConfirm).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ title: 'Destroy a different resource' },
+		{ message: 'This destroys 50 things across 8 places.' },
+		{ confirmLabel: 'Destroy permanently' },
+	])('requires fresh confirmation when the same word applies to changed details %j', async (change) => {
+		const initial = props();
+		const { rerender } = render(ConfirmDestructive, initial);
+		const input = screen.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: initial.confirmWord } });
+		const updated = { ...initial, ...change };
+		await rerender(updated);
+		expect(input).toHaveValue('');
+		const confirm = screen.getByRole('button', { name: updated.confirmLabel });
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(initial.onConfirm).not.toHaveBeenCalled();
+		await fireEvent.input(input, { target: { value: initial.confirmWord } });
+		await fireEvent.click(confirm);
+		expect(initial.onConfirm).toHaveBeenCalledTimes(1);
+	});
+
+	it('ignores composition, repeated and already handled Enter events', async () => {
+		const initial = props();
+		render(ConfirmDestructive, initial);
+		const input = screen.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: 'DESTROY' } });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+		await fireEvent.keyDown(input, { key: 'Enter', repeat: true });
+		const handled = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		handled.preventDefault();
+		await fireEvent(input, handled);
+		expect(initial.onConfirm).not.toHaveBeenCalled();
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(initial.onConfirm).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps the scroll body in the focus cycle while all controls are disabled', async () => {
+		const initial = props();
+		const { rerender } = render(ConfirmDestructive, initial);
+		await rerender({ ...initial, busy: true });
+		const body = screen.getByRole('region', { name: initial.title });
+		expect(body).toHaveAttribute('tabindex', '0');
+		expect(body).toContainElement(screen.getByText(initial.message));
+		body.focus();
+		expect(body).toHaveFocus();
+		expect(await fireEvent.keyDown(body, { key: 'Tab' })).toBe(false);
+		expect(body).toHaveFocus();
+		await rerender({ ...initial, busy: false });
+		expect(body).not.toHaveAttribute('tabindex');
+		expect(screen.getByRole('textbox')).toBeEnabled();
+	});
+
+	it('blocks dialog dismissal and announces a disabled confirmation while busy', async () => {
+		const initial = props();
+		const { rerender } = render(ConfirmDestructive, initial);
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'DESTROY' } });
+		await rerender({ ...initial, busy: true });
+		const confirm = screen.getByRole('button', { name: /Destroy/ });
+		expect(confirm).toBeDisabled();
+		expect(confirm).toHaveAttribute('aria-disabled', 'true');
+		expect(screen.queryByRole('button', { name: 'Close' })).toBeNull();
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		await fireEvent.mouseDown(dialog.parentElement!);
+		expect(initial.onCancel).not.toHaveBeenCalled();
+		await rerender({ ...initial, busy: false });
+		expect(confirm).toHaveAttribute('aria-disabled', 'false');
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		expect(initial.onCancel).toHaveBeenCalledTimes(1);
+	});
+
 	it('renders error text at --text-sm floor with --danger-fg', () => {
 		render(ConfirmDestructive, props({ error: 'Confirmation failed' }));
 		expect(screen.getByRole('alert')).toHaveTextContent('Confirmation failed');

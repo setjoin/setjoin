@@ -24,6 +24,24 @@ describe('Slider', () => {
 		expect(input.getAttribute('aria-label')).toBe('Window');
 	});
 
+	it('matches the native value and active label as stops shrink and disables an empty slider', async () => {
+		const oninput = vi.fn();
+		const { getByRole, container, rerender } = render(Slider, {
+			props: { label: 'Window', value: 2, stops: ['1w', '1mo', '3mo'], oninput }
+		});
+		const input = getByRole('slider') as HTMLInputElement;
+		await rerender({ stops: ['1w', '1mo'] });
+		expect(input.value).toBe('1');
+		expect(input.getAttribute('aria-valuetext')).toBe('1mo');
+		expect(container.querySelector('.sj-slider-stop-active')?.textContent).toBe('1mo');
+		await rerender({ stops: [] });
+		expect(input.max).toBe('0');
+		expect(input.disabled).toBe(true);
+		expect(input.getAttribute('aria-valuetext')).toBeNull();
+		await fireEvent.input(input);
+		expect(oninput).not.toHaveBeenCalled();
+	});
+
 	it('fires oninput with the new index', async () => {
 		const oninput = vi.fn();
 		const { getByRole } = render(Slider, {

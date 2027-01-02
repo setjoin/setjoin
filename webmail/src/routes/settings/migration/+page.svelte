@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteURL } from 'svelte/reactivity';
 	import { Badge, Button, ListSkeleton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { getGlobalSourceConfig } from '$lib/admin/client';
@@ -40,7 +41,14 @@
 	const tracker = createReceiptTracker({ onDenied: closeAccess, onClearInputs: clearInputs });
 	const port = $derived(validPort(imapPort === 'other' ? customPort : imapPort));
 	const validImap = $derived(Boolean(imapHost.trim() && imapUser.trim() && imapPass && port && validMode(imapMode)));
-	const validEws = $derived(Boolean(ewsUrl.trim() && ewsUser.trim() && ewsPass));
+	const validEws = $derived.by(() => {
+		if (!ewsUser.trim() || !ewsPass || !/^https?:\/\//i.test(ewsUrl)) return false;
+		try {
+			return !!new SvelteURL(ewsUrl).hostname;
+		} catch {
+			return false;
+		}
+	});
 	const tested = $derived(validImap && testedRevision === revision);
 	const canContinue = $derived(sourceType === 'imap' ? tested : sourceType === 'ews' && validEws);
 

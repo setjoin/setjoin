@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import urllib.parse
@@ -14,13 +15,13 @@ from pathlib import Path
 import all_mail_admission
 import all_mail_upgrade as all_mail
 import calendar_schedule_upgrade as scheduling
-import rule_audit_admission
-import rule_audit_upgrade as rule_audit
 import compliance_hold as hold
 import deleted_retention as retention
 import mailbox_entitlement as mailbox
 import retired_adapters as adapters
 import retired_identity as identity
+import rule_audit_admission
+import rule_audit_upgrade as rule_audit
 from backup_support import (
     clean_dsn,
     pg_env,
@@ -34,6 +35,66 @@ ROOT = Path(__file__).resolve().parents[4]
 MIGRATIONS = ROOT / "sql/dbschema"
 SCHEMA_GENERATION = "setjoin.schema.v1.771"
 LOCAL_PASS = "-- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ==="
+
+# Gate SQL bodies, signatures and PL/pgSQL declarations resolved at CREATE
+# time. References in deferred PL/pgSQL statements alone don't block replay.
+REDUCER_MIN_VERSION = {
+    # notes_pages and notes_notebooks row types
+    "notes_attachments_list.sql": 12,
+    "notes_publish.sql": 12,
+    "mail_delegation_get.sql": 17,  # mailboxes.delegated_sent_policy
+    # notes_notebook_members
+    "notes_emit_scope_revoked.sql": 18,
+    "notes_member_revoke.sql": 18,
+    "notes_member_set.sql": 18,
+    # Import batch, item and page source row types and SQL readers
+    "notes_import_batch_json.sql": 21,
+    "notes_import_batch_open.sql": 21,
+    "notes_import_batch_run.sql": 21,
+    "notes_import_finish.sql": 21,
+    "notes_import_item_correct.sql": 21,
+    "notes_import_item_open.sql": 21,
+    "notes_import_item_resolve.sql": 21,
+    "notes_import_origin.sql": 21,
+    "mailbox_proxy_addresses.sql": 26,
+    "ex13_17_18_19_routing_abp_journal.sql": 28,
+    "blob_gc.sql": 29,  # blob_live_catalog also reads recoverable_item_versions
+    "ex13_20_21_recoverable_quotas_pst.sql": 29,
+    # All five need erp_company_memberships. Two also declare later row types.
+    "erp_m0_company_tx.sql": 30,
+    "erp_m4_w4_ops_cn_governance.sql": 30,
+    "erp_phase2_migration_consolidation.sql": 30,
+    "erp_m0_accounting_fiscal_parties.sql": 31,  # erp_journal_lines
+    "erp_m1_m3_trade_inventory.sql": 32,  # erp_lots and erp_purchase_orders
+    # V027 introduced the row types, but V036 checks the V035 wipe guard
+    # before adding the enrollment columns used by its replacement.
+    "ex13_09_11_ics_eas.sql": 36,
+    "imap_batch_copy.sql": 37,
+    "v038_nspi_gal_resolve.sql": 38,
+    "v039_exchange_trial_revocation_notify.sql": 39,
+}
+
+
+@contextlib.contextmanager
+def reducer_env(dsn, version):
+    env = pg_env(dsn)
+    if version == CATALOG[-1][0] or env.get("REDUCERS_ROOT"):
+        yield env
+        return
+
+    # The dedicated V036 rehearsal supplies a pinned V035 source tree.
+    source = Path(env.get("REDUCERS_ROOT") or ROOT) / "sql/reducers"
+    if source.parent.is_symlink() or source.is_symlink():
+        raise RuntimeError(f"linked reducer directory: {source}")
+    with tempfile.TemporaryDirectory(prefix="gofree-mctl3-reducers-") as tmp:
+        staged = Path(tmp) / "sql/reducers"
+        staged.mkdir(parents=True)
+        for path in source.glob("*.sql"):
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError(f"expected a regular reducer file: {path}")
+            if REDUCER_MIN_VERSION.get(path.name, 1) <= version:
+                shutil.copyfile(path, staged / path.name)
+        yield env | {"REDUCERS_ROOT": tmp}
 
 
 def require_fixture(dsn):
@@ -159,12 +220,14 @@ def load_owned_catalog(
     calendar_predecessor=False,
     mail_predecessor=False,
     rule_predecessor=False,
+    local_grants=None,
 ):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
     # forward SQL. Cluster-global roles were provisioned by the test loader.
-    roles = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8")
-    _, local = roles.split(LOCAL_PASS)
+    if local_grants is None:
+        roles = (ROOT / "scripts/provision-roles.sql").read_text(encoding="utf-8")
+        _, local_grants = roles.split(LOCAL_PASS)
     reset_public_fixture(dsn)
 
     def load(*args, stdin=None):
@@ -178,7 +241,7 @@ def load_owned_catalog(
             check=True,
         )
 
-    load(stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local_grants)
     for _, filename in catalog:
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
     if mail_predecessor:
@@ -197,21 +260,22 @@ def load_owned_catalog(
         adapters.bootstrap(dsn)
     if v005_identity and catalog[-1][0] == 5:
         identity.bootstrap(dsn)
-    # Reproduce the fresh install grant phase before the full reducer replay.
-    load(stdin=local)
+    # Reproduce the fresh install grant phase before reducer replay.
+    load("--single-transaction", "--file", "-", stdin=local_grants)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
-    subprocess.run(
-        ["bash", str(ROOT / "scripts/reload-reducers.sh")],
-        env=pg_env(dsn)
-        | {
-            "DB_NAME": urllib.parse.unquote(target.path[1:]),
-            "DB_HOST": target.hostname,
-            "DB_PORT": str(target.port),
-            "DB_USER": urllib.parse.unquote(target.username),
-        },
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
+    with reducer_env(dsn, catalog[-1][0]) as env:
+        subprocess.run(
+            ["bash", str(ROOT / "scripts/reload-reducers.sh")],
+            env=env
+            | {
+                "DB_NAME": urllib.parse.unquote(target.path[1:]),
+                "DB_HOST": target.hostname,
+                "DB_PORT": str(target.port),
+                "DB_USER": urllib.parse.unquote(target.username),
+            },
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
 
     # HEAD replay also replaces helpers on prefixes without a legacy wrapper
     # or SCIM writer. Restore those helpers without reviving retired entry points.
@@ -240,13 +304,17 @@ def load_owned_catalog(
     if v004_adapters:
         load("--single-transaction", "--file", str(adapters.PREDECESSOR))
     restore_predecessor(identity.PREDECESSOR, v005_identity)
-    load(stdin=local)
+    load("--single-transaction", "--file", "-", stdin=local_grants)
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
         load("--single-transaction", "--file", str(retention.PREDECESSOR))
-    if catalog[-1][0] < 19:
+    if catalog[-1][0] < 19 <= CATALOG[-1][0]:
         for definition in scheduling.replay_pre_v019():
             load(stdin=definition)
+    if catalog[-1][0] < 36 <= CATALOG[-1][0]:
+        if not v006_retention:
+            load(stdin=retention.replay_pre_v036())
+        load(stdin=all_mail.replay_pre_v036())
     if calendar_predecessor:
         load("--single-transaction", "--file", str(scheduling.PREDECESSOR))
     if mail_predecessor:
@@ -468,6 +536,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             raise AssertionError("V011 catalog mismatch")
         rule_audit.check_sources()
         prefixes.append(CATALOG[:10])
+    if product and len(CATALOG) >= 36:
+        prefixes.append(CATALOG[:35])
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
@@ -534,6 +604,20 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     rule_predecessor=check_rule and historical,
                 )
                 check_catalog(dsn, prefix)
+                if start == 35:
+                    # V035 needs the standalone GC helpers, but must retain
+                    # the old partnership routines until V036 applies.
+                    assert (
+                        sql(
+                            dsn,
+                            """SELECT to_regprocedure('public.blob_gc_lock_key(text)')
+                                      IS NOT NULL AND NOT EXISTS (
+                                SELECT FROM pg_catalog.pg_proc
+                                WHERE pronamespace = 'public'::regnamespace
+                                  AND proname = 'eas_partnership_apply_bound')""",
+                        )
+                        == "t"
+                    ), "V035 reducer replay crossed the V036 boundary"
                 if product:
                     before = mailbox.snapshot(dsn)
                     names = [row[0] for row in before["routines"]]
@@ -553,7 +637,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     identity.seed(dsn, legacy=old_identity)
                     if check_retention:
                         retention.seed(dsn)
-                        mail = retention.snapshot(dsn, legacy=old_retention)
+                        mail = retention.snapshot(
+                            dsn, legacy=old_retention, version=start
+                        )
                     people = identity.snapshot(
                         dsn, legacy=old_identity, applied=start > 5
                     )
@@ -578,7 +664,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                                 owner, "", "operator lock unavailable"
                             )
                 if check_rule:
-                    rules_pre = rule_audit.snapshot(dsn, version=10, historical=historical)
+                    rules_pre = rule_audit.snapshot(
+                        dsn, version=10, historical=historical
+                    )
                     if historical:
                         rule_audit_admission.installed(owner)
                         with advisory_lock(dsn, 21840):
@@ -630,12 +718,24 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     elif v005:
                         retained = adapters.snapshot(dsn, legacy=False, applied=True)
                         assert retained["routines"] == original["routines"]
-                        assert retained["data"] == original["data"]
+                        before_ver = max(row["version"] for row in original["ledger"])
+                        after_ver = max(row["version"] for row in retained["ledger"])
+                        assert (
+                            adapters.strip_forward_columns(
+                                retained["data"], before_ver, after_ver
+                            )
+                            == original["data"]
+                        )
                     if v006:
                         identity.verify_step(dsn, people, versions if applied else [])
                     if check_retention:
                         retention.verify_step(
-                            dsn, mail, legacy=old_retention, applied=applied
+                            dsn,
+                            mail,
+                            legacy=old_retention,
+                            applied=applied,
+                            start=start,
+                            latest=CATALOG[-1][0],
                         )
                     if check_scheduling:
                         scheduling.verify_step(
@@ -683,8 +783,13 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 if check_rule:
                     installed_rules = rule_audit.snapshot(dsn, version=CATALOG[-1][0])
                     exercise(current, owner)
-                    if rule_audit.snapshot(dsn, version=CATALOG[-1][0]) != installed_rules:
-                        raise AssertionError("V011 replay changed installed rule routines")
+                    if (
+                        rule_audit.snapshot(dsn, version=CATALOG[-1][0])
+                        != installed_rules
+                    ):
+                        raise AssertionError(
+                            "V011 replay changed installed rule routines"
+                        )
                     check_catalog(dsn, CATALOG)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)

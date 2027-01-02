@@ -68,11 +68,16 @@ impl GcMode {
 /// Returns `Ok(Some(mode))` when `BLOB_GC_MODE` is explicitly set and valid,
 /// `Ok(None)` when unset/empty, or `Err(bad_value)` when set to an invalid value.
 pub fn env_mode() -> Result<Option<GcMode>, String> {
-    match std::env::var("BLOB_GC_MODE") {
+    parse_env_mode(std::env::var("BLOB_GC_MODE"))
+}
+
+fn parse_env_mode(value: Result<String, std::env::VarError>) -> Result<Option<GcMode>, String> {
+    match value {
         Ok(val) if !val.trim().is_empty() => GcMode::parse(&val)
             .map(Some)
             .ok_or_else(|| format!("invalid BLOB_GC_MODE={val:?}; expected off|shadow|live")),
-        _ => Ok(None),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("invalid BLOB_GC_MODE encoding".into()),
     }
 }
 
@@ -465,16 +470,19 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         let cfg = self.worm_override.clone().unwrap_or_else(retention::config);
         match cfg {
             WormConfig::Off => Ok(0),
-            WormConfig::On(w) => i32::try_from(w.days)
-                .ok()
-                .filter(|d| *d >= 1)
-                .ok_or_else(|| {
-                    METRICS
-                        .sweep_worm_invalid_refusals_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    "WORM_RETENTION_DAYS out of range; refusing blob GC sweep (fail-closed)".into()
-                }),
-            WormConfig::Invalid => {
+            WormConfig::On(w) if matches!(w.mode.as_str(), "governance" | "compliance") => {
+                i32::try_from(w.days)
+                    .ok()
+                    .filter(|d| *d >= 1)
+                    .ok_or_else(|| {
+                        METRICS
+                            .sweep_worm_invalid_refusals_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        "WORM_RETENTION_DAYS out of range; refusing blob GC sweep (fail-closed)"
+                            .into()
+                    })
+            }
+            WormConfig::On(_) | WormConfig::Invalid => {
                 METRICS
                     .sweep_worm_invalid_refusals_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -526,6 +534,13 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         let started = Instant::now();
         self.db.verify_worker().await?;
         let cfg = self.resolve_config(forced_mode).await?;
+        if cfg.mode != GcMode::Off && self.should_stop(started) {
+            return Ok(TickSummary {
+                mode: Some(cfg.mode),
+                budget_exhausted: true,
+                ..TickSummary::default()
+            });
+        }
         match cfg.mode {
             GcMode::Off => Ok(TickSummary {
                 mode: Some(GcMode::Off),
@@ -592,6 +607,10 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
             .mark_reactivated_total
             .fetch_add(mark.reactivated, Ordering::Relaxed);
 
+        if self.should_stop(started) {
+            summary.budget_exhausted = true;
+            return Ok(summary);
+        }
         let batch = self
             .db
             .scan_purging_and_candidates(cfg.cooldown_minutes, cfg.batch_size)
@@ -628,16 +647,6 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
                 summary.budget_exhausted = true;
                 break;
             }
-            if consecutive_errors >= self.max_consecutive_errors {
-                summary.circuit_breaker_tripped = true;
-                METRICS
-                    .sweep_circuit_breaker_trips_total
-                    .fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "blob-gc: sweep circuit breaker tripped after {consecutive_errors} consecutive S3 errors"
-                );
-                break;
-            }
             match self.purge_one(&sha, worm_days).await {
                 Ok(PurgeOutcome::Purged) => {
                     consecutive_errors = 0;
@@ -655,6 +664,16 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
                     consecutive_errors += 1;
                     summary.s3_errors += 1;
                     eprintln!("blob-gc: transient purge failure, object retained for retry");
+                    if consecutive_errors >= self.max_consecutive_errors {
+                        summary.circuit_breaker_tripped = true;
+                        METRICS
+                            .sweep_circuit_breaker_trips_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "blob-gc: sweep circuit breaker tripped after {consecutive_errors} consecutive S3 errors"
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -754,18 +773,22 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         let mut swept = 0u64;
         let mut deferred = 0u64;
 
-        for (key, modified_unix) in entries {
+        let mut excluded: HashSet<&str> = entries
+            .iter()
+            .filter(|(_, modified)| *modified <= 0 || *modified > cutoff)
+            .map(|(key, _)| key.as_str())
+            .collect();
+        for (key, _) in &entries {
             if self.should_stop(started) {
                 break;
             }
-            if !key.starts_with(BLOB_STAGING_PREFIX) || modified_unix <= 0 || modified_unix > cutoff
-            {
+            if !key.starts_with(BLOB_STAGING_PREFIX) || !excluded.insert(key.as_str()) {
                 continue;
             }
-            let deletion = match self.db.has_active_staging_intent(&key).await {
+            let deletion = match self.db.has_active_staging_intent(key).await {
                 Ok(true) => continue,
                 Ok(false) if self.should_stop(started) => break,
-                Ok(false) => self.db.delete_staging(self.deletion(&key)).await,
+                Ok(false) => self.db.delete_staging(self.deletion(key)).await,
                 Err(error) => Err(error),
             };
             match deletion {
@@ -773,8 +796,7 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
                     swept += 1;
                     METRICS.staging_swept_total.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(BlobDeleteOutcome::WormLocked403 { .. }) => {}
-                Err(_) => {
+                Ok(BlobDeleteOutcome::WormLocked403 { .. }) | Err(_) => {
                     deferred += 1;
                     METRICS
                         .sweep_s3_errors_total
@@ -829,5 +851,41 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
             }
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MarkResult;
+
+    #[test]
+    fn unreadable_gc_mode_cannot_fall_back_to_database_mode() {
+        use super::{parse_env_mode, GcMode};
+        use std::env::VarError::{NotPresent, NotUnicode};
+
+        assert!(parse_env_mode(Err(NotUnicode("invalid".into()))).is_err());
+        assert_eq!(parse_env_mode(Err(NotPresent)), Ok(None));
+        assert_eq!(parse_env_mode(Ok(String::new())), Ok(None));
+        assert_eq!(parse_env_mode(Ok("off".into())), Ok(Some(GcMode::Off)));
+    }
+
+    #[test]
+    fn mark_requires_both_transition_counts_without_reference_counts() -> serde_json::Result<()> {
+        let result = serde_json::from_str::<MarkResult>(
+            r#"{"marked_eligible":3,"reactivated":2,"effective_grace_minutes":1440}"#,
+        )?;
+        assert_eq!(result.marked_eligible, 3);
+        assert_eq!(result.reactivated, 2);
+
+        for invalid in [
+            r#"{"ref_count":0}"#,
+            r#"{"marked_eligible":3,"ref_count":0}"#,
+            r#"{"reactivated":2,"ref_count":0}"#,
+            r#"{"marked_eligible":-1,"reactivated":2}"#,
+        ] {
+            let decoded = serde_json::from_str::<MarkResult>(invalid);
+            assert!(decoded.is_err(), "{invalid}");
+        }
+        Ok(())
     }
 }

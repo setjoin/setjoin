@@ -320,7 +320,7 @@ pub(super) fn run(api: &Api, o: &Options, action: &str, args: &[String]) -> Resu
             .filter(|d| d.as_secs_f64() >= 1.0 && d.as_secs_f64() <= 86400.0)
             .ok_or("--since must be a duration from 1s through 24h")?;
         let timeout = watch_timeout(flag_default(&f, "timeout", "30m"))?;
-        let key = mutation_key(f.get("idempotency-key"))?;
+        let key = mutation_key(&f)?;
         let mut body = serde_json::json!({"sinceSeconds":since.as_secs(),"reason":f.get("reason"),"idempotencyKey":key});
         if source.is_empty() {
             body["transitionId"] = transition.into();
@@ -641,7 +641,7 @@ fn source(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             return Err("--file is required".into());
         }
         let raw = source_file(f.get("file"))?;
-        crate::identity_source_doc::validate(&raw)?;
+        let source_key = crate::identity_source_doc::validate(&raw)?;
         let (v, ordered) = raw_wire(
             api,
             "identitySourcePlanResult",
@@ -651,6 +651,7 @@ fn source(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             compact_json(&raw)?.into_bytes(),
             &[],
         )?;
+        check_source_key(&v, &source_key)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else if boolean(&v, "changed") {
@@ -682,7 +683,7 @@ fn source(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         identity_reason(f.get("reason"), "identity source apply")?;
         let raw = source_file(f.get("file"))?;
         let source_key = crate::identity_source_doc::validate(&raw)?;
-        let key = mutation_key(f.get("idempotency-key"))?;
+        let key = mutation_key(&f)?;
         let mut headers = identity_headers(&key, f.get("reason"), "");
         let mut path = format!("{PREFIX}/sources");
         let method = match source_detail(api, &source_key) {
@@ -707,6 +708,7 @@ fn source(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             raw_map(&body, &[("document", &raw)])?.into_bytes(),
             &headers,
         )?;
+        check_source_mutation(&v, &source_key, sub)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -764,15 +766,36 @@ fn path_escape(raw: &str) -> String {
     }
     out
 }
+fn check_source_key(v: &Value, key: &str) -> Result<(), Failure> {
+    if text(v, "sourceKey") != key {
+        return Err("identity response sourceKey does not match the request".into());
+    }
+    Ok(())
+}
+
+fn check_source_mutation(v: &Value, key: &str, action: &str) -> Result<(), Failure> {
+    check_source_key(v, key)?;
+    if action == "dry-run" {
+        if !v["valid"].is_boolean() || v["personWrites"].as_i64() != Some(0) {
+            return Err("invalid identity source dry-run result".into());
+        }
+    } else if v["valid"] == false {
+        return Err("unexpected identity source dry-run blocker".into());
+    }
+    Ok(())
+}
+
 fn source_detail(api: &Api, key: &str) -> Result<(Value, String), Failure> {
-    identity_request(
+    let result = identity_request(
         api,
         "identitySourceDetail",
         "GET",
         &format!("{PREFIX}/sources/{}", path_escape(key)),
         None,
         &[],
-    )
+    )?;
+    check_source_key(&result.0, key)?;
+    Ok(result)
 }
 
 fn source_file(path: &str) -> Result<String, Failure> {
@@ -826,10 +849,11 @@ fn identity_reason(reason: &str, action: &str) -> Result<(), Failure> {
     }
     Ok(())
 }
-fn mutation_key(raw: &str) -> Result<String, Failure> {
-    if raw.is_empty() {
+fn mutation_key(f: &crate::flags::Flags) -> Result<String, Failure> {
+    let raw = f.get("idempotency-key");
+    if !f.set("idempotency-key") {
         new_uuid()
-    } else if uuid(raw).is_some() {
+    } else if crate::identity_checks::valid_uuid(raw) {
         Ok(raw.into())
     } else {
         Err("--idempotency-key must be a UUID".into())
@@ -860,8 +884,8 @@ fn source_lifecycle(api: &Api, o: &Options, action: &str, args: &[String]) -> Re
         return Err("SOURCE_KEY and flags only are accepted".into());
     }
     identity_reason(f.get("reason"), &format!("identity source {action}"))?;
+    let mutation = mutation_key(&f)?;
     let (detail, _) = source_detail(api, key)?;
-    let mutation = mutation_key(f.get("idempotency-key"))?;
     let headers = identity_headers(&mutation, f.get("reason"), text(&detail, "generation"));
     let body = serde_json::json!({"expectedGeneration":text(&detail,"generation"),"idempotencyKey":mutation,"reason":f.get("reason")});
     if !o.quiet {
@@ -875,6 +899,7 @@ fn source_lifecycle(api: &Api, o: &Options, action: &str, args: &[String]) -> Re
         Some(body),
         &headers,
     )?;
+    check_source_mutation(&v, key, action)?;
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else if action == "dry-run" {
@@ -919,6 +944,7 @@ fn source_secret(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         );
     }
     identity_reason(f.get("reason"), &format!("identity source {action}"))?;
+    let mutation = mutation_key(&f)?;
     let mut secret = Vec::new();
     if f.boolean("stdin") {
         use std::io::Read;
@@ -950,7 +976,6 @@ fn source_secret(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         return Err("identity source secret must contain 1..65536 bytes".into());
     }
     let (detail, _) = source_detail(api, key)?;
-    let mutation = mutation_key(f.get("idempotency-key"))?;
     let mut headers = identity_headers(&mutation, f.get("reason"), text(&detail, "generation"));
     headers.push(("X-Identity-Reason", f.get("reason").into()));
     let mut path = format!(
@@ -976,6 +1001,10 @@ fn source_secret(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
         secret,
         &headers,
     )?;
+    check_source_mutation(&v, key, action)?;
+    if text(&v, "secretName") != f.get("name") {
+        return Err("identity response secretName does not match the request".into());
+    }
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else {
@@ -1008,6 +1037,9 @@ fn people(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         None,
         &[],
     )?;
+    if text(&v, "userId") != id.as_str() {
+        return Err("identity response userId does not match the request".into());
+    }
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else {
@@ -1034,6 +1066,7 @@ fn conflict(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             None,
             &[],
         )?;
+        check_response_id(&v, "id", id)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -1074,7 +1107,7 @@ fn conflict(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         } else if !f.get("person").is_empty() {
             return Err("--person is accepted only for link decisions".into());
         }
-        let key = mutation_key(f.get("idempotency-key"))?;
+        let key = mutation_key(&f)?;
         let mut body = serde_json::json!({"decision":decision,"expectedGeneration":f.get("generation"),"reason":f.get("reason"),"idempotencyKey":key});
         if decision == "link" {
             body["personId"] = f.get("person").into();
@@ -1091,6 +1124,7 @@ fn conflict(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             Some(body),
             &headers,
         )?;
+        check_response_id(&v, "id", id)?;
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -1151,7 +1185,7 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         if !f.positional.is_empty() || !crate::identity_checks::hex(f.get("preview-digest"), 64) {
             return Err("transition authorize requires one UUID and --preview-digest".into());
         }
-        let key = mutation_key(f.get("idempotency-key"))?;
+        let key = mutation_key(&f)?;
         let headers = identity_headers(&key, "", f.get("preview-digest"));
         let (c, _) = identity_request(
             api,
@@ -1161,6 +1195,13 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             Some(serde_json::json!({"previewDigest":f.get("preview-digest"),"idempotencyKey":key})),
             &headers,
         )?;
+        check_response_id(&c, "transitionId", id)?;
+        if text(&c, "previewDigest") != f.get("preview-digest") {
+            return Err("identity challenge does not match the requested preview".into());
+        }
+        if boolean(&c, "invalidated") {
+            return Err("identity challenge has been invalidated".into());
+        }
         if !o.quiet {
             eprintln!("Step-up challenge {} code {} expires {}; completing with the current authenticated session.",text(&c,"challengeId"),text(&c,"displayCode"),text(&c,"expiresAt"));
         }
@@ -1174,6 +1215,11 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             ),
             &headers,
         )?;
+        check_response_id(&v, "transitionId", id)?;
+        check_response_id(&v, "challengeId", text(&c, "challengeId"))?;
+        if boolean(&v, "consumed") || boolean(&v, "invalidated") {
+            return Err("identity elevation has been consumed or invalidated".into());
+        }
         if o.json || o.quiet {
             wire_output(&o, &ordered);
         } else {
@@ -1224,12 +1270,12 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             {
                 if o.json || o.quiet {
                     wire_output(&o, &ordered);
-                    return Ok(());
+                } else {
+                    println!(
+                        "Transition {id} reached {state} at generation {}.",
+                        text(&v, "transitionGeneration")
+                    );
                 }
-                println!(
-                    "Transition {id} reached {state} at generation {}.",
-                    text(&v, "transitionGeneration")
-                );
                 if ["failed_precommit", "failed_recoverable"].contains(&state) {
                     return Err("identity transition requires recovery".into());
                 }
@@ -1270,7 +1316,7 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
         if !f.positional.is_empty() || f.get("output").trim().is_empty() {
             return Err("usage: mailctl identity transition export <UUID> --output <file>".into());
         }
-        let (_, ordered) = identity_request(
+        let (report, ordered) = identity_request(
             api,
             "identityTransitionReport",
             "GET",
@@ -1278,6 +1324,7 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             None,
             &[],
         )?;
+        check_response_id(&report["transition"], "id", id)?;
         let raw = format!("{ordered}\n");
         let checksum = sha256(raw.as_bytes());
         export_write(&o, f.get("output"), raw.as_bytes())?;
@@ -1319,18 +1366,10 @@ fn transition_preview(api: &Api, o: &Options, args: &[String]) -> Result<(), Fai
         return Err("--person must be a positive decimal person id".into());
     }
     identity_reason(f.get("reason"), "identity transition preview")?;
-    let key = if f.get("idempotency-key").is_empty() {
-        let key = new_uuid()?;
-        if !o.quiet {
-            eprintln!("Idempotency key: {key}");
-        }
-        key
-    } else {
-        if !crate::identity_checks::valid_uuid(f.get("idempotency-key")) {
-            return Err("--idempotency-key must be a UUID".into());
-        }
-        f.get("idempotency-key").into()
-    };
+    let key = mutation_key(&f)?;
+    if !f.set("idempotency-key") && !o.quiet {
+        eprintln!("Idempotency key: {key}");
+    }
     let body = serde_json::json!({"userId":person,"reason":f.get("reason"),"idempotencyKey":key});
     let headers = identity_headers(&key, f.get("reason"), "");
     let (v, ordered) = identity_request(
@@ -1349,15 +1388,24 @@ fn transition_preview(api: &Api, o: &Options, args: &[String]) -> Result<(), Fai
     Err(Failure::from("transition preview contains executable changes").exit(2))
 }
 
+fn check_response_id(v: &Value, field: &str, expected: &str) -> Result<(), Failure> {
+    if uuid(text(v, field)) != uuid(expected) {
+        return Err(format!("identity response {field} does not match the request").into());
+    }
+    Ok(())
+}
+
 fn transition_detail(api: &Api, id: &str) -> Result<(Value, String), Failure> {
-    identity_request(
+    let result = identity_request(
         api,
         "identityTransitionDetail",
         "GET",
         &format!("{PREFIX}/transitions/{}", path_escape(id)),
         None,
         &[],
-    )
+    )?;
+    check_response_id(&result.0, "transitionId", id)?;
+    Ok(result)
 }
 fn transition_show(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
     let id = args
@@ -1407,17 +1455,13 @@ fn transition_authorized(
         false,
     );
     let o = output_flags(o, &f);
-    let id = if f.get("id").is_empty() {
-        leading.map(String::as_str).unwrap_or("")
-    } else {
-        f.get("id")
-    };
-    if !f.positional.is_empty() {
+    if !f.positional.is_empty() || (leading.is_some() && f.set("id")) {
         return Err(format!(
             "identity transition {operation} accepts one transition UUID and flags only"
         )
         .into());
     }
+    let id = leading.map_or(f.get("id"), String::as_str);
     if !crate::identity_checks::valid_uuid(id)
         || !crate::identity_checks::valid_uuid(f.get("elevation"))
     {
@@ -1427,10 +1471,10 @@ fn transition_authorized(
         return Err("--preview-digest must be exactly 64 lowercase hexadecimal characters".into());
     }
     let approval = f.get("approval-request").parse::<i64>().unwrap_or(0);
-    if approval < 0 || (operation == "rollback" && approval == 0) {
+    if (f.set("approval-request") || operation == "rollback") && approval <= 0 {
         return Err("--approval-request must be a positive decimal id".into());
     }
-    let key = mutation_key(f.get("idempotency-key"))?;
+    let key = mutation_key(&f)?;
     identity_reason(f.get("reason"), &format!("identity transition {operation}"))?;
     let mut body = serde_json::json!({"previewDigest":f.get("preview-digest"),"elevationId":f.get("elevation"),"reason":f.get("reason"),"idempotencyKey":key});
     if approval > 0 {
@@ -1445,6 +1489,7 @@ fn transition_authorized(
         Some(body),
         &headers,
     )?;
+    check_response_id(&v, "transitionId", id)?;
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else {
@@ -1496,7 +1541,7 @@ fn transition_generation(
         return Err("--expected-generation must be a positive decimal".into());
     }
     identity_reason(f.get("reason"), &format!("identity transition {operation}"))?;
-    let key = mutation_key(f.get("idempotency-key"))?;
+    let key = mutation_key(&f)?;
     let body = serde_json::json!({"expectedGeneration":f.get("expected-generation"),"reason":f.get("reason"),"idempotencyKey":key});
     let headers = identity_headers(&key, f.get("reason"), f.get("expected-generation"));
     let path = if operation == "retry" {
@@ -1516,6 +1561,7 @@ fn transition_generation(
         Some(body),
         &headers,
     )?;
+    check_response_id(&v, "transitionId", id)?;
     if o.json || o.quiet {
         wire_output(&o, &ordered);
     } else if operation == "retry" {
@@ -1563,6 +1609,7 @@ fn job(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             None,
             &[],
         )?;
+        check_response_id(&v, "jobId", &args[0])?;
         print_job(o, &v, &ordered);
         return Ok(());
     }
@@ -1643,14 +1690,16 @@ fn job(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
     Err(format!("unknown identity job action {sub:?}").into())
 }
 fn fetch_job(api: &Api, id: &str, prefix: &str) -> Result<(Value, String), Failure> {
-    identity_request(
+    let result = identity_request(
         api,
         "identityJob",
         "GET",
         &format!("{prefix}{}", path_escape(id)),
         None,
         &[],
-    )
+    )?;
+    check_response_id(&result.0, "jobId", id)?;
+    Ok(result)
 }
 fn print_job(o: &Options, v: &Value, ordered: &str) {
     if o.json || o.quiet {
@@ -1972,7 +2021,7 @@ fn backfill(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             return Err("identity upgrade backfill start requires --preflight-checksum HEX".into());
         }
         identity_reason(f.get("reason"), "identity upgrade backfill start")?;
-        let key = mutation_key(f.get("idempotency-key"))?;
+        let key = mutation_key(&f)?;
         let headers = identity_headers(&key, f.get("reason"), "");
         if !o.quiet {
             eprintln!("Idempotency-Key: {key}");

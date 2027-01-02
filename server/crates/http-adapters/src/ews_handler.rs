@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Collected, Full, Limited};
 use hyper::body::Body as _;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
 use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
@@ -47,20 +47,19 @@ impl EwsHandler {
             return response::empty_response(StatusCode::NOT_FOUND, ctx.identity.proto, request_id);
         }
         let Some(principal) = principal else {
-            let mut reply =
-                response::empty_response(StatusCode::UNAUTHORIZED, ctx.identity.proto, request_id);
-            reply.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
-            );
-            return reply;
+            return unauthorized(ctx, request_id, []);
         };
-        if principal.generation() == Generation(0) || principal.require_read().is_err() {
+        let authority = principal.authority();
+        // A sender may submit without a content grant. The selected operation
+        // must still pass its own check before the callback sees any request.
+        if principal.generation() == Generation(0)
+            || !(authority.can_read() || authority.can_send_as())
+        {
             return refusal(StatusCode::FORBIDDEN, ctx, request_id);
         }
         handle_authenticated(
             request,
-            principal.authority(),
+            authority,
             principal.mailbox().get(),
             ctx,
             request_id,
@@ -68,6 +67,28 @@ impl EwsHandler {
         )
         .await
     }
+}
+
+fn unauthorized<'a>(
+    ctx: &RequestContext,
+    request_id: &str,
+    challenges: impl IntoIterator<Item = &'a HeaderValue>,
+) -> Response<Body> {
+    let mut reply =
+        response::empty_response(StatusCode::UNAUTHORIZED, ctx.identity.proto, request_id);
+    let headers = reply.headers_mut();
+    for challenge in challenges {
+        if !challenge.as_bytes().trim_ascii().is_empty() {
+            headers.append(header::WWW_AUTHENTICATE, challenge.clone());
+        }
+    }
+    if !headers.contains_key(header::WWW_AUTHENTICATE) {
+        headers.insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
+        );
+    }
+    reply
 }
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -101,14 +122,15 @@ pub(super) fn authorize_operation(
         | Operation::Unsubscribe
         | Operation::GetStreamingEvents => authority.is_owner(),
         Operation::SendItem => authority.can_send_as(),
+        // The item codec below selects the required grant from MessageDisposition.
+        Operation::CreateItem => authority.can_mutate() || authority.can_send_as(),
         // Polling still requires the host to verify the subscription binding.
         Operation::GetEvents
         | Operation::GetFolder
         | Operation::GetUserOofSettings
         | Operation::FindConversation
         | Operation::GetConversationItems
-        | Operation::GetUserAvailability
-        | Operation::CreateItem => authority.can_read(),
+        | Operation::GetUserAvailability => authority.can_read(),
         _ => operation.route() == Route::Read && authority.can_read(),
     };
     if !allowed {
@@ -155,6 +177,17 @@ fn bounded_count(raw: &[u8], limit: u32) -> Result<(), StatusCode> {
     (1..=limit).contains(&count).then_some(()).ok_or(BAD)
 }
 
+/// The mailbox classifier permits only numeric and predefined XML references.
+pub(super) fn decode_xml_reference(reference: &BytesRef<'_>) -> Result<char, StatusCode> {
+    if let Some(ch) = reference.resolve_char_ref().map_err(|_| BAD)? {
+        return Ok(ch);
+    }
+    let name = reference.decode().map_err(|_| BAD)?;
+    quick_xml::escape::resolve_xml_entity(&name)
+        .and_then(|value| value.chars().next())
+        .ok_or(BAD)
+}
+
 fn check_unresolved_entry(xml: &mut NsReader<&[u8]>) -> Result<(), StatusCode> {
     const MAX_NAME_BYTES: usize = 256;
     let mut remaining = MAX_NAME_BYTES;
@@ -163,20 +196,13 @@ fn check_unresolved_entry(xml: &mut NsReader<&[u8]>) -> Result<(), StatusCode> {
         match xml.read_event().map_err(|_| BAD)? {
             Event::Text(text) => {
                 remaining = remaining.checked_sub(text.len()).ok_or(BAD)?;
-                nonblank |= !text.trim_ascii().is_empty();
+                nonblank |= !text.decode().map_err(|_| BAD)?.trim().is_empty();
             }
             Event::GeneralRef(reference) => {
                 // Count '&' and ';' too. Each allowed reference decodes to a
                 // single character whose UTF-8 length fits its raw spelling.
                 remaining = remaining.checked_sub(reference.len() + 2).ok_or(BAD)?;
-                nonblank |= match reference.resolve_char_ref().map_err(|_| BAD)? {
-                    Some(ch) => !ch.is_ascii_whitespace(),
-                    None => {
-                        let name = reference.decode().map_err(|_| BAD)?;
-                        let value = quick_xml::escape::resolve_xml_entity(&name).ok_or(BAD)?;
-                        !value.trim_ascii().is_empty()
-                    }
-                };
+                nonblank |= !decode_xml_reference(&reference)?.is_whitespace();
             }
             Event::End(_) if nonblank => return Ok(()),
             _ => return Err(BAD),
@@ -262,7 +288,6 @@ fn check_id_list(xml: &mut NsReader<&[u8]>, operation: Operation) -> Result<usiz
 fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode> {
     const MAX_ELEMENTS: usize = 256;
     const MAX_CHANGES: u32 = 512;
-    const MAX_FIND_ENTRIES: u32 = 1_000;
 
     let mut xml = NsReader::from_reader(body);
     xml.config_mut().expand_empty_elements = true;
@@ -340,10 +365,9 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
                 }
                 for attr in tag.attributes() {
                     let attr = attr.map_err(|_| BAD)?;
-                    if attr.key.as_ref() == b"MaxEntriesReturned" {
-                        if has_page {
-                            return Err(BAD);
-                        }
+                    if attr.key.as_namespace_binding().is_none()
+                        && attr.key.local_name().as_ref() == b"MaxEntriesReturned"
+                    {
                         let find_view = matches!(
                             (operation, name),
                             (
@@ -357,15 +381,15 @@ fn check_read_limits(operation: Operation, body: &[u8]) -> Result<(), StatusCode
                                 b"IndexedPageFolderView" | b"FractionalPageFolderView"
                             )
                         );
-                        let limit = if find_view
-                            && depth == 4
-                            && ns == ResolveResult::Bound(Namespace(MESSAGES))
+                        if attr.key.as_ref() != b"MaxEntriesReturned"
+                            || has_page
+                            || !find_view
+                            || depth != 4
+                            || ns != ResolveResult::Bound(Namespace(MESSAGES))
                         {
-                            MAX_FIND_ENTRIES
-                        } else {
-                            ews_sync_hierarchy::MAX_PAGE_SIZE
-                        };
-                        bounded_count(&attr.value, limit)?;
+                            return Err(BAD);
+                        }
+                        bounded_count(&attr.value, ews_sync_hierarchy::MAX_PAGE_SIZE)?;
                         has_page = true;
                     }
                 }
@@ -624,7 +648,10 @@ pub(super) async fn finish(
     };
     match status {
         StatusCode::OK => {}
-        StatusCode::UNAUTHORIZED => return reply,
+        StatusCode::UNAUTHORIZED => {
+            let challenges = reply.headers().get_all(header::WWW_AUTHENTICATE);
+            return unauthorized(ctx, request_id, challenges.iter());
+        }
         StatusCode::FORBIDDEN => return fallback(),
         // Expired, revoked and foreign subscriptions must be indistinguishable.
         StatusCode::NOT_FOUND if operation == Operation::GetStreamingEvents => return fallback(),
@@ -653,6 +680,12 @@ pub(super) async fn finish(
         {
             return fallback();
         }
+        // Full contains exactly the validated XML bytes, with no codings or trailers.
+        let headers = reply.headers_mut();
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.remove(header::TRAILER);
+        headers.remove(header::CONTENT_ENCODING);
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
         *reply.body_mut() = Full::new(bytes).map_err(|never| match never {}).boxed();
     }
     reply.headers_mut().insert(
@@ -834,6 +867,44 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn late_401_returns_only_the_challenges_and_an_empty_body() -> Result<(), BoxError> {
+        let default: &[&str] = &["Negotiate, Bearer realm=\"mailserver\""];
+        let supplied: &[&str] = &["Negotiate", "Bearer realm=\"ews\""];
+        for (values, expected) in [
+            (supplied, supplied),
+            (&[][..], default),
+            (&[" "][..], default),
+        ] {
+            let mut reply = success(Operation::GetItem);
+            *reply.status_mut() = StatusCode::UNAUTHORIZED;
+            let headers = reply.headers_mut();
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("123"));
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+            for &value in values {
+                headers.append(header::WWW_AUTHENTICATE, HeaderValue::from_static(value));
+            }
+            for _ in 0..2 {
+                reply = finish(Operation::GetItem, reply, &context(), REQUEST_ID).await;
+                assert_status(&reply, StatusCode::UNAUTHORIZED);
+                let headers = reply.headers();
+                let challenges = headers
+                    .get_all(header::WWW_AUTHENTICATE)
+                    .iter()
+                    .map(HeaderValue::to_str)
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(challenges, expected);
+                assert_eq!(headers["x-request-id"], REQUEST_ID);
+                assert!(!headers.contains_key(header::RETRY_AFTER));
+                if let Some(length) = headers.get(header::CONTENT_LENGTH) {
+                    assert_eq!(length, "0");
+                }
+            }
+            assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn requires_post_and_one_soap_11_media_type() {
         let mut get = post("");
         *get.method_mut() = Method::GET;
@@ -892,9 +963,87 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn oof_checks_mandatory_headers_before_the_generic_callback() -> Result<(), BoxError> {
+        for (name, operation) in [
+            ("GetUserOofSettings", Operation::GetUserOofSettings),
+            ("GetUserOofSettingsRequest", Operation::GetUserOofSettings),
+            ("SetUserOofSettings", Operation::SetUserOofSettings),
+            ("SetUserOofSettingsRequest", Operation::SetUserOofSettings),
+        ] {
+            let fields = if operation == Operation::SetUserOofSettings {
+                "<t:UserOofSettings><t:OofState>Disabled</t:OofState>\
+                 <t:ExternalAudience>None</t:ExternalAudience></t:UserOofSettings>"
+            } else {
+                ""
+            };
+            let request = |block: &str| {
+                format!(
+                    "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' \
+                     xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages' \
+                     xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+                     <s:Header xmlns:x='urn:ext'>{block}</s:Header><s:Body><m:{name}>\
+                     <t:Mailbox><t:Address>owner@example.test</t:Address></t:Mailbox>\
+                     {fields}</m:{name}></s:Body></s:Envelope>"
+                )
+            };
+            for block in [
+                "<x:Unknown s:mustUnderstand='1'/>",
+                "<x:Unknown s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/next'/>",
+                "<x:Unknown s:mustUnderstand='true'/>",
+                "<x:Unknown x:mustUnderstand='1'/>",
+                "<x:Unknown s:mustUnderstand='1' x:actor='urn:other'/>",
+                "<x:Unknown s:mustUnderstand='1' s:actor='relative'/>",
+                "<x:Unknown s:actor='https://[not-an-ip]/' s:mustUnderstand='1'/>",
+                "<x:Unknown s:mustUnderstand='0' s:actor='http:///missing'/>",
+                "<x:Unknown s:actor='https://host:65536/'/>",
+                "<x:Other s:mustUnderstand='1' s:actor='urn:other'/><x:Late s:actor='urn:bad%2'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:actor='https://relay.test/#bad'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:mustUnderstand='2'/>",
+            ] {
+                let reply = handle_authenticated(
+                    post(request(block)),
+                    &MailboxAuthority::Owner,
+                    MAILBOX_ID,
+                    &context(),
+                    REQUEST_ID,
+                    |_, _| async { panic!("rejected OOF header reached dispatch") },
+                )
+                .await;
+                assert_status(&reply, BAD);
+                assert_fault(reply, "ErrorSchemaValidation").await?;
+            }
+            for block in [
+                "<x:Optional s:mustUnderstand='0'/>",
+                "<x:Other s:actor='urn:other' s:mustUnderstand='1'/>",
+                "<x:Other s:actor='https://[2001:db8::1]:443/relay%2Fblue' s:mustUnderstand='1'/>",
+                "<x:Optional s:actor='https://relay.test:65535/route%20name' s:mustUnderstand='0'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:mustUnderstand='1'/>",
+            ] {
+                let xml = request(block);
+                let reply = handle_authenticated(
+                    post(xml.clone()),
+                    &MailboxAuthority::Owner,
+                    MAILBOX_ID,
+                    &context(),
+                    REQUEST_ID,
+                    |op, body| async move {
+                        assert_eq!(operation, op);
+                        assert_eq!(body, xml.as_bytes());
+                        success(op)
+                    },
+                )
+                .await;
+                assert_status(&reply, StatusCode::OK);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn delegate_grants_are_checked_before_dispatch() -> Result<(), BoxError> {
         use setjoin_authz::principals::DelegatePermission::{
-            FullAccess, ManageCalendar, Read, SendAs,
+            FullAccess, ManageCalendar, Read, SendAs, SendOnBehalf,
         };
         use std::cell::Cell;
 
@@ -941,12 +1090,34 @@ pub(super) mod tests {
                 true,
             ),
             (
+                SendAs,
+                sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
+                true,
+            ),
+            (
+                FullAccess,
+                sample("CreateItem").replace("SaveOnly", "SendOnly"),
+                false,
+            ),
+            (
                 FullAccess,
                 sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
                 false,
             ),
             (FullAccess, sample("SendItem"), false),
             (SendAs, sample("SendItem"), true),
+            (SendOnBehalf, sample("SendItem"), false),
+            (SendOnBehalf, sample("CreateItem"), false),
+            (
+                SendOnBehalf,
+                sample("CreateItem").replace("SaveOnly", "SendOnly"),
+                false,
+            ),
+            (
+                SendOnBehalf,
+                sample("CreateItem").replace("SaveOnly", "SendAndSaveCopy"),
+                false,
+            ),
         ];
         let denied = owner_only.into_iter().flat_map(|name| {
             [
@@ -980,6 +1151,57 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn submission_needs_a_separate_grant_to_read_content() -> Result<(), BoxError> {
+        use setjoin_authz::principals::DelegatePermission::{
+            FullAccess, Read, SendAs, SendOnBehalf,
+        };
+        for grant in [SendAs, SendOnBehalf] {
+            let sender = MailboxAuthority::Delegated([grant].into());
+            let reader = MailboxAuthority::Delegated([grant, Read].into());
+            let full = MailboxAuthority::Delegated([grant, FullAccess].into());
+            for name in [
+                "GetItem",
+                "FindItem",
+                "FindFolder",
+                "SyncFolderHierarchy",
+                "SyncFolderItems",
+                "ResolveNames",
+                "GetFolder",
+                "GetEvents",
+                "GetUserOofSettings",
+                "GetUserAvailability",
+                "FindConversation",
+                "GetConversationItems",
+            ] {
+                let reply = handle_authenticated(
+                    post(sample(name)),
+                    &sender,
+                    MAILBOX_ID,
+                    &context(),
+                    REQUEST_ID,
+                    |_, _| async { panic!("sender without read reached {name}") },
+                )
+                .await;
+                assert_status(&reply, StatusCode::FORBIDDEN);
+                assert_fault(reply, "ErrorAccessDenied").await?;
+                for authority in [&reader, &full] {
+                    let reply = handle_authenticated(
+                        post(sample(name)),
+                        authority,
+                        MAILBOX_ID,
+                        &context(),
+                        REQUEST_ID,
+                        |op, _| async move { success(op) },
+                    )
+                    .await;
+                    assert_status(&reply, StatusCode::OK);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn resolve_names_bounds_text_and_references_as_one_entry() -> Result<(), BoxError> {
         let resolve = |name: &str| sample("ResolveNames").replace("Alice", name);
         for name in [
@@ -988,7 +1210,10 @@ pub(super) mod tests {
             "&quot;Alice&quot;&#64;example.org",
             "&#x40;",
             "&lt;&gt;",
+            "\u{a0}&#x3000;Alice&#160;",
+            "&#x2003;&amp;\u{3000}",
             &format!("{}&amp;y", "x".repeat(250)),
+            &format!("{}ab&#65;", "漢".repeat(83)),
         ] {
             let xml = resolve(name);
             assert_eq!(
@@ -999,8 +1224,12 @@ pub(super) mod tests {
         for name in [
             "",
             " &#32;&#x9; ",
+            "\u{a0}\u{2003}\u{3000}",
+            "&#160;&#x2003;&#12288;",
+            "\u{2003}&#x3000;\t&#160;",
             "a<t:Name/>b",
             &format!("{}&amp;y", "x".repeat(251)),
+            &format!("{}&#65;", "漢".repeat(84)),
             &"&#64;".repeat(52),
         ] {
             assert_fault(
@@ -1106,9 +1335,8 @@ pub(super) mod tests {
         for valid in [
             ids(100),
             sync("512"),
-            page("Item", "500"),
-            page("Item", "1000"),
-            page("Folder", "1000"),
+            page("Item", "100"),
+            page("Folder", "100"),
             sample("ResolveNames").replace("Alice", &"x".repeat(256)),
         ] {
             assert!(read_operation(&mut post(valid)).await.is_ok());
@@ -1126,12 +1354,19 @@ pub(super) mod tests {
             sync("0"),
             sync("513"),
             sync("1e2"),
+            page("Item", "101"),
+            page("Folder", "101"),
+            page("Item", "500"),
+            page("Item", "1000"),
+            page("Folder", "1000"),
             page("Item", "1001"),
             page("Folder", "1001"),
             page("Item", "0"),
             page("Item", "-1"),
-            page("Item", "500").replace("m:IndexedPageItemView", "t:IndexedPageItemView"),
-            page("Item", "500").replace(
+            page("Item", "100").replace("m:IndexedPageItemView", "t:IndexedPageItemView"),
+            page("Folder", "100").replace("MaxEntriesReturned", "t:MaxEntriesReturned"),
+            page("Folder", "100").replace("IndexedPageFolderView", "IndexedPageItemView"),
+            page("Item", "100").replace(
                 "<m:ParentFolderIds>",
                 "<m:IndexedPageItemView MaxEntriesReturned='1'/><m:ParentFolderIds>",
             ),
@@ -1264,6 +1499,46 @@ pub(super) mod tests {
                 assert_status(&reply, expected);
             }
             assert_fault(reply, code).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_soap_framing_matches_the_validated_bytes() -> Result<(), BoxError> {
+        let op = Operation::GetItem;
+        for (status, code) in [
+            (StatusCode::OK, "NoError"),
+            (StatusCode::SERVICE_UNAVAILABLE, "ErrorServerBusy"),
+        ] {
+            let xml = ews_soap::response_envelope(op, code, None).map_err(|_| "bad fixture")?;
+            let mut reply = response::plain_response(xml.clone(), status, "https", REQUEST_ID);
+            let headers = reply.headers_mut();
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1"));
+            headers.append(header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+            headers.insert(header::TRAILER, HeaderValue::from_static("Digest"));
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+            }
+            for _ in 0..2 {
+                reply = finish(op, reply, &context(), REQUEST_ID).await;
+                assert_status(&reply, status);
+                let headers = reply.headers();
+                assert_eq!(headers.get_all(header::CONTENT_LENGTH).iter().count(), 1);
+                assert_eq!(headers[header::CONTENT_LENGTH], xml.len().to_string());
+                assert!(!headers.contains_key(header::TRANSFER_ENCODING));
+                assert!(!headers.contains_key(header::TRAILER));
+                assert!(!headers.contains_key(header::CONTENT_ENCODING));
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    assert_eq!(headers[header::RETRY_AFTER], "3");
+                }
+            }
+            let bytes = reply.into_body().collect().await?.to_bytes();
+            assert_eq!(bytes, xml.as_bytes());
         }
         Ok(())
     }

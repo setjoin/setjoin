@@ -13,6 +13,7 @@ use setjoin_presentation_format::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::external_editor::valid_lock;
 use crate::{deadline, invalid, sql, token_hash, token_hash_bytes, user_envelope, Launch};
 
 pub const CONTENT_TYPE: &str =
@@ -60,6 +61,7 @@ pub fn open<'a>(
     if expected_base_version_id <= 0
         || launch["versionId"] != expected_base_version_id
         || launch["canWrite"] != true
+        || launch.chunk_acl().is_none()
         || launch["contentType"] != CONTENT_TYPE
         || launch["size"] != bytes.len()
         || source_sha != token_hash_bytes(bytes)
@@ -296,17 +298,18 @@ impl PreparedSave<'_> {
     fn receipt(&self, result: Value) -> Result<Receipt, StatementFailure> {
         let version_id = result["versionId"]
             .as_i64()
-            .filter(|v| *v > 0)
+            .filter(|v| *v > self.base)
             .ok_or_else(invalid)?;
         let replayed = result["replayed"].as_bool().ok_or_else(invalid)?;
         let conflict = result["conflict"].as_bool().ok_or_else(invalid)?;
         let branch_id = match result.get("branchId") {
             Some(Value::Null) if !conflict => None,
-            Some(id) => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
-            None => return Err(invalid()),
+            Some(id) if conflict => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
+            _ => return Err(invalid()),
         };
         let class = if conflict { "branched" } else { "accepted" };
-        if !replayed && result["responseClass"] != class {
+        let check_class = !replayed || result.get("responseClass").is_some();
+        if check_class && result["responseClass"] != class {
             return Err(invalid());
         }
         Ok(Receipt {
@@ -330,8 +333,7 @@ impl PreparedSave<'_> {
         let actor = self.actor.get();
         let space = self.launch["spaceId"].as_i64().ok_or_else(invalid)?;
         let node = self.launch["fileNodeId"].as_i64().ok_or_else(invalid)?;
-        let epoch = self.launch["aclEpoch"].as_i64().ok_or_else(invalid)?;
-        let acl = self.launch["aclMode"] == "acl";
+        let (acl, epoch) = self.launch.chunk_acl().ok_or_else(invalid)?;
         let rows = if acl {
             tx.query_contract(&sql::CHUNK_SCOPE_ACL, &[&actor, &space, &node, &epoch])
                 .await?
@@ -386,9 +388,13 @@ impl PreparedSave<'_> {
         let Ok(key) = self.operation_key(user.user(), request.operation_key) else {
             return CommandOutcome::RolledBack(Rejection::Body(invalid()));
         };
+        if request.lock.is_some_and(|v| !valid_lock(v.as_bytes())) {
+            return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+        }
         let env = user_envelope(user.user(), user.generation(), request.operation_id);
-        factory
-            .run_user_effect_write(user, &env, deadline(), async move |tx| {
+        let mut replay = None;
+        let outcome = factory
+            .run_user_effect_write(user, &env, deadline(), async |tx| {
                 let launch = self.launch["launchId"].as_str().ok_or_else(invalid)?;
                 let hash = token_hash(request.token);
                 let lock = request.lock.map(token_hash);
@@ -407,8 +413,10 @@ impl PreparedSave<'_> {
                     .ok_or_else(invalid)?
                     .try_get(0)
                     .map_err(|_| invalid())?;
-                let scope = if needed {
-                    Some(self.register(tx).await?)
+                let staged = if needed {
+                    let scope = self.register(tx).await?;
+                    let before = crate::change_seq(tx, self.actor, launch).await?;
+                    Some((scope, before))
                 } else {
                     None
                 };
@@ -437,15 +445,24 @@ impl PreparedSave<'_> {
                     return Err(invalid());
                 }
                 let receipt = self.receipt(serde_json::from_str(&raw).map_err(|_| invalid())?)?;
-                if !receipt.replayed {
-                    let scope = scope.ok_or_else(invalid)?;
-                    for (sha, &offset) in &self.chunks.offsets {
-                        put(format!("drive/{scope}/{sha}"), self.chunk(offset)).await?;
+                if receipt.replayed {
+                    if staged.is_some() {
+                        replay = Some(receipt);
+                        return Err(invalid());
                     }
+                    return Ok(receipt);
+                }
+                let (scope, before) = staged.ok_or_else(invalid)?;
+                if crate::change_seq(tx, self.actor, launch).await? <= before {
+                    return Err(invalid());
+                }
+                for (sha, &offset) in &self.chunks.offsets {
+                    put(format!("drive/{scope}/{sha}"), self.chunk(offset)).await?;
                 }
                 Ok(receipt)
             })
-            .await
+            .await;
+        crate::finish_save(outcome, replay)
     }
 }
 

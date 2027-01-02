@@ -1,7 +1,7 @@
 -- CA reachability is one serialized transaction invariant across policy writes,
 -- break-glass, admin authority, user-group exclusions, and user enablement.
 BEGIN;
-SELECT plan(37);
+SELECT plan(42);
 
 SELECT has_function('public', 'ca_reachability_fence', ARRAY[]::text[],
   'CA reachability advisory-fence helper is loaded');
@@ -97,6 +97,7 @@ INSERT INTO admin_role_assignments(user_id,role_group_id,expires_at,eligible,act
 INSERT INTO user_group_members(user_id,group_id) VALUES(81221,51221);
 UPDATE system_config SET value='[]'::jsonb WHERE key='ca_break_glass_user_ids';
 
+SET LOCAL ROLE setjoin_worker;
 SELECT throws_ok(
   $$SELECT ca_lockout_guard('on','global','{"action":"block"}'::jsonb,
       '[81223]'::jsonb,'[]'::jsonb)$$,
@@ -112,6 +113,8 @@ SELECT throws_ok(
       '[81225]'::jsonb,'[]'::jsonb)$$,
   'BZ080', NULL,
   'disabled admin cannot be the sole reachable escape path');
+
+RESET ROLE;
 
 -- V222 invokes this exact revalidator before recording the migration. A row
 -- admitted by the old finite-expiry rule therefore makes upgrade fail closed.
@@ -134,6 +137,31 @@ SELECT (ca_policy_upsert(
   "scope_type":"global","conditions":{},"actions":{"action":"block"},
   "exclude_users":[],"exclude_groups":[51221]}$policy$::jsonb
 )->>'id')::bigint;
+
+-- Only 81221 can escape. App scope 81222 cannot see that admin or membership.
+SET CONSTRAINTS ALL IMMEDIATE;
+SET CONSTRAINTS ALL DEFERRED;
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '81222';
+SELECT is((SELECT array_agg(id) FROM users WHERE id IN (81221,81222)),
+  ARRAY[81222::bigint], 'the app sees only the scoped user');
+INSERT INTO user_group_members(user_id,group_id) VALUES(81222,51222);
+SET CONSTRAINTS ALL IMMEDIATE;
+SELECT is((SELECT array_agg(group_id) FROM user_group_members WHERE group_id IN (51221,51222)),
+  ARRAY[51222::bigint], 'deferred app membership write succeeds with only a foreign group escape');
+UPDATE users SET enabled=false WHERE id=81222;
+SELECT is((SELECT enabled FROM users WHERE id=81222), false,
+  'the app can disable its own user while a foreign admin remains reachable');
+UPDATE users SET enabled=true WHERE id=81222;
+DELETE FROM user_group_members WHERE user_id=81222 AND group_id=51222;
+SET LOCAL app.current_user_id = '81221';
+SELECT throws_ok(
+  $$DELETE FROM user_group_members WHERE user_id=81221 AND group_id=51221$$,
+  'BZ080', NULL, 'the app cannot remove its own membership when it is the last escape');
+SELECT is((SELECT count(*) FROM user_group_members WHERE user_id=81221 AND group_id=51221),
+  1::bigint, 'rejected app removal rolls back the last escape');
+RESET ROLE;
+SET CONSTRAINTS ALL DEFERRED;
 
 SET CONSTRAINTS trg_ca_reachability_user_groups_validate IMMEDIATE;
 SELECT throws_ok(

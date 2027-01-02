@@ -9,7 +9,7 @@ pub(super) struct Spec {
     pub wanted: u16,
 }
 pub(super) fn spec(route: &str, label: &str) -> Spec {
-    if matches!(route, "session" | "executable") {
+    if matches!(route, "session" | "executable" | "roundtrip") {
         return spec("options", "success");
     }
     if route == "entitlement" {
@@ -165,10 +165,27 @@ pub(super) fn spec(route: &str, label: &str) -> Spec {
                 ));
                 s.wanted=403;
             },
-            "attendees"=>s.body=s.body.replace("END:VEVENT","ATTENDEE;CN=Guest;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:guest@example.test\r\nEND:VEVENT"),
-            "todo-date"=>s.body=s.body.replace("VEVENT","VTODO").replace("END:VTODO","DUE;VALUE=DATE:21000103\r\nEND:VTODO"),
+            "attendees"=>s.body=s.body.replace("END:VEVENT", concat!(
+                "ATTENDEE;CN=Guest;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:guest@example.test\r\n",
+                "ATTENDEE;CN=Team\r\n  Member:mailto:member@example.test\r\n",
+                "ATTENDEE;CN=Room;ROLE=NON-PARTICIPANT;RSVP=FALSE:mailto:room@example.test\r\n",
+                "END:VEVENT"
+            )),
+            "todo-date"=>s.body=s.body.replace("VEVENT","VTODO").replace(
+                "DTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z",
+                "DTSTART;VALUE=DATE:21000102\r\nDUE;VALUE=DATE:21000103",
+            ),
+            "todo-mixed-dates"=>{
+                s.body=s.body.replace("VEVENT","VTODO").replace("END:VTODO","DUE;VALUE=DATE:21000103\r\nEND:VTODO");
+                s.wanted=400;
+            },
             "recurrence-invalid"|"recurrence-parameters"=>{
-                let rid=if label=="recurrence-invalid" {"RECURRENCE-ID:21000103T100000Z,21000104T100000Z"} else {"RECURRENCE-ID;VALUE=DATE-TIME;VALUE=DATE:21000103T100000Z"};
+                let rid=if label=="recurrence-invalid" {
+                    s.wanted=400;
+                    "RECURRENCE-ID:21000103T100000Z,21000104T100000Z"
+                } else {
+                    "RECURRENCE-ID;VALUE=DATE-TIME;VALUE=DATE:21000103T100000Z"
+                };
                 s.body=s.body.replace("END:VEVENT",&format!("RRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\n{rid}\r\nDTSTART:21000103T120000Z\r\nDTEND:21000103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT"));
             },
             "recurring"=>s.body=s.body.replace("END:VEVENT","RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:21000104T100000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nRECURRENCE-ID:21000103T100000Z\r\nDTSTART:21000103T120000Z\r\nDTEND:21000103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT"),

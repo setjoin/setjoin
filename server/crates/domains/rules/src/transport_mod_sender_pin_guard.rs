@@ -364,10 +364,20 @@ impl<'a> Guard<'a> {
         live: &Snapshot<'_>,
         now: i64,
     ) -> Result<(), Denial> {
+        let update = self.refresh_policy(queue, live, now);
         if now >= self.deadline {
             self.finish(queue, Denial::Expired);
             return Err(Denial::Expired);
         }
+        update
+    }
+
+    fn refresh_policy(
+        &mut self,
+        queue: &mut TenantQueue,
+        live: &Snapshot<'_>,
+        now: i64,
+    ) -> Result<(), Denial> {
         if live.state != Some(State::Enabled) {
             return Err(Denial::NotEnabled);
         }
@@ -396,10 +406,6 @@ impl<'a> Guard<'a> {
         self.deadline = deadline;
         self.quorum = self.quorum.max(policy.quorum);
         queue.last_now = now;
-        if now >= self.deadline {
-            self.finish(queue, Denial::Expired);
-            return Err(Denial::Expired);
-        }
         Ok(())
     }
 
@@ -1093,6 +1099,38 @@ mod tests {
         assert_eq!(approve(&mut guard, &mut queue, &short, 2, 12), Err(Expired));
         assert_eq!(
             guard.release(&mut queue, &live, message(1), 12),
+            Err(Expired)
+        );
+        assert!(queue.slots.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_prevents_backdated_handoff_of_another_pending_message() -> Result<(), Denial> {
+        let members = roster();
+        let first = snapshot(message(1), &members);
+        let second = snapshot(message(2), &members);
+        let mut queue = TenantQueue::new(7, 2)?;
+        let mut one = queued(&mut queue, first);
+        let mut two = queued(&mut queue, second);
+        assert_eq!(
+            approve(&mut two, &mut queue, &second, 2, 18)?,
+            Outcome::Pending
+        );
+        assert_eq!(
+            approve(&mut two, &mut queue, &second, 3, 19)?,
+            Outcome::QuorumReached
+        );
+        assert_eq!(
+            one.release(&mut queue, &first, message(1), 20),
+            Err(Expired)
+        );
+        assert_eq!(
+            two.release(&mut queue, &second, message(2), 19),
+            Err(InvalidClock)
+        );
+        assert_eq!(
+            two.release(&mut queue, &second, message(2), 20),
             Err(Expired)
         );
         assert!(queue.slots.is_empty());

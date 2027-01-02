@@ -8,6 +8,8 @@
 //! Copy and recovery populate staging/reconciliation data only. Neither grants
 //! a second production writer. Reload after a conflict or unknown outcome.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
@@ -177,14 +179,23 @@ impl Progress {
             .through
             .checked_sub(batch.after)
             .ok_or(Error::InvalidCheckpoint)?;
+        let claimed_utc = claim
+            .expires_utc
+            .checked_sub(i64::from(state.policy.lease_secs))
+            .ok_or(Error::InvalidCheckpoint)?;
         if batch.scope != state.scope
             || batch.side != side
             || batch.through > self.head
             || !(1..=u64::from(state.policy.batch_size)).contains(&count)
             || !(2..state.revision).contains(&claim.generation)
-            || claim.expires_utc <= 0
+            || !(1..=state.updated_utc).contains(&claimed_utc)
             || receipt.sha256 == [0; 32]
         {
+            return Err(Error::InvalidCheckpoint);
+        }
+        // Only the revision immediately after a claim is known to be its
+        // checkpoint. Later updates may legitimately outlive the lease.
+        if claim.generation == state.revision - 1 && claim.expires_utc <= state.updated_utc {
             return Err(Error::InvalidCheckpoint);
         }
         Ok(())
@@ -296,11 +307,20 @@ impl State {
         }
         self.source.validate(self, Side::Source)?;
         self.target.validate(self, Side::Target)?;
-        let (_, progress) = self.active();
+        let (side, progress) = self.active();
         match self.pending {
             Pending::Idle if progress.cursor() == progress.head => Ok(()),
             Pending::Waiting { due_utc, through } if due_utc > 0 => {
                 self.batch(through)?;
+                // Later writes can shorten the remaining wait but never extend it.
+                let max_wait = match (through, side) {
+                    (Some(_), _) => p.retry_secs,
+                    (None, Side::Target) => p.delta_delay_secs,
+                    (None, Side::Source) => 0,
+                };
+                if due_utc - self.updated_utc > i64::from(max_wait) {
+                    return Err(Error::InvalidCheckpoint);
+                }
                 deadline(due_utc.max(self.updated_utc), p.lease_secs)?;
                 Ok(())
             }
@@ -313,6 +333,15 @@ impl State {
                     && c.expires_utc > 0
                     && c.batch == self.batch(Some(c.batch.through))? =>
             {
+                let claimed_utc = c.expires_utc - i64::from(p.lease_secs);
+                if !(1..=self.updated_utc).contains(&claimed_utc)
+                    || (c.generation == self.revision && claimed_utc != self.updated_utc)
+                {
+                    return Err(Error::InvalidCheckpoint);
+                }
+                if c.batch.through < progress.head {
+                    deadline(self.updated_utc, p.lease_secs)?;
+                }
                 Ok(())
             }
             _ => Err(Error::InvalidCheckpoint),
@@ -337,6 +366,7 @@ impl State {
 pub struct Fence {
     state: State,
     version: Version,
+    expired_generation: AtomicU64,
 }
 
 impl Fence {
@@ -373,7 +403,11 @@ impl Fence {
             other => other,
         })?;
         store.commit(None, version, &bytes, Effect::Start)?;
-        Ok(Self { state, version })
+        Ok(Self {
+            state,
+            version,
+            expired_generation: AtomicU64::new(0),
+        })
     }
 
     pub fn resume(store: &mut impl Store, scope: Scope) -> Result<Self, Error> {
@@ -391,7 +425,11 @@ impl Fence {
         if actual != version || canonical != bytes {
             return Err(Error::InvalidCheckpoint);
         }
-        Ok(Self { state, version })
+        Ok(Self {
+            state,
+            version,
+            expired_generation: AtomicU64::new(0),
+        })
     }
 
     pub fn version(&self) -> Version {
@@ -411,6 +449,16 @@ impl Fence {
     fn check_time(&self, now_utc: i64) -> Result<(), Error> {
         if now_utc < self.state.updated_utc {
             return Err(Error::ClockRegression);
+        }
+        // Observing expiry need not commit a revision. A clock rollback must
+        // still never revive that generation on this fence.
+        if let Pending::Leased(c) = self.state.pending {
+            if now_utc >= c.expires_utc {
+                self.expired_generation
+                    .store(c.generation, Ordering::Relaxed);
+            } else if self.expired_generation.load(Ordering::Relaxed) == c.generation {
+                return Err(Error::ClockRegression);
+            }
         }
         Ok(())
     }
@@ -571,6 +619,7 @@ impl Fence {
         claim: Claim,
         now_utc: i64,
     ) -> Result<(), Error> {
+        self.check_time(now_utc)?;
         self.require_live(claim, now_utc)?;
         let mut next = self.next(now_utc)?;
         next.pending = Pending::Waiting {

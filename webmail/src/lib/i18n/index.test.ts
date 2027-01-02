@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { t, setLocale, registerBundle, localeCode, meta, formatNumber, formatDate, formatRelativeTime, formatMessage, dir } from './index';
+import { SvelteSet } from 'svelte/reactivity';
+import {
+	t, setLocale, switchLocale, bootstrapLocale, registerBundle, localeCode, meta, formatNumber,
+	formatDate, formatRelativeTime, formatMessage, dir, type Locale
+} from './index';
 
 describe('i18n framework', () => {
 	beforeEach(() => {
@@ -9,6 +13,64 @@ describe('i18n framework', () => {
 	// ── Active-catalog switching (test setup preloads isolated chunks) ──
 
 	describe('preloaded catalog switching', () => {
+		it('keeps the previous locale if persistence fails', async () => {
+			const error = new DOMException('Storage full', 'QuotaExceededError');
+			vi.stubGlobal('localStorage', { setItem() { throw error; } });
+			try {
+				await expect(switchLocale('de')).rejects.toBe(error);
+				expect(localeCode()).toBe('en-US');
+				expect(t('tags.Inbox')).toBe('Inbox');
+				expect(document.documentElement.lang).toBe('en');
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
+		it('keeps a committed switch when the push worker has detached', async () => {
+			const postMessage = vi.fn(() => { throw new DOMException('Detached', 'InvalidStateError'); });
+			vi.stubGlobal('navigator', { serviceWorker: { controller: { postMessage } } });
+			try {
+				await switchLocale('de');
+				expect(postMessage).toHaveBeenCalledWith({ type: 'SETJOIN_PUSH_LOCALE', locale: 'de' });
+				expect(localeCode()).toBe('de-DE');
+				expect(t('tags.Inbox')).toBe('Posteingang');
+				expect(document.documentElement.lang).toBe('de');
+				expect(localStorage.getItem('locale')).toBe('de');
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
+		it('waits for the winning catalog when a switch supersedes bootstrap', async () => {
+			const boot = bootstrapLocale('de');
+			const pending = switchLocale('zh');
+			expect(await boot).toBe('zh');
+			expect(t('tags.Inbox')).toBe('收件箱');
+			expect(document.documentElement.lang).toBe('zh');
+			await pending;
+		});
+
+		it('does not let pending loads overwrite a newer synchronous choice', async () => {
+			const boot = bootstrapLocale('en');
+			const pending = switchLocale('de');
+			setLocale('zh');
+			await pending;
+			expect(await boot).toBe('zh');
+			expect(localeCode()).toBe('zh-CN');
+			expect(t('tags.Inbox')).toBe('收件箱');
+			expect(document.documentElement.lang).toBe('zh');
+			expect(localStorage.getItem('locale')).toBe('zh');
+		});
+
+		it('rejects inherited locale names before reading the catalog cache', async () => {
+			const invalid = 'constructor' as Locale;
+			expect(() => setLocale(invalid)).toThrow('Unsupported locale');
+			await expect(switchLocale(invalid)).rejects.toThrow('Unsupported locale');
+			expect(localeCode()).toBe('en-US');
+			expect(t('tags.Inbox')).toBe('Inbox');
+			expect(localStorage.getItem('locale')).toBe('en');
+		});
+
 		it('zh and de resolve synchronously after the test-only preload', () => {
 			setLocale('zh');
 			expect(t('tags.Inbox')).not.toBe('tags.Inbox'); // resolved, not the raw key
@@ -113,6 +175,8 @@ describe('i18n framework', () => {
 
 		it('returns key string when no translation exists', () => {
 			expect(t('tags.UnknownTag')).toBe('tags.UnknownTag');
+			expect(t('constructor')).toBe('constructor');
+			expect(t('__proto__', {})).toBe('__proto__');
 		});
 	});
 
@@ -407,6 +471,14 @@ describe('i18n framework', () => {
 	// ── A6: t() with ICU auto-detection ──
 
 	describe('t() with ICU auto-detection (A6)', () => {
+		it('inserts mail fields literally without expanding replacement tokens or nested parameters', () => {
+			const sender = '$& {subject}';
+			const subject = "$$ $` $' {sender}";
+			const expected = `message from ${sender}: ${subject}`;
+			expect(t('inbox.row.read', { sender, subject })).toBe(expected);
+			expect(t('inbox.row.read', { subject, sender })).toBe(expected);
+		});
+
 		it('detects plural syntax and delegates to formatMessage', () => {
 			registerBundle('de', {
 				'test.plural': '{count, plural, =0{No users} one{1 user} other{{count} users}}',
@@ -473,6 +545,20 @@ describe('i18n framework', () => {
 	// ── B1: detectLocale browser-language auto-detection (§11.2) ──
 
 	describe('detectLocale() — browser language detection', () => {
+		it.each([
+			{ languages: ['fr', 'EN-GB', 'de', 'zh'], expected: 'en' },
+			{ languages: ['fr', 'de-AT', 'en'], expected: 'de' }
+		])('uses the first supported browser preference in $languages when storage is denied', async ({ languages, expected }) => {
+			const { detectLocale } = await import('./index');
+			vi.stubGlobal('navigator', { languages });
+			vi.stubGlobal('localStorage', { getItem() { throw new DOMException('Denied', 'SecurityError'); } });
+			try {
+				expect(detectLocale()).toBe(expected);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
 		it('returns stored locale when localStorage has a valid value', async () => {
 			const { detectLocale } = await import('./index');
 			localStorage.setItem('locale', 'zh');
@@ -722,34 +808,73 @@ describe('i18n framework', () => {
 			expect(deLen).toBe(enLen);
 		});
 
-		it('all three bundles keep simple placeholder parity for every key', async () => {
+		function placeholderNames(text: string): string[] {
+			if (!text.includes('{')) return [];
+			const names = new SvelteSet<string>();
+			const icu = text.includes(', plural,') || text.includes(', select,');
+			let depth = 0;
+			for (const brace of text.matchAll(/[{}]/g)) {
+				if (brace[0] === '}') {
+					depth--;
+					continue;
+				}
+				// ICU alternates arguments and branch bodies. In one{Ready}, Ready
+				// is text, but in other{{name}} the inner braces name an argument.
+				// Plain t() replaces {name} even inside {{name}}.
+				if (!icu || depth % 2 === 0) {
+					const argument = /^\{([A-Za-z_]\w*)(?:\}|, (?:plural|select),)/.exec(text.slice(brace.index));
+					if (argument) names.add(argument[1]);
+				}
+				depth++;
+			}
+			return [...names].sort();
+		}
+
+		it('distinguishes ICU arguments from branch text and includes nested placeholders', () => {
+			expect(placeholderNames('{state, select, ready{Ready} other{{name} has {n, plural, one{one} other{#}}}}'))
+				.toEqual(['n', 'name', 'state']);
+			expect(placeholderNames('{{name}} and {{suggestion}}')).toEqual(['name', 'suggestion']);
+		});
+
+		it('all three bundles keep simple and ICU placeholder parity for every key', async () => {
 			const enBundle = (await import('./en')).default as Record<string, string>;
 			const zhBundle = (await import('./zh')).default as Record<string, string>;
 			const deBundle = (await import('./de')).default as Record<string, string>;
-			const simpleParams = (text: string): string[] =>
-				[
-					...new Set(
-						[...text.matchAll(/(?<!\{)\{([A-Za-z_][\w]*)\}(?!\})/g)].map(
-							(match) => match[1]
-						)
-					)
-				].sort();
 			const mismatches: string[] = [];
-			for (const key of Object.keys(enBundle)) {
-				const english = enBundle[key];
-				if (english.includes(', plural,') || english.includes(', select,')) continue;
-				const expected = simpleParams(english);
+			for (const [key, english] of Object.entries(enBundle)) {
+				const expected = placeholderNames(english);
 				for (const [code, bundle] of [
 					['zh', zhBundle],
 					['de', deBundle]
 				] as const) {
-					const actual = simpleParams(bundle[key] ?? '');
-					if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-						mismatches.push(`${code}:${key}`);
+					const translation = bundle[key];
+					if (translation === undefined || (english.trim() && !translation.trim())) {
+						mismatches.push(`${code}:${key} missing translation`);
+						continue;
+					}
+					const actual = placeholderNames(translation);
+					if (actual.join(',') !== expected.join(',')) {
+						mismatches.push(`${code}:${key} expected [${expected}], got [${actual}]`);
 					}
 				}
 			}
 			expect(mismatches).toEqual([]);
+		});
+
+		it('keeps catalog messages free of HTML tags and interpolated tag names', async () => {
+			const catalogs = {
+				en: (await import('./en')).default,
+				zh: (await import('./zh')).default,
+				de: (await import('./de')).default
+			};
+			const markup: string[] = [];
+			for (const [code, bundle] of Object.entries(catalogs)) {
+				for (const [key, text] of Object.entries(bundle)) {
+					// Allow numeric comparisons such as "<1 min".
+					if (/<[a-z!/?{]/i.test(text)) markup.push(`${code}:${key}`);
+				}
+			}
+			expect(markup).toEqual([]);
 		});
 
 		it('resolves #904 interpolations and plural counts in every locale', () => {

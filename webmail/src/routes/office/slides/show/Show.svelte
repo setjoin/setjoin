@@ -74,7 +74,8 @@
 		if (invalid) return;
 		const result = zoom(timeline, { index, returns }, target);
 		returns = result.returns;
-		seek(timeline.cues[result.index].startMs);
+		// Previous may already have reached the return slide. Pop it without restarting the cue.
+		if (result.index !== index) seek(timeline.cues[result.index].startMs);
 	}
 
 	function edit(timing: Timing | null) {

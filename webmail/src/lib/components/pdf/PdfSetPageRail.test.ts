@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { flushSync, tick } from 'svelte';
 import { goto } from '$app/navigation';
 import { setLocale } from '$lib/i18n';
 import { createHistory } from '$lib/pdf/operations';
+import type { PageCommand, PdfPages } from '$lib/pdf/types';
 import { user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import type { JmapSession } from '$lib/types/jmap';
@@ -33,6 +34,13 @@ function railButtons() {
 	return within(screen.getByRole('region', { name: 'Sample pages' })).getAllByRole('button');
 }
 
+// Dispatch synchronously so the next event can precede Svelte's DOM update.
+function dispatchRailKey(button: HTMLElement, key: string, shiftKey = false) {
+	const event = new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true });
+	button.dispatchEvent(event);
+	expect(event.defaultPrevented).toBe(true);
+}
+
 function action(name: string) {
 	return within(screen.getByRole('toolbar', { name: 'Page actions' })).getByRole('button', { name });
 }
@@ -49,7 +57,7 @@ afterEach(() => {
 describe('PdfSet Phase A', () => {
 	it('names the sample shell and its rendering boundary without simulating a document', () => {
 		const { container } = openShell();
-		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('PdfSet / 版集');
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('PdfSet / 合集 PDF');
 		expect(screen.getByText(/Phase A/)).toBeVisible();
 		expect(screen.getByText(/Phase B.*WASM.*#1521/)).toBeVisible();
 		expect(container.querySelector('canvas, iframe, object, embed')).toBeNull();
@@ -83,6 +91,224 @@ describe('PdfSet Phase A', () => {
 		expect(second).not.toHaveTextContent('Deleted');
 		expect(second).toHaveFocus();
 		expect(screen.getByRole('status')).toHaveTextContent('Unverified');
+	});
+
+	it('applies a same-turn Delete to the newly selected page before focus catches up', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown');
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).not.toHaveTextContent('Deleted');
+		expect(second).toHaveTextContent('Deleted');
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(second).toHaveFocus();
+		await fireEvent.click(action('Undo'));
+		expect(second).not.toHaveTextContent('Deleted');
+		expect(action('Undo')).toBeDisabled();
+	});
+
+	it('applies a same-turn Delete to the moved page and undoes only that deletion', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+		await fireEvent.click(action('Undo'));
+		expect(railButtons()[1]).toBe(first);
+		expect(first).not.toHaveTextContent('Deleted');
+	});
+
+	it('navigates from the new position before a keyboard move has rendered', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		await tick();
+		expect(railButtons()[0]).toBe(second);
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(second).toHaveFocus();
+		expect(first).toHaveAttribute('tabindex', '-1');
+	});
+
+	it('does not reclaim focus after it leaves the rail during a move', async () => {
+		openShell();
+		const [first] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		rotate.focus();
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(rotate).toHaveFocus();
+	});
+
+	it('respects an explicit blur while arrow navigation is pending', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown');
+		first.blur();
+		await tick();
+		expect(second).toHaveAttribute('aria-current', 'page');
+		expect(document.body).toHaveFocus();
+	});
+
+	it('respects an explicit blur inside the keyboard move callback', async () => {
+		const pages: PdfPages = [
+			{ id: 'a', sourceIndex: 0, rotationDeg: 0, deleted: false },
+			{ id: 'b', sourceIndex: 1, rotationDeg: 0, deleted: false }
+		];
+		const onCommand = vi.fn<(command: PageCommand, index: number) => void>(() => {
+			railButtons()[0].blur();
+		});
+		const { rerender } = render(PdfSetPageRail, {
+			pages, selectedId: 'a', onSelect: vi.fn(), onCommand
+		});
+		const [first] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		expect(onCommand).toHaveBeenCalledWith('moveLater', 0);
+		await rerender({ pages: [pages[1], pages[0]] });
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		expect(document.body).toHaveFocus();
+	});
+
+	it('respects an explicit blur before a keyboard reorder renders', async () => {
+		openShell();
+		const [first] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		first.blur();
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		expect(document.body).toHaveFocus();
+	});
+
+	it('drops the pending Delete target on a null-target blur before reinsertion', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		first.dispatchEvent(new FocusEvent('blur', { relatedTarget: null }));
+		first.dispatchEvent(new FocusEvent('focus'));
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+	});
+
+	it('drops the pending Delete target on explicit blur after reinsertion but before tick', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		flushSync();
+		expect(railButtons()[1]).toBe(first);
+		expect(second).toHaveAttribute('aria-current', 'page');
+		first.focus();
+		first.blur();
+		first.focus();
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+		expect(first).toHaveFocus();
+	});
+
+	it.each([false, true])('targets Delete at the refocused page after reinsertion without a second blur (focusin stopped = %s)', async (stopFocusIn) => {
+		openShell();
+		const [first, second] = railButtons();
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		dispatchRailKey(first, 'ArrowUp');
+		flushSync();
+		expect(railButtons()[1]).toBe(first);
+		expect(second).toHaveAttribute('aria-current', 'page');
+		// Model focus returning after the browser dropped it during reinsertion.
+		if (stopFocusIn) first.addEventListener('focusin', (event) => event.stopPropagation(), { once: true });
+		first.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+	});
+
+	it('does not reclaim focus after a toolbar control receives and releases it following reinsertion', async () => {
+		openShell();
+		const [first] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		flushSync();
+		expect(railButtons()[1]).toBe(first);
+		rotate.focus();
+		expect(rotate).toHaveFocus();
+		rotate.blur();
+		await tick();
+		expect(document.body).toHaveFocus();
+	});
+
+	it('does not reclaim focus when a toolbar control takes and releases it during a move', async () => {
+		openShell();
+		const [first] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown', true);
+		rotate.focus();
+		rotate.blur();
+		await tick();
+		expect(railButtons()[1]).toBe(first);
+		expect(document.body).toHaveFocus();
+	});
+
+	it('discards the pending keyboard target when focus leaves and returns before Delete', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		const rotate = action('Rotate 90° clockwise');
+		first.focus();
+		dispatchRailKey(first, 'ArrowDown');
+		rotate.focus();
+		first.focus();
+		dispatchRailKey(first, 'Delete');
+		await tick();
+		expect(first).toHaveTextContent('Deleted');
+		expect(second).not.toHaveTextContent('Deleted');
+		expect(first).toHaveFocus();
+	});
+
+	it('keeps a single tab stop without claiming a selection when the selected page is absent', async () => {
+		const onSelect = vi.fn();
+		const { rerender } = render(PdfSetPageRail, {
+			pages: [
+				{ id: 'a', sourceIndex: 0, rotationDeg: 0, deleted: false },
+				{ id: 'b', sourceIndex: 1, rotationDeg: 0, deleted: false }
+			],
+			selectedId: 'missing', onSelect, onCommand: vi.fn()
+		});
+		const [first, second] = railButtons();
+		expect(first).toHaveAttribute('tabindex', '0');
+		expect(second).toHaveAttribute('tabindex', '-1');
+		expect(first).not.toHaveAttribute('aria-current');
+		expect(second).not.toHaveAttribute('aria-current');
+		expect(onSelect).not.toHaveBeenCalled();
+		await rerender({ selectedId: 'b' });
+		expect(first).toHaveAttribute('tabindex', '-1');
+		expect(second).toHaveAttribute('tabindex', '0');
+		expect(second).toHaveAttribute('aria-current', 'page');
 	});
 
 	it('shares history between the toolbar and keyboard, including after moving the last page', async () => {
@@ -127,6 +353,71 @@ describe('PdfSet Phase A', () => {
 		await fireEvent.keyDown(button, { key: 'Delete', isComposing: true });
 		expect(onCommand).not.toHaveBeenCalled();
 		expect(onSelect).not.toHaveBeenCalled();
+	});
+
+	it('keeps selection and redo when a second toolbar event arrives before the DOM updates', async () => {
+		openShell();
+		const [first, second] = railButtons();
+		await fireEvent.click(action('Move later'));
+		expect(railButtons()[1]).toBe(first);
+		const earlier = action('Move earlier');
+		expect(earlier).toBeEnabled();
+		// Undo returns the selected page to the first position in the same turn.
+		action('Undo').click();
+		earlier.click();
+		await tick();
+		expect(railButtons()[0]).toBe(first);
+		expect(railButtons()[1]).toBe(second);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		expect(action('Move earlier')).toBeDisabled();
+		expect(action('Undo')).toBeDisabled();
+		expect(action('Redo')).toBeEnabled();
+		await fireEvent.click(action('Redo'));
+		expect(railButtons()[1]).toBe(first);
+		expect(first).toHaveAttribute('aria-current', 'page');
+		await fireEvent.keyDown(first, { key: 'r' });
+		expect(first).toHaveTextContent('90°');
+		expect(second).toHaveAccessibleName(/Source page 2\s+0°/);
+	});
+
+	it('does not delete a page through a stale Restore button after same-turn Undo', async () => {
+		openShell();
+		const [first] = railButtons();
+		await fireEvent.click(action('Delete page'));
+		const restore = action('Restore page');
+		action('Undo').click();
+		restore.click();
+		await tick();
+		expect(first).not.toHaveTextContent('Deleted');
+		expect(action('Undo')).toBeDisabled();
+		expect(action('Redo')).toBeEnabled();
+		await fireEvent.click(action('Redo'));
+		expect(first).toHaveTextContent('Deleted');
+		await fireEvent.click(action('Restore page'));
+		expect(first).not.toHaveTextContent('Deleted');
+	});
+
+	it('leaves IME and canceled arrow keys out of thumbnail selection and history', async () => {
+		openShell();
+		const [first, second, third] = railButtons();
+		first.focus();
+		await fireEvent.keyDown(first, { key: 'ArrowRight' });
+		expect(second).toHaveFocus();
+
+		expect(await fireEvent.keyDown(second, { key: 'ArrowRight', isComposing: false, keyCode: 229 })).toBe(true);
+		const canceled = new KeyboardEvent('keydown', {
+			key: 'ArrowUp', shiftKey: true, bubbles: true, cancelable: true
+		});
+		canceled.preventDefault();
+		await fireEvent(second, canceled);
+		expect(action('Undo')).toBeDisabled();
+		expect(railButtons()[1]).toBe(second);
+		expect(second).toHaveFocus();
+		expect(second).toHaveAttribute('aria-current', 'page');
+
+		await fireEvent.keyDown(second, { key: 'ArrowRight' });
+		expect(third).toHaveFocus();
+		expect(third).toHaveAttribute('aria-current', 'page');
 	});
 
 	it('updates localized labels in place without losing the selected page', async () => {

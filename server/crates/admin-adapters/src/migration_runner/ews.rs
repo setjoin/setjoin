@@ -2,10 +2,11 @@
 use super::{
     ews_xml::{messages, single, Element},
     microsoft::{mail_state, validate_id, validate_mail, Folder, FolderTree},
-    Batch, Change, Checkpoint, ItemKind, SourceItem,
+    Batch, Change, Checkpoint, ItemKind, SourceItem, UNSAFE,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use setjoin_mailboxes::private_policy::is_blocked_ip;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,6 +17,7 @@ use std::{
 
 const SOAP_LIMIT: usize = 16 << 20;
 const SOAP_TOO_LARGE: &str = "EWS response exceeds 16 MiB limit";
+const RESYNC_REQUIRED: &str = "EWS SyncState is invalid or expired; full resync required";
 
 enum SoapBody {
     Xml(String),
@@ -50,12 +52,27 @@ impl reqwest::dns::Resolve for PolicyResolver {
                     !setjoin_mailboxes::private_policy::dial_allowed(&hosts, &cidrs, &host, a.ip())
                 })
             {
-                return Err(std::io::Error::other(super::UNSAFE).into());
+                return Err(std::io::Error::other(UNSAFE).into());
             }
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
+
+// Literal addresses bypass PolicyResolver. Check the exact URL passed to reqwest.
+fn ews_target(raw: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw).map_err(|_| UNSAFE)?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err(UNSAFE);
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) if is_blocked_ip(ip.into()) => Err(UNSAFE),
+        Some(url::Host::Ipv6(ip)) if is_blocked_ip(ip.into()) => Err(UNSAFE),
+        None => Err(UNSAFE),
+        _ => Ok(url),
+    }
+}
+
 pub struct EwsConnector {
     cfg: EwsConfig,
     client: reqwest::Client,
@@ -64,6 +81,7 @@ pub struct EwsConnector {
     states: BTreeMap<String, String>,
     legacy: BTreeMap<String, String>,
     seen_states: BTreeSet<[u8; 32]>,
+    resync_required: bool,
 }
 impl EwsConnector {
     fn validate(cfg: &EwsConfig) -> Result<(), String> {
@@ -105,6 +123,7 @@ impl EwsConnector {
             states: BTreeMap::new(),
             legacy: BTreeMap::new(),
             seen_states: BTreeSet::new(),
+            resync_required: false,
         })
     }
     pub fn identity(&self) -> Result<(String, String), String> {
@@ -170,12 +189,13 @@ impl EwsConnector {
     }
     pub async fn test_connection(&self) -> Result<(), String> {
         let response = self.soap(&Self::folder_body("inbox")).await?;
-        single(&response, "GetFolder")?.success()
+        check_inbox(&response)
     }
     async fn send(&self, body: &str, authorization: &str) -> Result<reqwest::Response, String> {
+        let url = ews_target(&self.cfg.server_url)?;
         let mut request = self
             .client
-            .post(&self.cfg.server_url)
+            .post(url)
             .header("content-type", "text/xml; charset=utf-8")
             .body(self.envelope(body));
         if !authorization.is_empty() {
@@ -384,6 +404,9 @@ impl EwsConnector {
     }
 
     pub async fn next_batch(&mut self) -> Result<Option<Batch>, String> {
+        if self.resync_required {
+            return Err(RESYNC_REQUIRED.into());
+        }
         if self.folders.is_none() {
             let folders = self.discover().await?;
             self.restore_folders(&folders).await?;
@@ -425,7 +448,9 @@ impl EwsConnector {
                     "ErrorInvalidSyncStateData" | "ErrorInvalidWatermark"
                 )
             {
-                return Err("EWS SyncState is invalid or expired; full resync required".into());
+                // Keep the last good checkpoint. Only a new session may resync.
+                self.resync_required = true;
+                return Err(RESYNC_REQUIRED.into());
             }
             message.success()?;
             let state = message.value("m:SyncState")?.to_owned();
@@ -523,7 +548,7 @@ where
         .ok_or_else(|| "missing EWS GetItem result".into())
 }
 
-fn check_page_state(
+pub(super) fn check_page_state(
     seen: &mut BTreeSet<[u8; 32]>,
     previous: &str,
     state: &str,
@@ -532,19 +557,20 @@ fn check_page_state(
     if !valid_state(state) {
         return Err("invalid EWS SyncState".into());
     }
-    if !last {
-        // Remember the input, including a restored cursor. The candidate
-        // remains retryable if GetItem fails before this page is delivered.
-        if !previous.is_empty() {
-            seen.insert(Sha256::digest(previous).into());
-        }
-        let next: [u8; 32] = Sha256::digest(state).into();
-        if seen.contains(&next) {
-            return Err("EWS sync page did not advance".into());
-        }
-        if seen.len() >= 100_000 {
-            return Err("EWS folder sync page limit exceeded".into());
-        }
+    if last && state == previous {
+        return Ok(());
+    }
+    // Remember the input, including a restored cursor. The candidate
+    // remains retryable if GetItem fails before this page is delivered.
+    if !last && !previous.is_empty() {
+        seen.insert(Sha256::digest(previous).into());
+    }
+    let next: [u8; 32] = Sha256::digest(state).into();
+    if seen.contains(&next) {
+        return Err("EWS sync page did not advance".into());
+    }
+    if !last && seen.len() >= 100_000 {
+        return Err("EWS folder sync page limit exceeded".into());
     }
     Ok(())
 }
@@ -586,6 +612,9 @@ async fn read_bounded(
     mut response: reqwest::Response,
     max: usize,
 ) -> Result<Option<Vec<u8>>, String> {
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("unexpected partial Microsoft response".into());
+    }
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Ok(None);
     }
@@ -626,6 +655,18 @@ fn boolean(s: &str) -> Result<bool, String> {
         "false" | "0" => Ok(false),
         _ => Err("invalid EWS boolean".into()),
     }
+}
+
+fn check_inbox(response: &str) -> Result<(), String> {
+    let message = single(response, "GetFolder")?;
+    message.success()?;
+    let [folder] = message.child("m:Folders")?.children.as_slice() else {
+        return Err("invalid EWS GetFolder response".into());
+    };
+    if folder.name != "t:Folder" {
+        return Err("invalid EWS inbox folder".into());
+    }
+    validate_id(folder.child("t:FolderId")?.attr("Id")?)
 }
 
 fn find_folders(parent: Option<&Folder>, offset: u32) -> String {
@@ -714,8 +755,8 @@ fn sync_changes(message: &Element) -> Result<Vec<(String, String, bool)>, String
                 };
                 object.child("t:ItemId")?
             }
-            "t:Delete" => change.child("t:ItemId")?,
-            "t:ReadFlagChange" => {
+            "t:Delete" if change.children.len() == 1 => change.child("t:ItemId")?,
+            "t:ReadFlagChange" if change.children.len() == 2 => {
                 boolean(change.value("t:IsRead")?)?;
                 change.child("t:ItemId")?
             }
@@ -723,9 +764,13 @@ fn sync_changes(message: &Element) -> Result<Vec<(String, String, bool)>, String
         };
         let id = field.attr("Id")?;
         validate_id(id)?;
+        let version = field.optional_attr("ChangeKey");
+        if let Some(key) = version {
+            validate_id(key)?;
+        }
         result.push((
             id.into(),
-            field.attr("ChangeKey").unwrap_or_default().into(),
+            version.unwrap_or_default().into(),
             change.name == "t:Delete",
         ));
     }
@@ -907,8 +952,11 @@ fn challenge_target(bytes: &[u8]) -> Option<String> {
     let value = bytes.get(offset..offset.checked_add(length)?)?;
     let value = String::from_utf16(
         &value
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect::<Vec<_>>(),
     )
     .ok()?;
@@ -919,6 +967,23 @@ fn challenge_target(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn ews_target_checks_canonical_literals_before_post() {
+        for host in [
+            "2130706433",
+            "2852039166",
+            "127.1",
+            "0x7f000001",
+            "0177.0.0.1",
+            "[2001:db8::1]",
+        ] {
+            let raw = format!("https://{host}/EWS/Exchange.asmx");
+            assert_eq!(ews_target(&raw), Err(UNSAFE), "{host}");
+        }
+        assert!(ews_target("https://mail.example.com/EWS/Exchange.asmx").is_ok());
+        assert!(ews_target("https://8.8.8.8/").is_ok());
+    }
 
     fn soap_messages(op: &str, messages: &str) -> String {
         format!(
@@ -940,6 +1005,19 @@ mod tests {
         )
     }
 
+    #[test]
+    fn connection_requires_one_inbox_folder_with_an_id() -> Result<(), String> {
+        let folder = r#"<t:Folder><t:FolderId Id="opaque"/></t:Folder>"#;
+        let reply = |rows: &str| soap("GetFolder", &format!("<m:Folders>{rows}</m:Folders>"));
+        check_inbox(&reply(folder))?;
+        assert!(check_inbox(&soap("GetFolder", "")).is_err());
+        assert!(check_inbox(&reply("")).is_err());
+        assert!(check_inbox(&reply(&folder.repeat(2))).is_err());
+        assert!(check_inbox(&reply(&folder.replace("opaque", " "))).is_err());
+        assert!(check_inbox(&reply(&folder.replace("t:Folder>", "t:CalendarFolder>"))).is_err());
+        Ok(())
+    }
+
     fn folder(id: &str, name: &str, count: usize, last: bool) -> String {
         soap(
             "FindFolder",
@@ -949,6 +1027,29 @@ mod tests {
             <t:ChildFolderCount>{count}</t:ChildFolderCount></t:Folder></t:Folders></m:RootFolder>"#
             ),
         )
+    }
+
+    #[test]
+    fn folder_identifiers_reject_text_and_nested_elements() -> Result<(), String> {
+        let valid = folder("c", "Work", 0, true).replace(
+            r#"<t:FolderId Id="c"/>"#,
+            r#"<t:FolderId Id="c"></t:FolderId><t:ParentFolderId Id="p"></t:ParentFolderId>"#,
+        );
+        assert_eq!(
+            folder_page(&valid, &mut FolderTree::default(), None, 0)?,
+            None
+        );
+        for field in ["FolderId", "ParentFolderId"] {
+            let close = format!("</t:{field}>");
+            for content in ["junk", r#"<t:FolderId Id="inner"/>"#] {
+                let page = valid.replace(&close, &format!("{content}{close}"));
+                assert_eq!(
+                    folder_page(&page, &mut FolderTree::default(), None, 0),
+                    Err(format!("invalid EWS {field} content"))
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1003,6 +1104,17 @@ mod tests {
             combined.push_str(body.split_once("</m:ResponseMessages>").unwrap().0);
         }
         soap_messages("GetItem", &combined)
+    }
+
+    #[tokio::test]
+    async fn partial_content_cannot_pass_as_a_complete_graph_message() -> Result<(), String> {
+        let prefix = &RAW[..RAW.len() - 2];
+        validate_mail(prefix)?;
+        let mut response = hyper::Response::new(prefix.to_vec());
+        *response.status_mut() = hyper::StatusCode::PARTIAL_CONTENT;
+        let result = bounded(response.into(), RAW.len(), "oversized").await;
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1142,7 +1254,10 @@ mod tests {
         assert!(check_page_state(&mut seen, "B", "B", false).is_err());
         check_page_state(&mut seen, "B", "C", false)?;
         assert!(check_page_state(&mut seen, "C", "A", false).is_err());
+        assert!(check_page_state(&mut seen, "C", "A", true).is_err());
+        assert!(check_page_state(&mut seen, "C", "B", true).is_err());
         check_page_state(&mut seen, "C", "C", true)?;
+        check_page_state(&mut seen, "C", "D", true)?;
         Ok(())
     }
 
@@ -1278,6 +1393,39 @@ mod tests {
             format!("{source}{source}"),
         ] {
             assert!(parse_items(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn sync_delete_distinguishes_missing_and_invalid_change_keys() -> Result<(), String> {
+        let parse = |attr: &str| {
+            let changes =
+                format!(r#"<m:Changes><t:Delete><t:ItemId Id="id"{attr}/></t:Delete></m:Changes>"#);
+            let reply = soap("SyncFolderItems", &changes);
+            sync_changes(&single(&reply, "SyncFolderItems")?)
+        };
+        assert!(parse("")?[0].1.is_empty());
+        assert_eq!(parse(r#" ChangeKey="v1""#)?[0].1, "v1");
+        for key in ["", " ", " v1", ".."] {
+            assert!(parse(&format!(r#" ChangeKey="{key}""#)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_rejects_ambiguous_delete_and_read_flag_changes() {
+        let parse = |change: &str| {
+            let changes = format!("<m:Changes>{change}</m:Changes>");
+            let reply = soap("SyncFolderItems", &changes);
+            sync_changes(&single(&reply, "SyncFolderItems")?)
+        };
+        for change in [
+            r#"<t:Delete><t:ItemId Id="one"/><t:Message><t:ItemId Id="two"/></t:Message></t:Delete>"#,
+            r#"<t:Delete><t:ItemId Id="one"><t:ItemId Id="two"/></t:ItemId></t:Delete>"#,
+            r#"<t:Delete><t:ItemId Id="one">two</t:ItemId></t:Delete>"#,
+            r#"<t:ReadFlagChange><t:ItemId Id="one"/><t:IsRead>true</t:IsRead><t:Delete/></t:ReadFlagChange>"#,
+        ] {
+            assert!(parse(change).is_err());
         }
     }
 

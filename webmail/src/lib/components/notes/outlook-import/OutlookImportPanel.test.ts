@@ -163,6 +163,35 @@ describe('Outlook import review', () => {
 		]);
 	});
 
+	it('keeps pending and accepted choices locked through incomplete failure reads', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.change(note(3), { target: { value: 'skip' } });
+		await fireEvent.click(submit());
+		await rerender({ failures: null });
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ failures });
+		expect(note(3)).toBeDisabled();
+		expect(note(8)).toBeDisabled();
+		await fireEvent.click(submit());
+		expect(onSubmit).toHaveBeenCalledOnce();
+
+		pending.resolve();
+		await tick();
+		await rerender({ failures: { ...failures, items: [missing] } });
+		expect(screen.getByRole('alert')).toHaveTextContent('incomplete');
+		await rerender({ failures });
+		expect(note(3)).toBeDisabled();
+		expect(note(3)).toHaveValue('skip');
+		expect(note(8)).toBeEnabled();
+		await fireEvent.change(note(8), { target: { value: 'retry' } });
+		await fireEvent.click(submit());
+		expect(onSubmit.mock.calls[1][0].items).toStrictEqual([
+			{ itemId: 'second', ordinal: 8, expectedRevision: 4, disposition: 'retry' }
+		]);
+	});
+
 	it('drops choices on loss of verification and restores focus before hiding actions', async () => {
 		const { rerender, onSubmit } = setup();
 		await fireEvent.change(note(3), { target: { value: 'skip' } });

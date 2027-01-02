@@ -31,7 +31,7 @@ async fn main() {
     let runner = Arc::new(setjoin_asrbot::session::Sessions::new(&cfg));
     let rooms = Arc::new(RoomRegistry::new(cfg.max_meetings, runner));
     let server = Arc::new(Server::new(
-        rooms,
+        rooms.clone(),
         cfg.token.clone(),
         cfg.funasr_url.clone(),
     ));
@@ -58,17 +58,18 @@ async fn main() {
             ("max_active_tracks", json!(cfg.max_active_tracks)),
         ],
     );
+    let grace = Duration::from_secs(5);
     let serving = {
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            serve(listener, server, shutdown, Duration::from_secs(5)).await;
+            serve(listener, server, shutdown, grace).await;
         })
     };
 
     wait_for_shutdown(term, interrupt).await;
     log::info("shutting down", &[]);
     shutdown.cancel();
-    let _ = serving.await;
+    let _ = tokio::join!(tokio::time::timeout(grace, rooms.shutdown()), serving);
 }
 
 /// Go's `net.Listen("tcp", addr)` failure text: `listen tcp <addr>: bind: <reason>`.

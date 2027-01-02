@@ -60,9 +60,17 @@ describe('emailTemplates client', () => {
 		{ result: { deleted: true } },
 		{ result: { deleted: 'yes', id: '3' } },
 		{ result: { deleted: true, id: '   ' } },
+		{ result: { deleted: true, id: '4' } },
+		{ result: { deleted: false, id: 4 } },
 	])('emailTemplateDelete rejects a missing or malformed receipt (%j)', async (payload) => {
 		jmapCall.mockResolvedValue(resp(payload));
 		await expect(emailTemplateDelete('3')).rejects.toThrow(/deletion receipt/);
+	});
+
+	it('rejects a numeric deletion receipt beyond exact integer precision', async () => {
+		const id = Number.MAX_SAFE_INTEGER + 1;
+		jmapCall.mockResolvedValue(resp({ result: { deleted: true, id } }));
+		await expect(emailTemplateDelete(String(id))).rejects.toThrow(/deletion receipt/);
 	});
 
 	it('emailTemplateDelete surfaces a method-level error envelope', async () => {

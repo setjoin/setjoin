@@ -11,6 +11,8 @@ use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 mod expected;
+#[path = "../common/drive_b_isolation.rs"]
+mod isolation;
 mod plan;
 use plan::{plan, Fx};
 
@@ -37,12 +39,25 @@ pub fn admin_token(user: i64) -> String {
     )
 }
 
-async fn snapshot(c: &tokio_postgres::Client, fx: &Fx) -> Result<Value, BoxError> {
+async fn snapshot(c: &tokio_postgres::Client, fx: &Fx, fenced: bool) -> Result<Value, BoxError> {
     let users = [fx.a.user, fx.b.user];
+    let head = if fenced {
+        let row = c
+            .query_one(
+                "SELECT to_jsonb(h)::text FROM ews_cutover_heads h
+                 WHERE run_id=$1 AND tenant_id=$2 AND mailbox_id=$3 AND holder_id=$4",
+                &[&fx.j1, &fx.a.domain, &fx.a.mailbox, &fx.a.user],
+            )
+            .await?;
+        Some(row.get::<_, String>(0))
+    } else {
+        None
+    };
     let profiles:String=c.query_one(
         "SELECT COALESCE(jsonb_object_agg(key,to_jsonb(s)), '{}')::text FROM system_config s WHERE key=ANY($1)",
         &[&plan::KEYS.map(String::from).to_vec()]).await?.get(0);
     Ok(json!({
+        "head":head,
         "jobs":scoped(c,"SELECT to_jsonb(j)::text FROM migration_jobs j WHERE user_id=ANY($1) ORDER BY created_at DESC",&users).await?,
         "config":serde_json::from_str::<Value>(&profiles)?,
         "consent":scoped(c,"SELECT to_jsonb(s)::text FROM m365_consent_states s WHERE actor_user_id=ANY($1) ORDER BY id",&users).await?,
@@ -51,7 +66,15 @@ async fn snapshot(c: &tokio_postgres::Client, fx: &Fx) -> Result<Value, BoxError
 
 pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("migration-http") else {
+    let fenced = (action, label) == ("job-delete", "fenced");
+    let db = if fenced {
+        match isolation::dispatch()? {
+            isolation::Execution::Here(db) => db,
+            isolation::Execution::Reaped => return Ok(()),
+        }
+    } else if let Some(db) = Db::for_case("migration-http") {
+        db
+    } else {
         return Ok(());
     };
     let owner = db.connect().await?;
@@ -118,13 +141,13 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             }
         };
         for attempt in 0..=usize::from(p.repeat) {
-            let mut expected = snapshot(&owner, &fx).await?;
+            let mut expected = snapshot(&owner, &fx, fenced).await?;
             let last = audit_id(&owner).await?;
             let mut events = db.listen("config_changed").await?;
             let start = clock(&owner).await?;
             let reply = Reply::read(send(&p).await?).await;
             let window = Window(start, clock(&owner).await?);
-            let after = snapshot(&owner, &fx).await?;
+            let after = snapshot(&owner, &fx, fenced).await?;
             let call = expected::Call {
                 action,
                 label,
@@ -152,7 +175,10 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         Ok::<_, BoxError>(())
     }
     .await;
-    // Cleanup runs on every path and touches only this case's rows.
+    // The wrapper drops the clone with its protected job and head intact.
+    if fenced {
+        return result;
+    }
     fx.remove(&owner).await?;
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))

@@ -10,6 +10,8 @@ vi.mock('$app/state', () => ({
 vi.mock('$lib/stores/auth', async () => {
 	const { readable } = await import('svelte/store');
 	return {
+		authenticated: readable(true),
+		authInitializing: readable(false),
 		user: readable({ userId: 1, accountType: 'member' }),
 		authIdentity: () => '1',
 		authGeneration: readable(1)
@@ -59,7 +61,7 @@ describe('Drive DPV badge mount', () => {
 	});
 
 	it('shows the main head only on opt-in after the versions graph loads', async () => {
-		const response = { ok: true };
+		const response = { ok: true, status: 200 };
 		get.mockResolvedValueOnce({ response, data: [{
 			nodeId: 42, name: 'Minutes', kind: 'file', deletedAt: null, traverseOnly: false,
 			capabilities: ['read_metadata'], headVersionId: 3

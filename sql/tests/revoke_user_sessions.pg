@@ -1,6 +1,6 @@
 -- revoke_user_sessions.pg — pgTAP: complete all-session revocation boundary.
 BEGIN;
-SELECT plan(30);
+SELECT plan(33);
 SET LOCAL app.capture_notify = 'on';
 
 -- Seed: FK targets — user_id=1 (target) + user_id=9 (admin actor, audit FK).
@@ -181,9 +181,21 @@ SELECT identity_auth_link_elevation_begin(
   'oidc','test-revoke-provider-app-role',now()+interval '5 minutes'
 );
 SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '';
+SELECT throws_ok(
+  $$SELECT revoke_user_sessions(910001,'all','app_role_revoke_all',910001,NULL,NULL)$$,
+  '42501', 'Forbidden', 'revocation requires an authenticated caller');
+SET LOCAL app.current_user_id = '9';
+SELECT throws_ok(
+  $$SELECT revoke_user_sessions(910001,'all','app_role_revoke_all',910001,NULL,NULL)$$,
+  '42501', 'Forbidden', 'the application caller cannot revoke another user''s sessions');
+SET LOCAL app.current_user_id = '910001';
+SELECT throws_ok(
+  $$SELECT revoke_user_sessions(910001,'all','app_role_revoke_all',9,NULL,NULL)$$,
+  '42501', 'Forbidden', 'self-revocation cannot name a different creator');
 SELECT lives_ok(
   $$SELECT revoke_user_sessions(
-      910001,'all','app_role_revoke_all',9,NULL,NULL
+      910001,'all','app_role_revoke_all',910001,NULL,NULL
     )$$,
   'setjoin_app can execute the complete definer-owned revocation boundary'
 );

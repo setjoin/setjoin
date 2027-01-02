@@ -114,7 +114,7 @@ impl GatewayHarness {
             "mail.test".into(),
             50_000_000,
         ));
-        let denylist = common::loaded_denylist(&db).await?;
+        let denylist = common::loaded_denylist(db).await?;
         let commands = Arc::new({
             let __tx_worker = Some(worker.clone());
             JmapCommands {
@@ -192,6 +192,19 @@ async fn next_ws_json(socket: &mut WsStream, timeout: Duration) -> Result<Value,
             other => return Err(format!("unexpected WS frame: {other:?}").into()),
         }
     }
+}
+
+fn matches_wire_id(value: &Value, expected: i64) -> bool {
+    value.as_str() == Some(expected.to_string().as_str())
+}
+
+#[test]
+fn wire_ids_require_canonical_decimal_strings() {
+    assert!(matches_wire_id(&json!("42"), 42));
+    assert!(!matches_wire_id(&json!("43"), 42));
+    assert!(!matches_wire_id(&json!(42), 42));
+    assert!(!matches_wire_id(&json!("042"), 42));
+    assert!(!matches_wire_id(&json!({})["scopeId"], 42));
 }
 
 async fn next_ws_matching<F>(
@@ -831,7 +844,7 @@ async fn live_revocation_across_all_surfaces() -> Result<(), BoxError> {
         let rev = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
             v["@type"] == "ScopeRevoked"
                 && v["event"]["scopeKind"] == "mailbox"
-                && v["event"]["scopeId"] == host.mailbox.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], host.mailbox)
         })
         .await?;
         assert_eq!(rev["event"]["scopeId"], host.mailbox.to_string());
@@ -845,7 +858,7 @@ async fn live_revocation_across_all_surfaces() -> Result<(), BoxError> {
         assert_no_ws_frame_matching(&mut ws, Duration::from_millis(250), |v| {
             v["@type"] == "SyncWakeup"
                 && v["event"]["scopeKind"] == "mailbox"
-                && v["event"]["scopeId"] == host.mailbox.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], host.mailbox)
         })
         .await?;
 
@@ -859,7 +872,7 @@ async fn live_revocation_across_all_surfaces() -> Result<(), BoxError> {
         let _ = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
             v["@type"] == "ScopeRevoked"
                 && v["event"]["scopeKind"] == "mailbox"
-                && v["event"]["scopeId"] == admin.mailbox.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], admin.mailbox)
         })
         .await?;
 
@@ -873,7 +886,7 @@ async fn live_revocation_across_all_surfaces() -> Result<(), BoxError> {
         let _ = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
             v["@type"] == "ScopeRevoked"
                 && v["event"]["scopeKind"] == "space"
-                && v["event"]["scopeId"] == space_id.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], space_id)
         })
         .await?;
 
@@ -892,12 +905,12 @@ async fn live_revocation_across_all_surfaces() -> Result<(), BoxError> {
             let f = next_ws_json(&mut ws, rem).await?;
             if f["@type"] == "ScopeRevoked" {
                 if f["event"]["scopeKind"] == "channel"
-                    && f["event"]["scopeId"] == ch_id.to_string()
+                    && matches_wire_id(&f["event"]["scopeId"], ch_id)
                 {
                     saw_ch = true;
                 }
                 if f["event"]["scopeKind"] == "space"
-                    && f["event"]["scopeId"] == bound_space.to_string()
+                    && matches_wire_id(&f["event"]["scopeId"], bound_space)
                 {
                     saw_bound = true;
                 }
@@ -919,12 +932,12 @@ async fn live_revocation_across_all_surfaces() -> Result<(), BoxError> {
             let f = next_ws_json(&mut ws, rem).await?;
             if f["@type"] == "ScopeRevoked" {
                 if f["event"]["scopeKind"] == "channel"
-                    && f["event"]["scopeId"] == meet_ch.to_string()
+                    && matches_wire_id(&f["event"]["scopeId"], meet_ch)
                 {
                     saw_mch = true;
                 }
                 if f["event"]["scopeKind"] == "space"
-                    && f["event"]["scopeId"] == meet_space.to_string()
+                    && matches_wire_id(&f["event"]["scopeId"], meet_space)
                 {
                     saw_msp = true;
                 }
@@ -997,7 +1010,7 @@ async fn live_revocation_across_all_surfaces() -> Result<(), BoxError> {
         let _ = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
             v["@type"] == "ScopeRevoked"
                 && v["event"]["scopeKind"] == "space"
-                && v["event"]["scopeId"] == grp_space.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], grp_space)
         })
         .await?;
 
@@ -1101,7 +1114,7 @@ async fn regrant_race_does_not_detach_regranted_scope() -> Result<(), BoxError> 
             )
             .await?;
         let wakeup = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
-            v["@type"] == "SyncWakeup" && v["event"]["scopeId"] == ch_id.to_string()
+            v["@type"] == "SyncWakeup" && matches_wire_id(&v["event"]["scopeId"], ch_id)
         })
         .await?;
         assert!(wakeup["event"]["seq"].as_i64().unwrap_or(0) > 0);
@@ -1203,7 +1216,7 @@ async fn drive_subtree_acl_revoke_vs_tree_move() -> Result<(), BoxError> {
         let sub_rev = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
             v["@type"] == "ScopeRevoked"
                 && v["event"]["scopeKind"] == "space"
-                && v["event"]["scopeId"] == space_id.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], space_id)
         })
         .await?;
         assert_eq!(
@@ -1219,7 +1232,7 @@ async fn drive_subtree_acl_revoke_vs_tree_move() -> Result<(), BoxError> {
         let wakeup = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
             v["@type"] == "SyncWakeup"
                 && v["event"]["scopeKind"] == "space"
-                && v["event"]["scopeId"] == space_id.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], space_id)
         })
         .await?;
         assert_eq!(wakeup["event"]["scopeId"], space_id.to_string());
@@ -1352,8 +1365,8 @@ async fn revocation_burst_and_resync_required_recovers_all() -> Result<(), BoxEr
             }
             if f["@type"] == "ScopeRevoked"
                 && f["event"]["scopeKind"] == "space"
-                && f["event"]["scopeId"] == resync_space.to_string()
-                && f["event"]["subtreeAnchorId"] == resync_folder.to_string()
+                && matches_wire_id(&f["event"]["scopeId"], resync_space)
+                && matches_wire_id(&f["event"]["subtreeAnchorId"], resync_folder)
             {
                 saw_subtree_revoked = true;
             }
@@ -2038,7 +2051,7 @@ async fn mailbox_narrowing_all_to_calendar_only_emits_scope_revoked() -> Result<
         let rev = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
             v["@type"] == "ScopeRevoked"
                 && v["event"]["scopeKind"] == "mailbox"
-                && v["event"]["scopeId"] == host.mailbox.to_string()
+                && matches_wire_id(&v["event"]["scopeId"], host.mailbox)
         })
         .await?;
         assert_eq!(rev["event"]["scopeId"], host.mailbox.to_string());
@@ -2064,7 +2077,7 @@ async fn mailbox_narrowing_all_to_calendar_only_emits_scope_revoked() -> Result<
             )
             .await?;
         let cal_w = next_ws_matching(&mut ws, Duration::from_secs(5), |v| {
-            v["@type"] == "SyncWakeup" && v["event"]["scopeId"] == host.mailbox.to_string()
+            v["@type"] == "SyncWakeup" && matches_wire_id(&v["event"]["scopeId"], host.mailbox)
         })
         .await?;
         assert!(cal_w["event"]["dataTypes"]

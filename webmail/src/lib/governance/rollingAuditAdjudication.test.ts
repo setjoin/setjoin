@@ -68,7 +68,7 @@ describe('J03 rolling audit adjudication', () => {
 	});
 
 	it('separates source channels, even for the same service change and version pair', () => {
-		const change = candidate(1, { kind: 'service-change', toVersion: '1.0' });
+		const change = candidate(1, { kind: 'service-change' });
 		const rows = [
 			reviewed(change, 'propose'),
 			reviewed({ ...change, slot: 2, source: 'tenant-admin', sourceRef: 'fixture:notice' }, 'observe'),
@@ -86,6 +86,62 @@ describe('J03 rolling audit adjudication', () => {
 		expect(result.rows[5].allowed).toEqual(['exclude']);
 	});
 
+	// J03 rolling_candidate_audit::Provenance::validate requires a case-sensitive
+	// version difference before any disposition, even for observations and exclusions.
+	it('withholds review targets for unchanged or incomplete versions across candidate kinds', () => {
+		const signed = reviewed(candidate(1, { kind: 'service-change' }), 'propose');
+		const rows = [
+			{ ...signed, toVersion: '1.0' },
+			candidate(2, {
+				kind: 'service-change', changeId: signed.changeId, round: 5, duplicateOf: 1, toVersion: '1.0'
+			}),
+			candidate(3, { kind: 'preview', source: 'public-preview', toVersion: '1.0' }),
+			candidate(4, { source: 'retirement', toVersion: '1.0' }),
+			candidate(5, { kind: 'service-change', source: 'tenant-admin', toVersion: ' 1.0 ' }),
+			candidate(6, { kind: 'service-change', fromVersion: ' ' }),
+			candidate(7, { kind: 'preview', source: 'public-preview', toVersion: '' }),
+			candidate(8, { kind: 'service-change', toVersion: '1.0' })
+		];
+		const result = adjudicateRollingAudit(rows, period);
+		for (const row of result.rows.slice(0, rows.length)) {
+			expect(row).toMatchObject({
+				verdict: 'pending', issues: ['missing-version-delta'], target: null, allowed: []
+			});
+		}
+		expect(result.counts).toEqual({ pending: 68, propose: 0, observe: 0, exclude: 0, duplicate: 0 });
+	});
+
+	it('requires a current owner decision for each case-sensitive service version pair', () => {
+		const change = candidate(1, { kind: 'service-change', fromVersion: 'v2', toVersion: 'V2' });
+		const draft = adjudicateRollingAudit([change], period).rows[0];
+		expect(draft).toMatchObject({
+			verdict: 'pending', issues: ['owner-review-required'], allowed: ['propose', 'observe', 'exclude']
+		});
+		const signed = reviewed(change, 'propose');
+		expect(adjudicateRollingAudit([signed], period).rows[0].verdict).toBe('propose');
+		const revised = { ...signed, toVersion: 'v3' };
+		expect(adjudicateRollingAudit([revised], period).rows[0]).toMatchObject({
+			verdict: 'pending', issues: ['stale-review']
+		});
+		const updated = adjudicateRollingAudit([reviewed(revised, 'observe')], period);
+		expect(updated.counts).toEqual({ pending: 67, propose: 0, observe: 1, exclude: 0, duplicate: 0 });
+	});
+
+	it('keeps missing submissions and non-text references from interrupting unrelated reviews', () => {
+		const ga = reviewed(candidate(1), 'propose');
+		const notice = candidate(3, { source: 'tenant-admin', sourceRef: [ga.sourceRef] as unknown as string });
+		const rows = Array<RollingCandidate>(3);
+		rows[0] = ga;
+		rows[2] = notice;
+		const report = adjudicateRollingAudit(rows, period);
+		expect(report.rows[0]).toMatchObject({ verdict: 'propose', issues: [] });
+		expect(report.rows[1]).toMatchObject({ verdict: 'pending', issues: ['missing-candidate'] });
+		expect(report.rows[2]).toMatchObject({
+			verdict: 'pending', issues: ['unverified-source'], target: null, allowed: []
+		});
+		expect(report.counts).toEqual({ pending: 67, propose: 1, observe: 0, exclude: 0, duplicate: 0 });
+	});
+
 	it('holds both sides of a source reference labelled as two different channels', () => {
 		const ga = reviewed(candidate(1), 'propose');
 		const notice = reviewed(candidate(2, { source: 'tenant-admin', sourceRef: ga.sourceRef }), 'observe');
@@ -100,6 +156,7 @@ describe('J03 rolling audit adjudication', () => {
 		const invalid: readonly Partial<RollingCandidate>[] = [
 			{ product: '' }, { scope: ' ' }, { applicable: undefined }, { changeId: '' },
 			{ sourceRef: ' ' }, { verified: false }, { publishedOn: '2024-02-30' },
+			{ publishedOn: { toString: null } as unknown as string },
 			{ publishedOn: '2024-06-11' }, { verifiedOn: '2024-06-16' }, { fromVersion: '' },
 			{ toVersion: '1.0' }, { kind: 'preview' }, { duplicateOf: undefined },
 			{ basis: '' }, { expected: '' }, { actual: ' ' }, { difference: '' },
@@ -127,6 +184,51 @@ describe('J03 rolling audit adjudication', () => {
 		}
 		const shifted = adjudicateRollingAudit([signed], { ...period, finalRound: 7 });
 		expect(shifted.rows[0].issues).toEqual(['stale-review']);
+	});
+
+	it('holds a public change repeated as both version and service-change', () => {
+		function audit(rows: readonly RollingCandidate[]) {
+			const result = adjudicateRollingAudit(rows, period);
+			expect(result).toMatchObject({
+				scopeFrozen: true, newRequirements: 0, enabled: false, comparison: 'not-run'
+			});
+			return result;
+		}
+
+		function expectTwoProposals(result: ReturnType<typeof audit>) {
+			expect(result.counts).toEqual({ pending: 66, propose: 2, observe: 0, exclude: 0, duplicate: 0 });
+			expect(result.rows.filter((row) => row.verdict === 'propose').map((row) => row.slot)).toEqual([1, 68]);
+		}
+
+		const first = reviewed(candidate(1), 'propose');
+		const last = candidate(68, { kind: 'service-change' });
+		const roster = [
+			first, ...Array.from({ length: 66 }, (_, i) => candidate(i + 2)), reviewed(last, 'propose')
+		];
+		const inputSnapshot = structuredClone(roster);
+		const baseline = audit(roster);
+		const outputSnapshot = structuredClone(baseline);
+		expectTwoProposals(baseline);
+
+		// Review each replacement in isolation so a stale receipt cannot explain a hold.
+		const repeat = { ...last, changeId: first.changeId, sourceRef: first.sourceRef };
+		const replaceLast = (row: RollingCandidate) => [...roster.slice(0, -1), reviewed(row, 'propose')];
+		const mixed = replaceLast(repeat);
+		const sameKind = replaceLast({ ...repeat, kind: 'version' });
+		for (const rows of [mixed, [...mixed].reverse(), sameKind]) {
+			const result = audit(rows);
+			for (const slot of [1, 68]) {
+				expect(result.rows[slot - 1]).toMatchObject({
+					slot, issues: ['unresolved-duplicate'], verdict: 'pending', target: null, allowed: []
+				});
+			}
+			expect(result.counts).toEqual({ pending: 68, propose: 0, observe: 0, exclude: 0, duplicate: 0 });
+		}
+
+		expectTwoProposals(audit(replaceLast({ ...repeat, toVersion: '1.2' })));
+		expect(roster).toStrictEqual(inputSnapshot);
+		expect(baseline).toStrictEqual(outputSnapshot);
+		expect(audit(roster)).toStrictEqual(outputSnapshot);
 	});
 
 	it('counts a checked duplicate once and refuses ambiguous, circular or unrelated links', () => {

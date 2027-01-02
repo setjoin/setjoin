@@ -63,8 +63,9 @@ enum Stage {
 /// Validate word/document.xml and the complete optional word/comments.xml.
 /// Pass None only for an absent comments part. Each part has its own
 /// [MAX_XML_BYTES] budget. IDs are unsigned decimal u32 values, including zero.
-/// Range markers belong to paragraphs and references to runs. Each ID must
-/// occur in start, end, reference order, independently of other IDs.
+/// Range markers and reference runs belong to paragraphs, including inside
+/// tracked insertions and deletions. Each ID must occur in start, end,
+/// reference order, independently of other IDs.
 pub fn validate(document_xml: &str, comments_xml: Option<&str>) -> Result<Counts> {
     if document_xml.len() > MAX_XML_BYTES || comments_xml.is_some_and(|s| s.len() > MAX_XML_BYTES) {
         return Err(Error::Limit);
@@ -134,6 +135,37 @@ fn definitions(xml: &str) -> Result<HashMap<CommentId, Stage>> {
     Ok(stages)
 }
 
+// Review emits markers inside a revision when the comment covers only
+// part of its text. Only text revision wrappers can intervene before w:p.
+pub(super) fn paragraph_parent(parent: Node<'_, '_>) -> bool {
+    parent
+        .ancestors()
+        .find(|n| !n.has_tag_name((W, "ins")) && !n.has_tag_name((W, "del")))
+        .is_some_and(|p| p.has_tag_name((W, "p")))
+}
+
+pub(super) fn review_text(node: Node<'_, '_>) -> bool {
+    if node.has_tag_name((W, "t")) {
+        return true;
+    }
+    if !node.has_tag_name((W, "delText")) {
+        return false;
+    }
+    // A nested insertion inside a deletion also uses w:delText. This
+    // spelling is confined to deleted body runs, never comment bodies.
+    let Some(run) = node.parent_element().filter(|r| r.has_tag_name((W, "r"))) else {
+        return false;
+    };
+    run.ancestors()
+        .skip(1)
+        .find(|n| !n.has_tag_name((W, "ins")))
+        .is_some_and(|n| {
+            n.has_tag_name((W, "del"))
+                && paragraph_parent(n)
+                && n.ancestors().any(|a| a.has_tag_name((W, "body")))
+        })
+}
+
 fn check_anchors(xml: &str, stages: &mut HashMap<CommentId, Stage>) -> Result<()> {
     let xml = normalize_declaration(xml)?;
     let document = parse(&xml, "document")?;
@@ -161,7 +193,7 @@ fn check_anchors(xml: &str, stages: &mut HashMap<CommentId, Stage>) -> Result<()
             }
             parent = parent.parent_element().ok_or(Error::InvalidMarkup)?;
         }
-        if !parent.has_tag_name((W, "p")) {
+        if !paragraph_parent(parent) {
             return Err(Error::InvalidMarkup);
         }
         let stage = stages.get_mut(&id).ok_or(Error::MissingDefinition)?;
@@ -282,11 +314,7 @@ fn check_nodes(doc: &Document<'_>, xml: &str) -> Result<()> {
         }
         if node.is_text() || node.is_comment() {
             let text = node.text().ok_or(Error::InvalidXml)?;
-            if node.is_comment()
-                || node
-                    .parent_element()
-                    .is_some_and(|p| p.has_tag_name((W, "t")))
-            {
+            if node.is_comment() || node.parent_element().is_some_and(review_text) {
                 if text.chars().any(forbidden) {
                     return Err(Error::InvalidMarkup);
                 }
@@ -311,7 +339,7 @@ fn check_nodes(doc: &Document<'_>, xml: &str) -> Result<()> {
                 tag.name(),
                 "AlternateContent" | "altChunk" | "subDoc" | "object"
             )
-            || (tag.name() == "t" && node.children().any(|n| n.is_element()))
+            || (matches!(tag.name(), "t" | "delText") && node.children().any(|n| n.is_element()))
         {
             return Err(Error::InvalidMarkup);
         }

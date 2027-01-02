@@ -251,8 +251,8 @@ pub(crate) fn dns_name(name: &str) -> bool {
     })
 }
 
-// SMTP dot-atom addresses with a DNS domain. Preserve local-part case.
-pub(crate) fn validate_email(email: &str) -> Result<(), AutodiscoverError> {
+/// SMTP dot-atom addresses with a DNS domain. Preserve local-part case.
+pub fn validate_email(email: &str) -> Result<(), AutodiscoverError> {
     let (local, domain) = email.split_once('@').ok_or(InvalidEmail)?;
     if email.len() > 254
         || local.len() > 64
@@ -269,6 +269,19 @@ pub(crate) fn validate_email(email: &str) -> Result<(), AutodiscoverError> {
     Ok(())
 }
 
+/// Compare parsed mailbox addresses. Only the DNS domain ignores ASCII case.
+pub fn same_mailbox(email: &str, hint: &str) -> bool {
+    email.split_once('@').zip(hint.split_once('@')).is_some_and(
+        |((local, domain), (user, host))| {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && local == user
+                && domain.eq_ignore_ascii_case(host)
+        },
+    )
+}
+
 fn https_endpoint(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
@@ -276,7 +289,7 @@ fn https_endpoint(url: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("https")
         || !url
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$&'()*+,;=%".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?@!$&'()*+,;=%".contains(&b))
     {
         return false;
     }
@@ -356,6 +369,30 @@ fn bounded(xml: String) -> Result<String, AutodiscoverError> {
 
 /// Advertise EXCH and EXPR plus the MAPIHTTP v1 mail store and address book.
 pub fn build_pox_response(settings: &Settings<'_>) -> Result<String, AutodiscoverError> {
+    build_pox_response_for(settings, PublishedProtocols::ALL)
+}
+
+/// Services the host can actually deliver for the authenticated mailbox.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PublishedProtocols {
+    pub ews: bool,
+    pub oab: bool,
+    pub mapi_http: bool,
+}
+
+impl PublishedProtocols {
+    pub const ALL: Self = Self {
+        ews: true,
+        oab: true,
+        mapi_http: true,
+    };
+}
+
+/// Omit both legacy protocol blocks when neither service has a URL to publish.
+pub fn build_pox_response_for(
+    settings: &Settings<'_>,
+    published: PublishedProtocols,
+) -> Result<String, AutodiscoverError> {
     settings.validate()?;
     let internal = settings.internal;
     let external = settings.external;
@@ -368,25 +405,38 @@ pub fn build_pox_response(settings: &Settings<'_>) -> Result<String, Autodiscove
         xml_escape(settings.display_name),
         xml_escape(settings.email)
     );
-    for (kind, endpoint) in [("EXCH", internal), ("EXPR", external)] {
-        let ews = xml_escape(endpoint.ews_url);
-        let oab = xml_escape(endpoint.oab_url);
-        let server = xml_escape(endpoint.server);
-        xml.push_str(&format!(
-            "<Protocol><Type>{kind}</Type><Server>{server}</Server><SSL>On</SSL>\
-             <ASUrl>{ews}</ASUrl><EwsUrl>{ews}</EwsUrl><OABUrl>{oab}</OABUrl></Protocol>"
-        ));
+    if published.ews || published.oab {
+        for (kind, endpoint) in [("EXCH", internal), ("EXPR", external)] {
+            let server = xml_escape(endpoint.server);
+            xml.push_str(&format!(
+                "<Protocol><Type>{kind}</Type><Server>{server}</Server><SSL>On</SSL>"
+            ));
+            if published.ews {
+                let ews = xml_escape(endpoint.ews_url);
+                xml.push_str(&format!("<ASUrl>{ews}</ASUrl><EwsUrl>{ews}</EwsUrl>"));
+            }
+            if published.oab {
+                xml.push_str(&format!(
+                    "<OABUrl>{}</OABUrl>",
+                    xml_escape(endpoint.oab_url)
+                ));
+            }
+            xml.push_str("</Protocol>");
+        }
     }
-    xml.push_str(&format!(
-        r#"<Protocol Type="mapiHttp" Version="1">
+    if published.mapi_http {
+        xml.push_str(&format!(
+            r#"<Protocol Type="mapiHttp" Version="1">
 <MailStore><InternalUrl>{}</InternalUrl><ExternalUrl>{}</ExternalUrl></MailStore>
 <AddressBook><InternalUrl>{}</InternalUrl><ExternalUrl>{}</ExternalUrl></AddressBook>
-</Protocol></Account></Response></Autodiscover>"#,
-        xml_escape(internal.mapi_mail_store_url),
-        xml_escape(external.mapi_mail_store_url),
-        xml_escape(internal.mapi_address_book_url),
-        xml_escape(external.mapi_address_book_url)
-    ));
+</Protocol>"#,
+            xml_escape(internal.mapi_mail_store_url),
+            xml_escape(external.mapi_mail_store_url),
+            xml_escape(internal.mapi_address_book_url),
+            xml_escape(external.mapi_address_book_url)
+        ));
+    }
+    xml.push_str("</Account></Response></Autodiscover>");
     bounded(xml)
 }
 
@@ -764,6 +814,15 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_brackets_require_percent_encoding_in_paths_and_queries() {
+        assert_invalid_url("https://mail.example.org/[ews]");
+        assert_invalid_url("https://mail.example.org/ews?q[]=a");
+        let url = "https://mail.example.org/%5Bews%5D?q%5B%5D=a";
+        let xml = build_get_user_settings_request(settings().email, url).unwrap();
+        assert!(xml.contains(url));
+    }
+
+    #[test]
     fn rejects_insecure_or_ambiguous_endpoints_and_xml_controls() {
         for url in [
             "http://example.org",
@@ -811,6 +870,41 @@ mod tests {
         assert!(xml.contains("<MailStore><InternalUrl>https://inside.example.org/mapi/emsmdb/</InternalUrl><ExternalUrl>https://mail.example.org/mapi/emsmdb/?a=1&amp;b=2</ExternalUrl>"));
         assert!(xml.contains("<AddressBook><InternalUrl>https://inside.example.org/mapi/nspi/</InternalUrl><ExternalUrl>https://mail.example.org/mapi/nspi/</ExternalUrl>"));
         assert!(xml.ends_with("</Protocol></Account></Response></Autodiscover>"));
+    }
+
+    #[test]
+    fn service_selection_omits_unavailable_urls_and_empty_protocols() {
+        let settings = settings();
+        for ews in [false, true] {
+            for oab in [false, true] {
+                for mapi_http in [false, true] {
+                    let protocols = PublishedProtocols {
+                        ews,
+                        oab,
+                        mapi_http,
+                    };
+                    let xml = build_pox_response_for(&settings, protocols).unwrap();
+                    assert!(xml.contains(
+                        "<AutoDiscoverSMTPAddress>Sam&amp;Co@example.org</AutoDiscoverSMTPAddress>"
+                    ));
+                    assert_eq!(
+                        xml.matches("<Protocol>").count(),
+                        if ews || oab { 2 } else { 0 }
+                    );
+                    for kind in ["EXCH", "EXPR"] {
+                        assert_eq!(xml.contains(&format!("<Type>{kind}</Type>")), ews || oab);
+                    }
+                    assert_eq!(xml.contains("<ASUrl>"), ews);
+                    assert_eq!(xml.contains("<EwsUrl>"), ews);
+                    assert_eq!(xml.contains("/EWS/"), ews);
+                    assert_eq!(xml.contains("<OABUrl>"), oab);
+                    assert_eq!(xml.contains("/OAB/"), oab);
+                    assert_eq!(xml.contains(r#"<Protocol Type="mapiHttp""#), mapi_http);
+                    assert_eq!(xml.contains("/mapi/"), mapi_http);
+                    assert!(xml.ends_with("</Account></Response></Autodiscover>"));
+                }
+            }
+        }
     }
 
     #[test]

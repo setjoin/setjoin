@@ -21,8 +21,12 @@ describe('W19 T40 — risk reset receipts', () => {
 		expect(Object.isFrozen(webmail19)).toBe(true);
 		expect(reviewRiskBatch([], true)).toBeNull();
 		expect(reviewRiskBatch([...targets, targets[0]], true)).toBeNull();
+		const incomplete = [...targets];
+		incomplete.length += 1;
+		expect(reviewRiskBatch(incomplete, true)).toBeNull();
 		expect(reviewRiskBatch(targets, false)).toBeNull();
 		expect(reviewRiskBatch([{ ...targets[0], user_id: 0 }], true)).toBeNull();
+		expect(reviewRiskBatch([{ ...targets[0], updated_at: '2024-02-30T12:00:00Z' }], true)).toBeNull();
 		expect(reviewRiskBatch([{ ...targets[0], level: 'none' }], true)).toBeNull();
 	});
 
@@ -42,7 +46,11 @@ describe('W19 T40 — risk reset receipts', () => {
 	});
 
 	it('requires fresh verification after a filter change and never reselects successes or missing users', () => {
+		expect(batch([409.5]).receipts[0].kind).toBe('unknown');
 		const run = batch([204, 409, 504, 404, 200]);
+		const incomplete = [checks[1]];
+		incomplete.length = 2;
+		expect(riskRetrySelection(run, incomplete)).toEqual([]);
 		expect(run.unconfirmed).toEqual([13, 15]);
 		expect(riskRetrySelection(run, null)).toEqual([]);
 		expect(riskRetrySelection(run, [
@@ -71,6 +79,15 @@ describe('W19 T40 — risk reset receipts', () => {
 		])).toEqual([]);
 	});
 
+	it.each([401, 403])('retires the batch even when HTTP %i arrives out of order', status => {
+		const plan = reviewRiskBatch(targets, true);
+		if (!plan) throw new Error('Missing selection');
+		const run = riskDisposition(plan, [{ user_id: 12, status }]);
+		expect(run.receipts.every(row => row.kind === 'skipped')).toBe(true);
+		expect(run.accessLost).toBe(true);
+		expect(riskRetrySelection(run, checks)).toEqual([]);
+	});
+
 	it('snapshots reviewed targets and refuses to assign an out-of-order reply to another user', () => {
 		const selected = targets.map(row => ({ ...row }));
 		const plan = reviewRiskBatch(selected, true);
@@ -95,7 +112,16 @@ describe('T40 — device lookup and waiting queue', () => {
 		expect(deviceLookup('12', '11', [])).toBe('unsubmitted');
 		expect(deviceLookup('11', '11', 'loading')).toBe('loading');
 		expect(deviceLookup('11', '11', 'failed')).toBe('failed');
+		for (const result of ['empty', 'results']) {
+			expect(deviceLookup('11', '11', result as unknown as typeof device[])).toBe('failed');
+		}
 		expect(deviceLookup('11', '11', [other])).toBe('failed');
+		expect(deviceLookup('11', '11', [{ ...device, user_id: '11' as unknown as number }])).toBe('failed');
+		expect(deviceLookup('11', '11', new Array<typeof device>(1))).toBe('failed');
+		expect(deviceLookup('11', '11', [{ ...device, id: Number.MAX_SAFE_INTEGER + 1 }])).toBe('failed');
+		const overflow = String(Number.MAX_SAFE_INTEGER + 1);
+		expect(deviceLookup(overflow, overflow, [])).toBe('failed');
+		expect(deviceLookup(overflow, overflow, [{ ...device, user_id: Number(overflow) }])).toBe('failed');
 		expect(deviceLookup('11', '11', [])).toBe('empty');
 		expect(deviceLookup('11', '11', [device])).toBe('results');
 	});
@@ -105,6 +131,11 @@ describe('T40 — device lookup and waiting queue', () => {
 		const done = deviceRevocation(device, [device], waiting, 200, receipt);
 		expect(done.byUser).toEqual([{ ...device, enroll_state: 'revoked' }]);
 		expect(done.waiting).toEqual([other]);
+		for (const user_id of [0, Number.MAX_SAFE_INTEGER + 1]) {
+			const invalid = { ...device, user_id };
+			expect(deviceRevocation(invalid, [invalid], [invalid], 200, receipt))
+				.toMatchObject({ confirmed: false, byUser: [invalid], waiting: [invalid] });
+		}
 		expect(Object.isFrozen(done.byUser[0])).toBe(true);
 		for (const failed of [
 			deviceRevocation(device, [device], waiting, 409, receipt),
@@ -117,6 +148,11 @@ describe('T40 — device lookup and waiting queue', () => {
 
 	it('keeps the matching count separate from the queue total', () => {
 		expect(queueCount(8, 100, false).queueTotal).toBe(8);
+		expect(queueCount(8, 100, false, 20)).toEqual({ matches: 8, possiblyTruncated: true, queueTotal: 20 });
+		expect(queueCount(8, 100, true, 20)).toEqual({ matches: 8, possiblyTruncated: false, queueTotal: 20 });
+		for (const total of [7, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(queueCount(8, 100, false, total)).toMatchObject({ possiblyTruncated: true, queueTotal: null });
+		}
 		expect(queueCount(8, 100, true)).toEqual({ matches: 8, possiblyTruncated: false, queueTotal: null });
 		expect(queueCount(100, 100, false)).toEqual({ matches: 100, possiblyTruncated: true, queueTotal: null });
 		expect(queueCount(100, 100, true, 201).queueTotal).toBe(201);
@@ -163,6 +199,16 @@ describe('T41 — policy impact and lockout', () => {
 		]) expect(promotionReview(confirmed, 409, body)).toBe('incomplete');
 	});
 
+	it('requires the same address for an admin shown in both impact lists', () => {
+		const other = { id: 13, address: 'other@example.test' };
+		expect(promotionReview(confirmed, 409, {
+			...impact, admin_users: [{ ...admin, address: other.address }]
+		})).toBe('incomplete');
+		expect(promotionReview(confirmed, 409, {
+			...impact, would_block_users: 2, total: 2, blocked_users: [{ ...other, is_admin: false }]
+		})).toBe('reviewed');
+	});
+
 	it('cannot acknowledge away self-lockout or missing remaining-admin evidence', () => {
 		for (const remainingAdmins of [null, 0, -1, 0.5, Number.NaN]) {
 			expect(promotionReview({ ...confirmed, remainingAdmins }, 200, zero)).toBe('lockout');
@@ -197,6 +243,8 @@ describe('T41 — diagnostics, templates and recovery', () => {
 		expect(templateState([], true)).toEqual({ phase: 'empty', manualCreate: true });
 		expect(templateState([], false).manualCreate).toBe(false);
 		expect(templateState(null, true)).toEqual({ phase: 'retry', manualCreate: false });
+		expect(templateState('' as unknown as readonly unknown[], true)).toEqual({ phase: 'retry', manualCreate: false });
+		expect(templateState(new Array<never>(1), true)).toEqual({ phase: 'retry', manualCreate: false });
 	});
 
 	it.each(['   ', '__no_policies__', ' \t__no_policies__\n'])('keeps gap %j in diagnostics', detail => {
@@ -209,6 +257,12 @@ describe('T41 — diagnostics, templates and recovery', () => {
 			{ ...target, state: 'report_only' }, { ...trashed, id: 8 }
 		]);
 		expect(policy).toMatchObject({ phase: 'restored', name: 'Office', id: 7, state: 'report_only' });
+		expect(resourceReceipt('restore-policy', trashed, { status: 204 }, [
+			{ ...target, state: 'unknown' as 'off' }
+		]).phase).toBe('unconfirmed');
+		expect(resourceReceipt('restore-policy', trashed, { status: 204 }, [
+			{ ...target, state: 'off' }, { ...target, id: 8 }, { ...trashed, id: 8 }
+		]).phase).toBe('unconfirmed');
 		expect(resourceReceipt('restore-policy', trashed, { status: 204 }, [trashed]).phase).toBe('unconfirmed');
 		const reply = { status: 200, body: { id: 7 } };
 		expect(resourceReceipt('restore-location', trashed, reply, [target])).toMatchObject({
@@ -216,12 +270,31 @@ describe('T41 — diagnostics, templates and recovery', () => {
 		});
 		expect(resourceReceipt('restore-location', trashed, reply, [{ ...target, id: 8 }]).phase).toBe('unconfirmed');
 		expect(resourceReceipt('delete-location', target, { status: 204 }, [trashed]).phase).toBe('deleted');
+		const malformed = [{ ...trashed, deleted_at: 'invalid' }];
+		expect(resourceReceipt('delete-location', target, { status: 204 }, malformed).phase).toBe('unconfirmed');
+		expect(resourceReceipt('restore-location', trashed, reply, [{ ...target, deleted_at: '' }]).phase)
+			.toBe('unconfirmed');
+	});
+
+	it('requires representable resource IDs before confirming restoration or absence', () => {
+		const reply = { status: 204 };
+		for (const id of [NaN, 0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+			const row = { ...target, id };
+			expect(resourceReceipt('restore-policy', { ...trashed, id }, reply, [{ ...row, state: 'off' }]).phase)
+				.toBe('unconfirmed');
+			expect(resourceReceipt('delete-terms', row, reply, []).phase).toBe('unconfirmed');
+			expect(resourceReceipt('delete-terms', target, reply, [row]).phase).toBe('refresh-failed');
+		}
+		expect(resourceReceipt('delete-terms', { ...target, id: Number.MAX_SAFE_INTEGER }, reply, []).phase)
+			.toBe('deleted');
 	});
 
 	it('keeps delete failures in place and distinguishes a retained strength from a failed reload', () => {
 		const reply = { status: 204, confirmation: 'DELETE' };
 		expect(resourceReceipt('delete-strength', target, { status: 204 }, []).phase).toBe('confirm');
 		expect(resourceReceipt('delete-strength', target, reply, [target]).phase).toBe('retained');
+		expect(resourceReceipt('delete-strength', target, reply, new Array<typeof target>(1)).phase)
+			.toBe('refresh-failed');
 		expect(resourceReceipt('delete-strength', target, reply, null)).toMatchObject({
 			phase: 'refresh-failed', committed: true
 		});
@@ -262,6 +335,8 @@ describe('T42 — why-lookup and sign-in prefill', () => {
 		const query = { ...correlation, user: 'staff@example.test', since: '30d' };
 		const reply = { status: 200, body: { ...lookupReply.body, user_id: 11 } };
 		expect(whyLookup(query, reply)).toMatchObject({ phase: 'results', query, atLimit: true });
+		const rows = [{ ...event, occurred_at: '2024-06-15T12:00:00' }];
+		expect(whyLookup(query, { ...reply, body: { ...reply.body, rows } }).phase).toBe('error');
 		expect(whyLookup({ user: '11', since: '24h' }, reply).phase).toBe('results');
 		expect(whyLookup({ ...query, user: '12' }, reply).phase).toBe('error');
 		expect(whyLookup({ ...query, correlation_id: 'case-2' }, reply).phase).toBe('error');
@@ -269,6 +344,15 @@ describe('T42 — why-lookup and sign-in prefill', () => {
 		expect(whyLookup({}, reply).phase).toBe('unsupported');
 		expect(whyLookup(query, { status: 404 }).phase).toBe('user-not-found');
 		expect(whyLookup(query, { status: 200, body: { found: true } }).phase).toBe('error');
+	});
+
+	it('does not present unknown report-only status as an enforced decision', () => {
+		for (const report_only of [undefined, null, 'true', 1]) {
+			const body = { ...lookupReply.body, rows: [{ ...event, report_only }] };
+			const lookup = whyLookup(correlation, { status: 200, body });
+			expect(lookup.phase).toBe('error');
+			expect(simulationPrefill(lookup).phase).toBe('error');
+		}
 	});
 
 	it('separates loading, no record and failure and seeds only fields the simulator imports', () => {

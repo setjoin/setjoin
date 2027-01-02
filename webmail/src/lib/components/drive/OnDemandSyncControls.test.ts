@@ -140,6 +140,19 @@ describe('OnDemandSyncControls', () => {
 		expect(options.onFreeUpSpace).not.toHaveBeenCalled();
 	});
 
+	it('retires a confirmation when the parent changes but the displayed leaf stays the same', async () => {
+		const folder = { id: 8, name: 'First/Design', mode: 'on-demand' } as const;
+		const { options, rerender } = setup({ folders: [folder] });
+		await fireEvent.click(freeDesign());
+		await rerender({ folders: [{ ...folder }] });
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		expect(document.body.textContent).not.toContain('First/');
+		await rerender({ folders: [{ ...folder, name: 'Second/Design' }] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(document.body.textContent).not.toContain('Second/');
+		expect(options.onFreeUpSpace).not.toHaveBeenCalled();
+	});
+
 	it('pauses and resumes independently of the connection status', async () => {
 		const { options, rerender } = setup();
 		await fireEvent.click(screen.getByRole('button', { name: 'Pause sync' }));
@@ -149,6 +162,20 @@ describe('OnDemandSyncControls', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Resume sync' }));
 		expect(options.onPausedChange).toHaveBeenLastCalledWith(false);
 		expect(screen.getByRole('status')).toHaveTextContent('Offline · Sync enabled');
+	});
+
+	it('keeps a newer host resume when an earlier pause finishes late', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onPausedChange = vi.fn().mockReturnValueOnce(pending.promise);
+		const { rerender } = setup({ onPausedChange });
+		await fireEvent.click(screen.getByRole('button', { name: 'Pause sync' }));
+		await rerender({ paused: true });
+		expect(screen.getByRole('button', { name: 'Resume sync' })).toBeDisabled();
+		await rerender({ paused: false });
+		pending.resolve();
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Pause sync' })).toBeEnabled());
+		await fireEvent.click(screen.getByRole('button', { name: 'Pause sync' }));
+		expect(onPausedChange).toHaveBeenNthCalledWith(2, true);
 	});
 
 	it('keeps edits across status refreshes and accepts changed host settings', async () => {

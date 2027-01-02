@@ -771,6 +771,8 @@ const PROBES: &[TableProbe] = &[
         table: "erp_company_memberships",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::CompanyTx,
+        // Both companies share a fixed 365-day fiscal year. Drafts are dated
+        // January 1, payroll ends on January 31 and billing follows on February 1.
         seed_sql: r#"
             INSERT INTO erp_tenant_settings (tenant_id,erp_enabled) VALUES (900001,true);
             INSERT INTO erp_companies (tenant_id,company_id,code,name,currency_code)
@@ -784,8 +786,8 @@ const PROBES: &[TableProbe] = &[
             INSERT INTO erp_journals (tenant_id,company_id,journal_id,code,name,journal_kind)
               VALUES (900001,9300301,1,'GL','Ledger','general'), (900001,9300302,1,'GL','Ledger','general');
             INSERT INTO erp_fiscal_periods (tenant_id,company_id,period_id,code,start_date,end_date)
-              VALUES (900001,9300301,1,'FY','2026-01-01','2026-12-31'),
-                     (900001,9300302,1,'FY','2026-01-01','2026-12-31');
+              VALUES (900001,9300301,1,'FY','2015-01-01','2015-12-31'),
+                     (900001,9300302,1,'FY','2015-01-01','2015-12-31');
             INSERT INTO erp_parties (tenant_id,company_id,party_id,code,legal_name,is_customer,is_vendor,currency_code)
               VALUES (900001,9300301,1,'P','Party A',true,true,'CNY'),
                      (900001,9300302,1,'P','Party B',true,true,'CNY');
@@ -793,8 +795,8 @@ const PROBES: &[TableProbe] = &[
               VALUES (900001,9300301,'journal'), (900001,9300302,'journal');
             INSERT INTO erp_journal_entries
               (tenant_id,company_id,entry_id,journal_id,period_id,entry_number,posting_date,currency_code,created_by)
-              VALUES (900001,9300301,1,1,1,'draft','2026-01-01','CNY',910001),
-                     (900001,9300302,1,1,1,'draft','2026-01-01','CNY',910001);
+              VALUES (900001,9300301,1,1,1,'draft','2015-01-01','CNY',910001),
+                     (900001,9300302,1,1,1,'draft','2015-01-01','CNY',910001);
             INSERT INTO erp_journal_lines (tenant_id,company_id,entry_id,account_id,party_id,debit_minor)
               VALUES (900001,9300301,1,1,1,100), (900001,9300302,1,1,1,100);
             INSERT INTO erp_warehouses (tenant_id,company_id,warehouse_id,code,name)
@@ -822,14 +824,14 @@ const PROBES: &[TableProbe] = &[
             INSERT INTO erp_expense_claims (tenant_id,company_id,employee_user_id,total_minor,currency_code,receipt_sha256)
               SELECT 900001,c,910001,100,'CNY',repeat('a',64) FROM (VALUES (9300301),(9300302)) AS companies(c);
             INSERT INTO erp_timesheets (tenant_id,company_id,employee_user_id,work_date,minutes)
-              VALUES (900001,9300301,910001,'2026-01-01',60), (900001,9300302,910001,'2026-01-01',60);
+              VALUES (900001,9300301,910001,'2015-01-01',60), (900001,9300302,910001,'2015-01-01',60);
             INSERT INTO erp_jurisdiction_packs (tenant_id,company_id,pack_code,pack_version)
               VALUES (900001,9300301,'CN','1'), (900001,9300302,'CN','1');
             INSERT INTO erp_bank_statements (tenant_id,company_id,external_ref,statement_date,amount_minor,currency_code,format_kind,reconciled_invoice_id)
-              SELECT tenant_id,company_id,'ref','2026-01-01',100,'CNY','csv',invoice_id FROM erp_invoices
+              SELECT tenant_id,company_id,'ref','2015-01-01',100,'CNY','csv',invoice_id FROM erp_invoices
                 WHERE tenant_id=900001 AND company_id IN (9300301,9300302) AND invoice_number='I';
             INSERT INTO erp_subscriptions (tenant_id,company_id,party_id,plan_code,amount_minor,currency_code,cadence,next_bill_date)
-              SELECT 900001,c,1,'P',100,'CNY','monthly','2026-02-01' FROM (VALUES (9300301),(9300302)) AS companies(c);
+              SELECT 900001,c,1,'P',100,'CNY','monthly','2015-02-01' FROM (VALUES (9300301),(9300302)) AS companies(c);
             INSERT INTO erp_cn_einvoices (tenant_id,company_id,invoice_id,fapiao_code,fapiao_number,vat_rate_bp,total_minor)
               SELECT tenant_id,company_id,invoice_id,'CN','1',600,total_minor FROM erp_invoices
                 WHERE tenant_id=900001 AND company_id IN (9300301,9300302) AND invoice_number='I';
@@ -851,9 +853,9 @@ const PROBES: &[TableProbe] = &[
               (tenant_id,company_id,asset_code,acquisition_cost_minor,salvage_value_minor,useful_life_months,depreciation_method)
               SELECT 900001,c,'machine',1200,0,12,'straight_line' FROM (VALUES (9300301),(9300302)) AS companies(c);
             INSERT INTO erp_payroll_runs (tenant_id,company_id,period_start,period_end,gross_minor,social_minor,tax_minor,net_minor,prepared_by)
-              SELECT 900001,c,'2026-01-01','2026-01-31',100,10,5,85,910001 FROM (VALUES (9300301),(9300302)) AS companies(c);
+              SELECT 900001,c,'2015-01-01','2015-01-31',100,10,5,85,910001 FROM (VALUES (9300301),(9300302)) AS companies(c);
             INSERT INTO erp_helpdesk_tickets (tenant_id,company_id,subject,priority,due_at,assignee_user_id)
-              SELECT 900001,c,'Ticket','normal','2026-01-01 12:00+00',910001 FROM (VALUES (9300301),(9300302)) AS companies(c);
+              SELECT 900001,c,'Ticket','normal','2015-01-01 12:00+00',910001 FROM (VALUES (9300301),(9300302)) AS companies(c);
             INSERT INTO erp_custom_fields (tenant_id,company_id,entity_kind,field_key,field_type)
               SELECT 900001,c,'party','region','text' FROM (VALUES (9300301),(9300302)) AS companies(c);
         "#,

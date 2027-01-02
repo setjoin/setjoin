@@ -12,7 +12,8 @@
 	let { currentRevision, audit, onSave }: Props = $props();
 	const uid = $props.id();
 	const decision = $derived(redactionAuditModel({ currentRevision, audit }));
-	let saving = $state(false);
+	let savingRevision = $state<string>();
+	const saving = $derived(savingRevision !== undefined);
 	let failedRevision = $state<string>();
 
 	const labels = $derived({
@@ -29,6 +30,7 @@
 			faux: 'The audit found faux redactions. Permanently remove the covered content and run the audit again.',
 			rejected: 'The audit could not verify permanent removal. Check the redactions and run it again.',
 			saving: 'Saving the redacted copy…',
+			waiting: 'Waiting for the previous save to finish.',
 			failed: 'Could not save the redacted copy. Try again.'
 		},
 		zh: {
@@ -44,6 +46,7 @@
 			faux: '审核发现虚假脱敏。请永久移除被遮盖的内容并重新审核。',
 			rejected: '审核无法确认内容已永久移除。请检查脱敏区域并重新审核。',
 			saving: '正在保存脱敏副本…',
+			waiting: '正在等待上一次保存完成。',
 			failed: '无法保存脱敏副本，请重试。'
 		},
 		de: {
@@ -59,6 +62,7 @@
 			faux: 'Scheinschwärzungen gefunden. Entfernen Sie die verdeckten Inhalte dauerhaft und prüfen Sie die Kopie erneut.',
 			rejected: 'Die dauerhafte Entfernung konnte nicht bestätigt werden. Prüfen Sie die Schwärzungen erneut.',
 			saving: 'Die geschwärzte Kopie wird gespeichert…',
+			waiting: 'Der vorherige Speichervorgang läuft noch.',
 			failed: 'Die geschwärzte Kopie konnte nicht gespeichert werden. Versuchen Sie es erneut.'
 		}
 	}[$locale]);
@@ -67,14 +71,14 @@
 		// Recheck at activation, even if the button has not yet updated.
 		const latest = redactionAuditModel({ currentRevision, audit });
 		if (saving || !latest.canSave) return;
-		saving = true;
+		savingRevision = latest.revision;
 		failedRevision = undefined;
 		try {
 			await onSave(latest.revision);
 		} catch {
 			failedRevision = latest.revision;
 		} finally {
-			saving = false;
+			savingRevision = undefined;
 		}
 	}
 </script>
@@ -92,7 +96,11 @@
 		<div role="status" aria-live="polite" aria-atomic="true">
 			{#if decision.canSave}
 				<Badge dot variant="success" label={labels.verified} />
-				{saving ? labels.saving : labels.ready}
+				{#if saving}
+					{savingRevision === currentRevision ? labels.saving : labels.waiting}
+				{:else}
+					{labels.ready}
+				{/if}
 			{/if}
 		</div>
 	</div>

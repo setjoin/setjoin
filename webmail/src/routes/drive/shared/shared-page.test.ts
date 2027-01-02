@@ -12,7 +12,9 @@ import { driveSharing, type SharedNode, type SharedSnapshot } from './shared';
 const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
-		user: writable({ accountType: 'member', userId: 1 }),
+		user: writable<{ accountType?: 'guest' | 'member'; userId: number }>({ accountType: 'member', userId: 1 }),
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		authIdentity: (user: { userId: number }) => String(user.userId),
 		authGeneration: writable(1),
 		discoveryRevision: writable(2),
@@ -28,8 +30,11 @@ vi.mock('$lib/drive/api', () => api);
 
 beforeEach(() => {
 	stores.user.set({ accountType: 'member', userId: 1 });
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
 	stores.sessionResolved.set(true);
 	stores.authGeneration.set(1);
+	stores.discoveryRevision.set(2);
 	stores.isGuestSession.set(false);
 	stores.effectiveCaps.set({ enabledApps: ['drive'] });
 	api.listDriveQuickView.mockReset();
@@ -72,6 +77,19 @@ async function openReview() {
 }
 
 describe('/drive/shared', () => {
+	it.each(['sign-out', 'reauthentication'])('withdraws recipient consent on %s with a cached member', async event => {
+		const { resend } = mount();
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		if (event === 'sign-out') stores.authenticated.set(false);
+		else stores.authInitializing.set(true);
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('Partner')).toBeNull();
+		expect(screen.queryByText('Report')).toBeNull();
+		expect(resend).not.toHaveBeenCalled();
+	});
+
 	it('shows both risks, resets consent on cancel and sends the reviewed revision only once', async () => {
 		const { resend } = mount();
 		const pending = Promise.withResolvers<ShareRef>();
@@ -115,6 +133,21 @@ describe('/drive/shared', () => {
 		expect(screen.getByText(copy.en.empty)).toBeVisible();
 	});
 
+	it('withdraws recipients when the feed republishes a revocation in place at the same time', async () => {
+		vi.useFakeTimers();
+		const { feed, snapshot, sharing, resend } = mount();
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		Object.assign(sharing.current, { link: null });
+		feed.set(snapshot);
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('Partner')).toBeNull();
+		expect(screen.getByText(copy.en.revoked)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+		expect(resend).not.toHaveBeenCalled();
+	});
+
 	it('closes an open review exactly at the deadline', async () => {
 		vi.useFakeTimers();
 		const { resend } = mount();
@@ -128,7 +161,7 @@ describe('/drive/shared', () => {
 	});
 
 	it('retires a pending resend and selection when the login changes', async () => {
-		const { resend } = mount();
+		const { feed, snapshot, resend } = mount();
 		const pending = Promise.withResolvers<ShareRef>();
 		resend.mockReturnValueOnce(pending.promise);
 		await openReview();
@@ -144,6 +177,63 @@ describe('/drive/shared', () => {
 		expect(screen.queryByText('Report')).toBeNull();
 		expect(screen.queryByText(copy.en.sent)).toBeNull();
 		expect(screen.getByText(copy.en.unavailable)).toBeVisible();
+		feed.set({ ...snapshot, authGeneration: 2 });
+		await fireEvent.click(button(copy.en.shares));
+		expect(button(/Review recipients/)).toBeVisible();
+	});
+
+	it('keeps an interrupted resend blocked when discovery republishes the same link revision', async () => {
+		const { feed, snapshot, node, sharing, resend } = mount();
+		const pending = Promise.withResolvers<ShareRef>();
+		resend.mockReturnValueOnce(pending.promise);
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+
+		stores.discoveryRevision.set(3);
+		await tick();
+		expect(resend.mock.calls[0][1].aborted).toBe(true);
+		const refreshed = { ...snapshot, discoveryRevision: 3 };
+		feed.set(refreshed);
+		await fireEvent.click(button(copy.en.shares));
+		const next = { ...ref, revision: 5 };
+		pending.resolve(next);
+		await pending.promise;
+		await tick();
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+
+		feed.set({ ...refreshed, nodes: [{ ...node, sharing: {
+			...sharing, expected: next, current: { ...sharing.current, ref: next }
+		} }] });
+		await tick();
+		expect(button(/Review recipients/)).toBeVisible();
+		expect(resend).toHaveBeenCalledOnce();
+	});
+
+	it.each(['discovery', 'member profile'])('keeps the same revision blocked when %s disappears during resend', async source => {
+		const { resend } = mount();
+		const pending = Promise.withResolvers<ShareRef>();
+		resend.mockReturnValueOnce(pending.promise);
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+		if (source === 'discovery') stores.sessionResolved.set(false);
+		else stores.user.set({ userId: 1 });
+		await tick();
+		expect(resend.mock.calls[0][1].aborted).toBe(true);
+		expect(screen.queryByText('Report')).toBeNull();
+		if (source === 'discovery') stores.sessionResolved.set(true);
+		else stores.user.set({ accountType: 'member', userId: 1 });
+		await tick();
+		await fireEvent.click(button(copy.en.shares));
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+		pending.resolve({ ...ref, revision: 5 });
+		await pending.promise;
+		await tick();
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(resend).toHaveBeenCalledOnce();
 	});
 
 	it('keeps an unverified receipt distinct from successful delivery', async () => {
@@ -154,6 +244,39 @@ describe('/drive/shared', () => {
 		await fireEvent.click(button(copy.en.resend));
 		expect(await screen.findByText(copy.en.unknown)).toBeVisible();
 		expect(screen.queryByText(copy.en.sent)).toBeNull();
+	});
+
+	it('keeps a failed resend blocked across unrelated capability updates', async () => {
+		const { resend } = mount();
+		resend.mockRejectedValueOnce(new Error('Delivery interrupted'));
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+		expect(await screen.findByText(copy.en.unknown)).toBeVisible();
+		stores.effectiveCaps.set({ enabledApps: ['drive', 'mail'] });
+		await tick();
+		expect(button(copy.en.shares)).toHaveAttribute('aria-pressed', 'true');
+		expect(screen.getByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
+		stores.effectiveCaps.set({ enabledApps: [] });
+		await tick();
+		expect(screen.queryByText('Report')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent(copy.en.denied);
+	});
+
+	it('checks the receipt against the reviewed link even if the host rewrites its request', async () => {
+		const { resend } = mount();
+		resend.mockImplementationOnce(async request => {
+			Object.assign(request, { linkId: 'different' });
+			return { ...request, revision: 5 };
+		});
+		await openReview();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button(copy.en.resend));
+		expect(resend).toHaveBeenCalledOnce();
+		expect(await screen.findByText(copy.en.unknown)).toBeVisible();
+		expect(screen.queryByText(copy.en.sent)).toBeNull();
+		expect(screen.queryByRole('button', { name: /Review recipients/ })).toBeNull();
 	});
 
 	it('discards late quick views and distinguishes unsupported filters from empty results', async () => {
@@ -174,8 +297,9 @@ describe('/drive/shared', () => {
 		expect(await screen.findByText(copy.en.empty)).toBeVisible();
 	});
 
-	it.each(['unresolved', 'guest', 'guest account', 'disabled'])('does not load Drive when %s', async mode => {
+	it.each(['unresolved', 'unknown account type', 'guest', 'guest account', 'disabled'])('does not load Drive when %s', async mode => {
 		if (mode === 'unresolved') stores.sessionResolved.set(false);
+		if (mode === 'unknown account type') stores.user.set({ userId: 1 });
 		if (mode === 'guest') stores.isGuestSession.set(true);
 		if (mode === 'guest account') stores.user.set({ userId: 1, accountType: 'guest' });
 		if (mode === 'disabled') stores.effectiveCaps.set({ enabledApps: [] });

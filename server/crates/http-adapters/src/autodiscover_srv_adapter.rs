@@ -186,12 +186,8 @@ async fn authenticated<'a>(
     if mailbox != scope.mailbox
         || scope.tenant_id <= 0
         || scope.tenant_id != snapshot.tenant_id
-        || scope.email.len() != email.len()
+        || !autodiscover::same_mailbox(scope.email, &email)
     {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let (local, domain) = scope.email.split_once('@').ok_or(StatusCode::NOT_FOUND)?;
-    if user != local || !host.eq_ignore_ascii_case(domain) {
         return Err(StatusCode::NOT_FOUND);
     }
 

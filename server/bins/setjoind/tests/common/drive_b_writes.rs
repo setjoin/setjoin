@@ -239,7 +239,11 @@ impl VersionRequest<'_> {
         let base = e.wanted["files"][file]["head_version_id"].clone();
         let merge = self.route == "resolve_branch";
         let put = self.route == "put_version";
-        let content = if put { "b" } else { "a" }.repeat(64);
+        let content = if self.case == "scope_copy" {
+            SHA.to_owned()
+        } else {
+            if put { "b" } else { "a" }.repeat(64)
+        };
         let branch = if self.case == "branch_retry" {
             Some(self.automatic_branch(e, version, at)?)
         } else {
@@ -264,9 +268,26 @@ impl VersionRequest<'_> {
         .clone();
         assert_eq!(link["chunk_sha256"], SHA);
         link["version_id"] = json!(version);
+        if self.case == "scope_copy" {
+            let scope = format!("s{space}");
+            assert_eq!(link["scope_key"], "g");
+            link["scope_key"] = json!(scope);
+            let chunk = one(e.actual, "chunks", |r| r["scope_key"] == scope)?;
+            let until = e.window.expires(chunk, "retain_until", at, 30 * 86400)?;
+            push(
+                &mut e.wanted,
+                "chunks",
+                json!({
+                    "scope_key":scope,"sha256":SHA,"size_bytes":10,"ref_count":1,
+                    "storage_ref":format!("drive/{scope}/{SHA}"),"created_at":at,
+                    "retain_until":until,"worm_applied_until":until,"worm_pending":false
+                }),
+            )?;
+        } else {
+            let chunk = &mut e.wanted["chunks"][0];
+            chunk["ref_count"] = json!(chunk["ref_count"].as_i64().unwrap() + 1);
+        }
         push(&mut e.wanted, "version_chunks", link)?;
-        let chunk = &mut e.wanted["chunks"][0];
-        chunk["ref_count"] = json!(chunk["ref_count"].as_i64().unwrap() + 1);
         if branch.is_none() {
             e.wanted["files"][file]["head_version_id"] = json!(version);
         }
@@ -299,15 +320,17 @@ impl VersionRequest<'_> {
         // An omitted restore base snapshots the latest head on each call.
         let already_saved = (self.route == "put_version"
             && (self.attempt == 1 || self.case == "stale"))
-            || (self.case == "base_retry" && self.attempt == 1);
+            || (matches!(self.case, "base_retry" | "scope_copy") && self.attempt == 1);
         let mut pending = false;
         let version = if already_saved {
-            let digest = if self.route == "put_version" {
-                "b"
-            } else {
-                "a"
+            if self.case == "worm_replay" {
+                assert!(calls.is_empty(), "a replay must not apply the new manifest");
             }
-            .repeat(64);
+            let digest = match (self.route, self.case) {
+                ("put_version", _) => "b".repeat(64),
+                (_, "scope_copy") => SHA.to_owned(),
+                _ => "a".repeat(64),
+            };
             let previous = one(&e.wanted, "versions", |r| {
                 r["content_sha256"] == digest && r["parent_version_id"] == self.seed.version
             })?;
@@ -318,18 +341,27 @@ impl VersionRequest<'_> {
             let at = e.window.time(row, "created_at")?;
             self.append_version(e, self.seed.node, &at)?;
             if self.case.starts_with("worm_") {
-                assert_eq!(calls.len(), 1);
                 let period = 30 * 86400;
                 let scope = chunk_scope(self);
-                let until = e.window.deadline(&calls[0], "until", period)?;
-                check::same(
-                    "object retention",
-                    &json!({"method":"PUT","path":format!("/mailblobs/drive/{scope}/{SHA}"),"query":"retention=","mode":"GOVERNANCE","until":until,"signatureValid":true}),
-                    &calls[0],
-                )?;
+                let until = if self.case == "worm_lookup" {
+                    assert!(
+                        calls.is_empty(),
+                        "no storage call without a verified lookup"
+                    );
+                    Value::Null
+                } else {
+                    assert_eq!(calls.len(), 1);
+                    let until = e.window.deadline(&calls[0], "until", period)?;
+                    check::same(
+                        "object retention",
+                        &json!({"method":"PUT","path":format!("/mailblobs/drive/{scope}/{SHA}"),"query":"retention=","mode":"GOVERNANCE","until":until,"signatureValid":true}),
+                        &calls[0],
+                    )?;
+                    until
+                };
                 let chunk = one(e.actual, "chunks", |r| r["scope_key"] == scope)?;
                 let retained = e.window.expires(chunk, "retain_until", &at, period)?;
-                pending = self.case != "worm_success";
+                pending = !matches!(self.case, "worm_success" | "worm_replay");
                 let applied = if pending {
                     Value::Null
                 } else {
@@ -532,7 +564,7 @@ impl VersionRequest<'_> {
     }
 }
 fn chunk_scope(request: &VersionRequest<'_>) -> String {
-    if request.case.starts_with("worm_") {
+    if request.case.starts_with("worm_") || request.case == "scope_copy" {
         format!("s{}", request.seed.space)
     } else {
         "g".into()

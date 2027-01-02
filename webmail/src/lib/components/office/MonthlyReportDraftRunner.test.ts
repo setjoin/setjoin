@@ -165,6 +165,41 @@ describe('Monthly report PDF draft', () => {
 		expect(generate()).toBeDisabled();
 	});
 
+	it('requires another verification when a new interruption follows a missing draft', async () => {
+		const { rerender, onGenerate, onVerify } = mount({ interrupted: true });
+		onVerify.mockResolvedValueOnce(missing);
+		await fireEvent.click(verify());
+		expect(generate()).toBeEnabled();
+		await rerender({ interrupted: false });
+		await rerender({ interrupted: true });
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(generate());
+		expect(onGenerate).not.toHaveBeenCalled();
+		await fireEvent.click(verify());
+		expect(onVerify).toHaveBeenCalledTimes(2);
+		expect(announcement()).toHaveTextContent('Verified May.pdf');
+		expect(generate()).toBeDisabled();
+	});
+
+	it('discards a missing reply when a newer interruption arrives during verification', async () => {
+		const { rerender, onGenerate, onVerify } = mount({ interrupted: true });
+		const pending = Promise.withResolvers<Verification>();
+		onVerify.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(missing);
+		await fireEvent.click(verify());
+		await rerender({ interrupted: false });
+		await rerender({ interrupted: true });
+		expect(screen.getByRole('button', { name: 'Verifying…' })).toBeDisabled();
+		pending.resolve(missing);
+		await pending.promise;
+		await tick();
+		expect(timeline()).not.toHaveTextContent('No draft was found');
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(verify());
+		expect(onVerify.mock.calls).toEqual([[request], [request]]);
+		expect(generate()).toBeEnabled();
+		expect(onGenerate).not.toHaveBeenCalled();
+	});
+
 	it('keeps an uncertain write blocked through a failed check and retries the same run', async () => {
 		const { onGenerate, onVerify } = mount();
 		onGenerate.mockRejectedValueOnce(new Error('interrupted'));
@@ -194,6 +229,86 @@ describe('Monthly report PDF draft', () => {
 		expect(verify()).toBeEnabled();
 		expect(announcement()).not.toHaveTextContent('Verified');
 		expect(onGenerate).not.toHaveBeenCalled();
+	});
+
+	it('rejects a coerced or control-bearing PDF name on generation and verification', async () => {
+		const { onGenerate, onVerify } = mount();
+		const malformed = { ...saved };
+		Reflect.set(malformed, 'fileName', ['May.pdf']);
+		onGenerate.mockResolvedValueOnce(malformed);
+		await fireEvent.click(generate());
+		expect(announcement()).toHaveTextContent('Could not confirm a single PDF');
+		expect(generate()).toBeDisabled();
+		onVerify.mockResolvedValueOnce({ ...saved, fileName: 'May\u0000.pdf' });
+		await fireEvent.click(verify());
+		expect(verify()).toBeEnabled();
+		expect(generate()).toBeDisabled();
+		expect(announcement()).toHaveTextContent('Could not confirm a single PDF');
+		await fireEvent.click(verify());
+		expect(announcement()).toHaveTextContent('Verified May.pdf');
+		expect(onGenerate).toHaveBeenCalledOnce();
+	});
+
+	it('keeps verification and a missing-draft retry bound to the original folder', async () => {
+		const { rerender, onGenerate, onVerify } = mount();
+		const original = { id: request.folderId, name: 'Finance drafts' };
+		const other = { id: 'other-drafts', name: 'Other drafts' };
+		onGenerate.mockRejectedValueOnce(new Error('interrupted'));
+		onVerify.mockResolvedValueOnce(missing);
+		await fireEvent.click(generate());
+		await rerender({ draftFolder: other });
+		expect(verify()).toBeDisabled();
+		await fireEvent.click(verify());
+		expect(onVerify).not.toHaveBeenCalled();
+
+		await rerender({ draftFolder: original });
+		await fireEvent.click(verify());
+		expect(onVerify).toHaveBeenCalledExactlyOnceWith(request);
+		expect(generate()).toBeEnabled();
+		await rerender({ draftFolder: other });
+		expect(announcement()).toHaveTextContent('Restore the original draft folder');
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(generate());
+		expect(onGenerate).toHaveBeenCalledExactlyOnceWith(request);
+
+		await rerender({ draftFolder: other, runId: 'other-run' });
+		expect(generate()).toBeEnabled();
+	});
+
+	it('requires a fresh verification when the folder disappears before a missing reply', async () => {
+		const { rerender, onGenerate, onVerify } = mount({ interrupted: true });
+		const pending = Promise.withResolvers<Verification>();
+		const originalReceipt = { ...saved };
+		onVerify.mockReturnValueOnce(pending.promise);
+
+		await fireEvent.click(verify());
+		expect(onVerify).toHaveBeenCalledExactlyOnceWith(request);
+		await rerender({ draftFolder: null });
+		pending.resolve(missing);
+		await pending.promise;
+		await tick();
+
+		expect(timeline()).toHaveTextContent('does not match');
+		expect(timeline()).not.toHaveTextContent('No draft was found');
+		expect(announcement()).toHaveTextContent('Restore the original workbook and draft folder to verify.');
+		expect(verify()).toBeDisabled();
+		expect(generate()).toBeDisabled();
+
+		await rerender({ draftFolder: { id: request.folderId, name: 'Finance drafts' } });
+		expect(announcement()).toHaveTextContent('does not match');
+		expect(verify()).toBeEnabled();
+		expect(generate()).toBeDisabled();
+		await fireEvent.click(generate());
+		expect(onGenerate).not.toHaveBeenCalled();
+		expect(onVerify).toHaveBeenCalledTimes(1);
+
+		await fireEvent.click(verify());
+		expect(onVerify.mock.calls).toEqual([[request], [request]]);
+		expect(announcement()).toHaveTextContent('Verified May.pdf. Nothing was sent.');
+		expect(screen.queryByRole('button', { name: 'Verify draft' })).toBeNull();
+		expect(generate()).toBeDisabled();
+		expect(onGenerate).not.toHaveBeenCalled();
+		expect(saved).toEqual(originalReceipt);
 	});
 
 	it('collapses recovery on Escape and returns focus without unlocking generation', async () => {

@@ -129,6 +129,28 @@ fn cached_inbox_message(
 }
 
 #[test]
+fn owner_registration_cannot_join_a_renderer_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a01-registration");
+    let record = A01OwnerRecord::new(ORIGIN, 1, "7", "a@example.test", SYNC_AT, SYNC_AT);
+    core.exec("mail".into(), "BEGIN".into(), "[]".into())
+        .unwrap();
+    assert!(matches!(
+        core.a01_register_owner(&record),
+        Err(offline_core::OfflineError::Database(_))
+    ));
+    core.exec("mail".into(), "ROLLBACK".into(), "[]".into())
+        .unwrap();
+    let owner = core.a01_register_owner(&record).unwrap();
+    drop(core);
+
+    let reopened = open_core(&dir, "a01-registration");
+    reopened
+        .a01_set_offline_license(&owner, "7", SYNC_AT + DAY_MS, false, SYNC_AT)
+        .unwrap();
+}
+
+#[test]
 fn cold_start_coverage_search_and_uncached_notice_cover_w01() {
     let dir = tempfile::tempdir().unwrap();
     let now = SYNC_AT + 5_000;
@@ -762,7 +784,7 @@ fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
     drop(core);
 
     let core = open_core(&dir, "reconnect");
-    // The eviction timestamp must survive reopening even without a body row.
+    // The eviction timestamp must survive reopening without a cached payload.
     late.downloaded_at = page.synced_at;
     core.a01_store_body(&late).unwrap();
     let mut session = A01Session::open(core, &owner, "7");
@@ -782,6 +804,151 @@ fn reconnect_cannot_restore_evicted_bodies_or_replace_newer_search_hits() {
     let miss = session.search("obsolete", 10, 0, now).unwrap();
     assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
     assert!(miss.uncached_notice.is_some());
+}
+
+#[test]
+fn higher_message_version_cannot_lower_the_body_eviction_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a01-version");
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", SYNC_AT);
+    let mut page = A01MessageRecord::new(&owner, "7", "m", "first", A01CacheState::MetadataOnly, 1);
+    page.tag_ids.push(inbox);
+    page.synced_at = 10;
+    core.a01_upsert_message(&page).unwrap();
+    let mut body = A01BodyRecord::new(&owner, "7", "m", "original");
+    body.downloaded_at = 20;
+    core.a01_store_body(&body).unwrap();
+    page.synced_at = 100;
+    core.a01_upsert_message(&page).unwrap();
+    page.version = 1;
+    page.synced_at = 50;
+    page.subject = "new version".into();
+    core.a01_upsert_message(&page).unwrap();
+    drop(core);
+
+    let core = open_core(&dir, "a01-version");
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    assert_eq!(session.unlock(SYNC_AT).unwrap(), A01AccessState::Allowed);
+    body.downloaded_at = 100;
+    core.a01_store_body(&body).unwrap();
+    let evicted = session.get_body("m", SYNC_AT).unwrap();
+    assert_eq!(evicted.subject.as_deref(), Some("new version"));
+    assert_eq!(evicted.state, A01BodyState::MetadataOnly);
+    assert!(evicted.body.is_none());
+    body.downloaded_at = 101;
+    core.a01_store_body(&body).unwrap();
+    let fresh = session.get_body("m", SYNC_AT).unwrap().body.unwrap();
+    assert_eq!(fresh.downloaded_at, 101);
+}
+
+#[test]
+fn eviction_preserves_the_download_watermark_across_reopen_and_cached_metadata() {
+    for (eviction, expected) in [
+        (A01CacheState::MetadataOnly, A01BodyState::MetadataOnly),
+        (A01CacheState::NotDownloaded, A01BodyState::NotDownloaded),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = open_core(&dir, "a01-eviction");
+        let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", SYNC_AT);
+        let mut page = A01MessageRecord::new(&owner, "7", "m", "subject", eviction, 1);
+        page.tag_ids.push(inbox);
+        page.synced_at = 10;
+        core.a01_upsert_message(&page).unwrap();
+        let mut body = A01BodyRecord::new(&owner, "7", "m", "original");
+        body.downloaded_at = 100;
+        core.a01_store_body(&body).unwrap();
+
+        // A metadata refresh can retain a real body before eviction.
+        page.cache_state = A01CacheState::BodyCached;
+        page.synced_at = 15;
+        core.a01_upsert_message(&page).unwrap();
+        page.cache_state = eviction;
+        page.synced_at = 20;
+        core.a01_upsert_message(&page).unwrap();
+        drop(core);
+
+        let core = open_core(&dir, "a01-eviction");
+        let mut session = A01Session::open(core.clone(), &owner, "7");
+        assert_eq!(session.unlock(SYNC_AT).unwrap(), A01AccessState::Allowed);
+        body.text_body = "replayed".into();
+        for at in [20, 99, 100] {
+            body.downloaded_at = at;
+            core.a01_store_body(&body).unwrap();
+            let result = session.get_body("m", SYNC_AT).unwrap();
+            assert_eq!(result.state, expected, "download at {at}");
+            assert!(result.body.is_none());
+            assert_eq!(
+                session.list(1, 0, SYNC_AT).unwrap().rows[0].cache_state,
+                eviction
+            );
+        }
+        page.cache_state = A01CacheState::BodyCached;
+        core.a01_upsert_message(&page).unwrap(); // Same metadata generation is a no-op.
+        page.synced_at = 21;
+        assert!(matches!(
+            core.a01_upsert_message(&page),
+            Err(offline_core::OfflineError::Integrity(_))
+        ));
+        let miss = session.search("subject", 5, 0, SYNC_AT).unwrap();
+        assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
+        assert_eq!((miss.coverage.messages, miss.coverage.body_cached), (1, 0));
+        assert_eq!(session.get_body("m", SYNC_AT).unwrap().state, expected);
+
+        body.downloaded_at = 101;
+        body.text_body = "fresh".into();
+        core.a01_store_body(&body).unwrap();
+        core.a01_upsert_message(&page).unwrap();
+        let fresh = session.get_body("m", SYNC_AT).unwrap().body.unwrap();
+        assert_eq!(fresh.downloaded_at, 101);
+        assert_eq!(fresh.text_body, "fresh");
+        assert_eq!(session.search("fresh", 5, 0, SYNC_AT).unwrap().total, 1);
+    }
+}
+
+#[test]
+fn wiping_one_owner_resets_only_its_evicted_download_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a01-wipe-watermark");
+    let mut pages = Vec::new();
+    for (account, email) in [("7", "a@example.test"), ("8", "b@example.test")] {
+        let (owner, inbox) = unsynced_inbox(&core, account, email, SYNC_AT);
+        let mut page = A01MessageRecord::new(
+            &owner,
+            account,
+            "same",
+            "same",
+            A01CacheState::MetadataOnly,
+            1,
+        );
+        page.tag_ids.push(inbox);
+        page.synced_at = 10;
+        core.a01_upsert_message(&page).unwrap();
+        let mut body = A01BodyRecord::new(&owner, account, "same", "old");
+        body.downloaded_at = 100;
+        core.a01_store_body(&body).unwrap();
+        page.synced_at = 20;
+        core.a01_upsert_message(&page).unwrap();
+        pages.push((page, body));
+    }
+    core.a01_wipe_owner(&pages[0].0.owner_id).unwrap();
+    assert!(core.a01_store_body(&pages[0].1).is_err());
+    let (restored, _) = unsynced_inbox(&core, "7", "a@example.test", SYNC_AT);
+    assert_eq!(restored, pages[0].0.owner_id);
+    core.a01_upsert_message(&pages[0].0).unwrap();
+    for (page, mut body) in pages {
+        body.downloaded_at = 21;
+        body.text_body.clear(); // A genuinely empty body is still a download.
+        core.a01_store_body(&body).unwrap();
+        let mut session = A01Session::open(core.clone(), &page.owner_id, &page.account_id);
+        assert_eq!(session.unlock(SYNC_AT).unwrap(), A01AccessState::Allowed);
+        let result = session.get_body("same", SYNC_AT).unwrap();
+        if page.owner_id == restored {
+            assert_eq!(result.body.unwrap().downloaded_at, 21);
+        } else {
+            assert_eq!(result.state, A01BodyState::MetadataOnly);
+            assert!(result.body.is_none());
+        }
+    }
 }
 
 #[test]
@@ -819,6 +986,12 @@ fn search_distinguishes_a_complete_miss_from_a_missing_page_and_failed_sync() {
     assert_eq!(miss.state, A01SearchState::NoLocalMatch);
     assert!(!miss.incomplete && !miss.coverage.cache_incomplete);
     assert!(miss.uncached_notice.is_none());
+    for query in ["\0absent", "subject:\0absent", "sender subject:\0absent"] {
+        let invalid = session.search(query, 50, 0, now).unwrap();
+        assert_eq!(invalid.state, A01SearchState::Unsupported);
+        assert!(invalid.hits.is_empty());
+        assert_eq!(invalid.total, 0);
+    }
     let first = session.search("50%_off", 1, 0, now).unwrap();
     assert_eq!(first.hits[0].id, "c1");
     assert!(first.truncated);
@@ -889,6 +1062,83 @@ fn search_distinguishes_a_complete_miss_from_a_missing_page_and_failed_sync() {
     let interrupted = session.coverage(now).unwrap();
     assert_eq!(interrupted.last_sync_at, Some(SYNC_AT));
     assert!(interrupted.incomplete);
+    let invalid = session
+        .search("\0absent", 50, 0, now + 30 * DAY_MS)
+        .unwrap();
+    assert_eq!(invalid.access, A01AccessState::LicenseExpired);
+    assert!(!session.is_unlocked());
+}
+
+#[test]
+fn tied_sync_replay_cannot_clear_an_interrupted_or_failed_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "sync-tie");
+    let now = SYNC_AT + 5_000;
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", now);
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    let mut clean = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", Some(SYNC_AT));
+    clean.last_complete_at = Some(SYNC_AT);
+    clean.updated_at = SYNC_AT;
+    for (running, error) in [("syncing", ""), ("idle", "disconnected")] {
+        clean.updated_at += 1;
+        let mut interrupted = clean.clone();
+        interrupted.running = running.into();
+        interrupted.last_error = error.into();
+        core.a01_set_sync_status(&interrupted).unwrap();
+        core.a01_set_sync_status(&clean).unwrap();
+        let tied = session.search("absent", 1, 0, now).unwrap();
+        assert_eq!(tied.state, A01SearchState::NoLocalMatchWithUncached);
+        assert_eq!(tied.coverage.running, running);
+        assert_eq!(
+            tied.coverage.last_error.as_deref(),
+            (!error.is_empty()).then_some(error)
+        );
+        clean.updated_at += 1;
+        core.a01_set_sync_status(&clean).unwrap();
+        let recovered = session.search("absent", 1, 0, now).unwrap();
+        assert_eq!(recovered.state, A01SearchState::NoLocalMatch);
+        assert_eq!(recovered.coverage.running, "idle");
+        assert!(recovered.coverage.last_error.is_none());
+    }
+}
+
+#[test]
+fn tied_sync_replay_cannot_upgrade_partial_coverage_to_a_complete_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "sync-coverage-tie");
+    let now = SYNC_AT + 5_000;
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", now);
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    let mut full = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", Some(SYNC_AT));
+    full.last_complete_at = Some(SYNC_AT);
+    full.updated_at = SYNC_AT;
+    for (complete, days, start) in [
+        (None, 0, None),
+        (Some(SYNC_AT - 1), 0, None),
+        (Some(SYNC_AT), 30, None),
+        (Some(SYNC_AT), 0, Some(SYNC_AT - DAY_MS)),
+    ] {
+        full.updated_at += 1;
+        let mut partial = full.clone();
+        partial.last_complete_at = complete;
+        partial.window_days = days;
+        partial.window_start_at = start;
+        core.a01_set_sync_status(&partial).unwrap();
+        core.a01_set_sync_status(&full).unwrap();
+        let miss = session.search("absent", 1, 0, now).unwrap();
+        assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
+        assert_eq!(miss.coverage.last_complete_at, complete);
+        assert_eq!(miss.coverage.window_days, Some(days));
+        assert_eq!(miss.coverage.window_start_at, start);
+        full.updated_at += 1;
+        core.a01_set_sync_status(&full).unwrap();
+        assert_eq!(
+            session.search("absent", 1, 0, now).unwrap().state,
+            A01SearchState::NoLocalMatch
+        );
+    }
 }
 
 #[test]

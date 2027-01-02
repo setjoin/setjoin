@@ -22,6 +22,8 @@ impl Local {
             || key.len() > 1024
             || key.contains(['\0', '\\'])
             || key.starts_with('/')
+            // The first two bytes become a separate directory component.
+            || key.starts_with("..")
             || key.split('/').any(|s| matches!(s, "" | "." | ".."))
         {
             return Err("posix: invalid object key".into());
@@ -44,6 +46,9 @@ impl Local {
                 }
                 Ok(m) if i < components.len() - 1 && !m.is_dir() => {
                     return Err("posix: object parent is not a directory".into())
+                }
+                Ok(m) if i == components.len() - 1 && !m.is_file() => {
+                    return Err("posix: object is not a regular file".into())
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
@@ -85,7 +90,12 @@ pub(crate) struct Write {
     pub file: tokio::fs::File,
 }
 impl Write {
-    pub async fn commit(self) -> Result<(), String> {
+    pub async fn commit(mut self) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        self.file
+            .flush()
+            .await
+            .map_err(|e| format!("posix: flush temp: {e}"))?;
         self.file
             .sync_all()
             .await

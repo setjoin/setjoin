@@ -492,10 +492,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             | transitions::Op::RollbackPreview
                             | transitions::Op::Retry
                     ))
-            ) && r
-                .headers()
-                .get("x-audit-reason")
-                .is_none_or(|v| v.as_bytes().is_empty())
+            ) && crate::admin_identity::missing_audit_reason(r.headers())
             {
                 if let Err(failure) = setjoin_admin_identity::check_missing_reason(
                     &factory,
@@ -560,8 +557,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         "sha-256={}",
                         base64::engine::general_purpose::STANDARD.encode(sum)
                     );
-                    let mut response =
-                        raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id);
+                    let mut response = raw_json(raw, r.method(), r.headers(), &c, &id);
                     let headers = response.headers_mut();
                     headers.insert(
                         "content-disposition",
@@ -638,8 +634,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                                 &id,
                             );
                         }
-                        let mut response =
-                            raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id);
+                        let mut response = raw_json(raw, r.method(), r.headers(), &c, &id);
                         if !terminal {
                             response.headers_mut().insert(
                                 "retry-after",
@@ -680,9 +675,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         Ok(raw) if raw.is_empty() || raw == "null" => {
                             c.problem(404, "identity job not found", &id)
                         }
-                        Ok(raw) => {
-                            raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id)
-                        }
+                        Ok(raw) => raw_json(raw, r.method(), r.headers(), &c, &id),
                         Err(e) => refuse(e),
                     };
                 }
@@ -708,7 +701,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         );
                     };
                     let body = ops::source_detail_body(&key, &row, &stored);
-                    return raw_json(body, r.method(), r.headers().get("if-none-match"), &c, &id);
+                    return raw_json(body, r.method(), r.headers(), &c, &id);
                 }
                 Action::Lifecycle(name) => {
                     let Some(bytes) = read_body(&mut r).await else {
@@ -789,15 +782,8 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             &id,
                         );
                     };
-                    let mut response = raw_json_as(
-                        raw,
-                        202,
-                        Some(generation),
-                        r.method(),
-                        r.headers().get("if-none-match"),
-                        &c,
-                        &id,
-                    );
+                    let mut response =
+                        raw_json_as(raw, 202, Some(generation), r.method(), r.headers(), &c, &id);
                     response.headers_mut().insert(
                         "location",
                         format!("/api/admin/identity/v2/sources/{key}")
@@ -892,7 +878,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         row.is_none(),
                         document.canonical
                     );
-                    return raw_json(body, r.method(), r.headers().get("if-none-match"), &c, &id);
+                    return raw_json(body, r.method(), r.headers(), &c, &id);
                 }
                 Action::Apply => {
                     const BAD: &str = "invalid identity source apply request";
@@ -1268,13 +1254,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             "{{\"blockers\":[{list}],\"personWrites\":0,\"secretConfigured\":{secret_json},\"sourceKey\":{},\"transport\":\"{transport}\",\"valid\":false}}",
                             json_string(&key)
                         );
-                        return raw_json(
-                            body,
-                            r.method(),
-                            r.headers().get("if-none-match"),
-                            &c,
-                            &id,
-                        );
+                        return raw_json(body, r.method(), r.headers(), &c, &id);
                     }
                     let outcome = wr::lifecycle(
                         &factory,
@@ -1356,15 +1336,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             403 => c.problem(403, "identity job permission is no longer held", &id),
                             _ => match v.body.filter(|b| !b.is_empty() && b != "null") {
                                 None => c.problem(404, "identity job not found", &id),
-                                Some(raw) => raw_json_as(
-                                    raw,
-                                    202,
-                                    None,
-                                    r.method(),
-                                    r.headers().get("if-none-match"),
-                                    &c,
-                                    &id,
-                                ),
+                                Some(raw) => {
+                                    raw_json_as(raw, 202, None, r.method(), r.headers(), &c, &id)
+                                }
                             },
                         },
                         CommandOutcome::RolledBack(e) => {
@@ -1477,7 +1451,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                                 200,
                                 Some(expected_text),
                                 r.method(),
-                                r.headers().get("if-none-match"),
+                                r.headers(),
                                 &c,
                                 &id,
                             ),
@@ -1561,12 +1535,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             };
             // Lists are `json.Marshal` output (HTML-escaped); person and conflict detail
             // write the database's jsonb text unchanged.
-            let body = if matches!(what, Action::Person | Action::Conflict) {
-                body
-            } else {
-                body
-            };
-            raw_json(body, r.method(), r.headers().get("if-none-match"), &c, &id)
+            raw_json(body, r.method(), r.headers(), &c, &id)
         })
     }
 }
@@ -1624,7 +1593,7 @@ fn finish_generation(
         status,
         Some(generation),
         r.method(),
-        r.headers().get("if-none-match"),
+        r.headers(),
         c,
         id,
     )
@@ -1703,7 +1672,7 @@ pub(crate) fn body_refusal(
 
 /// Go's `identityExpectedGeneration`.
 fn expected_generation(r: &Request<Body>, body: &str) -> Result<i64, (u16, &'static str)> {
-    let Some(value) = body.parse::<i64>().ok().filter(|n| *n > 0) else {
+    let Some(value) = parse_generation(body) else {
         return Err((400, "invalid expectedGeneration"));
     };
     if header_text(r, "if-match").trim() != format!("\"{body}\"") {
@@ -1763,11 +1732,33 @@ pub(crate) fn unknown_outcome(c: &RequestContext, id: &str) -> Response<Body> {
 pub(crate) fn raw_json(
     body: String,
     method: &Method,
-    if_none_match: Option<&hyper::header::HeaderValue>,
+    headers: &hyper::HeaderMap,
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    raw_json_as(body, 200, None, method, if_none_match, c, id)
+    raw_json_as(body, 200, None, method, headers, c, id)
+}
+
+fn matches_if_none_match(headers: &hyper::HeaderMap, etag: &str) -> bool {
+    // RFC 9110 §13.1.2 uses weak comparison across all field lines.
+    let fields = headers.get_all("if-none-match");
+    let mut matched = false;
+    for field in fields.iter() {
+        let mut quoted = false;
+        for tag in field.as_bytes().split(|&b| {
+            if b == b'"' {
+                quoted = !quoted;
+            }
+            b == b',' && !quoted
+        }) {
+            let tag = tag.trim_ascii();
+            if tag == b"*" {
+                return fields.iter().count() == 1 && field.as_bytes().trim_ascii() == b"*";
+            }
+            matched |= tag.strip_prefix(b"W/").unwrap_or(tag) == etag.as_bytes();
+        }
+    }
+    matched
 }
 
 /// `writeIdentityRawJSON(status, raw, version)`: the ETag is `version` when given,
@@ -1779,7 +1770,7 @@ pub(crate) fn raw_json_as(
     status: u16,
     version: Option<String>,
     method: &Method,
-    if_none_match: Option<&hyper::header::HeaderValue>,
+    headers: &hyper::HeaderMap,
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
@@ -1790,15 +1781,8 @@ pub(crate) fn raw_json_as(
             .collect::<String>()
     });
     let etag = format!("\"{version}\"");
-    let matched = matches!(*method, Method::GET | Method::HEAD)
-        && if_none_match
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|header| {
-                header
-                    .split(',')
-                    .map(|candidate| candidate.trim_matches(|c: char| c.is_ascii_whitespace()))
-                    .any(|candidate| candidate == "*" || candidate == etag)
-            });
+    let matched =
+        matches!(*method, Method::GET | Method::HEAD) && matches_if_none_match(headers, &etag);
     // net/http buffers 2 KiB of a handler's output; a larger single write is flushed
     // before the handler returns and is sent chunked.
     let chunked = !matched && body.len() > 2048;
@@ -1826,19 +1810,81 @@ pub(crate) fn raw_json_as(
 }
 
 /// Use only canonical positive decimal generations for strong ETags.
-fn positive_generation(raw: &str, key: &str) -> Option<String> {
+pub(crate) fn parse_generation(text: &str) -> Option<i64> {
+    let number = text.parse::<i64>().ok()?;
+    (number > 0 && text == number.to_string()).then_some(number)
+}
+
+pub(crate) fn positive_generation(raw: &str, key: &str) -> Option<String> {
     let value: serde_json::Value = setjoin_http_wire::input::parse_json(raw.as_bytes()).ok()?;
     let generation = value.as_object()?.get(key)?.as_str()?;
-    let number = generation.parse::<i64>().ok()?;
-    (number > 0 && generation == number.to_string()).then(|| generation.to_owned())
+    parse_generation(generation)?;
+    Some(generation.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{read_secret, SecretError};
+    use super::{expected_generation, raw_json_as, read_secret, SecretError};
+    use crate::problems::response_projection::{context, REQUEST_ID};
     use bytes::Bytes;
     use http_body_util::{BodyExt, StreamBody};
-    use hyper::{body::Frame, Request};
+    use hyper::{body::Frame, Method, Request};
+
+    #[test]
+    fn generation_fence_rejects_matching_numeric_aliases() -> Result<(), crate::BoxError> {
+        for (body, tag, expected) in [
+            ("7", r#""7""#, Ok(7)),
+            ("07", r#""07""#, Err(400)),
+            ("+7", r#""+7""#, Err(400)),
+            ("7", r#""07""#, Err(412)),
+            ("7", r#"W/"7""#, Err(412)),
+        ] {
+            let req = Request::builder()
+                .header("if-match", tag)
+                .body(Default::default())?;
+            assert_eq!(expected_generation(&req, body).map_err(|e| e.0), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conditional_reads_match_weak_tags_and_wildcards() -> Result<(), crate::BoxError> {
+        for (method, condition, extra, status) in [
+            (Method::GET, r#""6", W/"7""#, None, 304),
+            (Method::HEAD, r#"W/"7""#, None, 304),
+            (Method::GET, r#""7""#, None, 304),
+            (Method::GET, "*", None, 304),
+            (Method::GET, r#""other,*,tag""#, None, 200),
+            (Method::GET, r#"W/"07""#, None, 200),
+            (Method::PUT, r#"W/"7""#, None, 200),
+            (Method::GET, r#""other,*,tag""#, Some(r#"W/"7""#), 304),
+            (Method::HEAD, r#""6""#, Some(r#""7""#), 304),
+            (Method::GET, "*", Some(r#""6""#), 200),
+            (Method::GET, r#""7""#, Some("*"), 200),
+            (Method::PUT, r#""6""#, Some(r#""7""#), 200),
+        ] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.append("if-none-match", condition.parse()?);
+            if let Some(value) = extra {
+                headers.append("if-none-match", value.parse()?);
+            }
+            let response = raw_json_as(
+                "{}".into(),
+                200,
+                Some("7".into()),
+                &method,
+                &headers,
+                &context(),
+                REQUEST_ID,
+            );
+            assert_eq!(response.status().as_u16(), status, "{method} {condition}");
+            assert_eq!(response.headers()["etag"], r#""7""#);
+            let body = response.into_body().collect().await?.to_bytes();
+            let expected = if status == 304 { "" } else { "{}" };
+            assert_eq!(body.as_ref(), expected.as_bytes());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn binary_secret_distinguishes_an_interrupted_stream_from_overflow() {

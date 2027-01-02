@@ -1,22 +1,22 @@
 //! `SetMessageSeen` (`mail.email.set-seen`, sheet [`MARK_SEEN`]): the Rust
 //! command for the `$seen` keyword (RP07, #214; reducer call since #224).
 //!
-//! Runs via [`TxFactory::run_mailbox_write_contract_pipelined`] strictly from a
-//! [`MutateCapability`] (`Owner | full_access` ONLY) with one body statement
-//! ([`SET_SEEN`]) combining `jmap_email_set_update` and the `mailbox_audit_log`
-//! row carrying `details.operation`.
+//! [`TxFactory::run_mailbox_set_seen`] binds the verified actor and mailbox.
+//! The reducer locks and rechecks authority, compares any state token, and
+//! commits the update and its `details.operation` audit row together.
 //!
 //! [`MARK_SEEN`]: setjoin_contracts::command::MARK_SEEN
-use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory};
+use serde_json::value::RawValue;
+use setjoin_authz::principals::{MutateCapability, ReadCapability, SetSeenUpdates, TxFactory};
 use setjoin_contracts::{
-    authority::{AuthorityKey, ResourceScope},
     command::{CommandEnvelope, OperationResult, SetMessageSeen},
     error::ContractError,
-    ids::{Generation, MailboxId, MessageId, OperationId},
+    ids::{MailboxId, MessageId, OperationId},
 };
 use setjoin_db::lifecycle::LifecycleError;
 pub use setjoin_pg::{operation_hex, OperationLookup};
-use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::sql;
@@ -59,37 +59,42 @@ pub async fn set_message_seen(
     deadline: Instant,
 ) -> SetSeenReply {
     let cmd = envelope.command;
-    let authority = AuthorityKey {
-        actor: mutate.actor(),
-        scope: ResourceScope::Mailbox(mutate.mailbox()),
-        generation: Generation(1),
-    };
-    if let Err(e) = cmd.validate_scope(authority) {
+    // Validate the command against its envelope. The executor checks the
+    // envelope against the sealed actor, scope and generation before BEGIN.
+    if let Err(e) = cmd.validate_scope(envelope.authority) {
         return reply(
             envelope.operation,
             CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(e))),
         );
     }
-    let mailbox = mutate.mailbox().get();
-    let actor = mutate.actor().get();
-    let op_hex = operation_hex(envelope.operation);
-    let message = cmd.message.get();
-    let seen_json = if cmd.seen { "true" } else { "false" };
-    let outcome = tx_factory
-        .run_mailbox_write_contract_pipelined(
-            mutate,
-            envelope,
-            deadline,
-            &sql::SET_SEEN,
-            &[&mailbox, &actor, &op_hex, &message, &seen_json],
-            |rows| decode_seen(&rows),
-        )
-        .await;
+    let batch = CommandEnvelope {
+        operation: envelope.operation,
+        authority: envelope.authority,
+        binding: envelope.binding,
+        payload_digest: envelope.payload_digest,
+        command: SetSeenUpdates {
+            flags: [(cmd.message, cmd.seen)].into(),
+            if_in_state: None,
+        },
+    };
+    let outcome = match tx_factory
+        .run_mailbox_set_seen(&mutate.set_seen(), &batch, deadline)
+        .await
+    {
+        CommandOutcome::Committed(raw) => match decode_seen(&raw, cmd.mailbox, cmd.message) {
+            Ok(effect) => CommandOutcome::Committed(effect),
+            Err(_) => CommandOutcome::Unknown {
+                operation: envelope.operation,
+            },
+        },
+        CommandOutcome::RolledBack(reason) => CommandOutcome::RolledBack(reason),
+        CommandOutcome::Unknown { operation } => CommandOutcome::Unknown { operation },
+    };
     reply(envelope.operation, outcome)
 }
 
-/// A recognized empty-string `$seen` value, passed to the same reducer so
-/// its per-item error and ownership checks remain authoritative.
+/// The legacy empty string is invalid. It stays on the general mutation
+/// path for the reducer's per-item error and ownership checks.
 #[derive(Clone, Copy, Debug)]
 pub struct EmptySeen {
     pub mailbox: MailboxId,
@@ -114,16 +119,24 @@ pub async fn set_message_seen_empty(
     let mailbox = mutate.mailbox().get();
     let actor = mutate.actor().get();
     let op_hex = operation_hex(envelope.operation);
-    let message = cmd.message.get();
-    let seen_json = "\"\"";
+    let patches =
+        serde_json::json!({cmd.message.decimal(): {"keywords": {"$seen": ""}}}).to_string();
     let outcome = tx_factory
         .run_mailbox_write_contract_pipelined(
             mutate,
             envelope,
             deadline,
-            &sql::SET_SEEN,
-            &[&mailbox, &actor, &op_hex, &message, &seen_json],
-            |rows| decode_seen(&rows),
+            &sql::EMAIL_SET_UPDATE,
+            &[&mailbox, &actor, &op_hex, &patches],
+            |rows| {
+                let [row] = rows.as_slice() else {
+                    return Err(failure("expected one update result"));
+                };
+                let raw = row
+                    .try_get::<_, &str>(0)
+                    .map_err(|_| failure("invalid update result"))?;
+                decode_seen(raw, cmd.mailbox, cmd.message)
+            },
         )
         .await;
     reply(envelope.operation, outcome)
@@ -182,24 +195,79 @@ pub async fn lookup_set_seen(
 /// Every statement the command body sends, in order.
 pub const BODY_STATEMENTS: [&str; 1] = [SET_SEEN];
 
-fn decode_seen(rows: &[Row]) -> Result<SeenEffect, StatementFailure> {
-    let row = rows
-        .first()
-        .ok_or_else(|| failure("reducer returned no row"))?;
-    let old: Option<i64> = row.get(0);
-    let new: Option<i64> = row.get(1);
-    let updated: Option<bool> = row.get(2);
-    let not_updated_type: Option<String> = row.get(3);
-    let not_updated_entry: Option<String> = row.get(4);
-    let (Some(old_state), Some(email_state)) = (old, new) else {
-        return Err(failure("authenticated mailbox row missing"));
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SeenResult {
+    account_id: String,
+    new_state: String,
+    not_updated: BTreeMap<String, Box<RawValue>>,
+    old_state: String,
+    updated: BTreeMap<String, ()>,
+}
+
+impl SeenResult {
+    pub(crate) fn decode(
+        raw: &str,
+        mailbox: MailboxId,
+        expected_state: Option<&str>,
+        ids: impl ExactSizeIterator<Item = MessageId>,
+    ) -> Result<Self, StatementFailure> {
+        let invalid = || failure("inconsistent Seen result");
+        let result: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
+        let old = result.old_state.parse::<i64>().map_err(|_| invalid())?;
+        let new = result.new_state.parse::<i64>().map_err(|_| invalid())?;
+        if result.account_id != mailbox.decimal()
+            || result.updated.len() + result.not_updated.len() != ids.len()
+            || expected_state.is_some_and(|state| state != result.old_state)
+            || (new != old && (result.updated.is_empty() || old.checked_add(1) != Some(new)))
+        {
+            return Err(invalid());
+        }
+        for id in ids {
+            let id = id.decimal();
+            match (
+                result.updated.contains_key(&id),
+                result.not_updated.get(&id),
+            ) {
+                (true, None) => {}
+                (false, Some(entry)) => {
+                    item_error_type(entry)?;
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn item_error_type(entry: &RawValue) -> Result<&str, StatementFailure> {
+    #[derive(serde::Deserialize)]
+    struct ItemError<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+    }
+    serde_json::from_str::<ItemError<'_>>(entry.get())
+        .map(|error| error.kind)
+        .map_err(|_| failure("missing Seen item error type"))
+}
+
+fn decode_seen(
+    raw: &str,
+    mailbox: MailboxId,
+    message: MessageId,
+) -> Result<SeenEffect, StatementFailure> {
+    let result = SeenResult::decode(raw, mailbox, None, std::iter::once(message))?;
+    let invalid = || failure("invalid Seen response");
+    let error = match result.not_updated.get(&message.decimal()) {
+        Some(entry) => Some((item_error_type(entry)?, entry.get())),
+        None => None,
     };
-    let not_updated = match (not_updated_type.as_deref(), not_updated_entry.as_deref()) {
-        (Some(t), Some(raw)) => Some((t, raw)),
-        (None, None) => None,
-        _ => return Err(failure("reducer notUpdated entry without a type")),
-    };
-    classify(old_state, email_state, updated == Some(true), not_updated)
+    classify(
+        result.old_state.parse().map_err(|_| invalid())?,
+        result.new_state.parse().map_err(|_| invalid())?,
+        !result.updated.is_empty(),
+        error,
+    )
 }
 
 fn classify(
@@ -302,10 +370,47 @@ mod tests {
     }
 
     #[test]
-    fn the_audit_row_rides_in_the_reducer_statement() {
+    fn seen_result_requires_the_exact_mailbox_state_and_all_requested_items() {
+        let mailbox = MailboxId::new(21).unwrap();
+        let first = MessageId::new(10).unwrap();
+        let second = MessageId::new(12).unwrap();
+        let decode = |value: &serde_json::Value| {
+            SeenResult::decode(
+                &value.to_string(),
+                mailbox,
+                Some("4"),
+                [first, second].into_iter(),
+            )
+        };
+        let expected = serde_json::json!({
+            "accountId":"21", "oldState":"4", "newState":"5",
+            "updated":{"10":null}, "notUpdated":{"12":{"type":"notFound"}}
+        });
+        assert_eq!(
+            serde_json::to_value(decode(&expected).unwrap()).unwrap(),
+            expected
+        );
+        for (field, value) in [
+            ("accountId", serde_json::json!("22")),
+            ("oldState", serde_json::json!("04")),
+            ("newState", serde_json::json!("6")),
+            ("updated", serde_json::json!({"12":null})),
+            ("notUpdated", serde_json::json!({"12":{}})),
+            ("notUpdated", serde_json::json!({})),
+        ] {
+            let mut bad = expected.clone();
+            bad[field] = value;
+            assert!(decode(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_fixed_seen_reducer_runs_in_the_command_body() {
         assert_eq!(BODY_STATEMENTS.len(), 1);
-        assert!(SET_SEEN.contains("INSERT INTO mailbox_audit_log"));
-        assert!(SET_SEEN.contains("jmap_email_set_update("));
+        assert_eq!(
+            SET_SEEN,
+            "SELECT public.jmap_email_set_seen($1, $2, $3, $4, $5, $6)::text"
+        );
     }
 
     #[test]

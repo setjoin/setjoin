@@ -8,7 +8,8 @@
 // These pure helpers shape that array for display so DirectoryMemberList and the
 // GAL card render identically. No business logic — the server owns the set; this
 // only orders/partitions it for the UI.
-import type { DirectoryAddress } from '$lib/types/jmap';
+import type { ContactCard, ContactEmail, ContactPhone, DirectoryAddress } from '$lib/types/jmap';
+import { SvelteSet } from 'svelte/reactivity';
 
 export interface NormalizedAddresses {
 	/** The person's primary address (falls back to the first entry, then ''). */
@@ -32,28 +33,25 @@ export function normalizeAddresses(
 	addresses: DirectoryAddress[] | undefined,
 	primaryFallback?: string | null
 ): NormalizedAddresses {
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	const deduped: DirectoryAddress[] = [];
+	let preferred: DirectoryAddress | undefined;
 	for (const a of addresses ?? []) {
 		const email = (a?.email ?? '').trim();
 		if (!email) continue;
+		// An alias can precede its duplicate primary or be primary for another mailbox.
+		if (a.isPrimary && (!preferred || (a.type === 'primary' && preferred.type !== 'primary'))) {
+			preferred = a;
+		}
 		const key = email.toLowerCase();
 		if (seen.has(key)) continue;
 		seen.add(key);
 		deduped.push({ email, type: a.type, isPrimary: a.isPrimary });
 	}
 
-	// Primary first: an explicit isPrimary wins; otherwise the first entry.
-	const primaryIdx = deduped.findIndex((a) => a.isPrimary);
-	let primary = '';
-	let secondary: DirectoryAddress[] = [];
-	if (deduped.length > 0) {
-		const idx = primaryIdx >= 0 ? primaryIdx : 0;
-		primary = deduped[idx].email;
-		secondary = deduped.filter((_, i) => i !== idx);
-	} else if (primaryFallback && primaryFallback.trim()) {
-		primary = primaryFallback.trim();
-	}
+	const primary = preferred?.email.trim() ?? deduped[0]?.email ?? primaryFallback?.trim() ?? '';
+	const primaryKey = primary.toLowerCase();
+	const secondary = deduped.filter((a) => a.email.toLowerCase() !== primaryKey);
 
 	return { primary, secondary, hasMultiple: secondary.length > 0 };
 }
@@ -61,4 +59,30 @@ export function normalizeAddresses(
 /** i18n label key for a secondary address kind (alias / UPN). */
 export function addressKindKey(type: DirectoryAddress['type']): string {
 	return type === 'upn' ? 'directory.address.upn' : 'directory.address.alias';
+}
+
+/** Only the person's primary address is primary on a personal card. An alias
+ * may itself be primary for a different mailbox. Keep that flag on the GAL row. */
+export function personalContactChannels(card: ContactCard): { emails: ContactEmail[]; phones: ContactPhone[] } {
+	const { primary, secondary } = normalizeAddresses(card.addresses, card.email);
+	const emails: ContactEmail[] = [];
+	const seen = new SvelteSet<string>();
+	if (primary) {
+		for (const address of [primary, ...secondary.map((entry) => entry.email)]) {
+			emails.push({ type: 'work', address, is_primary: emails.length === 0 });
+			seen.add(address.toLowerCase());
+		}
+	}
+	// Older cards can supply personal-style arrays alongside the singular fields.
+	for (const entry of card.emails ?? []) {
+		const address = entry.address.trim();
+		if (!address || seen.has(address.toLowerCase())) continue;
+		seen.add(address.toLowerCase());
+		emails.push({ ...entry, address, ...(primary && { is_primary: false }) });
+	}
+	const phones = (card.phones ?? []).map((entry) => ({ ...entry, number: entry.number.trim() }))
+		.filter((entry) => entry.number);
+	const number = card.phone?.trim();
+	if (number && !phones.some((entry) => entry.number === number)) phones.unshift({ type: 'work', number });
+	return { emails, phones };
 }

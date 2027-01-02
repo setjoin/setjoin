@@ -520,6 +520,30 @@ describe("calendar availability and directory client", () => {
 
 	it.each([
 		[
+			"contiguous time extending into the preceding peer conflict",
+			() => knownBody({ slots: [{ ...FREE_SLOT, contiguousFreeMinutes: 91 }] }),
+		],
+		[
+			"contiguous time extending into a later organizer conflict",
+			() => {
+				const body = knownBody();
+				body.windows[0].people[0] = known(0, [
+					{ start: FREE_SLOT.end, end: WINDOW_A.end },
+				]);
+				return body;
+			},
+		],
+		[
+			"contiguous time exceeding the gap by a fraction of a second",
+			() => {
+				const body = knownBody();
+				body.windows[0].people[1] = known(1, [
+					{ ...PEER_BUSY, end: "2031-03-03T10:30:00.001+01:00" },
+				]);
+				return body;
+			},
+		],
+		[
 			"a slot overlapping a known busy interval",
 			() =>
 				knownBody({

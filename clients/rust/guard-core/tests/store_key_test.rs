@@ -1,4 +1,25 @@
-use guard_core::GuardCore;
+use guard_core::{GuardCore, GuardError};
+
+#[test]
+fn first_store_key_pins_the_root_across_handles_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guard.db").to_string_lossy().into_owned();
+    let root = rand::random();
+    let owner = GuardCore::new_with_key(path.clone(), root).unwrap();
+    let other = GuardCore::new_with_key(path.clone(), rand::random()).unwrap();
+
+    let mail = owner.provision_store_key("mail").unwrap();
+    assert!(matches!(
+        other.provision_store_key("mail"),
+        Err(GuardError::Crypto(_))
+    ));
+    assert!(matches!(other.mark_wiped(), Err(GuardError::Crypto(_))));
+    drop(other);
+    drop(owner);
+
+    let reopened = GuardCore::new_with_key(path, root).unwrap();
+    assert!(mail == reopened.provision_store_key("mail").unwrap());
+}
 
 #[test]
 fn test_provision_store_key_deterministic_and_distinct() {

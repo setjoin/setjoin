@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { companyMatrix, validateCompanyTx, type CompanyMembership } from './companyTx';
+import { companyMatrix, companyNameKey, validateCompanyTx, type CompanyMembership } from './companyTx';
 
 const a: CompanyMembership = {
 	userId: 'user', companyId: 'a', companyName: 'Company A', status: 'active', roles: ['cfo'],
@@ -55,10 +55,65 @@ describe('CompanyTx preflight', () => {
 		})).toEqual({ tx: null, denial: 'readOnly' });
 	});
 
+	it('rejects repeated roles for local writes and on either side of a group read', () => {
+		const repeated: CompanyMembership = {
+			...group, roles: ['group_consolidation', 'cfo', 'group_consolidation'],
+		};
+		const input = { ...request, memberships: [repeated, b] };
+		const unavailable = { tx: null, denial: 'unavailable' };
+		expect(companyMatrix(input)).toEqual([b]);
+		expect(validateCompanyTx({ ...input, operation: 'write' })).toEqual(unavailable);
+		expect(validateCompanyTx({ ...input, targetCompanyId: 'b' })).toEqual(unavailable);
+		expect(validateCompanyTx({
+			...request, memberships: [group, { ...b, roles: ['sales', 'sales'] }], targetCompanyId: 'b',
+		})).toEqual(unavailable);
+	});
+
 	it.each([null, '', ' ', 'missing', ' a '])('denies missing or invalid company %s on either side', (id) => {
 		const input = { ...request, memberships: [group, b] };
 		expect(validateCompanyTx({ ...input, activeCompanyId: id }).tx).toBeNull();
 		expect(validateCompanyTx({ ...input, targetCompanyId: id }).tx).toBeNull();
+	});
+
+	it('rejects company IDs that become indistinguishable when labels collapse whitespace', () => {
+		const ids = ['1 2', '1  2', '1\u00a02'];
+		const input = { ...request, memberships: [group, ...ids.map((companyId) => ({ ...b, companyId }))] };
+		expect(companyMatrix(input)).toEqual([group]);
+		for (const companyId of ids) {
+			expect(validateCompanyTx({ ...input, targetCompanyId: companyId }))
+				.toEqual({ tx: null, denial: 'unavailable' });
+			expect(validateCompanyTx({
+				...input, activeCompanyId: companyId, targetCompanyId: companyId, operation: 'write',
+			})).toEqual({ tx: null, denial: 'unavailable' });
+		}
+	});
+
+	it.each([
+		['Braille blank', '\u2800'],
+		['control', '\u0085'],
+		['lone surrogate', '\ud800'],
+		['format character', '\u0600'],
+		['line separator', '\u2028'],
+		['paragraph separator', '\u2029'],
+		['zero-width space', '\u200b'],
+		['variation selector', '\ufe0f'],
+	])('rejects a %s in matching IDs and ignores it in company name keys', (_, char) => {
+		expect(companyNameKey(`Lin${char}den`)).toBe('Linden');
+		for (const row of [
+			{ ...a, userId: char },
+			{ ...a, userId: `u${char}ser` },
+			{ ...a, companyId: `a${char}` },
+			{ ...a, companyId: `a${char}b` },
+			{ ...a, companyName: ` ${char} \u2060 ` },
+		]) {
+			const input = {
+				...request, userId: row.userId, memberships: [row],
+				activeCompanyId: row.companyId, targetCompanyId: row.companyId,
+			};
+			expect(companyMatrix(input)).toEqual([]);
+			expect(validateCompanyTx({ ...input, operation: 'write' }))
+				.toEqual({ tx: null, denial: 'unavailable' });
+		}
 	});
 
 	it('rejects revoked, ambiguous, roleless and other-user memberships without fallback', () => {

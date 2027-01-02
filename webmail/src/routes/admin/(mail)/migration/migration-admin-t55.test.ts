@@ -1085,6 +1085,35 @@ describe('T55 continuation: edge cases, permissions, localization and a11y', () 
 		await waitFor(() => expect(screen.getByRole('button', { name: '确认取消（1）' })).toBeInTheDocument());
 	});
 
+	it('retires completed and pending EWS connection tests when the account changes', async () => {
+		const pending = deferred<unknown>();
+		const testConnection = vi.fn<() => Promise<unknown>>()
+			.mockReturnValueOnce(ok())
+			.mockReturnValueOnce(pending.promise)
+			.mockReturnValueOnce(ok({}, 500));
+		installFetch({ jobs: () => [], testConnection });
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Exchange EWS' }));
+		const domain = await screen.findByDisplayValue('CORP');
+		const test = screen.getByRole('button', { name: 'Test Connection' });
+		await fireEvent.click(test);
+		expect(await screen.findByText(/Connected: Connection successful/)).toBeInTheDocument();
+		await fireEvent.input(domain, { target: { value: 'OTHER' } });
+		expect(screen.queryByText(/Connected: Connection successful/)).toBeNull();
+
+		await fireEvent.click(test);
+		await waitFor(() => expect(testConnection).toHaveBeenCalledTimes(2));
+		await fireEvent.input(screen.getByPlaceholderText('username'), { target: { value: 'other' } });
+		expect(test).toBeEnabled();
+		await fireEvent.click(test);
+		expect(await screen.findByText(/Failed: Connection failed/)).toBeInTheDocument();
+		pending.resolve(ok());
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(screen.getByText(/Failed: Connection failed/)).toBeInTheDocument();
+		await fireEvent.input(screen.getByPlaceholderText('Service account password'), { target: { value: 'fixture' } });
+		expect(screen.queryByText(/Failed: Connection failed/)).toBeNull();
+	});
+
 	it('shows a generic localized connection failure without raw backend text', async () => {
 		installFetch({ jobs: () => [], testConnection: () => ok('super-secret-backend-text', 500) });
 		await renderPage();

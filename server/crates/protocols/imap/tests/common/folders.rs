@@ -27,7 +27,7 @@ impl Mailbox {
             }
             "LIST" => Ok(self.list(tag)),
             "STATUS" => self.status(tag, args),
-            "CREATE" => self.create(tag, args.trim_matches('"')),
+            "CREATE" => self.create(tag, args),
             "DELETE" => self.delete(tag, args.trim_matches('"')),
             "RENAME" => self.rename(tag, args),
             _ => panic!("unknown folder action {verb}"),
@@ -35,26 +35,99 @@ impl Mailbox {
         response.unwrap_or_else(|reason| vec![format!("{tag} {reason}")])
     }
 
+    fn separator(&self) -> &'static str {
+        if self.actor == Some(9345013) {
+            "."
+        } else {
+            "/"
+        }
+    }
+
+    // Walk the fixture's named parent relationships, independent of the
+    // listener's tag-ID inventory. Only a complete chain reaches a root.
+    fn path(&self, leaf: &Folder) -> Option<String> {
+        let mut names = vec![];
+        let mut seen = BTreeSet::new();
+        let mut current = leaf;
+        loop {
+            if current.mailbox_id != self.account()
+                || !current.imap_expose
+                || (self.actor == Some(9345013)
+                    && !matches!(current.name.as_str(), "Inbox" | "Project" | "Sub"))
+                || !seen.insert(current.id)
+                || seen.len() > 32
+            {
+                return None;
+            }
+            names.push(display(current));
+            let Some(parent) = &current.parent else {
+                names.reverse();
+                return Some(names.join(self.separator()));
+            };
+            current = &self.folders[&self.by_name(parent)?];
+        }
+    }
+
+    fn matches(&self, name: &str) -> Vec<&Folder> {
+        self.folders
+            .values()
+            .filter(|f| {
+                self.path(f)
+                    .is_some_and(|path| name == path || name == f.name || name == display(f))
+            })
+            .collect()
+    }
+
+    fn published(&self, f: &Folder) -> bool {
+        let mut current = f;
+        loop {
+            let Some(path) = self.path(current) else {
+                return false;
+            };
+            if self.matches(&path).len() != 1 {
+                return false;
+            }
+            let Some(parent) = &current.parent else {
+                return true;
+            };
+            let Some(id) = self.by_name(parent) else {
+                return false;
+            };
+            current = &self.folders[&id];
+        }
+    }
+
+    pub fn find(&self, name: &str) -> Option<i64> {
+        let name = if name.eq_ignore_ascii_case("Inbox") {
+            "Inbox"
+        } else {
+            name
+        };
+        match self.matches(name).as_slice() {
+            [folder] if self.published(folder) => Some(folder.id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn known_leaf(&self, name: &str) -> bool {
+        self.folders
+            .values()
+            .any(|f| f.mailbox_id == self.account() && (f.name == name || display(f) == name))
+    }
+
     fn list(&self, tag: &str) -> Vec<String> {
-        let dave = self.actor == Some(9345013);
-        let separator = if dave { "." } else { "/" };
+        let separator = self.separator();
         let mut visible = self
             .folders
             .values()
-            .filter(|f| {
-                f.mailbox_id == self.account()
-                    && f.imap_expose
-                    && (!dave || matches!(f.name.as_str(), "Inbox" | "Project" | "Sub"))
-            })
+            .filter(|f| self.published(f))
             .collect::<Vec<_>>();
         visible.sort_by_key(|f| (f.sort_order, &f.name));
         let mut lines = vec![];
         for folder in &visible {
-            let has_child = self.folders.values().any(|f| {
-                f.mailbox_id == self.account()
-                    && f.imap_expose
-                    && f.parent.as_ref() == Some(&folder.name)
-            });
+            let has_child = visible
+                .iter()
+                .any(|f| f.parent.as_ref() == Some(&folder.name));
             let mut flags = if has_child {
                 r"\HasChildren"
             } else {
@@ -69,21 +142,11 @@ impl Mailbox {
                     _ => "",
                 });
             }
-            let mut names = vec![];
-            let mut seen = BTreeSet::new();
-            let mut current = Some(*folder);
-            while let Some(item) = current {
-                if !seen.insert(item.id) {
-                    break;
-                }
-                names.push(display(item));
-                current = visible
-                    .iter()
-                    .copied()
-                    .find(|p| Some(&p.name) == item.parent.as_ref());
-            }
-            names.reverse();
-            let path = names.join(separator);
+            let path = self
+                .path(folder)
+                .unwrap()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
             lines.push(format!(r#"* LIST ({flags}) "{separator}" "{path}""#));
         }
         lines.push(success(tag, "LIST"));
@@ -95,24 +158,30 @@ impl Mailbox {
             .strip_suffix(')')
             .and_then(|s| s.rsplit_once(" ("))
             .ok_or("BAD Missing STATUS items")?;
-        let name = name.trim_end().trim_matches('"');
-        let id = self.find(name).ok_or(NO_MAILBOX)?;
+        let raw = name.trim_end();
+        let name = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw);
+        let unescaped = name.replace("\\\"", "\"").replace("\\\\", "\\");
+        let id = self.find(&unescaped).ok_or(NO_MAILBOX)?;
         let f = &self.folders[&id];
         if !f.imap_expose {
             return Err(NO_MAILBOX);
         }
+        let (total, unread) = self.counts(id);
         let mut values = vec![];
         for item in items.to_ascii_uppercase().split_whitespace() {
             let n = match item {
-                "MESSAGES" => f.total_count,
-                "UNSEEN" => f.unread_count,
+                "MESSAGES" => total,
+                "UNSEEN" => unread,
                 "UIDNEXT" => f.imap_uid_next.max(1),
                 "UIDVALIDITY" => f.validity.max(1),
                 _ => panic!("unexpected STATUS item {item}"),
             };
             values.push(format!("{item} {n}"));
         }
-        let name = if id == self.find("Inbox").unwrap() {
+        let name = if name.eq_ignore_ascii_case("Inbox") {
             "Inbox"
         } else {
             name
@@ -130,7 +199,14 @@ impl Mailbox {
             .map(|f| f.id)
     }
 
-    fn create(&mut self, tag: &str, name: &str) -> Reply {
+    fn create(&mut self, tag: &str, args: &str) -> Reply {
+        let name = if let Some(quoted) = args.strip_prefix('"') {
+            quoted.strip_suffix('"').ok_or("BAD Invalid mailbox name")?
+        } else if args.contains([' ', '"']) {
+            return Err("BAD Invalid mailbox name");
+        } else {
+            args
+        };
         if name.is_empty() {
             return Err("BAD Missing mailbox name");
         }

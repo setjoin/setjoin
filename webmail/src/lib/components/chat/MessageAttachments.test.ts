@@ -7,6 +7,7 @@
 // keeps one thin smoke test proving the row still mounts this component;
 // every other attachment behavior lives here.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import MessageAttachments from './MessageAttachments.svelte';
 import type { StoreMessage } from '$lib/chat/store.svelte';
@@ -75,6 +76,73 @@ afterEach(() => {
 });
 
 describe('MessageAttachments — Chat A2 Task 8 attachments', () => {
+	it('rejects ambiguous attachment IDs across image and file lists before resolving content', async () => {
+		getNodesMeta.mockResolvedValue([{ nodeId: 7, headVersionId: 12, deletedAt: null }]);
+		render(MessageAttachments, { message: msg({ attachments: [
+			attachment(),
+			attachment({ fileNodeId: 6, filename: 'brief.docx', contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }),
+			attachment({ id: 2, fileNodeId: 7, filename: 'notes.pdf', contentType: 'application/pdf' }),
+			attachment({ id: 3, fileNodeId: 1.5 }),
+			attachment({ id: 0, fileNodeId: 8 }),
+		] }) });
+		expect(await screen.findByLabelText('Download')).toHaveAttribute('download', 'notes.pdf');
+		expect(getNodesMeta).toHaveBeenCalledExactlyOnceWith([7]);
+		expect(screen.queryByText('brief.docx')).toBeNull();
+	});
+
+	it('retires a pending lookup when the same attachment ID points to a different node', async () => {
+		const first = Promise.withResolvers<{ nodeId: number; headVersionId: number }[]>();
+		getNodesMeta.mockReturnValueOnce(first.promise).mockResolvedValueOnce([{ nodeId: 6, headVersionId: 10 }]);
+		const file = attachment({ filename: 'notes.pdf', contentType: 'application/pdf' });
+		const { rerender } = render(MessageAttachments, { message: msg({ attachments: [file] }) });
+		await waitFor(() => expect(getNodesMeta).toHaveBeenCalledWith([5]));
+		await rerender({ message: msg({ attachments: [{ ...file, fileNodeId: 6 }] }) });
+		expect((await screen.findByLabelText('Download')).getAttribute('href')).toContain('/versions/10/content');
+		first.resolve([{ nodeId: 5, headVersionId: 9 }]);
+		await first.promise;
+		await tick();
+		expect(screen.getByLabelText('Download').getAttribute('href')).toContain('/versions/10/content');
+	});
+
+	it.each([
+		{ nodeId: 6, headVersionId: 9 },
+		{ nodeId: 5, headVersionId: 0 },
+		{ nodeId: 5, headVersionId: 1.5 },
+	])('rejects mismatched or invalid file metadata %o', async (metadata) => {
+		getNodesMeta.mockResolvedValue([metadata]);
+		render(MessageAttachments, { message: msg({ attachments: [attachment()] }) });
+		await screen.findByText('Attachment unavailable');
+		expect(fetchVersionContent).not.toHaveBeenCalled();
+		expect(createObjectURL).not.toHaveBeenCalled();
+	});
+
+	it('closes the download dialog and releases the thumbnail when guest access becomes view-only', async () => {
+		getNodesMeta.mockResolvedValue([{ nodeId: 5, headVersionId: 9, deletedAt: null }]);
+		fetchVersionContent.mockResolvedValue({ blob: async () => new Blob(['x']) });
+		render(MessageAttachments, { message: msg({ attachments: [attachment()] }) });
+		await fireEvent.click((await screen.findByAltText('pic.png')).closest('button')!);
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		user.set({ email: 'guest@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		await screen.findByText('View-only: original file unavailable');
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByAltText('pic.png')).toBeNull();
+		expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-url');
+		expect(fetchVersionContent).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not create a thumbnail URL after teardown during blob decoding', async () => {
+		const decode = Promise.withResolvers<Blob>();
+		const blob = vi.fn(() => decode.promise);
+		getNodesMeta.mockResolvedValue([{ nodeId: 5, headVersionId: 9, deletedAt: null }]);
+		fetchVersionContent.mockResolvedValue({ blob });
+		const view = render(MessageAttachments, { message: msg({ attachments: [attachment()] }) });
+		await waitFor(() => expect(blob).toHaveBeenCalledTimes(1));
+		view.unmount();
+		decode.resolve(new Blob(['x']));
+		await decode.promise;
+		expect(createObjectURL).not.toHaveBeenCalled();
+	});
+
 	it('no attachments -> no attachment markup at all', () => {
 		const { container } = render(MessageAttachments, { message: msg({ attachments: [] }) });
 		expect(container.querySelector('.mrow__attachments')).toBeNull();

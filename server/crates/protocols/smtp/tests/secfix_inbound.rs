@@ -223,6 +223,89 @@ async fn dkim_honours_signature_expiry() {
 }
 
 #[tokio::test]
+async fn spf_cidr_lengths_require_canonical_decimal() {
+    for (term, want) in [
+        ("ip4:192.0.2.1/+24", "permerror"),
+        ("ip6:2001:db8::1/064", "permerror"),
+        ("a/00", "permerror"),
+        ("mx/24//+64", "permerror"),
+        ("ip4:192.0.2.1/0", "pass"),
+        ("a/32//128", "pass"),
+    ] {
+        let dns = json!({
+            "txt:s.test": [format!("v=spf1 {term} -all")],
+            "ip:s.test": ["192.0.2.9"]
+        });
+        let got = auth(dns)
+            .check_spf("s.test", "192.0.2.9", "u@s.test", "helo.test")
+            .await;
+        assert_eq!(got, want, "{term}");
+    }
+}
+
+#[tokio::test]
+async fn spf_exists_requires_an_a_record_even_for_ipv6_clients() {
+    for (answers, want) in [
+        (json!(["2001:db8::1"]), "fail"),
+        (json!(["2001:db8::1", "192.0.2.1"]), "pass"),
+        (json!("servfail"), "temperror"),
+    ] {
+        let dns = json!({
+            "txt:s.test": ["v=spf1 exists:h.test -all"],
+            "ip:h.test": answers
+        });
+        let got = auth(dns)
+            .check_spf("s.test", "2001:db8::1", "u@s.test", "helo.test")
+            .await;
+        assert_eq!(got, want, "{answers}");
+    }
+}
+
+#[tokio::test]
+async fn spf_empty_answers_share_the_void_lookup_limit() {
+    for (terms, want) in [
+        ("a mx -all", "fail"),
+        ("a mx exists:h.test -all", "permerror"),
+        ("exists:h.test a mx -all", "permerror"),
+    ] {
+        let dns = json!({
+            "txt:s.test": [format!("v=spf1 {terms}")],
+            "ip:s.test": [], "mx:s.test": [], "ip:h.test": []
+        });
+        let got = auth(dns)
+            .check_spf("s.test", "192.0.2.9", "u@s.test", "helo.test")
+            .await;
+        assert_eq!(got, want, "{terms}");
+    }
+}
+
+#[tokio::test]
+async fn spf_rejects_malformed_mechanisms_and_duplicate_modifiers() {
+    for (terms, want) in [
+        ("all:other.test", "permerror"),
+        ("all/24", "permerror"),
+        ("ptr: -all", "permerror"),
+        ("a:/24 -all", "permerror"),
+        ("mx: -all", "permerror"),
+        ("-redirect=r.test", "permerror"),
+        ("redirect=r.test REDIRECT=r.test", "permerror"),
+        ("exp=x.test ip4:192.0.2.9 EXP=y.test", "permerror"),
+        ("exp= -all", "permerror"),
+        ("exp=x.test redirect=r.test", "pass"),
+        ("other=x other=y -all", "fail"),
+    ] {
+        let dns = json!({
+            "txt:s.test": [format!("v=spf1 {terms}")],
+            "txt:r.test": ["v=spf1 +all"]
+        });
+        let got = auth(dns)
+            .check_spf("s.test", "192.0.2.9", "u@s.test", "helo.test")
+            .await;
+        assert_eq!(got, want, "{terms}");
+    }
+}
+
+#[tokio::test]
 async fn spf_errors_and_syntax_are_not_silent_non_matches() {
     let table: &[(&str, Value, &str, &str)] = &[
         (

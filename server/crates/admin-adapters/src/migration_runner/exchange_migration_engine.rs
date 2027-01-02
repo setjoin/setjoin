@@ -20,7 +20,7 @@ use super::ews_throttle_budget::{Outcome, Scope as ThrottleScope, ThrottleBudget
 use super::pst_export_plan::{
     plan_export, ExportItem, ExportPlan, ExportRequest, PlanError, ProgressReceipt,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BatchLimits {
@@ -127,6 +127,7 @@ struct PendingPage {
     page: SyncPage,
     candidate: DeltaCheckpoint,
     applied: u64,
+    commit_unconfirmed: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -139,6 +140,7 @@ enum FolderState {
 struct Folder {
     planner: BatchPlanner,
     checkpoint: Option<DeltaCheckpoint>,
+    seen_states: BTreeSet<[u8; 32]>,
     pending: Option<PendingPage>,
     state: FolderState,
 }
@@ -182,6 +184,7 @@ impl<'a> ExchangeMigrationEngine<'a> {
                 planner: BatchPlanner::new(limits.items, limits.estimated_bytes, limits.attempts)
                     .map_err(EngineError::Limits)?,
                 checkpoint: None,
+                seen_states: BTreeSet::new(),
                 pending: None,
                 state: FolderState::Open,
             };
@@ -361,9 +364,26 @@ impl Folder {
         totals: &mut SyncTotals,
     ) -> Result<SyncStatus, EngineError> {
         let Some(pending) = self.pending.as_mut() else {
-            self.pending = Some(load_page(scope, self.checkpoint.as_mut(), budget, io)?);
+            self.pending = Some(load_page(
+                scope,
+                self.checkpoint.as_mut(),
+                &mut self.seen_states,
+                budget,
+                io,
+            )?);
             return Ok(SyncStatus::Pending);
         };
+
+        // The protected cursor can expire between polls. Only a lost commit
+        // acknowledgement can legitimately leave it at the staged successor.
+        if let Some(saved) = self.checkpoint.as_mut() {
+            let cursor = io.cursor(scope.folder);
+            let retry_published = pending.commit_unconfirmed
+                && matches!(cursor, Cursor::Available(value) if value == pending.page.sync_state);
+            if !retry_published {
+                resume_cursor(saved, scope, cursor)?;
+            }
+        }
 
         let items: Vec<_> = pending
             .page
@@ -433,12 +453,14 @@ impl Folder {
             &pending.page.sync_state,
             &plan.quarantined,
         ) {
+            pending.commit_unconfirmed = true;
             return Err(EngineError::CommitUnconfirmed);
         }
         let committed = self.pending.take().ok_or(EngineError::InvalidResponse)?;
         *totals = next;
         self.checkpoint = Some(committed.candidate);
         if committed.page.last {
+            self.seen_states.clear();
             self.state = FolderState::Closed;
         }
         Ok(SyncStatus::Committed {
@@ -455,23 +477,31 @@ fn is_sync(phase: Phase) -> bool {
     )
 }
 
+fn resume_cursor<'a>(
+    saved: &mut DeltaCheckpoint,
+    scope: Scope<'_>,
+    cursor: Cursor<'a>,
+) -> Result<&'a str, EngineError> {
+    match (
+        saved
+            .validate_resume(scope, cursor)
+            .map_err(EngineError::Checkpoint)?,
+        cursor,
+    ) {
+        (ResumeDecision::Resume, Cursor::Available(value)) => Ok(value),
+        _ => Err(EngineError::Checkpoint(CheckpointError::FullResyncRequired)),
+    }
+}
+
 fn load_page(
     scope: Scope<'_>,
     mut checkpoint: Option<&mut DeltaCheckpoint>,
+    seen_states: &mut BTreeSet<[u8; 32]>,
     budget: &mut ThrottleBudget,
     io: &mut impl ExchangeIo,
 ) -> Result<PendingPage, EngineError> {
     let previous = if let Some(saved) = checkpoint.as_deref_mut() {
-        let cursor = io.cursor(scope.folder);
-        match (
-            saved
-                .validate_resume(scope, cursor)
-                .map_err(EngineError::Checkpoint)?,
-            cursor,
-        ) {
-            (ResumeDecision::Resume, Cursor::Available(value)) => Some(value.to_owned()),
-            _ => return Err(EngineError::Checkpoint(CheckpointError::FullResyncRequired)),
-        }
+        Some(resume_cursor(saved, scope, io.cursor(scope.folder))?.to_owned())
     } else {
         None
     };
@@ -498,10 +528,18 @@ fn load_page(
                 DeltaCheckpoint::new(scope, page.progress, &page.sync_state)
                     .map_err(EngineError::Checkpoint)?
             };
+            super::ews::check_page_state(
+                seen_states,
+                previous.as_deref().unwrap_or_default(),
+                &page.sync_state,
+                page.last,
+            )
+            .map_err(|_| EngineError::InvalidResponse)?;
             Ok(PendingPage {
                 page,
                 candidate,
                 applied: 0,
+                commit_unconfirmed: false,
             })
         },
     )
@@ -880,6 +918,73 @@ mod tests {
     }
 
     #[test]
+    fn long_sync_counts_interleaved_folders_once_across_a_lost_commit_reply() {
+        let (mut engine, mut budget, mut peer) = fixture(&["A", "a"]);
+        let initial = advance(&mut engine, InitialSync);
+        for sequence in 1..=256 {
+            let id = format!("item-{sequence}");
+            drain(
+                &mut engine,
+                &mut budget,
+                &mut peer,
+                "A",
+                page(sequence, false, &[(&id, 2), (&id, 3)]),
+            );
+        }
+        let key = engine.current();
+        peer.page = Some(page(257, true, &[("shared", 1)]));
+        for _ in 0..2 {
+            assert_eq!(
+                engine.sync_next(key, "A", &mut budget, &mut peer),
+                Ok(SyncStatus::Pending)
+            );
+        }
+        peer.lose_commit_ack = true;
+        assert_eq!(
+            engine.sync_next(key, "A", &mut budget, &mut peer),
+            Err(EngineError::CommitUnconfirmed)
+        );
+
+        // The other folder has the same opaque item ID and a separate cursor.
+        drain(
+            &mut engine,
+            &mut budget,
+            &mut peer,
+            "a",
+            page(1, true, &[("shared", 1)]),
+        );
+        assert_eq!(engine.checkpoint("A").unwrap().progress().sequence, 256);
+        assert_eq!(engine.checkpoint("a").unwrap().progress().sequence, 1);
+        assert_eq!(
+            engine.apply(key, AdvanceTo(IncrementalDelta)),
+            Err(EngineError::SyncIncomplete)
+        );
+        let retry = engine.apply(key, Step::Retry).unwrap();
+        assert_eq!(
+            retry.sync,
+            SyncTotals {
+                pages: 257,
+                applied: 257,
+                quarantined: 0,
+            }
+        );
+        assert!(matches!(
+            engine.sync_next(engine.current(), "A", &mut budget, &mut peer),
+            Ok(SyncStatus::Committed { last: true, .. })
+        ));
+        let completed = advance(&mut engine, IncrementalDelta);
+        assert_eq!(completed.sync.pages, 258);
+        assert_eq!(completed.sync.applied, 258);
+        assert_eq!(completed.sync.quarantined, 0);
+        assert_eq!(engine.checkpoint("A").unwrap().progress().sequence, 257);
+        assert_eq!(engine.checkpoint("a").unwrap().progress().sequence, 1);
+        assert_eq!(peer.calls.len(), 258);
+        assert_eq!(peer.calls[256..], [vec!["shared"], vec!["shared"]]);
+        assert_eq!(completed.pst, initial.pst);
+        assert_eq!(engine.apply(key, Step::Retry), Ok(retry));
+    }
+
+    #[test]
     fn busy_and_transport_failures_preserve_attempts_and_commit_retries_do_not_refetch() {
         let (mut engine, mut budget, mut peer) = fixture(&[FOLDER]);
         advance(&mut engine, InitialSync);
@@ -1090,6 +1195,44 @@ mod tests {
                 Err(EngineError::Throttled { retry_after_ms: 20 })
             );
         }
+    }
+
+    #[test]
+    fn stalled_and_cyclic_pages_preserve_the_last_committed_checkpoint() {
+        let (mut engine, mut budget, mut peer) = fixture(&[FOLDER]);
+        advance(&mut engine, InitialSync);
+        for sequence in 1..=2 {
+            drain(
+                &mut engine,
+                &mut budget,
+                &mut peer,
+                FOLDER,
+                page(sequence, false, &[]),
+            );
+        }
+        let key = engine.current();
+        let saved = engine.checkpoint(FOLDER).unwrap().encode();
+        let stale = EngineError::Checkpoint(CheckpointError::StaleProgress);
+        for (state, sequence, last, error) in [
+            (2, 2, false, EngineError::InvalidResponse),
+            (1, 2, true, stale),
+            (1, 3, false, EngineError::InvalidResponse),
+            (1, 3, true, EngineError::InvalidResponse),
+        ] {
+            let mut replay = page(state, last, &[("never", 1)]);
+            replay.progress.sequence = sequence;
+            peer.page = Some(replay);
+            assert_eq!(
+                engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+                Err(error)
+            );
+            assert_eq!(engine.checkpoint(FOLDER).unwrap().encode(), saved);
+            assert!(peer.calls.is_empty());
+        }
+        let mut echo = page(2, true, &[]);
+        echo.progress.sequence = 3;
+        drain(&mut engine, &mut budget, &mut peer, FOLDER, echo);
+        assert_eq!(advance(&mut engine, IncrementalDelta).sync.pages, 3);
     }
 
     #[test]

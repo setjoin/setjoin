@@ -81,6 +81,22 @@ fn slide_root_and_c_sld_structure_gates() {
 }
 
 #[test]
+fn slide_content_background_and_transition_must_follow_schema_order() {
+    slide1_ro(
+        |xml| xml.replace("<p:cSld>", "<p:transition/><p:cSld>"),
+        "p:cSld must come first",
+    );
+    slide1_ro(
+        |xml| xml.replace("</p:cSld>", "</p:cSld><p:transition/>"),
+        "p:clrMapOvr follows transition",
+    );
+    slide1_ro(
+        |xml| xml.replace("</p:spTree>", "</p:spTree><p:bg/>"),
+        "p:bg follows p:spTree",
+    );
+}
+
+#[test]
 fn slide_sp_tree_group_gates() {
     slide1_ro(
         |xml| xml.replace("<p:spTree>", "<p:spTree><p:placeholder/>"),
@@ -516,8 +532,10 @@ fn layout_placeholder_seed_gates() {
     assert_eq!(
         layout_placeholders_for_new_slide(&without_ph)
             .expect("other placeholders still parse")
-            .len(),
-        1
+            .iter()
+            .map(|seed| seed.idx)
+            .collect::<Vec<_>>(),
+        [Some(1), Some(10), Some(11), Some(12)]
     );
 
     // A p:sp without p:nvPr is skipped.
@@ -529,19 +547,53 @@ fn layout_placeholder_seed_gates() {
     assert_eq!(
         layout_placeholders_for_new_slide(&without_nv_pr)
             .expect("remaining body placeholder parses")
-            .len(),
-        1
+            .iter()
+            .map(|seed| seed.idx)
+            .collect::<Vec<_>>(),
+        [Some(1), Some(10), Some(11), Some(12)]
     );
 
-    // More than 1000 seed placeholders exceeds the materialization cap.
+    // Slide-count limits do not apply to a layout's valid text bindings.
     let mut shapes = String::new();
-    for _ in 0..1001 {
-        shapes.push_str("<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"body\"/></p:nvPr></p:nvSpPr></p:sp>");
+    for idx in 0..1001 {
+        shapes.push_str(&format!(
+            r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="{idx}"/></p:nvPr></p:nvSpPr></p:sp>"#
+        ));
     }
     let many = format!(
         "<p:sldLayout xmlns:p=\"{PM_NS}\"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sldLayout>"
     );
-    assert!(layout_placeholders_for_new_slide(&many).is_none());
+    let seeds = layout_placeholders_for_new_slide(&many).expect("large layout");
+    assert_eq!(seeds.len(), 1_001);
+    assert_eq!(seeds[1_000].idx, Some(1_000));
+}
+
+#[test]
+fn add_slide_refuses_ambiguous_layout_indices_without_losing_redo() {
+    for replacement in [
+        r#"<p:ph type="dt"/>"#,
+        r#"<p:ph type="dt" idx="1"/>"#,
+        r#"<p:ph type="dt" idx="11"/>"#,
+    ] {
+        let mut fixture = Fixture::placeholders();
+        fixture.replace(
+            LAYOUT_PART,
+            r#"<p:ph type="dt" sz="half" idx="10"/>"#,
+            replacement,
+        );
+        let mut deck = editable(bytes_of(&fixture));
+        deck.set_paragraph_text(SlideId(256), ObjectId(2), 0, "Pending")
+            .unwrap();
+        assert!(deck.undo());
+        let before = deck.snapshot();
+        assert!(matches!(
+            deck.add_slide(),
+            Err(crate::EditError::InvalidEdit(detail)) if detail.contains("duplicate-placeholder-id")
+        ));
+        assert_eq!(deck.snapshot(), before);
+        assert_eq!(entries_of(&deck), fixture.entries);
+        assert!(deck.redo());
+    }
 }
 
 #[test]

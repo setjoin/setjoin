@@ -137,7 +137,7 @@ pub fn preflight<'a>(
     }
     let latest = now
         .checked_add(policy.clock_skew_secs)
-        .filter(|_| now >= 0)
+        .filter(|_| now >= 0 && jiff::Timestamp::from_second(now).is_ok())
         .ok_or(Denial::InvalidClock)?;
     if headers.is_empty() {
         return Err(Denial::NoSignatures);
@@ -631,9 +631,17 @@ mod tests {
         ] {
             assert_eq!(preflight(invalid, NOW, &[], b"").err(), Some(InvalidPolicy));
         }
-        for now in [-1, i64::MAX] {
+        for now in [-1, i64::MAX - MAX_SKEW_SECS, i64::MAX] {
             assert_eq!(preflight(p, now, &[], b"").err(), Some(InvalidClock));
         }
+        let no_skew = Policy {
+            clock_skew_secs: 0,
+            ..p
+        };
+        assert_eq!(
+            preflight(no_skew, i64::MAX, &[], b"").err(),
+            Some(InvalidClock)
+        );
     }
 
     #[test]

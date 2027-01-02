@@ -64,6 +64,95 @@ describe('journal voucher', () => {
 		expect(view.container.textContent).toBe('');
 	});
 
+	it.each(['status', 'companyId', 'identityId'])('discards edits when access inherits %s', async key => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
+		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
+		const partial = { ...company };
+		Object.setPrototypeOf(partial, company);
+		Reflect.deleteProperty(partial, key);
+		await view.rerender({ company: partial });
+		expect(view.container.childElementCount).toBe(0);
+		await view.rerender({ company });
+		expect(field('Account 1')).toHaveValue('1001');
+	});
+
+	it.each([
+		[' \u0085\ud800 ', '\u200b\u2800'],
+		['\ufff9\ufffa\ufffb', '\ufffb']
+	])('withholds the snapshot for blank Unicode scope %j / %j and discards prior edits', async (identityId, companyId) => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
+		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
+		await view.rerender({ company: { ...company, identityId } });
+		expect(view.container.childElementCount).toBe(0);
+		await view.rerender({ company });
+		expect(field('Account 1')).toHaveValue('1001');
+
+		await view.rerender({ company: { ...company, companyId }, voucher: { ...draft, companyId } });
+		expect(view.container.childElementCount).toBe(0);
+	});
+
+	it('drops the preview on an invalid calendar day and restores only the original draft', async () => {
+		const voucher = { ...draft, date: '2024-02-29' };
+		const view = render(JournalVoucher, { props: { ...access, voucher } });
+		expect(view.container.querySelector('time')).toHaveAttribute('datetime', voucher.date);
+		await fireEvent.input(field('Account 1'), { target: { value: '2002' } });
+		await fireEvent.click(button('Preview voucher'));
+		expect(entries('Draft preview')[0][0]).toBe('2002');
+		await view.rerender({ voucher: { ...draft, date: '2026-02-29' } });
+		expect(view.container.childElementCount).toBe(0);
+		expect(view.container.textContent).toBe('');
+		await view.rerender({ voucher });
+		expect(field('Account 1')).toHaveValue('1001');
+	});
+
+	it.each([{ account: '10\n01' }, { debit: '1\r25' }, { credit: '\r\n' }])(
+		'withholds a draft when a single-line input would silently change %j', patch => {
+			const lines = [{ ...draft.lines[0], ...patch }, draft.lines[1]];
+			const view = render(JournalVoucher, { props: { ...access, voucher: { ...draft, lines } } });
+			expect(view.container.childElementCount).toBe(0);
+			expect(view.container.textContent).toBe('');
+		}
+	);
+
+	it.each([
+		['paste', 'clipboardData'],
+		['drop', 'dataTransfer']
+	])('blocks multiline %s before a single-line field can merge separate values', (eventType, property) => {
+		render(JournalVoucher, { props: { ...access, voucher: draft } });
+		function transfer(name: string, text: string) {
+			const event = new Event(eventType, { bubbles: true, cancelable: true });
+			Object.defineProperty(event, property, {
+				value: { getData: (type: string) => type === 'text/plain' ? text : '' }
+			});
+			field(name).dispatchEvent(event);
+			return event.defaultPrevented;
+		}
+		expect(transfer('Debit 1', '1\n25')).toBe(true);
+		expect(transfer('Credit 2', '12\r5')).toBe(true);
+		expect(transfer('Account 1', '10\r\n01')).toBe(true);
+		expect(transfer('Debit 1', '125')).toBe(false);
+	});
+
+	it('withholds malformed postings and clears any selected reversal', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: posted } });
+		const sparse = [...posted.lines];
+		sparse.length = 3;
+		for (const invalid of [
+			{ date: '2026-04-31' }, { reference: ' ' }, { currency: '' }, { lines: sparse },
+			{ lines: [{ ...posted.lines[0], credit: null }, posted.lines[1]] },
+			{ lines: null }
+		]) {
+			await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'credit-note' } });
+			expect(screen.getAllByRole('table')).toHaveLength(2);
+			await view.rerender({ voucher: { ...posted, ...invalid } as Voucher });
+			expect(view.container.childElementCount).toBe(0);
+			expect(view.container.textContent).toBe('');
+			await view.rerender({ voucher: posted });
+			expect(screen.getByRole('combobox')).toHaveValue('');
+			expect(screen.getAllByRole('table')).toHaveLength(1);
+		}
+	});
+
 	it('renders nothing by default and drops unsaved changes on capability withdrawal', async () => {
 		const view = render(JournalVoucher, { props: { company, voucher: draft } });
 		expect(view.container.childElementCount).toBe(0);
@@ -77,6 +166,51 @@ describe('journal voucher', () => {
 		expect(field('Account 1')).toHaveValue('1001');
 		await view.rerender({ enabled: false, company: revoked });
 		expect(view.container.childElementCount).toBe(0);
+	});
+
+	it('preserves focused edits and review across equivalent copies but resets on a line change', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: draft } });
+		const account = field('Account 1');
+		account.focus();
+		await fireEvent.input(account, { target: { value: '2002' } });
+		await view.rerender({
+			company: { ...company }, voucher: { ...draft, lines: draft.lines.map(line => ({ ...line })) }
+		});
+		expect(field('Account 1')).toHaveFocus();
+		expect(field('Account 1')).toHaveValue('2002');
+		await fireEvent.click(button('Preview voucher'));
+		await view.rerender({ voucher: { ...draft } });
+		expect(entries('Draft preview')[0][0]).toBe('2002');
+
+		const lines = [{ ...draft.lines[0], account: '3003' }, draft.lines[1]];
+		await view.rerender({ voucher: { ...draft, lines } });
+		expect(field('Account 1')).toHaveValue('3003');
+	});
+
+	it('keeps a reversal for an equivalent posting and clears it on an amount change', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: posted } });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'red-storno' } });
+		await view.rerender({ voucher: { ...posted, lines: posted.lines.map(line => ({ ...line })) } });
+		expect(screen.getByRole('combobox')).toHaveValue('red-storno');
+		expect(entries('Red storno (China)')[0]).toEqual(['1001', '-125', '0']);
+
+		const lines = [{ ...posted.lines[0], debit: '126' }, { ...posted.lines[1], credit: '126' }];
+		await view.rerender({ voucher: { ...posted, lines } });
+		expect(screen.getByRole('combobox')).toHaveValue('');
+		expect(screen.getAllByRole('table')).toHaveLength(1);
+		expect(entries('Journal voucher')[0]).toEqual(['1001', '126', '0']);
+	});
+
+	it('clears the reversal when a stale map masks a changed posting', async () => {
+		const view = render(JournalVoucher, { props: { ...access, voucher: posted } });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'credit-note' } });
+		expect(screen.getAllByRole('table')).toHaveLength(2);
+		const lines = [posted.lines[0], { ...posted.lines[1], credit: '124' }];
+		Object.defineProperty(lines, 'map', { value: posted.lines.map.bind(posted.lines) });
+		await view.rerender({ voucher: { ...posted, lines } });
+		expect(entries('Journal voucher')[1]).toEqual(['4001', '0', '124']);
+		expect(screen.getAllByRole('table')).toHaveLength(1);
+		expect(screen.queryByRole('combobox')).toBeNull();
 	});
 
 	it('discards edits and draft preview when the company changes with the same snapshot', async () => {

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpRequest, ProblemError } from '$lib/http';
+import { expectGatewayPathGap } from './gatewayPaths.test-support';
 import {
 	createV033OpsCnClient,
 	V033ProblemError,
@@ -71,6 +72,11 @@ beforeEach(() => {
 });
 
 describe('V033 reducer contracts', () => {
+	it('maps the gateway path gap for V033', async () => {
+		await expectGatewayPathGap(33, routes, 'erp_bom_edge_add',
+			bindings => createV033OpsCnClient(bindings).bomEdgeAdd(bom, enabled), send);
+	});
+
 	it.each(cases)('posts only the $reducer DTO and reads its scalar result', async ({ reducer, request, result, run }) => {
 		const signal = new AbortController().signal;
 		const stillCurrent = () => true;
@@ -128,6 +134,23 @@ describe('V033 reducer contracts', () => {
 });
 
 describe('V033 request validation', () => {
+	it('rejects malformed contract digests without normalizing the seal evidence', async () => {
+		for (const contractDigestSha256 of [
+			'', digest.slice(1), digest + '0', digest.toUpperCase(), 'g'.repeat(64), digest + '\n'
+		]) {
+			await expect(api.cnSealRecord({ ...seal, contractDigestSha256 }, enabled)).rejects.toThrow(TypeError);
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('rejects percentages and unsupported VAT basis points before red-letter issuance', async () => {
+		for (const vatRateBp of [-600, 6, 9, 13, 500, 600.5, 1301]) {
+			const request = { ...invoice, isRedLetter: true, vatRateBp };
+			await expect(api.cnEinvoiceIssue(request, enabled)).rejects.toThrow(TypeError);
+		}
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it.each(['', '0', '03', '-1', '1.0', '9223372036854775808', '1\n'])(
 		'rejects noncanonical scope, required and optional IDs %j before dispatch', async value => {
 			await expect(api.expenseClaimApprove({ ...approval, tenantId: value }, enabled)).rejects.toThrow(TypeError);
@@ -169,6 +192,20 @@ describe('V033 request validation', () => {
 });
 
 describe('V033 responses and failures', () => {
+	it('does not dispatch an approval for an expired session', async () => {
+		await expect(api.expenseClaimApprove(approval, { ...enabled, stillCurrent: () => false }))
+			.rejects.toMatchObject({ name: 'AbortError' });
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('rejects a partial response even when the approval body is null', async () => {
+		const response = Response.json(null, { status: 206 });
+		send.mockResolvedValueOnce(response);
+		await expect(api.expenseClaimApprove(approval, enabled)).rejects.toThrow('Unconfirmed ERP command');
+		expect(response.bodyUsed).toBe(false);
+		expect(send).toHaveBeenCalledOnce();
+	});
+
 	it.each([1, '', '0', '01', '9223372036854775808', null, { id: '3' }])(
 		'rejects invalid generated ID %j', async result => {
 			send.mockResolvedValueOnce(Response.json(result));
@@ -260,6 +297,18 @@ describe('V033 responses and failures', () => {
 		respond(response);
 		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
 		expect(response.bodyUsed).toBe(false);
+	});
+
+	it('discards a failed body read after a company switch', async () => {
+		let current = true;
+		const response = Response.json('1');
+		vi.spyOn(response, 'json').mockImplementationOnce(async () => {
+			current = false;
+			throw new TypeError('Body read failed');
+		});
+		send.mockResolvedValueOnce(response);
+		await expect(api.cnEinvoiceIssue(invoice, { ...enabled, stillCurrent: () => current }))
+			.rejects.toMatchObject({ name: 'AbortError' });
 	});
 
 	it('discards a result if the session changed while reading the response', async () => {

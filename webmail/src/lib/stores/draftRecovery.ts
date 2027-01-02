@@ -1,4 +1,5 @@
 import { composeStore, MAX_COMPOSE_SESSIONS, type ComposeLiveSnapshot } from '$lib/stores/compose';
+import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import type { EncryptionMode } from '$lib/mail/protectedMail';
 import { isAdvisoryLabel, type SensitivityChoice } from '$lib/mail/sensitivity';
 
@@ -15,6 +16,8 @@ export interface RecoveredDraft {
 	accountId?: string;
 	delegateMode?: ComposeLiveSnapshot['delegateMode'];
 	replyToAddr?: string;
+	replyTo?: string;
+	replyAccountId?: string;
 	subject?: string;
 	body?: string;
 	priority?: 'high' | 'normal' | 'low';
@@ -26,6 +29,7 @@ export interface RecoveredDraft {
 	voteOptions?: string[];
 	voteResponse?: string;
 	draftId?: string;
+	recoveryDraftAccountId?: string | null;
 }
 
 export interface DraftRecoverySnapshot {
@@ -96,6 +100,16 @@ function utf8ByteLength(value: string): number {
 	return value.length;
 }
 
+// A numeric local Email ID is meaningful only in its original mailbox.
+// Never reinterpret a header or an incomplete shared scope as a personal reply.
+function keepReply(draft: RecoveredDraft, parent: unknown, account: unknown, storedDraftId?: unknown) {
+	if (!isPositiveBigIntId(parent) || parent === draft.draftId || parent === storedDraftId ||
+		!isPositiveBigIntId(account) ||
+		(draft.accountId !== undefined && draft.accountId !== account)) return;
+	draft.replyTo = parent;
+	draft.replyAccountId = account;
+}
+
 function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
 	const cleanedBody = stripBlobUrlsFromHtml(live.body ?? '');
 	const hasRecipients = Boolean(live.to.trim() || live.cc.trim() || live.bcc.trim());
@@ -126,9 +140,15 @@ function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
 	if (live.useVoting && Array.isArray(live.voteOptions)) {
 		const opts = live.voteOptions.map((v) => v.trim()).filter(Boolean);
 		if (opts.length > 0) draft.voteOptions = opts;
-		if (live.voteResponse) draft.voteResponse = live.voteResponse;
 	}
+	if (live.voteResponse) draft.voteResponse = live.voteResponse;
 	if (live.editingDraftId) draft.draftId = live.editingDraftId;
+	else if (live.recoveryDraft) {
+		draft.draftId = live.recoveryDraft.id;
+		if (live.recoveryDraft.accountId !== live.accountId) draft.recoveryDraftAccountId = live.recoveryDraft.accountId;
+	}
+	// New discovery may name a different personal mailbox by the time the 401 arrives.
+	keepReply(draft, live.replyTo, live.replyAccountId ?? live.accountId);
 	return draft;
 }
 
@@ -179,7 +199,15 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 		if (opts.length > 0) draft.voteOptions = opts;
 	}
 	if (typeof item.voteResponse === 'string' && item.voteResponse) draft.voteResponse = item.voteResponse;
-	if (typeof item.draftId === 'string' && item.draftId) draft.draftId = item.draftId;
+	if (typeof item.draftId === 'string' && item.draftId) {
+		if (item.recoveryDraftAccountId === undefined) draft.draftId = item.draftId;
+		else if (item.recoveryDraftAccountId === null || isPositiveBigIntId(item.recoveryDraftAccountId)) {
+			draft.draftId = item.draftId;
+			draft.recoveryDraftAccountId = item.recoveryDraftAccountId;
+		}
+	}
+	// An invalid recovery mailbox can strip the draft ID before the self-reply check.
+	if (item.accountId === draft.accountId) keepReply(draft, item.replyTo, item.replyAccountId, item.draftId);
 	return draft;
 }
 
@@ -248,7 +276,7 @@ export function captureDraftSnapshotBeforeRedirect(now = Date.now()): boolean {
 		const maxSessions = typeof MAX_COMPOSE_SESSIONS === 'number' && MAX_COMPOSE_SESSIONS > 0 ? MAX_COMPOSE_SESSIONS : 3;
 		const live = composeStore.collectLiveSnapshots();
 		const drafts = live
-			.map((entry) => toRecoveredDraft(entry))
+			.map(toRecoveredDraft)
 			.filter((d): d is RecoveredDraft => d !== null)
 			.slice(0, maxSessions);
 

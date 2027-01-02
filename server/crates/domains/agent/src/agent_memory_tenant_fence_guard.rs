@@ -179,13 +179,19 @@ impl Bucket<'_> {
 
     // A shorter live TTL runs from review. A later relaxation cannot revive
     // a removed entry or extend an already shortened deadline.
-    fn expire(&mut self, now: i64, policy: Policy) {
-        self.last_now = now;
-        self.entries.retain_mut(|entry| {
-            let Some(end) = entry.approved_at.checked_add(policy.max_ttl_seconds) else {
-                return false;
-            };
+    fn tighten_expiry(&mut self, policy: Policy) -> Result<(), Denial> {
+        for entry in &mut self.entries {
+            let end = entry
+                .approved_at
+                .checked_add(policy.max_ttl_seconds)
+                .ok_or(Denial::InvalidTime)?;
             entry.expires_at = entry.expires_at.min(end);
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self, now: i64) {
+        self.entries.retain(|entry| {
             if now >= entry.expires_at {
                 // Reclaim the slot without retaining a tombstone per ID. Even
                 // after a policy relaxation, pre-expiry reviews stay spent.
@@ -349,6 +355,12 @@ impl<'a> AgentMemoryTenantFenceGuard<'a> {
         if now < 0 || now < bucket.last_now || now.checked_add(policy.max_ttl_seconds).is_none() {
             return Err(Denial::InvalidTime);
         }
+        // A rejected write still tightens retention, but cannot advance the clock.
+        bucket.tighten_expiry(policy)?;
+        if write.is_none() {
+            bucket.last_now = now;
+            bucket.expire(now);
+        }
         let bytes = u64::try_from(record.text.len()).map_err(|_| Denial::EntryTooLarge)?;
         if bytes > policy.max_entry_bytes {
             return Err(Denial::EntryTooLarge);
@@ -362,7 +374,7 @@ impl<'a> AgentMemoryTenantFenceGuard<'a> {
         let digest = Fingerprint::new(Sha256::digest(record.text.as_bytes()));
         if let Some(approval) = write {
             let expires_at = approval.verify(&digest, policy, now)?;
-            bucket.expire(now, policy);
+            bucket.expire(now);
             if approval.approved_at < bucket.review_floor {
                 return Err(Denial::InvalidTime);
             }
@@ -381,10 +393,9 @@ impl<'a> AgentMemoryTenantFenceGuard<'a> {
                 approved_at: approval.approved_at,
                 expires_at,
             });
+            bucket.last_now = now;
             Ok(expires_at)
         } else {
-            // Commit expiry even on a miss so rollback cannot resurrect data.
-            bucket.expire(now, policy);
             bucket.check_quota(policy, 0)?;
             bucket
                 .entries
@@ -896,6 +907,62 @@ mod tests {
         assert_eq!(get(&mut guard, record, 11), Err(Unavailable));
         assert_eq!(get(&mut guard, record, 10), Err(InvalidTime));
         assert_eq!(put(&mut guard, record, 10, 1), Err(InvalidTime));
+    }
+
+    #[test]
+    fn oversized_read_preserves_shorter_expiry_for_only_its_owner() {
+        let mut guard = guard();
+        let record = row(owner(), 1, "blue");
+        let independent = row(other(), 1, "blue");
+        assert_eq!(put(&mut guard, record, 1, 10), Ok(11));
+        assert_eq!(put(&mut guard, independent, 1, 10), Ok(11));
+        let strict = Live {
+            policy: Policy {
+                max_entry_bytes: 3,
+                max_ttl_seconds: 3,
+                ..POLICY
+            },
+            ..live(owner())
+        };
+        assert_eq!(
+            guard.access(caller(owner()), strict, 4, record, None),
+            Err(EntryTooLarge)
+        );
+        assert_eq!(get(&mut guard, record, 3), Err(InvalidTime));
+        assert_eq!(get(&mut guard, record, 5), Err(Unavailable));
+        assert_eq!(get(&mut guard, independent, 5), Ok(11));
+    }
+
+    #[test]
+    fn rejected_writes_shorten_only_the_owners_expiry_without_advancing_time() {
+        let record = row(owner(), 1, "blue");
+        let independent = row(other(), 1, "blue");
+        let strict = Live {
+            policy: Policy {
+                max_ttl_seconds: 3,
+                ..POLICY
+            },
+            ..live(owner())
+        };
+        for (candidate, ttl, reason) in [
+            (row(owner(), 2, "toolong"), 3, EntryTooLarge),
+            (row(owner(), 2, " "), 3, InvalidRecord),
+            (row(owner(), 2, "ok"), 4, InvalidTtl),
+            (record, 3, Duplicate),
+            (row(owner(), 2, "green"), 3, TotalLimit),
+        ] {
+            let mut guard = guard();
+            assert_eq!(put(&mut guard, record, 1, 10), Ok(11));
+            assert_eq!(put(&mut guard, independent, 1, 10), Ok(11));
+            let review = approval(candidate, 3, ttl);
+            assert_eq!(
+                guard.access(caller(owner()), strict, 3, candidate, Some(review)),
+                Err(reason)
+            );
+            assert_eq!(get(&mut guard, record, 2), Ok(4));
+            assert_eq!(get(&mut guard, record, 4), Err(Unavailable));
+            assert_eq!(get(&mut guard, independent, 4), Ok(11));
+        }
     }
 
     #[test]

@@ -566,7 +566,7 @@ pub async fn handle(
                 CommandOutcome::Committed(false) => problem(
                     404,
                     if bounce {
-                        "item not found"
+                        "item not found or not eligible for bounce"
                     } else {
                         "item not found or not retriable"
                     },

@@ -17,6 +17,7 @@
     { users: [{id,email,display_name}], groups: [{id,name}] }
 -->
 <script lang="ts">
+	import { onDestroy, untrack } from 'svelte';
 	import { Avatar, Badge, Spinner, Tooltip } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { adminFetch } from '$lib/admin/client';
@@ -67,17 +68,30 @@
 	let listboxEl: HTMLElement | undefined = $state(undefined);
 	const listboxId = `pp-listbox-${Math.random().toString(36).slice(2, 9)}`;
 
+	let searchTimer: ReturnType<typeof setTimeout> | undefined;
+	let searchGeneration = 0;
+
 	// ── Resolve on mount (and when value changes externally) ──
-	$effect(() => {
-		const ids = value;
-		if (ids.length === 0) {
+	const selection = $derived({ kind, ids: [...value] });
+	let prevKey: typeof selection | undefined;
+	$effect.pre(() => {
+		const current = selection;
+		if (prevKey === current) return;
+		if (prevKey?.kind !== current.kind) {
+			query = '';
+			resetSearch();
 			chips = [];
-			return;
+		} else {
+			chips = untrack(() => chips.filter(chip => current.ids.includes(chip.id)));
 		}
-		void resolveIds(ids);
+		prevKey = current;
+		resolveError = '';
+		resolveLoading = false;
+		if (current.ids.length) void resolveIds(current);
 	});
 
-	async function resolveIds(ids: number[]) {
+	async function resolveIds(current: typeof selection) {
+		const { kind, ids } = current;
 		resolveLoading = true;
 		resolveError = '';
 		try {
@@ -85,6 +99,7 @@
 			const res = await adminFetch(`/admin/conditional-access/resolve-principals?${param}`);
 			if (!res.ok) throw new Error(String(res.status));
 			const data: { users: UserPrincipal[]; groups: GroupPrincipal[] } = await res.json();
+			if (current !== prevKey) return;
 			const list = kind === 'user' ? data.users : data.groups;
 			// Build chips — ids that weren't returned are unresolvable
 			chips = ids.map((id) => {
@@ -100,28 +115,38 @@
 				return { id, label: g.name || String(id), sub: '', resolved: true };
 			});
 		} catch {
-			resolveError = t('admin.ca.picker.load_error');
+			if (current === prevKey) resolveError = t('admin.ca.picker.load_error');
 		} finally {
-			resolveLoading = false;
+			if (current === prevKey) resolveLoading = false;
 		}
 	}
 
 	// ── Search (debounced) ──
-	let searchTimer: ReturnType<typeof setTimeout> | undefined;
+	function resetSearch() {
+		clearTimeout(searchTimer);
+		searchGeneration++;
+		searchResults = [];
+		searchError = '';
+		searchLoading = false;
+		listOpen = false;
+		activeIdx = -1;
+	}
+
+	onDestroy(() => {
+		prevKey = undefined;
+		searchGeneration++;
+		clearTimeout(searchTimer);
+	});
 
 	function handleQueryInput(e: Event) {
 		query = (e.target as HTMLInputElement).value;
-		activeIdx = -1;
-		clearTimeout(searchTimer);
-		if (!query.trim()) {
-			listOpen = false;
-			searchResults = [];
-			return;
-		}
+		resetSearch();
+		if (!query.trim()) return;
 		searchTimer = setTimeout(() => void doSearch(), 220);
 	}
 
 	async function doSearch() {
+		const request = searchGeneration;
 		searchLoading = true;
 		searchError = '';
 		listOpen = true;
@@ -133,15 +158,17 @@
 			const res = await adminFetch(endpoint);
 			if (!res.ok) throw new Error(String(res.status));
 			const raw: Principal[] = await res.json();
+			if (request !== searchGeneration) return;
 			partialResults = raw.length > 20;
 			searchResults = raw.slice(0, 20);
 		} catch {
+			if (request !== searchGeneration) return;
 			searchError = t('admin.ca.picker.load_error');
 			// Keep the listbox open so the user can see the actionable search error.
 			// Closing it here made the error state unreachable even though it was set.
 			listOpen = true;
 		} finally {
-			searchLoading = false;
+			if (request === searchGeneration) searchLoading = false;
 		}
 	}
 
@@ -156,9 +183,7 @@
 		chips = [...chips, { id, label, sub, resolved: true }];
 		onChange([...value, id]);
 		query = '';
-		searchResults = [];
-		listOpen = false;
-		activeIdx = -1;
+		resetSearch();
 		inputEl?.focus();
 	}
 
@@ -171,8 +196,7 @@
 	// ── Keyboard navigation ──
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') {
-			listOpen = false;
-			activeIdx = -1;
+			resetSearch();
 			return;
 		}
 		if (e.key === 'Backspace' && query === '' && chips.length > 0) {
@@ -196,12 +220,12 @@
 
 	// ── Has invalid chips (blocks save) ──
 	export function hasInvalid(): boolean {
-		return chips.some((c) => !c.resolved);
+		return resolveLoading || !!resolveError || chips.some((c) => !c.resolved);
 	}
 
 	// ── Retry resolve ──
 	async function retryResolve() {
-		if (value.length > 0) await resolveIds(value);
+		if (value.length > 0) await resolveIds(selection);
 	}
 </script>
 

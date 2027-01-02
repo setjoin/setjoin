@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
+import { render, waitFor } from '@testing-library/svelte/svelte5';
 
 // ── fetch mock helpers ────────────────────────────────────────────────────────
 
@@ -49,7 +49,7 @@ const CAMPAIGNS = [
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 describe('AccessReviewsPanel', () => {
-	let AccessReviewsPanel: any;
+	let AccessReviewsPanel: typeof import('./AccessReviewsPanel.svelte').default;
 	beforeAll(async () => {
 		AccessReviewsPanel = (await import('./AccessReviewsPanel.svelte')).default;
 	}, 30_000);
@@ -90,6 +90,24 @@ describe('AccessReviewsPanel', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it('replaces the campaign detail when switching directly between campaign IDs', async () => {
+		vi.stubGlobal('fetch', vi.fn()
+			.mockImplementationOnce(() => makeOkResponse(CAMPAIGNS))
+			.mockImplementationOnce(() => makeOkResponse({ campaign: CAMPAIGNS[0], items: [] }))
+			.mockImplementationOnce(() => makeOkResponse({ campaign: CAMPAIGNS[1], items: [] })));
+		try {
+			const view = render(AccessReviewsPanel, { campaignId: null });
+			await waitFor(() => expect(view.container.querySelectorAll('.sj-arv-link')).toHaveLength(2));
+			await view.rerender({ campaignId: 1 });
+			await waitFor(() => expect(view.container.querySelector('.sj-arc-name')).toHaveTextContent(CAMPAIGNS[0].name));
+			await view.rerender({ campaignId: 2 });
+			await waitFor(() => expect(view.container.querySelector('.sj-arc-name')).toHaveTextContent(CAMPAIGNS[1].name));
+			expect(view.container.textContent).not.toContain(CAMPAIGNS[0].name);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('shows error alert on fetch failure', async () => {
 		vi.stubGlobal(
 			'fetch',
@@ -99,6 +117,7 @@ describe('AccessReviewsPanel', () => {
 		await new Promise((r) => setTimeout(r, 0));
 		const alert = container.querySelector('[role="alert"]');
 		expect(alert).not.toBeNull();
+		expect(container.textContent).not.toContain('No access reviews yet');
 		vi.unstubAllGlobals();
 	});
 

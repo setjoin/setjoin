@@ -53,7 +53,8 @@ impl Store {
         let scheme = if secure { "https" } else { "http" };
         let parsed = reqwest::Url::parse(&format!("{scheme}://{host}"))
             .map_err(|error| error.to_string())?;
-        if parsed.host_str().is_none()
+        if host.strip_suffix('/').unwrap_or(host).contains(['/', '\\'])
+            || parsed.host_str().is_none()
             || !matches!(parsed.path(), "" | "/")
             || !parsed.username().is_empty()
             || parsed.password().is_some()
@@ -279,7 +280,7 @@ impl Store {
         }
         Ok(())
     }
-    pub async fn ping(&self, db: &setjoin_pg::AppPool) {
+    pub async fn ping(&self, db: &setjoin_pg::AppPool, object_lock: bool) {
         use setjoin_pg::Type;
         let name = self.bucket.name();
         let result = self.exists().await;
@@ -289,7 +290,7 @@ impl Store {
             Ok(true) => {}
             Ok(false) => {
                 crate::log("INFO", "blob bucket missing, creating");
-                if let Err(error) = self.create(false).await {
+                if let Err(error) = self.create(object_lock).await {
                     status = "error";
                     details =
                         format!("MinIO reachable but bucket {name:?} creation failed: {error}");
@@ -403,6 +404,21 @@ fn parse_go_bool(v: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::Store;
+
+    #[test]
+    fn endpoint_rejects_paths_before_url_normalization() {
+        let lookup = |endpoint: &str| {
+            Store::from_lookup(|name| (name == "S3_ENDPOINT").then(|| endpoint.to_owned()))
+        };
+        for endpoint in [
+            "http://localhost/qualified/..",
+            "localhost/qualified/%2e%2e",
+            r"localhost\qualified\..",
+        ] {
+            assert!(lookup(endpoint).is_err(), "{endpoint}");
+        }
+        assert!(lookup("http://localhost/").is_ok());
+    }
 
     #[test]
     fn from_lookup_matches_go_minio_precedence() {

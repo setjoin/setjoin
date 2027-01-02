@@ -141,6 +141,20 @@ describe('G12 follow-up references', () => {
 		}
 	});
 
+	it('clears all references and refuses marks on incomplete channel or message lists', () => {
+		const channels = [channel];
+		const messages = [row];
+		channels.length = 2;
+		messages.length = 2;
+		for (const [current, observed] of [
+			[{ ...access, channels }, data],
+			[access, { ...data, messages }],
+		] as const) {
+			expect(projectMessageFollowup(current, observed, query, ref)).toStrictEqual(empty);
+			expect(planMessageMark(current, observed, ref, 'flag', true)).toBeNull();
+		}
+	});
+
 	it('rejects old snapshots and references on rejoin even when IDs are reused', () => {
 		const rejoined = { ...viewer, channels: [{ ...channel, membershipGeneration: 5, canPin: true }] };
 		expect(projectMessageFollowup(rejoined, data, query, ref)).toEqual(empty);

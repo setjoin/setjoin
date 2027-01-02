@@ -1,5 +1,6 @@
 //! [MS-OXWSCORE] SOAP dispatch with hand-authored envelopes, conformance
-//! accounts and live mailbox grants. The host fixture records draft writes.
+//! accounts and live mailbox grants. The host records drafts and push URLs
+//! without sending notifications.
 #![forbid(unsafe_code)]
 
 use std::panic::{resume_unwind, AssertUnwindSafe};
@@ -17,7 +18,8 @@ use setjoin_http_adapters::{
     ews_batch_item_ops_adapter as batch, ews_delegate_ops_adapter as delegate,
     ews_dispatch::{EwsDispatchService, EwsHost, MailboxScope},
     ews_folder_perms_adapter as folder,
-    ews_oof_adapter::{DispatchError, EwsRequest},
+    ews_handler::EwsHandler,
+    ews_oof_adapter::{Delivery, DispatchError, EwsRequest, SubscriptionRequest},
     ews_streaming_notify_adapter as streaming, Body, ClientIdentity, RequestContext,
 };
 use setjoin_http_wire::{
@@ -41,6 +43,14 @@ fn envelope(operation: &str) -> String {
     )
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct SavedDraft {
+    actor: ActorId,
+    mailbox: MailboxId,
+    item: item::ItemId,
+    subject: Option<String>,
+}
+
 struct Host {
     tx: TxFactory,
     principal: MailboxPrincipal,
@@ -52,7 +62,11 @@ struct Host {
     inbox: FolderId,
     account: fixture::Account,
     reads: Mutex<Vec<(Operation, Vec<u8>)>>,
-    drafts: Mutex<Vec<(ActorId, MailboxId, String)>>,
+    push_urls: Mutex<Vec<String>>,
+    drafts: Mutex<Vec<SavedDraft>>,
+    next_item_reply: Mutex<Option<Result<String, DispatchError>>>,
+    batch_lookups: Mutex<usize>,
+    next_update_reply: Mutex<Option<Result<batch::BatchResults, DispatchError>>>,
 }
 
 async fn with_host(label: &str, check: impl AsyncFnOnce(&Host)) {
@@ -105,7 +119,11 @@ async fn with_fixture(label: &str, check: impl AsyncFnOnce(&mut Host, &tokio_pos
             inbox: FolderId::Folder(account.inbox.to_string()),
             account: account.clone(),
             reads: Mutex::default(),
+            push_urls: Mutex::default(),
             drafts: Mutex::default(),
+            next_item_reply: Mutex::default(),
+            batch_lookups: Mutex::default(),
+            next_update_reply: Mutex::default(),
         };
         check(&mut host, &owner).await;
     })
@@ -158,7 +176,11 @@ impl Host {
         operation: &str,
         expected: StatusCode,
     ) -> String {
-        let xml = envelope(operation);
+        self.post_xml(principal, envelope(operation), expected)
+            .await
+    }
+
+    fn request(xml: String) -> (Request<Body>, RequestContext) {
         let request = Request::post("/EWS/Exchange.asmx")
             .header(header::CONTENT_TYPE, "text/xml; charset=utf-8")
             .header(header::CONTENT_LENGTH, xml.len())
@@ -174,6 +196,16 @@ impl Host {
                 proto: "https",
             },
         };
+        (request, ctx)
+    }
+
+    async fn post_xml(
+        &self,
+        principal: &MailboxPrincipal,
+        xml: String,
+        expected: StatusCode,
+    ) -> String {
+        let (request, ctx) = Self::request(xml);
         let reply = EwsDispatchService { enabled: true }
             .handle(request, Some(principal), &ctx, ID, self)
             .await;
@@ -187,6 +219,12 @@ impl Host {
         if expected == StatusCode::FORBIDDEN {
             assert!(xml.contains("<s:Fault>"));
             assert!(xml.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+        } else if matches!(
+            expected,
+            StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED
+        ) {
+            assert!(xml.contains("<s:Fault>"));
+            assert!(!xml.contains("NoError"));
         } else if expected.is_client_error() {
             assert!(xml.is_empty());
         }
@@ -246,12 +284,61 @@ impl EwsHost for Host {
             child_folder_count: 0,
             unread_count: 0,
         });
-        let xml = call
-            .encode_response(wire::Response::FindFolder {
+        let id = item::ItemId {
+            id: "aXRlbTE=".into(),
+            change_key: Some("v1".into()),
+        };
+        let xml = match op {
+            Operation::FindFolder => call.encode_response(wire::Response::FindFolder {
                 folders: &folders,
                 total: 2,
-            })
-            .unwrap();
+            }),
+            Operation::FindItem => call.encode_response(wire::Response::FindItem {
+                items: std::slice::from_ref(&id),
+                total: 1,
+            }),
+            Operation::GetItem => {
+                let wire::Request::GetItem { item_ids } = call.request() else {
+                    panic!("expected GetItem")
+                };
+                let [requested] = item_ids.as_slice() else {
+                    panic!("legacy host expects one item per read")
+                };
+                let drafts = self.drafts.lock().unwrap();
+                let stored = std::iter::once(&id)
+                    .chain(drafts.iter().map(|draft| &draft.item))
+                    .find(|item| item.id == requested.id);
+                let result = match stored {
+                    None => wire::GetItemResult::NotFound,
+                    Some(item)
+                        if requested.change_key.is_some()
+                            && requested.change_key != item.change_key =>
+                    {
+                        wire::GetItemResult::InvalidChangeKey
+                    }
+                    Some(item) if item == &id => wire::GetItemResult::Found(item),
+                    Some(item) => wire::GetItemResult::Message(item),
+                };
+                call.encode_response(wire::Response::GetItem(&[result]))
+            }
+            Operation::SyncFolderItems => call.encode_response(wire::Response::SyncFolderItems {
+                changes: &[wire::ItemChange::Create(&id)],
+                sync_state: "ZGVm",
+                includes_last: true,
+            }),
+            Operation::ResolveNames => call.encode_response(wire::Response::ResolveNames {
+                mailboxes: &[item::Mailbox {
+                    name: None,
+                    email_address: self.email.clone(),
+                }],
+                includes_last: true,
+            }),
+            Operation::SyncFolderHierarchy => {
+                return response::empty_response(StatusCode::NOT_IMPLEMENTED, "https", ID);
+            }
+            _ => panic!("unexpected read {op:?}"),
+        }
+        .unwrap();
         response::plain_response(xml, StatusCode::OK, "https", ID)
     }
 
@@ -261,7 +348,34 @@ impl EwsHost for Host {
         request: EwsRequest<'_>,
     ) -> Result<String, DispatchError> {
         assert_eq!(p, &self.principal);
+        if let EwsRequest::Subscription(SubscriptionRequest::Subscribe {
+            delivery: Delivery::Push { callback_url, .. },
+            ..
+        }) = &request
+        {
+            self.push_urls.lock().unwrap().push(callback_url.clone());
+            return Ok(envelope(
+                "<m:SubscribeResponse><m:ResponseMessages>\
+                 <m:SubscribeResponseMessage ResponseClass='Success'>\
+                 <m:ResponseCode>NoError</m:ResponseCode><m:SubscriptionId>sub</m:SubscriptionId>\
+                 </m:SubscribeResponseMessage></m:ResponseMessages></m:SubscribeResponse>",
+            ));
+        }
         if let EwsRequest::CreateItem(ref op) = request {
+            if let Some(reply) = self.next_item_reply.lock().unwrap().take() {
+                return reply;
+            }
+            if matches!(
+                op,
+                item::Request::CreateItem {
+                    disposition: item::MessageDisposition::SendOnly,
+                    ..
+                }
+            ) {
+                assert!(p.require_send_as().is_ok());
+                return item::encode_response(op, &[item::ItemResult::Sent])
+                    .map_err(|_| DispatchError::Internal);
+            }
             let item::Request::CreateItem {
                 disposition: item::MessageDisposition::SaveOnly,
                 saved_item_folder_id: Some(item::FolderId::Folder(folder)),
@@ -280,17 +394,20 @@ impl EwsHost for Host {
             {
                 return Err(DispatchError::Forbidden);
             }
-            self.drafts.lock().unwrap().push((
-                p.actor(),
-                p.mailbox(),
-                message.subject.clone().expect("draft subject"),
-            ));
+            let mut drafts = self.drafts.lock().unwrap();
             let saved = item::ItemId {
-                id: "draft-1".into(),
+                id: format!("draft-{}", drafts.len() + 1),
                 change_key: Some("v1".into()),
             };
-            return item::encode_response(op, &[item::ItemResult::Saved(&saved)])
-                .map_err(|_| DispatchError::Internal);
+            let xml = item::encode_response(op, &[item::ItemResult::Saved(&saved)])
+                .map_err(|_| DispatchError::Internal)?;
+            drafts.push(SavedDraft {
+                actor: p.actor(),
+                mailbox: p.mailbox(),
+                item: saved,
+                subject: message.subject.clone(),
+            });
+            return Ok(xml);
         }
         let EwsRequest::Oof(oof::Request::GetUserOofSettings { mailbox }) = request else {
             panic!("unexpected OOF operation")
@@ -400,17 +517,47 @@ impl EwsHost for Host {
 
     async fn lookup_batch(
         &self,
-        _: &MutateCapability,
-        _: &items::Request,
+        cap: &MutateCapability,
+        request: &items::Request,
     ) -> Result<batch::Snapshot, DispatchError> {
-        panic!("unexpected batch lookup")
+        assert_eq!(cap.actor(), self.principal.actor());
+        assert_eq!(cap.mailbox(), self.principal.mailbox());
+        assert_eq!(request.mailbox_id(), cap.mailbox().get());
+        assert_eq!(request.operation(), &items::Operation::UpdateItem);
+        *self.batch_lookups.lock().unwrap() += 1;
+        let drafts = self.drafts.lock().unwrap();
+        Ok(batch::Snapshot {
+            mailbox_id: request.mailbox_id(),
+            legal_hold: false,
+            items: drafts
+                .iter()
+                .filter(|d| request.item_ids().any(|id| id == d.item.id))
+                .map(|d| batch::Item {
+                    mailbox_id: d.mailbox.get(),
+                    id: d.item.id.clone(),
+                    change_key: d.item.change_key.clone().unwrap(),
+                    legal_hold: false,
+                })
+                .collect(),
+            destination: None,
+        })
     }
     async fn execute_batch(
         &self,
-        _: &MutateCapability,
-        _: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
-        panic!("unexpected batch mutation")
+        cap: &MutateCapability,
+        actions: &[items::Mutation<'_>],
+    ) -> Result<batch::BatchResults, DispatchError> {
+        assert_eq!(actions.len(), 1);
+        let action = &actions[0];
+        assert_eq!(action.mailbox_id, cap.mailbox().get());
+        assert_eq!(action.operation, &items::Operation::UpdateItem);
+        assert_eq!((action.id, action.expected_change_key), ("draft-1", "v1"));
+        assert_eq!(action.updates.unwrap().is_read, Some(true));
+        self.next_update_reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected batch mutation")
     }
     async fn subscription(
         &self,
@@ -439,21 +586,28 @@ async fn mailbox_lifecycle_replays_each_read_once_and_attributes_the_draft() {
         for id in [host.account.inbox, host.account.label] {
             assert!(xml.contains(&format!(r#"<t:FolderId Id="{id}"/>"#)));
         }
-        // Both operations reach the host. The field codec currently supports
-        // neither and must not return a successful empty sync or item.
-        for operation in [SYNC, GET] {
-            let body = host
-                .post(&host.principal, operation, StatusCode::NOT_IMPLEMENTED)
-                .await;
-            assert!(body.contains("<s:Fault>"));
-            assert!(body.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
-        }
+        let sync = host.post(&host.principal, SYNC, StatusCode::OK).await;
+        assert!(sync.contains("<m:SyncState>ZGVm</m:SyncState>"));
+        assert!(sync.contains(r#"<t:Create><t:Item><t:ItemId Id="aXRlbTE=" ChangeKey="v1"/>"#));
+        let get = host.post(&host.principal, GET, StatusCode::OK).await;
+        assert!(get.contains(r#"<m:Items><t:Item><t:ItemId Id="aXRlbTE=" ChangeKey="v1"/>"#));
+        // The fixture lacks hierarchy sync. A host refusal must still yield a SOAP fault.
+        let hierarchy = "<m:SyncFolderHierarchy><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape>\
+            </m:FolderShape></m:SyncFolderHierarchy>";
+        let fault = host
+            .post(&host.principal, hierarchy, StatusCode::NOT_IMPLEMENTED)
+            .await;
+        assert!(fault.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
         assert_eq!(
             *host.reads.lock().unwrap(),
             [
                 (Operation::FindFolder, envelope(FIND).into_bytes()),
                 (Operation::SyncFolderItems, envelope(SYNC).into_bytes()),
                 (Operation::GetItem, envelope(GET).into_bytes()),
+                (
+                    Operation::SyncFolderHierarchy,
+                    envelope(hierarchy).into_bytes()
+                ),
             ]
         );
         let draft = create_draft(host.account.label, &host.email);
@@ -462,12 +616,104 @@ async fn mailbox_lifecycle_replays_each_read_once_and_attributes_the_draft() {
         assert!(xml.contains(r#"<t:ItemId Id="draft-1" ChangeKey="v1"/>"#));
         assert_eq!(
             *host.drafts.lock().unwrap(),
-            [(
-                host.principal.actor(),
-                host.principal.mailbox(),
-                "Trip & notes".to_owned()
-            )]
+            [SavedDraft {
+                actor: host.principal.actor(),
+                mailbox: host.principal.mailbox(),
+                item: item::ItemId {
+                    id: "draft-1".into(),
+                    change_key: Some("v1".into()),
+                },
+                subject: Some("Trip & notes".into()),
+            }]
         );
+    })
+    .await;
+}
+
+// The legacy host receives one IdOnly envelope per position. Reuse the
+// CreateItem receipts verbatim, including the versions issued by this host.
+#[tokio::test]
+async fn saved_drafts_round_trip_through_legacy_get_item() {
+    fn receipt(xml: &str) -> &str {
+        let (_, message) = xml
+            .split_once("<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>")
+            .unwrap();
+        message.split_once("</t:Message>").unwrap().0
+    }
+
+    with_host("ewsdraftread", async |host| {
+        let principal = &host.principal;
+        // An older draft has an opaque ID and key with XML metacharacters.
+        host.drafts.lock().unwrap().push(SavedDraft {
+            actor: principal.actor(),
+            mailbox: principal.mailbox(),
+            item: item::ItemId {
+                id: "旧稿&1".into(),
+                change_key: Some("版<2>".into()),
+            },
+            subject: Some("旧稿".into()),
+        });
+        let draft = create_draft(host.account.label, &host.email);
+        let titled = draft.replace("Trip &amp; notes", "行程 &amp; Cafe&#x301; &#x1F4DD;");
+        let blank = draft.replace("<t:Subject>Trip &amp; notes</t:Subject>", "");
+        let first = host.post(principal, &titled, StatusCode::OK).await;
+        let second = host.post(principal, &blank, StatusCode::OK).await;
+        assert_eq!(
+            receipt(&first),
+            r#"<t:ItemId Id="draft-2" ChangeKey="v1"/>"#
+        );
+        assert_eq!(
+            receipt(&second),
+            r#"<t:ItemId Id="draft-3" ChangeKey="v1"/>"#
+        );
+
+        let ids = [
+            receipt(&second),
+            "<t:ItemId Id='旧稿&#38;1' ChangeKey='版&lt;2&gt;'/>",
+            "<t:ItemId Id='draft-2' ChangeKey='v0'/>",
+            "<t:ItemId Id='aXRlbTE='/>",
+            "<t:ItemId Id='missing'/>",
+            receipt(&first),
+            "<t:ItemId Id='draft-3'/>",
+        ];
+        let get = |items: &str| GET.replace("<t:ItemId Id='aXRlbTE='/>", items);
+        let request = get(&ids.concat());
+        let xml = host.post(principal, &request, StatusCode::OK).await;
+        assert!(!xml.contains("<t:Subject>"));
+        let message = |id: &str| format!("<m:Items><t:Message>{id}</t:Message></m:Items>");
+        let first_item = message(receipt(&first));
+        let second_item = message(receipt(&second));
+        let legacy = message(r#"<t:ItemId Id="旧稿&amp;1" ChangeKey="版&lt;2&gt;"/>"#);
+        let inbox =
+            r#"<m:Items><t:Item><t:ItemId Id="aXRlbTE=" ChangeKey="v1"/></t:Item></m:Items>"#;
+        let mut messages = xml.split("<m:GetItemResponseMessage ").skip(1);
+        for (class, code, payload) in [
+            ("Success", "NoError", second_item.as_str()),
+            ("Success", "NoError", legacy.as_str()),
+            ("Error", "ErrorInvalidChangeKey", ""),
+            ("Success", "NoError", inbox),
+            ("Error", "ErrorItemNotFound", ""),
+            ("Success", "NoError", first_item.as_str()),
+            ("Success", "NoError", second_item.as_str()),
+        ] {
+            let expected = format!(
+                "ResponseClass=\"{class}\"><m:ResponseCode>{code}</m:ResponseCode>\
+                 {payload}</m:GetItemResponseMessage>"
+            );
+            assert!(messages.next().unwrap().starts_with(&expected));
+        }
+        assert!(messages.next().is_none());
+        assert_eq!(host.post(principal, &request, StatusCode::OK).await, xml);
+        let expected: Vec<_> = ids
+            .iter()
+            .chain(&ids)
+            .map(|id| (Operation::GetItem, envelope(&get(id)).into_bytes()))
+            .collect();
+        assert_eq!(*host.reads.lock().unwrap(), expected);
+        let drafts = host.drafts.lock().unwrap();
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[1].subject.as_deref(), Some("行程 & Cafe\u{301} 📝"));
+        assert_eq!(drafts[2].subject, None);
     })
     .await;
 }
@@ -477,6 +723,134 @@ fn get_oof(email: &str) -> String {
         "<m:GetUserOofSettingsRequest><t:Mailbox><t:Address>{email}</t:Address>\
         </t:Mailbox></m:GetUserOofSettingsRequest>"
     )
+}
+
+#[tokio::test]
+async fn find_pages_and_resolve_entries_are_bounded_before_host_reads() {
+    with_host("ewsreadlimits", async |host| {
+        let page = |kind: &str, parent: &str, count: u32| {
+            format!(
+                "<m:Find{kind} Traversal='Shallow'><m:{kind}Shape><t:BaseShape>IdOnly</t:BaseShape>\
+                 </m:{kind}Shape><m:IndexedPage{kind}View MaxEntriesReturned='{count}' \
+                 BasePoint='Beginning' Offset='0'/><m:ParentFolderIds>\
+                 <t:DistinguishedFolderId Id='{parent}'/></m:ParentFolderIds></m:Find{kind}>"
+            )
+        };
+        let resolve = |raw: &str| {
+            format!("<m:ResolveNames><m:UnresolvedEntry>{raw}</m:UnresolvedEntry></m:ResolveNames>")
+        };
+        let full = format!("{}&#x41;!", "漢".repeat(83));
+        assert_eq!(full.len(), 256);
+        for invalid in [
+            page("Item", "inbox", 101),
+            page("Folder", "msgfolderroot", 101),
+            resolve(&format!("{full}x")),
+            resolve("\u{a0}\u{3000}"),
+            resolve("&#160;&#x3000;"),
+            resolve(" \u{2003}&#x3000;\t&#160;"),
+        ] {
+            let fault = host
+                .post(&host.principal, &invalid, StatusCode::BAD_REQUEST)
+                .await;
+            assert!(fault.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+        }
+        assert!(host.reads.lock().unwrap().is_empty());
+        let item = page("Item", "inbox", 100);
+        let folder = page("Folder", "msgfolderroot", 100);
+        let name = resolve(&full);
+        let result = host.post(&host.principal, &item, StatusCode::OK).await;
+        assert!(result.contains(r#"<t:ItemId Id="aXRlbTE=" ChangeKey="v1"/>"#));
+        let result = host.post(&host.principal, &folder, StatusCode::OK).await;
+        assert!(result.contains(&format!(r#"<t:FolderId Id="{}"/>"#, host.account.inbox)));
+        let result = host.post(&host.principal, &name, StatusCode::OK).await;
+        assert!(result.contains(&format!("<t:EmailAddress>{}</t:EmailAddress>", host.email)));
+        assert_eq!(
+            *host.reads.lock().unwrap(),
+            [
+                (Operation::FindItem, envelope(&item).into_bytes()),
+                (Operation::FindFolder, envelope(&folder).into_bytes()),
+                (Operation::ResolveNames, envelope(&name).into_bytes()),
+            ]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_valid_decoded_push_urls_reach_the_host() {
+    with_host("ewspushurl", async |host| {
+        let push = |url: &str| {
+            format!(
+                "<m:Subscribe><m:PushSubscriptionRequest SubscribeToAllFolders='true'>\
+                 <t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
+                 <t:StatusFrequency>5</t:StatusFrequency><t:URL>{url}</t:URL>\
+                 </m:PushSubscriptionRequest></m:Subscribe>"
+            )
+        };
+        let prefix = "https://notify.example.org/events?a=1&b=2&c=3&d=&amp;";
+        let tail = "x".repeat(2048 - prefix.len());
+        let full =
+            format!("https://notify.example.org/events?a=1&amp;b=2&#38;c=3&#x26;d=&amp;amp;{tail}");
+        for invalid in [
+            push(&format!("{full}&#120;")),
+            push("https://example.org/&#10;"),
+            push("https://user&#64;example.org/"),
+            push("https://example.org/?a=1&amp; &#98;=2"),
+            push(&full).replace("t:URL", "m:URL"),
+        ] {
+            let fault = host
+                .post(&host.principal, &invalid, StatusCode::BAD_REQUEST)
+                .await;
+            assert!(fault.contains("<e:ResponseCode>ErrorInvalidRequest</e:ResponseCode>"));
+        }
+        assert!(host.push_urls.lock().unwrap().is_empty());
+        let result = host
+            .post(&host.principal, &push(&full), StatusCode::OK)
+            .await;
+        assert!(result.contains("<m:SubscriptionId>sub</m:SubscriptionId>"));
+        assert_eq!(*host.push_urls.lock().unwrap(), [format!("{prefix}{tail}")]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn optional_oof_headers_do_not_change_the_operation_or_mailbox() {
+    with_host("ewsoofheader", async |host| {
+        let header = "<s:Header><t:RequestServerVersion Version='Exchange2016'/>\
+            <t:MailboxCulture>en-US</t:MailboxCulture></s:Header><s:Body>";
+        let request = |body: &str| envelope(body).replace("<s:Body>", header);
+        let get = get_oof(&host.email);
+        let result = host
+            .post_xml(&host.principal, request(&get), StatusCode::OK)
+            .await;
+        assert!(result.contains("<t:OofState>Disabled</t:OofState>"));
+        for (invalid, status, code) in [
+            (
+                request("<m:Unsupported/>"),
+                StatusCode::NOT_IMPLEMENTED,
+                "ErrorUnsupported",
+            ),
+            (
+                request(&get.replace("m:GetUserOofSettingsRequest", "t:GetUserOofSettingsRequest")),
+                StatusCode::BAD_REQUEST,
+                "ErrorSchemaValidation",
+            ),
+            (
+                request(&get.replace("t:Mailbox", "m:Mailbox")),
+                StatusCode::BAD_REQUEST,
+                "ErrorInvalidRequest",
+            ),
+            (
+                request(&get).replace("</s:Header>", "<t:ExchangeImpersonation/></s:Header>"),
+                StatusCode::FORBIDDEN,
+                "ErrorAccessDenied",
+            ),
+        ] {
+            let fault = host.post_xml(&host.principal, invalid, status).await;
+            assert!(fault.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>")));
+        }
+    })
+    .await;
 }
 
 fn get_delegate(email: &str) -> String {
@@ -492,6 +866,148 @@ fn create_draft(folder: i64, from: &str) -> String {
         <t:From><t:Mailbox><t:EmailAddress>{from}</t:EmailAddress></t:Mailbox></t:From>\
         </t:Message></m:Items></m:CreateItem>"
     )
+}
+
+fn assert_write_fault(xml: &str) {
+    assert_eq!(xml.matches("<s:Fault>").count(), 1);
+    assert!(xml.contains("<e:ResponseCode>ErrorInternalServerError</e:ResponseCode>"));
+    for forbidden in ["NoError", "ResponseMessage", "ItemId", "ChangeKey"] {
+        assert!(!xml.contains(forbidden));
+    }
+}
+
+#[tokio::test]
+async fn incomplete_draft_receipts_and_unsupported_sends_never_publish_success() {
+    with_host("ewsitemfault", async |host| {
+        let principal = &host.principal;
+        let draft = create_draft(host.account.label, &host.email);
+        let saved = host.post(principal, &draft, StatusCode::OK).await;
+        let id = r#"<t:ItemId Id="draft-1" ChangeKey="v1"/>"#;
+        assert!(saved.contains(id));
+        let send =
+            format!("<m:SendItem SaveItemToFolder='true'><m:ItemIds>{id}</m:ItemIds></m:SendItem>");
+        let direct = |mode| {
+            format!(
+                "<m:CreateItem MessageDisposition='{mode}'><m:Items><t:Message>\
+                 <t:ToRecipients><t:Mailbox><t:EmailAddress>recipient@example.test</t:EmailAddress>\
+                 </t:Mailbox></t:ToRecipients></t:Message></m:Items></m:CreateItem>"
+            )
+        };
+        for operation in [
+            direct("SendOnly"),
+            direct("SendAndSaveCopy"),
+            send.clone(),
+            send.replace("v1", "stale"),
+            send.replace(r#" ChangeKey="v1""#, ""),
+        ] {
+            *host.next_item_reply.lock().unwrap() = Some(Err(DispatchError::Unavailable));
+            let xml = host
+                .post(principal, &operation, StatusCode::SERVICE_UNAVAILABLE)
+                .await;
+            assert_write_fault(&xml);
+            assert!(host.next_item_reply.lock().unwrap().is_none());
+        }
+        for (operation, reply) in [
+            (draft.clone(), saved.replace(r#" ChangeKey="v1""#, "")),
+            (draft, saved.replace(id, "")),
+            (direct("SendOnly"), saved.clone()),
+            (direct("SendAndSaveCopy"), saved),
+        ] {
+            *host.next_item_reply.lock().unwrap() = Some(Ok(reply));
+            let xml = host
+                .post(principal, &operation, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+            assert_write_fault(&xml);
+            assert!(host.next_item_reply.lock().unwrap().is_none());
+        }
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 0);
+        let drafts = host.drafts.lock().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].item.change_key.as_deref(), Some("v1"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn update_item_checks_keys_before_execution_and_withholds_rolled_back_results() {
+    with_host("ewsupdatefault", async |host| {
+        let principal = &host.principal;
+        let draft = create_draft(host.account.label, &host.email);
+        let saved = host.post(principal, &draft, StatusCode::OK).await;
+        let id = r#"<t:ItemId Id="draft-1" ChangeKey="v1"/>"#;
+        assert!(saved.contains(id));
+        let change = format!(
+            "<t:ItemChange>{id}<t:Updates><t:SetItemField>\
+             <t:FieldURI FieldURI='message:IsRead'/><t:Message><t:IsRead>true</t:IsRead>\
+             </t:Message></t:SetItemField></t:Updates></t:ItemChange>"
+        );
+        let update = |changes: &str| {
+            format!(
+                "<m:UpdateItem ConflictResolution='NeverOverwrite' MessageDisposition='SaveOnly'>\
+                 <m:ItemChanges>{changes}</m:ItemChanges></m:UpdateItem>"
+            )
+        };
+        for invalid in [
+            update(&change).replace("SaveOnly", "SendOnly"),
+            update(&change).replace("SaveOnly", "SendAndSaveCopy"),
+            update(&change).replace("NeverOverwrite", "AlwaysOverwrite"),
+        ] {
+            let xml = host
+                .post(principal, &invalid, StatusCode::BAD_REQUEST)
+                .await;
+            assert!(xml.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+        }
+        host.post(
+            principal,
+            &update(&change.repeat(101)),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await;
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 0);
+
+        let stale = change.replace("v1", "v0");
+        let missing = change.replace(r#" ChangeKey="v1""#, "");
+        let refused = update(&format!("{stale}{missing}"));
+        let xml = host.post(principal, &refused, StatusCode::OK).await;
+        let codes: Vec<_> = xml
+            .split("<m:ResponseCode>")
+            .skip(1)
+            .map(|field| field.split_once("</m:ResponseCode>").unwrap().0)
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                "ErrorInvalidChangeKey",
+                "ErrorChangeKeyRequiredForWriteOperations"
+            ]
+        );
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 1);
+
+        // Only one patch is eligible. An aborted write must suppress even
+        // the already planned errors, and must not trigger an implicit retry.
+        let mixed = update(&format!("{stale}{}", change.repeat(99)));
+        *host.next_update_reply.lock().unwrap() = Some(Err(DispatchError::Unavailable));
+        let fault = host
+            .post(principal, &mixed, StatusCode::SERVICE_UNAVAILABLE)
+            .await;
+        assert_write_fault(&fault);
+        assert!(host.next_update_reply.lock().unwrap().is_none());
+        let get = GET.replace("<t:ItemId Id='aXRlbTE='/>", id);
+        let read = host.post(principal, &get, StatusCode::OK).await;
+        assert!(read.contains(id));
+
+        // A concurrent writer can invalidate a key after the snapshot.
+        *host.next_update_reply.lock().unwrap() =
+            Some(Ok(batch::BatchResults::Updated(vec![Err(
+                items::ItemError::InvalidChangeKey,
+            )])));
+        let late = host.post(principal, &update(&change), StatusCode::OK).await;
+        assert!(host.next_update_reply.lock().unwrap().is_none());
+        assert_eq!(*host.batch_lookups.lock().unwrap(), 3);
+        assert!(late.contains("<m:ResponseCode>ErrorInvalidChangeKey</m:ResponseCode>"));
+        assert!(!late.contains("NoError") && !late.contains("ItemId"));
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -514,7 +1030,7 @@ async fn owner_settings_and_delegate_requests_reach_the_typed_adapters() {
 
 #[tokio::test]
 async fn folder_adapter_evaluates_owner_permissions_without_delegated_send() {
-    with_host("ewsrights", async |host| {
+    with_fixture("ewsrights", async |host, _| {
         let get = format!(
             "<m:GetFolder><m:FolderShape><t:BaseShape>IdOnly</t:BaseShape>\
             <t:AdditionalProperties><t:FieldURI FieldURI='folder:EffectiveRights'/>\
@@ -524,6 +1040,10 @@ async fn folder_adapter_evaluates_owner_permissions_without_delegated_send() {
         );
         let xml = host.post(&host.principal, &get, StatusCode::OK).await;
         assert!(xml.contains("<t:CreateContents>true</t:CreateContents>"));
+
+        host.directory[0].principal.tenant_id = if host.account.domain == 1 { 2 } else { 1 };
+        host.post(&host.principal, &get, StatusCode::FORBIDDEN)
+            .await;
     })
     .await;
 }
@@ -563,6 +1083,63 @@ async fn rejects_another_mailbox_in_the_session_or_soap_target() {
                     StatusCode::FORBIDDEN,
                 )
                 .await;
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn send_as_without_read_can_submit_but_cannot_read_or_save_through_either_gateway() {
+    with_fixture("ewssendtarget", async |host, db| {
+        with_host("ewssender", async |sender| {
+            host.grant_delegate(db, sender, "send_as").await;
+            let principal = &host.principal;
+            assert_eq!(principal.actor(), sender.principal.actor());
+            assert_eq!(principal.mailbox().get(), host.account.mailbox);
+            assert!(principal.require_send_as().is_ok());
+            assert!(principal.require_read().is_err());
+            assert!(principal.require_mutate().is_err());
+            let send = "<m:CreateItem MessageDisposition='SendOnly'><m:Items><t:Message>\
+                <t:ToRecipients><t:Mailbox><t:EmailAddress>recipient@example.test</t:EmailAddress>\
+                </t:Mailbox></t:ToRecipients></t:Message></m:Items></m:CreateItem>";
+            let draft = create_draft(host.account.label, &host.email);
+            for (operation, expected) in [
+                (send, StatusCode::OK),
+                (GET, StatusCode::FORBIDDEN),
+                (draft.as_str(), StatusCode::FORBIDDEN),
+            ] {
+                let result = host.post(principal, operation, expected).await;
+                if expected == StatusCode::OK {
+                    assert!(result.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+                }
+                let (request, ctx) = Host::request(envelope(operation));
+                let reply = EwsHandler { enabled: true }
+                    .handle(
+                        request,
+                        Some(principal),
+                        &ctx,
+                        ID,
+                        |p, op, body| async move {
+                            assert_eq!(p, principal);
+                            assert_eq!(op, Operation::CreateItem);
+                            assert_eq!(body, envelope(send).as_bytes());
+                            let request = item::decode_request(&body).unwrap();
+                            let xml =
+                                item::encode_response(&request, &[item::ItemResult::Sent]).unwrap();
+                            response::plain_response(xml, StatusCode::OK, "https", ID)
+                        },
+                    )
+                    .await;
+                assert_eq!(reply.status(), expected);
+                assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(
+                    reply.into_body().collect().await.unwrap().to_bytes(),
+                    result
+                );
+            }
+            assert!(host.reads.lock().unwrap().is_empty());
+            assert!(host.drafts.lock().unwrap().is_empty());
         })
         .await;
     })

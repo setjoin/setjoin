@@ -112,8 +112,21 @@ fn field(value: &str, limit: usize) -> Result<(), JournalError> {
 fn mailbox(value: &str) -> Result<(), JournalError> {
     field(value, 254)?;
     // The header parser tolerates whitespace after @, unlike an SMTP path.
-    let (_, domain) = value.rsplit_once('@').ok_or(InvalidField)?;
-    if domain.contains(char::is_whitespace) {
+    let (local, domain) = value.rsplit_once('@').ok_or(InvalidField)?;
+    if local.len() > 64 || domain.contains(char::is_whitespace) {
+        return Err(InvalidField);
+    }
+    if !domain.starts_with('[')
+        && domain.split('.').any(|label| {
+            label.is_empty()
+                || (label.is_ascii() && label.len() > 63)
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || label
+                    .bytes()
+                    .any(|b| b.is_ascii() && !b.is_ascii_alphanumeric() && b != b'-')
+        })
+    {
         return Err(InvalidField);
     }
     // Parse a single path, excluding display names, groups and trailing comments.
@@ -564,6 +577,27 @@ mod tests {
         assert_eq!(build_journal_envelope(&sample(), b""), Err(MessageSize));
         assert_eq!(check_message_size(MAX_ORIGINAL_BYTES), Ok(()));
         assert_eq!(check_message_size(MAX_ORIGINAL_BYTES + 1), Err(MessageSize));
+    }
+
+    #[test]
+    fn transport_mailboxes_enforce_local_octets_and_dns_labels() {
+        let domain = format!("{}.test", "a".repeat(63));
+        for local in ["a".repeat(64), "é".repeat(32)] {
+            let sender = format!("{local}@{domain}");
+            let envelope = JournalEnvelope {
+                sender: &sender,
+                ..sample()
+            };
+            let report = build_journal_envelope(&envelope, ORIGINAL).unwrap();
+            assert_eq!(parse_journal_envelope(&report).unwrap().0, envelope);
+
+            let too_long = format!("{local}x@{domain}");
+            assert_eq!(mailbox(&too_long), Err(InvalidField));
+        }
+        assert_eq!(mailbox(&format!("user@x{domain}")), Err(InvalidField));
+        for address in ["a@-host.test", "a@host-.test", "a@bad_label.test"] {
+            assert_eq!(mailbox(address), Err(InvalidField));
+        }
     }
 
     #[test]

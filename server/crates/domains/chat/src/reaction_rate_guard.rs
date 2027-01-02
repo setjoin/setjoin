@@ -502,6 +502,31 @@ mod tests {
     }
 
     #[test]
+    fn competing_sessions_charge_once_per_reaction_change() -> Result<(), Denial> {
+        let mut guard = ReactionRateGuard::default();
+        // Another user keeps the group present. Only the actor's row changes
+        // between the first session's write and the second session's recheck.
+        for step in 0..BURST {
+            let (action, before, after) = if step % 2 == 0 {
+                (Add, mine(&[]), mine(&["👍"]))
+            } else {
+                (Remove, mine(&["👍"]), mine(&[]))
+            };
+            let first = guard.admit(&LIVE, before, all(&["👍"]), ":thumbsup:", action, 0)?;
+            assert_eq!((first.emoji, first.decision), ("👍", Apply(action)));
+            let second = guard.admit(&LIVE, after, all(&["👍"]), "👍", action, 0)?;
+            assert_eq!(second.decision, Unchanged);
+        }
+        assert_eq!(
+            guard.admit(&LIVE, mine(&[]), all(&["👍"]), "✅", Add, 0),
+            Err(RateLimited {
+                retry_after_ms: INTERVAL_MS
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn replays_cost_nothing_but_must_pass_clock_checks() {
         let mut guard = ReactionRateGuard::default();
         let replay = |guard: &mut ReactionRateGuard, now| {

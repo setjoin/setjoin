@@ -8,6 +8,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Button, Input, Spinner, Badge } from '$lib/components/ui';
 	import { Checkbox } from '$lib/components/ui';
 	import { t, formatNumber } from '$lib/i18n';
@@ -15,6 +17,7 @@
 	import { parseError } from '$lib/errors';
 	import { adminFetch } from '$lib/admin/client';
 	import { user as authUser } from '$lib/stores/auth';
+	import { downloadBlob } from '$lib/utils/downloadBlob';
 
 	// The promote calls route through the shared admin transport seam
 	// (adminFetch: DPoP proof, timeout/abort, 401/403 handling, /api namespace,
@@ -47,26 +50,58 @@
 	// permissive `?? 0` defaults and selected the calm one-click confirm arc.
 	// A VALID structured 409 preview (conflict/lockout result) passes; malformed
 	// or error-shaped bodies return null → blocked-read error state (§e).
-	function isBlockedUser(v: unknown): v is BlockedUser {
+	function isPreviewIdentity(v: unknown): v is Pick<BlockedUser, 'id' | 'address'> {
 		if (typeof v !== 'object' || v === null) return false;
 		const u = v as Record<string, unknown>;
 		return (
-			typeof u.id === 'number' && Number.isFinite(u.id) &&
-			typeof u.address === 'string' && u.address !== ''
+			typeof u.id === 'number' && Number.isSafeInteger(u.id) && u.id > 0 &&
+			typeof u.address === 'string' && u.address.trim() !== ''
 		);
+	}
+
+	function isBlockedUser(v: unknown): v is BlockedUser {
+		return isPreviewIdentity(v) && 'is_admin' in v && typeof v.is_admin === 'boolean';
 	}
 
 	function parsePromotePreview(body: unknown): PromotePreview | null {
 		if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
 		const b = body as Record<string, unknown>;
-		const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+		const num = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 		if (!num(b.would_block_users) || !num(b.would_block_admins)) return null;
 		if (!num(b.shown) || !num(b.total)) return null;
-		if (typeof b.self_locked_out !== 'boolean') return null;
+		if (typeof b.self_locked_out !== 'boolean' || (b.self_locked_out && b.total === 0)) return null;
 		if (!Array.isArray(b.blocked_users) || !b.blocked_users.every(isBlockedUser)) return null;
-		if (!Array.isArray(b.admin_users) || !b.admin_users.every(isBlockedUser)) return null;
-		if (typeof b.window !== 'string' || b.window === '') return null;
-		return b as unknown as PromotePreview;
+		if (!Array.isArray(b.admin_users)) return null;
+		if (b.window !== '7d') return null;
+		if (b.shown > b.total || b.total !== b.would_block_users || b.would_block_admins > b.total) return null;
+		if (b.admin_users.length !== b.would_block_admins || b.blocked_users.length !== b.shown) return null;
+		// The sample can overlap the uncapped admin list. Neither list may
+		// duplicate a keyed row or contradict the admin warning.
+		const admins = new SvelteMap<number, BlockedUser>();
+		for (const user of b.admin_users) {
+			if (!isPreviewIdentity(user) || admins.has(user.id)) return null;
+			if ('is_admin' in user && user.is_admin !== true) return null;
+			admins.set(user.id, { id: user.id, address: user.address, is_admin: true });
+		}
+		const seen = new SvelteSet<number>();
+		let nonAdmins = 0;
+		for (const user of b.blocked_users) {
+			if (seen.has(user.id) || user.is_admin !== admins.has(user.id)) return null;
+			if (user.is_admin && admins.get(user.id)?.address !== user.address) return null;
+			seen.add(user.id);
+			if (!user.is_admin) nonAdmins++;
+		}
+		if (nonAdmins + admins.size > b.total) return null;
+		return {
+			would_block_users: b.would_block_users,
+			would_block_admins: b.would_block_admins,
+			self_locked_out: b.self_locked_out,
+			blocked_users: b.blocked_users,
+			admin_users: [...admins.values()],
+			shown: b.shown,
+			total: b.total,
+			window: b.window
+		};
 	}
 
 	interface Props {
@@ -98,6 +133,7 @@
 	// explicit user action, never an automatic fetch on open.
 	let loadState = $state('idle' as 'idle' | 'loading' | 'error' | 'done');
 	let preview = $state(null as PromotePreview | null);
+	const nonAdminUsers = $derived(preview?.blocked_users.filter((user) => !user.is_admin) ?? []);
 
 	// Client-state TOCTOU guard: every loadPreview/reset writes shared dialog
 	// state across awaits. previewGeneration tokens each request; a response
@@ -109,6 +145,7 @@
 	let ackChecked = $state(false);
 	let typeConfirm = $state('');
 	let promoting = $state(false);
+	let submitted = $state(false);
 	let promoteError = $state('');
 	let enforceAnnounce = $state('');
 
@@ -138,13 +175,13 @@
 	// Confirm enabled only when safety gates cleared
 	// ponytail: confirmBlocked covers the error case; no need to recheck loadState !== 'error' here.
 	const canConfirm = $derived(
-		loadState === 'done' &&
-		!promoting &&
+		open && loadState === 'done' &&
+		!promoting && !submitted &&
 		(isSafe
 			? true
 			: isCaution
 				? ackChecked
-				: (ackChecked && typeConfirm.trim() === policyName))
+				: (ackChecked && policyName !== '' && typeConfirm.trim() === policyName))
 	);
 
 	// Check if we should block the confirm (impact-fetch failure — §e)
@@ -156,10 +193,19 @@
 	// promote step at would_block==0, so opening the dialog (then Cancel) could
 	// enforce a report_only policy. The preview now loads ONLY from the explicit
 	// "Check impact" action; this effect just resets to a clean idle slate.
+	let prevKey: string | null = null;
+	function targetKey() {
+		return open ? JSON.stringify([policyId, policyName, effectiveActorAddress]) : null;
+	}
+
 	$effect(() => {
-		if (!open) return;
+		// A preview and its acknowledgements belong only to this target and actor.
+		const key = targetKey();
+		if (key === prevKey) return;
+		prevKey = key;
 		resetToIdle();
 	});
+	onDestroy(() => { previewGeneration++; });
 
 	function resetToIdle() {
 		previewGeneration++; // invalidate any in-flight preview writes
@@ -167,16 +213,20 @@
 		preview = null;
 		ackChecked = false;
 		typeConfirm = '';
+		promoting = false;
+		submitted = false;
 		promoteError = '';
 		enforceAnnounce = '';
 	}
 
 	async function loadPreview() {
+		if (!open || promoting || targetKey() !== prevKey) return;
 		resetToIdle();
 		const generation = previewGeneration;
 		loadState = 'loading';
 
 		try {
+			if (!Number.isSafeInteger(policyId) || policyId <= 0) throw new Error('invalid policy id');
 			// POST confirm:false — the server's PURE PREVIEW arm: 409 blast radius
 			// at would_block>0, 200 zeroed preview at would_block==0. It must never
 			// mutate; promotion happens only via the separate confirm:true call.
@@ -188,7 +238,7 @@
 				allowStatuses: [409],
 			});
 			if (generation !== previewGeneration) return; // superseded — never present a stale arc
-			if (res.status === 409 || res.ok) {
+			if (res.status === 409 || res.status === 200) {
 				// Distinguish a VALID structured preview (the conflict/lockout result
 				// the preview legitimately returns) from transport/validation errors:
 				// a valid 409/200 preview payload renders its content; a malformed or
@@ -201,7 +251,7 @@
 					throw new Error('promote preview returned a non-JSON body');
 				}
 				const parsed = parsePromotePreview(body);
-				if (!parsed) {
+				if (!parsed || res.status !== (parsed.would_block_users > 0 ? 409 : 200)) {
 					throw new Error(`promote preview body failed validation (status ${res.status})`);
 				}
 				if (generation !== previewGeneration) return; // re-check after the await
@@ -218,42 +268,65 @@
 		}
 	}
 
+	function downloadPreviewCsv() {
+		if (!open || targetKey() !== prevKey || !preview || submitted) return;
+		// Only the displayed rows are available. Admins may also occur in the sample.
+		const users = [...preview.admin_users, ...nonAdminUsers];
+		if (!users.length) return;
+		const rows = users.map(({ id, address, is_admin }) => {
+			// CSV quoting alone does not stop spreadsheets from evaluating formulas.
+			const text = /^\s*[=+@\-\t\r\n＝＋＠－]/u.test(address) ? "'" + address : address;
+			return `${id},"${text.replace(/"/g, '""')}",${is_admin}`;
+		});
+		const csv = ['id,address,is_admin', ...rows, ''].join('\r\n');
+		downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `policy-${policyId}-blocked-users-preview.csv`);
+	}
+
 	// Maps a confirm:true failure to the calm copy the dialog shows: the
 	// server's hint/detail/message (e.g. the BZ080 lockout guard) wins, with the
 	// status fallback behind it. Runs inside httpRequest's onError, so the seam
 	// throws exactly this display-safe message.
 	async function promoteProblemOnError(r: Response): Promise<string> {
-		let detail = '';
 		try {
 			const err = await r.json();
-			detail = err?.hint ?? err?.detail ?? err?.message ?? '';
+			for (const detail of [err?.hint, err?.detail, err?.message]) {
+				if (typeof detail === 'string' && detail.trim()) return detail;
+			}
 		} catch { /* non-JSON body — use the status fallback */ }
-		return detail || t('admin.ca.error.save', { status: String(r.status) });
+		return t('admin.ca.error.save', { status: String(r.status) });
 	}
 
 	async function confirmPromote() {
-		if (!canConfirm || confirmBlocked) return;
+		if (!canConfirm || confirmBlocked || targetKey() !== prevKey) return;
+		const generation = previewGeneration;
 		promoting = true;
+		// A lost response can still mean the promotion committed.
+		submitted = true;
 		promoteError = '';
 
 		try {
-			await adminFetch(`/admin/conditional-access/policies/${policyId}/promote`, {
+			const res = await adminFetch(`/admin/conditional-access/policies/${policyId}/promote`, {
 				method: 'POST',
 				body: JSON.stringify({ confirm: true }),
 				onError: promoteProblemOnError,
 			});
+			if (generation !== previewGeneration || targetKey() !== prevKey) return;
+			if (res.status !== 200 && res.status !== 204) {
+				promoteError = t('admin.ca.error.save', { status: String(res.status) });
+				return;
+			}
 			enforceAnnounce = t('admin.ca.promote.announce.enforced', { policy: policyName });
 			showToast(t('admin.ca.promoted_toast', { policy: policyName }));
 			onEnforced();
 		} catch (e) {
-			promoteError = parseError(e).message;
+			if (generation === previewGeneration) promoteError = parseError(e).message;
 		} finally {
-			promoting = false;
+			if (generation === previewGeneration) promoting = false;
 		}
 	}
 
 	function handleTypeKeydown(e: KeyboardEvent) {
-		if (e.key === 'Enter' && canConfirm && !confirmBlocked) {
+		if (e.key === 'Enter' && !e.isComposing && canConfirm && !confirmBlocked) {
 			e.preventDefault();
 			confirmPromote();
 		}
@@ -321,6 +394,7 @@
 				</div>
 			{:else}
 				<!-- CAUTION or DANGER ARC -->
+				{@const shown = preview.admin_users.length + nonAdminUsers.length}
 
 				{#if isDanger}
 					<!-- DANGER: admins will be blocked -->
@@ -358,7 +432,7 @@
 				</div>
 
 				<!-- Blocked user list — admins pinned to top with Badge (§c) -->
-				{#if preview.blocked_users.length > 0}
+				{#if shown > 0}
 					<ul class="promote-user-list" data-testid="promote-user-list">
 						{#each preview.admin_users as user (user.id)}
 							<li class="promote-user promote-user--admin" data-testid="promote-admin-user">
@@ -372,7 +446,7 @@
 								<Badge variant="danger" label="admin" />
 							</li>
 						{/each}
-						{#each preview.blocked_users.filter(u => !u.is_admin) as user (user.id)}
+						{#each nonAdminUsers as user (user.id)}
 							<li class="promote-user" data-testid="promote-blocked-user">
 								<span
 									class="promote-user__addr"
@@ -387,17 +461,25 @@
 				{/if}
 
 				<!-- Overflow footer (§g) -->
-				{#if preview.total > preview.shown}
+				{#if preview.total > shown}
 					<div class="promote-overflow" data-testid="promote-overflow">
 						<span class="promote-overflow__text">
 							{t('admin.ca.promote.showing_n_of_total', {
-								shown: String(preview.shown),
+								shown: String(shown),
 								total: String(preview.total),
 							})}
 						</span>
-						<Button variant="ghost" size="sm" data-testid="promote-csv">
-							{t('admin.ca.promote.download_csv')}
-						</Button>
+						{#if shown > 0}
+							<Button
+								variant="ghost"
+								size="sm"
+								onclick={downloadPreviewCsv}
+								disabled={submitted}
+								data-testid="promote-csv"
+							>
+								{t('admin.audit_review.export.download')} ({formatNumber(shown)})
+							</Button>
+						{/if}
 					</div>
 				{/if}
 
@@ -457,6 +539,9 @@
 			{#if promoteError}
 				<div id={errorId} class="promote-error" role="alert" data-testid="promote-error">
 					{promoteError}
+					<Button variant="ghost" size="sm" onclick={loadPreview} data-testid="promote-check-impact">
+						{t('admin.ca.promote.check_impact')}
+					</Button>
 				</div>
 			{/if}
 		{/if}

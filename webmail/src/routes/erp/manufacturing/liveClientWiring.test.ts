@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { SvelteSet } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BomEdgeAddRequest, createV033OpsCnClient } from '$lib/api/erp/v033OpsCn';
+import { V033ProblemError, type BomEdgeAddRequest, type createV033OpsCnClient } from '$lib/api/erp/v033OpsCn';
+import { ProblemError } from '$lib/http';
 import { setLocale } from '$lib/i18n';
 import Page from './+page.svelte';
 
@@ -132,9 +133,11 @@ describe('manufacturing live client', () => {
 	it('submits one exact command only on request and waits for confirmation', async () => {
 		const pending = Promise.withResolvers<null>();
 		bomEdgeAdd.mockReturnValue(pending.promise);
-		render(Page, { props: { data } });
+		const { rerender } = render(Page, { props: { data } });
 		expect(bomEdgeAdd).not.toHaveBeenCalled();
 		await submit();
+		await rerender({ data: { ...data, liveClient: { bomEdgeAdd } } });
+		expect(screen.getByLabelText('Parent product ID')).toHaveValue(request.parentProductId);
 		expect(save()).toBeDisabled();
 		expect(screen.getByText('Saving component…')).toBeVisible();
 		await fireEvent.click(save());
@@ -146,8 +149,27 @@ describe('manufacturing live client', () => {
 		expect(options?.stillCurrent?.()).toBe(true);
 		await act(() => pending.resolve(null));
 		expect(await screen.findByText(/Component saved/)).toBeVisible();
+		await rerender({ data });
 		expect(save()).toBeDisabled();
 	});
+
+	it.each([new V033ProblemError(new ProblemError({ status: 403, code: 'denied', detail: 'denied' })), { status: 401 }])(
+		'withdraws the denied write but keeps independent previews (%s)', async error => {
+			bomEdgeAdd.mockRejectedValueOnce(error);
+			const { rerender } = render(Page, { props: { data: { ...data, snapshot } } });
+			await submit();
+			expect(await screen.findByText(/Check the active company and your access/)).toBeVisible();
+			expect(screen.getByText('WO-17')).toBeVisible();
+			expect(screen.getByText('MO-17')).toBeVisible();
+			expect(bomEdgeAdd.mock.calls[0][1]?.stillCurrent?.()).toBe(false);
+			await rerender({ data: { ...data, access: { ...access }, liveClient: { bomEdgeAdd } } });
+			expect(screen.queryByRole('button', { name: 'Save component' })).toBeNull();
+			await rerender({ data: { ...data, access: { ...access, capabilityKey: 'next' } } });
+			expect(save()).toBeEnabled();
+			expect(screen.getByLabelText('Parent product ID')).toHaveValue('');
+			expect(bomEdgeAdd).toHaveBeenCalledOnce();
+		}
+	);
 
 	it('reports an unconfirmed write safely and clears the error on a company change', async () => {
 		bomEdgeAdd.mockRejectedValue(new Error('private detail'));

@@ -127,7 +127,7 @@ impl AuthServer {
     pub(super) async fn saml_links(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         match setjoin_identity::identity_links::list(
             self.recovery_worker.as_ref().unwrap_or(&self.auth_db),
@@ -142,7 +142,7 @@ impl AuthServer {
     async fn saml_link(&self, req: Request<Body>, idp: &str) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
@@ -212,7 +212,7 @@ impl AuthServer {
     pub(super) async fn identity_unlink(&self, mut req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
@@ -384,9 +384,14 @@ impl AuthServer {
         }
         let raw = match Limited::new(incoming, ACS_BODY).collect().await {
             Ok(v) => v.to_bytes(),
-            Err(_) => {
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
                 return self
                     .acs_refuse(&reg, 413, "oversize", "form too large", &path, &ip, None)
+                    .await
+            }
+            Err(_) => {
+                return self
+                    .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
                     .await
             }
         };
@@ -402,29 +407,31 @@ impl AuthServer {
                 .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
                 .await;
         }
+        let mut repeated_response = false;
+        let mut repeated_relay = false;
         for (key, value) in fields {
-            let slot = match &*key {
-                "SAMLResponse" => &mut response,
-                "RelayState" => &mut relay,
-                _ => continue,
-            };
-            if slot.replace(value).is_some() {
-                return self
-                    .acs_refuse(
-                        &reg,
-                        400,
-                        "malformed",
-                        "repeated form field",
-                        &path,
-                        &ip,
-                        None,
-                    )
-                    .await;
+            match &*key {
+                "SAMLResponse" => repeated_response |= response.replace(value).is_some(),
+                "RelayState" => repeated_relay |= relay.replace(value).is_some(),
+                _ => {}
             }
         }
         let relay = relay.unwrap_or_default();
-        let clear = setjoin_identity::saml::valid_relay(&relay)
+        let clear = (!repeated_relay && setjoin_identity::saml::valid_relay(&relay))
             .then(|| self.acs_cookie_clear(secure, &reg, &relay));
+        if repeated_response || repeated_relay {
+            return self
+                .acs_refuse(
+                    &reg,
+                    400,
+                    "malformed",
+                    "repeated form field",
+                    &path,
+                    &ip,
+                    clear,
+                )
+                .await;
+        }
         let Some(response) = response.filter(|s| !s.is_empty()) else {
             return self
                 .acs_refuse(&reg, 400, "malformed", "no SAMLResponse", &path, &ip, clear)
@@ -712,20 +719,15 @@ impl AuthServer {
             }
         };
         let actor = resolution.user().user();
-        let reply = boxed(|| {
-            self.rp_complete(
-                req,
-                Some(raw_body),
-                assertion,
-                &**reg,
-                &resolution,
-                worker,
-                ca_enabled,
-                dt_enabled,
-                "saml",
-            )
-        })
-        .await;
+        let login = rp::RpLogin {
+            assertion,
+            provider: &**reg,
+            worker,
+            ca_enabled,
+            dt_enabled,
+            auth_method: "saml",
+        };
+        let reply = boxed(|| self.rp_complete(req, Some(raw_body), &resolution, login)).await;
         if reply.status() != 200 {
             return (reply, None);
         }

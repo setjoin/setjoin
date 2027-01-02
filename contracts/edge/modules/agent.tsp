@@ -466,7 +466,7 @@ model AgentOAuthTokenRequest {
   scope?: string;
 }
 
-@doc("OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).")
+@doc("OAuth 2.1 issues a 15-minute ES256 or ES384 access JWT and a rotating refresh token.")
 model AgentOAuthTokenResponse {
   access_token: string;
   token_type: string;

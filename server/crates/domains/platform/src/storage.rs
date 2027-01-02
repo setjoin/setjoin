@@ -199,6 +199,19 @@ pub(crate) struct Reactivation {
     verify_work_item_id: Option<i64>,
 }
 
+fn decode_reactivation(raw: &str) -> Result<Reactivation, StatementFailure> {
+    use setjoin_contracts::json::{parse_json, Object};
+    let Object(result) =
+        parse_json::<Object<Reactivation>>(raw.as_bytes()).map_err(|_| invalid())?;
+    match (result.was_purging, result.verify_work_item_id) {
+        (true, Some(id)) if id > 0 && result.reactivated && result.purging_at.is_some() => {
+            Ok(result)
+        }
+        (false, None) if result.purging_at.is_none() => Ok(result),
+        _ => Err(invalid()),
+    }
+}
+
 pub(crate) async fn reactivate_blob_v2(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -224,16 +237,7 @@ pub(crate) async fn reactivate_blob_v2(
                     return Err(invalid());
                 };
                 let raw: &str = row.try_get(0).map_err(|_| invalid())?;
-                let result: Reactivation = serde_json::from_str(raw).map_err(|_| invalid())?;
-                match (result.was_purging, result.verify_work_item_id) {
-                    (true, Some(id))
-                        if id > 0 && result.reactivated && result.purging_at.is_some() =>
-                    {
-                        Ok(result)
-                    }
-                    (false, None) if result.purging_at.is_none() => Ok(result),
-                    _ => Err(invalid()),
-                }
+                decode_reactivation(raw)
             },
         )
         .await
@@ -376,4 +380,16 @@ pub async fn migration_row_status(
     rows.first()
         .map(|row| row.try_get(0).map_err(|_| invalid()))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reactivation_requires_named_fields_before_staging_cleanup() {
+        assert!(decode_reactivation(r#"{"reactivated":true,"was_purging":false}"#).is_ok());
+        assert!(decode_reactivation("[true,false,null,null]").is_err());
+        assert!(decode_reactivation(r#"{"reactivated":true,"was_purging":true}"#).is_err());
+    }
 }

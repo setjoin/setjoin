@@ -33,7 +33,10 @@ export const APP_IDS = [
 
 /** Only apps explicitly enabled by the session are visible. */
 export function explicitlyEnabledApps(payload: EffectiveCapabilitiesPayload): AppId[] {
-  return APP_IDS.filter((app) => payload.apps[app] === true);
+  if (!payload || !Object.hasOwn(payload, "apps")) return [];
+  const { apps } = payload;
+  if (!apps || typeof apps !== "object" || Array.isArray(apps)) return [];
+  return APP_IDS.filter((app) => Object.hasOwn(apps, app) && apps[app] === true);
 }
 
 // A missing app entry grants no entitlement.
@@ -221,6 +224,7 @@ export function isJmapMethodCall(value: unknown): value is JmapMethodCall {
     (JMAP_METHOD_NAME_LIST as readonly string[]).includes(value[0]) &&
     typeof value[1] === "object" &&
     value[1] !== null &&
+    !Array.isArray(value[1]) &&
     typeof value[2] === "string" &&
     value[2].length > 0
   );
@@ -272,7 +276,10 @@ export interface JmapMethodResponse {
 }
 
 export interface JmapResponse {
-  methodResponses: [JmapMethodName, JmapMethodResponse, string][];
+  methodResponses: (
+    | [JmapMethodName, JmapMethodResponse, string]
+    | ["error", JmapMethodResponse & { type: string }, string]
+  )[];
   sessionState?: string;
 }
 
@@ -311,6 +318,8 @@ export interface Email {
   cc?: EmailAddress[];
   bcc?: EmailAddress[];
   replyTo?: EmailAddress[];
+  /** Opt-in local Email ID for a verified reply in the owner's saved draft. */
+  replyParentId?: string;
   subject?: string;
   receivedAt?: string;
   hasAttachment?: boolean;
@@ -653,6 +662,7 @@ export interface ContactCard {
   notes?: string;
   avatar?: string | ContactAvatar;
   email?: string; // fallback for GAL entries
+  phone?: string | null; // GAL supplies one work number
   // ARCH-004: a GAL/directory person's full address set (primary ∪ aliases ∪ UPN).
   // Present only on GAL result cards, not on personal contacts.
   addresses?: DirectoryAddress[];

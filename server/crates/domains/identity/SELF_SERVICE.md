@@ -71,9 +71,13 @@ mismatched keys are invalid. A database failure returns 500.
 
 Bound personal uploads to 5 MiB. Parse the first certificate and
 private key, verify the pair and encrypt the key with `pgp_sym_encrypt`.
-An expired personal certificate can be retained. Default the first
-certificate and preserve the original timestamp and default status on
-replacement. `rust_identity_smime_cert_delete` atomically promotes a
+An expired personal certificate can be retained. Upload, default switch
+and deletion lock the authenticated owner's enabled user row before
+reading certificates. The next statement uses a fresh `READ COMMITTED`
+snapshot, so the first committed upload stays default when two labels
+arrive concurrently. A missing owner or incompatible isolation level
+aborts the command. Preserve the original timestamp and default status
+on replacement. `rust_identity_smime_cert_delete` atomically promotes a
 survivor when necessary. `rust_identity_smime_cert_default` changes only
 the user's rows. Roll back every flag on a lookup or update error.
 
@@ -154,4 +158,6 @@ Use `REQUIRE_DB=1` with owner, app and worker credentials. Check real
 HTTP responses, both users' state, absence of operation receipts and notifications
 after each request. The suite also verifies interrupted commits, MIME and
 receipt clocks, sealed test values, signed storage requests, job settlement,
-failed SQL lookups and rollback.
+failed SQL lookups and rollback. The concurrent upload case waits for two
+HTTP requests to queue on the same owner and verifies both stored labels,
+their default flags and the untouched foreign certificate.

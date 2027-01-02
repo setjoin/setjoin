@@ -69,6 +69,14 @@ fn err<T>(msg: impl Into<String>) -> Result<T, EnvelopeError> {
     Err(EnvelopeError(msg.into()))
 }
 
+// SP 800-38D §5.2.1.1 limits plaintext to 2^39 - 256 bits, excluding the tag.
+pub(crate) fn check_gcm_size(plaintext_bytes: u64) -> Result<(), EnvelopeError> {
+    if plaintext_bytes > (1u64 << 36) - 32 {
+        return err("envelope: GCM payload too large");
+    }
+    Ok(())
+}
+
 struct Len(usize);
 impl hkdf::KeyType for Len {
     fn len(&self) -> usize {
@@ -76,16 +84,20 @@ impl hkdf::KeyType for Len {
     }
 }
 
-fn derive(master: &[u8], len: usize) -> Option<Zeroizing<Vec<u8>>> {
+fn derive(master: &[u8], len: usize) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
+    if master.is_empty() {
+        return err("cryptokey: missing master key");
+    }
     if len > HKDF_MAX {
-        return None;
+        return err("cryptokey: key derivation failed: hkdf: entropy limit reached");
     }
     // The domain string is the HKDF *salt*; the info input is empty.
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, HKDF_SALT).extract(master);
-    let okm = prk.expand(&[], Len(len)).ok()?;
+    let failed = |_| EnvelopeError("cryptokey: key derivation failed".into());
+    let okm = prk.expand(&[], Len(len)).map_err(failed)?;
     let mut out = Zeroizing::new(vec![0u8; len]);
-    okm.fill(&mut out).ok()?;
-    Some(out)
+    okm.fill(&mut out).map_err(failed)?;
+    Ok(out)
 }
 
 /// Seal with a fresh random 12-byte nonce.
@@ -109,14 +121,15 @@ pub(crate) fn seal_with_nonce(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, EnvelopeError> {
+    check_gcm_size(plaintext.len() as u64)?;
     let key_len = profile.key_len();
-    let key = derive(master, key_len)
-        .ok_or_else(|| EnvelopeError("cryptokey: key derivation failed".into()))?;
+    let key = derive(master, key_len)?;
     let algo = profile.algorithm();
     let sealed = if algo == 1 {
         let cipher = sm4::Sm4::new(&key)
             .ok_or_else(|| EnvelopeError("envelope: cipher init failed".into()))?;
         sm4::seal(&cipher, nonce, plaintext, aad)
+            .ok_or_else(|| EnvelopeError("envelope: encryption failed".into()))?
     } else {
         let mut buf = plaintext.to_vec();
         let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &key)
@@ -152,9 +165,7 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
     }
     let key_len = u32::from_be_bytes([envelope[5], envelope[6], envelope[7], envelope[8]]) as usize;
     // Reject oversized inputs before allocation.
-    let key = derive(master, key_len).ok_or_else(|| {
-        EnvelopeError("cryptokey: key derivation failed: hkdf: entropy limit reached".into())
-    })?;
+    let key = derive(master, key_len)?;
     if &envelope[0..4] != MAGIC {
         return err("envelope: bad magic");
     }
@@ -163,15 +174,16 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
     }
     let nonce_len = u16::from_be_bytes([envelope[11], envelope[12]]) as usize;
     let algo = envelope[4];
-    enum Cipher {
-        Aes(aead::LessSafeKey),
-        Sm4(sm4::Sm4),
+    enum Cipher<'a> {
+        Aes(&'a aead::LessSafeKey),
+        Sm4(&'a sm4::Sm4),
     }
+    let aes_key;
+    let sm4_key;
     let cipher = match algo {
         0 => {
             let algorithm = match key.len() {
                 32 => &aead::AES_256_GCM,
-                16 => &aead::AES_128_GCM,
                 // The column profile does not support AES-192.
                 24 => {
                     return err("envelope: cipher init failed: crypto/aes: unsupported key size 24")
@@ -184,10 +196,14 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
             };
             let unbound = aead::UnboundKey::new(algorithm, &key)
                 .map_err(|_| EnvelopeError("envelope: cipher init failed".into()))?;
-            Cipher::Aes(aead::LessSafeKey::new(unbound))
+            aes_key = aead::LessSafeKey::new(unbound);
+            Cipher::Aes(&aes_key)
         }
         1 => match sm4::Sm4::new(&key) {
-            Some(c) => Cipher::Sm4(c),
+            Some(c) => {
+                sm4_key = c;
+                Cipher::Sm4(&sm4_key)
+            }
             None => {
                 return err(format!(
                     "envelope: cipher init failed: sm4: invalid key size {}",
@@ -206,6 +222,7 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&envelope[HEADER_LEN..HEADER_LEN + 12]);
     let sealed = &envelope[HEADER_LEN + 12..];
+    check_gcm_size((sealed.len() - sm4::TAG_LEN) as u64)?;
     let auth_failed = || {
         EnvelopeError("envelope: decryption failed: cipher: message authentication failed".into())
     };
@@ -221,6 +238,6 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
                 .map_err(|_| auth_failed())?;
             Ok(plain.to_vec())
         }
-        Cipher::Sm4(c) => sm4::open(&c, &nonce, sealed, aad).ok_or_else(auth_failed),
+        Cipher::Sm4(c) => sm4::open(c, &nonce, sealed, aad).ok_or_else(auth_failed),
     }
 }

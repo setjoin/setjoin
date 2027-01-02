@@ -2,7 +2,7 @@
 -- In one txn, for the OWNER's just-sent message it: cancels any pending deferred
 -- `send` scheduled_action, removes the Sent location tag, restores the Drafts tag,
 -- and deletes the outbound rows from BOTH the durable outbound_queue (deferred,
--- future next_attempt_at) AND the hot UNLOGGED outbound_queue_hot (pending).
+-- future next_attempt_at) AND the durable outbound_queue_hot (pending).
 --
 -- Error contract: BZ021 message-not-found / not-owned; BZ022 message-not-sent.
 --
@@ -10,7 +10,7 @@
 -- statement in undo_send is owner-scoped by p_mailbox_id (the mailbox id); a
 -- foreign mailbox finds no message and raises BZ021 — kept observable by divergent ids.
 BEGIN;
-SELECT plan(14);
+SELECT plan(24);
 
 CREATE TEMP TABLE _us AS
   SELECT mk_account('usA') AS mbA, mk_account('usB') AS mbB;
@@ -64,13 +64,15 @@ SELECT is(
 
 -- Test 5: the durable outbound_queue row is gone.
 SELECT is(
-  (SELECT count(*)::INT FROM outbound_queue WHERE message_id = '<us1@mk.test>'),
+  (SELECT count(*)::INT FROM outbound_queue WHERE message_id = '<us1@mk.test>'
+     AND mailbox_id = (SELECT mbA FROM _us)),
   0,
   'undo_send deletes the deferred outbound_queue row');
 
 -- Test 6: the hot outbound_queue_hot row is gone.
 SELECT is(
-  (SELECT count(*)::INT FROM outbound_queue_hot WHERE message_id = '<us1@mk.test>'),
+  (SELECT count(*)::INT FROM outbound_queue_hot WHERE message_id = '<us1@mk.test>'
+     AND mailbox_id = (SELECT mbA FROM _us)),
   0,
   'undo_send deletes the pending outbound_queue_hot row');
 
@@ -170,6 +172,71 @@ SELECT is(
      WHERE mt.message_id = 8606 AND t.name = 'Sent'),
   1,
   'expired undo rejection leaves Sent tag intact (#259)');
+
+-- The same RFC Message-ID can identify separate submissions. Only the
+-- deferred copy is undoable, before or after the immediate copy drains.
+SELECT m.id AS box, m.user_id AS actor, m.email AS sender
+  FROM mailboxes m WHERE m.id=(SELECT mbA FROM _us) \gset
+SELECT send(:actor,:box,'undo-now','<repeat@mk.test>',:'sender',
+    '[{"email":"now@remote.test"}]','[]','[]','now',NULL,NULL,'body',NULL,4,false,NULL) AS immediate \gset
+SELECT send(:actor,:box,'undo-later','<repeat@mk.test>',:'sender',
+    '[{"email":"later@remote.test"}]','[]','[]','later',NULL,NULL,'body',NULL,4,false,
+    now()+interval '1 hour') AS scheduled \gset
+SELECT throws_ok(format('SELECT undo_send(%s,%s)',:box,:immediate),'BZ022',NULL,
+  'an immediate handoff cannot use a different copy''s undo window');
+SELECT is((undo_send(:box,:scheduled)->>'queueItemsCleared')::integer,1,
+  'undo clears only the exact deferred queue entry');
+SELECT drain_outbound_hot();
+SELECT is((SELECT array_agg(message_pk ORDER BY id) FROM outbound_queue
+           WHERE mailbox_id=:box AND message_id='<repeat@mk.test>'),ARRAY[:immediate]::bigint[],
+  'the accepted copy survives undo and drain once');
+
+-- Match JMAP's credential boundaries. The mailbox capability creates
+-- drafts and undoes a send. Submission runs under the worker credential
+-- with the same verified actor and mailbox, including retention writes.
+SELECT domain_id AS tenant FROM public.account_scope(:box) \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'box';
+SET LOCAL app.current_tenant_id = :'tenant';
+SELECT ok(NOT has_table_privilege(current_user,'public.message_retention_tags','INSERT')
+          AND NOT has_function_privilege(current_user,
+            'public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)','EXECUTE'),
+          'the application cannot write retention tags or invoke worker submission');
+SELECT public.jmap_email_set_create(:box,jsonb_object_agg(label,jsonb_build_object(
+    'mailboxIds',jsonb_build_object(public.get_tag_id('Drafts',:box)::text,true),
+    'from',jsonb_build_array(jsonb_build_object('email',:'sender')),
+    'to',jsonb_build_array(jsonb_build_object('email',recipient)),
+    'subject',label,'bodyValues','{"text":{"partId":"text","value":"body"}}'::jsonb
+  ))) AS drafts
+  FROM (VALUES ('normal','now@remote.test'),('undoable','later@remote.test')) d(label,recipient) \gset
+SELECT is(:'drafts'::jsonb->'notCreated','{}'::jsonb,'the scoped application creates both drafts');
+SET LOCAL ROLE setjoin_worker;
+SELECT public.jmap_email_submission_set(:box,:actor,jsonb_build_object(
+    'normal',jsonb_build_object('emailId',:'drafts'::jsonb#>>'{created,normal,id}'),
+    'undoable',jsonb_build_object('emailId',:'drafts'::jsonb#>>'{created,undoable,id}',
+                                 'onSendUndoWindowSeconds',60)
+  )) AS submissions \gset
+SELECT is(:'submissions'::jsonb->'notCreated','{}'::jsonb,'the worker accepts both owner submissions');
+SELECT (:'submissions'::jsonb#>>'{created,normal,id}')::bigint AS normal,
+       (:'submissions'::jsonb#>>'{created,undoable,id}')::bigint AS undoable \gset
+SELECT ok(EXISTS(SELECT FROM public.outbound_queue_hot WHERE mailbox_id=:box AND message_pk=:normal
+                   AND rcpt_addrs=ARRAY['now@remote.test'] AND status='pending' AND attempt_count=0)
+          AND EXISTS(SELECT FROM public.outbound_queue WHERE mailbox_id=:box AND message_pk=:undoable
+                   AND rcpt_addrs=ARRAY['later@remote.test'] AND status='deferred' AND attempt_count=0
+                   AND next_attempt_at=now()+interval '60 seconds'),
+          'immediate and undoable submissions enter the correct queues before undo');
+SET LOCAL ROLE setjoin_app;
+SELECT is((public.undo_send(:box,:undoable)->>'queueItemsCleared')::integer,1,
+          'application can still undo its future deferred submission');
+SET LOCAL ROLE setjoin_worker;
+SELECT public.drain_outbound_hot();
+SELECT ok(EXISTS(SELECT FROM outbound_queue WHERE mailbox_id=:box AND message_pk=:normal
+                 AND status='pending' AND attempt_count=0),
+          'an ordinary application submission drains to pending');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE mailbox_id=:box AND message_pk=:undoable),
+          0::bigint,'the undoable submission has no residual delivery');
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;

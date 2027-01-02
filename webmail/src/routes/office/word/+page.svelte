@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteDate } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import DocEditEntryA11y from '$lib/components/office/edit-entry-a11y/DocEditEntryA11y.svelte';
 	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
@@ -21,6 +22,7 @@
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
+	import { isDriveRevocation, validPart, validPartHeader } from '../compatibility';
 	import {
 		inspectedParts, supportsWordPackage, versionProtection, word, wordLabels, type WordParts
 	} from './wordCompatibility';
@@ -58,7 +60,8 @@
 		const u16 = (at: number) => view.getUint16(at, true);
 		const u32 = (at: number) => view.getUint32(at, true);
 		const end = bytes.length - 22;
-		if (bytes.length > maxPackage || end < 0 || u32(end) !== 0x06054b50 || u16(end + 10) > 512) unavailable();
+		if (bytes.length > maxPackage || end < 0 || u32(end) !== 0x06054b50 || u16(end + 10) > 512
+			|| u32(end + 4) !== 0 || u16(end + 8) !== u16(end + 10) || u16(end + 20) !== 0) unavailable();
 		const decoder = new TextDecoder('utf-8', { fatal: true });
 		const parts: WordParts = {};
 		const names: string[] = [];
@@ -82,9 +85,8 @@
 			expanded += length;
 			const start = local + 30 + u16(local + 26) + u16(local + 28);
 			const stop = start + u32(entry + 20);
-			if (expanded > maxPackage || u32(local) !== 0x04034b50 || (u16(entry + 8) & 1)
-				|| stop > directory || length > 8 * 1024 * 1024 || (method !== 0 && method !== 8)
-				|| u16(local + 8) !== method || u16(local + 6) !== u16(entry + 8)
+			if (expanded > maxPackage || !validPartHeader(view, entry, local, stop, directory)
+				|| length > 8 * 1024 * 1024 || (method !== 0 && method !== 8)
 				|| decoder.decode(bytes.subarray(local + 30, local + 30 + u16(local + 26))) !== name) unavailable();
 			let data = bytes.subarray(start, stop);
 			if (method === 8) {
@@ -103,7 +105,7 @@
 				}
 				if (written !== length) unavailable();
 			}
-			if (data.length !== length) unavailable();
+			if (data.length !== length || !validPart(data, u32(entry + 16))) unavailable();
 			const xml = decoder.decode(data);
 			if (/<!DOCTYPE/i.test(xml)) unavailable();
 			const part = new DOMParser().parseFromString(xml, 'application/xml');
@@ -115,12 +117,40 @@
 	}
 
 	function preview(parts: WordParts) {
+		// Compatibility has already checked the original markup. The preview cannot select an alternate branch.
+		const mc = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+		for (const part of Object.values(parts)) {
+			if (!part) continue;
+			for (const alternate of Array.from(part.getElementsByTagNameNS(mc, 'AlternateContent'))) alternate.remove();
+			for (const vanish of Array.from(part.getElementsByTagNameNS(word, 'vanish'))) {
+				if (['0', 'false', 'off'].includes(vanish.getAttributeNS(word, 'val') ?? '')) continue;
+				const props = vanish.parentElement;
+				const run = props?.parentElement;
+				if (props?.namespaceURI === word && props.localName === 'rPr' &&
+					run?.namespaceURI === word && run.localName === 'r') run.remove();
+			}
+		}
 		const root = parts['word/document.xml']?.documentElement;
 		const body = root?.getElementsByTagNameNS(word, 'body')[0];
 		if (!body || body.parentElement !== root || root?.namespaceURI !== word || root.localName !== 'document') unavailable();
 		const elements = (root: Element | XMLDocument, tag: string) =>
 			Array.from(root.getElementsByTagNameNS(word, tag));
-		const textOf = (root: Element) => elements(root, 't').map(node => node.textContent).join('');
+		function runText(run: Element, tag = 't') {
+			return Array.from(run.children, item => {
+				if (item.namespaceURI !== word) return '';
+				if (item.localName === 'tab') return '\t';
+				if (item.localName === 'br' || item.localName === 'cr') return '\n';
+				return item.localName === tag ? item.textContent : '';
+			}).join('');
+		}
+		function textOf(root: Element, tag = 't') {
+			let text = '';
+			for (const node of elements(root, '*')) {
+				if (node.localName === 'p' && text) text += '\n';
+				if (node.localName === 'r') text += runText(node, tag);
+			}
+			return text;
+		}
 		const headings = [];
 		const blocks: DocxBlock[] = [];
 		let pageNumber = 1;
@@ -128,12 +158,7 @@
 			const style = elements(paragraph, 'pStyle')[0]?.getAttributeNS(word, 'val');
 			const level = Number(/^Heading([1-9])$/i.exec(style ?? '')?.[1]);
 			const runs = elements(paragraph, 'r').map(run => ({
-				text: Array.from(run.children, item => {
-					if (item.namespaceURI !== word) return '';
-					if (item.localName === 'tab') return '\t';
-					if (item.localName === 'br' || item.localName === 'cr') return '\n';
-					return item.localName === 't' ? item.textContent : '';
-				}).join(''),
+				text: runText(run),
 				bold: !!elements(run, 'b').length, italic: !!elements(run, 'i').length,
 				underline: !!elements(run, 'u').length
 			}));
@@ -150,16 +175,16 @@
 			const author = node.getAttributeNS(word, 'author');
 			const date = node.getAttributeNS(word, 'date');
 			if (!author || !date || !Number.isFinite(Date.parse(date))) continue;
-			const attribution = { id: items.length, author, timestampUtc: new Date(date).toISOString() };
+			const attribution = { id: items.length, author, timestampUtc: new SvelteDate(date).toISOString() };
 			if (node.localName === 'comment') {
 				items.push({ ...attribution, kind: 'comment', body: textOf(node), replies: [], resolved: false });
 			} else if (node.localName === 'del') {
-				items.push({ ...attribution, kind: 'deletion', text: elements(node, 'delText').map(n => n.textContent).join('') });
+				items.push({ ...attribution, kind: 'deletion', text: textOf(node, 'delText') });
 			} else items.push({ ...attribution, kind: 'insertion', text: textOf(node) });
 		}
 		const notes = (['footnote', 'endnote'] as const).flatMap(kind => {
 			const part = parts[`word/${kind}s.xml`];
-			return part ? elements(part, kind).filter(n => !n.hasAttributeNS(word, 'type'))
+			return part ? elements(part, kind).filter(n => (n.getAttributeNS(word, 'type') ?? 'normal') === 'normal')
 				.map((node, id) => ({ kind, id, number: id + 1, text: textOf(node) })) : [];
 		});
 		const pageCount = Number(parts['docProps/app.xml']?.getElementsByTagNameNS('*', 'Pages')[0]?.textContent);
@@ -173,6 +198,7 @@
 		canModify: boolean;
 		supported: boolean;
 		protection: ReturnType<typeof versionProtection>;
+		lifetime: AbortController;
 		signal: AbortSignal;
 		report: ReturnType<typeof preview>;
 	}
@@ -187,15 +213,23 @@
 	let retry = $state(0);
 	let dialog = $state<'references' | 'print' | 'merge'>();
 	let replacement = $state<File>();
+	let saving = $state(false);
 	let savedVersion = $state<number>();
 	let editor = $state<HTMLDivElement>();
 
+	function enableViewFocus(node: HTMLDivElement) {
+		// View falls back to this container when the preview has no current paragraph.
+		node.tabIndex = -1;
+		return () => node.removeAttribute('tabindex');
+	}
+
 	function refuse(error: unknown) {
+		workspace?.lifetime.abort();
 		workspace = undefined;
 		replacement = undefined;
 		savedVersion = undefined;
-		failure = error instanceof OfficeApiError && (error.code === 'revoked' || error.code === 'conflict')
-			? error.code : 'load';
+		failure = isDriveRevocation(error) ? 'revoked'
+			: error instanceof OfficeApiError && error.code === 'conflict' ? 'conflict' : 'load';
 	}
 
 	async function driveHead(nodeId: number, signal: AbortSignal) {
@@ -212,7 +246,8 @@
 			canModify: meta.capabilities.includes('modify_content') };
 	}
 
-	async function load(nodeId: number, signal: AbortSignal) {
+	async function load(nodeId: number, lifetime: AbortController) {
+		const { signal } = lifetime;
 		try {
 			const { name, spaceId, versionId, canModify } = await driveHead(nodeId, signal);
 			signal.throwIfAborted();
@@ -223,7 +258,7 @@
 			signal.throwIfAborted();
 			workspace = {
 				name, spaceId, version: { ...target, versionToken: opened.versionToken },
-				canModify, supported, protection: versionProtection(versions, versionId), signal, report: preview(parts)
+				canModify, supported, protection: versionProtection(versions, versionId), lifetime, signal, report: preview(parts)
 			};
 		} catch (error) {
 			if (!signal.aborted) refuse(error);
@@ -247,6 +282,7 @@
 		failure = undefined;
 		dialog = undefined;
 		replacement = undefined;
+		saving = false;
 		if (!fileId || !allowed) return;
 		const lifetime = new AbortController();
 		const login = mailLoginSignal();
@@ -256,11 +292,21 @@
 		}
 		if (login.aborted) return revoke();
 		login.addEventListener('abort', revoke, { once: true });
-		void load(fileId, lifetime.signal);
+		void load(fileId, lifetime);
 		return () => {
 			login.removeEventListener('abort', revoke);
 			lifetime.abort();
 		};
+	});
+
+	$effect(() => {
+		if (!replacement) return;
+		function warn(event: BeforeUnloadEvent) {
+			event.preventDefault();
+			event.returnValue = true;
+		}
+		window.addEventListener('beforeunload', warn);
+		return () => window.removeEventListener('beforeunload', warn);
 	});
 
 	function closeDialog() {
@@ -268,9 +314,10 @@
 	}
 
 	async function save(current: Workspace, file: File) {
+		if (saving || workspace !== current || !canUpload(current) || !/\.docx$/i.test(file.name)
+			|| !file.size || file.size > maxPackage) unavailable();
+		saving = true;
 		try {
-			if (workspace !== current || !canUpload(current) || !/\.docx$/i.test(file.name)
-				|| !file.size || file.size > maxPackage) unavailable();
 			const contentBase64 = await new Promise<string>((resolve, reject) => {
 				const reader = new FileReader();
 				reader.onload = () => resolve(String(reader.result).split(',')[1]);
@@ -303,6 +350,8 @@
 			if (!current.signal.aborted && workspace === current && error instanceof OfficeApiError
 				&& (error.code === 'revoked' || error.code === 'conflict')) refuse(error);
 			throw error;
+		} finally {
+			if (!current.signal.aborted) saving = false;
 		}
 	}
 
@@ -449,7 +498,8 @@
 			{#if upload}
 				<label>
 					{t('drive.office.upload')}
-					<input type="file" accept=".docx" onchange={event => {
+					<input type="file" accept=".docx" disabled={saving} onchange={event => {
+						if (saving) return;
 						savedVersion = undefined;
 						replacement = event.currentTarget.files?.[0];
 					}} />
@@ -462,7 +512,7 @@
 		<div class="panes">
 			<DocxOutlineTocPanel headings={report.headings} readOnly
 				onJump={index => editor?.querySelectorAll<HTMLButtonElement>('[data-block]')[index]?.click()} />
-			<div bind:this={editor} tabindex={editEntryA11yEnabled ? -1 : undefined}>
+			<div bind:this={editor} {@attach editEntryA11yEnabled ? enableViewFocus : undefined}>
 				{#if report.sections[0].blocks.length}
 					<DocxEditorWorkspace
 						document={{ nodeId: fileId, versionId: current.version.versionId, name: current.name, sections: report.sections }}

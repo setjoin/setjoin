@@ -119,7 +119,11 @@ impl Predicate<'_> {
                 return false;
             }
         }
-        prefix || actual.next().is_none()
+        if prefix {
+            !actual.any(char::is_control)
+        } else {
+            actual.next().is_none()
+        }
     }
 }
 
@@ -327,6 +331,19 @@ mod tests {
         ] {
             let predicates = [Exact(Company, "Example"), miss];
             assert_eq!(expand(VIEWER, &group(&predicates), &rows, 1), Ok(vec![]));
+        }
+    }
+
+    #[test]
+    fn prefix_rejects_controls_after_the_matching_text() {
+        let dl = group(&[Prefix(Title, "lead")]);
+        let mut invalid = person("invalid");
+        for title in ["Lead\0", "Lead Engineer\n", "Lead\u{85}Engineer"] {
+            invalid.title = title;
+            assert_eq!(
+                expand(VIEWER, &dl, &[invalid, person("valid")], 1),
+                Ok(vec!["valid"])
+            );
         }
     }
 

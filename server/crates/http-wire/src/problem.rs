@@ -111,12 +111,16 @@ pub fn jmap(status: u16, kind: &str, detail: &str) -> String {
     encode(&problem.0)
 }
 
-/// Replace a response's body (keeps the status and headers it carries).
+/// Replace the body, preserving status and non-framing headers.
 pub fn set_body<E>(
     response: &mut hyper::Response<http_body_util::combinators::BoxBody<bytes::Bytes, E>>,
     text: String,
 ) {
     use http_body_util::BodyExt;
+    for name in ["content-length", "transfer-encoding", "trailer"] {
+        response.headers_mut().remove(name);
+    }
+    let text = crate::response::body_for_status(response.status(), text);
     *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(text))
         .map_err(|never| match never {})
         .boxed();

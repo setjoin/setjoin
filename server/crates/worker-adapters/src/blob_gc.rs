@@ -40,6 +40,19 @@ use crate::supervisor::schedule::ScheduledLease;
 
 struct GatewayBlobGcStore(WorkerPool, Option<ScheduledLease>);
 
+// Read both sides of the queue-to-DLQ handoff in one snapshot. Even a replayed
+// letter can be forced through work_queue_dlq_replay until it is pruned.
+pub(crate) const STAGING_INTENT_SQL: &str = "SELECT EXISTS ( \
+    SELECT 1 FROM public.work_items \
+     WHERE kind IN ($1, $2) \
+       AND status IN ('pending', 'leased') \
+       AND payload->>'staging_key' = $3 \
+) OR EXISTS ( \
+    SELECT 1 FROM public.work_dead_letters \
+     WHERE kind IN ($1, $2) \
+       AND payload->>'staging_key' = $3 \
+)";
+
 impl GatewayBlobGcStore {
     async fn check_lease(&self, tx: &mut WorkerTx) -> Result<(), String> {
         if let Some(lease) = &self.1 {
@@ -62,12 +75,7 @@ impl GatewayBlobGcStore {
     async fn staging_intent(tx: &mut WorkerTx, key: &str) -> Result<bool, String> {
         let rows = tx
             .query(
-                "SELECT EXISTS ( \
-                SELECT 1 FROM public.work_items \
-                 WHERE kind IN ($1, $2) \
-                   AND status IN ('pending', 'leased') \
-                   AND payload->>'staging_key' = $3 \
-            )",
+                STAGING_INTENT_SQL,
                 &[
                     (&WORK_KIND_PROMOTE_RECOVER as &_, Type::TEXT),
                     (&WORK_KIND_PROMOTE_VERIFY as &_, Type::TEXT),
@@ -604,7 +612,11 @@ impl BlobGcStore for GatewayBlobGcStore {
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue_hot WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.journal_queue WHERE raw_ref = $1) \
-                        AND NOT EXISTS (SELECT 1 FROM public.held_inbound_messages WHERE raw_ref = $1)",
+                        AND NOT EXISTS (SELECT 1 FROM public.held_inbound_messages WHERE raw_ref = $1) \
+                        AND NOT EXISTS (SELECT 1 FROM public.approval_requests ar \
+                            WHERE ar.consumer_type = 'mail.external_send' \
+                              AND ar.status IN ('pending','approved') \
+                              AND ar.payload->>'p_raw_ref' = $1)",
                     &[(&raw_ref, Type::TEXT)],
                 ).await
             }.map_err(sf_msg)?;
@@ -786,6 +798,24 @@ impl<S: ObjectStore> BlobGcWorker<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_intent_includes_dead_letters_even_after_replay() {
+        let (live, dead) = STAGING_INTENT_SQL
+            .split_once(") OR EXISTS (")
+            .expect("either queue must independently protect staging");
+        assert!(live.contains("FROM public.work_items"));
+        assert!(live.contains("status IN ('pending', 'leased')"));
+        assert!(dead.contains("FROM public.work_dead_letters"));
+        assert!(
+            !dead.contains("replayed_at"),
+            "forced replay remains possible"
+        );
+        for source in [live, dead] {
+            assert!(source.contains("kind IN ($1, $2)"));
+            assert!(source.contains("payload->>'staging_key' = $3"));
+        }
+    }
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

@@ -65,9 +65,9 @@ pub fn atoi_lenient(raw: &str) -> i64 {
     }
 }
 
-/// `ldap.CompileFilter` admission used by Go's `SetFilter`.
+/// Check the configured filter before adding a delta predicate.
 pub fn admit_filter(filter: &str) -> Result<(), String> {
-    if filter.is_empty() || filter::compile(filter).is_some() {
+    if filter.is_empty() || filter::valid_sync_base(filter) {
         Ok(())
     } else {
         Err("invalid LDAP user filter".into())
@@ -84,7 +84,7 @@ pub fn build_sync_filter(base: &str, cursor: &str) -> String {
     if cursor.is_empty() {
         base.to_owned()
     } else {
-        format!("(&{base}(modifyTimestamp>={cursor}))")
+        format!("(&{base}(modifyTimestamp>={}))", filter::escape(cursor))
     }
 }
 
@@ -260,6 +260,22 @@ pub fn new_uuid() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_cursor_is_one_literal_filter_value() {
+        let base = "(uid=*)";
+        assert_eq!(build_sync_filter(base, ""), base);
+        assert_eq!(
+            build_sync_filter(base, "20260101000000Z"),
+            "(&(uid=*)(modifyTimestamp>=20260101000000Z))"
+        );
+        let filter = build_sync_filter(base, "a)(b=*\\\0");
+        assert_eq!(filter, r"(&(uid=*)(modifyTimestamp>=a\29\28b=\2a\5c\00))");
+        assert_eq!(
+            filter::compile(&filter).as_deref(),
+            Some(r"(&(uid=*)(modifyTimestamp>=\61\29\28\62\3d\2a\5c\00))")
+        );
+    }
 
     #[test]
     fn duration_uses_compact_units() {

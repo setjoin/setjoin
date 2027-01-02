@@ -520,6 +520,10 @@ impl SdNotify {
             return Ok(false);
         };
         let sock = UnixDatagram::unbound()?;
+        if matches!(state, "READY=1" | "STOPPING=1") {
+            // Signal handlers are already installed when readiness is sent.
+            sock.set_nonblocking(true)?;
+        }
         #[cfg(target_os = "linux")]
         if let Some(abstract_name) = target.strip_prefix('@') {
             use std::os::linux::net::SocketAddrExt;
@@ -534,6 +538,16 @@ impl SdNotify {
     /// Signal systemd that startup and pre-bind checks completed (`READY=1`).
     pub fn notify_ready(&self) -> std::io::Result<bool> {
         self.notify("READY=1")
+    }
+
+    pub(crate) fn notify_ready_or_cancel(
+        &self,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<()> {
+        if !stop.is_cancelled() {
+            self.notify_ready().inspect_err(|_| stop.cancel())?;
+        }
+        Ok(())
     }
 
     /// Signal systemd that graceful drain has begun (`STOPPING=1`).
@@ -706,6 +720,67 @@ mod tests {
         let mut buf = [0u8; 1];
         assert_eq!(peer1.read(&mut buf).unwrap(), 0);
         assert_eq!(peer2.read(&mut buf).unwrap(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_does_not_wait_for_a_full_notification_queue() -> std::io::Result<()> {
+        check_full_notification_queue(|notify| notify.notify_stopping().map(|_| ()))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_notification_queue_cancels_startup_without_blocking() -> std::io::Result<()> {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let token = stop.clone();
+        check_full_notification_queue(move |notify| notify.notify_ready_or_cancel(&token))?;
+        assert!(stop.is_cancelled());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_full_notification_queue(
+        send: impl FnOnce(SdNotify) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notify.sock");
+        let server = UnixDatagram::bind(&path)?;
+        let mut fillers = Vec::new();
+        let mut queue_full = false;
+        for _ in 0..64 {
+            let filler = UnixDatagram::unbound()?;
+            filler.set_nonblocking(true)?;
+            let mut sent_any = false;
+            for _ in 0..65_536 {
+                match filler.send_to(b"x", &path) {
+                    Ok(_) => sent_any = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !sent_any {
+                            queue_full = true;
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            fillers.push(filler);
+            if queue_full {
+                break;
+            }
+        }
+        assert!(queue_full, "notification receive queue never filled");
+
+        let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let _ = tx.send(send(notify));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        // Release a blocked sender even if the regression returns.
+        server.recv(&mut [0])?;
+        assert!(sender.join().is_ok());
+        assert!(matches!(result, Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+        Ok(())
     }
 
     #[test]

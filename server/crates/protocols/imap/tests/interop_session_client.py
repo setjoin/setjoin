@@ -31,8 +31,10 @@ typ, data = c.append("Dup", "(\\Seen)", None, b"Subject: interop\r\n\r\nbody")
 out["append"] = [typ] + text(data)
 typ, data = c.copy("1", "Project")
 out["copy"] = [typ] + text(data)
+out["copy_uid"] = text(c.response("COPYUID")[1])
 typ, data = c.copy("1", "Project")
 out["copy_again"] = [typ] + text(data)
+out["copy_again_uid"] = text(c.response("COPYUID")[1])
 typ, data = c._simple_command("MOVE", "2", "Empty")
 out["move"] = [typ] + text(data)
 out["move_expunge"] = text(c.untagged_responses.pop("EXPUNGE", []))
@@ -49,5 +51,8 @@ c.send(b"DONE\r\n")
 out["idle_done"] = c.readline().decode().strip()
 out["close"] = [c.close()[0]]
 out["list"] = [c.list()[0]]
+out["examine_dup"] = c.select("Dup", readonly=True)[0]
+typ, data = c.uid("SEARCH", "SUBJECT", '"interop"')
+out["uid_search_append"] = [typ] + text(data)
 out["logout"] = c.logout()[0]
 print(json.dumps(out))

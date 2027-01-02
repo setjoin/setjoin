@@ -1,6 +1,70 @@
-import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/svelte/svelte5';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import AdminSignInActivity from './AdminSignInActivity.svelte';
+
+const api = vi.hoisted(() => ({
+	adminGetSignIns: vi.fn(),
+	adminGetSessions: vi.fn(),
+	adminSecureAccount: vi.fn()
+}));
+vi.mock('$lib/admin/client', () => api);
+
+describe('Admin sign-in activity account changes', () => {
+	beforeEach(() => {
+		api.adminGetSignIns.mockReset().mockResolvedValue({ status: 200, items: [] });
+		api.adminGetSessions.mockReset().mockResolvedValue({ sessions: [] });
+		api.adminSecureAccount.mockReset();
+	});
+
+	it('retires old activity and typed confirmation when another user is selected', async () => {
+		api.adminGetSignIns.mockResolvedValueOnce({ status: 200, items: [{ id: 71, success: true }] });
+		api.adminGetSessions.mockResolvedValueOnce({ sessions: [{ id: 1, kind: 'web', device: 'First device' }] });
+		const view = render(AdminSignInActivity, { props: { userId: 1 } });
+		await screen.findByTestId('admin-signin-row-71');
+		expect(screen.getByText(/First device/)).toBeInTheDocument();
+		await fireEvent.click(screen.getByTestId('admin-secure-trigger'));
+		await fireEvent.input(await screen.findByRole('textbox'), { target: { value: 'SECURE' } });
+		expect(screen.getByTestId('admin-secure-confirm')).toBeEnabled();
+		await view.rerender({ userId: 2 });
+		await screen.findByTestId('admin-signins-empty');
+		expect(screen.queryByTestId('admin-signin-row-71')).toBeNull();
+		expect(screen.queryByText(/First device/)).toBeNull();
+		expect(screen.queryByTestId('admin-secure-confirm')).toBeNull();
+		await fireEvent.click(screen.getByTestId('admin-secure-trigger'));
+		expect(await screen.findByTestId('admin-secure-confirm')).toBeDisabled();
+		expect(api.adminSecureAccount).not.toHaveBeenCalled();
+	});
+
+	it('ignores late reads and secure-account completion from a previous user', async () => {
+		const first = Promise.withResolvers<unknown>();
+		const secure = Promise.withResolvers<void>();
+		api.adminGetSignIns.mockReturnValueOnce(first.promise);
+		api.adminSecureAccount.mockReturnValueOnce(secure.promise);
+		const view = render(AdminSignInActivity, { props: { userId: 1 } });
+		await fireEvent.click(screen.getByTestId('admin-secure-trigger'));
+		await fireEvent.input(await screen.findByRole('textbox'), { target: { value: 'SECURE' } });
+		await fireEvent.click(screen.getByTestId('admin-secure-confirm'));
+		expect(api.adminSecureAccount).toHaveBeenCalledWith(1);
+		await view.rerender({ userId: 2 });
+		await screen.findByTestId('admin-signins-empty');
+		expect(api.adminGetSignIns).toHaveBeenLastCalledWith(2);
+		first.resolve({ status: 200, items: [{ id: 71, success: true }] });
+		secure.resolve();
+		await tick();
+		await tick();
+		expect(screen.getByTestId('admin-signins-empty')).toBeInTheDocument();
+		expect(screen.getByTestId('admin-secure-live')).toBeEmptyDOMElement();
+		expect(api.adminGetSignIns).toHaveBeenCalledTimes(2);
+	});
+
+	it('keeps a failed read with an empty items array out of the empty state', async () => {
+		api.adminGetSignIns.mockResolvedValueOnce({ status: 503, items: [] });
+		render(AdminSignInActivity, { props: { userId: 1 } });
+		expect(await screen.findByTestId('admin-signins-error')).toBeInTheDocument();
+		expect(screen.queryByTestId('admin-signins-empty')).toBeNull();
+	});
+});
 
 // ponytail: prop injection renders each D-C state in isolation —
 // no fetch mock needed, no onMount side effects fire when injectedSignIns is set.

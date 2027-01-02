@@ -27,7 +27,7 @@
 	}))));
 
 	let scope = $state.raw<MailScope | null>();
-	let fileInput: HTMLInputElement | undefined;
+	let fileInput = $state<HTMLInputElement>();
 	let reader: FileReader | undefined;
 	let preview = $state.raw<{ dump: string; total: number } | 'reading' | 'failed' | 'empty' | null>(null);
 
@@ -41,6 +41,11 @@
 	function clearPreview() {
 		discardRead();
 		if (fileInput) fileInput.value = '';
+	}
+
+	function enableKeyboardScroll(node: HTMLPreElement) {
+		// Keep the named byte dump reachable for native arrow and page scrolling.
+		node.tabIndex = 0;
 	}
 
 	onMount(() => {
@@ -161,7 +166,7 @@
 				{/if}
 			</p>
 			{#if preview && typeof preview !== 'string'}
-				<pre role="region" tabindex="0" aria-label={text.bytes} dir="ltr">{preview.dump}</pre>
+				<pre role="region" aria-label={text.bytes} dir="ltr" {@attach enableKeyboardScroll}>{preview.dump}</pre>
 			{/if}
 		</section>
 	{/if}

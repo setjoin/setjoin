@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick, type ComponentProps } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
@@ -12,7 +12,7 @@ const batch = {
 	importedCount: 4, duplicateCount: 2, conflictCount: 2, invalidCount: 1, resolvedCount: 1, skippedCount: 0
 };
 const conflict = {
-	itemId: 'first', ordinal: 3, state: 'conflict_diff', revision: 4, pageRevision: 7,
+	itemId: 'first', ordinal: 3, state: 'conflict_diff', revision: 4, pageRevision: 7, reason: null,
 	diffSummary: { temporalDirection: 'older', locallyModified: true, title: true, content: true,
 		categories: false, color: false },
 	rawPayload: { title: 'Budget', content: plainDocument('<strong>Draft</strong>'), sourceAccountKey: 'private-account' }
@@ -25,7 +25,7 @@ const second = {
 };
 
 function setup(overrides: Partial<Props> = {}) {
-	const onSubmit = vi.fn<(request: OutlookImportRequest) => Promise<void>>().mockResolvedValue(undefined);
+	const onSubmit = vi.fn<(request: OutlookImportRequest) => Promise<void | 'invalid'>>().mockResolvedValue(undefined);
 	const onClose = vi.fn();
 	const view = render(NotesOutlookImportDialog, {
 		batch, items: [conflict, second], ...overrides, onSubmit, onClose
@@ -43,6 +43,20 @@ afterEach(() => {
 });
 
 describe('Outlook import batches', () => {
+	it.each([
+		{ batchId: ' ' }, { revision: 0 }, { totalItems: 11 }, { status: 'unverified-status' },
+		{ skippedCount: 'unverified-count' as unknown as number },
+		{ resolvedCount: { toString: null } as unknown as number },
+		{ totalItems: 501, importedCount: 494 }, { pendingCount: 0.5, importedCount: 3.5 }
+	])('withholds previews and writes for invalid batch metadata %o', patch => {
+		setup({ batch: { ...batch, pendingCount: 1, importedCount: 3, ...patch } });
+		expect(screen.getByRole('status')).toHaveTextContent('Unavailable');
+		expect(screen.queryByRole('definition')).toBeNull();
+		expect(screen.getByRole('dialog').innerHTML).not.toContain('unverified-');
+		expect(screen.getByRole('dialog')).not.toHaveTextContent(/Budget|Draft/);
+		expect(screen.queryByRole('button', { name: /import|existing|update|copy/i })).toBeNull();
+	});
+
 	it.each([
 		['staged', 'Pending', 'Start import'],
 		['running', 'Running', 'Continue import']
@@ -105,6 +119,32 @@ describe('Outlook import batches', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('keeps a cancellation pending when a conflict page changes', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Cancel import'));
+		await fireEvent.click(button('Discard remaining notes'));
+		await rerender({ items: [{ ...conflict, pageRevision: 8 }, second] });
+		expect(button('Cancel import')).toBeDisabled();
+		expect(button('Apply update')).toBeDisabled();
+		pending.resolve();
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Request accepted'));
+		expect(onSubmit).toHaveBeenCalledOnce();
+	});
+
+	it('keeps cancellation confirmation through an equivalent read after a rejected decision', async () => {
+		const { onSubmit, rerender } = setup();
+		onSubmit.mockResolvedValueOnce('invalid');
+		await fireEvent.click(button('Keep existing'));
+		await fireEvent.click(button('Cancel import'));
+		await rerender({ items: [{ ...conflict }, { ...second }] });
+		await fireEvent.click(button('Discard remaining notes'));
+		expect(onSubmit).toHaveBeenLastCalledWith({
+			kind: 'cancel', batchId: batch.batchId, body: { expectedRevision: batch.revision }, idempotencyKey
+		});
+	});
+
 	it('drops cancellation confirmation when the batch changes', async () => {
 		const { rerender, onSubmit } = setup();
 		await fireEvent.click(button('Cancel import'));
@@ -114,7 +154,196 @@ describe('Outlook import batches', () => {
 	});
 });
 
+describe('Outlook invalid note correction', () => {
+	const paused = { ...batch, totalItems: 2, invalidCount: 2, conflictCount: 0,
+		importedCount: 0, duplicateCount: 0, resolvedCount: 0 };
+	const missing = {
+		itemId: 'missing', ordinal: 1, revision: 2, state: 'missing_identity', reason: 'missing_identity',
+		pageRevision: null, diffSummary: null, rawPayload: { title: 'Draft' }
+	};
+	const content = { type: 'doc', content: [{ type: 'paragraph', content: [
+		{ type: 'text', text: 'Agenda', marks: [{ type: 'bold' }] }
+	] }] };
+	const invalid = {
+		...missing, itemId: 'invalid', ordinal: 2, revision: 6, state: 'invalid_record', reason: 'invalid_timestamp',
+		rawPayload: { sourceAccountKey: 'account', sourceItemId: 'meeting', title: 'Meeting', content,
+			sourceModifiedAt: 'bad date', categories: ['Work'], color: 'blue' }
+	};
+	const field = (name: string) => screen.getByRole('textbox', { name });
+
+	it('withholds a correction when an imported row claims the same item ID', () => {
+		setup({ items: [invalid, { ...invalid, state: 'imported', ordinal: 4 }] });
+		expect(screen.getByRole('dialog')).toHaveTextContent('incomplete or out of date');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save correction' })).toBeNull();
+	});
+
+	it.each([
+		{ itemId: missing.itemId }, { ordinal: missing.ordinal }, { itemId: ' ' }, { ordinal: 3 },
+		{ ordinal: { toString: null } as unknown as number }
+	])('withholds corrections for ambiguous or invalid item coordinates %o', patch => {
+		setup({ batch: paused, items: [missing, { ...invalid, ...patch }] });
+		expect(screen.getByRole('dialog')).toHaveTextContent('incomplete or out of date');
+		expect(screen.queryByRole('button', { name: 'Save correction' })).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+	});
+
+	it('isolates drafts by item and retries only the selected correction with its original rich text', async () => {
+		const { onSubmit } = setup({ batch: paused, items: [invalid, missing] });
+		onSubmit.mockRejectedValueOnce(new Error('private failure'));
+		const select = screen.getByRole('combobox', { name: 'Review invalid note' });
+		expect(within(select).getAllByRole('option').map(option => option.textContent))
+			.toEqual(['Note 1 · Draft', 'Note 2 · Meeting']);
+		expect(screen.getByRole('dialog')).toHaveTextContent('source account or note ID is missing');
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.input(field('Source account key'), { target: { value: 'other' } });
+		await fireEvent.change(select, { target: { value: 'invalid' } });
+		expect(field('Source account key')).toHaveValue('account');
+		expect(field('Page text')).toHaveValue('Agenda');
+		expect(screen.getByRole('dialog')).toHaveTextContent('date or time is invalid');
+		await fireEvent.input(field('Modified (RFC 3339)'), { target: { value: '' } });
+		await fireEvent.click(button('Save correction'));
+		await screen.findByRole('alert');
+		expect(onSubmit.mock.calls[0][0]).toStrictEqual({
+			kind: 'correct', batchId: 'batch-a', itemId: 'invalid', idempotencyKey,
+			body: { expectedRevision: 6, record: { sourceAccountKey: 'account', sourceItemId: 'meeting',
+				title: 'Meeting', content, categories: ['Work'], color: 'blue' } }
+		});
+		expect(select).toBeDisabled();
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1]).toStrictEqual(onSubmit.mock.calls[0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the reviewed rich text on retry when the source document changes in place', async () => {
+		const row = structuredClone(invalid);
+		const { onSubmit } = setup({ items: [row] });
+		onSubmit.mockRejectedValueOnce(new Error());
+		await fireEvent.input(field('Modified (RFC 3339)'), { target: { value: '' } });
+		await fireEvent.click(button('Save correction'));
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		row.rawPayload.content.content[0].content[0].text = 'Replacement';
+		await fireEvent.click(retry);
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(onSubmit.mock.calls[1][0].body).toMatchObject({ record: { content } });
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('preserves a correction and its retry key across unrelated conflict updates', async () => {
+		const { onSubmit, rerender } = setup({ items: [missing, conflict, second] });
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(field('Source account key'), { target: { value: 'account' } });
+		await fireEvent.input(field('Source note ID'), { target: { value: 'note' } });
+		await fireEvent.click(button('Save correction'));
+		await rerender({ items: [missing, { ...conflict, pageRevision: 8 }, second] });
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.click(button('Save correction'));
+		expect(onSubmit).toHaveBeenCalledOnce();
+		pending.reject(new Error('failed'));
+		await screen.findByRole('alert');
+		await rerender({ items: [missing, { ...conflict, pageRevision: 9 }, second] });
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit).toHaveBeenCalledTimes(2);
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		{ items: [missing] },
+		{ items: [{ ...missing, revision: 0 }, invalid] }
+	])('suspends correction retry until the complete, revisioned item list returns %#', async ({ items }) => {
+		const { onSubmit, rerender } = setup({ batch: paused, items: [missing, invalid] });
+		onSubmit.mockRejectedValueOnce(new Error());
+		await fireEvent.input(field('Source account key'), { target: { value: 'account' } });
+		await fireEvent.input(field('Source note ID'), { target: { value: 'corrected' } });
+		await fireEvent.click(button('Save correction'));
+		await screen.findByRole('button', { name: 'Retry' });
+
+		await rerender({ items });
+		expect(button('Cancel import')).toBeDisabled();
+		expect(button('Retry')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit).toHaveBeenCalledOnce();
+
+		await rerender({ items: [missing, invalid] });
+		expect(field('Source note ID')).toHaveValue('corrected');
+		expect(button('Save correction')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('reports a rejected conflict decision even when a correction form is present', async () => {
+		const { onSubmit } = setup({ items: [missing, conflict, second] });
+		onSubmit.mockResolvedValueOnce('invalid');
+		await fireEvent.click(button('Keep existing'));
+		expect(screen.getByRole('alert')).toHaveTextContent('Request rejected');
+		expect(screen.getByRole('dialog')).not.toHaveTextContent('Correction rejected');
+		expect(button('Keep existing')).toBeEnabled();
+	});
+
+	it('drops the draft and ignores a late failure when the item revision changes', async () => {
+		const { onSubmit, rerender } = setup({ batch: paused, items: [missing, invalid] });
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(field('Source account key'), { target: { value: 'account' } });
+		await fireEvent.input(field('Source note ID'), { target: { value: 'note' } });
+		await fireEvent.click(button('Save correction'));
+		await fireEvent.click(button('Save correction'));
+		expect(onSubmit).toHaveBeenCalledOnce();
+		await rerender({ items: [{ ...missing, revision: 3 }, invalid] });
+		pending.reject(new Error('stale'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(field('Source note ID')).toHaveValue('');
+		expect(button('Save correction')).toBeDisabled();
+	});
+});
+
 describe('Outlook conflict review', () => {
+	it('withholds conflict previews and decisions when rows exceed the batch count', () => {
+		setup({ batch: { ...batch, conflictCount: 1, importedCount: 5 } });
+		const dialog = screen.getByRole('dialog');
+		expect(dialog).toHaveTextContent('Conflict details are unavailable');
+		expect(dialog).not.toHaveTextContent(/Budget|Draft|Meeting|Agenda/);
+		expect(screen.queryByRole('button', { name: /Keep existing|Save as copy|Apply update/ })).toBeNull();
+	});
+
+	it.each([
+		{ itemId: conflict.itemId }, { ordinal: conflict.ordinal }, { itemId: '' }, { ordinal: 0 }
+	])('withholds decisions for ambiguous or invalid conflict coordinates %o', patch => {
+		setup({ items: [conflict, { ...second, ...patch }] });
+		expect(screen.getByRole('dialog')).toHaveTextContent('Conflict details are unavailable');
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByRole('button', { name: /Keep existing|Save as copy|Apply update/ })).toBeNull();
+	});
+
+	it('keeps marked columns on one line and repeated tasks on separate lines', async () => {
+		const task = { type: 'taskItem', attrs: { checked: true }, content: [
+			{ type: 'paragraph', content: [] },
+			{ type: 'text', text: '茶    ' },
+			{ type: 'text', text: '2' }
+		] };
+		const content = { type: 'doc', content: [
+			{ type: 'orderedList', attrs: { start: 3 }, content: [{ type: 'listItem', content: [
+				{ type: 'paragraph', content: [{ type: 'text', text: 'Order' }] },
+				{ type: 'text', text: '品名    ', marks: [{ type: 'bold' }] },
+				{ type: 'text', text: '数量', marks: [{ type: 'italic' }] },
+				{ type: 'taskList', content: [task, task] }
+			] }] }
+		] };
+		setup({ items: [{ ...conflict, rawPayload: { ...conflict.rawPayload, content } }, second] });
+		const expected = 'Order\n品名    数量\n\n茶    2\n\n茶    2';
+		expect(screen.getByText(/品名/).textContent).toBe(expected);
+		const select = screen.getByRole('combobox', { name: 'Review conflict' });
+		await fireEvent.change(select, { target: { value: 'second' } });
+		expect(screen.getByText('Agenda')).toBeVisible();
+		await fireEvent.change(select, { target: { value: 'first' } });
+		expect(screen.getByText(/品名/).textContent).toBe(expected);
+	});
+
 	it.each([
 		['Keep existing', 'keep_existing'], ['Save as copy', 'save_as_copy'], ['Apply update', 'apply_update']
 	])('sends the exact V021 body for %s', async (label, resolution) => {
@@ -193,6 +422,103 @@ describe('Outlook conflict review', () => {
 		await fireEvent.click(button('Retry'));
 		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 		expect(onSubmit.mock.calls[1]).toStrictEqual(onSubmit.mock.calls[0]);
+	});
+
+	it('suspends retry through an ambiguous refresh without losing the pending decision', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender({ items: [conflict, { ...second, itemId: conflict.itemId }] });
+		expect(button('Cancel import')).toBeDisabled();
+		pending.reject(new Error());
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(retry).toBeDisabled();
+		await fireEvent.click(retry);
+		expect(onSubmit).toHaveBeenCalledOnce();
+
+		await rerender({ items: [conflict, second] });
+		expect(button('Apply update')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		{ batch: { ...batch, batchId: ' ' } },
+		{ batch: { ...batch, revision: 0 } },
+		{ batch: { ...batch, status: 'unexpected' } },
+		{ items: [conflict, null] as unknown as Props['items'] },
+		{ items: [conflict, second, { ...conflict, state: 'duplicate', ordinal: 5 }] },
+		{ items: [{ ...conflict, revision: 0 }, second] },
+		{ items: [{ ...conflict, pageRevision: null }, second] }
+	])('preserves an in-flight update through an invalid refresh %#', async refresh => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender(refresh);
+		expect(screen.getByRole('status')).toHaveTextContent('Sending request');
+		pending.reject(new Error());
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		expect(retry).toBeDisabled();
+		await fireEvent.click(retry);
+		expect(onSubmit).toHaveBeenCalledOnce();
+
+		await rerender({ batch, items: [conflict, second] });
+		expect(button('Keep existing')).toBeDisabled();
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the original decision locked when a refresh only contains another conflict', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender({ items: [second] });
+		expect(button('Cancel import')).toBeDisabled();
+		expect(button('Save as copy')).toBeDisabled();
+		pending.reject(new Error());
+		expect(await screen.findByRole('button', { name: 'Retry' })).toBeDisabled();
+
+		await rerender({ items: [second, conflict] });
+		expect(screen.getByRole('combobox')).toHaveValue(conflict.itemId);
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+	});
+
+	it('retains the default conflict and its retry key when a refresh reorders items', async () => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Apply update'));
+		await rerender({ items: [second, conflict] });
+		expect(screen.getByRole('combobox')).toHaveValue(conflict.itemId);
+		expect(button('Save as copy')).toBeDisabled();
+		pending.reject(new Error());
+		await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+	});
+
+	it.each(['Keep existing', 'Save as copy'])('keeps %s pending and retryable across page edits', async label => {
+		const { onSubmit, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onSubmit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button(label));
+		await rerender({ items: [{ ...conflict, pageRevision: 8 }, second] });
+		expect(button(label)).toBeDisabled();
+		expect(button('Apply update')).toBeDisabled();
+		pending.reject(new Error());
+		await screen.findByRole('button', { name: 'Retry' });
+		await rerender({ items: [{ ...conflict, pageRevision: 9 }, second] });
+		await fireEvent.click(button('Retry'));
+		expect(onSubmit).toHaveBeenCalledTimes(2);
+		expect(onSubmit.mock.calls[1][0]).toBe(onSubmit.mock.calls[0][0]);
+		expect(crypto.randomUUID).toHaveBeenCalledOnce();
 	});
 
 	it.each(['resolve', 'reject'] as const)('ignores a late %s after the reviewed page changes', async outcome => {

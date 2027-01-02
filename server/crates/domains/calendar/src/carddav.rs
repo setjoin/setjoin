@@ -121,19 +121,37 @@ pub async fn list_contacts(
     rows.iter().map(contact).collect()
 }
 
-pub async fn search_contacts(
+/// Personal address-book conditions compiled by the REPORT handler. Only
+/// property values become operands, never serialized JSON or type labels.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PropertyFilter<'a> {
+    pub property: String,
+    pub mode: &'a str,
+    pub needle: &'a str,
+    pub negate: bool,
+    pub mapping: &'static str,
+}
+
+#[derive(Debug)]
+pub(crate) struct ContactSearch<'a> {
+    pub filters: Vec<PropertyFilter<'a>>,
+    pub all: bool,
+    pub limit: i64,
+}
+
+pub(crate) async fn search_contacts(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
     book: i64,
-    text: &str,
+    search: &ContactSearch<'_>,
 ) -> Result<Vec<Contact>, StatementFailure> {
     let uid = user.user().get();
-    let pattern = format!("%{text}%");
+    let filters = serde_json::to_string(&search.filters).map_err(|_| crate::invalid())?;
     let rows = tx_factory
         .run_user_read_contract(
             user,
             &crate::sql::CARDDAV_SEARCH_CONTACTS,
-            &[&uid, &book, &text, &pattern],
+            &[&uid, &book, &filters, &search.all, &search.limit],
         )
         .await?;
     rows.iter().map(contact).collect()
@@ -296,7 +314,7 @@ pub async fn publish(
                     .query_contract(&crate::sql::CARDDAV_GET_CONTACT, &[&book, &resource, &uid])
                     .await?;
                 let saved = self::contact(rows.first().ok_or_else(crate::invalid)?)?;
-                if saved.etag.is_empty() || (contact != 0 && saved.id != contact) {
+                if !crate::dav::valid_etag(&saved.etag) || (contact != 0 && saved.id != contact) {
                     return Err(crate::invalid());
                 }
                 Publication::Stored(saved.etag)
@@ -405,16 +423,36 @@ pub struct GalRemoved {
 }
 
 fn decode_gal_sync(rows: &[Row]) -> Result<GalSync, StatementFailure> {
-    let Some(row) = rows.first() else {
-        return Ok(GalSync::Missing);
+    let row = match rows {
+        [] => return Ok(GalSync::Missing),
+        [row] => row,
+        _ => return Err(crate::invalid()),
     };
     let raw: &str = row.try_get(0).map_err(|_| crate::invalid())?;
+    parse_gal_sync(raw)
+}
+
+fn parse_gal_sync(raw: &str) -> Result<GalSync, StatementFailure> {
     let result: Value = serde_json::from_str(raw).map_err(|_| crate::invalid())?;
     match result["resync"].as_bool() {
         Some(true) => Ok(GalSync::Resync),
-        Some(false) => serde_json::from_value(result)
-            .map(GalSync::Changes)
-            .map_err(|_| crate::invalid()),
+        Some(false) => {
+            let delta: GalChanges = serde_json::from_value(result).map_err(|_| crate::invalid())?;
+            // Both the next REPORT and member href lookups parse signed BIGINTs.
+            if i64::try_from(delta.new_micros).is_err()
+                || i64::try_from(delta.new_count).is_err()
+                || delta.changed.iter().any(|row| {
+                    i64::try_from(row.id.get()).is_err() || !crate::dav::valid_etag(&row.etag)
+                })
+                || delta
+                    .removed
+                    .iter()
+                    .any(|row| i64::try_from(row.id.get()).is_err())
+            {
+                return Err(crate::invalid());
+            }
+            Ok(GalSync::Changes(delta))
+        }
         None => Err(crate::invalid()),
     }
 }
@@ -456,4 +494,32 @@ pub async fn primary_mailbox(
     rows.first()
         .map(|row| row.try_get(0).map_err(|_| crate::invalid()))
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_gal_sync, GalSync};
+    use serde_json::json;
+
+    #[test]
+    fn gal_sync_requires_reusable_tokens_member_ids_and_etags_before_commit() {
+        let valid = json!({
+            "resync": false, "newMicros": i64::MAX, "newCount": 1,
+            "changed": [{"id": i64::MAX, "etag": "a,b"}], "removed": [{"id": 2}]
+        });
+        assert!(matches!(
+            parse_gal_sync(&valid.to_string()),
+            Ok(GalSync::Changes(_))
+        ));
+        for path in ["/newMicros", "/newCount", "/changed/0/id", "/removed/0/id"] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(path).unwrap() = json!(i64::MAX as u64 + 1);
+            assert!(parse_gal_sync(&invalid.to_string()).is_err(), "{path}");
+        }
+        for tag in ["", "a b", "a\"b", "a\nb"] {
+            let mut invalid = valid.clone();
+            invalid["changed"][0]["etag"] = json!(tag);
+            assert!(parse_gal_sync(&invalid.to_string()).is_err(), "{tag:?}");
+        }
+    }
 }

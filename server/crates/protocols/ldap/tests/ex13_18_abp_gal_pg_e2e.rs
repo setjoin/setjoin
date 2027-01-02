@@ -10,7 +10,7 @@ use setjoin_conformance::harness::Db;
 use setjoin_ldap::{
     abp_directory_engine::{AbpDirectoryEngine, Scope, TenantRow},
     abp_filter::{AbpFilter, AddressBookPolicy, Entry, Membership, Recipient, View},
-    abp_gal_filter::{AbpGalFilter, GalError, GalSnapshot},
+    abp_gal_filter::{AbpGalFilter, GalError, GalRevision, GalSnapshot},
     address_list_eval::RecipientType,
     anr_resolver::{AnrEntry, AnrMatch, MatchRank},
     attr_redaction_acl::ReadGrants,
@@ -423,12 +423,15 @@ const RESOLVE: &str =
 
 // Unlike the mixed directory above, a completed GAL read has a single source
 // binding. Preserve it when the same reader moves to a different policy.
-fn north_snapshot(
+fn read_snapshot(
     reader: SearchPrincipal,
     policy: AddressBookPolicy,
+    current: GalRevision,
+    source: GalRevision,
+    person: Person,
 ) -> Result<Vec<LdapSearchResultEntry>, GalError> {
-    let attrs = [attr("mail", NORTH.mail)];
-    let entries = [entry(NORTH.recipient(reader.tenant_id), &attrs)];
+    let attrs = [attr("mail", person.mail)];
+    let entries = [entry(person.recipient(reader.tenant_id), &attrs)];
     let done = LdapResult {
         code: LdapResultCode::Success,
         matcheddn: String::new(),
@@ -436,18 +439,23 @@ fn north_snapshot(
         referral: vec![],
     };
     let snapshot = GalSnapshot {
+        revision: source,
         tenant_id: reader.tenant_id,
-        abp_id: NORTH.abp,
-        gal_id: NORTH.gal,
+        abp_id: person.abp,
+        gal_id: person.gal,
         entries: &entries,
         references: &[],
         done: &done,
     };
-    AbpGalFilter::new(Some(reader), Some(policy.id), policy, DOMAIN, DOMAIN)?.search(
-        &request(NORTH.dn, LdapSearchScope::Base),
-        snapshot,
-        1,
-    )
+    AbpGalFilter::new(
+        Some(reader),
+        Some(policy.id),
+        policy,
+        current,
+        DOMAIN,
+        DOMAIN,
+    )?
+    .search(&request(person.dn, LdapSearchScope::Base), snapshot, 1)
 }
 
 async fn exercise_assignments(db: &Db, fx: &Fixture) {
@@ -489,7 +497,7 @@ async fn exercise_assignments(db: &Db, fx: &Fixture) {
             }
         }
     };
-    let mut observe = async |account: Account, generation: i64, visible: Person, other: Person| {
+    let mut observe = async |account: Account, generation: i64, visible: Person, other, stale| {
         // Resolution takes row locks. Hold these through projection, then allow the next write.
         let tx = observer.transaction().await.unwrap();
         tx.query_one(CONTEXT, &[&fx.tenant, &account.user, &account.mailbox])
@@ -506,38 +514,58 @@ async fn exercise_assignments(db: &Db, fx: &Fixture) {
         assert_eq!(policy.tenant_id, fx.tenant);
         assert_eq!(policy.id, visible.abp);
         assert_eq!(policy.global_address_list_id, visible.gal);
-        assert_eq!(row.get::<_, i64>(5), 1);
-        assert_eq!(row.get::<_, i64>(6), generation);
+        let revision = GalRevision {
+            reader_id: account.user,
+            mailbox_id: account.mailbox,
+            policy_generation: row.get(5),
+            assignment_generation: row.get(6),
+            // The independent NORTH and SOUTH membership fixtures never change.
+            directory_generation: 7,
+        };
+        assert_eq!(revision.policy_generation, 1);
+        assert_eq!(revision.assignment_generation, generation);
         let reader = SearchPrincipal {
             tenant_id: fx.tenant,
             user_id: account.user,
         };
         check_directory(reader, policy, visible, other);
-        let snapshot = north_snapshot(reader, policy);
-        if visible.abp == NORTH.abp {
-            assert_eq!(snapshot.unwrap()[0].dn, NORTH.dn);
-        } else {
-            assert_eq!(snapshot, Err(GalError::InvalidScope));
+        assert_eq!(
+            read_snapshot(reader, policy, revision, revision, visible).unwrap(),
+            [LdapSearchResultEntry {
+                dn: visible.dn.into(),
+                attributes: vec![attr("mail", visible.mail)],
+            }]
+        );
+        assert_eq!(
+            read_snapshot(reader, policy, revision, revision, other),
+            Err(GalError::InvalidScope)
+        );
+        if let Some(previous) = stale {
+            assert_eq!(
+                read_snapshot(reader, policy, revision, previous, visible),
+                Err(GalError::InvalidScope)
+            );
         }
         tx.commit().await.unwrap();
-        policy
+        (policy, revision)
     };
 
     assert_eq!(assign(fx.reader, 0, Some(NORTH.abp)).await, Ok(1));
     assert_eq!(assign(fx.peer, 0, Some(SOUTH.abp)).await, Ok(1));
-    observe(fx.reader, 1, NORTH, SOUTH).await;
-    observe(fx.peer, 1, SOUTH, NORTH).await;
+    observe(fx.reader, 1, NORTH, SOUTH, None).await;
+    observe(fx.peer, 1, SOUTH, NORTH, None).await;
     assert_eq!(assign(fx.reader, 1, Some(SOUTH.abp)).await, Ok(2));
     assert_eq!(
         assign(fx.reader, 1, Some(NORTH.abp)).await,
         Err("40001".into())
     );
-    let current = observe(fx.reader, 2, SOUTH, NORTH).await;
-    observe(fx.peer, 1, SOUTH, NORTH).await;
+    let (current, previous) = observe(fx.reader, 2, SOUTH, NORTH, None).await;
+    observe(fx.peer, 1, SOUTH, NORTH, None).await;
 
     assert_eq!(assign(fx.reader, 2, None).await, Ok(3));
-    observe(fx.peer, 1, SOUTH, NORTH).await;
-    let tx = observer.transaction().await.unwrap();
+    observe(fx.peer, 1, SOUTH, NORTH, None).await;
+    let mut revoked = db.connect_command().await.unwrap();
+    let tx = revoked.transaction().await.unwrap();
     tx.query_one(CONTEXT, &[&fx.tenant, &fx.reader.user, &fx.reader.mailbox])
         .await
         .unwrap();
@@ -552,9 +580,13 @@ async fn exercise_assignments(db: &Db, fx: &Fixture) {
         user_id: fx.reader.user,
     };
     assert_eq!(
-        AbpGalFilter::new(Some(reader), None, current, DOMAIN, DOMAIN).err(),
+        AbpGalFilter::new(Some(reader), None, current, previous, DOMAIN, DOMAIN).err(),
         Some(GalError::InvalidScope)
     );
+
+    // Restoring the very same policy must not revive a pre-revocation read.
+    assert_eq!(assign(fx.reader, 3, Some(SOUTH.abp)).await, Ok(4));
+    observe(fx.reader, 4, SOUTH, NORTH, Some(previous)).await;
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 -- 5), including the AUTOPLAN batch-2 #1 SET LOCAL ROLE setjoin_app leg
 -- (a non-member approver deciding must land under REAL RLS).
 BEGIN;
-SELECT plan(17);
+SELECT plan(24);
 
 UPDATE feature_toggles SET enabled = true WHERE key IN ('feature.drive','feature.drive_compliance');
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (94200, 'dsa.test', TRUE);
@@ -36,6 +36,35 @@ SELECT is((SELECT consumer_type FROM approval_requests WHERE id = :reqid), 'driv
 SELECT is((SELECT approver_ref FROM approval_requests WHERE id = :reqid), 94202::bigint,
           'fail-closed approver = requester manager');
 
+-- A signed link can expire before the request, including during the tree lock.
+SELECT change_seq AS before_share FROM drive_spaces WHERE id=:gxp_id \gset
+SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS cutoff \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '94202', true);
+SELECT throws_ok(format('SELECT drive_share_approval_decide(%s,94202,''approve'',NULL,%s)', :reqid, :cutoff),
+                 'BZ108', NULL, 'expired approval cannot grant share membership');
+SELECT throws_ok(format('SELECT drive_share_approval_decide(%s,94202,''deny'',NULL,%s)', :reqid, :cutoff),
+                 'BZ108', NULL, 'expired denial cannot close a share request');
+RESET ROLE;
+SELECT set_config('app.current_user_id', '94201', true);
+SELECT ok((SELECT status='pending' AND revision=1 AND decided_at IS NULL AND decided_by_user_id IS NULL
+             FROM approval_requests WHERE id=:reqid)
+          AND NOT EXISTS (SELECT FROM drive_space_members WHERE space_id=:gxp_id AND user_id=94203),
+          'expired decisions leave the request and membership unchanged');
+SELECT ok((SELECT change_seq=:before_share FROM drive_spaces WHERE id=:gxp_id)
+          AND NOT EXISTS (SELECT FROM drive_changes WHERE space_id=:gxp_id AND seq>:before_share)
+          AND NOT EXISTS (SELECT FROM notify_intents WHERE channel='approval_decided'
+                          AND payload::jsonb->>'request_id'=:reqid::text)
+          AND NOT EXISTS (SELECT FROM notify_intents WHERE channel='drive'
+                          AND payload::jsonb->>'spaceId'=:gxp_id::text
+                          AND (payload::jsonb->>'seq')::bigint>:before_share),
+          'expired decisions leave no journal entry or event');
+SELECT ok(NOT EXISTS (SELECT FROM admin_audit_log WHERE target_type='approval_request'
+                      AND target_id=:reqid AND action IN ('approval_approved','approval_denied'))
+          AND NOT EXISTS (SELECT FROM drive_audit_log WHERE space_id=:gxp_id
+                          AND action IN ('share.approved','share.denied')),
+          'expired share links record no decision audit');
+
 -- ── 2: approve -> member row appears, share.approved audited, journaled ────
 SELECT is(drive_share_approval_decide(:reqid, 94202, 'approve', 'e-sig ok'), 'applied', 'approve -> applied');
 SELECT is((SELECT role FROM drive_space_members WHERE space_id = :gxp_id AND user_id = 94203), 'editor',
@@ -63,6 +92,14 @@ SELECT is(drive_member_grant(94201, :sec_id, 94206, 'viewer')->>'status', 'grant
 UPDATE drive_spaces SET export_policy = '{"share":"approval"}' WHERE id = :sec_id;
 SELECT is(drive_member_grant(94201, :sec_id, 94207, 'viewer')->>'status', 'pending',
           'secure space with export_policy.share=approval routes to pending');
+
+SELECT id AS signed_req, floor(extract(epoch FROM expires_at))::bigint AS signed_exp
+  FROM approval_requests WHERE consumer_type='drive.share'
+  AND payload->>'grantee'='94207' AND requester_user_id=94201 \gset
+SELECT is(drive_share_approval_decide(:signed_req,94202,'approve',NULL,:signed_exp),
+          'applied', 'a live signed link grants the reviewed share');
+SELECT throws_ok(format('SELECT drive_share_approval_decide(%s,94202,''approve'',NULL,%s)', :signed_req, :signed_exp),
+                 'BZ108', NULL, 'a live signed link cannot repeat a share grant');
 
 -- ── 6: SoD -- requester cannot decide their own request (shared engine) ────
 SELECT drive_member_grant(94201, :gxp_id, 94208, 'viewer');

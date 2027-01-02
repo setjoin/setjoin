@@ -201,6 +201,15 @@ struct WorkbookRels {
     themes: Vec<(String, String)>,
 }
 
+fn relationship_id<'a>(node: Node<'a, '_>, part: &str) -> Result<&'a str> {
+    let id = attr_value(node, "Id")
+        .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Id")))?;
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return Err(Error::Invalid(format!("{part}: invalid relationship Id")));
+    }
+    Ok(id)
+}
+
 /// Parse `xl/_rels/workbook.xml.rels`.
 fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
     let document = parse_xml(xml, WORKBOOK_RELS_PART)?;
@@ -229,11 +238,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
                 child.tag_name().name()
             )));
         }
-        let id = attr_value(child, "Id")
-            .ok_or_else(|| {
-                Error::Invalid(format!("{WORKBOOK_RELS_PART}: Relationship without Id"))
-            })?
-            .to_owned();
+        let id = relationship_id(child, WORKBOOK_RELS_PART)?.to_owned();
         if !seen_ids.insert(id.clone()) {
             return Err(Error::Invalid(format!(
                 "{WORKBOOK_RELS_PART}: duplicate relationship id {id:?}"
@@ -299,7 +304,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
                 shared_strings = Some((id, resolved));
             }
             REL_TYPE_METADATA => {
-                if resolved != METADATA_PART || id.is_empty() {
+                if resolved != METADATA_PART {
                     return Err(Error::Unsupported(format!(
                         "{WORKBOOK_RELS_PART}: non-canonical sheetMetadata relationship"
                     )));
@@ -368,8 +373,7 @@ fn parse_root_rels(xml: &str) -> Result<RootRels> {
                 child.tag_name().name()
             )));
         }
-        let id = attr_value(child, "Id")
-            .ok_or_else(|| Error::Invalid(format!("{ROOT_RELS_PART}: Relationship without Id")))?;
+        let id = relationship_id(child, ROOT_RELS_PART)?;
         if !seen.insert(id.to_owned()) {
             return Err(Error::Invalid(format!(
                 "{ROOT_RELS_PART}: duplicate relationship id {id:?}"
@@ -434,6 +438,16 @@ fn parse_root_rels(xml: &str) -> Result<RootRels> {
     Ok(RootRels { core, app })
 }
 
+fn reject_macro_content_type(content_type: &str) -> Result<()> {
+    let lower = content_type.to_ascii_lowercase();
+    if lower.contains("macroenabled") || lower.contains("vbaproject") {
+        return Err(Error::Unsupported(
+            "macro-enabled workbook content types are not supported".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Require a plain XLSX workbook and report whether sheet metadata is declared.
 fn validate_content_types(xml: &str) -> Result<bool> {
     let document = parse_xml(xml, CONTENT_TYPES_PART)?;
@@ -445,6 +459,8 @@ fn validate_content_types(xml: &str) -> Result<bool> {
     }
     let mut workbook_type: Option<String> = None;
     let mut metadata = false;
+    let mut overrides = BTreeSet::new();
+    let mut defaults = BTreeSet::new();
     for child in element_children(root) {
         if child.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
             return Err(Error::Unsupported(format!(
@@ -454,19 +470,17 @@ fn validate_content_types(xml: &str) -> Result<bool> {
         }
         match child.tag_name().name() {
             "Override" => {
-                let part_name = attr_value(child, "PartName").ok_or_else(|| {
-                    Error::Invalid(format!("{CONTENT_TYPES_PART}: Override without PartName"))
-                })?;
+                let part_name = attr_value(child, "PartName")
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("{CONTENT_TYPES_PART}: Override without PartName"))
+                    })?;
                 let content_type = attr_value(child, "ContentType").ok_or_else(|| {
                     Error::Invalid(format!(
                         "{CONTENT_TYPES_PART}: Override without ContentType"
                     ))
                 })?;
-                if content_type.contains("macroEnabled") || content_type.contains("vbaProject") {
-                    return Err(Error::Unsupported(
-                        "macro-enabled workbook content types are not supported".to_owned(),
-                    ));
-                }
+                reject_macro_content_type(content_type)?;
                 if part_name == "/xl/workbook.xml" {
                     if workbook_type.is_some() {
                         return Err(Error::Invalid(format!(
@@ -482,15 +496,26 @@ fn validate_content_types(xml: &str) -> Result<bool> {
                     }
                     metadata = true;
                 }
+                if !overrides.insert(part_name.to_ascii_lowercase()) {
+                    return Err(Error::Invalid(format!(
+                        "{CONTENT_TYPES_PART}: duplicate Override for {part_name:?}"
+                    )));
+                }
             }
             "Default" => {
                 let content_type = attr_value(child, "ContentType").ok_or_else(|| {
                     Error::Invalid(format!("{CONTENT_TYPES_PART}: Default without ContentType"))
                 })?;
-                if content_type.contains("macroEnabled") || content_type.contains("vbaProject") {
-                    return Err(Error::Unsupported(
-                        "macro-enabled workbook content types are not supported".to_owned(),
-                    ));
+                reject_macro_content_type(content_type)?;
+                let extension = attr_value(child, "Extension")
+                    .filter(|ext| !ext.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::Invalid(format!("{CONTENT_TYPES_PART}: Default without Extension"))
+                    })?;
+                if !defaults.insert(extension.to_ascii_lowercase()) {
+                    return Err(Error::Invalid(format!(
+                        "{CONTENT_TYPES_PART}: duplicate Default for {extension:?}"
+                    )));
                 }
             }
             other => {
@@ -502,9 +527,6 @@ fn validate_content_types(xml: &str) -> Result<bool> {
     }
     match workbook_type.as_deref() {
         Some(CONTENT_TYPE_WORKBOOK) => Ok(metadata),
-        Some(other) if other.contains("macroEnabled") => Err(Error::Unsupported(
-            "macro-enabled workbook content types are not supported".to_owned(),
-        )),
         Some(other) => Err(Error::Unsupported(format!(
             "workbook content type {other:?} is not a plain XLSX workbook"
         ))),
@@ -756,32 +778,8 @@ fn parse_inline_string(node: Node<'_, '_>, context: &str) -> Result<String> {
 
 fn validate_merge_cells(node: Node<'_, '_>, styles: &StyleTable, context: &str) -> Result<()> {
     let _ = styles;
-    for child in element_children(node) {
-        require_main_element(child, context)?;
-        if child.tag_name().name() != "mergeCell" {
-            return Err(Error::Unsupported(format!(
-                "{context}: mergeCells child <{}> is not supported",
-                child.tag_name().name()
-            )));
-        }
-        let reference = attr_value(child, "ref")
-            .ok_or_else(|| Error::Invalid(format!("{context}: mergeCell without ref")))?;
-        let Some((start, end)) = reference.split_once(':') else {
-            return Err(Error::Invalid(format!(
-                "{context}: mergeCell ref {reference:?} is not a range"
-            )));
-        };
-        let start = CellAddr::from_a1(start).map_err(|_| {
-            Error::Invalid(format!("{context}: invalid mergeCell ref {reference:?}"))
-        })?;
-        let end = CellAddr::from_a1(end).map_err(|_| {
-            Error::Invalid(format!("{context}: invalid mergeCell ref {reference:?}"))
-        })?;
-        if start.row() > end.row() || start.column() > end.column() {
-            return Err(Error::Invalid(format!(
-                "{context}: mergeCell ref {reference:?} is reversed"
-            )));
-        }
+    for child in node.children().filter(Node::is_element) {
+        crate::grid::merge_cell_range(child, context)?;
     }
     Ok(())
 }
@@ -842,9 +840,7 @@ fn parse_sheet_rels(
                 child.tag_name().name()
             )));
         }
-        let id = attr_value(child, "Id")
-            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Id")))?
-            .to_owned();
+        let id = relationship_id(child, part)?.to_owned();
         if !seen_ids.insert(id.clone()) {
             return Err(Error::Invalid(format!(
                 "{part}: duplicate relationship id {id:?}"
@@ -961,8 +957,7 @@ fn parse_sheet(
     ensure_unprefixed_root(xml, root, "worksheet", part)?;
     let mut layout = SheetLayout {
         root_attrs: preserve_root_attrs(root, part)?,
-        before_data: Vec::new(),
-        after_data: Vec::new(),
+        ..SheetLayout::default()
     };
     let mut sheet_data: Option<Node<'_, '_>> = None;
     let mut seen_layout: BTreeSet<&str> = BTreeSet::new();
@@ -975,6 +970,15 @@ fn parse_sheet(
     for child in element_children(root) {
         require_main_element(child, part)?;
         let name = child.tag_name().name();
+        if matches!(
+            name,
+            "dimension" | "dataValidations" | "conditionalFormatting"
+        ) && has_relationship_attr_deep(child)
+        {
+            return Err(Error::Unsupported(format!(
+                "{part}: unexpected relationship reference in <{name}>"
+            )));
+        }
         match name {
             // Derived metadata: regenerated from the explicit cells on write.
             "dimension" => {
@@ -1013,11 +1017,26 @@ fn parse_sheet(
                 if sheet_data.is_some() {
                     return Err(Error::Invalid(format!("{part}: duplicate <sheetData>")));
                 }
+                // Rows retain their raw attributes. Keep local prefix bindings
+                // on this container so they cannot change sibling elements.
+                for ns in child.namespaces() {
+                    let Some(prefix) = ns.name() else { continue };
+                    if root.lookup_namespace_uri(Some(prefix)) != Some(ns.uri()) {
+                        layout
+                            .sheet_data_namespaces
+                            .push((format!("xmlns:{prefix}"), ns.uri().to_owned()));
+                    }
+                }
                 sheet_data = Some(child);
             }
             "mergeCells" => {
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
+                }
+                if has_relationship_attr_deep(child) {
+                    return Err(Error::Unsupported(format!(
+                        "{part}: <{name}> contains a relationship reference that would dangle"
+                    )));
                 }
                 validate_merge_cells(child, styles, part)?;
                 layout
@@ -1054,6 +1073,11 @@ fn parse_sheet(
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
                 }
+                if has_relationship_attr(child) {
+                    return Err(Error::Unsupported(format!(
+                        "{part}: unexpected relationship reference on <tableParts>"
+                    )));
+                }
                 for tp in element_children(child) {
                     require_main_element(tp, part)?;
                     if tp.tag_name().name() != "tablePart" {
@@ -1064,8 +1088,14 @@ fn parse_sheet(
                     }
                     let rid = rel_id(tp)
                         .ok_or_else(|| Error::Invalid(format!("{part}: tablePart missing r:id")))?;
+                    if tp.attributes().len() != 1 || tp.children().any(|node| node.is_element()) {
+                        return Err(Error::Unsupported(format!(
+                            "{part}: unsupported tablePart content"
+                        )));
+                    }
                     table_part_rel_ids.push(rid.to_owned());
                 }
+                crate::table::validate_table_count(child, table_part_rel_ids.len(), part)?;
             }
             "printOptions" | "pageMargins" | "pageSetup" | "headerFooter" => {
                 if !seen_layout.insert(name) {
@@ -1098,6 +1128,11 @@ fn parse_sheet(
     }
     let sheet_data =
         sheet_data.ok_or_else(|| Error::Invalid(format!("{part}: missing <sheetData>")))?;
+    if has_relationship_attr(root) || has_relationship_attr(sheet_data) {
+        return Err(Error::Unsupported(format!(
+            "{part}: unexpected relationship reference on worksheet or sheetData"
+        )));
+    }
     let (rows, array_anchors) = parse_sheet_data(
         sheet_data,
         xml,
@@ -1238,6 +1273,11 @@ fn parse_sheet_data(
             return Err(Error::Unsupported(format!(
                 "{part}: sheetData child <{}> is not supported",
                 row_node.tag_name().name()
+            )));
+        }
+        if has_relationship_attr(row_node) {
+            return Err(Error::Unsupported(format!(
+                "{part}: unexpected relationship reference on row"
             )));
         }
         let row_index = match attr_value(row_node, "r") {
@@ -1663,6 +1703,11 @@ fn parse_cell(
     }
 
     if let Some(inline_node) = inline_node {
+        if value_node.is_some() {
+            return Err(Error::Invalid(format!(
+                "{part}: cell has both <v> and <is> elements"
+            )));
+        }
         if !matches!(cell_type, None | Some("inlineStr")) {
             return Err(Error::Unsupported(format!(
                 "{part}: inline string cell has type {cell_type:?}"
@@ -1764,6 +1809,13 @@ fn parse_cell(
         ));
     }
 
+    if let Some(kind) = cell_type {
+        if !matches!(kind, "n" | "s" | "str" | "inlineStr" | "b" | "e") {
+            return Err(Error::Unsupported(format!(
+                "{part}: blank cell type t={kind:?} is outside the supported profile"
+            )));
+        }
+    }
     Ok((
         column,
         Cell {
@@ -1878,6 +1930,11 @@ fn parse_workbook_xml(
         )));
     }
     ensure_unprefixed_root(xml, root, "workbook", WORKBOOK_PART)?;
+    if has_relationship_attr(root) {
+        return Err(Error::Unsupported(format!(
+            "{WORKBOOK_PART}: unexpected relationship reference on <workbook>"
+        )));
+    }
     let mut meta = WorkbookMeta {
         root_attrs: preserve_root_attrs(root, WORKBOOK_PART)?,
         ..WorkbookMeta::default()
@@ -1889,6 +1946,18 @@ fn parse_workbook_xml(
     for child in element_children(root) {
         require_main_element(child, WORKBOOK_PART)?;
         let name = child.tag_name().name();
+        let unexpected_relationship = match name {
+            "fileVersion" | "workbookPr" | "definedNames" | "calcPr" => {
+                has_relationship_attr_deep(child)
+            }
+            "bookViews" | "sheets" => has_relationship_attr(child),
+            _ => false,
+        };
+        if unexpected_relationship {
+            return Err(Error::Unsupported(format!(
+                "{WORKBOOK_PART}: unexpected relationship reference in <{name}>"
+            )));
+        }
         match name {
             "fileVersion" => {
                 if meta.file_version.is_some() {
@@ -1905,7 +1974,12 @@ fn parse_workbook_xml(
                     )));
                 }
                 for attribute in child.attributes() {
-                    if attribute.name() == "date1904" && attribute.namespace().is_none() {
+                    if attribute.name() == "date1904" {
+                        if attribute.namespace().is_some() {
+                            return Err(Error::Unsupported(format!(
+                                "{WORKBOOK_PART}: date1904 must be unqualified"
+                            )));
+                        }
                         match parse_bool_attr(attribute.value()) {
                             Some(enabled) => meta.date_1904 = enabled,
                             None => {
@@ -1986,16 +2060,28 @@ fn parse_workbook_xml(
                         "{WORKBOOK_PART}: duplicate <sheets>"
                     )));
                 }
+                let sheet_count = child.children().filter(Node::is_element).count();
+                if sheet_count > limits.max_sheets {
+                    return Err(Error::LimitExceeded(format!(
+                        "workbook has {sheet_count} sheets; limit is {}",
+                        limits.max_sheets
+                    )));
+                }
                 let mut raw_sheets: Vec<RawSheet> = Vec::new();
-                let mut seen_names: Vec<String> = Vec::new();
+                let mut seen_names = BTreeSet::new();
                 let mut seen_ids: BTreeSet<u32> = BTreeSet::new();
                 let mut seen_parts: BTreeSet<String> = BTreeSet::new();
-                for sheet_node in element_children(child) {
+                for sheet_node in child.children().filter(Node::is_element) {
                     require_main_element(sheet_node, WORKBOOK_PART)?;
                     if sheet_node.tag_name().name() != "sheet" {
                         return Err(Error::Unsupported(format!(
                             "{WORKBOOK_PART}: <sheets> child <{}> is not supported",
                             sheet_node.tag_name().name()
+                        )));
+                    }
+                    if sheet_node.children().any(|node| node.is_element()) {
+                        return Err(Error::Unsupported(format!(
+                            "{WORKBOOK_PART}: <sheet> child elements are not supported"
                         )));
                     }
                     if let Some(attribute) =
@@ -2020,10 +2106,7 @@ fn parse_workbook_xml(
                         Error::Invalid(format!("{WORKBOOK_PART}: sheet without a name"))
                     })?;
                     crate::model::validate_sheet_name(sheet_name)?;
-                    if seen_names
-                        .iter()
-                        .any(|existing| sheet_names_equal(existing, sheet_name))
-                    {
+                    if !seen_names.insert(sheet_name.to_lowercase()) {
                         return Err(Error::Invalid(format!(
                             "{WORKBOOK_PART}: duplicate worksheet name {sheet_name:?}"
                         )));
@@ -2065,7 +2148,6 @@ fn parse_workbook_xml(
                             "{WORKBOOK_PART}: worksheet part {part:?} is used by two sheets"
                         )));
                     }
-                    seen_names.push(sheet_name.to_owned());
                     raw_sheets.push(RawSheet {
                         name: sheet_name.to_owned(),
                         sheet_id,
@@ -2156,13 +2238,6 @@ fn parse_workbook_xml(
             "{WORKBOOK_PART}: workbook must contain at least one worksheet"
         )));
     }
-    if sheets.len() > limits.max_sheets {
-        return Err(Error::LimitExceeded(format!(
-            "workbook has {} sheets; limit is {}",
-            sheets.len(),
-            limits.max_sheets
-        )));
-    }
     let active = active_tab.unwrap_or(0) as usize;
     if active >= sheets.len() {
         return Err(Error::Invalid(format!(
@@ -2240,7 +2315,7 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
     let mut total_uncompressed: usize = 0;
     let mut chart_bytes = 0;
     for index in 0..entry_count {
-        let mut file = archive
+        let file = archive
             .by_index(index)
             .map_err(|error| Error::Invalid(format!("cannot read ZIP entry {index}: {error}")))?;
         let name = file
@@ -2251,9 +2326,6 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             return Err(Error::Unsupported(format!(
                 "encrypted ZIP entry {name:?} is not supported"
             )));
-        }
-        if name.ends_with('/') {
-            continue;
         }
         if entries.contains_key(&name) {
             return Err(Error::Invalid(format!(
@@ -2271,56 +2343,56 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             .max_uncompressed_bytes
             .saturating_sub(total_uncompressed);
         let chart_part = name.starts_with("xl/charts/") || name.starts_with("xl/drawings/");
-        let mut part_limit = remaining.min(limits.max_part_bytes);
         if chart_part {
-            part_limit = part_limit
+            let chart_limit = remaining
                 .min(crate::charts::MAX_XML_BYTES)
                 .min(crate::charts::MAX_BOOK_XML.saturating_sub(chart_bytes));
-            if declared > part_limit as u64 {
+            if declared > chart_limit as u64 {
                 return Err(Error::LimitExceeded(
                     "chart XML exceeds remaining budget".into(),
                 ));
             }
-        }
-        let mut data = Vec::new();
-        let read_result = {
-            let mut limited = (&mut file).take((part_limit as u64).saturating_add(1));
-            limited.read_to_end(&mut data)
-        };
-        read_result.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData
-                && error
-                    .to_string()
-                    .contains("larger than its declared uncompressed size")
-            {
-                Error::LimitExceeded(format!(
-                    "part {name:?} decompresses beyond its declared uncompressed size"
-                ))
-            } else {
-                Error::Invalid(format!(
-                    "cannot decompress/verify ZIP entry {name:?}: {error}"
-                ))
-            }
-        })?;
-        if data.len() > part_limit {
-            if chart_part {
-                return Err(Error::LimitExceeded(
-                    "chart XML exceeds remaining budget".into(),
-                ));
-            }
-            if part_limit == limits.max_part_bytes {
-                return Err(Error::LimitExceeded(format!(
-                    "part {name:?} exceeds {} uncompressed bytes",
-                    limits.max_part_bytes
-                )));
-            }
+        } else if declared > remaining as u64 {
             return Err(Error::LimitExceeded(format!(
                 "uncompressed parts exceed {} bytes",
                 limits.max_uncompressed_bytes
             )));
         }
+        // Directory entries must be empty. Still probe a declared zero and
+        // verify its CRC, just as for any other entry.
+        if name.ends_with('/') && declared != 0 {
+            return Err(Error::Invalid(format!(
+                "ZIP directory {name:?} contains data"
+            )));
+        }
+        // The declaration now fits every applicable budget. Probe one byte
+        // past it so an understated size cannot consume the remaining budget.
+        let mut data = Vec::new();
+        let read_result = file.take(declared.saturating_add(1)).read_to_end(&mut data);
+        let actual = data.len();
+        let exceeded = read_result.as_ref().is_err_and(|error| {
+            error.kind() == std::io::ErrorKind::InvalidData
+                && error
+                    .to_string()
+                    .contains("larger than its declared uncompressed size")
+        });
+        if exceeded || actual as u64 > declared {
+            return Err(Error::LimitExceeded(format!(
+                "part {name:?} decompresses beyond its declared uncompressed size"
+            )));
+        }
+        read_result.map_err(|error| {
+            Error::Invalid(format!(
+                "cannot decompress/verify ZIP entry {name:?}: {error}"
+            ))
+        })?;
+        if (actual as u64) < declared {
+            return Err(Error::Invalid(format!(
+                "part {name:?} is shorter than its declared uncompressed size"
+            )));
+        }
         total_uncompressed = total_uncompressed
-            .checked_add(data.len())
+            .checked_add(actual)
             .ok_or_else(|| Error::LimitExceeded("uncompressed size overflow".to_owned()))?;
         if total_uncompressed > limits.max_uncompressed_bytes {
             return Err(Error::LimitExceeded(format!(
@@ -2329,10 +2401,11 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
             )));
         }
         if chart_part {
-            chart_bytes += data.len();
+            chart_bytes += actual;
         }
         entries.insert(name, data);
     }
+    entries.retain(|name, _| !name.ends_with('/'));
 
     for required in [
         CONTENT_TYPES_PART,
@@ -2545,9 +2618,10 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         }
         for rule in &mut parsed.conditional_formats {
             if let Some(dxf_id) = rule.dxf_id {
-                if let Some(style) = styles.dxf(dxf_id) {
-                    rule.style = style.clone();
-                }
+                let style = styles.dxf(dxf_id).ok_or_else(|| {
+                    Error::Invalid(format!("{}: cfRule has missing dxfId {dxf_id}", raw.part))
+                })?;
+                rule.style = style.clone();
             }
         }
         for (addr, end_opt) in parsed.array_anchors {
@@ -2606,9 +2680,16 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         });
     }
     validate_tables(&tables, sheets.len())?;
-    // Validate that every sheet-scoped defined name references an existing sheet.
+    // Use the same parsed scope and Unicode key as public lookup and recalculation.
     if let Some(raw_names) = meta.defined_names.as_deref() {
+        let mut seen_names = BTreeSet::new();
         for entry in crate::names::parse_defined_names(Some(raw_names))? {
+            if !seen_names.insert((entry.local_sheet_id, entry.name.to_lowercase())) {
+                return Err(Error::Invalid(format!(
+                    "{WORKBOOK_PART}: duplicate definedName {:?} in the same scope",
+                    entry.name
+                )));
+            }
             if let Some(scope) = entry.local_sheet_id {
                 if scope >= sheets.len() {
                     return Err(Error::Invalid(format!(
@@ -2675,6 +2756,11 @@ fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Resu
         conditional_formats,
         undo: crate::undo::UndoHistory::default(),
     };
+    for table in &book.tables {
+        for formula in table.formulas() {
+            book.validate_formula(normalize_formula(formula))?;
+        }
+    }
     annotations::read(&mut book, &entries, &workbook_rels.annotations)?;
     crate::pivot::display::quarantine(&mut book)?;
     for def in chart_defs {
@@ -2785,38 +2871,40 @@ mod tests {
         updated
     }
 
-    fn forge_encrypted_flag(zip: &[u8], target: &str) -> Vec<u8> {
+    fn zip_header_offsets(zip: &[u8], target: &str) -> (usize, usize) {
         const CENTRAL: &[u8; 4] = b"PK\x01\x02";
         const LOCAL: &[u8; 4] = b"PK\x03\x04";
-        let mut forged = zip.to_vec();
         let mut start = 0usize;
-        while start + 46 <= forged.len() {
-            if &forged[start..start + 4] == CENTRAL {
-                let name_len =
-                    u16::from_le_bytes([forged[start + 28], forged[start + 29]]) as usize;
+        while start + 46 <= zip.len() {
+            if &zip[start..start + 4] == CENTRAL {
+                let name_len = u16::from_le_bytes([zip[start + 28], zip[start + 29]]) as usize;
                 let name_start = start + 46;
-                if name_start + name_len <= forged.len()
-                    && &forged[name_start..name_start + name_len] == target.as_bytes()
-                {
-                    forged[start + 8] |= 1;
+                if zip.get(name_start..name_start + name_len) == Some(target.as_bytes()) {
                     let local_offset = u32::from_le_bytes([
-                        forged[start + 42],
-                        forged[start + 43],
-                        forged[start + 44],
-                        forged[start + 45],
+                        zip[start + 42],
+                        zip[start + 43],
+                        zip[start + 44],
+                        zip[start + 45],
                     ]) as usize;
                     assert!(
-                        local_offset + 8 <= forged.len()
-                            && &forged[local_offset..local_offset + 4] == LOCAL,
+                        local_offset + 30 <= zip.len()
+                            && &zip[local_offset..local_offset + 4] == LOCAL,
                         "local header for {target}"
                     );
-                    forged[local_offset + 6] |= 1;
-                    return forged;
+                    return (start, local_offset);
                 }
             }
             start += 1;
         }
         panic!("central directory entry for {target} not found");
+    }
+
+    fn forge_encrypted_flag(zip: &[u8], target: &str) -> Vec<u8> {
+        let (central, local) = zip_header_offsets(zip, target);
+        let mut forged = zip.to_vec();
+        forged[central + 8] |= 1;
+        forged[local + 6] |= 1;
+        forged
     }
 
     fn parse_sheet_with_styles(
@@ -2908,6 +2996,328 @@ mod tests {
             format!("{prefix}{expected}")
         };
         assert_eq!(rendered, expected_full);
+    }
+
+    #[test]
+    fn deflated_package_accepts_exact_limits_and_refuses_one_byte_over() -> Result<()> {
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = worksheet_rows(&" ".repeat(64 * 1024));
+        let entries = replace_text(&minimal_entries(), part, &xml);
+        let bytes = zip_map(&entries);
+        assert!(bytes.len() < xml.len() / 10);
+        let limits = Limits {
+            max_package_bytes: bytes.len(),
+            max_part_bytes: xml.len(),
+            max_uncompressed_bytes: entries.values().map(Vec::len).sum(),
+            ..Limits::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bounds.xlsx");
+        std::fs::write(&path, &bytes)?;
+        Workbook::open_with_limits(&path, &limits)?;
+        for reduced in [
+            Limits {
+                max_package_bytes: bytes.len() - 1,
+                ..limits.clone()
+            },
+            Limits {
+                max_part_bytes: xml.len() - 1,
+                ..limits.clone()
+            },
+            Limits {
+                max_uncompressed_bytes: limits.max_uncompressed_bytes - 1,
+                ..limits
+            },
+        ] {
+            assert!(matches!(
+                Workbook::open_with_limits(&path, &reduced),
+                Err(Error::LimitExceeded(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zip_directory_must_be_empty_and_pass_stream_checks() -> Result<()> {
+        let name = "folder/";
+        let mut empty = package_with_part(name, &[]);
+        Workbook::from_bytes(&empty)?;
+        let (central, local) = zip_header_offsets(&empty, name);
+        empty[central + 16] ^= 1;
+        empty[local + 14] ^= 1;
+        assert!(matches!(
+            Workbook::from_bytes(&empty),
+            Err(Error::Invalid(_))
+        ));
+
+        // Rename a regular entry in both headers to disguise its payload.
+        let mut entries = minimal_entries();
+        entries.insert("folderX".into(), vec![0; 64 * 1024]);
+        let mut bytes = zip_map(&entries);
+        let (central, local) = zip_header_offsets(&bytes, "folderX");
+        for start in [central + 46, local + 30] {
+            bytes[start..start + name.len()].copy_from_slice(name.as_bytes());
+        }
+        let limits = Limits {
+            max_part_bytes: 4096,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&bytes, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            Workbook::from_bytes(&bytes),
+            Err(Error::Invalid(_))
+        ));
+        bytes[central + 24..central + 28].fill(0);
+        bytes[local + 22..local + 26].fill(0);
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&bytes, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deflated_part_must_match_its_declared_size_within_budget() -> Result<()> {
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = worksheet_rows(&" ".repeat(64 * 1024));
+        let entries = replace_text(&minimal_entries(), part, &xml);
+        let bytes = zip_map(&entries);
+        Workbook::from_bytes(&bytes)?;
+        let (central, local) = zip_header_offsets(&bytes, part);
+        let forge = |declared: u32| {
+            let mut forged = bytes.clone();
+            forged[central + 24..central + 28].copy_from_slice(&declared.to_le_bytes());
+            forged[local + 22..local + 26].copy_from_slice(&declared.to_le_bytes());
+            forged
+        };
+        assert!(matches!(
+            Workbook::from_bytes(&forge(1)),
+            Err(Error::LimitExceeded(_))
+        ));
+        let overstated = forge(xml.len() as u32 + 1);
+        assert!(matches!(
+            Workbook::from_bytes(&overstated),
+            Err(Error::Invalid(_))
+        ));
+        // The last part fits by actual length, but its declared length must
+        // trip the aggregate limit before decompression.
+        let limits = Limits {
+            max_uncompressed_bytes: entries.values().map(Vec::len).sum(),
+            ..Limits::default()
+        };
+        assert!(matches!(
+            Workbook::from_bytes_with_limits(&overstated, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_xml_fails_with_the_offending_part() {
+        for (part, xml) in [
+            (WORKBOOK_PART, workbook_xml("<sheets>")),
+            (WORKBOOK_RELS_PART, rels("<x:Relationship/>")),
+            ("xl/worksheets/sheet1.xml", worksheet_rows("<row></c>")),
+        ] {
+            let bytes = package_with_part(part, xml.as_bytes());
+            let prefix = format!("{part}: malformed XML");
+            assert!(matches!(
+                Workbook::from_bytes(&bytes),
+                Err(Error::Invalid(message)) if message.starts_with(&prefix)
+            ));
+        }
+    }
+
+    #[test]
+    fn workbook_metadata_rejects_dangling_relationships_by_namespace() {
+        let sheet = r#"<sheets><sheet name="First" sheetId="1" r:id="rId1"/></sheets>"#;
+        let attr = format!(r#"xmlns:link="{OFFICE_REL_NS}" link:id="missing""#);
+        for xml in [
+            workbook_xml(sheet).replacen("<workbook ", &format!("<workbook {attr} "), 1),
+            workbook_xml(&format!("<fileVersion {attr}/>{sheet}")),
+            workbook_xml(&format!(
+                r#"<fileVersion><x r:embed="missing"/></fileVersion>{sheet}"#
+            )),
+            workbook_xml(&format!(r#"<workbookPr date1904="1" {attr}/>{sheet}"#)),
+            workbook_xml(&format!(
+                "<bookViews {attr}><workbookView/></bookViews>{sheet}"
+            )),
+            workbook_xml(&sheet.replace("<sheets>", &format!("<sheets {attr}>"))),
+            workbook_xml(&sheet.replace("/>", r#"><x r:id="missing"/></sheet>"#)),
+            workbook_xml(&format!("{sheet}<definedNames {attr}/>")),
+            workbook_xml(&format!("{sheet}<calcPr {attr}/>")),
+        ] {
+            let bytes = package_with_part(WORKBOOK_PART, xml.as_bytes());
+            assert!(
+                matches!(Workbook::from_bytes(&bytes), Err(Error::Unsupported(_))),
+                "{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn workbook_namespaces_bind_by_uri_and_date1904_is_unqualified() -> Result<()> {
+        let sheet = format!(
+            r#"<sheets><sheet xmlns:link="{OFFICE_REL_NS}" name="First" sheetId="1" link:id="rId1"/></sheets>"#
+        );
+        let xml = workbook_xml(&format!(r#"<workbookPr date1904="true"/>{sheet}"#));
+        let book = Workbook::from_bytes(&package_with_part(WORKBOOK_PART, xml.as_bytes()))?;
+        assert!(Workbook::from_bytes(&book.to_bytes()?)?.date1904());
+
+        for body in [
+            sheet.replace(OFFICE_REL_NS, "urn:foreign"),
+            format!(r#"<workbookPr xmlns:x="urn:foreign" x:date1904="1"/>{sheet}"#),
+            format!(r#"<workbookPr xmlns:x="urn:foreign" date1904="0" x:date1904="1"/>{sheet}"#),
+        ] {
+            let bytes = package_with_part(WORKBOOK_PART, workbook_xml(&body).as_bytes());
+            assert!(matches!(
+                Workbook::from_bytes(&bytes),
+                Err(Error::Unsupported(_))
+            ));
+        }
+        let xml = worksheet_rows(r#"<row><c><v xmlns="urn:foreign">1</v></c></row>"#);
+        let bytes = package_with_part("xl/worksheets/sheet1.xml", xml.as_bytes());
+        assert!(matches!(
+            Workbook::from_bytes(&bytes),
+            Err(Error::Unsupported(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_format_rejects_missing_differential_style() {
+        let xml = worksheet_xml(
+            r#"<sheetData/><conditionalFormatting sqref="A1">
+                <cfRule type="expression" priority="1" dxfId="0"><formula>1</formula></cfRule>
+            </conditionalFormatting>"#,
+        );
+        let bytes = package_with_part("xl/worksheets/sheet1.xml", xml.as_bytes());
+        assert!(matches!(
+            Workbook::from_bytes(&bytes),
+            Err(Error::Invalid(message)) if message.contains("missing dxfId 0")
+        ));
+    }
+
+    #[test]
+    fn worksheet_layout_rejects_dangling_relationships_by_namespace() {
+        for body in [
+            r#"<worksheet link:id="missing"><sheetData/></worksheet>"#,
+            r#"<worksheet><dimension ref="A1" link:id="missing"/><sheetData/></worksheet>"#,
+            r#"<worksheet><sheetData/><dataValidations>
+                <dataValidation sqref="A1" link:id="missing"/>
+            </dataValidations></worksheet>"#,
+            r#"<worksheet><sheetData/><conditionalFormatting sqref="A1">
+                <cfRule type="expression" priority="1" link:id="missing"><formula>1</formula></cfRule>
+            </conditionalFormatting></worksheet>"#,
+            r#"<worksheet><sheetData/><tableParts link:id="missing"/></worksheet>"#,
+            r#"<worksheet><sheetData/><tableParts>
+                <tablePart link:id="rId1" link:embed="missing"/>
+            </tableParts></worksheet>"#,
+            r#"<worksheet><sheetData link:id="missing"/></worksheet>"#,
+            r#"<worksheet><sheetData><row link:id="missing"/></sheetData></worksheet>"#,
+            r#"<worksheet><sheetData/><mergeCells link:id="missing"/></worksheet>"#,
+            r#"<worksheet><sheetData/><mergeCells>
+                <mergeCell ref="A1:B1" link:id="missing"/>
+            </mergeCells></worksheet>"#,
+        ] {
+            let xml = body.replace(
+                "<worksheet",
+                &format!(r#"<worksheet xmlns="{MAIN_NS}" xmlns:link="{OFFICE_REL_NS}""#),
+            );
+            assert!(
+                matches!(parse_sheet_xml(&xml), Err(Error::Unsupported(_))),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn sheet_data_prefixes_stay_scoped_to_preserved_rows() -> Result<()> {
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = format!(
+            r#"<worksheet xmlns="{MAIN_NS}" xmlns:x="urn:outer">
+                <sheetData xmlns:x="urn:inner" xmlns:y="urn:local">
+                    <row x:flag="1" y:flag="2"><c><v>42</v></c></row>
+                </sheetData>
+            </worksheet>"#
+        );
+        let book = Workbook::from_bytes(&package_with_part(part, xml.as_bytes()))?;
+        let bytes = book.to_bytes()?;
+        let mut archive = open_archive(&bytes, &Limits::default())?;
+        let mut saved = String::new();
+        archive
+            .by_name(part)
+            .expect("worksheet")
+            .read_to_string(&mut saved)?;
+        let document = parse_xml(&saved, part)?;
+        let root = document.root_element();
+        assert_eq!(root.lookup_namespace_uri(Some("x")), Some("urn:outer"));
+        assert_eq!(root.lookup_namespace_uri(Some("y")), None);
+        let row = root
+            .descendants()
+            .find(|node| node.has_tag_name((MAIN_NS, "row")))
+            .expect("preserved row");
+        assert_eq!(row.attribute(("urn:inner", "flag")), Some("1"));
+        assert_eq!(row.attribute(("urn:local", "flag")), Some("2"));
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_literals_and_formula_caches_round_trip_bit_for_bit() -> Result<()> {
+        for (decimal, expected) in [
+            ("-0", -0.0),
+            ("5e-324", f64::from_bits(1)),
+            ("1.0000000000000002", 1.0 + f64::EPSILON),
+            ("9007199254740991", 9_007_199_254_740_991.0),
+            ("1.7976931348623157e308", f64::MAX),
+        ] {
+            let xml = worksheet_rows(&format!(
+                "<row><c><v>{decimal}</v></c><c><f>A1</f><v>{decimal}</v></c></row>"
+            ));
+            let bytes = package_with_part("xl/worksheets/sheet1.xml", xml.as_bytes());
+            let book = Workbook::from_bytes(&bytes)?;
+            let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+            for candidate in [&book, &reopened] {
+                for column in 1..=2 {
+                    let addr = CellAddr::new(1, column)?;
+                    let Some(CellValue::Number(value)) = candidate.effective_value(0, addr) else {
+                        panic!("missing numeric value for {decimal} at {addr}");
+                    };
+                    assert_eq!(value.to_bits(), expected.to_bits(), "{decimal} at {addr}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn date_serials_preserve_epoch_fraction_and_phantom_day_on_reopen() -> Result<()> {
+        let addr = CellAddr::from_a1("A1")?;
+        for (date1904, serial, day) in [
+            (false, 59.5, (1900, 2, 28)),
+            (false, 60.5, (1900, 2, 29)),
+            (false, 61.5, (1900, 3, 1)),
+            (false, 1462.125, (1904, 1, 1)),
+            (true, 0.125, (1904, 1, 1)),
+            (true, 59.5, (1904, 2, 29)),
+            (true, 60.5, (1904, 3, 1)),
+        ] {
+            let mut book = Workbook::new();
+            book.set_date_1904(date1904)?;
+            book.set_cell_value(0, addr, CellValue::Date(ExcelDate::from_serial(serial)?))?;
+            let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+            assert_eq!(reopened.date1904(), date1904);
+            let Some(CellValue::Date(date)) = reopened.effective_value(0, addr) else {
+                panic!("lost date style for serial {serial}");
+            };
+            assert_eq!(date.serial().to_bits(), serial.to_bits());
+            assert_eq!(reopened.serial_day(date.serial())?, day);
+            assert_eq!(date.to_ymd(), (day != (1900, 2, 29)).then_some(day));
+        }
+        Ok(())
     }
 
     #[test]
@@ -3418,6 +3828,29 @@ mod tests {
     }
 
     #[test]
+    fn relationship_ids_cannot_be_empty_or_contain_whitespace() -> Result<()> {
+        for id in ["", " ", "r Id1"] {
+            let mut entries = minimal_entries();
+            for part in [WORKBOOK_PART, WORKBOOK_RELS_PART] {
+                let xml = read_part_utf8(&entries, part)?.replace("rId1", id);
+                entries.insert(part.into(), xml.into_bytes());
+            }
+            assert!(matches!(
+                Workbook::from_bytes(&zip_map(&entries)),
+                Err(Error::Invalid(message)) if message.contains("invalid relationship Id")
+            ));
+            let root = rels(&relationship(id, REL_TYPE_OFFICE_DOCUMENT, WORKBOOK_PART));
+            assert!(matches!(parse_root_rels(&root), Err(Error::Invalid(_))));
+            let sheet = rels(&relationship(id, REL_TYPE_TABLE, "../tables/table1.xml"));
+            assert!(matches!(
+                parse_sheet_rels(&sheet, "sheet.rels", 1, &mut BTreeSet::new()),
+                Err(Error::Invalid(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workbook_rels_accepts_supported_shapes_and_reports_errors() {
         let valid = rels(&format!(
             "{}{}{}{}",
@@ -3729,6 +4162,45 @@ mod tests {
             assert_error(&error, &expected);
             assert_eq!(error.is_unsupported(), unsupported, "{expected}");
         }
+    }
+
+    #[test]
+    fn macro_content_types_are_refused_regardless_of_case() {
+        for declaration in [
+            r#"<Default Extension="bin" ContentType="application/vnd.ms-office.VBAPROJECT"/>"#,
+            r#"<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.ms-excel.sheet.macroenabled.main+xml"/>"#,
+        ] {
+            let xml = content_types(&format!(
+                r#"<Override PartName="/xl/workbook.xml" ContentType="{CONTENT_TYPE_WORKBOOK}"/>{declaration}"#
+            ));
+            assert!(matches!(
+                validate_content_types(&xml),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn content_types_require_unique_nonempty_mapping_keys() -> Result<()> {
+        let entries = minimal_entries();
+        let types = read_part_utf8(&entries, CONTENT_TYPES_PART)?;
+        Workbook::from_bytes(&zip_map(&entries))?;
+        for extra in [
+            r#"<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/XL/WORKBOOK.XML" ContentType="application/xml"/>"#,
+            r#"<Override PartName="" ContentType="application/xml"/>"#,
+            r#"<Default Extension="XML" ContentType="text/xml"/>"#,
+            r#"<Default Extension=" " ContentType="text/xml"/>"#,
+            r#"<Default ContentType="text/xml"/>"#,
+        ] {
+            let xml = types.replace("</Types>", &format!("{extra}</Types>"));
+            let bytes = package_with_part(CONTENT_TYPES_PART, xml.as_bytes());
+            assert!(
+                matches!(Workbook::from_bytes(&bytes), Err(Error::Invalid(_))),
+                "{extra}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -4202,6 +4674,21 @@ mod tests {
     }
 
     #[test]
+    fn cell_payloads_reject_ambiguous_values_and_unsupported_blank_types() -> Result<()> {
+        for payload in ["<v>42</v><is><t>a</t></is>", "<is><t>a</t></is><v>42</v>"] {
+            let xml = worksheet_rows(&format!(r#"<row><c t="inlineStr">{payload}</c></row>"#));
+            assert!(matches!(parse_sheet_xml(&xml), Err(Error::Invalid(_))));
+        }
+        for kind in ["d", "unknown"] {
+            let xml = worksheet_rows(&format!(r#"<row><c t="{kind}"/></row>"#));
+            assert!(matches!(parse_sheet_xml(&xml), Err(Error::Unsupported(_))));
+        }
+        let (rows, _) = parse_sheet_xml(&worksheet_rows(r#"<row><c t="n"/></row>"#))?;
+        assert_eq!(rows[&1].cells[&1].value, CellValue::Empty);
+        Ok(())
+    }
+
+    #[test]
     fn parse_sheet_data_and_cell_covers_row_and_cell_errors() {
         let cases = [
             (
@@ -4549,6 +5036,23 @@ mod tests {
             error.to_string(),
             "unsupported spreadsheet content (keep the original): p: nested element <nested> is not supported"
         );
+    }
+
+    #[test]
+    fn sheet_limit_precedes_name_and_relationship_validation() {
+        let limits = Limits {
+            max_sheets: 1,
+            ..Limits::default()
+        };
+        let xml = workbook_xml(
+            r#"<sheets><sheet name="First" sheetId="1" r:id="rId1"/>
+            <sheet name="first" sheetId="2" r:id="missing"/></sheets>"#,
+        );
+        assert!(matches!(
+            parse_workbook_xml(&xml, &worksheet_rels_map(), &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(parse_book(&xml), Err(Error::Invalid(_))));
     }
 
     #[test]

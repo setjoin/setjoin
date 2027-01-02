@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, within } from '@testing-library/svelte/svelte5';
 import ReadingPane, { type ReadingPaneActions } from './ReadingPane.svelte';
+import { composeStore } from '$lib/stores/compose';
 import type { Email, Mailbox } from '$lib/types/jmap';
 
 // Control isNative() so watermark tests can enable the native path.
@@ -15,6 +16,7 @@ import { isNative } from '$lib/native';
 import { offline } from '$lib/offline/state.svelte';
 import { e5ui } from '$lib/offline/e5ui.svelte';
 import { tick } from 'svelte';
+import { t } from '$lib/i18n';
 import { protectRead } from '$lib/mail/protectedMail';
 import { printMessage } from '$lib/mail/printMessage';
 import { assistComplete } from '$lib/jmap/client';
@@ -165,6 +167,46 @@ describe('ReadingPane', () => {
 		expect(tagBlock!.textContent).toContain('Finance');
 		expect(tagBlock!.textContent).not.toContain('Inbox');
 		expect(tagBlock!.textContent).not.toContain('Trash');
+	});
+
+	it('shows a user Archive chip and picker entry while excluding the system folder', async () => {
+		const onAddTag = vi.fn();
+		const onRemoveTag = vi.fn();
+		const label = { ...makeTag('label', 'Archive'), role: 'archive', myRights: { mayRename: true } };
+		const folder = { ...makeTag('system', 'Archive'), role: 'archive', myRights: { mayRename: false } };
+		const view = render(ReadingPane, {
+			email: makeEmail({ mailboxIds: { label: true, system: true } }),
+			mailboxes: [folder, label], currentRole: 'inbox', actions: acts({ onAddTag, onRemoveTag }),
+		});
+		await fireEvent.click(view.getByRole('button', { name: 'Remove tag Archive' }));
+		expect(onRemoveTag).toHaveBeenCalledWith('label');
+		await fireEvent.click(view.getByRole('button', { name: '+ tag' }));
+		const picker = within(view.getByRole('region', { name: 'Tags' }));
+		await fireEvent.click(picker.getByRole('button', { name: /Archive/ }));
+		expect(onAddTag).toHaveBeenCalledWith('label');
+	});
+
+	it('keeps tag input local to its mailbox and ignores IME confirmation', async () => {
+		const onCreateTag = vi.fn();
+		const view = render(ReadingPane, {
+			accountId: '42', email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onCreateTag }),
+		});
+		const open = () => fireEvent.click(view.getByRole('button', { name: '+ tag' }));
+		await open();
+		const input = view.getByPlaceholderText('Create new tag...');
+		await fireEvent.input(input, { target: { value: 'Pending' } });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+		expect(onCreateTag).not.toHaveBeenCalled();
+		expect(input).toHaveValue('Pending');
+		await view.rerender({ accountId: '77' });
+		expect(view.queryByRole('region', { name: 'Tags' })).toBeNull();
+		await open();
+		const next = view.getByPlaceholderText('Create new tag...');
+		expect(next).toHaveValue('');
+		await fireEvent.input(next, { target: { value: 'Current' } });
+		await fireEvent.keyDown(next, { key: 'Enter' });
+		expect(onCreateTag).toHaveBeenCalledExactlyOnceWith('Current');
 	});
 
 	it('renders breadcrumb label for nested tags', () => {
@@ -382,6 +424,44 @@ describe('ReadingPane', () => {
 		expect(onVoteResponse).toHaveBeenCalledWith('Approve');
 	});
 
+	it('withdraws vote replies and forwarding macros when compose access is revoked', async () => {
+		const onVoteResponse = vi.fn();
+		const view = render(ReadingPane, {
+			email: makeEmail({ voteOptions: ['Approve'] }), mailboxes: [], currentRole: null,
+			actions: acts({ onVoteResponse, onApplyQuickStep: vi.fn() }),
+			quickSteps: [{ id: '1', name: 'Send copy', icon: 'Zap', position: 0, actions: [{ type: 'forward_to' }] }],
+		});
+		const vote = () => view.getByRole('button', { name: 'Approve' });
+		expect(vote()).toBeEnabled();
+		expect(view.getByText('Send copy')).toBeVisible();
+		await view.rerender({ composeDisabled: true, composeDisabledReason: 'Read only' });
+		expect(vote()).toBeDisabled();
+		await fireEvent.click(vote());
+		expect(onVoteResponse).not.toHaveBeenCalled();
+		expect(view.queryByText('Send copy')).toBeNull();
+		await view.rerender({ composeDisabled: false });
+		await fireEvent.click(vote());
+		expect(onVoteResponse).toHaveBeenCalledExactlyOnceWith('Approve');
+		expect(view.getByText('Send copy')).toBeVisible();
+	});
+
+	it('only accepts a vote from the selected message in a thread', async () => {
+		const onVoteResponse = vi.fn();
+		const selected = makeEmail({ id: 'selected' });
+		const poll = makeEmail({ id: 'poll', voteOptions: ['Approve'] });
+		const view = render(ReadingPane, {
+			email: selected, emails: [selected, poll], mailboxes: [], currentRole: null,
+			actions: acts({ onVoteResponse }),
+		});
+		const vote = view.getByRole('button', { name: 'Approve' });
+		expect(vote).toBeDisabled();
+		await fireEvent.click(vote);
+		expect(onVoteResponse).not.toHaveBeenCalled();
+		await view.rerender({ email: poll });
+		await fireEvent.click(view.getByRole('button', { name: 'Approve' }));
+		expect(onVoteResponse).toHaveBeenCalledExactlyOnceWith('Approve');
+	});
+
 	it('renders a download anchor per non-previewable attachment (href + download + filename)', () => {
 		// A non-previewable type (zip) stays a download <a>; image/PDF now open a preview
 		// dialog (covered in the "attachment preview" describe below).
@@ -420,6 +500,22 @@ describe('ReadingPane', () => {
 		expect(names.length).toBe(2);
 		expect(names[0].textContent).toBe('invoice-2384.pdf');
 		expect(names[1].textContent).toBe('notes.txt');
+	});
+
+	it('keeps separate downloads for attachment parts sharing a blob', () => {
+		const names = ['first.txt', 'second.txt'];
+		const view = render(ReadingPane, {
+			email: makeEmail({
+				hasAttachment: true,
+				attachments: names.map(name => ({ blobId: 'shared', name, type: 'text/plain' })),
+			}),
+			mailboxes: [], currentRole: null, actions: acts(), accountId: 'acc1',
+		});
+		for (const name of names) {
+			const link = view.getByRole('link', { name: `Download ${name}` });
+			expect(link).toHaveAttribute('download', name);
+			expect(link).toHaveAttribute('href', `/jmap/download/acc1/shared/${name}?type=application/octet-stream`);
+		}
 	});
 
 	it('renders the "Save all" zip anchor only when there is more than one attachment', () => {
@@ -626,6 +722,16 @@ describe('ReadingPane — A2 triage actions', () => {
 		expect(onFollowUp).toHaveBeenCalledOnce();
 		const sel = onFollowUp.mock.calls[0][0];
 		expect(sel.dueAt instanceof Date).toBe(true);
+	});
+
+	it.each(['reminders.snooze', 'triage.follow_up'] as const)('closes %s when the selected message changes', async label => {
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onFollowUp: vi.fn() }),
+		});
+		await fireEvent.click(view.getByRole('button', { name: t(label) }));
+		expect(view.container.querySelector('.sj-reading-pane__snooze-dropdown')).toBeInTheDocument();
+		await view.rerender({ email: makeEmail({ id: 'e2' }) });
+		expect(view.container.querySelector('.sj-reading-pane__snooze-dropdown')).toBeNull();
 	});
 
 	it('shows a due-date chip when flagDueAt is set', () => {
@@ -858,8 +964,63 @@ describe('ReadingPane — print (Feature 2)', () => {
 });
 
 describe('ReadingPane — read-receipt $effect (Track A MDN privacy)', () => {
+	it('scopes expansion, sender details and read receipts to the mailbox even when IDs repeat', async () => {
+		const onReadReceipt = vi.fn();
+		const onMarkSeen = vi.fn();
+		const email = makeEmail({ keywords: {}, readReceiptRequested: true });
+		const view = render(ReadingPane, {
+			accountId: '42', email, mailboxes: [], currentRole: null,
+			actions: acts({ onReadReceipt, onMarkSeen }), readReceiptPolicy: 'ask',
+		});
+		await fireEvent.click(bannerButton(view.container, 'Send'));
+		const sender = view.getByRole('button', { name: 'Sender details' });
+		await view.rerender({ accountId: '77', email: makeEmail({ keywords: {}, readReceiptRequested: false }) });
+		expect(view.getByRole('button', { name: 'Sender details' })).not.toBe(sender);
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		expect(onMarkSeen).toHaveBeenCalledTimes(2);
+		await view.rerender({ accountId: '42', email });
+		expect(view.container.querySelector(bannerSelector)).toBeInTheDocument();
+		expect(onMarkSeen).toHaveBeenCalledTimes(3);
+		expect(onReadReceipt).toHaveBeenCalledExactlyOnceWith(true);
+	});
+
 	// The consent banner is a role="region" labelled by the privacy prompt string.
 	const bannerSelector = '[role="region"][aria-label="Send a read receipt?"]';
+
+	it('withdraws a pending receipt prompt when policy or request changes on the same message', async () => {
+		const onReadReceipt = vi.fn();
+		const email = makeEmail({ readReceiptRequested: true });
+		const view = render(ReadingPane, {
+			email, mailboxes: [], currentRole: null, actions: acts({ onReadReceipt }), readReceiptPolicy: 'ask',
+		});
+		expect(view.container.querySelector(bannerSelector)).toBeInTheDocument();
+		await view.rerender({ readReceiptPolicy: 'never' });
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		await view.rerender({ readReceiptPolicy: 'ask' });
+		expect(view.container.querySelector(bannerSelector)).toBeInTheDocument();
+		await view.rerender({ email: { ...email, readReceiptRequested: false } });
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		expect(onReadReceipt).not.toHaveBeenCalled();
+		await view.rerender({ email });
+		await fireEvent.click(bannerButton(view.container, "Don't send"));
+		await view.rerender({ readReceiptPolicy: 'always' });
+		expect(onReadReceipt).toHaveBeenCalledExactlyOnceWith(false);
+	});
+
+	it('sends once when a receipt request arrives after the message opens', async () => {
+		const onReadReceipt = vi.fn();
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null,
+			actions: acts({ onReadReceipt }), readReceiptPolicy: 'always',
+		});
+		expect(onReadReceipt).not.toHaveBeenCalled();
+		await view.rerender({ email: makeEmail({ readReceiptRequested: true }) });
+		expect(onReadReceipt).toHaveBeenCalledExactlyOnceWith(true);
+		await view.rerender({ readReceiptPolicy: 'ask' });
+		expect(view.container.querySelector(bannerSelector)).toBeNull();
+		await view.rerender({ readReceiptPolicy: 'always' });
+		expect(onReadReceipt).toHaveBeenCalledTimes(1);
+	});
 
 	it("policy 'always' + receipt requested → auto-fires onReadReceipt(true), no banner", () => {
 		const onReadReceipt = vi.fn();
@@ -1242,6 +1403,40 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			expect(queryByRole('button', { name: 'Show original' })).toBeNull();
 		});
 
+		it('keeps a dismissed completion from replacing a newer translation', async () => {
+			const late = Promise.withResolvers<string>();
+			vi.mocked(assistComplete).mockReturnValueOnce(late.promise).mockResolvedValueOnce('Current translation');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const run = async (name: string) => {
+				await fireEvent.click(view.getByRole('button', { name: 'Assist' }));
+				await fireEvent.click(await view.findByRole('menuitem', { name }));
+			};
+			await run('Summarize');
+			const dismiss = t('mail.summarize_dismiss');
+			await fireEvent.click(view.getByRole('button', { name: dismiss }));
+			expect(view.queryByRole('button', { name: dismiss })).toBeNull();
+			await run('Translate');
+			expect(await view.findByText('Current translation')).toBeInTheDocument();
+			late.resolve('Old summary');
+			await late.promise;
+			await tick();
+			expect(view.queryByText('Old summary')).toBeNull();
+			expect(view.getByText('Current translation')).toBeInTheDocument();
+		});
+
+		it('rejects oversized UTF-8 prompts for both summary and smart replies before dispatch', async () => {
+			const view = render(ReadingPane, {
+				email: makeEmail({ bodyText: '界'.repeat(180_000) }), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			await fireEvent.focus(view.container.querySelector('textarea')!);
+			await fireEvent.click(view.getByRole('button', { name: 'Assist' }));
+			await fireEvent.click(await view.findByRole('menuitem', { name: 'Summarize' }));
+			expect(view.getByText(t('mail.assist_too_long'))).toBeInTheDocument();
+			expect(assistComplete).not.toHaveBeenCalled();
+		});
+
 		it('mirrors the failure copy per mode (translate vs summarize)', async () => {
 			vi.mocked(assistComplete).mockRejectedValue(new Error('boom'));
 			const { getByRole, findByRole, findByText } = render(ReadingPane, {
@@ -1272,6 +1467,84 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			expect(chips).toHaveLength(3);
 			await fireEvent.click(chips[0]);
 			expect(textarea.value).toBe('Sounds good');
+		});
+
+		it('preserves times, percentages and signed amounts when removing list markers', async () => {
+			vi.mocked(assistComplete).mockResolvedValue('10:30 works\n2) 100% agreed\n- "-5 is fine"');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const input = view.container.querySelector('textarea')!;
+			await fireEvent.focus(input);
+			const chips = await view.findAllByRole('button', { name: /Use suggested reply/ });
+			expect(chips.map(chip => chip.textContent?.trim())).toEqual(['10:30 works', '100% agreed', '-5 is fine']);
+			await fireEvent.click(chips[0]);
+			expect(input).toHaveValue('10:30 works');
+		});
+
+		it('shares a pending suggestion lookup across refocus and ignores it after an edit', async () => {
+			const late = Promise.withResolvers<string>();
+			vi.mocked(assistComplete).mockReturnValueOnce(late.promise).mockResolvedValueOnce('Current');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const input = view.container.querySelector('textarea')!;
+			await fireEvent.focus(input);
+			await fireEvent.blur(input);
+			await view.rerender({ email: makeEmail(), actions: acts() });
+			await fireEvent.focus(input);
+			expect(assistComplete).toHaveBeenCalledOnce();
+			await fireEvent.input(input, { target: { value: 'Draft' } });
+			await fireEvent.input(input, { target: { value: '' } });
+			await fireEvent.blur(input);
+			await fireEvent.focus(input);
+			const chip = await view.findByRole('button', { name: /Use suggested reply/ });
+			late.resolve('Stale');
+			await late.promise;
+			await tick();
+			expect(chip).toBeInTheDocument();
+			expect(chip).toHaveTextContent('Current');
+			await fireEvent.input(input, { target: { value: 'My reply' } });
+			await view.rerender({ email: makeEmail(), actions: acts() });
+			expect(view.queryByRole('button', { name: /Use suggested reply/ })).toBeNull();
+			expect(input).toHaveValue('My reply');
+		});
+
+		it.each([true, false])('protects the draft on access revocation (suggestions pending %s)', async pending => {
+			const result = Promise.withResolvers<string>();
+			vi.mocked(assistComplete).mockReturnValueOnce(result.promise);
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			const input = view.container.querySelector('textarea')!;
+			await fireEvent.focus(input);
+			expect(assistComplete).toHaveBeenCalledOnce();
+			if (!pending) {
+				result.resolve('Suggested');
+				await view.findByRole('button', { name: /Use suggested reply/ });
+			}
+			await fireEvent.input(input, { target: { value: 'My reply' } });
+			await view.rerender({ composeDisabled: true, composeDisabledReason: 'Read only' });
+			if (pending) result.resolve('Suggested');
+			await result.promise;
+			await tick();
+			expect(input).toBeDisabled();
+			expect(view.queryByRole('button', { name: /Use suggested reply/ })).toBeNull();
+			expect(input).toHaveValue('My reply');
+			if (pending) {
+				await view.rerender({ composeDisabled: false });
+				expect(view.queryByRole('button', { name: /Use suggested reply/ })).toBeNull();
+			}
+		});
+
+		it('deduplicates normalized suggestions before rendering the three keyed chips', async () => {
+			vi.mocked(assistComplete).mockResolvedValue('Yes\n- Yes\n2. Later\nNo');
+			const view = render(ReadingPane, {
+				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
+			});
+			await fireEvent.focus(view.container.querySelector('textarea')!);
+			const chips = await view.findAllByRole('button', { name: /Use suggested reply/ });
+			expect(chips.map(chip => chip.textContent?.trim())).toEqual(['Yes', 'Later', 'No']);
 		});
 
 		it('renders no chips and does not throw when assist rejects', async () => {
@@ -1342,6 +1615,32 @@ describe('ReadingPane — Recall (Task 1)', () => {
 });
 
 describe('#756 inline reply outcomes', () => {
+	it.each([true, false])('offers only the wired Send and Schedule actions (read-only %s)', async composeDisabled => {
+		const onSendReply = vi.fn();
+		const onScheduleReply = vi.fn();
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null, composeDisabled, composeDisabledReason: 'Read only',
+			actions: acts({ onSendReply, onScheduleReply }),
+		});
+		const reply = within(view.container.querySelector<HTMLElement>('.sj-reading-body__reply')!);
+		expect(reply.queryByRole('button', { name: 'Attach' })).toBeNull();
+		expect(reply.getAllByRole('button')).toHaveLength(2);
+		expect(reply.getByRole('button', { name: 'Send' })).toBeDisabled();
+		const input = reply.getByRole('textbox');
+		if (composeDisabled) {
+			expect(input).toBeDisabled();
+			expect(reply.getByRole('button', { name: 'Read only' })).toBeDisabled();
+			await fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+		} else {
+			await fireEvent.input(input, { target: { value: 'Unsent reply' } });
+			expect(reply.getByRole('button', { name: 'Schedule send' })).toBeEnabled();
+			expect(reply.getByRole('button', { name: 'Send' })).toBeEnabled();
+			expect(input).toHaveValue('Unsent reply');
+		}
+		expect(onSendReply).not.toHaveBeenCalled();
+		expect(onScheduleReply).not.toHaveBeenCalled();
+	});
+
 	function open(id: string, onSendReply: ReadingPaneActions['onSendReply']) {
 		const view = render(ReadingPane, {
 			email: makeEmail({ id }), mailboxes: [], currentRole: null, actions: acts({ onSendReply }),
@@ -1364,6 +1663,86 @@ describe('#756 inline reply outcomes', () => {
 			}
 		},
 	);
+
+	it('hands off verbatim plain text only when an expanded reply session opens', async () => {
+		const text = '  <b>literal</b>\nsecond line  ';
+		const schedule = vi.fn<(body: string) => number | null>().mockReturnValue(null);
+		const view = render(ReadingPane, {
+			email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onScheduleReply: schedule }),
+		});
+		const input = view.container.querySelector('textarea')!;
+		const button = view.getByRole('button', { name: 'Schedule send' });
+		try {
+			await fireEvent.input(input, { target: { value: text } });
+			await fireEvent.click(button);
+			expect(input.value).toBe(text);
+			schedule.mockImplementation(body => composeStore.open({ replyTo: 'e1', expanded: true, body }));
+			await fireEvent.click(button);
+			expect(schedule).toHaveBeenLastCalledWith(text);
+			expect(input.value).toBe('');
+		} finally {
+			composeStore.reset();
+		}
+	});
+
+	it.each(['rejected', 'old editor', 'wrong id', 'wrong message', 'wrong mailbox', 'edited back', 'protected'])(
+		'keeps the draft when the Schedule transfer is %s', async state => {
+			const text = 'Keep this';
+			const pending = Promise.withResolvers<number | null>();
+			const schedule = vi.fn(() => pending.promise);
+			const send = vi.fn();
+			const props = {
+				email: makeEmail(), accountId: '1', mailboxes: [], currentRole: null,
+				actions: acts({ onScheduleReply: schedule, onSendReply: send }),
+			};
+			const view = render(ReadingPane, props);
+			const input = view.container.querySelector('textarea')!;
+			const button = view.getByRole('button', { name: 'Schedule send' });
+			const opts = { replyTo: 'e1', expanded: true, body: text };
+			try {
+				const old = composeStore.open(opts);
+				await fireEvent.input(input, { target: { value: text } });
+				await fireEvent.click(button);
+				await fireEvent.click(button);
+				await fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
+				expect(schedule).toHaveBeenCalledOnce();
+				expect(send).not.toHaveBeenCalled();
+				if (state === 'edited back') {
+					await fireEvent.input(input, { target: { value: 'changed' } });
+					await fireEvent.input(input, { target: { value: text } });
+				}
+				if (state === 'protected') await view.rerender({ ...props, email: makeEmail({ cryptoType: 'smime-encrypted' }) });
+				if (state === 'rejected') pending.reject(new Error('no editor'));
+				else if (state === 'old editor') pending.resolve(old);
+				else {
+					const id = composeStore.open({
+						...opts, ...(state === 'wrong message' && { replyTo: 'other' }),
+						...(state === 'wrong mailbox' && { accountId: '2' }),
+					});
+					pending.resolve(state === 'wrong id' ? -1 : id);
+				}
+				await pending.promise.catch(() => null);
+				await tick();
+				expect(input).toHaveValue(text);
+				if (state !== 'protected') expect(button).toBeEnabled();
+			} finally {
+				composeStore.reset();
+			}
+		},
+	);
+
+	it('ignores IME fallback and consumed inline send shortcuts', async () => {
+		const reply = vi.fn(async () => 'accepted' as const);
+		const { input } = open('ime', reply);
+		await fireEvent.input(input, { target: { value: 'draft' } });
+		await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229, metaKey: true });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true, ctrlKey: true });
+		const consumed = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		input.dispatchEvent(consumed);
+		expect(reply).not.toHaveBeenCalled();
+		expect(input.value).toBe('draft');
+	});
 
 	it('shares one synchronous guard between Ctrl+Enter and click and preserves newer edits', async () => {
 		let finish!: (v: 'accepted') => void;

@@ -9,8 +9,9 @@ use setjoin_contracts::json::parse_json;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DETAIL_BYTES: usize = 1024;
-const MAX_REASON_BYTES: usize = 64;
+pub const MAX_REASON_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,10 +102,50 @@ pub enum Error {
     CountOverflow,
     CountMismatch { source_total: u64, accounted: u64 },
     InvalidCheckpoint,
+    CheckpointTooLarge,
     DigestMismatch,
 }
 
 impl Counts {
+    /// Only pending state values can grow. Size receipts at the widest positive
+    /// ID, including a duplicate discovered after losing a delivery reply.
+    /// The first excess quarantine is saved before the job stops.
+    fn pending_growth(self, bad_item_limit: u32) -> Result<usize, Error> {
+        let limit = u64::from(bad_item_limit);
+        if self.pending == 0 || self.quarantined_corrupt > limit {
+            return Ok(0);
+        }
+        let size = |state: ItemState| {
+            serde_json::to_vec(&state)
+                .map(|bytes| bytes.len() as u64)
+                .map_err(|_| Error::InvalidCheckpoint)
+        };
+        let pending = size(ItemState::Pending)?;
+        let receipt = size(ItemState::Imported {
+            dest_message_id: i64::MAX,
+        })?
+        .max(size(ItemState::SkippedDuplicate {
+            existing_dest_message_id: i64::MAX,
+        })?);
+        // Controls are rejected. Quotes and backslashes have the largest
+        // compact JSON encoding per allowed input byte.
+        let quarantine = size(ItemState::QuarantinedCorrupt {
+            reason_code: "\"".repeat(MAX_REASON_BYTES),
+            detail: "\\".repeat(MAX_DETAIL_BYTES),
+        })?;
+        let corrupt = self.pending.min(limit + 1 - self.quarantined_corrupt);
+        let growth = self
+            .pending
+            .checked_mul(receipt.saturating_sub(pending))
+            .and_then(|base| {
+                corrupt
+                    .checked_mul(quarantine.saturating_sub(receipt))
+                    .and_then(|extra| base.checked_add(extra))
+            })
+            .ok_or(Error::CheckpointTooLarge)?;
+        usize::try_from(growth).map_err(|_| Error::CheckpointTooLarge)
+    }
+
     pub fn verify(&self, source_total: u64) -> Result<(), Error> {
         let accounted = self
             .imported
@@ -202,7 +243,11 @@ impl Manifest {
                 return Err(Error::InvalidItemKey);
             }
             let path = &entry.source.folder_path;
-            if !valid_name(path) || path.split(['/', '\\']).any(|part| part.trim() == "..") {
+            if path.chars().any(char::is_control)
+                || path
+                    .split(['/', '\\'])
+                    .any(|part| matches!(part.trim(), "" | "." | ".."))
+            {
                 return Err(Error::InvalidFolderPath);
             }
             entry.state.validate()?;
@@ -232,6 +277,22 @@ impl Manifest {
         serde_json::to_vec(&self.0).map_err(|_| Error::InvalidCheckpoint)
     }
 
+    /// Check the current ledger before provisioning, resuming or saving a job.
+    /// Do not apply this reservation to the original source pin on restart.
+    /// Settled rows in an older checkpoint already include their actual costs.
+    pub fn checkpoint_bytes(&self, bad_item_limit: u32) -> Result<Vec<u8>, Error> {
+        self.destination_digests(&[])?;
+        let growth = self.reconcile_counts()?.pending_growth(bad_item_limit)?;
+        let limit = MAX_CHECKPOINT_BYTES
+            .checked_sub(growth)
+            .ok_or(Error::CheckpointTooLarge)?;
+        let bytes = self.canonical_bytes()?;
+        if bytes.len() > limit {
+            return Err(Error::CheckpointTooLarge);
+        }
+        Ok(bytes)
+    }
+
     pub fn digest(&self) -> Result<[u8; 32], Error> {
         Ok(Sha256::digest(self.canonical_bytes()?).into())
     }
@@ -249,7 +310,43 @@ impl Manifest {
         let snapshot = parse_json(bytes).map_err(|_| Error::InvalidCheckpoint)?;
         let manifest = Self::validate(snapshot)?;
         manifest.check_header(current)?;
+        manifest.destination_digests(&[])?;
         Ok(manifest)
+    }
+
+    fn destination_digests(
+        &self,
+        existing: &[MailboxMessage],
+    ) -> Result<HashMap<i64, [u8; 32]>, Error> {
+        let mut imported = HashSet::new();
+        for entry in self.items().values() {
+            let ItemState::Imported { .. } = entry.state else {
+                continue;
+            };
+            if !imported.insert(entry.source.content_sha256) {
+                return Err(Error::InvalidDestination);
+            }
+        }
+        let saved = self.items().values().filter_map(|entry| {
+            entry
+                .state
+                .destination()
+                .map(|id| (id, entry.source.content_sha256))
+        });
+        let observed = existing
+            .iter()
+            .filter(|message| {
+                message.tenant_id == self.header().tenant_id
+                    && message.mailbox_id == self.header().target_mailbox_id
+            })
+            .map(|message| (message.dest_message_id, message.content_sha256));
+        let mut digests = HashMap::new();
+        for (id, digest) in saved.chain(observed) {
+            if id <= 0 || digests.insert(id, digest).is_some_and(|old| old != digest) {
+                return Err(Error::InvalidDestination);
+            }
+        }
+        Ok(digests)
     }
 
     /// One action per pending key. Planning is read-only. Record a skip only
@@ -262,24 +359,9 @@ impl Manifest {
         self.check_header(current)?;
         let mut destinations = HashMap::new();
         // Prefer the lowest committed ID regardless of inventory order.
-        let mut remember = |digest: [u8; 32], id: i64| {
+        for (id, digest) in self.destination_digests(existing)? {
             let best = destinations.entry(digest).or_insert(id);
             *best = (*best).min(id);
-        };
-        for message in existing {
-            if message.tenant_id == current.tenant_id
-                && message.mailbox_id == current.target_mailbox_id
-            {
-                if message.dest_message_id <= 0 {
-                    return Err(Error::InvalidDestination);
-                }
-                remember(message.content_sha256, message.dest_message_id);
-            }
-        }
-        for entry in self.items().values() {
-            if let Some(id) = entry.state.destination() {
-                remember(entry.source.content_sha256, id);
-            }
         }
 
         let mut scheduled = HashSet::new();
@@ -528,6 +610,106 @@ mod tests {
     }
 
     #[test]
+    fn resume_rejects_conflicting_contents_for_one_destination() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 2)])?;
+        let first = MailboxMessage {
+            tenant_id: HEADER.tenant_id,
+            mailbox_id: HEADER.target_mailbox_id,
+            content_sha256: [1; 32],
+            dest_message_id: 23,
+        };
+        let second = MailboxMessage {
+            content_sha256: [2; 32],
+            ..first
+        };
+        for receipts in [[first, second], [second, first]] {
+            assert_eq!(
+                manifest.plan_resume(&HEADER, &receipts),
+                Err(Error::InvalidDestination)
+            );
+        }
+        manifest.record_outcome(
+            "a",
+            ItemState::Imported {
+                dest_message_id: 23,
+            },
+        )?;
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[second]),
+            Err(Error::InvalidDestination)
+        );
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[first])?["b"],
+            ResumeAction::Import
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_destination_cannot_count_as_two_imports() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 1)])?;
+        for key in ["a", "b"] {
+            manifest.record_outcome(
+                key,
+                ItemState::Imported {
+                    dest_message_id: 23,
+                },
+            )?;
+        }
+        assert_eq!(manifest.checkpoint_bytes(0), Err(Error::InvalidDestination));
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[]),
+            Err(Error::InvalidDestination)
+        );
+        assert_eq!(
+            Manifest::restore(&HEADER, &manifest.canonical_bytes()?, manifest.digest()?).err(),
+            Some(Error::InvalidDestination)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_destinations_cannot_both_import_the_same_content() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 1)])?;
+        for (key, dest_message_id) in [("a", 23), ("b", 24)] {
+            manifest.record_outcome(key, ItemState::Imported { dest_message_id })?;
+        }
+        assert_eq!(manifest.checkpoint_bytes(0), Err(Error::InvalidDestination));
+        assert_eq!(
+            manifest.plan_resume(&HEADER, &[]),
+            Err(Error::InvalidDestination)
+        );
+        assert_eq!(
+            Manifest::restore(&HEADER, &manifest.canonical_bytes()?, manifest.digest()?).err(),
+            Some(Error::InvalidDestination)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_settled_destinations_cannot_be_saved_or_restored() -> Result<(), Error> {
+        let mut manifest = Manifest::new(HEADER, 2, [item("a", 1), item("b", 2)])?;
+        manifest.record_outcome(
+            "a",
+            ItemState::Imported {
+                dest_message_id: 23,
+            },
+        )?;
+        manifest.record_outcome(
+            "b",
+            ItemState::SkippedDuplicate {
+                existing_dest_message_id: 23,
+            },
+        )?;
+        assert_eq!(manifest.checkpoint_bytes(0), Err(Error::InvalidDestination));
+        assert_eq!(
+            Manifest::restore(&HEADER, &manifest.canonical_bytes()?, manifest.digest()?).err(),
+            Some(Error::InvalidDestination)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unknown_keys_and_all_illegal_transitions_without_mutation() -> Result<(), Error> {
         let states = [
             ItemState::Pending,
@@ -616,15 +798,111 @@ mod tests {
             Some(Error::InvalidItemKey)
         );
         for path in [
-            "..", "../a", "a/../b", "a\\..\\b", "a/..", "a\r\nb", "a\0b", "a\u{85}b",
+            "",
+            "  ",
+            ".",
+            "..",
+            "../a",
+            "a/../b",
+            "a\\..\\b",
+            "a/..",
+            "a\r\nb",
+            "a\0b",
+            "a\u{85}b",
+            "/Inbox",
+            "Inbox/",
+            "\\Inbox",
+            "Inbox\\",
+            "a//b",
+            "a\\\\b",
+            "a/\\b",
+            "a/   /b",
+            "a\\ \u{2003} \\b",
+            "./a",
+            "a\\.",
+            "a/ . /b",
+            "a\\ . \\b",
+            "a/ .. /b",
+            "a\\ .. \\b",
         ] {
             let (key, mut source) = item("a", 2);
             source.folder_path = path.into();
             assert_eq!(
                 Manifest::new(HEADER, 1, [(key, source)]).err(),
+                Some(Error::InvalidFolderPath),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn folder_paths_keep_both_separators_and_are_rechecked_on_restore() -> Result<(), Error> {
+        for path in [
+            "Inbox/Sub",
+            r"Inbox\Sub",
+            r"Inbox\ Sub /.hidden/...",
+            "收件箱/邮件",
+        ] {
+            let (key, mut row) = item("a", 1);
+            row.folder_path = path.into();
+            let mut ledger = Manifest::new(HEADER, 1, [(key, row)])?;
+            let restored =
+                Manifest::restore(&HEADER, &ledger.canonical_bytes()?, ledger.digest()?)?;
+            assert_eq!(restored.items()["a"].source.folder_path, path);
+            ledger
+                .0
+                .items
+                .get_mut("a")
+                .ok_or(Error::UnknownItem)?
+                .source
+                .folder_path
+                .push('/');
+            assert_eq!(
+                Manifest::restore(&HEADER, &ledger.canonical_bytes()?, ledger.digest()?).err(),
                 Some(Error::InvalidFolderPath)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_growth_covers_receipts_and_the_first_excess_quarantine() -> Result<(), Error> {
+        let mut ledger = Manifest::new(HEADER, 3, [item("a", 1), item("b", 2), item("c", 3)])?;
+        let counts = ledger.reconcile_counts()?;
+        let initial = ledger.canonical_bytes()?.len();
+        let worst = ItemState::QuarantinedCorrupt {
+            reason_code: "\\".repeat(MAX_REASON_BYTES),
+            detail: "\"".repeat(MAX_DETAIL_BYTES),
+        };
+        ledger.record_outcome("a", worst.clone())?;
+        let one = ledger.canonical_bytes()?.len() - initial;
+        assert_eq!(counts.pending_growth(u32::MAX)?, 3 * one);
+        let after_one = ledger.reconcile_counts()?;
+        assert_eq!(after_one.pending_growth(0)?, 0);
+        ledger.record_outcome(
+            "b",
+            ItemState::SkippedDuplicate {
+                existing_dest_message_id: i64::MAX,
+            },
+        )?;
+        let duplicate = ledger.canonical_bytes()?.len() - initial - one;
+        assert_eq!(counts.pending_growth(0)?, one + 2 * duplicate);
+        assert_eq!(after_one.pending_growth(1)?, one + duplicate);
+        ledger.record_outcome("c", worst)?;
+        assert_eq!(
+            ledger.canonical_bytes()?.len(),
+            initial + counts.pending_growth(1)?
+        );
+        assert_eq!(ledger.reconcile_counts()?.pending_growth(u32::MAX)?, 0);
+        assert_eq!(
+            Counts {
+                pending: u64::MAX,
+                ..Counts::default()
+            }
+            .pending_growth(0),
+            Err(Error::CheckpointTooLarge)
+        );
+        Ok(())
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use crate::dvr_seek_window::MAX_CONSENT_GAPS;
 use crate::hls_segment_manifest::MAX_TOTAL_DURATION_US;
+use crate::transcript_cue_order_guard::forbidden_char;
 use crate::transcript_retention_plan::MAX_SEGMENTS;
 use std::fmt::{self, Write};
 use std::ops::Range;
@@ -114,12 +115,7 @@ pub fn build_webvtt(
         remaining = remaining
             .checked_sub(cue.text.len())
             .ok_or(CaptionError::TrackTooLarge)?;
-        // Joiners can shape visible text but cannot supply speech on their own.
-        if !cue
-            .text
-            .chars()
-            .any(|c| !strip(c) && !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}'))
-        {
+        if !has_caption_text(cue.text) {
             return Err(CaptionError::InvalidText { index });
         }
 
@@ -130,6 +126,12 @@ pub fn build_webvtt(
         write_cue(&mut output, start_ms, end_ms, cue.text)?;
     }
     Ok(output)
+}
+
+// Joiners can shape visible text but cannot supply speech on their own.
+pub(super) fn has_caption_text(text: &str) -> bool {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !forbidden_char(c))
 }
 
 fn strip(c: char) -> bool {
@@ -372,6 +374,7 @@ mod tests {
             "\u{00ad}",
             "\u{200c}",
             "\u{200d}",
+            "\u{034f}\u{2800}\u{fe0f}",
             " \u{200d}\u{00ad}\u{200c} ",
         ] {
             assert_eq!(

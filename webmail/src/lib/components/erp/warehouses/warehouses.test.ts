@@ -64,6 +64,19 @@ describe('warehouse hierarchy and storage locations', () => {
 		expect(validateWarehouses(scope, snapshot, revoked)).toBe('revoked');
 	});
 
+	it.each(['warehouses', 'locations', 'routes'])('prioritizes revocation when %s is missing', missing => {
+		const input = structuredClone(snapshot);
+		Reflect.deleteProperty(input, missing);
+		expect(warehousePreview(scope, input)).toEqual({ issue: 'invalidData', data: null });
+
+		const revoked = { ...route('Dock', 'Bay'), revoked: true };
+		expect(validateWarehouses(scope, input, revoked)).toBe('revoked');
+		const change = missing === 'routes'
+			? { warehouses: [{ ...warehouse('West'), revoked: true }] }
+			: { routes: [revoked] };
+		expect(warehousePreview(scope, { ...input, ...change })).toEqual({ issue: 'revoked', data: null });
+	});
+
 	it('fails closed when revocation evidence is absent', () => {
 		const input = structuredClone(snapshot);
 		Reflect.deleteProperty(input.locations[0], 'revoked');

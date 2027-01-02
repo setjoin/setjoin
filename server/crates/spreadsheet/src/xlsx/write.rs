@@ -16,7 +16,7 @@ use super::{
 use crate::address::CellAddr;
 use crate::charts::package as charts;
 use crate::collab::package as annotations;
-use crate::conditional_format::{serialize_conditional_formatting, ConditionalFormatRule};
+use crate::conditional_format::{serialize_conditional_formatting, CfStyle, ConditionalFormatRule};
 use crate::error::{Error, Result};
 use crate::formula::{scan_sheet_references, sheet_names_equal};
 use crate::model::{Cell, Row, Sheet, Workbook, MAX_FORMULA_CHARS};
@@ -322,7 +322,7 @@ fn attr_list(attrs: &[(String, String)]) -> String {
 fn ensure_root_attrs(
     attrs: &[(String, String)],
     require_relationships: bool,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>> {
     let mut out = attrs.to_vec();
     if !out
         .iter()
@@ -330,10 +330,17 @@ fn ensure_root_attrs(
     {
         out.insert(0, ("xmlns".to_owned(), MAIN_NS.to_owned()));
     }
-    if require_relationships && !out.iter().any(|(name, _)| name == "xmlns:r") {
-        out.push(("xmlns:r".to_owned(), OFFICE_REL_NS.to_owned()));
+    if require_relationships {
+        // Generated links use r:id. Rebinding r could change preserved XML.
+        match out.iter().find(|(name, _)| name == "xmlns:r") {
+            Some((_, uri)) if uri != OFFICE_REL_NS => {
+                return Err(Error::Unsupported("conflicting xmlns:r binding".into()));
+            }
+            Some(_) => {}
+            None => out.push(("xmlns:r".to_owned(), OFFICE_REL_NS.to_owned())),
+        }
     }
-    out
+    Ok(out)
 }
 
 struct SheetLinks<'a> {
@@ -356,16 +363,7 @@ fn write_sheet(
     let root_attrs = ensure_root_attrs(
         &sheet.layout.root_attrs,
         links.drawing || !table_rel_ids.is_empty() || !sheet.legacy_notes().is_empty(),
-    );
-    if !sheet.legacy_notes().is_empty()
-        && root_attrs
-            .iter()
-            .any(|(name, value)| name == "xmlns:r" && value != OFFICE_REL_NS)
-    {
-        return Err(Error::Unsupported(
-            "legacy drawing namespace collision".into(),
-        ));
-    }
+    )?;
     out.push_str("<worksheet");
     out.push_str(&attr_list(&root_attrs));
     out.push('>');
@@ -406,10 +404,12 @@ fn write_sheet(
         }
     }
 
+    out.push_str("<sheetData");
+    out.push_str(&attr_list(&sheet.layout.sheet_data_namespaces));
     if sheet.rows.is_empty() {
-        out.push_str("<sheetData/>");
+        out.push_str("/>");
     } else {
-        out.push_str("<sheetData>");
+        out.push('>');
         let empty = Row::default();
         for (row_index, row, _) in with_followers(&sheet.rows, &arrays.followers) {
             write_row(
@@ -495,7 +495,7 @@ fn write_shared_strings(strings: &[String], occurrences: usize) -> String {
 fn write_workbook_xml(workbook: &Workbook) -> Result<String> {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    let root_attrs = ensure_root_attrs(&workbook.meta.root_attrs, true);
+    let root_attrs = ensure_root_attrs(&workbook.meta.root_attrs, true)?;
     out.push_str("<workbook");
     out.push_str(&attr_list(&root_attrs));
     out.push('>');
@@ -963,23 +963,23 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         }
     }
 
-    // Register any non-empty conditional-formatting differential styles in `<dxfs>`
-    // without touching styles.xml when no CF styling is present.
+    // Preserve imported differential formats, including unmodeled facets, only
+    // while their modeled style still matches the rule.
     let mut styles_with_dxfs: Option<crate::styles::StyleTable> = None;
     let mut resolved_cf_by_sheet: Vec<Vec<ConditionalFormatRule>> =
         Vec::with_capacity(workbook.conditional_formats.len());
     for rules in &workbook.conditional_formats {
         let mut out_rules = rules.clone();
         for rule in &mut out_rules {
-            let has_style = rule.style.bold.is_some()
-                || rule.style.italic.is_some()
-                || rule.style.font_color.is_some()
-                || rule.style.fill_color.is_some()
-                || rule.style.number_format.is_some();
-            if has_style && rule.dxf_id.is_none() {
-                let st = styles_with_dxfs.get_or_insert_with(|| workbook.styles.clone());
-                rule.dxf_id = Some(st.register_dxf(&rule.style)?);
+            if rule.dxf_id.and_then(|id| workbook.styles.dxf(id)) == Some(&rule.style) {
+                continue;
             }
+            rule.dxf_id = if rule.style == CfStyle::default() {
+                None
+            } else {
+                let st = styles_with_dxfs.get_or_insert_with(|| workbook.styles.clone());
+                Some(st.register_dxf(&rule.style)?)
+            };
         }
         resolved_cf_by_sheet.push(out_rules);
     }
@@ -1013,14 +1013,10 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
             };
             arrays.refs.insert(*anchor, reference);
         }
-        // Live computed spill ranges override declared refs with their exact
-        // active extent; blocked anchors fall back to their own cell address.
-        if !drop_caches {
+        // A display can outlive the formula that produced it. For stale
+        // extents only explicit array metadata above may set t="array".
+        if !stale_extents {
             for ((_, anchor), range) in workbook.calc.spill.ranges.range(bounds.clone()) {
-                if stale_extents {
-                    arrays.refs.insert(*anchor, anchor.to_a1());
-                    continue;
-                }
                 arrays.refs.insert(*anchor, range.to_a1_ref());
                 if manual {
                     arrays.add_followers(workbook, range)?;
@@ -1612,13 +1608,13 @@ mod tests {
     }
 
     #[test]
-    fn root_attributes_book_xml_and_rels_cover_edges() {
+    fn root_attributes_book_xml_and_rels_cover_edges() -> Result<()> {
         assert_eq!(
-            ensure_root_attrs(&[], false),
+            ensure_root_attrs(&[], false)?,
             vec![("xmlns".to_owned(), MAIN_NS.to_owned())]
         );
         assert_eq!(
-            ensure_root_attrs(&[], true),
+            ensure_root_attrs(&[], true)?,
             vec![
                 ("xmlns".to_owned(), MAIN_NS.to_owned()),
                 ("xmlns:r".to_owned(), OFFICE_REL_NS.to_owned()),
@@ -1628,7 +1624,7 @@ mod tests {
             ("xmlns".to_owned(), MAIN_NS.to_owned()),
             ("xmlns:r".to_owned(), OFFICE_REL_NS.to_owned()),
         ];
-        assert_eq!(ensure_root_attrs(&already, true), already);
+        assert_eq!(ensure_root_attrs(&already, true)?, already);
 
         let mut workbook = base_workbook();
         workbook.meta.file_version = Some("<fileVersion appName=\"xl\"/>".to_owned());
@@ -1654,6 +1650,74 @@ mod tests {
             error.to_string(),
             "invalid spreadsheet package: worksheet part \"other/sheet1.xml\" is outside xl/"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_relationship_prefix_is_rejected_only_when_needed() -> Result<()> {
+        let attrs = vec![
+            ("xmlns".to_owned(), MAIN_NS.to_owned()),
+            ("xmlns:rel".to_owned(), OFFICE_REL_NS.to_owned()),
+            ("xmlns:r".to_owned(), "urn:other".to_owned()),
+        ];
+        let mut book = base_workbook();
+        book.meta.root_attrs = attrs.clone();
+        assert!(matches!(book.to_bytes(), Err(Error::Unsupported(_))));
+
+        let mut book = base_workbook();
+        book.sheets[0].layout.root_attrs = attrs;
+        let mut imported = Workbook::from_bytes(&book.to_bytes()?)?;
+        imported.add_table(0, "Ledger", addr("A1"), addr("B4"), 1, 0, false)?;
+        assert!(matches!(imported.to_bytes(), Err(Error::Unsupported(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn cloned_imported_rules_round_trip_changed_and_cleared_styles() -> Result<()> {
+        use crate::{CfRuleKind, Rgb};
+
+        let mut book = base_workbook();
+        let original = CfStyle {
+            bold: Some(true),
+            ..CfStyle::default()
+        };
+        book.add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                vec![(addr("A1"), addr("A1"))],
+                1,
+                false,
+                CfRuleKind::Expression {
+                    formula: "1".to_owned(),
+                },
+                original.clone(),
+            ),
+        )?;
+        let mut imported = Workbook::from_bytes(&book.to_bytes()?)?;
+        let mut rule = imported.conditional_formats(0)[0].clone();
+        assert_eq!(rule.dxf_id, Some(0));
+        let edited = CfStyle {
+            bold: Some(false),
+            font_color: Some(Rgb::new(10, 20, 30)),
+            fill_color: Some(Rgb::new(40, 50, 60)),
+            ..CfStyle::default()
+        };
+        rule.priority = 2;
+        rule.style = edited.clone();
+        imported.add_conditional_format(0, rule.clone())?;
+        rule.priority = 3;
+        rule.style = CfStyle::default();
+        imported.add_conditional_format(0, rule)?;
+
+        let reopened = Workbook::from_bytes(&imported.to_bytes()?)?;
+        let rules = reopened.conditional_formats(0);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].style, original);
+        assert_eq!(rules[0].dxf_id, Some(0));
+        assert_eq!(rules[1].style, edited);
+        assert_eq!(rules[2].style, CfStyle::default());
+        assert_eq!(rules[2].dxf_id, None);
+        Ok(())
     }
 
     #[test]

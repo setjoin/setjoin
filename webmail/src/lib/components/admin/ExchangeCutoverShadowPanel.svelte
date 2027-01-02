@@ -104,8 +104,10 @@
 </script>
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Button, Dialog, Input, Switch } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
+	import { documentIdentity } from '../../../routes/erp/documentIdentity.svelte';
 
 	interface Props {
 		/** Replace with a fresh server snapshot after a write or session change. */
@@ -115,7 +117,9 @@
 		onCutover?: (request: CutoverRequest) => Promise<void>;
 	}
 
-	let { snapshot, onFenceChange, onCutover }: Props = $props();
+	let { snapshot: snapshotProp, onFenceChange, onCutover: cutoverProp }: Props = $props();
+	const snapshot = $derived(snapshotProp);
+	const onCutover = $derived(cutoverProp);
 	const uid = $props.id();
 	const text = $derived({ ...copy[$locale], numbers: new Intl.NumberFormat(localeCode()) });
 	const { runId, phase, authorityEpoch, unexplainedLoss } = $derived(snapshot);
@@ -140,13 +144,24 @@
 	const signed = $derived(customer.trim() !== '' && release.trim() !== '' && !duplicate);
 
 	type Result = 'pending' | 'failed' | 'refresh' | 'sent';
-	let operation = $state.raw<Checkpoint & { snapshot: MigrationSnapshot; result: Result }>();
+	const operations = new SvelteMap<string, { result: Result; fresh: WeakSet<object> }>();
+	const observed = new WeakSet<object>();
+	const checkpoint = $derived(validRun ? JSON.stringify([runId, authorityEpoch]) : undefined);
+	const operation = $derived(checkpoint ? operations.get(checkpoint) : undefined);
+	const identity = $derived(documentIdentity(snapshot));
+
+	// Only a snapshot first observed after settlement can verify this write.
+	$effect.pre(() => {
+		if (!identity || observed.has(identity)) return;
+		observed.add(identity);
+		if (operation && operation.result !== 'pending') operation.fresh.add(identity);
+	});
+
 	const result = $derived.by(() => {
-		if (!operation || phase !== 'Shadow' || operation.runId !== runId || operation.authorityEpoch !== authorityEpoch) {
-			return undefined;
-		}
+		if (!operation || phase !== 'Shadow') return undefined;
 		// Polling the same checkpoint must not allow a second request during or after a transfer.
-		if (operation.result === 'pending' || operation.result === 'sent' || operation.snapshot === snapshot) {
+		if (operation.result === 'pending' || operation.result === 'sent' || !identity ||
+			(observed.has(identity) && !operation.fresh.has(identity))) {
 			return operation.result;
 		}
 		return undefined;
@@ -172,15 +187,20 @@
 	}
 
 	async function request(change: () => Promise<void>, success: 'sent' | 'refresh') {
-		const current = { snapshot, runId, authorityEpoch, result: 'pending' } as const;
-		operation = current;
+		const key = checkpoint;
+		if (!key || result) return;
+		const fresh = new WeakSet<object>();
+		if (identity) observed.add(identity);
+		operations.set(key, { fresh, result: 'pending' });
+		let outcome: Result;
 		try {
 			await change();
-			if (operation === current) operation = { ...current, snapshot, result: success };
+			outcome = success;
 		} catch {
-			// A poll that arrived before the failure cannot resolve an uncertain write.
-			if (operation === current) operation = { ...current, snapshot, result: 'failed' };
+			outcome = 'failed';
 		}
+		if (checkpoint === key && identity) observed.add(identity);
+		operations.set(key, { fresh, result: outcome });
 	}
 
 	function changeFence(protocol: Protocol, fenced: boolean) {

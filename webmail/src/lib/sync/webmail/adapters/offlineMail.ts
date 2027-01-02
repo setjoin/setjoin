@@ -2,9 +2,10 @@ import { getNative, hasCapability, isNative } from '$lib/native';
 import { readOwnDeviceId } from '$lib/native/deviceId';
 import type { NativeDbAppKey } from '$lib/native/types';
 import type { OfflineStore } from '$lib/offline/store';
+import type { SyncCheckpoint } from '$lib/offline/work-contract';
 import type { JobPersistence } from '$lib/offline/jobStore';
 import { createMailPagePersistence, MailPageCapacityError } from '$lib/offline/mailPagePersistence';
-import { createSyncDeltaStep, createSyncWindowStep, UnsettledMailRemoval, type DeltaChangesClient, type WindowQueryClient } from '$lib/offline/steps';
+import { createSyncDeltaStep, createSyncWindowStep, isReplayDeltaCursor, UnsettledMailRemoval, type DeltaChangesClient, type WindowQueryClient } from '$lib/offline/steps';
 import type { OfflineWipeEvent, StepOutcome, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
 
 export interface OfflineMailSyncAdapterOptions {
@@ -31,13 +32,17 @@ interface WindowScan {
 	cutoff: number;
 	days: number;
 	cursor: string | null;
+	/** Bounded Email/changes catch-up required before restarting the window. */
+	replay?: string;
 }
 
 export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOptions): SyncScopeAdapter {
 	const { store, jobs, client, mailboxScopeId, maxOfflineDays } = options;
 	const jobId = 'sync-mail:' + mailboxScopeId;
 	const cutoff = () => Date.now() - maxOfflineDays * 86_400_000;
-	const delta = createSyncDeltaStep(client, { retentionCutoff: cutoff });
+	// Only the exact replay rejected by Email/changes may be replaced on
+	// full resync. A restart can safely ask for the same delta again.
+	let rejectedReplay: string | null = null;
 	const windowPrefix = 'days:' + maxOfflineDays + ':';
 
 	async function releaseIfCurrent(ctx: SyncStepContext, owner: string) {
@@ -56,6 +61,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 	async function run(ctx: SyncStepContext, resync = false): Promise<StepOutcome> {
 		ctx.fence.assertCommitAllowed();
 		const mayRead = await options.maySync(ctx.userInitiated === true);
+		ctx.fence.assertCommitAllowed();
 		if (!mayRead && !options.mayMaintain?.() && !await store.isOpen()) return { kind: 'deferred' };
 		ctx.fence.assertCommitAllowed();
 		if (options.initIfOpen) {
@@ -79,6 +85,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 		ctx.fence.assertCommitAllowed();
 		const owner = crypto.randomUUID();
 		const lease = await jobs.claimLease(jobId, owner, Date.now());
+		ctx.fence.assertCommitAllowed();
 		if (!lease) throw new Error('mail page lease held');
 		try {
 			const job = await jobs.readJob(jobId);
@@ -105,6 +112,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 					count++;
 					bytes += cost;
 				}
+				ctx.fence.assertCommitAllowed();
 				const prior = job.checkpoint ?? { version: 1, cursor: null };
 				if ((await page.commit(prior)).kind !== 'committed') throw new Error('retention lease lost');
 				return { kind: 'partial', recordsProcessed: count, bytesProcessed: bytes, cursor: prior.cursor };
@@ -115,35 +123,67 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 			const persisted = job.checkpoint?.cursor;
 			const cursor = persisted?.startsWith(windowPrefix) ? persisted.slice(windowPrefix.length) : null;
 			if (cursor?.startsWith('scan:')) scan = JSON.parse(cursor.slice(5)) as WindowScan;
-			if (!cursor || (resync && !scan) || (scan && scan.days !== maxOfflineDays)) {
+			const replaceReplay = resync && rejectedReplay !== null && rejectedReplay === persisted;
+			if (!cursor || (resync && !scan) || replaceReplay || (scan && scan.days !== maxOfflineDays)) {
 				const anchor = await client.emailGet({ ids: [], properties: [] }, { signal: ctx.signal });
 				ctx.fence.assertCommitAllowed();
 				if (!anchor.state) throw new Error('mail page anchor unavailable');
-				scan = { anchor: anchor.state, cutoff: Date.now() - maxOfflineDays * 86_400_000, days: maxOfflineDays, cursor: null };
+				scan = { anchor: anchor.state, cutoff: replaceReplay && scan ? scan.cutoff : cutoff(), days: maxOfflineDays, cursor: null };
 			}
-			const result = scan
-				? await createSyncWindowStep(client, { windowCutoffMs: scan.cutoff, anchorVersion: /^\d+$/.test(scan.anchor) ? Number(scan.anchor) : undefined })({
-					...stepOptions, checkpoint: { version: 1, cursor: scan.cursor },
-				})
-				: await delta({ ...stepOptions, checkpoint: { version: 1, cursor } });
+			const replaying = !!scan && Object.hasOwn(scan, 'replay');
+			if (replaying && !isReplayDeltaCursor(scan?.replay)) throw new Error('Invalid mail replay cursor');
+			let shifted = false;
+			// The exact serialized checkpoint is part of each candidate batch.
+			// A terminal page stores only the delta state, not a nested scan.
+			const durableCheckpoint = (checkpoint: SyncCheckpoint, complete: boolean): SyncCheckpoint => {
+				let next = checkpoint.cursor;
+				if (scan) {
+					if (replaying && complete) {
+						if (!next?.startsWith('delta:state:') || !isReplayDeltaCursor(next)) {
+							throw new Error('Invalid mail replay state');
+						}
+						next = 'scan:' + JSON.stringify({
+							anchor: next.slice('delta:state:'.length), cutoff: scan.cutoff, days: scan.days, cursor: null,
+						});
+					} else if (replaying) {
+						next = 'scan:' + JSON.stringify({ ...scan, replay: next });
+					} else if (complete) {
+						next = 'delta:state:' + scan.anchor;
+					} else {
+						next = 'scan:' + JSON.stringify({
+							...scan, cursor: next, ...(shifted && { replay: 'delta:state:' + scan.anchor }),
+						});
+					}
+				}
+				return { ...checkpoint, cursor: windowPrefix + next };
+			};
+			const result = scan && !replaying
+				? await createSyncWindowStep(client, {
+					windowCutoffMs: scan.cutoff, anchorState: scan.anchor, durableCheckpoint,
+					anchorVersion: /^\d+$/.test(scan.anchor) ? Number(scan.anchor) : undefined,
+					onWindowChanged: () => { shifted = true; },
+				})({ ...stepOptions, checkpoint: { version: 1, cursor: scan.cursor } })
+				: await createSyncDeltaStep(client, { retentionCutoff: cutoff, durableCheckpoint })({
+					...stepOptions, checkpoint: { version: 1, cursor: scan?.replay ?? cursor },
+				});
 			ctx.fence.assertCommitAllowed();
 			if (!await options.maySync(ctx.userInitiated === true)) return { kind: 'deferred' };
 			ctx.fence.assertCommitAllowed();
-			if (result.outcome === 'blocked') return { kind: 'cannotCalculateChanges' };
-			const checkpoint = { ...result.checkpoint };
-			if (scan) {
-				checkpoint.cursor = result.outcome === 'complete' ? 'delta:state:' + scan.anchor
-					: 'scan:' + JSON.stringify({ ...scan, cursor: result.checkpoint.cursor });
+			if (result.outcome === 'blocked') {
+				if (replaying && persisted) rejectedReplay = persisted;
+				return { kind: 'cannotCalculateChanges' };
 			}
-			checkpoint.cursor = windowPrefix + checkpoint.cursor;
+			const checkpoint = durableCheckpoint(result.checkpoint, result.outcome === 'complete');
+			if (!page.store.stagedOperations.length) page.store.reservePageCheckpoint?.(checkpoint);
 			const hasMessages = page.store.stagedOperations.some(op => op.postImage);
 			const hasAttachments = page.store.stagedOperations.some(op => op.postImage?.hasAttachment);
 			if ((await page.commit(checkpoint)).kind !== 'committed') throw new Error('mail page lease lost');
 			ctx.fence.assertCommitAllowed();
+			rejectedReplay = null;
 			if (hasMessages) options.onMessagesCommitted?.(hasAttachments);
 			options.onCommitted?.(result.progress.done, !scan && result.outcome === 'complete');
 			return {
-				kind: scan && result.outcome === 'complete' ? 'deltaCatchup' : result.outcome,
+				kind: replaying ? 'partial' : scan && result.outcome === 'complete' ? 'deltaCatchup' : result.outcome,
 				recordsProcessed: result.progress.visited ?? result.progress.done, bytesProcessed: result.progress.appliedBytes,
 				cursor: checkpoint.cursor,
 			};
@@ -185,8 +225,7 @@ export async function executeSecurityOfflineWipe(options: ExecuteOfflineWipeOpti
 	const { event } = options;
 	if (event.deviceId !== undefined) {
 		const raw = await (options.readDeviceId ?? readOwnDeviceId)();
-		const own = raw !== null ? Number(raw) : Number.NaN;
-		if (!Number.isFinite(own) || own !== event.deviceId) {
+		if (!Number.isSafeInteger(event.deviceId) || event.deviceId <= 0 || raw !== String(event.deviceId)) {
 			// Fail closed: sibling device or unreadable own device_id MUST no-op.
 			return false;
 		}

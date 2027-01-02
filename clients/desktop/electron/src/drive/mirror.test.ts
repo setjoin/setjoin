@@ -1,4 +1,5 @@
-import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -10,6 +11,7 @@ import { applySchema, SqlMirrorIndex } from '../../../../../webmail/src/lib/driv
 import { memDb } from '../../../../../webmail/src/lib/drive/sync/schema.test.js';
 import { hashFile } from './hash.js';
 import { FolderMirror, type MirrorHttp } from './mirror.js';
+import { FakeDriveServer } from './testing/fakeDriveServer.js';
 
 const SPACE = 1;
 
@@ -29,7 +31,7 @@ function fakeHttp(overrides: Partial<MirrorHttp> = {}): MirrorHttp {
 	};
 }
 
-async function lockedRename(): Promise<never> {
+async function lockedFile(): Promise<never> {
 	throw Object.assign(new Error('file is open'), { code: 'EBUSY' });
 }
 
@@ -152,9 +154,146 @@ describe('FolderMirror', () => {
 		await mirror.putLocal(1, { contentSha256: whole.contentSha256, size: whole.size, headVersionId: 42 });
 		const written = await readFile(path.join(dir, 'a.txt'));
 		expect(written.equals(content)).toBe(true);
+		expect(calls).toBe(3);
 	});
 
-	it('retries a locked rename and rejects with a locked-file issue after exhausting attempts', async () => {
+	it('publishes a zero-byte head without requesting a range', async () => {
+		await seedNode(index, { nodeId: 1, name: 'empty.txt' });
+		const contentRange = vi.fn(async () => new Uint8Array());
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, index, http: fakeHttp({ contentRange }) });
+		await mirror.putLocal(1, { headVersionId: 7, size: 0, contentSha256: SHA256_EMPTY });
+		expect(contentRange).not.toHaveBeenCalled();
+		expect((await stat(path.join(dir, 'empty.txt'))).size).toBe(0);
+		expect(await readdir(dir)).toEqual(['empty.txt']);
+	});
+
+	it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1])('rejects invalid size %s before collision handling', async (size) => {
+		await seedNode(index, { nodeId: 1, name: 'existing.txt' });
+		await writeFile(path.join(dir, 'existing.txt'), 'original');
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, index, http: fakeHttp() });
+		await expect(mirror.putLocal(1, { headVersionId: 7, size, contentSha256: SHA256_EMPTY }))
+			.rejects.toThrow('download plan');
+		expect(await readdir(dir)).toEqual(['existing.txt']);
+		expect(await readFile(path.join(dir, 'existing.txt'), 'utf8')).toBe('original');
+	});
+
+	it.each(['', 'ab', 'abcd', 'bad'])('rejects an invalid adapter payload %j without retrying or publishing', async (payload) => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const contentRange = vi.fn<MirrorHttp['contentRange']>(async () => { throw new Error('unexpected retry'); })
+			.mockImplementationOnce(async () => Buffer.from(payload));
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, index, http: fakeHttp({ contentRange }) });
+		const plan = { headVersionId: 7, size: 3, contentSha256: createHash('sha256').update('abc').digest('hex') };
+		await expect(mirror.putLocal(1, plan)).rejects.toThrow(payload === 'bad' ? 'sha mismatch' : 'range length');
+		expect(contentRange).toHaveBeenCalledExactlyOnceWith(7, 0, 2, 3, undefined);
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('base');
+		const tmp = path.join(dir, '.setjoin-tmp-dl-7');
+		if (payload === 'bad') await expect(stat(tmp)).rejects.toMatchObject({ code: 'ENOENT' });
+		else expect((await stat(tmp)).size).toBe(0);
+	});
+
+	it('discards bytes arriving after cancellation and resumes the checked prefix on restart', async () => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const tmp = path.join(dir, '.setjoin-tmp-dl-7');
+		await writeFile(tmp, 'a');
+		const controller = new AbortController();
+		const contentRange = vi.fn<MirrorHttp['contentRange']>(async () => Buffer.from('bc'))
+			.mockImplementationOnce(async () => {
+				controller.abort();
+				return Buffer.from('bc');
+			});
+		const deps = { root: dir, spaceId: SPACE, index, http: fakeHttp({ contentRange }) };
+		const plan = { headVersionId: 7, size: 3, contentSha256: createHash('sha256').update('abc').digest('hex') };
+		const first = new FolderMirror({ ...deps, downloadSignal: controller.signal });
+		await expect(first.putLocal(1, plan)).rejects.toMatchObject({ name: 'AbortError' });
+		expect(await readFile(tmp, 'utf8')).toBe('a');
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('base');
+		await new FolderMirror(deps).putLocal(1, plan);
+		expect(contentRange.mock.calls).toEqual([[7, 1, 2, 3, controller.signal], [7, 1, 2, 3, undefined]]);
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('abc');
+	});
+
+	it.each([0, 1])('rolls a short disk write (%i bytes) back to the previous resume offset', async (accepted) => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const tmp = path.join(dir, '.setjoin-tmp-dl-7');
+		await writeFile(tmp, 'a');
+		const http = fakeHttp({ contentRange: async () => Buffer.from('bc') });
+		const mirror = new FolderMirror({
+			root: dir, spaceId: SPACE, index, http,
+			writeRangeFn: (file, bytes, offset) => file.write(bytes, 0, accepted, offset),
+		});
+		const plan = { headVersionId: 7, size: 3, contentSha256: createHash('sha256').update('abc').digest('hex') };
+		await expect(mirror.putLocal(1, plan)).rejects.toThrow('range write');
+		expect(await readFile(tmp, 'utf8')).toBe('a');
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('base');
+	});
+
+	it.each([false, true])('resumes a failed second range on the next pass (concurrent edit: %s)', async (edit) => {
+		const server = new FakeDriveServer();
+		server.addSpace(SPACE, 'Team Space');
+		const dest = path.join(dir, 'memo.txt');
+		const requests: string[] = [];
+		const http = new DriveHttp(async (input, init) => {
+			const response = await server.fetch(input, init);
+			if (!input.endsWith('/content')) return response;
+			requests.push(new Headers(init?.headers).get('Range') ?? '');
+			if (requests.length === 2) {
+				await response.body?.cancel();
+				return new Response(new Uint8Array(), { status: 206, headers: response.headers });
+			}
+			if (requests.length === 3 && edit) await writeFile(dest, 'local edit');
+			return response;
+		}, '');
+		const nodeId = await http.createNode(SPACE, null, 'file', 'memo.txt');
+		const publish = async (data: Buffer, baseVersionId: number | null) => {
+			const manifest = [];
+			for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
+				const chunk = data.subarray(offset, offset + CHUNK_SIZE);
+				const sha256 = createHash('sha256').update(chunk).digest('hex');
+				await http.pushChunk(SPACE, sha256, chunk);
+				manifest.push({ sha256, size: chunk.length });
+			}
+			return http.putVersion(nodeId, {
+				size: data.length, contentSha256: createHash('sha256').update(data).digest('hex'), manifest, baseVersionId,
+			});
+		};
+		const sync = () => new SyncEngine({
+			http, store: new FolderMirror({ root: dir, spaceId: SPACE, http, index }),
+			index, spaceId: SPACE, deviceLabel: 'desktop', isExcluded: () => false,
+			todayYmd: () => '2026-01-01', now: Date.now,
+		}).syncOnce();
+		const first = await publish(Buffer.from('previous'), null);
+		await sync();
+		const before = await index.getMirror(nodeId);
+		expect(before?.baseVersionId).toBe(first.versionId);
+		const cursor = await index.getCursor(SPACE);
+		expect(cursor).toBe('2');
+		requests.length = 0;
+		const remote = Buffer.alloc(CHUNK_SIZE + 3, 5);
+		const next = await publish(remote, first.versionId);
+		const lastRange = `bytes=${CHUNK_SIZE}-${CHUNK_SIZE + 2}`;
+		await expect(sync()).rejects.toThrow('range length');
+		expect(requests).toEqual([`bytes=0-${CHUNK_SIZE - 1}`, lastRange]);
+		expect((await stat(path.join(dir, `.setjoin-tmp-dl-${next.versionId}`))).size).toBe(CHUNK_SIZE);
+		expect(await index.getMirror(nodeId)).toEqual(before);
+		expect(await index.getCursor(SPACE)).toBe(cursor);
+		expect(await readFile(dest, 'utf8')).toBe('previous');
+
+		if (edit) {
+			await expect(sync()).rejects.toThrow('changed during download');
+			expect(await readFile(dest, 'utf8')).toBe('local edit');
+			expect(await index.getMirror(nodeId)).toEqual(before);
+			expect(await index.getCursor(SPACE)).toBe(cursor);
+		} else {
+			await sync();
+			expect((await readFile(dest)).equals(remote)).toBe(true);
+			expect((await index.getMirror(nodeId))?.baseVersionId).toBe(next.versionId);
+			expect(await index.getCursor(SPACE)).toBe('3');
+		}
+		expect(requests).toEqual([`bytes=0-${CHUNK_SIZE - 1}`, lastRange, lastRange]);
+		expect(await readdir(dir)).toEqual(['memo.txt']);
+	});
+
+	it('retries a locked exclusive link and rejects with a locked-file issue after exhausting attempts', async () => {
 		await seedNode(index, { nodeId: 1, name: 'small.txt' });
 		const data = Buffer.from('hello');
 		const m = await (async () => {
@@ -166,34 +305,34 @@ describe('FolderMirror', () => {
 		})();
 		const http = fakeHttp({ contentRange: async () => data });
 
-		let renameCalls = 0;
-		const flakyRename = async (a: string, b: string) => {
-			renameCalls++;
-			if (renameCalls < 3) throw new Error('EBUSY');
-			await import('node:fs/promises').then((fsp) => fsp.rename(a, b));
+		let linkCalls = 0;
+		const flakyLink = async (a: string, b: string) => {
+			linkCalls++;
+			if (linkCalls < 3) return lockedFile();
+			await link(a, b);
 		};
 		const mirror = new FolderMirror({
 			root: dir,
 			spaceId: SPACE,
 			http,
 			index,
-			renameFn: flakyRename,
+			linkFn: flakyLink,
 			renameRetryMs: 1,
 		});
 		await mirror.putLocal(1, { contentSha256: m.contentSha256, size: m.size, headVersionId: 7 });
-		expect(renameCalls).toBe(3);
+		expect(linkCalls).toBe(3);
 		const written = await readFile(path.join(dir, 'small.txt'));
 		expect(written.equals(data)).toBe(true);
 
 		// now force exhaustion
 		await seedNode(index, { nodeId: 2, name: 'other.txt' });
-		const alwaysFails = vi.fn(lockedRename);
+		const alwaysFails = vi.fn(lockedFile);
 		const mirror2 = new FolderMirror({
 			root: dir,
 			spaceId: SPACE,
 			http,
 			index,
-			renameFn: alwaysFails,
+			linkFn: alwaysFails,
 			renameMaxAttempts: 2,
 			renameRetryMs: 1,
 		});
@@ -206,8 +345,11 @@ describe('FolderMirror', () => {
 		expect(await readdir(dir)).toEqual(['small.txt']);
 	});
 
-	it('keeps the previous bytes, mirror version and cursor when a remote replacement stays locked', async () => {
+	it.each(['locked', 'edited'])('keeps local bytes, mirror version and cursor when the destination is %s during download', async (scenario) => {
 		await seedMirrorFile(index, dir, 2, 'other.txt', 'previous');
+		const dest = path.join(dir, 'other.txt');
+		const timestamp = new Date('2026-01-01T00:00:00Z');
+		await utimes(dest, timestamp, timestamp);
 		const before = await index.getMirror(2);
 		expect(before?.baseVersionId).toBe(5);
 		await index.setCursor(SPACE, '10');
@@ -221,25 +363,178 @@ describe('FolderMirror', () => {
 		vi.spyOn(http, 'changes').mockResolvedValue({
 			resync: false, newState: '11', changed: [{ nodeId: 2, op: 'update', seq: 11 }], hasMore: false,
 		});
+		const remote = Buffer.from('remote');
+		vi.spyOn(http, 'contentRange').mockImplementation(async () => {
+			if (scenario === 'edited') {
+				// Same inode, size and mtime. Only the digest distinguishes this save.
+				await writeFile(dest, 'my edits');
+				await utimes(dest, timestamp, timestamp);
+			}
+			return remote;
+		});
 		vi.spyOn(http, 'nodesMeta').mockResolvedValue([{
 			nodeId: 2, spaceId: SPACE, parentId: null, kind: 'file', name: 'other.txt', deletedAt: null,
-			headVersionId: 8, contentSha256: SHA256_EMPTY, sizeBytes: 0, contentType: null,
+			headVersionId: 8, contentSha256: createHash('sha256').update(remote).digest('hex'), sizeBytes: remote.length, contentType: null,
 		}]);
 		const store = new FolderMirror({
 			root: dir, spaceId: SPACE, http, index, renameMaxAttempts: 2, renameRetryMs: 1,
-			renameFn: lockedRename,
+			renameFn: scenario === 'locked' ? lockedFile : rename,
 		});
 		const engine = new SyncEngine({
 			http, store, index, spaceId: SPACE, deviceLabel: 'desktop',
 			isExcluded: () => false, todayYmd: () => '2026-01-01', now: Date.now,
 		});
 
-		await expect(engine.syncOnce()).rejects.toMatchObject({ code: 'EBUSY' });
-		expect(await index.issues(SPACE)).toMatchObject([{ code: 'locked-file', relPath: 'other.txt' }]);
+		if (scenario === 'locked') {
+			await expect(engine.syncOnce()).rejects.toMatchObject({ code: 'EBUSY' });
+			expect(await index.issues(SPACE)).toMatchObject([{ code: 'locked-file', relPath: 'other.txt' }]);
+		} else {
+			await expect(engine.syncOnce()).rejects.toThrow('changed during download');
+			expect(await index.issues(SPACE)).toMatchObject([{ code: 'unsynced-local-edit', relPath: 'other.txt' }]);
+		}
 		expect(await index.getMirror(2)).toEqual(before);
 		expect(await index.getCursor(SPACE)).toBe('10');
-		expect(await readFile(path.join(dir, 'other.txt'), 'utf8')).toBe('previous');
+		expect(await readFile(dest, 'utf8')).toBe(scenario === 'locked' ? 'previous' : 'my edits');
 		expect(await readdir(dir)).toEqual(['other.txt']);
+	});
+
+	it.each([
+		['before link', null],
+		['after link', null],
+		['after link with a competing save', 'competing save'],
+		['with restored mtime', 'edited'],
+		['after rollback hash', 'late edit'],
+		['on rollback EIO', 'remote'],
+	] as const)('preserves an open-handle edit %s', async (scenario, saved) => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const dest = path.join(dir, 'local.txt');
+		const original = await stat(dest);
+		const before = await index.getMirror(1);
+		// Resume a complete download with an exactly reproducible timestamp.
+		const tmp = path.join(dir, '.setjoin-tmp-dl-8');
+		const timestamp = new Date('2026-01-01T00:00:00Z');
+		await writeFile(tmp, 'remote');
+		await utimes(tmp, timestamp, timestamp);
+		const plan = { headVersionId: 8, contentSha256: createHash('sha256').update('remote').digest('hex'), size: 6 };
+		const editor = await open(dest, 'r+');
+		let published = false;
+		let rollbackCapture: string | undefined;
+		let checked = false;
+		const competingSave = saved !== null;
+		const mirror = new FolderMirror({
+			root: dir, spaceId: SPACE, http: fakeHttp(), index,
+			lstatFn: async (file) => {
+				if (file === rollbackCapture && !checked) {
+					checked = true;
+					if (scenario === 'after rollback hash') await writeFile(file, 'late edit');
+					if (scenario === 'on rollback EIO') throw Object.assign(new Error('stat failed'), { code: 'EIO' });
+				}
+				if (scenario === 'before link' && !published && path.basename(file).startsWith('.setjoin-tmp-mv-')) {
+					await editor.writeFile('open-handle edit');
+				}
+				return lstat(file);
+			},
+			linkFn: async (source, target) => {
+				await link(source, target);
+				if (path.basename(source).startsWith('.setjoin-tmp-cp-')) {
+					published = true;
+					if (scenario !== 'before link') await editor.writeFile('open-handle edit');
+				}
+			},
+			renameFn: async (source, target) => {
+				if (published && scenario === 'after link with a competing save') {
+					// Swap the destination after publication was verified, just
+					// before rollback takes it aside for the final identity check.
+					const save = path.join(dir, 'save.tmp');
+					await writeFile(save, 'competing save');
+					await rename(save, source);
+				}
+				if (published && scenario === 'with restored mtime') {
+					await writeFile(source, 'edited');
+					await utimes(source, timestamp, timestamp);
+				}
+				await rename(source, target);
+				if (published) rollbackCapture = target;
+			},
+		});
+		try {
+			await expect(mirror.putLocal(1, plan)).rejects.toThrow('changed during download');
+		} finally {
+			await editor.close();
+		}
+		if (scenario === 'after rollback hash' || scenario === 'on rollback EIO') expect(checked).toBe(true);
+		expect(published).toBe(scenario !== 'before link');
+		expect(await index.getMirror(1)).toEqual(before);
+		expect(await index.listMoveJournals(SPACE, dir)).toEqual([]);
+		expect(await index.issues(SPACE)).toContainEqual(expect.objectContaining({ code: 'unsynced-local-edit', relPath: 'local.txt' }));
+		const editedPath = competingSave ? path.join(dir, 'local -2.txt') : dest;
+		expect(await stat(editedPath)).toMatchObject({ dev: original.dev, ino: original.ino });
+		expect(await readFile(editedPath, 'utf8')).toBe('open-handle edit');
+		if (competingSave) expect(await readFile(dest, 'utf8')).toBe(saved);
+		expect((await readdir(dir)).sort()).toEqual(competingSave ? ['local -2.txt', 'local.txt'] : ['local.txt']);
+	});
+
+	it('publishes a clean replacement after a busy capture without leaving a sibling or journal', async () => {
+		await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		const capture = vi.fn(rename).mockImplementationOnce(lockedFile);
+		const mirror = new FolderMirror({
+			root: dir, spaceId: SPACE, http: fakeHttp(), index, renameFn: capture, renameRetryMs: 1,
+		});
+		await mirror.putLocal(1, { headVersionId: 8, contentSha256: SHA256_EMPTY, size: 0 });
+		expect(capture).toHaveBeenCalledTimes(2);
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('');
+		expect(await readdir(dir)).toEqual(['local.txt']);
+		expect(await index.issues(SPACE)).toEqual([]);
+	});
+
+	it('refuses a branch sibling replaced by a different inode during the download', async () => {
+		await seedMirrorFile(index, dir, 1, 'main.txt', 'base');
+		const relPath = 'branch.txt';
+		const dest = path.join(dir, relPath);
+		const timestamp = new Date('2026-01-01T00:00:00Z');
+		await writeFile(dest, 'base');
+		await utimes(dest, timestamp, timestamp);
+		const base = await hashFile(dest);
+		await index.upsertBranchMirror({
+			nodeId: 1, branchId: 2, relPath, diskSha256: base.contentSha256,
+			diskSize: base.size, diskMtimeMs: null, baseVersionId: 5,
+		});
+		const remote = Buffer.from('new branch');
+		const http = fakeHttp({
+			contentRange: async () => {
+				const saved = path.join(dir, 'save.tmp');
+				await writeFile(saved, 'base');
+				await utimes(saved, timestamp, timestamp);
+				await rename(saved, dest);
+				return remote;
+			},
+		});
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http, index });
+		await expect(mirror.materializeVersion(6, relPath, createHash('sha256').update(remote).digest('hex'), remote.length))
+			.rejects.toThrow('changed during download');
+		expect(await readFile(dest, 'utf8')).toBe('base');
+		expect((await readdir(dir)).sort()).toEqual(['branch.txt', 'main.txt']);
+	});
+
+	it.each([false, true])('keeps a save at the exclusive publication boundary (tracked: %s)', async (tracked) => {
+		if (tracked) await seedMirrorFile(index, dir, 1, 'local.txt', 'base');
+		else await seedNode(index, { nodeId: 1, name: 'local.txt' });
+		let saved = false;
+		const mirror = new FolderMirror({
+			root: dir, spaceId: SPACE, http: fakeHttp(), index,
+			linkFn: async (source, dest) => {
+				if (!saved) {
+					saved = true;
+					await writeFile(dest, 'late edit', { flag: 'wx' });
+				}
+				await link(source, dest);
+			},
+		});
+		await expect(mirror.putLocal(1, { headVersionId: 8, contentSha256: SHA256_EMPTY, size: 0 }))
+			.rejects.toThrow('changed during download');
+		expect(await readFile(path.join(dir, 'local.txt'), 'utf8')).toBe('late edit');
+		if (tracked) expect(await readFile(path.join(dir, 'local -2.txt'), 'utf8')).toBe('base');
+		expect((await readdir(dir)).sort()).toEqual(tracked ? ['local -2.txt', 'local.txt'] : ['local.txt']);
 	});
 
 	it('scanLocal skips a re-hash when (size, mtime) match the index; re-hashes on mismatch and only queues an upsert on real content change', async () => {
@@ -306,6 +601,81 @@ describe('FolderMirror', () => {
 
 		await mirror.verify();
 		expect(mirror.drainLocalChanges()).toEqual([{ kind: 'upsert', relPath: 'v.txt' }]);
+	});
+
+	describe('watcher hash retries', () => {
+		const change: LocalChange = { kind: 'upsert', relPath: 'new.txt' };
+
+		beforeEach(async () => {
+			await writeFile(path.join(dir, change.relPath), 'new file');
+		});
+
+		async function observe(mirror: FolderMirror, event = change): Promise<void> {
+			await (mirror as unknown as { receiveWatchEvent(c: LocalChange): Promise<void> }).receiveWatchEvent(event);
+		}
+
+		it('retries a failed new file once per pass and delivers it once without another event', async () => {
+			const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+			const hash = vi.spyOn(mirror, 'readManifestAtPath')
+				.mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+				.mockRejectedValueOnce(Object.assign(new Error('open failed'), { code: 'ENOENT' }));
+			const intake = vi.fn(async (_change: LocalChange) => {});
+			await observe(mirror);
+			expect(hash).toHaveBeenCalledTimes(1);
+			expect(await mirror.consumeLocalChanges(intake)).toEqual([]);
+			expect(hash).toHaveBeenCalledTimes(2);
+			expect(await mirror.consumeLocalChanges(intake)).toEqual([change]);
+			expect(await mirror.consumeLocalChanges(intake)).toEqual([]);
+			expect(hash).toHaveBeenCalledTimes(3);
+			expect(intake).toHaveBeenCalledExactlyOnceWith(change);
+			expect(await mirror.stop(true)).toEqual([]);
+		});
+
+		it('checkpoints a still-unreadable path for restart without adopting unrelated files', async () => {
+			const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+			vi.spyOn(mirror, 'readManifestAtPath').mockRejectedValue(new Error('read failed'));
+			await observe(mirror);
+			await writeFile(path.join(dir, 'unobserved.txt'), 'other');
+			const paths = await mirror.stop(true);
+			expect(paths).toEqual([change.relPath]);
+			const scope = { serverOrigin: 'https://drive.example', userId: 1, spaceId: SPACE, root: dir };
+			await index.saveStoppedWatchPaths(scope, paths);
+			const restarted = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+			const intake = vi.fn(async (_change: LocalChange) => {});
+			await restarted.replayStoppedChanges(scope, intake);
+			expect(intake).toHaveBeenCalledExactlyOnceWith(change);
+			expect(await index.stoppedWatchPaths(scope)).toEqual([]);
+		});
+
+		it('recovers a new Office file when its first watcher lookup reports delete', async () => {
+			const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+			const relPath = 'report.docx';
+			await writeFile(path.join(dir, relPath), 'first save');
+			await observe(mirror, { kind: 'delete', relPath });
+			const intake = vi.fn(async (_change: LocalChange) => {});
+			await mirror.consumeLocalChanges(intake);
+			await mirror.consumeLocalChanges(intake);
+			expect(intake).toHaveBeenCalledExactlyOnceWith({ kind: 'upsert', relPath });
+		});
+
+		it('rechecks a delete reported while an unreadable create is pending', async () => {
+			const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+			vi.spyOn(mirror, 'readManifestAtPath').mockRejectedValueOnce(new Error('read failed'));
+			await observe(mirror);
+			await observe(mirror, { ...change, kind: 'delete' });
+			expect(await mirror.consumeLocalChanges(async () => {})).toEqual([change]);
+			expect(await mirror.stop(true)).toEqual([]);
+		});
+
+		it('retires a failed observation once the file has verifiably vanished', async () => {
+			const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+			const hash = vi.spyOn(mirror, 'readManifestAtPath').mockRejectedValueOnce(new Error('read failed'));
+			await observe(mirror);
+			await rm(path.join(dir, change.relPath));
+			expect(await mirror.consumeLocalChanges(async () => {})).toEqual([]);
+			expect(hash).toHaveBeenCalledTimes(2);
+			expect(await mirror.stop(true)).toEqual([]);
+		});
 	});
 
 	it('move/rename detection: delete+create with matching content pairs into one outbound move/rename, not delete+create', async () => {
@@ -779,6 +1149,23 @@ describe('FolderMirror', () => {
 		}
 	});
 
+	it.each([undefined, null, '', 'ACL', 'legacy', 'shadow', true])(
+		'rejects chunk probes and both upload paths before any I/O with ACL mode %j', async (mode) => {
+			const http = fakeHttp({ headChunk: vi.fn(), pushChunk: vi.fn() });
+			const lookup = vi.spyOn(index, 'getMirror');
+			const mirror = new FolderMirror({
+				root: dir, spaceId: SPACE, http, index, aclMode: mode as 'acl' | undefined,
+			});
+			const chunks = [{ sha256: 'a'.repeat(64), size: 1 }];
+			await expect(mirror.hasChunk(chunks[0].sha256)).rejects.toThrow('upload ACL mode');
+			await expect(mirror.pushMissingChunks(1, chunks)).rejects.toThrow('upload ACL mode');
+			await expect(mirror.pushMissingChunksAtPath('absent.txt', chunks)).rejects.toThrow('upload ACL mode');
+			expect(lookup).not.toHaveBeenCalled();
+			expect(http.headChunk).not.toHaveBeenCalled();
+			expect(http.pushChunk).not.toHaveBeenCalled();
+		},
+	);
+
 	it('P4 Task 17: readManifestAtPath/pushMissingChunksAtPath/removeAtPath are the relPath-keyed branch-sibling verbs', async () => {
 		const siblingRel = 'Report (branch budget-redo).xlsx';
 		await writeFile(path.join(dir, siblingRel), 'branch content');
@@ -786,6 +1173,7 @@ describe('FolderMirror', () => {
 		const mirror = new FolderMirror({
 			root: dir,
 			spaceId: SPACE,
+			aclMode: 'acl',
 			http: fakeHttp({ pushChunk: async (_space, sha256, bytes) => void pushed.push({ sha256, bytes }) }),
 			index,
 		});
@@ -807,7 +1195,7 @@ describe('FolderMirror', () => {
 	});
 
 	it('spec ContentStore conformance: FolderMirror satisfies MirrorContentStore at compile time', async () => {
-		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, aclMode: 'acl', http: fakeHttp(), index });
 		await expect(mirror.fetchChunk({ sha256: 'x', size: 1 }, 'http://x', 'tok')).rejects.toThrow();
 		await expect(mirror.pushChunk({ sha256: 'x', size: 1 }, 'http://x', 'tok')).rejects.toThrow();
 		expect(await mirror.hasChunk('deadbeef')).toBe(false);
@@ -1176,6 +1564,7 @@ describe('FolderMirror', () => {
 			expect(mirror.drainLocalChanges()).toEqual([{ kind: 'upsert', relPath: 'recreated.txt' }]);
 
 			// A subsequent delete of v2 must NOT be swallowed by the stale self-move marker.
+			await rm(path.join(dir, 'recreated.txt'));
 			await (mirror as unknown as { handleWatchEvent: (c: LocalChange) => Promise<void> })
 				.handleWatchEvent({ kind: 'delete', relPath: 'recreated.txt' });
 			expect(mirror.drainLocalChanges()).toEqual([{ kind: 'delete', relPath: 'recreated.txt' }]);

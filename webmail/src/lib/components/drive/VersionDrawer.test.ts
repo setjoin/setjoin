@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import VersionDrawer from './VersionDrawer.svelte';
 import type { DriveNode, DriveVersion, DriveBranch } from '$lib/drive/api';
 import { driveWatches } from '$lib/drive/watches.svelte';
@@ -385,6 +386,61 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(document.querySelector('form[action="https://office.test/browser/editor.html"]')).toBeNull();
 	});
 
+	it('retires an Office launch when write access lapses without unlocking a newer launch', async () => {
+		listBranches.mockResolvedValue([]);
+		officeChoices.mockResolvedValue({ choices: [{ providerId: 'Writer', available: true }] });
+		const launch = { editorUrl: 'https://office.test/editor', accessToken: 'fixture', expiresAt: '2030-01-01T00:00:00Z' };
+		const old = Promise.withResolvers<typeof launch>();
+		const current = Promise.withResolvers<typeof launch>();
+		officeLaunch.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const submit = vi.spyOn(HTMLFormElement.prototype, 'submit').mockClear().mockImplementation(() => undefined);
+		try {
+			const { rerender } = render(VersionDrawer, {
+				node: node(), spaceId: 8, versions: [version()], loading: false, classification: 'regular', canWrite: true,
+				onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+			});
+			const edit = () => screen.findByRole('button', { name: 'Edit in Writer' });
+			await fireEvent.click(await edit());
+			await rerender({ node: node() });
+			expect(await edit()).toHaveAttribute('aria-disabled', 'true');
+			await rerender({ canWrite: false });
+			await rerender({ canWrite: true });
+			await fireEvent.click(await edit());
+			expect(officeLaunch).toHaveBeenCalledTimes(2);
+			old.resolve(launch);
+			await old.promise;
+			expect(submit).not.toHaveBeenCalled();
+			expect(await edit()).toHaveAttribute('aria-disabled', 'true');
+			current.resolve(launch);
+			await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+		} finally { submit.mockRestore(); }
+	});
+
+	it('discards an online launch for a superseded head and retries with the refreshed head', async () => {
+		listBranches.mockResolvedValue([]);
+		officeChoices.mockResolvedValue({ choices: [{ providerId: 'Writer', available: true }] });
+		const launch = { editorUrl: 'https://office.test/editor', accessToken: 'fixture', expiresAt: '2030-01-01T00:00:00Z' };
+		const pending = Promise.withResolvers<typeof launch>();
+		officeLaunch.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(launch);
+		const submit = vi.spyOn(HTMLFormElement.prototype, 'submit').mockClear().mockImplementation(() => undefined);
+		try {
+			const { rerender } = render(VersionDrawer, {
+				node: node(), spaceId: 8, versions: [version()], loading: false, classification: 'regular', canWrite: true,
+				onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+			});
+			const edit = await screen.findByRole('button', { name: 'Edit in Writer' });
+			await fireEvent.click(edit);
+			expect(officeLaunch).toHaveBeenCalledWith(5, expect.objectContaining({ baseVersionId: 20 }));
+			await rerender({ node: node({ headVersionId: 21 }), versions: [version({ id: 21 })] });
+			pending.resolve(launch);
+			await vi.waitFor(() => expect(edit).not.toHaveAttribute('aria-disabled', 'true'));
+			expect(submit).not.toHaveBeenCalled();
+			await fireEvent.click(edit);
+			expect(officeLaunch).toHaveBeenLastCalledWith(5, expect.objectContaining({ baseVersionId: 21 }));
+			await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+		} finally { submit.mockRestore(); }
+	});
+
 	it('explains why editing is unavailable without a head or a write grant', async () => {
 		listBranches.mockResolvedValue([]);
 		history.mockRejectedValue({ status: 404 });
@@ -505,6 +561,26 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await vi.waitFor(() => expect(onLabelsChanged).toHaveBeenCalled());
 	});
 
+	it('keeps a label removal single-flight across a same-file refresh and unlocks on failure', async () => {
+		const pending = Promise.withResolvers<never>();
+		removeLabel.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+		history.mockRejectedValue({ status: 404 });
+		const { rerender, refresh } = protectionDrawer({ labels: ['Approved'] });
+		const remove = screen.getByRole('button', { name: 'Remove label Approved' });
+		await fireEvent.click(remove);
+		await rerender({ node: node({ name: 'renamed.txt' }), versions: [version({ labels: ['Approved'] })] });
+		expect(remove).toHaveAttribute('aria-disabled', 'true');
+		await fireEvent.click(remove);
+		expect(removeLabel).toHaveBeenCalledOnce();
+		pending.reject(new Error('offline'));
+		await screen.findByRole('alert');
+		expect(remove).toHaveAttribute('aria-disabled', 'false');
+		expect(refresh).not.toHaveBeenCalled();
+		await fireEvent.click(remove);
+		expect(removeLabel).toHaveBeenCalledTimes(2);
+		await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+	});
+
 	it('adds a label via the inline add-label input', async () => {
 		listBranches.mockResolvedValue([]);
 		setLabel.mockResolvedValue(undefined);
@@ -525,6 +601,44 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await fireEvent.input(input, { target: { value: 'Final' } });
 		await fireEvent.keyDown(input, { key: 'Enter' });
 		await vi.waitFor(() => expect(setLabel).toHaveBeenCalledWith(20, 'Final'));
+	});
+
+	it('isolates pending label saves across file switches and reopening the same file', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		setLabel.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const refresh = vi.fn();
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop,
+			onView: noop, onLabelsChanged: refresh,
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Add label' }));
+		const input = screen.getByPlaceholderText('e.g. Approved v2');
+		await fireEvent.input(input, { target: { value: 'First' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(setLabel).toHaveBeenCalledWith(20, 'First');
+
+		await rerender({ node: node({ id: 6, headVersionId: 30 }), versions: [version({ id: 30 })] });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add label' }));
+		expect(screen.getByPlaceholderText('e.g. Approved v2')).not.toHaveAttribute('readonly');
+		await rerender({ node: node(), versions: [version()] });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add label' }));
+		const current = screen.getByPlaceholderText('e.g. Approved v2');
+		await fireEvent.input(current, { target: { value: 'Second' } });
+		await fireEvent.keyDown(current, { key: 'Enter' });
+		expect(setLabel).toHaveBeenLastCalledWith(20, 'Second');
+		first.resolve();
+		await first.promise;
+		await fireEvent.keyDown(current, { key: 'Enter' });
+		expect(current).toBeInTheDocument();
+		expect(current).toHaveAttribute('readonly');
+		expect(setLabel).toHaveBeenCalledTimes(2);
+		expect(refresh).not.toHaveBeenCalled();
+		second.resolve();
+		await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
 	});
 
 	it('offers a Compare button on a non-current row (never on the current one) that opens CompareView against the current version', async () => {
@@ -549,6 +663,31 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await fireEvent.click(compareButtons[0]);
 		expect(screen.getByText('Compare versions')).toBeTruthy();
 		expect(screen.getByText('Content differs')).toBeTruthy();
+	});
+
+	it('uses refreshed comparison metadata and retires the dialog on removal or drawer close', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const versions = [version(), version({ id: 19, note: 'First note' })];
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions, loading: false, classification: 'regular', canWrite: false,
+			onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		const dialog = () => screen.queryByRole('dialog', { name: 'Compare versions' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+		expect(dialog()).toHaveTextContent('First note');
+		await rerender({ versions: [version(), version({ id: 19, note: 'Updated note' })] });
+		expect(dialog()).toHaveTextContent('Updated note');
+		await rerender({ versions: [version()] });
+		expect(dialog()).toBeNull();
+		await rerender({ versions });
+		expect(dialog()).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+		expect(dialog()).toBeInTheDocument();
+		await rerender({ open: false });
+		expect(dialog()).toBeNull();
+		await rerender({ open: true });
+		expect(dialog()).toBeNull();
 	});
 
 	it('soft auto-opens the lock store for an office file type on mount when canWrite', async () => {
@@ -628,6 +767,19 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
 	});
 
+	it('acquires a checkout only while the writable drawer is open', async () => {
+		listBranches.mockResolvedValue([]);
+		const { rerender } = render(VersionDrawer, {
+			open: false, node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		expect(openForEdit).not.toHaveBeenCalled();
+		await rerender({ open: true });
+		expect(openForEdit).toHaveBeenCalledOnce();
+		await rerender({ open: false });
+		expect(closeLock).toHaveBeenCalledOnce();
+	});
+
 	it('keeps a hard checkout through a head refresh', async () => {
 		listBranches.mockResolvedValue([]);
 		mockMode = 'hard';
@@ -660,6 +812,29 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await vi.waitFor(() => expect(checkin).toHaveAttribute('aria-disabled', 'false'));
 		await fireEvent.click(checkin);
 		expect(closeLock).toHaveBeenCalled();
+	});
+
+	it('keeps the next file’s conflict notice when an earlier watch fails', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const pending = Promise.withResolvers<never>();
+		const toggle = vi.spyOn(driveWatches, 'toggle').mockReturnValueOnce(pending.promise);
+		try {
+			const { rerender } = render(VersionDrawer, {
+				node: node(), versions: [version()], loading: false, classification: 'regular',
+				canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Watch' }));
+			expect(toggle).toHaveBeenCalledWith(5);
+			await rerender({
+				node: node({ id: 6, name: 'other.xlsx', headVersionId: 21 }), versions: [version({ id: 21 })],
+				versionStatus: { message: 'drive.office.conflict' },
+			});
+			pending.reject(new Error('offline'));
+			await tick();
+			expect(screen.getByText(/Version conflict/)).toBeInTheDocument();
+			expect(screen.queryByRole('alert')).toBeNull();
+		} finally { toggle.mockRestore(); }
 	});
 
 	it('watch toggle: calls setWatch then removeWatch, flipping aria-pressed (via the shared driveWatches store)', async () => {
@@ -793,6 +968,58 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await fireEvent.click(screen.getByRole('tab', { name: 'Details' }));
 		expect(screen.getAllByText('Source ID').length).toBeGreaterThan(0);
 		expect(screen.getByText('a-19')).toBeTruthy();
+	});
+
+	it('keeps Details and retries the same history cursor after a transient page failure', async () => {
+		const event = {
+			occurredAt: '2026-07-10T02:00:00Z', sourceRank: 1, sourceId: 'v-20',
+			source: 'version', kind: 'version.accepted', details: {},
+		};
+		const page = {
+			items: [event], hasMore: true, nextCursor: 'older',
+			coverage: { mode: 'direct', freshnessSeconds: 0, coveredSources: ['versions'], omissions: [] },
+			generatedAt: event.occurredAt,
+		};
+		history.mockResolvedValueOnce(page).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+			...page, items: [{ ...event, sourceId: 'v-19' }], hasMore: false, nextCursor: null,
+		});
+		protectionDrawer({});
+		await fireEvent.click(await screen.findByRole('tab', { name: 'Details' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load file history.');
+		expect(screen.getByText('v-20')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		await screen.findByText('v-19');
+		expect(screen.getByText('v-20')).toBeInTheDocument();
+		expect(history.mock.calls.map(call => call[1].cursor)).toEqual([null, 'older', 'older']);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+	});
+
+	it('retires history and branch reads when the same file is closed and reopened', async () => {
+		const old = Promise.withResolvers<never>();
+		const onAccessLost = vi.fn();
+		history.mockReturnValueOnce(old.promise).mockResolvedValueOnce({
+			items: [], hasMore: false, nextCursor: null, generatedAt: '2026-07-10T02:00:01Z',
+			coverage: { mode: 'complete', freshnessSeconds: 0, coveredSources: [], omissions: [] },
+		});
+		listBranches.mockResolvedValue([]);
+		const { rerender } = render(VersionDrawer, {
+			open: false, node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: false, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop, onAccessLost,
+		});
+		expect(history).not.toHaveBeenCalled();
+		expect(listBranches).not.toHaveBeenCalled();
+		await rerender({ open: true });
+		await rerender({ open: false });
+		await rerender({ open: true });
+		expect(history).toHaveBeenCalledTimes(2);
+		expect(listBranches).toHaveBeenCalledTimes(2);
+		const tab = await screen.findByRole('tab', { name: 'Timeline' });
+		old.reject({ status: 404, code: 'BZ139' });
+		await tick();
+		expect(onAccessLost).not.toHaveBeenCalled();
+		expect(tab).toBeInTheDocument();
 	});
 
 	it('hides history tabs when the endpoint is not available', async () => {

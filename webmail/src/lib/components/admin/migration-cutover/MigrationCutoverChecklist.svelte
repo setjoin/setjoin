@@ -14,7 +14,9 @@
 		evidence: CutoverEvidence;
 	}
 
-	let { batch, evidence }: Props = $props();
+	let { batch: batchProp, evidence: evidenceProp }: Props = $props();
+	const batch = $derived(batchProp);
+	const evidence = $derived(evidenceProp);
 	const text = $derived(copy[$locale]);
 	const formats = $derived({
 		lang: $locale,

@@ -307,6 +307,162 @@ fn single_refresh_publishes_edited_filtered_pivot_and_standard_chart() -> Result
 }
 
 #[test]
+fn quarterly_legend_uses_report_captions_after_formula_edits_and_reopen() -> Result<()> {
+    use setjoin_spreadsheet::{
+        pivot::{Grouping, PivotFieldFormat},
+        TotalsRowFunction::Average,
+    };
+
+    let mut book = Workbook::with_sheet_name("Orders")?;
+    book.add_sheet("Summary")?;
+    for (addr, header) in [
+        ("A1", "Date"),
+        ("B1", "Units"),
+        ("C1", "Sales"),
+        ("D1", "Market"),
+    ] {
+        book.set_cell_value(0, a1(addr), text(header))?;
+    }
+    for (row, month, units) in [(2, 1, 3.), (3, 3, 5.), (4, 4, 7.)] {
+        let day = ExcelDate::from_ymd(2024, month, 15)?;
+        book.set_cell_value(0, CellAddr::new(row, 1)?, Date(day))?;
+        book.set_cell_value(0, CellAddr::new(row, 2)?, Number(units))?;
+        book.set_formula(0, CellAddr::new(row, 3)?, &format!("B{row}*2"))?;
+        book.set_cell_value(0, CellAddr::new(row, 4)?, text("West"))?;
+    }
+    let source = PivotSource::Range {
+        sheet: "Orders".into(),
+        start: a1("A1"),
+        end: a1("D4"),
+    };
+    let mut pivot = PivotDefinition::new("Totals", source, "Summary", a1("A1"));
+    pivot.rows.push("Date".into());
+    pivot.groups.insert("Date".into(), Grouping::Quarter);
+    pivot.columns.push("Market".into());
+    pivot.values = vec![("Sales".into(), Sum), ("Sales".into(), Average)];
+    let caption = |name: &str| PivotFieldFormat {
+        caption: Some(name.into()),
+        num_fmt_id: None,
+    };
+    pivot
+        .pivot_fields
+        .insert("Sales".into(), caption("Revenue"));
+    pivot.data_fields.insert(0, caption("Net & paid"));
+    book.add_pivot(pivot)?;
+    let mut chart = ChartDefinition::new(
+        "Quarterly",
+        "Summary",
+        a1("H1"),
+        ChartSource::Pivot("Totals".into()),
+    );
+    chart.legend = Legend::Bottom;
+    chart.labels.series = true;
+    book.add_chart(chart.clone())?;
+    book.recalculate()?;
+    let bytes = book.to_bytes()?;
+    let xml = part(&bytes, CHART);
+    assert!(xml.contains("<c:tx><c:v>West / Net &amp; paid</c:v></c:tx>"));
+    assert!(xml.contains("<c:tx><c:v>West / average of Revenue</c:v></c:tx>"));
+
+    let mut book = Workbook::from_bytes(&bytes)?;
+    stale(&book);
+    book.recalculate_incremental()?;
+    let before = &current(&book, "Quarterly").series;
+    assert_eq!(before[0].points[0].value, PlotValue::Number(16.));
+    book.set_cell_value(0, a1("B3"), Number(9.))?;
+    stale(&book);
+    book.recalculate_incremental()?;
+    let edited = current(&book, "Quarterly").series.clone();
+
+    let mut book = Workbook::from_bytes(&book.to_bytes()?)?;
+    stale(&book);
+    assert_eq!(book.effective_value(0, a1("C3")), Some(&Number(18.)));
+    book.recalculate()?;
+    assert_eq!(book.chart("Quarterly").unwrap().definition(), &chart);
+    assert_eq!(book.effective_value(0, a1("C3")), Some(&Number(18.)));
+    let report = book.pivot("Totals").unwrap().current().unwrap();
+    assert_eq!(report.display[&a1("B2")], text("Net & paid"));
+    assert_eq!(report.display[&a1("C2")], text("average of Revenue"));
+    let snapshot = current(&book, "Quarterly");
+    assert_eq!(snapshot.version, report.version);
+    assert_eq!(snapshot.series, edited);
+    assert_eq!(snapshot.series.len(), 2);
+    for (series, name, first) in [
+        (&snapshot.series[0], "West / Net & paid", 24.),
+        (&snapshot.series[1], "West / average of Revenue", 12.),
+    ] {
+        assert_eq!(series.name, name);
+        assert_eq!(series.points.len(), 2);
+        assert_eq!(series.points[0].category, "2024-Q1");
+        assert_eq!(series.points[0].value, PlotValue::Number(first));
+        assert_eq!(series.points[0].label.as_deref(), Some(name));
+        assert_eq!(series.points[1].category, "2024-Q2");
+        assert_eq!(series.points[1].value, PlotValue::Number(14.));
+    }
+    Ok(())
+}
+
+#[test]
+fn pivot_chart_publishes_the_exact_report_sheet_for_source_and_leaf_runs() -> Result<()> {
+    let mut book = ledger()?;
+    let sheet = "Été d'Ouest";
+    book.add_sheet(sheet)?;
+    let mut def = book.pivot("Totals").unwrap().definition().clone();
+    def.sheet = "été D'OUEST".into();
+    def.rows.push("Zone".into());
+    def.columns.clear();
+    book.update_pivot(def.clone())?;
+    book.refresh_pivot("Totals")?;
+    let pivot = book.pivot("Totals").unwrap();
+    assert_eq!(pivot.definition().sheet, sheet);
+    assert_eq!(pivot.current().unwrap().definition, *pivot.definition());
+    let series = current(&book, "Report").series.clone();
+    assert_eq!(series.len(), 1);
+    assert_eq!(
+        series[0].category_formula,
+        "('Été d''Ouest'!$C$3:$C$4,'Été d''Ouest'!$C$6,'Été d''Ouest'!$C$8)"
+    );
+    assert_eq!(
+        series[0].value_formula,
+        "('Été d''Ouest'!$D$3:$D$4,'Été d''Ouest'!$D$6,'Été d''Ouest'!$D$8)"
+    );
+    let bytes = book.to_bytes()?;
+    let path = "xl/charts/chart2.xml";
+    let xml = part(&bytes, path);
+    assert!(xml.contains("<c:pivotSource><c:name>'Été d''Ouest'!Totals</c:name>"));
+    // A noncanonical qualifier in any of these locations is still refused.
+    for suffix in ["Totals", "$C$6", "$D$8"] {
+        let original = format!("'Été d''Ouest'!{suffix}");
+        let modified = format!("'été D''OUEST'!{suffix}");
+        assert!(xml.contains(&original));
+        let forged = replace_part_text(&bytes, path, |s| s.replace(&original, &modified));
+        assert!(matches!(
+            Workbook::from_bytes(&forged),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    let mut reopened = Workbook::from_bytes(&bytes)?;
+    reopened.recalculate_incremental()?;
+    assert_eq!(current(&reopened, "Report").series, series);
+    def.sheet = "Missing".into();
+    reopened.update_pivot(def.clone())?;
+    assert!(reopened.refresh_pivot("Totals").is_err());
+    stale(&reopened);
+    let pivot = reopened.pivot("Totals").unwrap();
+    assert_eq!(pivot.previous().unwrap().definition.sheet, sheet);
+    assert_eq!(pivot.version(), 2);
+    def.sheet = "ÉTÉ D'OUEST".into();
+    reopened.update_pivot(def)?;
+    reopened.refresh_pivot("Totals")?;
+    let mut again = Workbook::from_bytes(&reopened.to_bytes()?)?;
+    again.refresh_pivot("Totals")?;
+    assert_revision(&again, 4);
+    assert_eq!(current(&again, "Report").series, series);
+    Ok(())
+}
+
+#[test]
 fn failed_projection_never_commits_an_intermediate_pivot_or_formula() -> Result<()> {
     let mut b = ledger()?;
     b.recalculate()?;

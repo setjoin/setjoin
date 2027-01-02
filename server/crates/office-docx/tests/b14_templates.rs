@@ -174,6 +174,34 @@ fn three_level_restart_thresholds_clear_snapshots_before_the_next_item() {
 }
 
 #[test]
+fn template_import_rejects_ambiguous_package_bindings_atomically() {
+    let original = package(parts());
+    let mut doc = TemplateDocument::open(&original).unwrap();
+    let duplicate = format!(
+        r#"<Relationship Id="second" Type="{REL}/officeDocument" Target="/word/document.xml"/></Relationships>"#
+    );
+    for (part, from, to) in [
+        ("_rels/.rels", "</Relationships>", duplicate.as_str()),
+        ("_rels/.rels", "rId1", "main id"),
+        (
+            RELS,
+            "Target=",
+            "xmlns:x='urn:other' x:Target='styles.xml' Target=",
+        ),
+        (
+            TYPES,
+            "PartName=",
+            "xmlns:x='urn:other' x:PartName='/word/document.xml' PartName=",
+        ),
+    ] {
+        let donor = changed(part, from, to);
+        assert!(doc.apply(Change::Template(&donor)).is_err(), "{to}");
+        assert_eq!(doc.save(), original);
+        assert!(!doc.undo().unwrap());
+    }
+}
+
+#[test]
 fn every_relationship_attribute_requires_a_word_reference() {
     for (from, to) in [
         ("r:id=\"header\"", "r:id='header' r:embed='lost'"),
@@ -627,6 +655,128 @@ fn missing_dependencies_leave_both_inputs_available_for_recovery() {
         })
     );
     assert_eq!(doc.save(), original);
+}
+
+#[test]
+fn template_switch_cannot_orphan_abstract_numbering_style_links() -> Result<(), Error> {
+    let original = changed(NUM, "<w:lvl ", "<w:styleLink w:val='List'/><w:lvl ");
+    let mut doc = TemplateDocument::open(&original)?;
+    let mut donor = parts();
+    replace(&mut donor, STYLE, r#"w:styleId="List""#, "w:styleId='Alt'");
+    replace(
+        &mut donor,
+        STYLE,
+        r#"<w:numPr><w:numId w:val="7"/></w:numPr>"#,
+        "",
+    );
+    let donor = package(donor);
+    TemplateDocument::open(&donor)?;
+    assert_eq!(
+        doc.apply(Change::Template(&donor)),
+        Err(Error::Missing {
+            kind: "style",
+            id: "List".into()
+        })
+    );
+    assert_eq!(doc.save(), original);
+    assert!(!doc.undo()?);
+    Ok(())
+}
+
+#[test]
+fn template_switch_cannot_orphan_settings_styles() -> Result<(), Error> {
+    let donor = package(parts());
+    TemplateDocument::open(&donor)?;
+    for (setting, kind) in [
+        ("defaultTableStyle", "table"),
+        ("clickAndTypeStyle", "paragraph"),
+    ] {
+        let mut files = parts();
+        files.insert(
+            SETTINGS.into(),
+            support::settings_xml(&format!("<w:{setting} w:val='Custom'/>")),
+        );
+        replace(
+            &mut files,
+            STYLE,
+            "</w:styles>",
+            &format!("<w:style w:type='{kind}' w:styleId='Custom'/></w:styles>"),
+        );
+        let original = package(files);
+        let mut doc = TemplateDocument::open(&original)?;
+        assert_eq!(
+            doc.apply(Change::Template(&donor)),
+            Err(Error::Missing {
+                kind: "style",
+                id: "Custom".into()
+            })
+        );
+        assert_eq!(doc.save(), original);
+        assert!(!doc.undo()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn template_switch_cannot_orphan_control_character_styles() -> Result<(), Error> {
+    let mut files = parts();
+    replace(
+        &mut files,
+        STYLE,
+        "</w:styles>",
+        "<w:style w:type='character' w:styleId='Placeholder'/></w:styles>",
+    );
+    replace(
+        &mut files,
+        DOC,
+        "<w:sdtPr>",
+        "<w:sdtPr><w:rPr><w:rStyle w:val='Placeholder'/></w:rPr>",
+    );
+    let original = package(files);
+    let mut doc = TemplateDocument::open(&original)?;
+    let donor = package(parts());
+    TemplateDocument::open(&donor)?;
+    assert_eq!(
+        doc.apply(Change::Template(&donor)),
+        Err(Error::Missing {
+            kind: "style",
+            id: "Placeholder".into()
+        })
+    );
+    assert_eq!(doc.save(), original);
+    assert!(!doc.undo()?);
+    Ok(())
+}
+
+#[test]
+fn template_switch_cannot_orphan_numbering_character_styles() -> Result<(), Error> {
+    let mut files = parts();
+    replace(
+        &mut files,
+        STYLE,
+        "</w:styles>",
+        "<w:style w:type='character' w:styleId='Bullet'/></w:styles>",
+    );
+    replace(
+        &mut files,
+        NUM,
+        "</w:lvl>",
+        "<w:rPr><w:rStyle w:val='Bullet'/></w:rPr></w:lvl>",
+    );
+    let original = package(files);
+    let mut doc = TemplateDocument::open(&original)?;
+    let donor = changed(STYLE, r#"<w:numPr><w:numId w:val="7"/></w:numPr>"#, "");
+    TemplateDocument::open(&donor)?;
+    assert_eq!(
+        doc.apply(Change::Template(&donor)),
+        Err(Error::Missing {
+            kind: "style",
+            id: "Bullet".into()
+        })
+    );
+    assert_eq!(doc.save(), original);
+    assert!(!doc.undo()?);
+    Ok(())
 }
 
 #[test]

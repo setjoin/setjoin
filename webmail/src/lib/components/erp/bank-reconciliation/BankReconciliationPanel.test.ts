@@ -3,7 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import Panel from './BankReconciliationPanel.svelte';
-import type { LedgerEntry } from './reconciliation';
+import type { LedgerEntry, PreviewMatch } from './reconciliation';
 
 const scope = { tenantId: 'T', companyId: 'C', accountId: 'A', identityId: 'U', capabilityKey: 'grant-1' };
 const entry: LedgerEntry = {
@@ -217,6 +217,122 @@ describe('bank reconciliation preview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('No entries were posted');
 		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S2.*L1.*90%/);
 		expect(button).toBeDisabled();
+	});
+
+	it('isolates the validated selection from callback references retained across retries', async () => {
+		const onPreview = vi.fn<(matches: readonly PreviewMatch[]) => Promise<void>>()
+			.mockRejectedValueOnce(new Error('retry')).mockResolvedValueOnce(undefined);
+		render(Panel, { props: { ...props, onPreview } });
+		await parse();
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+		expect(screen.getByRole('status')).toHaveTextContent('Please try again');
+		await fireEvent.click(button);
+		const [[first], [retry]] = onPreview.mock.calls;
+		expect(retry).toStrictEqual([{ statementId: 'S1', ledgerId: 'L1', confidence: 100 }]);
+		expect(retry).not.toBe(first);
+		expect(retry[0]).not.toBe(first[0]);
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1.*100%/);
+	});
+
+	it('preserves a partial preview across equivalent refreshes and repeated matching', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onPreview = vi.fn(() => pending);
+		const second = { ...entry, id: 'L2', amountMinor: 750n, reference: 'R9' };
+		const { rerender } = render(Panel, { props: { ...props, ledger: [entry, second], onPreview } });
+		await parse(csv + '\nS2,2026-01-01,7.50,USD,R9');
+		const skip = screen.getByRole('combobox', { name: 'Ledger entry for S2' });
+		await fireEvent.change(skip, { target: { value: '' } });
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+
+		await rerender({ ledger: [{ ...second }, { ...entry }] });
+		expect(screen.getByRole('status')).toHaveTextContent('Transactions 2 · Selected 1 · No match 0 · Preparing preview');
+		expect(skip).toHaveValue('');
+		expect(button).toBeDisabled();
+		finish();
+		await pending;
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Find matches' }));
+		expect(button).toBeDisabled();
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1/);
+		expect(onPreview).toHaveBeenCalledExactlyOnceWith([{ statementId: 'S1', ledgerId: 'L1', confidence: 100 }]);
+
+		await rerender({ ledger: [] });
+		expect(screen.queryByRole('list', { name: 'Selected' })).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent(/^Transactions 2 · Selected 0 · No match 2$/);
+	});
+
+	it('keeps a partial preview locked when only unselected ledger options change', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onPreview = vi.fn(() => pending);
+		const second = { ...entry, id: 'L2', amountMinor: 750n, reference: 'R9' };
+		const weaker = { ...entry, id: 'L3', reference: '' };
+		const { rerender } = render(Panel, { props: { ...props, ledger: [entry, second], onPreview } });
+		await parse(csv + '\nS2,2026-01-01,7.50,USD,R9');
+		const skip = screen.getByRole('combobox', { name: 'Ledger entry for S2' });
+		await fireEvent.change(skip, { target: { value: '' } });
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+
+		await rerender({ ledger: [entry, second, weaker] });
+		expect(skip).toHaveValue('');
+		expect(button).toBeDisabled();
+		await rerender({ ledger: [entry, weaker] });
+		expect(screen.getByRole('status')).toHaveTextContent('Transactions 2 · Selected 1 · No match 1 · Preparing preview');
+		expect(button).toBeDisabled();
+		finish();
+		await pending;
+		await tick();
+		await rerender({ ledger: [entry, second] });
+		expect(screen.getByRole('combobox', { name: 'Ledger entry for S2' })).toHaveValue('');
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Ledger entry for S1' }), { target: { value: 'L1' } });
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1/);
+		expect(button).toBeDisabled();
+		expect(onPreview).toHaveBeenCalledExactlyOnceWith([{ statementId: 'S1', ledgerId: 'L1', confidence: 100 }]);
+
+		await rerender({ ledger: [entry, second, { ...entry, id: 'tie' }] });
+		expect(screen.queryByRole('list', { name: 'Selected' })).toBeNull();
+		expect(screen.getByRole('combobox', { name: 'Ledger entry for S1' })).toHaveValue('');
+	});
+
+	it('keeps a manual preview locked when a new tied entry sorts before the selection', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onPreview = vi.fn(() => pending);
+		const ledger = [entry, { ...entry, id: 'L2' }];
+		const { rerender } = render(Panel, { props: { ...props, ledger, onPreview } });
+		await parse();
+		const select = screen.getByRole('combobox', { name: 'Ledger entry for S1' });
+		await fireEvent.change(select, { target: { value: 'L1' } });
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+
+		await rerender({ ledger: [...ledger, { ...entry, id: 'L0' }] });
+		expect(select).toHaveValue('L1');
+		expect(select).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent('Preparing preview');
+		finish();
+		await pending;
+		await tick();
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1.*100%/);
+		expect(button).toBeDisabled();
+		expect(onPreview).toHaveBeenCalledExactlyOnceWith([{ statementId: 'S1', ledgerId: 'L1', confidence: 100 }]);
+	});
+
+	it('invalidates a completed suggestion when a stronger ledger match arrives', async () => {
+		const near = { ...entry, date: '2026-01-02' };
+		const { rerender } = render(Panel, { props: { ...props, ledger: [near] } });
+		await parse();
+		const button = screen.getByRole('button', { name: 'Preview selection' });
+		await fireEvent.click(button);
+		expect(screen.getByRole('list', { name: 'Selected' })).toHaveTextContent(/S1.*L1.*90%/);
+		await rerender({ ledger: [near, { ...entry, id: 'L2' }] });
+		expect(screen.queryByRole('list', { name: 'Selected' })).toBeNull();
+		expect(screen.getByRole('combobox', { name: 'Ledger entry for S1' })).toHaveValue('L2');
+		expect(button).toBeEnabled();
 	});
 
 	it('allows retry after failure and isolates late completions across company changes', async () => {

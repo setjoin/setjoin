@@ -128,7 +128,7 @@
 	function wholeNumber(max: number) {
 		return (value: string) => {
 			const n = Number(value);
-			return Number.isSafeInteger(n) && n >= 0 && n <= max
+			return (value === '' || /^\d+$/.test(value)) && Number.isSafeInteger(n) && n >= 0 && n <= max
 				? null : t('admin.mailboxes.form.invalid_number', { max: String(max) });
 		};
 	}
@@ -150,7 +150,7 @@
 		try {
 			await adminMailboxCreate({
 				userId: createUserId, email, displayName, type: 'personal',
-				quotaBytes: Number(createQuota) || undefined
+				quotaBytes: createQuota === '' ? undefined : Number(createQuota)
 			}, request());
 			if (!current.stillCurrent()) return;
 			receipt = { key: 'admin.transfer.created', email };

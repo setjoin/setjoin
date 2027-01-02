@@ -25,12 +25,17 @@
 	const scope = $derived(previewDelegate(series.calendarId, delegate));
 	const displayStart = $derived.by(() => {
 		void $locale;
-		const localTime = new Intl.DateTimeFormat(localeCode(), {
-			dateStyle: 'medium', timeStyle: 'medium', hourCycle: 'h23'
-		});
-		return (value: string) => value.length === 10
-			? formatDate(value)
-			: localTime.format(Date.parse(value));
+		const options = {
+			year: 'numeric', month: 'short', day: 'numeric', hourCycle: 'h23',
+			hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'shortOffset'
+		} as const;
+		const seconds = new Intl.DateTimeFormat(localeCode(), options);
+		const milliseconds = new Intl.DateTimeFormat(localeCode(), { ...options, fractionalSecondDigits: 3 });
+		return (value: string) => {
+			if (value.length === 10) return formatDate(value);
+			const instant = Date.parse(value);
+			return (instant % 1000 ? milliseconds : seconds).format(instant);
+		};
 	});
 </script>
 

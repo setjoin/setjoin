@@ -825,14 +825,16 @@ async fn worker_decide_mail(
             body.comment.as_deref(),
         ),
     };
-    let (effect, contract) = match consumer {
+    let (effect, member_contract, email_contract) = match consumer {
         "mail.external_send" => (
             setjoin_pg::MailEffect::ExternalSendRelease,
             &setjoin_approvals::sql::DECIDE_MAIL_EXTERNAL,
+            &setjoin_approvals::sql::EMAIL_DECIDE_MAIL_EXTERNAL,
         ),
         "mail.group_moderation" => (
             setjoin_pg::MailEffect::GroupModerationRelease,
             &setjoin_approvals::sql::DECIDE_GROUP_MODERATION,
+            &setjoin_approvals::sql::EMAIL_DECIDE_GROUP_MODERATION,
         ),
         _ => {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
@@ -845,7 +847,7 @@ async fn worker_decide_mail(
         }
     };
     let body: Result<String, setjoin_pg::StatementFailure> = async {
-        if let MailDecision::Link(cap) = action {
+        let rows = if let MailDecision::Link(cap) = action {
             for statement in [
                 &setjoin_approvals::sql::EMAIL_WORKER_LOCK,
                 &setjoin_approvals::sql::EMAIL_WORKER_REQUEST,
@@ -853,10 +855,12 @@ async fn worker_decide_mail(
                 let rows = tx.query_contract(statement, &cap.bindings()).await?;
                 setjoin_approvals::email::require_active(&rows)?;
             }
-        }
-        let rows = tx
-            .query_contract(contract, &[&request_id, &actor, &decision, &comment])
-            .await?;
+            tx.query_contract(email_contract, &cap.decision_bindings())
+                .await?
+        } else {
+            tx.query_contract(member_contract, &[&request_id, &actor, &decision, &comment])
+                .await?
+        };
         let status = setjoin_approvals::validated_mail_status(
             consumer,
             setjoin_approvals::result_text(&rows)?,

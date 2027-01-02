@@ -9,6 +9,8 @@ import Page from './+page.svelte';
 const stores = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		user: writable<AuthUser | null>(null),
 		authGeneration: writable(1),
 		discoveryRevision: writable(1),
@@ -31,6 +33,8 @@ function expectClosed() {
 }
 
 beforeEach(() => {
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
 	stores.user.set(member);
 	stores.authGeneration.set(1);
 	stores.discoveryRevision.set(1);
@@ -76,8 +80,22 @@ describe('/meet/breakout-rooms', () => {
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
+	it('withdraws controls while rechecking authentication with discovery still cached', async () => {
+		render(Page);
+		const original = panel();
+		stores.authInitializing.set(true);
+		await tick();
+		expectClosed();
+		expect(screen.getByRole('status')).toHaveTextContent('Checking access…');
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+		stores.authInitializing.set(false);
+		await tick();
+		expect(panel()).not.toBe(original);
+	});
+
 	it.each([
-		['signed out', () => stores.user.set(null)],
+		['signed out with cached user', () => stores.authenticated.set(false)],
+		['missing user', () => stores.user.set(null)],
 		['guest account', () => stores.user.set({ ...member, accountType: 'guest' })],
 		['guest session', () => stores.isGuestSession.set(true)],
 		['Meet disabled', () => stores.effectiveCaps.set({ enabledApps: ['mail'] })],
@@ -92,6 +110,7 @@ describe('/meet/breakout-rooms', () => {
 		expect(signal).not.toHaveBeenCalled();
 		expect(alert).toHaveTextContent('Breakout rooms unavailable');
 
+		stores.authenticated.set(true);
 		stores.user.set({ ...member, accountType: 'member' });
 		stores.isGuestSession.set(false);
 		stores.effectiveCaps.set({ enabledApps: ['meet'] });

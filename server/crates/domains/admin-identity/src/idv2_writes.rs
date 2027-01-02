@@ -129,12 +129,19 @@ pub struct Verdict {
     pub body: Option<String>,
 }
 
+fn verdict_status(status: i64) -> Result<u16, StatementFailure> {
+    match u16::try_from(status) {
+        Ok(code @ (200..=299 | 400..=599)) => Ok(code),
+        _ => Err(invalid()),
+    }
+}
+
 /// Decode a `(status, body)` row from `job_cancel`, `conflict_decide`, or a transition op.
 pub fn parse_verdict(rows: &[setjoin_pg::Row]) -> Result<Verdict, StatementFailure> {
     let row = rows.first().ok_or_else(invalid)?;
     let status: i32 = row.try_get(0).map_err(|_| invalid())?;
     Ok(Verdict {
-        status: status as u16,
+        status: verdict_status(i64::from(status))?,
         body: row.try_get::<_, Option<String>>(1).map_err(|_| invalid())?,
     })
 }
@@ -260,7 +267,7 @@ pub fn parse_mapping_verdict(rows: &[setjoin_pg::Row]) -> Result<MappingVerdict,
         .map_err(|_| invalid())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
     Ok(MappingVerdict {
-        status: v["status"].as_u64().ok_or_else(invalid)? as u16,
+        status: verdict_status(v["status"].as_i64().ok_or_else(invalid)?)?,
         detail: v["detail"].as_str().unwrap_or_default().to_owned(),
     })
 }
@@ -268,6 +275,16 @@ pub fn parse_mapping_verdict(rows: &[setjoin_pg::Row]) -> Result<MappingVerdict,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_verdicts_reject_wrapped_and_nonfinal_statuses() {
+        for status in [-65_336, 0, 100, 304, 600, 65_536 + 200, i64::MAX] {
+            assert!(verdict_status(status).is_err());
+        }
+        for code in [200, 202, 204, 403, 404, 409, 500] {
+            assert_eq!(verdict_status(i64::from(code)).ok(), Some(code));
+        }
+    }
 
     #[test]
     fn group_mapping_replacement_requires_a_complete_unambiguous_list() {

@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 /** Read-only projection of one RFQ line. The host supplies an authorized
  * company snapshot and the UTC evaluation day. Scope checks only fence display. */
 export type CompanyScope = {
@@ -61,11 +63,11 @@ function positive(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-// A date-only ISO value represents a UTC day. Reject rollover dates such as February 30.
+// HTML time requires a positive year. Reject rollover dates such as February 30.
 function day(value: unknown): value is string {
-	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
 	const ms = Date.parse(value);
-	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString().slice(0, 10) === value;
 }
 
 function sameScope(scope: CompanyScope, record: CompanyScope) {
@@ -101,7 +103,8 @@ function checkBid(request: VendorRfqSnapshot, vendor: Vendor): BidStatus {
 		|| !positive(bid.quantity) || (bid.leadDays !== 0 && !positive(bid.leadDays))) {
 		return 'incomplete';
 	}
-	if (bid.rfqId !== request.rfqId || bid.quantity !== request.quantity) return 'mismatch';
+	if (bid.rfqId !== request.rfqId || bid.quantity !== request.quantity
+		|| bid.revision > request.revision) return 'mismatch';
 	return bid.revision === request.revision ? 'current' : 'superseded';
 }
 
@@ -148,16 +151,13 @@ export function validateVendorRfq(
 		|| !Intl.supportedValuesOf('currency').includes(request.currency)
 		|| !Array.isArray(request.vendors)) return null;
 
-	const seen = new Set<string>();
+	const ids: string[] = [];
 	const rows: EvaluationRow[] = [];
 	let hasRevokedVendors = false;
 	for (const vendor of request.vendors) {
 		if (!vendor || !sameScope(scope, vendor)) continue;
 		// An identified revocation or denial must also fence a stale copy in this snapshot.
-		if ('id' in vendor && filled(vendor.id)) {
-			if (seen.has(vendor.id)) return null;
-			seen.add(vendor.id);
-		}
+		if ('id' in vendor && filled(vendor.id)) ids.push(vendor.id);
 		if (vendor.revoked === true) {
 			hasRevokedVendors = true;
 			continue;
@@ -166,6 +166,7 @@ export function validateVendorRfq(
 		if (!filled(vendor.id) || !filled(vendor.name)) return null;
 		rows.push(evaluate(request, vendor));
 	}
+	if (new SvelteSet(ids).size !== ids.length) return null;
 	return {
 		revoked: false as const, hasRevokedVendors,
 		rows, currency: request.currency, asOf: request.asOf, rfqId: request.rfqId,

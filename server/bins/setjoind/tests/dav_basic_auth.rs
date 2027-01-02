@@ -172,6 +172,13 @@ async fn set_runtime_flags(
     Ok(())
 }
 
+#[derive(Default)]
+struct GatewayOptions {
+    device_master: Option<Vec<u8>>,
+    upstream: Option<SocketAddr>,
+    non_dav_hits: Arc<AtomicUsize>,
+}
+
 async fn spawn_gateway_with_runtime(
     db: &Db,
     exec: &AppPool,
@@ -179,10 +186,13 @@ async fn spawn_gateway_with_runtime(
     chain: Arc<setjoin_authz::auth_chain::Chain>,
     threat: Arc<AllowThreat>,
     drive_secret: &str,
-    device_master: Option<Vec<u8>>,
-    upstream: Option<SocketAddr>,
-    non_dav_hits: Arc<AtomicUsize>,
+    options: GatewayOptions,
 ) -> Result<RunningServer, BoxError> {
+    let GatewayOptions {
+        device_master,
+        upstream,
+        non_dav_hits,
+    } = options;
     let worker_exec = common::patient_worker(&db.dsn, 2)?;
     let tx_factory = common::tx_factory(exec, Some(&worker_exec));
     let rt_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
@@ -393,9 +403,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             chain.clone(),
             Arc::new(AllowThreat::new()),
             drive_secret,
-            None,
-            None,
-            Arc::new(AtomicUsize::new(0)),
+            GatewayOptions::default(),
         )
         .await?;
         for (method, uri, body) in [
@@ -440,9 +448,10 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             chain.clone(),
             Arc::new(AllowThreat::new()),
             drive_secret,
-            Some(master),
-            None,
-            Arc::new(AtomicUsize::new(0)),
+            GatewayOptions {
+                device_master: Some(master),
+                ..GatewayOptions::default()
+            },
         )
         .await?;
         for (method, uri, body) in [
@@ -498,9 +507,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             chain.clone(),
             Arc::new(AllowThreat::new()),
             drive_secret,
-            None,
-            None,
-            Arc::new(AtomicUsize::new(0)),
+            GatewayOptions::default(),
         )
         .await?;
         for (method, uri, body) in [
@@ -534,9 +541,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             chain.clone(),
             Arc::new(AllowThreat::new()),
             drive_secret,
-            None,
-            None,
-            Arc::new(AtomicUsize::new(0)),
+            GatewayOptions::default(),
         )
         .await?;
         for (method, uri, body) in [
@@ -581,9 +586,11 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             chain.clone(),
             Arc::new(AllowThreat::new()),
             drive_secret,
-            None,
-            Some(go_upstream),
-            non_dav_hits.clone(),
+            GatewayOptions {
+                device_master: None,
+                upstream: Some(go_upstream),
+                non_dav_hits: non_dav_hits.clone(),
+            },
         )
         .await?;
 
@@ -649,9 +656,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             chain,
             Arc::new(AllowThreat::new()),
             drive_secret,
-            None,
-            None,
-            Arc::new(AtomicUsize::new(0)),
+            GatewayOptions::default(),
         )
         .await?;
         for uri in ["/caldav/", "/carddav/"] {

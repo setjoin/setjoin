@@ -1,3 +1,5 @@
+import { SvelteMap } from 'svelte/reactivity';
+
 type Wave = 1 | 2 | 3 | 4;
 type Expectation = 'absent' | 'present' | 'pass';
 
@@ -90,7 +92,7 @@ export function buildZeroLegacyCutoverChecklist(
 ) {
 	const candidateSha256 = digest(target?.candidateSha256);
 	const v001Sha256 = digest(target?.v001Sha256);
-	const byId = new Map<string, ZeroLegacyEvidence | 'duplicate'>();
+	const byId = new SvelteMap<string, ZeroLegacyEvidence | 'duplicate'>();
 	let invalidEvidence = !Array.isArray(evidence);
 	if (!invalidEvidence) {
 		for (const item of evidence) {

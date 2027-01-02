@@ -74,13 +74,13 @@ impl Step<'_> {
                 json!({"accountId":account,"oldState":state,"newState":state,"created":{},
                 "notCreated":{"x":{"type":"invalidProperties","properties":["name"],"description":"name is required"}}})
             }
-            "mailbox-set" | "mailbox-set-repeat" => self.rename_and_create(e)?,
+            "mailbox-set" | "mailbox-set-repeat" => self.rename_and_create(e, &state)?,
             _ => return Err(format!("missing mailbox case {case}").into()),
         };
         Ok((method, value))
     }
 
-    fn rename_and_create(&self, e: &mut Effects) -> Result<Value> {
+    fn rename_and_create(&self, e: &mut Effects, initial: &str) -> Result<Value> {
         let a = &self.fx.a;
         let m = a.mailbox;
         let label = json!({"mailbox_id":m,"id":a.label});
@@ -117,10 +117,10 @@ impl Step<'_> {
             format!("tag:{m}"),
             json!({"event":"mailbox_updated","state":state}),
         );
-        // The destroy phase runs last. Neither the system tag nor the invalid
-        // ID can be deleted, so it returns equal old/new states.
+        // The final destroy phase has no effects. oldState still precedes
+        // the first create or update in this call.
         Ok(
-            json!({"accountId":m.to_string(),"oldState":state.to_string(),"newState":state.to_string(),
+            json!({"accountId":m.to_string(),"oldState":initial,"newState":state.to_string(),
             "created":created,"notCreated":not_created,"updated":[a.label],"notUpdated":{},"destroyed":[],
             "notDestroyed":{self.fx.extra["starred"].to_string():{"type":"forbidden","description":"cannot destroy a system mailbox"},
                 "bad":{"type":"notFound"}}}),

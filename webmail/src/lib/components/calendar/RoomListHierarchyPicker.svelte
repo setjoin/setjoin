@@ -22,10 +22,12 @@
 </script>
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { locale, t } from '$lib/i18n';
 	import { normalize } from '$lib/validation';
+	import { MAX_QUANTITY, validId } from './room-booking/roomBooking';
 
-	let { buildings, onSelect }: {
+	let { buildings: directory, onSelect }: {
 		buildings: readonly RoomBuilding[];
 		onSelect: (room: Room) => void;
 	} = $props();
@@ -61,20 +63,56 @@
 		unknown: t('calendar.roster.status_unknown')
 	});
 
-	const building = $derived(buildings.find((item) => item.id === buildingId));
+	function uniqueLocations<T extends { id: string }>(items: readonly T[]): T[] {
+		const counts = new SvelteMap<string, number>();
+		for (const item of items) {
+			if (validId(item.id)) counts.set(item.id, (counts.get(item.id) ?? 0) + 1);
+		}
+		return items.filter(item => counts.get(item.id) === 1);
+	}
+
+	const buildings = $derived.by((): readonly RoomBuilding[] | null => {
+		if (!Array.isArray(directory)) return null;
+		for (const site of directory) {
+			if (!Array.isArray(site?.floors)) return null;
+			for (const floor of site.floors) {
+				if (!Array.isArray(floor?.rooms)) return null;
+			}
+		}
+		return directory;
+	});
+	const sites = $derived(uniqueLocations(buildings ?? []).map(site => ({
+		...site, floors: uniqueLocations(site.floors)
+	})));
+	const building = $derived(sites.find((item) => item.id === buildingId));
 	const floors = $derived(building?.floors ?? []);
 	const invalid = $derived(!Number.isSafeInteger(capacity) || (capacity ?? 0) < 1);
 	const term = $derived(normalize(query).toLowerCase());
+	const roomCounts = $derived.by(() => {
+		const counts = new SvelteMap<string, number>();
+		for (const site of buildings ?? []) {
+			for (const floor of site.floors) {
+				for (const room of floor.rooms) {
+					if (validId(room?.id)) counts.set(room.id, (counts.get(room.id) ?? 0) + 1);
+				}
+			}
+		}
+		return counts;
+	});
 	const rooms = $derived.by(() => {
 		if (invalid || capacity === undefined) return [];
 		const matches: { room: Room; location: string }[] = [];
-		for (const site of buildings) {
+		for (const site of sites) {
 			if (buildingId && site.id !== buildingId) continue;
 			for (const floor of site.floors) {
 				if (floorId && floor.id !== floorId) continue;
 				const location = `${site.name} · ${floor.name}`;
 				for (const room of floor.rooms) {
-					if (room.capacity < capacity) continue;
+					if (roomCounts.get(room?.id) !== 1) continue;
+					if (!Number.isSafeInteger(room.capacity) || room.capacity < capacity || room.capacity > MAX_QUANTITY) continue;
+					if (typeof room.bookingPolicy !== 'string' || !Object.hasOwn(policy, room.bookingPolicy) ||
+						typeof room.availability !== 'string' || !Object.hasOwn(availability, room.availability) ||
+						!Array.isArray(room.equipment) || !room.equipment.every(feature => features.includes(feature))) continue;
 					if (!required.every((feature) => room.equipment.includes(feature))) continue;
 					if (term && !normalize(`${room.name} ${location}`).toLowerCase().includes(term)) continue;
 					matches.push({ room, location });
@@ -85,7 +123,10 @@
 	});
 
 	// A refreshed directory can remove the active building or floor.
+	let prevKey: readonly RoomBuilding[] | undefined;
 	$effect(() => {
+		if (prevKey === sites) return;
+		prevKey = sites;
 		if (buildingId && !building) buildingId = '';
 		if (floorId && !floors.some((floor) => floor.id === floorId)) floorId = '';
 	});
@@ -146,7 +187,7 @@
 			{label('Building', '楼宇', 'Gebäude')}
 			<select class="input" id="{uid}-building" bind:value={buildingId} onchange={() => (floorId = '')}>
 				<option value="">{label('All buildings', '所有楼宇', 'Alle Gebäude')}</option>
-				{#each buildings as site (site.id)}
+				{#each sites as site (site.id)}
 					<option value={site.id}>{site.name}</option>
 				{/each}
 			</select>
@@ -196,7 +237,9 @@
 	</fieldset>
 	<p role="status" aria-live="polite" aria-atomic="true">
 		{#if !invalid}
-			{#if rooms.length}
+			{#if !buildings}
+				{label('Could not load rooms.', '无法加载会议室。', 'Räume konnten nicht geladen werden.')}
+			{:else if rooms.length}
 				{label('Rooms', '会议室', 'Räume')} ({rooms.length})
 			{:else if !buildings.some((site) => site.floors.some((floor) => floor.rooms.length))}
 				{label('No rooms listed.', '暂无会议室。', 'Keine Räume eingetragen.')}

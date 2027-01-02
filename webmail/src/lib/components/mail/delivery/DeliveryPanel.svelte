@@ -17,42 +17,41 @@
 	import RawSource from './RawSource.svelte';
 	import { httpRequest } from '$lib/http';
 
-	let {
-		emailId,
-		rawUrl,
-		open,
-		onResend,
-		onClose,
-	}: {
+	let props: {
 		emailId: string;
 		rawUrl?: string;
 		open: boolean;
 		/** Resend after NDR — fresh compose seeded from the original message. Shown only when a recipient bounced. */
-		onResend?: () => void;
+		onResend?: () => boolean;
 		onClose: () => void;
 	} = $props();
+	const { emailId, rawUrl, open, onResend, onClose } = $derived(props);
 
 	// ── Trace state ──────────────────────────────────────────────────────────
 	let loading = $state(false);
 	let error = $state<string | null>(null);
 	let trace = $state<Trace | null>(null);
+	let traceRequest = 0;
 
 	async function loadTrace() {
+		const request = ++traceRequest;
 		loading = true;
 		error = null;
 		trace = null;
 		try {
-			trace = await messageTrace(emailId);
+			const result = await messageTrace(emailId);
+			if (request === traceRequest) trace = result;
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Unknown error';
+			if (request === traceRequest) error = e instanceof Error && e.message ? e.message : 'Unknown error';
 		} finally {
-			loading = false;
+			if (request === traceRequest) loading = false;
 		}
 	}
 
 	$effect(() => {
 		if (!open) return;
-		loadTrace();
+		void loadTrace();
+		return () => { traceRequest++; };
 	});
 
 	// ── Raw fetch (lazy, shared across Headers / Raw / Auth-from-raw) ─────────
@@ -72,7 +71,7 @@
 			const text = await res.text();
 			if (!signal.aborted) rawText = text;
 		} catch (e) {
-			if (!signal.aborted) rawError = e instanceof Error ? e.message : 'Unknown error';
+			if (!signal.aborted) rawError = e instanceof Error && e.message ? e.message : 'Unknown error';
 		} finally {
 			if (!signal.aborted) rawLoading = false;
 		}
@@ -93,6 +92,7 @@
 
 	$effect(() => {
 		// Each grant has its own lifetime, even when the same URL is restored.
+		void emailId;
 		const access = open && rawUrl ? new AbortController() : null;
 		rawAccess = access;
 		rawText = null;
@@ -126,23 +126,34 @@
 		const total = recips.length;
 		const delivered = recips.filter((r) => r.status === 'delivered').length;
 		const bounced = recips.filter((r) => r.status === 'bounced').length;
-		const retrying = recips.filter((r) => r.status === 'deferred').length;
-		// Lead icon = the worst outcome: any bounce → danger; else any deferred → warning; else success.
+		// Match OutboundTimeline: a held queue no longer confirms a retry.
+		const uncertain = trace?.overallStatus === 'uncertain';
+		const retrying = uncertain ? 0 : recips.filter((r) => r.status === 'deferred').length;
+		const allDelivered = !uncertain && total > 0 && delivered === total;
 		const leadIcon: { name: ComponentProps<typeof Icon>['name']; cls: string } =
 			bounced > 0
 				? { name: 'XCircle', cls: 'dp__digest-icon--bad' }
-				: retrying > 0
+				: uncertain || retrying > 0 || recips.some((r) => r.status === 'uncertain')
 					? { name: 'AlertTriangle', cls: 'dp__digest-icon--warn' }
-					: { name: 'CheckCheck', cls: 'dp__digest-icon--ok' };
-		const allDelivered = total > 0 && delivered === total && bounced === 0 && retrying === 0;
+					: allDelivered
+						? { name: 'CheckCheck', cls: 'dp__digest-icon--ok' }
+						: { name: 'Clock', cls: 'dp__digest-icon--neutral' };
 		let lead: string;
-		if (allDelivered) {
+		if (uncertain) {
+			lead = t('admin.device_review.unconfirmed');
+		} else if (total === 0) {
+			lead = t('admin.queue.unknown');
+		} else if (allDelivered) {
 			lead = total === 1 ? `Delivered to ${recips[0].email}` : `Delivered to all ${total} recipients`;
 		} else {
 			lead = `${delivered} of ${total} delivered`;
 		}
 		return { total, delivered, bounced, retrying, leadIcon, allDelivered, lead };
 	});
+
+	function handleResend() {
+		if (onResend?.() === true) onClose();
+	}
 
 	// D-D9 retention-skew: queue alive (overallStatus present) but per-recipient detail pruned.
 	const retentionSkew = $derived(
@@ -156,7 +167,7 @@
 		'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 	function trapFocus(e: KeyboardEvent) {
-		if (!panelEl) return;
+		if (!panelEl || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'Escape') {
 			e.preventDefault();
 			onClose();
@@ -232,7 +243,7 @@
 						<!-- Resend after NDR: a brand-new compose seeded from this message (not
 						     an un-bounce of the immutable queue row). Only offered when a bounce
 						     is the reason there's something to resend. -->
-						<Button variant="secondary" size="sm" onclick={onResend}>
+						<Button variant="secondary" size="sm" onclick={handleResend}>
 							{#snippet icon()}<Icon name="Send" size={14} />{/snippet}
 							{t('triage.resend')}
 						</Button>

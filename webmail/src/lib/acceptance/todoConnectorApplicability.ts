@@ -1,4 +1,5 @@
 import type { Task } from '$lib/types/jmap';
+import { hasMissingEntry } from './evidenceBounds';
 
 /** One isolated test account and build. Supply attestations, never credentials or task content. */
 export interface TodoConnectorEvidence {
@@ -47,8 +48,17 @@ export interface TodoConnectorApplicability {
 	readonly externalVerification: 'pending';
 }
 
+function nonblank(value: unknown): boolean {
+	return typeof value === 'string' && value.trim() !== '';
+}
+
+function completeSource(source: SyntheticSource): boolean {
+	return [source?.accountId, source?.listId, source?.taskId].every(nonblank);
+}
+
 function inspectPull(pull?: SyntheticTodoPull): Pick<TodoConnectorApplicability, 'pull' | 'duplicateCount'> {
-	if (!pull || !pull.source.accountId.trim() || !pull.source.listId.trim() || !pull.source.taskId.trim()) {
+	if (!pull || !completeSource(pull.source) || !nonblank(pull.status) || !Array.isArray(pull.localTasks)
+		|| hasMissingEntry(pull.localTasks) || pull.localTasks.some(row => !completeSource(row.source) || !nonblank(row.status))) {
 		return { pull: 'not-checked', duplicateCount: null };
 	}
 	const matches = pull.localTasks.filter(({ source }) =>
@@ -80,9 +90,9 @@ export function evaluateTodoConnectorApplicability(
 
 	check('isolatedEnvironmentApproved', true);
 	const { approvedBuild, observedBuild } = evidence;
-	if (!approvedBuild?.trim()) missing.push('approvedBuild');
-	if (!observedBuild?.trim()) missing.push('observedBuild');
-	else if (approvedBuild?.trim() && approvedBuild !== observedBuild) rejected.push('observedBuild');
+	if (!nonblank(approvedBuild)) missing.push('approvedBuild');
+	if (!nonblank(observedBuild)) missing.push('observedBuild');
+	else if (nonblank(approvedBuild) && approvedBuild !== observedBuild) rejected.push('observedBuild');
 	check('connectorEligible', true);
 	check('reviewerAssigned', true);
 	check('testAccountApproved', true);

@@ -7,6 +7,7 @@
 // target snapshot) that produced it, so a late response can neither mark a
 // newer input as saved nor show an old receipt on the currently selected source.
 import { requiresPassword } from './migrationCsv';
+import { parseAdminTimestamp } from '../../adminTimestamp';
 import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 
 export type SourceKey = 'imap' | 'ews' | 'm365';
@@ -49,7 +50,7 @@ export function normalizeImapTlsMode(value: unknown): string {
 		return value === 'ssl' ? 'tls' : value;
 	}
 	if (value === null || value === undefined) return 'tls';
-	return String(value);
+	return 'invalid';
 }
 
 export function isSupportedImapTlsMode(value: unknown): value is ImapTlsMode {
@@ -139,6 +140,7 @@ export interface MigrationAdminDeps {
 	readJobs(request: { signal: AbortSignal; allowStatuses: number[] }): Promise<Response>;
 	startMigration(payload: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
 	onCredentialsCleared?: () => void;
+	onEwsCredentialsChanged?: () => void;
 	onAcceptedAll?: () => void;
 	now?: () => number;
 }
@@ -166,12 +168,11 @@ function isPositiveSafeInt(value: unknown): value is number {
 }
 
 function isNullableIsoDate(value: unknown): value is string | null {
-	if (value === null) return true;
-	return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value));
+	return value === null || isIsoDate(value);
 }
 
 function isIsoDate(value: unknown): value is string {
-	return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value));
+	return Number.isFinite(parseAdminTimestamp(value));
 }
 
 /**
@@ -260,10 +261,10 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	let sourceEpoch = 0;
 	// Intercept both form writes and config reloads synchronously, before a
 	// caller can submit or confirm a CSV against the changed endpoint.
-	function endpointDraft<T extends object>(draft: T, fields: (keyof T)[], reset: () => void): T {
+	function endpointDraft<T extends object>(draft: T, fields: (keyof T)[], reset: (field: keyof T) => void): T {
 		return new Proxy(draft, {
 			set(target, field, value) {
-				if (fields.includes(field as keyof T) && target[field as keyof T] !== value) reset();
+				if (fields.includes(field as keyof T) && target[field as keyof T] !== value) reset(field as keyof T);
 				return Reflect.set(target, field, value);
 			},
 		});
@@ -278,17 +279,22 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	const forms = {
 		get authMode() { return authMode; },
 		imap: endpointDraft(imap, ['host', 'port', 'tlsMode'], clearCredentials),
-		ews: endpointDraft(ews, ['url'], () => {
+		ews: endpointDraft(ews, ['url', 'domain', 'user', 'password'], (field) => {
+			if (field !== 'url') {
+				deps.onEwsCredentialsChanged?.();
+				return;
+			}
 			ews.password = '';
 			clearCredentials();
 		}),
 		m365: endpointDraft(m365, ['cloud'], () => {
 			m365.clientSecret = '';
-			clearCredentials();
+			if (sourceKey === 'm365') clearCredentials();
 		}),
 	};
 
 	let sourceReadSeq = 0;
+	let m365ReadSeq = 0;
 	let sourceReadController: AbortController | null = null;
 	const readStates = $state<Record<SourceKey, SourceReadState>>({
 		imap: { phase: 'idle', errorKey: null },
@@ -344,10 +350,15 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		return isSupportedImapTlsMode(forms.imap.tlsMode);
 	}
 
+	function ewsUsername(): string {
+		const { domain, user } = forms.ews;
+		return domain ? `${domain}\\${user}` : user;
+	}
+
 	function ewsPayload() {
 		return {
 			serverURL: forms.ews.url,
-			username: `${forms.ews.domain}\\${forms.ews.user}`,
+			username: ewsUsername(),
 			password: forms.ews.password,
 			authMode: forms.authMode,
 			insecureSkipVerify: false,
@@ -379,7 +390,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				authMode: forms.authMode,
 			};
 		}
-		return { cloud: forms.m365.cloud, clientId: forms.m365.clientId, clientSecret: forms.m365.clientSecret };
+		return { cloud: forms.m365.cloud, clientId: forms.m365.clientId, clientSecret: forms.m365.clientSecret, tenantId: forms.m365.tenantId };
 	}
 
 	function applySourceConfig(key: SourceKey, raw: Record<string, unknown>) {
@@ -419,6 +430,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		if (disposed) return;
 		const epoch = sourceEpoch;
 		const seq = ++sourceReadSeq;
+		if (key === 'm365') m365ReadSeq = seq;
 		sourceReadController?.abort();
 		const own = new AbortController();
 		sourceReadController = own;
@@ -593,7 +605,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			if (readStates[key].phase !== 'loading') readStates[key] = { phase: 'loaded', errorKey: null };
 			// Keep the tenant id picked up by the OAuth consent callback fresh,
 			// but only for this source and only while the saved draft is intact.
-			if (key === 'm365' && key === sourceKey && !disposed) void loadSource('m365');
+			if (key === 'm365' && key === sourceKey && revision === digest(m365Payload())) void loadSource('m365');
 		} catch (err) {
 			if (disposed || seq !== saveSeq[key]) return;
 			const status = statusOf(err);
@@ -650,18 +662,33 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 
 	async function recheckM365() {
 		if (disposed || disconnectBusy()) return;
+		if (saveReceipts.m365.phase === 'saving') {
+			disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: null };
+			return;
+		}
 		const seq = ++disconnectSeq;
+		if (sourceKey === 'm365' && readStates.m365.phase === 'loading') {
+			sourceReadSeq += 1;
+			sourceReadController?.abort();
+			readStates.m365 = { phase: 'idle', errorKey: null };
+		}
+		const read = m365ReadSeq;
+		const save = saveSeq.m365;
+		const draft = digest(draftFor('m365'));
+		const stillCurrent = () => !disposed && seq === disconnectSeq && read === m365ReadSeq
+			&& save === saveSeq.m365 && draft === digest(draftFor('m365'));
 		disconnect = { phase: 'rechecking', errorKey: null, status: null };
 		try {
-			const cfg = await deps.getSourceConfig('m365', {});
+			const cfg = await deps.getSourceConfig('m365', { stillCurrent });
 			if (disposed || seq !== disconnectSeq) return;
-			if (cfg === null || cfg === undefined) {
-				clearM365Connection();
-				disconnect = { phase: 'disconnected', errorKey: null, status: 404 };
+			const missing = cfg === null || cfg === undefined;
+			if (!stillCurrent() || (!missing && (typeof cfg !== 'object' || Array.isArray(cfg)))) {
+				disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: null };
 				return;
 			}
-			if (typeof cfg !== 'object' || Array.isArray(cfg)) {
-				disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: null };
+			if (missing) {
+				clearM365Connection();
+				disconnect = { phase: 'disconnected', errorKey: null, status: 404 };
 				return;
 			}
 			adoptM365Connection(cfg as Record<string, unknown>);
@@ -818,7 +845,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			payload.tls_mode = forms.imap.tlsMode;
 		} else if (key === 'ews') {
 			payload.ews_url = forms.ews.url;
-			payload.ews_username = `${forms.ews.domain}\\${forms.ews.user}`;
+			payload.ews_username = ewsUsername();
 			payload.ews_password = forms.ews.password;
 		}
 		return payload;
@@ -837,9 +864,9 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		});
 	}
 
-	function discardLateStart() {
+	function discardLateStart(gate: RetryGate) {
 		start = idleStart();
-		retryGate = lastAccepted?.partial ? 'partial' : 'none';
+		retryGate = gate;
 		retryArmed = false;
 	}
 
@@ -855,7 +882,6 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				status: null,
 				errorKey: 'start.imap_tls_mode_unsupported',
 			};
-			retryGate = 'none';
 			retryArmed = false;
 			return;
 		}
@@ -867,6 +893,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		const own = new AbortController();
 		startController = own;
 		startKnownIds = jobs.map((job) => String(job.id));
+		const previousGate = retryGate;
 		retryGate = 'none';
 		retryArmed = false;
 		start = { ...idleStart(), phase: 'submitting', expected: snapshot.length };
@@ -885,7 +912,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				const definiteReject = isDefiniteRejectStatus(status);
 				if (!contextStillMatches()) {
 					if (definiteReject) {
-						discardLateStart();
+						discardLateStart(previousGate);
 					} else {
 						start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status, errorKey: 'start.unconfirmed' };
 						retryGate = 'unconfirmed';
@@ -896,7 +923,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				}
 				if (definiteReject) {
 					start = { ...idleStart(), phase: 'rejected', expected: snapshot.length, status, errorKey: 'start.rejected' };
-					retryGate = 'none';
+					retryGate = previousGate;
 					retryArmed = false;
 				} else {
 					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status, errorKey: 'start.unconfirmed' };
@@ -906,44 +933,35 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				return;
 			}
 			if (disposed || seq !== startSeq || startController !== own) return;
-			const handleContextMismatch = () => {
-				if (res.ok) {
-					refreshAfter = true;
-					discardLateStart();
-					return;
-				}
-				const definiteReject = isDefiniteRejectStatus(res.status);
-				if (definiteReject) {
-					discardLateStart();
-					return;
-				}
-				start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
-				retryGate = 'unconfirmed';
-				retryArmed = false;
-				refreshAfter = true;
-			};
-			if (!contextStillMatches()) {
-				handleContextMismatch();
-				if (refreshAfter) await refreshJobs();
-				return;
-			}
+			const matchedAtResponse = contextStillMatches();
 			let body: unknown = undefined;
 			try {
-				body = await res.json();
+				if (matchedAtResponse || res.status === 201) body = await res.json();
 			} catch {
 				body = undefined;
 			}
 			if (disposed || seq !== startSeq || startController !== own) return;
-			if (!contextStillMatches()) {
-				handleContextMismatch();
-				if (refreshAfter) await refreshJobs();
+			const receipt = res.status === 201 ? parseStartReceipt(body) : null;
+			if (!matchedAtResponse || !contextStillMatches()) {
+				if (isDefiniteRejectStatus(res.status)) {
+					discardLateStart(previousGate);
+					return;
+				}
+				if (receipt?.ids.length === snapshot.length) {
+					discardLateStart(previousGate);
+				} else {
+					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
+					retryGate = 'unconfirmed';
+					retryArmed = false;
+				}
+				await refreshJobs();
 				return;
 			}
 			if (!res.ok) {
 				const definiteReject = isDefiniteRejectStatus(res.status);
 				if (definiteReject) {
 					start = { ...idleStart(), phase: 'rejected', expected: snapshot.length, status: res.status, errorKey: 'start.rejected' };
-					retryGate = 'none';
+					retryGate = previousGate;
 					retryArmed = false;
 				} else {
 					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
@@ -952,9 +970,8 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				}
 				return;
 			}
-			const receipt = parseStartReceipt(body);
-			if (receipt) {
-				const partial = receipt.ids.length !== snapshot.length;
+			if (receipt && receipt.ids.length <= snapshot.length) {
+				const partial = receipt.ids.length < snapshot.length;
 				lastAccepted = { ids: receipt.ids, expected: snapshot.length, partial };
 				start = {
 					...idleStart(),
@@ -989,10 +1006,11 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	 */
 	async function checkTasks() {
 		if (disposed || start.phase !== 'unconfirmed' || checkingTasks) return;
+		const seq = startSeq;
 		checkingTasks = true;
 		try {
 			const outcome = await refreshJobs();
-			if (disposed || start.phase !== 'unconfirmed') return;
+			if (disposed || seq !== startSeq || start.phase !== 'unconfirmed') return;
 			if (outcome === 'loaded') {
 				start.checked = true;
 				start.checkFailed = false;
@@ -1028,6 +1046,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 
 	return {
 		setAuthMode,
+		ewsUsername,
 		get ewsStartBlocked() { return ewsStartBlocked; },
 		get targetAuthMode() { return targetAuthMode; },
 		get needsPassword() { return needsPassword; },

@@ -1,9 +1,9 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { adminPermissions, hasPermission, user } from '$lib/stores/auth';
-	import { jmapSession } from '$lib/stores/session';
+	import { untrack } from 'svelte';
+	import { adminPermissions, authGeneration, hasPermission, scopedAgentAudit, user } from '$lib/stores/auth';
+	import { discoveryRevision, jmapSession } from '$lib/stores/session';
 	import {
 		Badge,
 		Button,
@@ -22,7 +22,7 @@
 	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
-	import { isUnavailableError } from '$lib/admin/unavailable';
+	import { getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import { parseError } from '$lib/errors';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { validate, required, maxLength, isNumber, isURL, normalize } from '$lib/validation';
@@ -64,21 +64,7 @@
 		auditOffset: number;
 	}
 
-	const DEFAULT_UI_STATE: PersistedUiState = {
-		tab: 'overview',
-		appliedGrantsQuery: '',
-		appliedGrantsStatus: 'active',
-		grantsOffset: 0,
-		appliedAuditQuery: '',
-		appliedAuditOutcome: '',
-		auditOffset: 0,
-	};
-
-	// Recoverable per-tab UI state survives navigating away and back within the
-	// same browser tab. Nothing here is authority data; invalid or incomplete
-	// storage falls back to safe defaults (overview tab, no filters, offset 0).
-	// Keyed by the normalized authenticated account so another administrator
-	// using the same tab never inherits the previous account's search or page.
+	// Restore only a valid choice for the current account. The landing tab depends on live access.
 	function currentUiStateOwnerKey(): string | null {
 		const raw = $user?.email || $jmapSession?.username || '';
 		const owner = raw.trim().toLowerCase();
@@ -89,15 +75,15 @@
 		return `${UI_STATE_KEY}:${ownerKey}`;
 	}
 
-	function loadPersistedUiState(ownerKey: string | null): PersistedUiState {
-		if (!ownerKey) return { ...DEFAULT_UI_STATE };
+	function loadPersistedUiState(ownerKey: string | null): PersistedUiState | null {
+		if (!ownerKey) return null;
 		try {
-			if (typeof sessionStorage === 'undefined') return { ...DEFAULT_UI_STATE };
+			if (typeof sessionStorage === 'undefined') return null;
 			const raw = sessionStorage.getItem(uiStateStorageKey(ownerKey));
-			if (!raw) return { ...DEFAULT_UI_STATE };
+			if (!raw) return null;
 			const parsed: unknown = JSON.parse(raw);
 			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			const obj = parsed as Record<string, unknown>;
 			if (
@@ -106,37 +92,37 @@
 				obj.tab !== 'grants' &&
 				obj.tab !== 'audit'
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.appliedGrantsQuery !== 'string' ||
 				typeof obj.appliedAuditQuery !== 'string' ||
 				typeof obj.appliedAuditOutcome !== 'string'
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.appliedGrantsStatus !== 'string' ||
 				!GRANTS_STATUSES.includes(obj.appliedGrantsStatus as GrantsStatus)
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (!(AUDIT_OUTCOMES as readonly string[]).includes(obj.appliedAuditOutcome)) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.grantsOffset !== 'number' ||
 				!Number.isInteger(obj.grantsOffset) ||
 				obj.grantsOffset < 0
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			if (
 				typeof obj.auditOffset !== 'number' ||
 				!Number.isInteger(obj.auditOffset) ||
 				obj.auditOffset < 0
 			) {
-				return { ...DEFAULT_UI_STATE };
+				return null;
 			}
 			return {
 				tab: obj.tab,
@@ -148,7 +134,7 @@
 				auditOffset: obj.auditOffset,
 			};
 		} catch {
-			return { ...DEFAULT_UI_STATE };
+			return null;
 		}
 	}
 
@@ -160,14 +146,24 @@
 		}
 	}
 
+	const pageScope = $derived({
+		owner: currentUiStateOwnerKey(),
+		userId: $user?.userId,
+		generation: $authGeneration,
+		revision: $discoveryRevision,
+		permissions: $adminPermissions,
+		agentAudit: $scopedAgentAudit,
+	});
+	let overviewDenied = $state(false);
 	let canViewOverview = $derived(
-		hasPermission($adminPermissions, 'roles.manage') ||
-			hasPermission($adminPermissions, 'system.config') ||
-			hasPermission($adminPermissions, 'access.policy_read') ||
-			hasPermission($adminPermissions, 'access.policy_write') ||
-			hasPermission($adminPermissions, 'users.read') ||
-			hasPermission($adminPermissions, 'audit.read') ||
-			hasPermission($adminPermissions, 'audit.export')
+		!overviewDenied &&
+			(hasPermission($adminPermissions, 'roles.manage') ||
+				hasPermission($adminPermissions, 'system.config') ||
+				hasPermission($adminPermissions, 'access.policy_read') ||
+				hasPermission($adminPermissions, 'access.policy_write') ||
+				hasPermission($adminPermissions, 'audit.read') ||
+				hasPermission($adminPermissions, 'audit.export') ||
+				(hasPermission($adminPermissions, 'users.read') && !$scopedAgentAudit?.query))
 	);
 	let canToggleFeature = $derived(hasPermission($adminPermissions, 'system.config'));
 	let canEditPolicy = $derived(
@@ -186,20 +182,28 @@
 			hasPermission($adminPermissions, 'users.suspend')
 	);
 	let canViewAudit = $derived(
-		hasPermission($adminPermissions, 'audit.read') ||
+		$scopedAgentAudit?.query === true ||
+			hasPermission($adminPermissions, 'audit.read') ||
 			hasPermission($adminPermissions, 'audit.export')
 	);
-	let canExportAudit = $derived(hasPermission($adminPermissions, 'audit.export'));
+	let canExportAudit = $derived(
+		hasPermission($adminPermissions, 'audit.export') ||
+			$scopedAgentAudit?.export === true
+	);
 
 	let tabs = $derived<TabItem[]>([
-		{ id: 'overview', label: t('admin.agent_access.tab.overview') },
-		{ id: 'clients', label: t('admin.agent_access.tab.clients') },
+		...(canViewOverview ? [
+			{ id: 'overview', label: t('admin.agent_access.tab.overview') },
+			{ id: 'clients', label: t('admin.agent_access.tab.clients') },
+		] : []),
 		...(canViewGrants ? [{ id: 'grants', label: t('admin.agent_access.tab.grants') }] : []),
 		...(canViewAudit ? [{ id: 'audit', label: t('admin.agent_access.tab.audit') }] : []),
 	]);
 
 	let activeTab = $state<TabId>('overview');
-	let loading = $state(true);
+	const overviewActive = $derived(activeTab === 'overview' || activeTab === 'clients');
+	let loading = $state(false);
+	let overviewRequestGeneration = 0;
 	let unavailableError = $state<unknown>(null);
 	let error = $state('');
 
@@ -270,8 +274,12 @@
 	let auditExportReason = $state('');
 	let auditExportError = $state('');
 	let auditExportBusy = $state(false);
+	let exportGeneration = 0;
 	let uiStateReady = $state(false);
 	let persistedUiStateOwner = $state<string | null>(null);
+	const panelLoading = $derived(
+		activeTab === 'audit' ? auditLoading : activeTab === 'grants' ? grantsLoading : loading
+	);
 
 	let grantsRangeStart = $derived(
 		grantsTotal > 0 ? Math.min(grantsOffset + 1, grantsTotal) : 0,
@@ -299,24 +307,37 @@
 		paDefaultTtl = String(data.policy.pendingActionDefaultTtlSeconds);
 		paMaxTtl = String(data.policy.pendingActionMaxTtlSeconds);
 		auditRetentionDays = String(data.policy.auditRetentionDays);
-		auditPolicyState = data.auditPolicy;
 	}
 
 	async function loadOverview() {
+		if (!canViewOverview) return;
+		const generation = ++overviewRequestGeneration;
 		loading = true;
 		error = '';
 		unavailableError = null;
 		try {
 			const data = await adminGetAgentOverview();
+			if (generation !== overviewRequestGeneration || !canViewOverview) return;
 			hydrateOverview(data);
 		} catch (e) {
-			if (isUnavailableError(e)) {
+			if (generation !== overviewRequestGeneration || !canViewOverview) return;
+			if (getUnavailableStatus(e) === 403) {
+				overview = null;
+				overviewDenied = true;
+				clientDialogOpen = false;
+				revokeClientTarget = null;
+				if (overviewActive) {
+					changeTab(canViewAudit ? 'audit' : 'grants');
+				}
+			} else if (!overviewActive) {
+				return;
+			} else if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			loading = false;
+			if (generation === overviewRequestGeneration) loading = false;
 		}
 	}
 
@@ -565,6 +586,7 @@
 	) {
 		if (!canViewGrants) return;
 		const generation = ++grantsRequestGeneration;
+		unavailableError = null;
 		const requestOffset = Math.max(0, Math.floor(nextOffset));
 		grantsLoading = true;
 		error = '';
@@ -590,7 +612,7 @@
 			appliedGrantsQuery = cleanQuery;
 			appliedGrantsStatus = status;
 		} catch (e) {
-			if (generation !== grantsRequestGeneration) return;
+			if (generation !== grantsRequestGeneration || activeTab !== 'grants') return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
@@ -638,6 +660,18 @@
 		}
 	}
 
+	function clearAudit() {
+		++auditRequestGeneration;
+		++exportGeneration;
+		auditEntries = [];
+		auditTotal = 0;
+		auditPolicyState = null;
+		auditLoading = false;
+		auditExportReason = '';
+		auditExportError = '';
+		auditExportBusy = false;
+	}
+
 	async function loadAudit(
 		nextOffset: number = auditOffset,
 		allowClampRetry = true,
@@ -646,6 +680,7 @@
 	) {
 		if (!canViewAudit) return;
 		const generation = ++auditRequestGeneration;
+		unavailableError = null;
 		const requestOffset = Math.max(0, Math.floor(nextOffset));
 		auditLoading = true;
 		error = '';
@@ -673,6 +708,9 @@
 			appliedAuditOutcome = outcome;
 		} catch (e) {
 			if (generation !== auditRequestGeneration) return;
+			const status = getUnavailableStatus(e);
+			if (status === 401 || status === 403) clearAudit();
+			if (activeTab !== 'audit') return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
@@ -704,9 +742,9 @@
 	}
 
 	async function handleExport(format: 'json' | 'csv') {
-		if (!canExportAudit || auditExportBusy) return;
+		if (!canViewAudit || !canExportAudit || !auditPolicyState || auditExportBusy) return;
 		auditExportError = '';
-		const areas = auditPolicyState?.reasonRequiredAreas ?? [];
+		const areas = auditPolicyState.reasonRequiredAreas ?? [];
 		const needsReason = areas.some((a: string) =>
 			['agent', 'audit', 'audit.export', 'audit_export'].includes(a.trim().toLowerCase())
 		);
@@ -724,6 +762,8 @@
 			auditExportError = check.errors.reason ?? '';
 			return;
 		}
+		const current = pageScope;
+		const generation = ++exportGeneration;
 		auditExportBusy = true;
 		try {
 			const text = await adminExportAgentAuditText({
@@ -732,6 +772,7 @@
 				format,
 				reason: cleanExportReason || undefined,
 			});
+			if (generation !== exportGeneration || current !== pageScope || !canExportAudit) return;
 			const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
 			const blob = new Blob([text], { type: mime });
 			const url = URL.createObjectURL(blob);
@@ -743,19 +784,31 @@
 			a.remove();
 			URL.revokeObjectURL(url);
 		} catch (e) {
-			auditExportError = parseError(e).message;
+			if (generation === exportGeneration && current === pageScope) {
+				auditExportError = parseError(e).message;
+			}
 		} finally {
-			auditExportBusy = false;
+			if (generation === exportGeneration) auditExportBusy = false;
 		}
 	}
 
 	function changeTab(id: string) {
+		if (!tabs.some((tab) => tab.id === id)) return;
+		error = '';
 		activeTab = id as TabId;
 		if (id === 'grants' && grants.length === 0) {
 			void loadGrants(grantsOffset);
 		} else if (id === 'audit' && auditEntries.length === 0) {
 			void loadAudit(auditOffset);
+		} else if (overviewActive && !overview && !loading) {
+			void loadOverview();
 		}
+	}
+
+	function refreshPanel() {
+		if (activeTab === 'audit') handleRefreshAudit();
+		else if (activeTab === 'grants') handleRefreshGrants();
+		else void loadOverview();
 	}
 
 	$effect(() => {
@@ -773,11 +826,34 @@
 		});
 	});
 
-	onMount(() => {
-		const ownerKey = currentUiStateOwnerKey();
+	function restorePage(ownerKey: string | null) {
+		overviewDenied = false;
+		overview = null;
+		loading = false;
+		error = '';
+		unavailableError = null;
+		featureReason = '';
+		featureReasonError = '';
+		policyErrors = {};
+		clientDialogOpen = false;
+		revokeClientTarget = null;
+		revokeGrantTarget = null;
+		grants = [];
+		grantsTotal = 0;
+		grantsLoading = false;
+		clearAudit();
 		persistedUiStateOwner = ownerKey;
-		const restored = loadPersistedUiState(ownerKey);
-		activeTab = restored.tab;
+		const auditEntry = $scopedAgentAudit?.query && $scopedAgentAudit.accessOnly;
+		const fallback: TabId = canViewOverview && !auditEntry ? 'overview' : canViewAudit ? 'audit' : 'grants';
+		const restored = loadPersistedUiState(ownerKey) ?? {
+			tab: fallback,
+			appliedGrantsQuery: '',
+			appliedGrantsStatus: 'active',
+			grantsOffset: 0,
+			appliedAuditQuery: '',
+			appliedAuditOutcome: '',
+			auditOffset: 0,
+		};
 		grantsQuery = restored.appliedGrantsQuery;
 		grantsStatus = restored.appliedGrantsStatus;
 		grantsOffset = restored.grantsOffset;
@@ -788,22 +864,19 @@
 		appliedGrantsStatus = restored.appliedGrantsStatus;
 		appliedAuditQuery = restored.appliedAuditQuery;
 		appliedAuditOutcome = restored.appliedAuditOutcome;
-		if (activeTab === 'grants' && !canViewGrants) activeTab = 'overview';
-		if (activeTab === 'audit' && !canViewAudit) activeTab = 'overview';
-		if (!canViewOverview) activeTab = 'overview';
 		uiStateReady = true;
-		if (canViewOverview) {
-			void loadOverview().then(() => {
-				if (unavailableError || error) return;
-				if (activeTab === 'grants') {
-					void loadGrants(grantsOffset);
-				} else if (activeTab === 'audit') {
-					void loadAudit(auditOffset);
-				}
-			});
-		} else {
-			loading = false;
-		}
+		changeTab(tabs.some((tab) => tab.id === restored.tab) ? restored.tab : fallback);
+	}
+
+	$effect.pre(() => {
+		const owner = pageScope.owner;
+		untrack(() => restorePage(owner));
+		return () => {
+			++overviewRequestGeneration;
+			++grantsRequestGeneration;
+			++auditRequestGeneration;
+			++exportGeneration;
+		};
 	});
 </script>
 
@@ -814,18 +887,18 @@
 			<h1 class="aa-title">{t('admin.agent_access.title')}</h1>
 			<p class="aa-subtitle">{t('admin.agent_access.subtitle')}</p>
 		</div>
-		<Button variant="secondary" onclick={loadOverview} disabled={loading}>
+		<Button variant="secondary" onclick={refreshPanel} disabled={!tabs.length || panelLoading}>
 			<Icon name="RefreshCw" size={16} />
 			{t('admin.agent_access.common.refresh')}
 		</Button>
 	</div>
 
-	{#if !canViewOverview}
+	{#if !tabs.length}
 		<Card>
 			<p class="aa-muted">{t('admin.agent_access.no_permission')}</p>
 		</Card>
 	{:else if unavailableError}
-		<AdminUnavailableState error={unavailableError} onRetry={loadOverview} />
+		<AdminUnavailableState error={unavailableError} onRetry={refreshPanel} />
 	{:else}
 		<Tabs items={tabs} active={activeTab} onChange={changeTab} />
 
@@ -833,12 +906,12 @@
 			<p class="aa-error" role="alert" data-agent-error>{error}</p>
 		{/if}
 
-		{#if loading && !overview}
+		{#if loading && !overview && overviewActive}
 			<div class="aa-loading">
 				<Spinner />
 				<span>{t('admin.agent_access.common.loading')}</span>
 			</div>
-		{:else if activeTab === 'overview' && overview}
+		{:else if activeTab === 'overview' && canViewOverview && overview}
 			<div class="aa-stack">
 				<Card>
 					<div class="aa-card-head">
@@ -997,7 +1070,7 @@
 					</form>
 				</Card>
 			</div>
-		{:else if activeTab === 'clients' && overview}
+		{:else if activeTab === 'clients' && canViewOverview && overview}
 			<Card>
 				<div class="aa-card-head">
 					<div>
@@ -1071,7 +1144,7 @@
 					</div>
 				{/if}
 			</Card>
-		{:else if activeTab === 'grants'}
+		{:else if activeTab === 'grants' && canViewGrants}
 			<Card>
 				<div class="aa-card-head">
 					<div>
@@ -1203,7 +1276,7 @@
 					</div>
 				{/if}
 			</Card>
-		{:else if activeTab === 'audit'}
+		{:else if activeTab === 'audit' && canViewAudit}
 			<Card>
 				<div class="aa-card-head">
 					<div>
@@ -1250,7 +1323,7 @@
 					</Button>
 				</div>
 
-				{#if canExportAudit}
+				{#if canExportAudit && auditPolicyState}
 					<div class="aa-export-bar">
 						<Input
 							label={t('admin.agent_access.audit.reason_label')}
@@ -1286,7 +1359,9 @@
 				{#if auditLoading}
 					<div class="aa-loading"><Spinner /></div>
 				{:else if auditEntries.length === 0}
-					<p class="aa-muted">{t('admin.agent_access.audit.empty')}</p>
+					{#if !error}
+						<p class="aa-muted">{t('admin.agent_access.audit.empty')}</p>
+					{/if}
 				{:else}
 					<!-- Allow keyboard scrolling when the full table exceeds the viewport. -->
 					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->

@@ -377,17 +377,9 @@ impl Budget {
             return Err(Denial::InvalidCertificate);
         }
         let parsed = crate::certificate::parse(bytes).map_err(|_| Denial::InvalidCertificate)?;
-        if ![
-            ids::OID_PKCS1_SHA256WITHRSA,
-            ids::OID_PKCS1_SHA384WITHRSA,
-            ids::OID_PKCS1_SHA512WITHRSA,
-            ids::OID_SIG_ECDSA_WITH_SHA256,
-            ids::OID_SIG_ECDSA_WITH_SHA384,
-            ids::OID_SIG_ECDSA_WITH_SHA512,
-            ids::OID_SIG_ED25519,
-        ]
-        .contains(&parsed.signature_algorithm.algorithm)
-        {
+        let signature = &parsed.signature_algorithm;
+        let ed25519 = signature.algorithm == ids::OID_SIG_ED25519 && signature.parameters.is_none();
+        if !ed25519 && !crate::key_usage_constraint_guard::sha2_rsa_pkcs1_or_ecdsa(signature) {
             return Err(Denial::Unsupported);
         }
         self.certificates = self
@@ -604,6 +596,35 @@ mod tests {
 
     fn check(policy: Policy, bytes: &[u8]) -> Result<()> {
         check_archive(policy, bytes, "x", || -> Option<Vec<u8>> { unreachable!() })
+    }
+
+    #[test]
+    fn certificate_bags_require_valid_signature_parameters() {
+        let ed = id(&oid!(raw 1.3.101.112));
+        let ec = id(&oid!(raw 1.2.840.10045.4.3.3));
+        let rsa = id(&oid!(raw 1.2.840.113549.1.1.13));
+        let name = b"\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01X";
+        let dates = seq(&[b"\x17\x0d230101000000Z", b"\x17\x0d240101000000Z"]);
+        let mut bits = [1; 33];
+        bits[0] = 0;
+        let spki = seq(&[&seq(&[&ed]), &tagged(Tag::BitString, &bits)]);
+        let shrouded = key(&strong(MIN_ITERATIONS));
+        let preflight = |alg: &[u8]| {
+            let tbs = seq(&[b"\x02\x01\x01", alg, name, &dates, name, &spki]);
+            let der = seq(&[&tbs, alg, b"\x03\x02\x00\x01"]);
+            let bag = wrapped(CERT_BAG, &wrapped(X509, &octets(&der)));
+            check(POLICY, &archive(&[&data(&[&shrouded, &bag])]))
+        };
+        for alg in [seq(&[&ed]), seq(&[&ec]), seq(&[&rsa, b"\x05\x00"])] {
+            assert_eq!(preflight(&alg), Ok(()));
+        }
+        for alg in [
+            seq(&[&ed, b"\x05\x00"]),
+            seq(&[&ec, b"\x05\x00"]),
+            seq(&[&rsa, b"\x02\x01\x01"]),
+        ] {
+            assert_eq!(preflight(&alg), Err(Denial::Unsupported));
+        }
     }
 
     #[test]

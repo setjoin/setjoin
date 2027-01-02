@@ -1201,7 +1201,10 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                         None => problem(500, "request failed", &path, &c, id, &language),
                     }
                 }
-                Err(error) if changes && error.sqlstate.as_deref() == Some("BZ011") => {
+                Err(error)
+                    if (changes || (since && replay_budget.is_some()))
+                        && error.sqlstate.as_deref() == Some("BZ011") =>
+                {
                     let mut response = crate::jmap::reply::response(
                         "{\"type\":\"cannotCalculateChanges\"}\n".to_owned(),
                         c.identity.proto,

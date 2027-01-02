@@ -39,6 +39,7 @@ DECLARE
   v_webhook_ordinal BIGINT;
   v_webhook_from TEXT;
   v_identity jsonb;
+  v_identity_id text;
   v_prepared jsonb;
   v_extended boolean;
   v_private boolean;
@@ -130,6 +131,30 @@ BEGIN
       IF (NOT v_full AND (NOT v_lease OR v_sub ? 'onSuccessUpdateEmail'))
          OR (v_lease AND NOT (v_sub ? 'draftSessionId')) THEN
         RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      -- RFC 8621 §7. A selector can assert the already authorized sender.
+      -- Only the owner has personal Identity/get IDs in this account.
+      -- mail_submit_identity locked the actor, mailbox and selected alias.
+      v_identity_id := NULL;
+      IF v_identity->>'mode' = 'owner' THEN
+        -- A personal alias can repeat the primary address. Omission
+        -- prefers the primary, while an explicit selector must match exactly.
+        IF (NOT (v_sub ? 'identityId') OR v_sub->'identityId' = to_jsonb('i' || p_user_id::text))
+           AND v_identity->>'personal_mailbox_id' = p_mailbox_id::text AND EXISTS (
+             SELECT 1 FROM public.users u WHERE u.id = p_user_id AND u.enabled
+               AND lower(u.email) = v_identity->>'authorized_from'
+           ) THEN
+          v_identity_id := 'i' || p_user_id::text;
+        ELSE
+          SELECT 'a' || a.id::text INTO v_identity_id FROM public.aliases a
+           WHERE a.mailbox_id = p_mailbox_id AND lower(a.email) = v_identity->>'authorized_from'
+             AND (NOT (v_sub ? 'identityId') OR v_sub->'identityId' = to_jsonb('a' || a.id::text))
+           FOR SHARE;
+        END IF;
+      END IF;
+      IF v_sub ? 'identityId' AND v_sub->'identityId' IS DISTINCT FROM to_jsonb(v_identity_id) THEN
+        RAISE EXCEPTION 'Invalid submission identity'
+          USING ERRCODE='BZ301', HINT='{"type":"invalidProperties"}';
       END IF;
       IF v_sub ? 'draftSessionId' OR v_sub ? 'draftLeaseEpoch' OR v_sub ? 'draftRevision' THEN
         IF NOT (v_sub ? 'draftSessionId' AND v_sub ? 'draftLeaseEpoch' AND v_sub ? 'draftRevision') THEN
@@ -298,6 +323,7 @@ BEGIN
           v_to_addrs,v_cc_addrs,v_bcc_addrs,v_msg.subject,v_msg.in_reply_to,v_msg.references_hdr,
           v_clear_text,v_clear_html,v_msg.size_bytes,v_msg.has_attachments,v_send_at,v_is_enc,false,
           v_email_id,v_msg.received_at,v_identity->>'mode',jsonb_build_object('authority',v_identity,'undo',v_undo,
+            'jmap_identity_id',v_identity_id,
             'prepared_wire',CASE WHEN v_processed_ref IS NOT NULL AND jsonb_typeof(v_prepared)='object'
               THEN encode(sha256(convert_to(v_processed_ref,'UTF8')),'hex') END));
         IF v_send_at>now() AND v_sent_id IS NOT NULL THEN
@@ -480,53 +506,69 @@ GRANT EXECUTE ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,j
 ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET search_path = pg_catalog, public, pg_temp;
 ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) SET timezone = 'UTC';
 
--- jmap_email_submission_get: return pending submissions (Scheduled view).
--- A "submission" maps to a pending `send` scheduled_action (A6 deferred-action
--- infrastructure). sendAt = the action's fire_at; undoSendBefore = fire_at when
--- the action is an undo-send window (payload->>'undo' = 'true'). Filters strictly
--- by p_mailbox_id (R1). p_ids NULL/empty returns all scheduled submissions.
+-- jmap_email_submission_get: NULL ids select all pending submissions.
+-- An empty array selects none. Legacy and delegated actions lack personal IDs.
 CREATE OR REPLACE FUNCTION jmap_email_submission_get(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[] DEFAULT NULL
 ) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
 DECLARE
   v_list      JSONB;
-  v_not_found JSONB := '[]'::JSONB;
+  v_not_found JSONB;
   v_state     BIGINT;
+  v_actor     text := NULLIF(current_setting('app.current_user_id',true),'');
 BEGIN
-  SELECT jmap_email_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
-
-  SELECT COALESCE(jsonb_agg(row), '[]'::JSONB) INTO v_list
-  FROM (
-    SELECT jsonb_build_object(
-      'id', (sa.payload->>'message_id'),
-      'emailId', (sa.payload->>'message_id'),
-      'undoStatus', 'pending',
-      'sendAt', sa.fire_at,
-      'undoSendBefore', CASE WHEN sa.payload->>'undo' = 'true' THEN sa.fire_at ELSE NULL END
-    ) AS row
-    FROM scheduled_actions sa
-    WHERE sa.mailbox_id = p_mailbox_id          -- R1: ownership
-      AND sa.action_kind = 'send'
-      AND sa.status IN ('pending', 'enqueued')
-      AND (p_ids IS NULL OR (sa.payload->>'message_id')::BIGINT = ANY(p_ids))
-    ORDER BY sa.fire_at ASC
-  ) sub;
-
-  -- #259: report valid requested IDs not found in this mailbox's pending submissions.
-  IF p_ids IS NOT NULL AND COALESCE(array_length(p_ids, 1), 0) > 0 THEN
-    SELECT COALESCE(jsonb_agg(u.req_id::TEXT ORDER BY u.ord), '[]'::JSONB)
-    INTO v_not_found
-    FROM unnest(p_ids) WITH ORDINALITY AS u(req_id, ord)
-    WHERE NOT EXISTS (
-      SELECT 1
-      FROM scheduled_actions sa
-      WHERE sa.mailbox_id = p_mailbox_id
-        AND sa.action_kind = 'send'
-        AND sa.status IN ('pending', 'enqueued')
-        AND (sa.payload->>'message_id')::BIGINT = u.req_id
-    );
-  END IF;
+  WITH account AS MATERIALIZED (
+    SELECT mb.jmap_email_state AS state,
+           CASE WHEN mb.user_id::text = v_actor
+                  OR (v_actor IS NULL AND public.rls_caller_is_privileged())
+                THEN mb.user_id END AS owner_id
+    FROM public.mailboxes mb WHERE mb.id = p_mailbox_id
+  ), pending AS MATERIALIZED (
+    -- A message can have redundant actions. Select the earliest complete
+    -- action before filtering. Never borrow an identity from a sibling UUID.
+    SELECT DISTINCT ON (sa.payload->>'message_id')
+           sa.payload->>'message_id' AS mid, sa.fire_at, sa.id AS action_id,
+           sa.payload->>'undo' = 'true' AS undo,
+           CASE WHEN a.owner_id > 0
+             AND jsonb_typeof(sa.payload->'message_id') = 'number'
+             AND jsonb_typeof(sa.payload->'received_at') = 'string'
+             AND pg_input_is_valid(sa.payload->>'received_at','timestamptz')
+             AND jsonb_typeof(sa.payload#>'{authority,authorized_from}') = 'string'
+             AND sa.payload#>>'{authority,authorized_from}' <> ''
+             AND sa.payload#>'{authority,authorized_from}' = sa.payload#>'{authority,envelope_from}'
+             AND sa.payload @> jsonb_build_object(
+               'version',17,'actor_user_id',a.owner_id,'submission_mailbox_id',p_mailbox_id,
+               'authority',jsonb_build_object('mode','owner','actor_user_id',a.owner_id,
+                                               'submission_mailbox_id',p_mailbox_id))
+             AND jsonb_typeof(sa.payload->'jmap_identity_id') = 'string'
+             AND ((sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+                   AND sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id))
+                  OR (sa.payload->>'jmap_identity_id' ~ '^a[1-9][0-9]{0,18}$'
+                      AND pg_input_is_valid(substr(sa.payload->>'jmap_identity_id',2),'bigint')))
+             THEN sa.payload->>'jmap_identity_id' END AS identity_id
+    FROM public.scheduled_actions sa CROSS JOIN account a
+    WHERE sa.mailbox_id = p_mailbox_id AND sa.action_kind = 'send'
+      AND sa.status IN ('pending','enqueued')
+      AND (p_ids IS NULL OR (sa.payload->>'message_id')::bigint = ANY(p_ids))
+    ORDER BY sa.payload->>'message_id', sa.fire_at, sa.id
+  ), requested AS (
+    SELECT r.mid, min(r.ord) AS ord
+    FROM unnest(p_ids) WITH ORDINALITY AS r(mid,ord)
+    GROUP BY r.mid
+  )
+  SELECT (SELECT state FROM account),
+         COALESCE((SELECT jsonb_agg(
+           jsonb_build_object('id',p.mid,'emailId',p.mid,'undoStatus','pending',
+                              'sendAt',p.fire_at,'undoSendBefore',CASE WHEN p.undo THEN p.fire_at END)
+           || CASE WHEN p.identity_id IS NULL THEN '{}'::jsonb
+                   ELSE jsonb_build_object('identityId',p.identity_id) END
+           ORDER BY p.fire_at,p.action_id) FROM pending p), '[]'::jsonb),
+         COALESCE((SELECT jsonb_agg(r.mid::text ORDER BY r.ord)
+                   FROM requested r
+                   WHERE NOT EXISTS (SELECT 1 FROM pending p WHERE p.mid::bigint = r.mid)),
+                  '[]'::jsonb)
+    INTO v_state,v_list,v_not_found;
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
@@ -542,7 +584,7 @@ GRANT EXECUTE ON FUNCTION public.jmap_email_submission_get(bigint,bigint[]) TO s
 
 -- jmap_email_submission_query: return ids of pending/deferred submissions.
 -- Ordered by sendAt ascending. Filters strictly by p_mailbox_id (R1) and honors
--- RFC 8621 §7.4 FilterCondition fields (before, after, undoStatus, emailIds,
+-- RFC 8621 §7.3 FilterCondition fields (before, after, undoStatus, emailIds,
 -- threadIds, identityIds). Total counts all matching submissions before pagination.
 CREATE OR REPLACE FUNCTION jmap_email_submission_query(
   p_mailbox_id BIGINT,
@@ -559,9 +601,9 @@ DECLARE
   v_before TIMESTAMPTZ;
   v_after  TIMESTAMPTZ;
   v_undo   TEXT;
+  v_actor  text := NULLIF(current_setting('app.current_user_id',true),'');
+  v_identity_ids jsonb;
 BEGIN
-  SELECT jmap_email_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
-
   IF v_filter ? 'before' AND NULLIF(v_filter->>'before', '') IS NOT NULL THEN
     v_before := (v_filter->>'before')::TIMESTAMPTZ;
   END IF;
@@ -572,72 +614,84 @@ BEGIN
     v_undo := v_filter->>'undoStatus';
   END IF;
 
-  -- #259: total counts all matching submissions before OFFSET/LIMIT.
-  SELECT count(*)
-  INTO v_total
-  FROM scheduled_actions sa
-  WHERE sa.mailbox_id = p_mailbox_id           -- R1: ownership
-    AND sa.action_kind = 'send'
-    AND sa.status IN ('pending', 'enqueued')
-    AND (v_before IS NULL OR sa.fire_at < v_before)
-    AND (v_after IS NULL OR sa.fire_at >= v_after)
-    AND (v_undo IS NULL OR v_undo = 'pending')
-    AND (
-      NOT (v_filter ? 'emailIds')
-      OR jsonb_typeof(v_filter->'emailIds') <> 'array'
-      OR (sa.payload->>'message_id') IN (SELECT jsonb_array_elements_text(v_filter->'emailIds'))
-    )
-    AND (
-      NOT (v_filter ? 'identityIds')
-      OR jsonb_typeof(v_filter->'identityIds') <> 'array'
-      OR p_mailbox_id::TEXT IN (SELECT jsonb_array_elements_text(v_filter->'identityIds'))
-    )
-    AND (
-      NOT (v_filter ? 'threadIds')
-      OR jsonb_typeof(v_filter->'threadIds') <> 'array'
-      OR EXISTS (
-        SELECT 1 FROM messages m
-        WHERE m.mailbox_id = p_mailbox_id
-          AND m.id = (sa.payload->>'message_id')::BIGINT
-          AND m.thread_id IN (SELECT jsonb_array_elements_text(v_filter->'threadIds'))
-      )
-    );
+  IF v_filter ? 'identityIds' THEN
+    v_identity_ids := v_filter->'identityIds';
+    IF jsonb_typeof(v_identity_ids) <> 'array' THEN
+      v_identity_ids := '[]'::jsonb;
+    ELSIF EXISTS (SELECT 1 FROM jsonb_array_elements(v_identity_ids) e
+                  WHERE jsonb_typeof(e) <> 'string') THEN
+      v_identity_ids := '[]'::jsonb;
+    END IF;
+  END IF;
 
-  SELECT COALESCE(jsonb_agg(mid ORDER BY fire_at ASC), '[]'::JSONB)
-  INTO v_ids
-  FROM (
-    SELECT (sa.payload->>'message_id') AS mid, sa.fire_at
-    FROM scheduled_actions sa
-    WHERE sa.mailbox_id = p_mailbox_id           -- R1: ownership
-      AND sa.action_kind = 'send'
-      AND sa.status IN ('pending', 'enqueued')
-      AND (v_before IS NULL OR sa.fire_at < v_before)
-      AND (v_after IS NULL OR sa.fire_at >= v_after)
+  -- Count and page the same scoped, filtered snapshot, including empty pages.
+  WITH account AS MATERIALIZED (
+    SELECT mb.jmap_email_state AS state,
+           CASE WHEN mb.user_id::text = v_actor
+                  OR (v_actor IS NULL AND public.rls_caller_is_privileged())
+                THEN mb.user_id END AS owner_id
+    FROM public.mailboxes mb WHERE mb.id = p_mailbox_id
+  ), pending AS (
+    -- A message can have redundant actions. Select the earliest complete
+    -- action before filtering. Never borrow an identity from a sibling UUID.
+    SELECT DISTINCT ON (sa.payload->>'message_id')
+           sa.payload->>'message_id' AS mid, sa.fire_at, sa.id AS action_id,
+           sa.payload->>'received_at' AS received_at,
+           CASE WHEN a.owner_id > 0
+             AND jsonb_typeof(sa.payload->'message_id') = 'number'
+             AND jsonb_typeof(sa.payload->'received_at') = 'string'
+             AND pg_input_is_valid(sa.payload->>'received_at','timestamptz')
+             AND jsonb_typeof(sa.payload#>'{authority,authorized_from}') = 'string'
+             AND sa.payload#>>'{authority,authorized_from}' <> ''
+             AND sa.payload#>'{authority,authorized_from}' = sa.payload#>'{authority,envelope_from}'
+             AND sa.payload @> jsonb_build_object(
+               'version',17,'actor_user_id',a.owner_id,'submission_mailbox_id',p_mailbox_id,
+               'authority',jsonb_build_object('mode','owner','actor_user_id',a.owner_id,
+                                               'submission_mailbox_id',p_mailbox_id))
+             AND jsonb_typeof(sa.payload->'jmap_identity_id') = 'string'
+             AND ((sa.payload->>'jmap_identity_id' = 'i' || a.owner_id::text
+                   AND sa.payload#>'{authority,personal_mailbox_id}' = to_jsonb(p_mailbox_id))
+                  OR (sa.payload->>'jmap_identity_id' ~ '^a[1-9][0-9]{0,18}$'
+                      AND pg_input_is_valid(substr(sa.payload->>'jmap_identity_id',2),'bigint')))
+             THEN sa.payload->>'jmap_identity_id' END AS identity_id
+    FROM public.scheduled_actions sa CROSS JOIN account a
+    WHERE sa.mailbox_id = p_mailbox_id AND sa.action_kind = 'send'
+      AND sa.status IN ('pending','enqueued')
+    ORDER BY sa.payload->>'message_id', sa.fire_at, sa.id
+  ), matched AS MATERIALIZED (
+    SELECT p.mid,p.fire_at,p.action_id FROM pending p
+    WHERE (v_before IS NULL OR p.fire_at < v_before)
+      AND (v_after IS NULL OR p.fire_at >= v_after)
       AND (v_undo IS NULL OR v_undo = 'pending')
+      AND (v_identity_ids IS NULL OR p.identity_id IN (
+        SELECT jsonb_array_elements_text(v_identity_ids)
+      ))
       AND (
         NOT (v_filter ? 'emailIds')
         OR jsonb_typeof(v_filter->'emailIds') <> 'array'
-        OR (sa.payload->>'message_id') IN (SELECT jsonb_array_elements_text(v_filter->'emailIds'))
-      )
-      AND (
-        NOT (v_filter ? 'identityIds')
-        OR jsonb_typeof(v_filter->'identityIds') <> 'array'
-        OR p_mailbox_id::TEXT IN (SELECT jsonb_array_elements_text(v_filter->'identityIds'))
+        OR p.mid IN (SELECT jsonb_array_elements_text(v_filter->'emailIds'))
       )
       AND (
         NOT (v_filter ? 'threadIds')
         OR jsonb_typeof(v_filter->'threadIds') <> 'array'
         OR EXISTS (
-          SELECT 1 FROM messages m
-          WHERE m.mailbox_id = p_mailbox_id
-            AND m.id = (sa.payload->>'message_id')::BIGINT
+          SELECT 1 FROM public.messages m
+          WHERE m.mailbox_id = p_mailbox_id AND m.id = p.mid::bigint
+            AND (p.received_at IS NULL OR m.received_at =
+                 CASE WHEN pg_input_is_valid(p.received_at,'timestamptz')
+                      THEN p.received_at::timestamptz END)
             AND m.thread_id IN (SELECT jsonb_array_elements_text(v_filter->'threadIds'))
         )
       )
-    ORDER BY sa.fire_at ASC
+  ), page AS (
+    SELECT mid, fire_at, action_id FROM matched
+    ORDER BY fire_at, action_id
     OFFSET GREATEST(p_position, 0)
     LIMIT LEAST(GREATEST(p_limit, 1), 256)
-  ) sub;
+  )
+  SELECT (SELECT state FROM account), (SELECT count(*) FROM matched),
+         COALESCE(jsonb_agg(mid ORDER BY fire_at, action_id), '[]'::jsonb)
+    INTO v_state,v_total,v_ids FROM page;
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,

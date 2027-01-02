@@ -453,13 +453,25 @@ impl GuestRedeemDomainPinGuard {
         }
         self.observe(live)?;
         authorize(self.binding.tenant_id)?;
+        let valid_time = (self.last_now..=MAX_UTC_SECS).contains(&now) && now >= burns.last_now;
+        let policy = live
+            .policy
+            .filter(|p| p.validate(self.binding, self.ceiling).is_ok());
         if live.quarantined {
+            let too_long = policy.is_some_and(|p| self.ttl_secs > p.max_ttl_secs);
+            if valid_time && (now >= self.expires_at || too_long) {
+                self.token = None;
+            }
             return Err(Denial::Quarantined);
         }
         let expected = self.token.as_ref().ok_or(Forbidden)?;
-        let policy = live.policy.ok_or(InvalidPolicy)?;
-        policy.validate(self.binding, self.ceiling)?;
-        if !(0..=MAX_UTC_SECS).contains(&now) || now < self.last_now || now < burns.last_now {
+        let Some(policy) = policy else {
+            if valid_time && now >= self.expires_at {
+                self.token = None;
+            }
+            return Err(InvalidPolicy);
+        };
+        if !valid_time {
             return Err(InvalidTime);
         }
 
@@ -1033,6 +1045,59 @@ mod tests {
         }
         assert_eq!((g.last_now, g.held_floor, burns.last_now), (10, 120, 0));
         assert_eq!(g.evaluate(&mut burns, LIVE, req, 10, allowed), Ok(()));
+    }
+
+    #[test]
+    fn quarantine_cannot_mask_expiry_or_a_verified_shorter_ceiling() {
+        let token = "Q".repeat(43);
+        let req = request(&token);
+        let short = Policy {
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        for (policy, now, retry) in [
+            (None, 70, Err(Forbidden)),
+            (Some(short), 11, Err(Forbidden)),
+            (Some(POLICY), 69, Ok(())),
+            (Some(short), i64::MAX, Ok(())),
+        ] {
+            let mut g = guard();
+            let mut burns = ledger();
+            let quarantine = Live {
+                quarantined: true,
+                policy,
+                ..LIVE
+            };
+            assert_eq!(
+                g.evaluate(&mut burns, quarantine, req, now, allowed),
+                Err(Denial::Quarantined)
+            );
+            assert_eq!((g.last_now, burns.last_now), (10, 0));
+            assert!(burns.entries.is_empty());
+            assert_eq!(g.evaluate(&mut burns, LIVE, req, 69, allowed), retry);
+        }
+    }
+
+    #[test]
+    fn missing_policy_at_expiry_cannot_reopen_the_pin_on_clock_rollback() {
+        let mut g = guard();
+        let mut burns = ledger();
+        let token = "Q".repeat(43);
+        let req = request(&token);
+        let unavailable = Live {
+            policy: None,
+            ..LIVE
+        };
+        assert_eq!(
+            g.evaluate(&mut burns, unavailable, req, 70, allowed),
+            Err(InvalidPolicy)
+        );
+        assert_eq!(
+            g.evaluate(&mut burns, LIVE, req, 69, allowed),
+            Err(Forbidden)
+        );
+        assert_eq!((g.last_now, g.held_floor, burns.last_now), (10, 120, 0));
+        assert!(burns.entries.is_empty());
     }
 
     #[test]

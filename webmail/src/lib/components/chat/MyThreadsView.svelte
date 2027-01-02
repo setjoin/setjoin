@@ -10,6 +10,7 @@
 	import { onMount } from 'svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { ChatThread } from '$lib/chat/api';
+	import { validateSearchPage } from './messagePreview';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import { EmptyState, Spinner, Badge, Button } from '$lib/components/ui';
 	import { t, formatRelativeTime, localeCode } from '$lib/i18n';
@@ -26,7 +27,9 @@
 		loading = true;
 		error = false;
 		try {
-			rows = await chatApi.listMyThreads();
+			const threads = await chatApi.listMyThreads();
+			validateSearchPage(threads, {});
+			rows = threads;
 		} catch {
 			rows = [];
 			error = true;
@@ -51,11 +54,13 @@
 
 	function formatTime(iso: string | null): string {
 		if (!iso) return '';
-		const diffSec = (Date.now() - new Date(iso).getTime()) / 1000;
+		const time = Date.parse(iso);
+		if (!Number.isFinite(time)) return '';
+		const diffSec = (Date.now() - time) / 1000;
 		if (diffSec < 60) return t('chat.time.justNow');
 		if (diffSec < 3600) return formatRelativeTime(-Math.round(diffSec / 60), 'minute');
 		if (diffSec < 86400) return formatRelativeTime(-Math.round(diffSec / 3600), 'hour');
-		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(time);
 	}
 </script>
 

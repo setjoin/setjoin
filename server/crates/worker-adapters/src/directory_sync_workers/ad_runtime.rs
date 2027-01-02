@@ -11,6 +11,7 @@ use setjoin_directory_sync::ad::client::{AdClient, AdUser, SrvResolver, SystemRe
 pub use setjoin_directory_sync::ad::config::{
     decrypt_env_password, enabled_from_env, resolve_ad_config, EnvConfig,
 };
+use setjoin_directory_sync::ad::AdCheckpoint;
 use setjoin_directory_sync::ldap::{new_uuid, SyncResult};
 use setjoin_pg::WorkerPool;
 use std::sync::Arc;
@@ -137,13 +138,24 @@ impl AdRuntime {
     pub async fn run_until(&self, shutdown: impl std::future::Future<Output = ()>) {
         tokio::pin!(shutdown);
         loop {
-            let wait = match self.reload().await {
-                Ok(Some(Loaded { worker })) => {
-                    if let Err(e) = worker.sync().await {
-                        log_warn(&format!("AD sync cycle failed: {e}"));
+            let loaded = tokio::select! {
+                biased;
+                _ = &mut shutdown => return,
+                result = self.reload() => result,
+            };
+            let wait = match loaded {
+                Ok(Some(Loaded { worker })) => match super::sync_interval(worker.interval_min) {
+                    Ok(interval) => {
+                        if let Err(e) = worker.sync().await {
+                            log_warn(&format!("AD sync cycle failed: {e}"));
+                        }
+                        interval
                     }
-                    Duration::from_secs(worker.interval_min.max(1) as u64 * 60)
-                }
+                    Err(e) => {
+                        log_warn(&e);
+                        Duration::from_secs(60)
+                    }
+                },
                 Ok(None) => Duration::from_secs(60),
                 Err(e) => {
                     log_warn(&format!("stored AD config could not be activated: {e}"));
@@ -153,6 +165,7 @@ impl AdRuntime {
             self.cycles
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::select! {
+                biased;
                 _ = &mut shutdown => return,
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(wait) => {}
@@ -175,11 +188,14 @@ impl AdWorker {
 
     /// Read the directory without writing to the database.
     pub async fn dry_run(&self) -> Res<i64> {
-        let (users, _) = self.read(0).await.map_err(|e| e.message)?;
+        let (users, _) = self.read(None).await.map_err(|e| e.message)?;
         Ok(users.len() as i64)
     }
 
-    async fn read(&self, cursor: i64) -> Result<(Vec<AdUser>, i64), FetchError> {
+    async fn read(
+        &self,
+        previous: Option<AdCheckpoint>,
+    ) -> Result<(Vec<AdUser>, AdCheckpoint), FetchError> {
         let (mut ldap, endpoint) = self
             .client
             .connect()
@@ -191,7 +207,7 @@ impl AdWorker {
             .map_err(FetchError::from_client)?;
         let found = self
             .client
-            .search_users(&mut ldap, cursor)
+            .search_users_with_checkpoint(&mut ldap, previous)
             .await
             .map_err(|e| FetchError::search(e.to_string()));
         let _ = ldap.unbind().await;
@@ -199,7 +215,7 @@ impl AdWorker {
     }
 }
 
-/// Reject duplicate GUIDs before staging a batch. The source cursor is the highest observed USN.
+/// Reject duplicate GUIDs before staging. Keep the controller identity with its USN.
 pub struct AdConnector<'a>(pub &'a AdWorker);
 
 impl Connector for AdConnector<'_> {
@@ -211,31 +227,19 @@ impl Connector for AdConnector<'_> {
     }
     fn decode_cursor(&self, committed: &str) -> Res<String> {
         if committed.is_empty() {
-            return Ok("0".into());
+            return Ok(r#"{"usn":"0"}"#.into());
         }
-        // A missing checkpoint is the only implicit start of a full sync.
-        // Never rewind an existing cursor on a malformed or unknown shape.
-        let fields: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(committed).map_err(|_| "invalid AD cursor object")?;
-        let text = fields
-            .get("usn")
-            .filter(|_| fields.len() == 1)
-            .ok_or("expected AD cursor with a single usn")?;
-        let number = text.parse::<i64>().map_err(|_| "invalid AD uSNChanged")?;
-        if number < 0 || number.to_string() != *text {
-            return Err("AD uSNChanged must be a canonical unsigned decimal".into());
-        }
-        Ok(text.clone())
+        // Intermediate chunks must retain the original checkpoint until the last page.
+        AdCheckpoint::decode(committed).map_err(|e| e.to_string())?;
+        Ok(committed.to_owned())
     }
     fn encode_cursor(&self, state: &str) -> String {
-        serde_json::json!({"usn": state}).to_string()
+        state.to_owned()
     }
     async fn fetch(&self, before: &str) -> Result<(Vec<Object>, String), FetchError> {
-        let cursor: i64 = before
-            .parse()
-            .map_err(|_| FetchError::other("AD cursor is invalid".to_owned()))?;
-        let (users, max_usn) = self.0.read(cursor).await?;
-        let after = max_usn.max(cursor);
+        let previous =
+            AdCheckpoint::decode(before).map_err(|e| FetchError::other(e.to_string()))?;
+        let (users, after) = self.0.read(previous).await?;
         let objects = users
             .iter()
             .map(|u| Object {
@@ -258,7 +262,7 @@ impl Connector for AdConnector<'_> {
                 cursor_value: u.usn_changed.to_string(),
             })
             .collect();
-        Ok((objects, after.to_string()))
+        Ok((objects, after.encode()))
     }
 }
 
@@ -308,8 +312,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ad_connector_forbids_duplicate_guids_183() {
+    fn test_worker() -> AdWorker {
         let client = AdClient::configured(&setjoin_directory_sync::ad::client::ClientConfig {
             host: "127.0.0.1".into(),
             port: 636,
@@ -321,13 +324,35 @@ mod tests {
             user_filter: String::new(),
         })
         .expect("client");
-        let worker = AdWorker {
+        AdWorker {
             client,
             db: WorkerPool::from_dsn("postgres://localhost/mailserver_test", 1).expect("db"),
             interval_min: 15,
             instance: "00000000-0000-0000-0000-000000000001".into(),
             source_key: SOURCE_KEY.into(),
-        };
+        }
+    }
+
+    #[test]
+    fn ad_connector_forbids_duplicate_guids_183() {
+        let worker = test_worker();
         assert!(AdConnector(&worker).forbid_duplicates());
+    }
+
+    #[test]
+    fn ad_connector_preserves_the_checkpoint_between_chunks() {
+        let worker = test_worker();
+        let connector = AdConnector(&worker);
+        assert_eq!(connector.decode_cursor("").unwrap(), r#"{"usn":"0"}"#);
+        for saved in [
+            r#"{"usn":"900"}"#,
+            r#"{"usn":"900","invocationId":"00112233-4455-6677-8899-aabbccddeeff"}"#,
+        ] {
+            let state = connector.decode_cursor(saved).unwrap();
+            assert_eq!(connector.encode_cursor(&state), saved);
+        }
+        assert!(connector
+            .decode_cursor(r#"{"usn":"900","invocationId":null}"#)
+            .is_err());
     }
 }

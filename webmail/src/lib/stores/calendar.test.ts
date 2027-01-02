@@ -1,11 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 import { SvelteDate } from 'svelte/reactivity';
+import type { JmapResponse } from '$lib/types/jmap';
 
 // Mock the JMAP client so the store actions can be asserted against the right helpers.
 vi.mock('$lib/jmap/client', () => ({
 	resetJmapAuthContext: vi.fn(),
-	loadSession: vi.fn(async () => ({})),
+	getAccountId: vi.fn(async () => '71'),
+	jmapCall: vi.fn(),
+	loadSession: vi.fn(async () => ({
+		username: 'owner@example.test',
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': '71', 'urn:ietf:params:jmap:calendars': '71' },
+		accounts: { '71': { name: 'Owner', isPersonal: true, accountCapabilities: {} } }
+	})),
 	calendarGet: vi.fn(async () => []),
 	calendarEventQuery: vi.fn(async () => []),
 	calendarEventGet: vi.fn(async () => []),
@@ -29,8 +36,10 @@ vi.mock('$lib/jmap/client', () => ({
 }));
 
 import { clearLocalAuthSession } from '$lib/stores/auth';
+import { endMailLogin } from '$lib/offline/personalSession';
 import * as client from '$lib/jmap/client';
 import {
+	createEvent,
 	shareCalendar,
 	revokeShare,
 	loadShares,
@@ -46,6 +55,7 @@ import {
 	calendars,
 	selectedCalendarIds,
 	visibleCalendarIds,
+	toggleCalendarVisibility,
 	identities,
 	loadCalendars,
 	loadIdentities,
@@ -56,7 +66,49 @@ import { calendarEvents } from './calendarEvents.svelte';
 describe('calendar store — A3 actions', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		localStorage.clear();
 		reset();
+		vi.mocked(client.jmapCall).mockImplementation(async ([[method, request, id]]): Promise<JmapResponse> => {
+			const args = request as {
+				accountId: string; filter: Record<string, unknown>; limit: number; position: number;
+				ids: string[]; ownerEmail: string; after: string; before: string;
+			};
+			const scope = { accountId: args.accountId, state: 's1' };
+			if (method === 'CalendarEvent/query') {
+				const ids = await client.calendarEventQuery(args.filter, args.limit);
+				return { methodResponses: [[method, { ...scope, ids, total: ids.length, position: args.position }, id]] };
+			}
+			if (method === 'CalendarEvent/get') {
+				return { methodResponses: [[method, { ...scope, list: await client.calendarEventGet(args.ids) }, id]] };
+			}
+			if (method === 'CalendarEvent/getShared') {
+				const list = await client.calendarEventGetShared(args.ownerEmail, args.after, args.before);
+				const body = { accountId: '97', ownerEmail: args.ownerEmail, list };
+				return { methodResponses: [[method, body, id]] };
+			}
+			throw new Error(`Unexpected ${method}`);
+		});
+	});
+
+	it.each(['reset', 'logout'])('stops calendar writes during discovery on %s', async reason => {
+		const creating = createEvent({ title: 'prior login' });
+		const sharing = shareCalendar('cal1', 'bob@example.test', 'write');
+		if (reason === 'logout') endMailLogin();
+		else reset();
+		await expect(creating).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(sharing).rejects.toMatchObject({ name: 'AbortError' });
+		expect(client.calendarEventSet).not.toHaveBeenCalled();
+		expect(client.calendarShareSet).not.toHaveBeenCalled();
+	});
+
+	it('drops a share list returned after logout', async () => {
+		const late = Promise.withResolvers<Awaited<ReturnType<typeof client.calendarShareGet>>>();
+		vi.mocked(client.calendarShareGet).mockReturnValueOnce(late.promise);
+		const read = loadShares('cal1');
+		await vi.waitFor(() => expect(client.calendarShareGet).toHaveBeenCalledOnce());
+		endMailLogin();
+		late.resolve({ list: [] });
+		await expect(read).rejects.toMatchObject({ name: 'AbortError' });
 	});
 
 	it('shareCalendar calls calendarShareSet with a grant and no revokes', async () => {
@@ -83,7 +135,7 @@ describe('calendar store — A3 actions', () => {
 		calendars.set([{ id: 'mine', name: 'Mine' }]);
 		selectedCalendarIds.set(['mine']);
 		await openSharedCalendar('alice@x.test');
-		expect(client.calendarGetShared).toHaveBeenCalledWith('alice@x.test');
+		expect(client.calendarGetShared).toHaveBeenCalledWith('alice@x.test', undefined);
 		expect(get(visibleCalendarIds)).toEqual(['mine', 'c9']);
 		const start = new Date('2026-06-01');
 		const end = new Date('2026-07-01');
@@ -94,6 +146,48 @@ describe('calendar store — A3 actions', () => {
 		const cals = get(calendars);
 		expect(cals.some((c) => c.id === 'c9' && c.isReadOnly)).toBe(true);
 		expect(calendarEvents.events.some((e) => e.id === 'e9' && e.isReadOnly)).toBe(true);
+	});
+
+	it('preserves an intentional empty selection across refresh, reset and shared owner changes', async () => {
+		// Personal calendars can be shared out. Only opened calendars carry an ownerEmail.
+		const mine = [{ id: 'mine', name: 'Mine', isShared: true }, { id: 'other', name: 'Other' }];
+		vi.mocked(client.calendarGet).mockResolvedValueOnce(mine).mockResolvedValueOnce(mine)
+			.mockResolvedValueOnce(mine).mockResolvedValueOnce(mine);
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual(['mine', 'other']);
+		toggleCalendarVisibility('other');
+		toggleCalendarVisibility('mine');
+		expect(get(visibleCalendarIds)).toEqual([]);
+		await loadCalendars();
+		expect(get(selectedCalendarIds)).toEqual([]);
+		reset();
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual([]);
+		await openSharedCalendar('alice@x.test');
+		expect(get(visibleCalendarIds)).toEqual(['c9']);
+		toggleCalendarVisibility('c9');
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual([]);
+		toggleCalendarVisibility('mine');
+		expect(get(visibleCalendarIds)).toEqual(['mine']);
+		expect(JSON.parse(localStorage.getItem('selected_calendar_ids:71')!)).toEqual(['mine']);
+	});
+
+	it('is selective by mailbox and tolerates malformed preferences', async () => {
+		const mine = [{ id: 'mine', name: 'Mine' }];
+		localStorage.setItem('selected_calendar_ids:71', '[]');
+		localStorage.setItem('selected_calendar_ids:72', '{malformed');
+		vi.mocked(client.calendarGet).mockResolvedValueOnce(mine).mockResolvedValueOnce(mine);
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual([]);
+		reset();
+		const session = await client.loadSession();
+		vi.mocked(client.loadSession).mockResolvedValueOnce({
+			...session, primaryAccounts: { 'urn:ietf:params:jmap:mail': '72', 'urn:ietf:params:jmap:calendars': '72' },
+			accounts: { '72': session.accounts['71'] }
+		});
+		await loadCalendars();
+		expect(get(visibleCalendarIds)).toEqual(['mine']);
 	});
 
 	it('replaces read access and drops cached details when reopened through an alias', async () => {
@@ -202,6 +296,7 @@ describe('calendar store — A3 actions', () => {
 		vi.mocked(client.calendarEventGet).mockResolvedValueOnce([{ id: 'personal', calendarId: 'mine', start }]);
 		vi.mocked(client.calendarEventGetShared).mockResolvedValueOnce([{ id: 'other', calendarId: 'b', start }]);
 		const loading = calendarEvents.load(new SvelteDate('2026-06-01'), new SvelteDate('2026-07-01'));
+		await vi.waitFor(() => expect(client.calendarEventQuery).toHaveBeenCalledTimes(2));
 		vi.mocked(client.calendarGetShared).mockResolvedValueOnce([]);
 		await openSharedCalendar(owner);
 		release();
@@ -683,7 +778,7 @@ describe('calendar store — A3 actions', () => {
 	});
 
 	it.each([
-		'changed user', 'changed primary', 'missing username', 'missing grants',
+		'changed user', 'changed primary', 'changed mail primary', 'missing username', 'missing grants',
 		'mismatched contacts', 'missing contacts capability', 'missing calendar capability',
 		'calendar absent', 'calendar off', 'contacts absent', 'contacts off'
 	])('stops both scheduling reads before dispatch on %s', async (condition) => {
@@ -699,6 +794,10 @@ describe('calendar store — A3 actions', () => {
 			case 'changed primary':
 				session.accounts[delegatedAccountId].isPersonal = true;
 				for (const key of Object.keys(primary)) primary[key] = delegatedAccountId;
+				break;
+			case 'changed mail primary':
+				session.accounts[delegatedAccountId].isPersonal = true;
+				primary['urn:ietf:params:jmap:mail'] = delegatedAccountId;
 				break;
 			case 'missing username': session.username = ''; break;
 			case 'missing grants': delete session.effectiveCapabilities; break;

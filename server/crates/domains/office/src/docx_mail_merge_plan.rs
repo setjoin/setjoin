@@ -2,6 +2,7 @@
 //! bindings and fresh policy and draft state. No persistence or delivery.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use setjoin_office_docx::mail_merge::{
@@ -104,11 +105,11 @@ impl MailMergePlan {
         if self.policy != current_policy {
             return Err(PlanError::PolicyChanged);
         }
+        let mut seen = BTreeSet::new();
         if table.rows.len() != self.recipients.len()
-            || table
-                .rows
-                .iter()
-                .any(|row| !self.recipients.contains_key(&row.row_index))
+            || table.rows.iter().any(|row| {
+                !self.recipients.contains_key(&row.row_index) || !seen.insert(row.row_index)
+            })
             || drafts.keys().any(|key| !self.recipients.contains_key(key))
         {
             return Err(PlanError::RowSetMismatch);
@@ -117,16 +118,37 @@ impl MailMergePlan {
         let batch = match &self.previous {
             None => generate_batch(template, table, &self.config, drafts),
             Some(previous) => {
-                // The engine retries against its own prior items. A failed row
-                // had no item, so a draft that appeared since then is foreign.
-                for row in &previous.rows {
-                    if row.status == BatchRowStatus::Failed && drafts.contains_key(&row.row_index) {
-                        return Err(PlanError::DraftConflict {
-                            row_index: row.row_index,
-                        });
+                // Retry verifies and budgets the drafts inside the batch. Stage
+                // newer edits there without changing the last accepted attempt.
+                let mut candidate = Cow::Borrowed(previous);
+                for (index, row) in previous.rows.iter().enumerate() {
+                    let row_index = row.row_index;
+                    let Some(current) = drafts.get(&row_index) else {
+                        continue;
+                    };
+                    if row.status == BatchRowStatus::Failed {
+                        return Err(PlanError::DraftConflict { row_index });
                     }
+                    let Some(item) = &row.item else {
+                        // An external protected draft never had generated artifacts.
+                        continue;
+                    };
+                    if current == &item.draft {
+                        continue;
+                    }
+                    if !current.user_modified
+                        || current.draft_version <= item.draft.draft_version
+                        || current.compute_content_sha256() != current.content_sha256
+                    {
+                        return Err(PlanError::DraftConflict { row_index });
+                    }
+                    let preserved = candidate.to_mut().rows[index]
+                        .item
+                        .as_mut()
+                        .ok_or(PlanError::DraftConflict { row_index })?;
+                    preserved.draft.clone_from(current);
                 }
-                retry_failed_rows(previous, template, table, &self.config)
+                retry_failed_rows(&candidate, template, table, &self.config)
             }
         }
         .map_err(PlanError::Generation)?;
@@ -337,6 +359,25 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_row_cannot_stand_in_for_a_missing_recipient() {
+        let (template, table, config, recipients) = fixture();
+        let mut plan = MailMergePlan::new(config, POLICY, recipients).unwrap();
+        let mut duplicate = table.clone();
+        duplicate.rows[1].row_index = duplicate.rows[0].row_index;
+        let drafts = BTreeMap::new();
+        assert!(matches!(
+            plan.generate(&template, &duplicate, POLICY, &drafts),
+            Err(PlanError::RowSetMismatch)
+        ));
+        assert!(plan.previous.is_none());
+        let rows = plan.generate(&template, &table, POLICY, &drafts).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row.attempt == 1 && row.item.is_some()));
+    }
+
+    #[test]
     fn mismatched_second_row_cannot_release_the_first_or_advance_state() {
         let (template, table, config, recipients) = fixture();
         for mismatch in ["recipient", "body", "attachment", "order"] {
@@ -452,6 +493,72 @@ mod tests {
             .expect("replay");
         assert!(again.iter().all(|row| row.item.is_none()));
         assert_eq!(again[1].attempt, 2);
+    }
+
+    #[test]
+    fn retry_preserves_live_edits_and_rejects_conflicts_without_consuming_attempts() {
+        let (template, table, mut config, recipients) = fixture();
+        config.limits.max_attachments_per_row = 1;
+        let mut plan = MailMergePlan::new(config, POLICY, recipients).unwrap();
+        let initial = plan
+            .generate(&template, &table, POLICY, &BTreeMap::new())
+            .unwrap();
+        let mut alice = initial[0].item.unwrap().clone();
+        assert_eq!(initial[1].status, BatchRowStatus::Failed);
+        let original = alice.draft.clone();
+        apply_user_draft_edit(
+            &mut alice.draft,
+            DraftUserEdit {
+                body_text: Some("Personal message".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut corrupt = alice.draft.clone();
+        corrupt.body_text.clear();
+        assert!(matches!(
+            plan.generate(&template, &table, POLICY, &BTreeMap::from([(2, corrupt)])),
+            Err(PlanError::DraftConflict { row_index: 2 })
+        ));
+
+        let current = BTreeMap::from([(2, alice.draft.clone())]);
+        // The longer edit alone exceeds the original successful row's budget.
+        let original_bytes = plan.previous.as_ref().unwrap().total_output_bytes;
+        plan.set_output_limits(BatchOutputLimits {
+            max_total_batch_bytes: original_bytes,
+            ..Default::default()
+        });
+        assert!(matches!(
+            plan.generate(&template, &table, POLICY, &current),
+            Err(PlanError::Generation(
+                BatchError::OutputBudgetExceeded { .. }
+            ))
+        ));
+        let previous = plan.previous.as_ref().unwrap();
+        assert_eq!(previous.rows[0].item.as_ref().unwrap().draft, original);
+        assert_eq!(previous.rows[1].attempt, 1);
+
+        plan.set_output_limits(BatchOutputLimits::default());
+        let retry = plan.generate(&template, &table, POLICY, &current).unwrap();
+        assert_eq!(retry[0].status, BatchRowStatus::SkippedUserModified);
+        assert_eq!(retry[0].attempt, 1);
+        assert!(retry[0].item.is_none());
+        assert_eq!(retry[1].status, BatchRowStatus::Generated);
+        assert_eq!(retry[1].attempt, 2);
+        assert_eq!(retry[1].item.unwrap().row_index, 3);
+        let preserved = &plan.previous.as_ref().unwrap().rows[0];
+        assert_eq!(preserved.item.as_ref(), Some(&alice));
+
+        let stale = BTreeMap::from([(2, original)]);
+        assert!(matches!(
+            plan.generate(&template, &table, POLICY, &stale),
+            Err(PlanError::DraftConflict { row_index: 2 })
+        ));
+        let replay = plan.generate(&template, &table, POLICY, &current).unwrap();
+        assert_eq!(replay[0].status, BatchRowStatus::SkippedUserModified);
+        assert_eq!(replay[1].status, BatchRowStatus::SkippedAlreadySucceeded);
+        assert_eq!(replay[1].attempt, 2);
+        assert!(replay.iter().all(|row| row.item.is_none()));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! B08 integration tests (#1072): Clean Copy vs With Markup PDF export,
 //! zero-byte privacy isolation, page range validation, retry immutability,
-//! PDF 1.4 structural/xref validity, selectable ASCII + CJK/Unicode `/ToUnicode`,
+//! PDF 1.5 structural/xref validity, selectable ASCII + CJK/Unicode `/ToUnicode`,
 //! multi-section pagination fidelity, and safe hyperlink annotation escaping.
 
 mod support;
@@ -601,6 +601,127 @@ fn cjk_and_supplementary_unicode_emit_type0_and_roundtrip_to_unicode() {
     assert!(hex_strings.contains("\u{20000}"));
 }
 
+// Resolve the complete resource dictionary on each page. A valid font or
+// CMap elsewhere in the file cannot make a misbound text run selectable.
+fn assert_contract_fonts(pdf: &ParsedPdf, fonts: &str) {
+    let mut refs = fonts.split_ascii_whitespace();
+    let mut resolve = |key: &str| {
+        assert_eq!(refs.next(), Some(key));
+        let id = refs.next().unwrap().parse().unwrap();
+        assert_eq!(refs.next(), Some("0"));
+        assert_eq!(refs.next(), Some("R"));
+        std::str::from_utf8(pdf.object_body(id)).unwrap()
+    };
+    for (key, face) in [
+        ("/F1", "Helvetica"),
+        ("/F2", "Helvetica-Bold"),
+        ("/F3", "Helvetica-Oblique"),
+        ("/F4", "Helvetica-BoldOblique"),
+    ] {
+        assert!(resolve(key).starts_with(&format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{face} /Encoding /WinAnsiEncoding "
+        )));
+    }
+    let font = resolve("/F5");
+    assert_eq!(refs.next(), None);
+    let cid = extract_ref_num(font, "/DescendantFonts [");
+    let cmap = extract_ref_num(font, "/ToUnicode ");
+    assert_eq!(
+        font,
+        format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light \
+             /Encoding /UniGB-UTF16-H /DescendantFonts [{cid} 0 R] /ToUnicode {cmap} 0 R >>"
+        )
+    );
+    let child = std::str::from_utf8(pdf.object_body(cid)).unwrap();
+    assert!(child.starts_with("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light "));
+    let descriptor = pdf.object_body(extract_ref_num(child, "/FontDescriptor "));
+    assert!(descriptor.starts_with(b"<< /Type /FontDescriptor /FontName /STSong-Light "));
+    let mapping = extract_and_maybe_decompress_stream(pdf.object_body(cmap)).unwrap();
+    let mapping = std::str::from_utf8(&mapping).unwrap();
+    assert!(mapping.contains(
+        "<D800DC00> <DBFFDFFF>\nendcodespacerange\n\
+         2 beginbfchar\n<5408> <5408>\n<540C> <540C>\nendbfchar\n\
+         1 beginbfchar\n<D840DC00> <D840DC00>\nendbfchar\nendcmap"
+    ));
+}
+
+#[test]
+fn clean_cjk_pages_bind_selectable_runs_and_exclude_private_glyphs() {
+    let author = |id| attr(id, "Reviewer", "2024-06-15T09:00:00Z");
+    let mut review = ReviewDocument::from_paragraphs(["A合同龘", "B"]).unwrap();
+    review.track_deletion(0, 3, 4, author(1)).unwrap();
+    review
+        .track_insertion(1, 1, "\u{20000}", author(2))
+        .unwrap();
+    review
+        .track_paragraph_format_change(1, "<w:pageBreakBefore/>", author(3))
+        .unwrap();
+    review.add_comment(author(4), "密", 0, 1, 3).unwrap();
+    review.reply_to_comment(4, author(5), "\u{20001}").unwrap();
+    let original = review.clone();
+    let marked = export_review_pdf(
+        &review,
+        &PdfExportOptions {
+            markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+            ..PdfExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(marked.markup_annotation_count, 5);
+    let marked_text = parse_and_validate_pdf(&marked.bytes).all_searchable_text();
+    for code in ["9F98", "5BC6", "D840DC01"] {
+        assert!(marked_text.contains(&format!("<{code}> <{code}>")));
+    }
+
+    // Compare every byte, including annotations, metadata and the shared CMap,
+    // against a layout that has never seen the review history.
+    let options = PdfExportOptions::default();
+    let clean = export_review_pdf(&review, &options).unwrap();
+    let mut accepted = LayoutDocument::new(options.section.clone());
+    accepted.append_paragraph(LayoutParagraph::text("A合同"));
+    accepted.append_paragraph(LayoutParagraph::text("B\u{20000}").with_page_break_before(true));
+    assert_eq!(clean, export_layout_pdf(&accepted, &options).unwrap());
+    assert_eq!(review, original);
+    assert_eq!(clean.exported_pages, [1, 2]);
+    assert_eq!(clean.markup_annotation_count, 0);
+    assert!(clean.used_unicode_font);
+
+    let pdf = parse_and_validate_pdf(&clean.bytes);
+    let object = |id| std::str::from_utf8(pdf.object_body(id)).unwrap();
+    let tree = object(extract_ref_num(object(pdf.root_id), "/Pages "));
+    let kids = tree
+        .strip_prefix("<< /Type /Pages /Kids [")
+        .and_then(|s| s.strip_suffix(" 0 R] /Count 2 >>"))
+        .unwrap();
+    let (first, second) = kids.split_once(" 0 R ").unwrap();
+    for (kid, latin, cjk) in [(first, "(A)", "<5408540C>"), (second, "(B)", "<D840DC00>")] {
+        let page = object(kid.parse().unwrap());
+        let resources = page
+            .strip_prefix(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.300 841.900] \
+                 /Resources << /Font << ",
+            )
+            .unwrap();
+        let (fonts, contents) = resources.split_once(" >> >> /Contents ").unwrap();
+        assert_contract_fonts(&pdf, fonts);
+
+        let id = contents.strip_suffix(" 0 R >>").unwrap().parse().unwrap();
+        let stream = extract_and_maybe_decompress_stream(pdf.object_body(id)).unwrap();
+        let body = std::str::from_utf8(&stream).unwrap();
+        let mut lines = body.lines();
+        assert_eq!(lines.next(), Some("0 g"));
+        for (font, operand) in [("/F1", latin), ("/F5", cjk)] {
+            assert_eq!(lines.next(), Some("BT"));
+            assert_eq!(lines.next().unwrap(), format!("{font} 10.500 Tf"));
+            let (_, shown) = lines.next().unwrap().split_once(" Tm ").unwrap();
+            assert_eq!(shown, format!("{operand} Tj"));
+            assert_eq!(lines.next(), Some("ET"));
+        }
+        assert_eq!(lines.next(), None);
+    }
+}
+
 #[test]
 fn hyperlinks_emit_safe_annots_escape_literals_and_reject_unsafe_schemes() {
     let mut layout_doc = LayoutDocument::new(Section::a4());
@@ -1063,4 +1184,57 @@ fn hard_break_newlines_do_not_shift_markup_anchoring_onto_next_page() {
         !p2_text.contains("LINE37_PAGE1_COMMENT"),
         "line 37 comment must NOT spill onto page 2"
     );
+}
+
+#[test]
+fn printable_note_and_title_keep_distinct_unicode_metadata_after_reopen() {
+    let mut review = ReviewDocument::from_text("Delivery").expect("review");
+    let author = attr(7, "李", "2024-06-15T09:00:00Z");
+    review
+        .add_comment(author, "字\n\u{20001}", 0, 0, 8)
+        .expect("multiline comment");
+    let mut options = PdfExportOptions {
+        title: Some("方案 \u{20000}".into()),
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+        ..PdfExportOptions::default()
+    };
+    let before = export_review_pdf(&review, &options).expect("print before save");
+    let fragments = review.to_ooxml_fragments().expect("save review");
+    let reopened = ReviewDocument::from_ooxml_fragments(&fragments).expect("reopen review");
+    let printed = export_review_pdf(&reopened, &options).expect("print after reopen");
+    assert_eq!(printed, before);
+    assert_eq!(printed.markup_annotation_count, 1);
+
+    // Follow the page references. A visible callout alone cannot prove that
+    // the printable note or its selectable text survived export.
+    let pdf = parse_and_validate_pdf(&printed.bytes);
+    let object = |id| std::str::from_utf8(pdf.object_body(id)).expect("ASCII PDF object");
+    let pages = object(extract_ref_num(object(pdf.root_id), "/Pages "));
+    let page = object(extract_ref_num(pages, "/Kids ["));
+    let note = object(extract_ref_num(page, "/Annots ["));
+    assert!(note.contains("/Subtype /Text /Name /Comment /F 4"));
+    assert!(note.contains("/T <FEFF674E>"));
+    assert!(note.contains("/Subj (Comment)"));
+    // UTF-16BE "[CMT #7] 字\n\u{20001}" retains the line break in /Contents.
+    let contents = "/Contents <FEFF005B0043004D0054002000230037005D00205B57000AD840DC01>";
+    assert!(note.contains(contents));
+    assert!(object(pdf.info_id).contains("/Title <FEFF65B968480020D840DC00>"));
+
+    let content = object(extract_ref_num(page, "/Contents "));
+    let font = object(extract_ref_num(page, "/F5 "));
+    let cmap = object(extract_ref_num(font, "/ToUnicode "));
+    for code in ["674E", "5B57", "D840DC01"] {
+        assert!(content.contains(&format!(" Tm <{code}> Tj")));
+        assert!(cmap.contains(&format!("<{code}> <{code}>")));
+    }
+    assert!(!cmap.contains("D840DC00"));
+
+    options.markup_mode = PdfMarkupMode::CleanCopy;
+    let clean = export_review_pdf(&reopened, &options).expect("clean print");
+    let clean_pdf = parse_and_validate_pdf(&clean.bytes);
+    let info = clean_pdf.object_body(clean_pdf.info_id);
+    assert_eq!(info, pdf.object_body(pdf.info_id));
+    assert_eq!(clean.markup_annotation_count, 0);
+    assert!(!clean.used_unicode_font);
+    assert!(!clean_pdf.all_searchable_text().contains("/Annots"));
 }

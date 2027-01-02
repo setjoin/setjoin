@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use setjoin_mailboxes::{
     permission_migrator::MailboxGrant,
     write_fence::{
-        FenceCheckpoint, FenceError, FenceScope, FenceVersion, JournalHead, JournalRecord,
-        MailboxFence, Protocol, Sha256Digest, SignedCutover, TargetWrite,
+        CutoverCheckpoint, CutoverOwners, CutoverReceipt, FenceCheckpoint, FenceError, FenceScope,
+        FenceVersion, JournalHead, JournalRecord, MailboxFence, Protocol, Sha256Digest,
+        SignedCutover, TargetWrite,
     },
 };
 use std::collections::BTreeSet;
@@ -218,21 +219,6 @@ impl StoredFence {
         }
         Ok(())
     }
-}
-
-// Only references to independently trusted keys travel with signatures.
-fn signed_envelope(signed: SignedCutover<'_>) -> Result<Vec<u8>, Error> {
-    use sha2::{Digest, Sha256};
-    let owner = |a: setjoin_mailboxes::write_fence::Approver, signature: &[u8]| {
-        let key_sha256: Sha256Digest = Sha256::digest(a.public_key).into();
-        serde_json::json!({"actor":a.actor.get(),"key_sha256":key_sha256,"signature":signature})
-    };
-    serde_json::to_vec(&serde_json::json!({
-        "checkpoint":signed.checkpoint,"evidence_sha256":signed.evidence_sha256,
-        "customer":owner(signed.owners.customer_acceptance,&signed.receipt.customer_signature),
-        "release":owner(signed.owners.product_release,&signed.receipt.release_signature)
-    }))
-    .map_err(|_| Error::Storage)
 }
 
 async fn protected_head(
@@ -525,6 +511,31 @@ pub struct MailboxTarget<'a> {
     pub records: &'a [JournalRecord],
 }
 
+impl MailboxTarget<'_> {
+    fn check_envelope(&self, stored: Option<&[u8]>) -> Result<(), Error> {
+        let stored = stored.ok_or(FenceError::InvalidCheckpoint)?;
+        if stored != self.signed.envelope()? {
+            return Err(FenceError::InvalidCheckpoint.into());
+        }
+        Ok(())
+    }
+
+    fn restore_locked(
+        &self,
+        saved: &StoredFence,
+        records: &[JournalRecord],
+    ) -> Result<LockedFence, Error> {
+        if records != self.records {
+            return Err(FenceError::JournalMismatch.into());
+        }
+        Ok(LockedFence {
+            fence: saved.restore(self.scope, self.expected, Some(self.signed), records)?,
+            properties: saved.properties,
+            rollback_until: self.signed.checkpoint.rollback_until,
+        })
+    }
+}
+
 pub struct LockedFence {
     fence: MailboxFence,
     properties: Sha256Digest,
@@ -549,6 +560,24 @@ impl From<MessageLocator> for WriteReceipt {
 }
 
 impl LockedFence {
+    fn require_active_cutover(&self, properties: &VerifiedProperties) -> Result<(), Error> {
+        let checkpoint = self.fence.checkpoint();
+        if checkpoint.scope != properties.scope {
+            return Err(FenceError::ScopeMismatch.into());
+        }
+        if self.properties != properties.digest {
+            return Err(Error::PropertiesChanged);
+        }
+        if checkpoint.source_frozen_at_unix.is_none()
+            || checkpoint.cutover_at_unix.is_none()
+            || checkpoint.frozen_at_unix.is_some()
+            || checkpoint.rolled_back_at_unix.is_some()
+        {
+            return Err(FenceError::InvalidTransition.into());
+        }
+        Ok(())
+    }
+
     /// Persist the freeze before beginning inverse execution.
     pub async fn freeze_target_in_tx(
         &mut self,
@@ -596,28 +625,9 @@ pub async fn lock_ews_targets(
             .await?
             .ok_or(FenceError::InvalidCheckpoint)?;
         let evidence = protected_head(tx, t.scope, Some(&saved)).await?;
-        let stored = evidence.ok_or(FenceError::InvalidCheckpoint)?;
-        let supplied = signed_envelope(t.signed)?;
-        if setjoin_contracts::json::parse_json::<serde_json::Value>(&stored)
-            .map_err(|_| Error::Storage)?
-            != setjoin_contracts::json::parse_json::<serde_json::Value>(&supplied)
-                .map_err(|_| Error::Storage)?
-        {
-            return Err(FenceError::InvalidCheckpoint.into());
-        }
+        t.check_envelope(evidence.as_deref())?;
         let records = load_journal(tx, t.scope).await?;
-        if records != t.records {
-            return Err(FenceError::JournalMismatch.into());
-        }
-        let fence = saved.restore(t.scope, t.expected, Some(t.signed), &records)?;
-        locked.insert(
-            t.scope.mailbox_id,
-            LockedFence {
-                fence,
-                properties: saved.properties,
-                rollback_until: t.signed.checkpoint.rollback_until,
-            },
-        );
+        locked.insert(t.scope.mailbox_id, t.restore_locked(&saved, &records)?);
     }
     Ok(locked)
 }
@@ -711,6 +721,10 @@ async fn transaction<T>(
         Ok(saved) => operation(&mut tx, saved).await,
         Err(e) => Err(e),
     };
+    finish_cutover(tx, result).await
+}
+
+async fn finish_cutover<T>(tx: WorkerTx, result: Result<T, Error>) -> Result<T, Error> {
     match result {
         Ok(value) => {
             tx.commit().await.map_err(|_| Error::Storage)?;
@@ -861,6 +875,103 @@ pub struct FrozenMigration<'a> {
     engine: ExchangeMigrationEngine<'a>,
     properties: VerifiedProperties,
     version: FenceVersion,
+    published: Option<PublishedApproval>,
+}
+
+// Retain just the original approval in memory until confirmation. The caller
+// may release its signing inputs immediately after sign_off returns.
+struct PublishedApproval {
+    checkpoint: CutoverCheckpoint,
+    owners: CutoverOwners,
+    receipt: CutoverReceipt,
+    evidence_sha256: Sha256Digest,
+}
+
+impl PublishedApproval {
+    fn capture(signed: SignedCutover<'_>) -> Self {
+        Self {
+            checkpoint: signed.checkpoint.clone(),
+            owners: signed.owners.clone(),
+            receipt: signed.receipt.clone(),
+            evidence_sha256: signed.evidence_sha256,
+        }
+    }
+
+    fn signed(&self) -> SignedCutover<'_> {
+        SignedCutover {
+            checkpoint: &self.checkpoint,
+            owners: &self.owners,
+            receipt: &self.receipt,
+            evidence_sha256: self.evidence_sha256,
+        }
+    }
+}
+
+/// A recovered sign-off can only confirm the observed switch. It cannot
+/// poll Exchange, change the target, or request another pair of signatures.
+pub struct SignedMigration<'a> {
+    migration: FrozenMigration<'a>,
+    records: &'a [JournalRecord],
+}
+
+impl SignedMigration<'_> {
+    pub async fn confirm_mx_flip(&mut self) -> Result<MigrationReceipt, Error> {
+        self.migration.confirm_with_journal(self.records).await
+    }
+}
+
+fn check_signed_snapshot(
+    engine: &ExchangeMigrationEngine<'_>,
+    properties: &VerifiedProperties,
+    evidence: &CutoverEvidence<'_>,
+    signed: SignedCutover<'_>,
+) -> Result<(), Error> {
+    if engine.current().phase != Phase::Cutover {
+        return Err(FenceError::InvalidTransition.into());
+    }
+    if !engine.matches_scope(properties.scope)
+        || signed.checkpoint.run_id != properties.scope.run_id
+    {
+        return Err(FenceError::ScopeMismatch.into());
+    }
+    let verified = properties
+        .evidence_digest(evidence)
+        .map_err(Error::Verification)?;
+    if engine.final_digest(verified)? != signed.evidence_sha256 {
+        return Err(FenceError::InvalidCheckpoint.into());
+    }
+    Ok(())
+}
+
+async fn check_published(
+    db: &Db,
+    properties: &VerifiedProperties,
+    target: &MailboxTarget<'_>,
+) -> Result<(), Error> {
+    if target.scope != properties.scope || target.expected.scope != properties.scope {
+        return Err(FenceError::ScopeMismatch.into());
+    }
+    let mut tx = begin_cutover(db).await?;
+    let result = async {
+        let locked = lock_ews_targets(&mut tx, std::slice::from_ref(target)).await?;
+        let fence = locked
+            .get(&properties.scope.mailbox_id)
+            .ok_or(FenceError::ScopeMismatch)?;
+        fence.require_active_cutover(properties)?;
+        check_target(&mut tx, properties).await
+    }
+    .await;
+    finish_cutover(tx, result).await
+}
+
+fn complete_mx_flip(
+    engine: &mut ExchangeMigrationEngine<'_>,
+    recheck: Result<(), Error>,
+) -> Result<MigrationReceipt, Error> {
+    recheck?;
+    let key = engine.current();
+    engine.confirm_mx_flip(key)?;
+    Ok(engine.apply(key, Step::AdvanceTo(Phase::Completed))?)
 }
 
 fn rechecked_page(status: SyncStatus, check: Result<(), Error>) -> Result<SyncStatus, Error> {
@@ -947,6 +1058,34 @@ impl Orchestrator {
             engine,
             properties,
             version,
+            published: None,
+        })
+    }
+
+    /// Recover after sign_off committed but before confirming MX. Replay
+    /// trusted page receipts locally through Cutover and supply the original
+    /// pre-switch inventories. Later deliveries belong only in the journal.
+    /// Pin the latest version and complete journal independently, including
+    /// appends that did not advance the epoch. This path makes no writes.
+    pub async fn resume_ews_cutover<'a>(
+        &self,
+        engine: ExchangeMigrationEngine<'a>,
+        properties: VerifiedProperties,
+        evidence: &CutoverEvidence<'_>,
+        target: MailboxTarget<'a>,
+    ) -> Result<SignedMigration<'a>, Error> {
+        check_signed_snapshot(&engine, &properties, evidence, target.signed)?;
+        let db = self.0.db();
+        check_published(&db, &properties, &target).await?;
+        Ok(SignedMigration {
+            migration: FrozenMigration {
+                db,
+                engine,
+                properties,
+                version: target.expected,
+                published: Some(PublishedApproval::capture(target.signed)),
+            },
+            records: target.records,
         })
     }
 
@@ -984,16 +1123,7 @@ impl Orchestrator {
             append_ews_write_in_tx(&mut tx, fence, write, locator).await
         }
         .await;
-        match result {
-            Ok(version) => {
-                tx.commit().await.map_err(|_| Error::Storage)?;
-                Ok(version)
-            }
-            Err(error) => {
-                let _ = tx.rollback().await;
-                Err(error)
-            }
-        }
+        finish_cutover(tx, result).await
     }
 }
 
@@ -1061,16 +1191,7 @@ impl FrozenMigration<'_> {
         signed: SignedCutover<'_>,
         now: u64,
     ) -> Result<FenceVersion, Error> {
-        if self.engine.current().phase != Phase::Cutover {
-            return Err(FenceError::InvalidTransition.into());
-        }
-        let verified = self
-            .properties
-            .evidence_digest(evidence)
-            .map_err(Error::Verification)?;
-        if self.engine.final_digest(verified)? != signed.evidence_sha256 {
-            return Err(FenceError::InvalidCheckpoint.into());
-        }
+        check_signed_snapshot(&self.engine, &self.properties, evidence, signed)?;
         let scope = self.version.scope;
         let version = transaction(&self.db, scope, &[], async |tx, saved| {
             let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
@@ -1078,45 +1199,55 @@ impl FrozenMigration<'_> {
             check_target(tx, &self.properties).await?;
             fence.cutover(self.version, signed, now)?;
             let next = StoredFence::capture(&fence, saved.properties)?;
-            next.save(tx, Some(self.version), Some(signed_envelope(signed)?))
+            next.save(tx, Some(self.version), Some(signed.envelope()?))
                 .await?;
             Ok(next.version)
         })
         .await?;
         self.version = version;
+        self.published = Some(PublishedApproval::capture(signed));
         Ok(version)
     }
 
-    /// Report an observed MX flip only after a committed sign-off.
+    /// Re-lock the exact sign-off before reporting an observed MX flip.
+    /// On a concurrent append, resume with the newer independent proof.
     pub async fn confirm_mx_flip(&mut self) -> Result<MigrationReceipt, Error> {
-        transaction(&self.db, self.version.scope, &[], async |_, saved| {
-            let saved = saved.ok_or(FenceError::InvalidCheckpoint)?;
-            saved.checkpoint.verify(saved.version)?;
-            if saved.version.scope != self.version.scope
-                || saved.version.fence_epoch != self.version.fence_epoch
-                || saved.checkpoint.cutover_at_unix.is_none()
-                || saved.checkpoint.frozen_at_unix.is_some()
-            {
-                return Err(FenceError::EpochMismatch.into());
-            }
-            Ok(())
-        })
-        .await?;
-        let key = self.engine.current();
-        self.engine.confirm_mx_flip(key)?;
-        Ok(self.engine.apply(key, Step::AdvanceTo(Phase::Completed))?)
+        self.confirm_with_journal(&[]).await
+    }
+
+    async fn confirm_with_journal(
+        &mut self,
+        records: &[JournalRecord],
+    ) -> Result<MigrationReceipt, Error> {
+        let approval = self
+            .published
+            .as_ref()
+            .ok_or(FenceError::InvalidTransition)?;
+        let target = MailboxTarget {
+            scope: self.properties.scope,
+            expected: self.version,
+            signed: approval.signed(),
+            records,
+        };
+        let recheck = check_published(&self.db, &self.properties, &target).await;
+        complete_mx_flip(&mut self.engine, recheck)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        cutover_orchestrator::CutoverError,
+        delta_checkpoint::{Cursor, DeltaCheckpoint},
+        ews_batch_plan::QuarantinedItem,
+        ews_throttle_budget::Policy,
+        exchange_migration_engine::{BatchLimits, ItemOutcome, RequestError, SyncPage},
+    };
     use super::*;
+    use crate::migration_cutover_verify::{Attachment, Inventory, Mapping, Message, Snapshot};
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use setjoin_contracts::ids::ActorId;
-    use setjoin_mailboxes::write_fence::{
-        Approver, CutoverCheckpoint, CutoverOwners, CutoverReceipt, InverseStep, Protocol,
-        WriteKind,
-    };
+    use setjoin_mailboxes::write_fence::{Approver, InverseStep, Protocol, WriteKind};
 
     const SCOPE: FenceScope = FenceScope {
         tenant_id: 1,
@@ -1255,23 +1386,17 @@ mod tests {
     fn signer(id: u8) -> Result<(Approver, Ed25519KeyPair), Error> {
         let key = Ed25519KeyPair::from_seed_unchecked(&[id; 32]).map_err(|_| Error::Storage)?;
         let actor = ActorId::new(id.into()).map_err(|_| Error::Storage)?;
-        let public_key = key
-            .public_key()
-            .as_ref()
-            .try_into()
-            .map_err(|_| Error::Storage)?;
-        Ok((Approver { actor, public_key }, key))
+        Ok((Approver::ed25519(actor, key.public_key().as_ref())?, key))
     }
 
-    #[test]
-    fn active_cutover_survives_restart_and_blocks_newer_jobs_until_rollback() -> Result<(), Error> {
-        let mut fence = MailboxFence::new(SCOPE, 22, 7)?;
-        fence.freeze_source(fence.version()?, 100)?;
-        let frozen = fence.version()?;
+    fn approval(
+        fence: &MailboxFence,
+        evidence: Sha256Digest,
+    ) -> Result<(CutoverCheckpoint, CutoverOwners, CutoverReceipt), Error> {
         let checkpoint = CutoverCheckpoint {
             run_id: SCOPE.run_id,
             authority_epoch: 8,
-            evidence_sha256: fence.bind_evidence([3; 32])?,
+            evidence_sha256: fence.bind_evidence(evidence)?,
             cutover_at: 101,
             rollback_until: 200,
             max_writes: 2,
@@ -1283,19 +1408,65 @@ mod tests {
             customer_acceptance,
             product_release,
         };
-        let digest = checkpoint.signing_digest(&owners)?;
+        let digest = checkpoint.signing_digest(&owners, None)?;
         let receipt = CutoverReceipt {
-            customer_signature: customer
-                .sign(&digest)
-                .as_ref()
-                .try_into()
-                .map_err(|_| Error::Storage)?,
-            release_signature: release
-                .sign(&digest)
-                .as_ref()
-                .try_into()
-                .map_err(|_| Error::Storage)?,
+            signing_algorithm: None,
+            customer_signature: customer.sign(&digest).as_ref().to_vec(),
+            release_signature: release.sign(&digest).as_ref().to_vec(),
         };
+        Ok((checkpoint, owners, receipt))
+    }
+
+    #[test]
+    fn tagged_approval_survives_publication_without_reissuing_signatures() -> Result<(), Error> {
+        use setjoin_config_secret::artifact_signing::{SigningAlgorithm, SigningKey};
+        let mut fence = MailboxFence::new(SCOPE, 22, 7)?;
+        fence.freeze_source(fence.version()?, 100)?;
+        let (checkpoint, owners, legacy) = approval(&fence, [3; 32])?;
+        let sign = |id| {
+            let key = SigningKey::from_ed25519_seed(&[id; 32]).map_err(|_| Error::Storage)?;
+            checkpoint
+                .sign_approval(&owners, &key)
+                .map_err(Error::Fence)
+        };
+        let receipt = CutoverReceipt {
+            signing_algorithm: Some(SigningAlgorithm::Ed25519),
+            customer_signature: sign(1)?,
+            release_signature: sign(2)?,
+        };
+        let signed = SignedCutover {
+            checkpoint: &checkpoint,
+            owners: &owners,
+            receipt: &receipt,
+            evidence_sha256: [3; 32],
+        };
+        fence.cutover(fence.version()?, signed, 101)?;
+        let persisted_bytes = signed.envelope()?;
+        let retained = PublishedApproval::capture(signed);
+        let target = MailboxTarget {
+            scope: SCOPE,
+            expected: fence.version()?,
+            signed: retained.signed(),
+            records: &[],
+        };
+        published(&target, &fence, &persisted_bytes)?;
+        let alternate = SignedCutover {
+            receipt: &legacy,
+            ..signed
+        };
+        assert_eq!(
+            target.check_envelope(Some(&alternate.envelope()?)),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn active_cutover_survives_restart_and_blocks_newer_jobs_until_rollback() -> Result<(), Error> {
+        let mut fence = MailboxFence::new(SCOPE, 22, 7)?;
+        fence.freeze_source(fence.version()?, 100)?;
+        let frozen = fence.version()?;
+        let (checkpoint, owners, receipt) = approval(&fence, [3; 32])?;
         let signed = SignedCutover {
             checkpoint: &checkpoint,
             owners: &owners,
@@ -1402,6 +1573,539 @@ mod tests {
             Err(FenceError::EpochMismatch)
         );
         prior.check_successor(NEXT_JOB, epoch, 10)?;
+        Ok(())
+    }
+
+    // Replay only locally retained EWS pages. A changed final SyncState
+    // must fail even when the mail and all page counts are unchanged.
+    #[derive(Default)]
+    struct Replay {
+        cursor: String,
+        sequence: u64,
+        changed: bool,
+    }
+
+    impl ExchangeIo for Replay {
+        fn now_ms(&self) -> u64 {
+            1
+        }
+
+        fn cursor(&self, _: &str) -> Cursor<'_> {
+            Cursor::Available(&self.cursor)
+        }
+
+        fn sync_folder_items(
+            &mut self,
+            _: &str,
+            previous: Option<&str>,
+        ) -> Result<SyncPage, RequestError> {
+            assert_eq!(
+                previous,
+                (!self.cursor.is_empty()).then_some(self.cursor.as_str())
+            );
+            self.sequence += 1;
+            Ok(SyncPage {
+                items: if self.sequence == 1 {
+                    vec![("delivery".into(), 1)]
+                } else {
+                    vec![]
+                },
+                progress: Progress {
+                    watermark: 1,
+                    sequence: self.sequence,
+                },
+                sync_state: if self.changed && self.sequence == 3 {
+                    "different".into()
+                } else {
+                    format!("private-state-{}", self.sequence)
+                },
+                last: true,
+            })
+        }
+
+        fn get_items(
+            &mut self,
+            _: &str,
+            ids: &[&str],
+        ) -> Result<std::collections::BTreeMap<String, ItemOutcome>, RequestError> {
+            assert_eq!(ids, &["delivery"]);
+            Ok([("delivery".into(), ItemOutcome::Applied)].into())
+        }
+
+        fn commit_page(
+            &mut self,
+            _: &str,
+            _: &DeltaCheckpoint,
+            cursor: &str,
+            quarantined: &[QuarantinedItem<'_>],
+        ) -> bool {
+            assert!(quarantined.is_empty());
+            self.cursor = cursor.into();
+            true
+        }
+    }
+
+    fn replay(changed: bool) -> Result<ExchangeMigrationEngine<'static>, Error> {
+        let mut engine = ExchangeMigrationEngine::new(
+            11,
+            "1",
+            "19",
+            &["private-folder"],
+            BatchLimits {
+                items: 1,
+                estimated_bytes: 4,
+                attempts: 1,
+            },
+            &Default::default(),
+            &[],
+        )?;
+        let mut io = Replay {
+            changed,
+            ..Default::default()
+        };
+        let mut budget = ThrottleBudget::new(Policy {
+            per_mailbox: 1,
+            per_tenant: 1,
+            min_backoff_ms: 1,
+            max_backoff_ms: 10,
+        })
+        .unwrap();
+        for phase in [
+            Phase::InitialSync,
+            Phase::IncrementalDelta,
+            Phase::Freeze,
+            Phase::FinalSync,
+            Phase::Cutover,
+        ] {
+            engine.apply(engine.current(), Step::AdvanceTo(phase))?;
+            if matches!(
+                phase,
+                Phase::InitialSync | Phase::IncrementalDelta | Phase::FinalSync
+            ) {
+                let mut status = SyncStatus::Pending;
+                for _ in 0..3 {
+                    status = engine.sync_next(
+                        engine.current(),
+                        "private-folder",
+                        &mut budget,
+                        &mut io,
+                    )?;
+                    if status != SyncStatus::Pending {
+                        break;
+                    }
+                }
+                assert!(matches!(status, SyncStatus::Committed { last: true, .. }));
+            }
+        }
+        Ok(engine)
+    }
+
+    fn properties() -> VerifiedProperties {
+        VerifiedProperties {
+            scope: SCOPE,
+            digest: [9; 32],
+            grants: Default::default(),
+            sent_as_copy: false,
+            behalf_copy: false,
+        }
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            messages: vec![Message {
+                id: "delivery".into(),
+                owner: "19".into(),
+                content_sha256: [4; 32],
+                attachments: vec![Attachment {
+                    sha256: [5; 32],
+                    size_bytes: 12,
+                }],
+                folder: "private-folder".into(),
+                tags: Default::default(),
+                received_unix_ms: 4,
+                sent_unix_ms: None,
+                read: true,
+                flagged: false,
+            }],
+            unsupported: vec![],
+        }
+    }
+
+    fn inventory(mail: &Snapshot) -> Inventory<'_> {
+        Inventory {
+            scope: SCOPE,
+            mail,
+            meetings: &[],
+        }
+    }
+
+    fn arrival() -> TargetWrite {
+        TargetWrite {
+            authority_epoch: 8,
+            protocol: Protocol::Smtp,
+            operation_id: [1; 16],
+            mailbox_id: SCOPE.mailbox_id,
+            object_id: [2; 16],
+            before: None,
+            after: Some([8; 32]),
+        }
+    }
+
+    fn published(
+        target: &MailboxTarget<'_>,
+        fence: &MailboxFence,
+        envelope: &[u8],
+    ) -> Result<(), Error> {
+        target.check_envelope(Some(envelope))?;
+        target
+            .restore_locked(&persisted(fence)?, fence.records())?
+            .require_active_cutover(&properties())
+    }
+
+    fn sign_and_crash(
+        evidence: &CutoverEvidence<'_>,
+    ) -> Result<(MailboxFence, StoredFence, PublishedApproval), Error> {
+        let mut fence = MailboxFence::new(SCOPE, 22, 7)?;
+        fence.freeze_source(fence.version()?, 100)?;
+        let source_frozen = persisted(&fence)?;
+        let digest = replay(false)?.final_digest(
+            properties()
+                .evidence_digest(evidence)
+                .map_err(Error::Verification)?,
+        )?;
+        let (checkpoint, owners, receipt) = approval(&fence, digest)?;
+        let signed = SignedCutover {
+            checkpoint: &checkpoint,
+            owners: &owners,
+            receipt: &receipt,
+            evidence_sha256: digest,
+        };
+        fence.cutover(fence.version()?, signed, 101)?;
+        let retained = PublishedApproval::capture(signed);
+        assert_eq!(retained.signed().envelope()?, signed.envelope()?);
+        Ok((fence, source_frozen, retained))
+    }
+
+    #[test]
+    fn resume_signed_cutover_with_zero_or_one_arrival_completes_once() -> Result<(), Error> {
+        let source = snapshot();
+        let target = snapshot();
+        let evidence = CutoverEvidence {
+            source: inventory(&source),
+            target: inventory(&target),
+            mapping: &Mapping::default(),
+        };
+        let (mut fence, _, retained) = sign_and_crash(&evidence)?;
+        let signed = retained.signed();
+        let envelope = signed.envelope()?;
+        let initial = fence.version()?;
+        for count in 0..=1 {
+            if count == 1 {
+                fence.append(initial, arrival())?;
+            }
+            let expected = fence.version()?;
+            let journal = fence.records().to_vec();
+            let proof = MailboxTarget {
+                scope: SCOPE,
+                expected,
+                signed,
+                records: &journal,
+            };
+            assert_eq!(expected.fence_epoch, initial.fence_epoch);
+            if count == 1 {
+                assert_ne!(initial, expected);
+                assert_eq!(
+                    published(
+                        &MailboxTarget {
+                            expected: initial,
+                            ..proof
+                        },
+                        &fence,
+                        &envelope
+                    ),
+                    Err(Error::Fence(FenceError::EpochMismatch))
+                );
+                assert_eq!(
+                    published(
+                        &MailboxTarget {
+                            records: &[],
+                            ..proof
+                        },
+                        &fence,
+                        &envelope
+                    ),
+                    Err(Error::Fence(FenceError::JournalMismatch))
+                );
+            }
+            let mut recovered = replay(false)?;
+            check_signed_snapshot(&recovered, &properties(), &evidence, signed)?;
+            published(&proof, &fence, &envelope)?;
+            let key = recovered.current();
+            let confirm = || published(&proof, &fence, &envelope);
+            let completed = complete_mx_flip(&mut recovered, confirm())?;
+            assert_eq!(completed.cutover.resulting_phase, Phase::Completed);
+            assert!(completed.cutover.mx_flip_confirmed);
+            assert_eq!(completed.sync.applied, 1);
+            assert_eq!(completed.sync.pages, 3);
+            assert_eq!(
+                complete_mx_flip(&mut recovered, confirm()),
+                Err(Error::Engine(EngineError::Cutover(
+                    CutoverError::InvalidTransition
+                )))
+            );
+            assert_eq!(recovered.receipt(key), Some(completed));
+            assert_eq!(
+                check_signed_snapshot(&recovered, &properties(), &evidence, signed),
+                Err(Error::Fence(FenceError::InvalidTransition))
+            );
+            assert_eq!(fence.version()?, expected);
+            assert_eq!(fence.records(), journal);
+            assert_eq!(journal.len(), count);
+            assert_eq!(fence.check_source_commit(expected), Err(FenceError::Frozen));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_signed_cutover_rechecks_same_epoch_arrivals_before_mx() -> Result<(), Error> {
+        // ARCH-048 Journey 7. A delivery after resume can invalidate the
+        // retained journal before confirmation without changing either epoch.
+        let source = snapshot();
+        let target = snapshot();
+        let evidence = CutoverEvidence {
+            source: inventory(&source),
+            target: inventory(&target),
+            mapping: &Mapping::default(),
+        };
+        let (mut fence, _, retained) = sign_and_crash(&evidence)?;
+        let signed = retained.signed();
+        let envelope = signed.envelope()?;
+        let first = fence.append(fence.version()?, arrival())?;
+        let previous = fence.records().to_vec();
+        let resumed = MailboxTarget {
+            scope: SCOPE,
+            expected: fence.version()?,
+            signed,
+            records: &previous,
+        };
+        let mut engine = replay(false)?;
+        let key = engine.current();
+        check_signed_snapshot(&engine, &properties(), &evidence, signed)?;
+        published(&resumed, &fence, &envelope)?;
+
+        let next = TargetWrite {
+            operation_id: [3; 16],
+            object_id: [4; 16],
+            after: Some([7; 32]),
+            ..arrival()
+        };
+        let second = fence.append(resumed.expected, next)?;
+        let current = fence.version()?;
+        assert_eq!(first.sequence, 1);
+        assert_eq!(second.sequence, 2);
+        assert_eq!(current.fence_epoch, resumed.expected.fence_epoch);
+        assert_ne!(current.sha256, resumed.expected.sha256);
+        let journal = fence.records().to_vec();
+        let reversed = [journal[1], journal[0]];
+        for (expected, records, error) in [
+            (
+                resumed.expected,
+                previous.as_slice(),
+                FenceError::JournalMismatch,
+            ),
+            (current, previous.as_slice(), FenceError::JournalMismatch),
+            (current, reversed.as_slice(), FenceError::JournalMismatch),
+            (
+                resumed.expected,
+                journal.as_slice(),
+                FenceError::EpochMismatch,
+            ),
+        ] {
+            let proof = MailboxTarget {
+                expected,
+                records,
+                ..resumed
+            };
+            assert_eq!(
+                complete_mx_flip(&mut engine, published(&proof, &fence, &envelope)),
+                Err(Error::Fence(error))
+            );
+            assert_eq!(engine.current(), key);
+            assert_eq!(engine.receipt(key), None);
+            assert_eq!(
+                engine.apply(key, Step::AdvanceTo(Phase::Completed)),
+                Err(EngineError::MxUnconfirmed)
+            );
+        }
+
+        // Resume with the complete journal, keeping the original pre-MX
+        // inventories and approval. Neither arrival is a new EWS page.
+        let latest = MailboxTarget {
+            expected: current,
+            records: &journal,
+            ..resumed
+        };
+        check_signed_snapshot(&engine, &properties(), &evidence, signed)?;
+        published(&latest, &fence, &envelope)?;
+        let completed = complete_mx_flip(&mut engine, published(&latest, &fence, &envelope))?;
+        assert!(completed.cutover.mx_flip_confirmed);
+        assert_eq!(completed.cutover.resulting_phase, Phase::Completed);
+        assert_eq!((completed.sync.pages, completed.sync.applied), (3, 1));
+        assert_eq!(engine.receipt(key), Some(completed));
+        assert_eq!(fence.version()?, current);
+        assert_eq!(fence.records(), journal);
+        assert_eq!(fence.check_source_commit(current), Err(FenceError::Frozen));
+        Ok(())
+    }
+
+    #[test]
+    fn resume_signed_cutover_requires_original_snapshots_pages_and_proofs() -> Result<(), Error> {
+        let source = snapshot();
+        let target = snapshot();
+        let mut evidence = CutoverEvidence {
+            source: inventory(&source),
+            target: inventory(&target),
+            mapping: &Mapping::default(),
+        };
+        let (fence, source_frozen, retained) = sign_and_crash(&evidence)?;
+        let signed = retained.signed();
+        let engine = replay(false)?;
+        let proof = MailboxTarget {
+            scope: SCOPE,
+            expected: fence.version()?,
+            signed,
+            records: &[],
+        };
+        let envelope = signed.envelope()?;
+        assert_eq!(
+            proof.check_envelope(None),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        assert_eq!(
+            proof.check_envelope(Some(b"{}")),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        assert!(matches!(
+            (MailboxTarget {
+                expected: source_frozen.version,
+                ..proof
+            })
+            .restore_locked(&source_frozen, &[]),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        ));
+        let mut rewritten = envelope.clone();
+        rewritten.push(b' ');
+        assert_eq!(
+            proof.check_envelope(Some(&rewritten)),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        let mut altered = PublishedApproval::capture(signed);
+        altered.receipt.customer_signature[0] ^= 1;
+        let bad = MailboxTarget {
+            signed: altered.signed(),
+            ..proof
+        };
+        assert_eq!(
+            published(&bad, &fence, &envelope),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        assert_eq!(
+            published(&bad, &fence, &bad.signed.envelope()?),
+            Err(Error::Fence(FenceError::InvalidSignature))
+        );
+        let mut changed_policy = persisted(&fence)?;
+        changed_policy.properties = [7; 32];
+        assert_eq!(
+            proof
+                .restore_locked(&changed_policy, &[])?
+                .require_active_cutover(&properties()),
+            Err(Error::PropertiesChanged)
+        );
+        assert_eq!(
+            check_signed_snapshot(&replay(true)?, &properties(), &evidence, signed),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        let mut foreign = properties();
+        foreign.scope.tenant_id += 1;
+        assert_eq!(
+            check_signed_snapshot(&engine, &foreign, &evidence, signed),
+            Err(Error::Fence(FenceError::ScopeMismatch))
+        );
+        evidence.source.scope.tenant_id += 1;
+        assert_eq!(
+            check_signed_snapshot(&engine, &properties(), &evidence, signed),
+            Err(Error::Verification(VerificationError::Scope))
+        );
+        evidence.source.scope = SCOPE;
+        let mut changed = source.clone();
+        changed.messages[0].attachments[0].sha256 = [6; 32];
+        evidence.source.mail = &changed;
+        assert_eq!(
+            check_signed_snapshot(&engine, &properties(), &evidence, signed),
+            Err(Error::Verification(VerificationError::Mail))
+        );
+        // Even matching replacements are not the signed inventories.
+        evidence.target.mail = &changed;
+        assert_eq!(
+            check_signed_snapshot(&engine, &properties(), &evidence, signed),
+            Err(Error::Fence(FenceError::InvalidCheckpoint))
+        );
+        assert_eq!(fence.version()?, proof.expected);
+        assert!(fence.records().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resume_signed_cutover_rechecks_freeze_and_rollback_before_confirmation() -> Result<(), Error>
+    {
+        let source = snapshot();
+        let target = snapshot();
+        let evidence = CutoverEvidence {
+            source: inventory(&source),
+            target: inventory(&target),
+            mapping: &Mapping::default(),
+        };
+        let (mut fence, _, retained) = sign_and_crash(&evidence)?;
+        let signed = retained.signed();
+        let mut engine = replay(false)?;
+        fence.append(fence.version()?, arrival())?;
+        let records = fence.records().to_vec();
+        let proof = MailboxTarget {
+            scope: SCOPE,
+            expected: fence.version()?,
+            signed,
+            records: &records,
+        };
+        let envelope = signed.envelope()?;
+        check_signed_snapshot(&engine, &properties(), &evidence, signed)?;
+        published(&proof, &fence, &envelope)?;
+        let key = engine.current();
+        let head = fence.freeze_target(proof.expected, 102)?;
+        for rolled_back in [false, true] {
+            if rolled_back {
+                fence.finish_rollback(fence.version()?, head, 103, true)?;
+            }
+            let current = fence.version()?;
+            assert_eq!(
+                complete_mx_flip(&mut engine, published(&proof, &fence, &envelope)),
+                Err(Error::Fence(FenceError::EpochMismatch))
+            );
+            assert_eq!(
+                published(
+                    &MailboxTarget {
+                        expected: current,
+                        ..proof
+                    },
+                    &fence,
+                    &envelope
+                ),
+                Err(Error::Fence(FenceError::InvalidTransition))
+            );
+            assert_eq!(engine.current(), key);
+            assert_eq!(engine.receipt(key), None);
+            assert_eq!(fence.version()?, current);
+            assert_eq!(fence.records(), records);
+        }
         Ok(())
     }
 }

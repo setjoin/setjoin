@@ -6,7 +6,7 @@
 	import { ListSkeleton } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 	const copy = $derived({
@@ -30,7 +30,8 @@
 		}
 	}[$locale]);
 
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
+	const allowed = $derived(!$authInitializing && $authenticated && $sessionResolved
+		&& !!$user && $user.accountType !== 'guest'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('meet'));
 	const owner = $derived(allowed
 		? { user: $user, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision }
@@ -38,7 +39,7 @@
 	let revoked = $state(false);
 	const showPanel = $derived(!!owner && !revoked);
 	// Logout can reset discovery and abort the login in the same update.
-	const checking = $derived(!$sessionResolved && !revoked);
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved && !revoked));
 
 	// A login can end before discovery changes. Retire its listener with the owner.
 	$effect.pre(() => {

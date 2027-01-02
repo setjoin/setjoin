@@ -100,6 +100,22 @@ describe('H13 synthetic migration preview', () => {
 		expect(decision({ ...item, operation: 'convert' }).issues).toContain('approval');
 	});
 
+	it('rejects unknown operations and artifact kinds even when receipts agree', () => {
+		const item = fixture('recording', 'convert');
+		Reflect.set(item, 'operation', 'copy');
+		Reflect.set(item.approval, 'operation', 'copy');
+		Reflect.set(item.candidate, 'conversionVerified', false);
+		expect(decision(item)).toMatchObject({ disposition: 'source-read-only', issues: ['approval'] });
+
+		const unknown = fixture('recording');
+		for (const ref of [unknown.source, unknown.approval, unknown.candidate, unknown.sourceReview]) {
+			Reflect.set(ref, 'kind', 'unknown');
+		}
+		expect(decision(unknown)).toMatchObject({
+			disposition: 'blocked', issues: ['invalid-reference', 'no-controlled-source'],
+		});
+	});
+
 	it('checks consent evidence and due dates for every kind, including held records', () => {
 		for (const kind of kinds) {
 			const item = fixture(kind);
@@ -143,6 +159,18 @@ describe('H13 synthetic migration preview', () => {
 		}
 		expect(decision({ ...item, candidate: { ...candidate, expirySuspended: false } }).issues)
 			.toContain('hold-changed');
+	});
+
+	it('does not count missing slots as preserved holds or verified audiences', () => {
+		const item = fixture('investigation');
+		const holdIds = [81];
+		holdIds.length = 2;
+		const audience = { ...item.candidate.audience, playback: Array<number>(1) };
+		expect(decision({ ...item, candidate: { ...item.candidate, holdIds, audience } })).toMatchObject({
+			disposition: 'source-read-only', issues: ['hold-changed', 'playback-audience'],
+		});
+		Reflect.deleteProperty(item.source, 'audience');
+		expect(decision(item).issues).toStrictEqual(['playback-audience', 'search-audience', 'export-audience']);
 	});
 
 	it('forbids borrowing playback, search or export rights from another operation', () => {

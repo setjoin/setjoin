@@ -4,10 +4,7 @@ use setjoin_contracts::ids::{NodeId, VersionId};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 use super::*;
-
-#[path = "../../tests/support/deck.rs"]
-mod fixture;
-use fixture::deck;
+use crate::pptx_fixture::deck;
 
 const FIRST: SlideId = SlideId(256);
 const HIDE: Edit<'static> = Edit::SetHidden {

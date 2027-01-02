@@ -1,9 +1,12 @@
 /** #906. Synthetic observations only. No credentials, message bodies or write commands in views. */
+import { SvelteSet } from 'svelte/reactivity';
 import { parseLatestReceipt, type LatestReceipt } from '../../routes/settings/migration/latestReceipt';
 import { isTerminal, legalActions } from '../../routes/settings/migration/migrationChoices';
 import {
 	validateCsv, type CsvAuthMode, type CsvSourceKey
 } from '../../routes/admin/(mail)/migration/migrationCsv';
+import { hasMissingEntry } from './evidenceBounds';
+import { instant } from './evidenceTime';
 
 export const webmail16MailMigration = Object.freeze({
 	stage: 0, enabled: false, liveVerification: 'pending', automaticRetry: false
@@ -60,11 +63,12 @@ export function personalMigration(input: Readonly<{
 		? previous : null;
 	const expected = createdId ?? (fallback && !isTerminal(fallback.status) ? fallback.id : null);
 	const current = latest && latest.status !== 'none' ? latest : null;
-	const priorTerminal = input.created === 'unconfirmed' && previous !== null
-		&& previous.status !== 'none' && isTerminal(previous.status) && previous.id === current?.id;
+	const priorTerminal = previous && previous.status !== 'none' && isTerminal(previous.status)
+		&& previous.id === current?.id ? previous : null;
 	const verified = current !== null && (!created || createdId !== null)
+		&& (!priorTerminal || current.status === priorTerminal.status)
 		&& (expected === null || current.id === expected);
-	const job = verified ? current : fallback;
+	const job = verified ? current : fallback ?? (input.created === 'unconfirmed' ? priorTerminal : null);
 	const empty = latest?.status === 'none' && !input.created && !fallback;
 	return Object.freeze({
 		jobId: job?.id ?? createdId,
@@ -72,7 +76,7 @@ export function personalMigration(input: Readonly<{
 		progress: job ? progressOf(job, input.total) : null,
 		stale: !verified && job !== null,
 		actions: Object.freeze(verified ? legalActions(current.status) : []),
-		next: empty ? 'setup' : !verified || priorTerminal ? 'check-status'
+		next: empty ? 'setup' : !verified || (input.created === 'unconfirmed' && priorTerminal) ? 'check-status'
 			: isTerminal(current.status) ? 'review-result' : 'track',
 		// A failed multipart write can already have stored the ICS file.
 		upload: created?.upload === 'failed' ? 'failed-review-files' : created?.upload ?? 'none',
@@ -84,7 +88,8 @@ export function personalMigration(input: Readonly<{
 type SourceScope = Readonly<{ source: CsvSourceKey; revision: number; request: number }>;
 
 function sameSource(current: SourceScope, captured: SourceScope): boolean {
-	return current.source === captured.source && current.revision === captured.revision
+	return Number.isSafeInteger(current.revision) && current.revision >= 0
+		&& current.source === captured.source && current.revision === captured.revision
 		&& current.request === captured.request && positive(current.request);
 }
 
@@ -115,6 +120,7 @@ type Review = Run & Readonly<{
 
 function sameRun(a: Run, b: Run): boolean {
 	return positive(a.projectId) && positive(a.runId) && positive(a.request)
+		&& Number.isSafeInteger(a.generation) && a.generation >= 0
 		&& a.projectId === b.projectId && a.runId === b.runId
 		&& a.generation === b.generation && a.request === b.request;
 }
@@ -128,16 +134,20 @@ export function assessmentStatus(input: Readonly<{
 	review?: Review;
 }>) {
 	const { selected, read, review } = input;
-	const ready = selected !== null && typeof read !== 'string' && sameRun(selected, read);
-	const bound = ready && review && sameRun(selected, review) && input.allowed ? review : null;
+	const run = typeof read === 'object' && read !== null ? read : null;
+	const ready = selected !== null && run !== null && sameRun(selected, run);
+	const bound = ready && review && sameRun(selected, review) && input.allowed === true ? review : null;
+	const source = bound?.digest?.from;
+	const digestSource = source === 'attested-subject' || source === 'verified-projection' ? source : null;
 	const invalidDigest = bound?.digest
-		? !/^[a-f0-9]{64}$/.test(bound.digest.value ?? '')
+		? !digestSource || typeof bound.digest.value !== 'string' || !/^[a-f0-9]{64}$/.test(bound.digest.value)
 		: bound?.impact === 'delete-artifact';
 	return Object.freeze({
 		locale: input.locale, documentLanguage: input.documentLanguage,
-		status: ready ? 'ready' : typeof read === 'string' ? read : 'loading',
+		status: ready ? 'ready' : run !== null || read === 'loading' ? 'loading'
+			: read === 'empty' ? 'empty' : 'failed',
 		evidenceRunId: ready ? selected.runId : null,
-		invalidDigest, digestSource: bound?.digest?.from ?? null,
+		invalidDigest, digestSource,
 		confirmation: bound && !invalidDigest ? Object.freeze({
 			projectId: bound.projectId, runId: bound.runId, generation: bound.generation,
 			impact: bound.impact
@@ -174,10 +184,11 @@ export function mailboxTransfer(input: Readonly<{
 	reviewedAfterLoss?: boolean;
 }>) {
 	const { selected, choice, reply, request } = input;
-	const matches = input.rows.filter(row => row.id === selected?.id);
+	const matches = hasMissingEntry(input.rows) ? [] : input.rows.filter(row => row.id === selected?.id);
 	const row = matches.length === 1 ? matches[0] : null;
 	const target = row && selected && positive(row.id) && row.email === selected.email
-		&& row.userId === selected.userId && input.allowed
+		&& (row.userId === null || positive(row.userId))
+		&& row.userId === selected.userId && input.allowed === true
 		? Object.freeze({ id: row.id, email: row.email, userId: row.userId }) : null;
 	const valid = choice.kind === 'import'
 		? /\.(eml|mbox|zip)$/i.test(choice.file) && positive(choice.bytes) && choice.bytes < 50 * 1024 * 1024
@@ -185,7 +196,9 @@ export function mailboxTransfer(input: Readonly<{
 	const current = target && valid && reply && reply.kind === choice.kind
 		&& sameMailbox({ mailboxId: target.id, request }, reply) ? reply : null;
 	const receipt = current?.outcome === 'confirmed' && current.kind === 'import'
-		&& Number.isSafeInteger(current.imported) && current.imported >= 0 ? current : null;
+		&& Number.isSafeInteger(current.imported) && current.imported >= 0 && !hasMissingEntry(current.failed)
+		&& current.failed.every(({ index, error }) => typeof error === 'string'
+			&& (index === undefined || (Number.isSafeInteger(index) && index >= 0))) ? current : null;
 	const failures = receipt ? Object.freeze(receipt.failed.map(({ index, error }, ordinal) => Object.freeze({
 		ordinal: ordinal + 1, index: index ?? null,
 		reason: error === 'Not imported: administrative authority was revoked during the import.'
@@ -193,8 +206,9 @@ export function mailboxTransfer(input: Readonly<{
 	} as const))) : null;
 	const sample = current?.outcome === 'confirmed' && current.kind === 'export'
 		? current.sampleMailboxIds : undefined;
-	const sampleOwnership = !sample?.length ? 'unknown'
-		: sample.every(id => id === target?.id) ? 'matched' : 'mismatch';
+	const sampleOwnership = !Array.isArray(sample) || !sample.length ? 'unknown'
+		: sample.some(id => id !== target?.id) ? 'mismatch'
+		: [...sample].every(positive) ? 'matched' : 'unknown';
 	const outcome = !target || !valid || !positive(request) ? 'blocked'
 		: !current ? 'ready' : current.outcome !== 'confirmed' ? current.outcome
 		: sampleOwnership === 'mismatch' ? 'wrong-mailbox'
@@ -221,7 +235,10 @@ export function folderStatus(
 	review?: MailScope & Readonly<{ folderId: number; path: string }>
 ) {
 	const current = sameMailbox(scope, reply);
-	const valid = current && reply.folders?.every(f => f.mailboxId === scope.mailboxId && positive(f.id));
+	const valid = current && reply.folders
+		&& [...reply.folders].every(f => f?.mailboxId === scope.mailboxId && positive(f.id)
+			&& typeof f.path === 'string' && f.path.trim() !== '')
+		&& new SvelteSet(reply.folders.map(f => f.id)).size === reply.folders.length;
 	const folders = Object.freeze(valid && reply.folders
 		? reply.folders.map(({ id, path }) => Object.freeze({ id, path })) : []);
 	const chosen = review && sameMailbox(scope, review)
@@ -242,10 +259,10 @@ export function batchStart(
 	reply: SourceScope & Readonly<{ outcome: Outcome; status?: string; ids?: readonly unknown[] }>
 ) {
 	const matches = sameSource(current, reply);
-	const ids = matches && reply.outcome === 'confirmed' && reply.status === 'pending'
-		? reply.ids?.map(jobId) : undefined;
-	const accepted = ids && ids.length > 0 && ids.length <= current.expected
-		&& ids.every((id): id is string => id !== null) && new Set(ids).size === ids.length
+	const ids = matches && reply.outcome === 'confirmed' && reply.status === 'pending' && Array.isArray(reply.ids)
+		? Array.from(reply.ids, jobId) : undefined;
+	const accepted = ids && positive(current.expected) && ids.length > 0 && ids.length <= current.expected
+		&& ids.every((id): id is string => id !== null) && new SvelteSet(ids).size === ids.length
 		? Object.freeze(ids) : null;
 	const status = !matches ? 'superseded' : reply.outcome !== 'confirmed' ? reply.outcome
 		: !accepted ? 'unconfirmed' : accepted.length === current.expected ? 'accepted' : 'partial';
@@ -260,13 +277,16 @@ export function batchStart(
 type AdminJob = Readonly<{ id: number; userId: number; source: CsvSourceKey; status: Job['status'] }>;
 type JobsRead = Readonly<{ sequence: number; at: string; rows: readonly AdminJob[] }>;
 
+function validJobs(read: JobsRead) {
+	return positive(read.sequence) && Number.isFinite(instant(read.at))
+		&& !hasMissingEntry(read.rows) && read.rows.every(row => positive(row.id) && positive(row.userId))
+		&& new SvelteSet(read.rows.map(row => row.id)).size === read.rows.length;
+}
+
 export function jobsStatus(sequence: number, read: JobsRead | null, lastGood?: JobsRead) {
-	const validSequence = positive(sequence);
-	const fresh = read?.sequence === sequence && validSequence
-		&& read.rows.every(row => positive(row.id) && positive(row.userId))
-		&& new Set(read.rows.map(row => row.id)).size === read.rows.length;
-	const snapshot = fresh ? read : validSequence && lastGood && positive(lastGood.sequence)
-		&& lastGood.sequence < sequence ? lastGood : null;
+	const fresh = read?.sequence === sequence && validJobs(read);
+	const snapshot = fresh ? read : positive(sequence) && lastGood && lastGood.sequence < sequence
+		&& validJobs(lastGood) ? lastGood : null;
 	const rows = Object.freeze((snapshot?.rows ?? []).map(({ id, userId, source, status }) =>
 		Object.freeze({ id, userId, source, status })));
 	return Object.freeze({
@@ -283,6 +303,7 @@ type Pair = Readonly<{ sourceEmail: string; targetEmail: string }>;
 export function migrationCsv(
 	text: string, scope: CsvScope, existing: readonly Pair[], confirmation?: CsvScope
 ) {
+	if (hasMissingEntry(existing)) return Object.freeze({ ok: false, error: 'incomplete_targets' } as const);
 	const parsed = validateCsv(text, {
 		sourceType: scope.source, authMode: scope.authMode,
 		existingTargets: existing.map(({ sourceEmail, targetEmail }) => ({ sourceEmail, targetEmail }))
@@ -308,10 +329,12 @@ export function cancelReview(
 	list: List, batchId: number, selected: Selection, allowed: boolean,
 	alreadyConfirmed: readonly number[] = []
 ) {
-	const confirmed = new Set(alreadyConfirmed);
-	const selection = selected === 'all' ? null : new Set(selected);
+	const complete = !hasMissingEntry(alreadyConfirmed) && alreadyConfirmed.every(positive)
+		&& (selected === 'all' || (!hasMissingEntry(selected) && selected.every(positive)));
+	const confirmed = new SvelteSet(complete ? alreadyConfirmed : []);
+	const selection = !complete || selected === 'all' ? null : new SvelteSet(selected);
 	const rows = list.rows.map(({ id, userId, source, status }) => {
-		const eligible = allowed && list.status === 'ready' && positive(batchId)
+		const eligible = complete && allowed === true && list.status === 'ready' && positive(batchId)
 			&& legalActions(status).includes('cancel') && !confirmed.has(id);
 		return Object.freeze({
 			id, userId, source, status, eligible, selected: eligible && (selection === null || selection.has(id))
@@ -340,15 +363,16 @@ export function cancellationStatus(
 	const byId = new Map(list.rows.map(row => [row.id, row] as const));
 	const current = (target: AdminJob) => {
 		const row = byId.get(target.id);
-		return allowed && list.status === 'ready' && row?.userId === target.userId
+		return allowed === true && list.status === 'ready' && row?.userId === target.userId
 			&& row.source === target.source && legalActions(row.status).includes('cancel');
 	};
 	const outcomes = new Map<number, CancelResult['status']>();
 	for (const result of results) {
-		if (result.batchId !== batchId) continue;
+		if (!result || result.batchId !== batchId) continue;
 		const previous = outcomes.get(result.id);
-		outcomes.set(result.id, previous !== undefined && previous !== result.status
-			? 'unconfirmed' : result.status);
+		const status = result.status === 'confirmed' || result.status === 'rejected' || result.status === 'skipped_changed'
+			? result.status : 'unconfirmed';
+		outcomes.set(result.id, previous !== undefined && previous !== status ? 'unconfirmed' : status);
 	}
 	const items = phase !== 'finished' ? [] : targets.map(target => {
 		return Object.freeze({ id: target.id, status: outcomes.get(target.id) ?? 'unconfirmed' });

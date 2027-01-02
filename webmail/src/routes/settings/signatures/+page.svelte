@@ -1,11 +1,14 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card, Button, Input, Textarea, Dialog, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import { createSettingsResource } from '$lib/composables/settings-resource.svelte';
 	import { authedBootstrap } from '$lib/composables/authed-bootstrap.svelte';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	type Role = 'new' | 'reply' | 'both' | 'none';
 	type Sig = {
@@ -14,13 +17,27 @@
 	};
 	type DraftIntent = { kind: 'new' } | { kind: 'edit'; sig: Sig } | { kind: 'delete'; sig: Sig };
 
+	function validSignatures(rows: Sig[] | null): boolean {
+		if (!Array.isArray(rows)) return false;
+		const ids = new SvelteSet<number>();
+		for (const row of rows) {
+			if (!row || !Number.isSafeInteger(row.id) || row.id <= 0 || ids.has(row.id)
+				|| typeof row.alias_email !== 'string' || !row.alias_email.trim()
+				|| typeof row.signature_text !== 'string' || typeof row.signature_html !== 'string'
+				|| !['new', 'reply', 'both', 'none'].includes(row.default_for)) return false;
+			ids.add(row.id);
+		}
+		return true;
+	}
+
 	// Load + saves run through the shared settings-resource composable, which
 	// wraps the $lib/http seam (timeout/abort/401 redirect/typed errors) with
 	// per-instance pending/error state, supersede protection and unmount abort.
 	const sigsRes = createSettingsResource<Sig[]>({
 		load: { url: '/api/settings/signatures-list', method: 'GET' },
 	});
-	const sigs = $derived(sigsRes.data ?? []);
+	let loadFailed = $state(false);
+	const sigs = $derived(loadFailed ? [] : sigsRes.data ?? []);
 	let editing = $state<Sig | null>(null);
 	let originalAlias = $state('');
 	let originalText = $state('');
@@ -36,6 +53,8 @@
 	let pendingDraft = $state<DraftIntent | null>(null);
 	let draftTrigger: HTMLElement | null = null;
 	let disposed = false;
+	const unsavedGuard = useUnsavedGuard(isDirty);
+	const canSave = $derived(proven && !loading && !loadFailed && !sigsRes.saving);
 
 	async function load(signal?: AbortSignal) {
 		if (disposed) return;
@@ -43,8 +62,9 @@
 		loading = true;
 		const result = await sigsRes.load(signal ? { signal } : undefined);
 		if (disposed || seq !== loadSeq) return;
+		loadFailed = !!sigsRes.error || !validSignatures(result);
 		loading = false;
-		if (result === null && sigsRes.error && !signal?.aborted) {
+		if (loadFailed && !signal?.aborted) {
 			showToast(t('settings.signatures.loadError'));
 		}
 	}
@@ -162,15 +182,19 @@
 		return ambiguous ? `${action} ${s.alias_email} #${s.id}` : `${action} ${s.alias_email}`;
 	}
 
+	function aliasConflict(signature: Sig): boolean {
+		const alias = signature.alias_email.trim();
+		return sigs.some((s) => s.id !== signature.id && s.alias_email.trim() === alias);
+	}
+
 	async function save() {
-		if (!editing || !proven || sigsRes.saving) return;
+		if (!editing || !canSave) return;
 		const alias = editing.alias_email.trim();
 		if (!alias) {
 			editError = t('settings.signatures.aliasRequired');
 			return;
 		}
-		const aliasChanged = editing.id === 0 || alias !== originalAlias.trim();
-		if (aliasChanged && sigs.some((s) => s.id !== editing?.id && s.alias_email.trim() === alias)) {
+		if (aliasConflict(editing)) {
 			editError = t('settings.signatures.aliasExists');
 			return;
 		}
@@ -214,9 +238,9 @@
 			if (disposed) return;
 			if (editing && !unchanged) {
 				const savedRow = sigs.find((s) => s.alias_email.trim() === alias);
-				if (savedRow) editing.id = savedRow.id;
+				if (savedRow && !aliasConflict(savedRow)) editing.id = savedRow.id;
 			}
-			if (!sigsRes.error) showToast(t('settings.signatures.saved'));
+			if (!loadFailed) showToast(t('settings.signatures.saved'));
 		} else {
 			editError = t('settings.signatures.saveError');
 			showToast(t('settings.signatures.saveError'));
@@ -237,7 +261,7 @@
 	// Toggle one role for a signature. The two roles are independent choices:
 	// removing new from both leaves reply, removing reply leaves new.
 	async function setDefault(s: Sig, role: 'new' | 'reply') {
-		if (!proven || sigsRes.saving) return;
+		if (!canSave || aliasConflict(s)) return;
 		const next = nextRole(s.default_for, role);
 		const result = await sigsRes.save({
 			url: '/api/settings/signatures', method: 'PUT',
@@ -248,6 +272,7 @@
 				default_for: next,
 			},
 		});
+		if (disposed) return;
 		if (result.ok) await load();
 		else showToast(t('settings.signatures.saveError'));
 	}
@@ -284,7 +309,7 @@
 		void restoreDeleteFocus();
 	}
 	async function confirmDelete() {
-		if (!deleteTarget || deleting || !proven || sigsRes.saving) return;
+		if (!deleteTarget || deleting || !canSave) return;
 		const target = deleteTarget;
 		deleting = true;
 		deleteError = '';
@@ -304,7 +329,7 @@
 			await tick();
 			if (disposed) return;
 			document.querySelector<HTMLElement>(
-				sigsRes.error ? '[data-testid="sig-retry-btn"]' : '[data-testid="sig-new-btn"]'
+				loadFailed ? '[data-testid="sig-retry-btn"]' : '[data-testid="sig-new-btn"]'
 			)?.focus();
 		} else {
 			deleteError = t('settings.signatures.deleteError');
@@ -316,7 +341,7 @@
 <div class="sj-sig-page">
 	<Card title={t('settings.signatures.title')} headingLevel={1}>
 		{#snippet actions()}
-			{#if proven && !loading && !sigsRes.error}
+			{#if proven && !loading && !loadFailed}
 				<Button size="sm" variant="primary" data-testid="sig-new-btn" disabled={sigsRes.saving}
 					onclick={(e) => requestDraft({ kind: 'new' }, e.currentTarget)}>
 					<Icon name="Plus" size={14} />{t('settings.signatures.new')}
@@ -326,7 +351,7 @@
 		{#snippet children()}
 			{#if loading}
 				<p class="sj-sig-loading" role="status">{t('settings.signatures.loading')}</p>
-			{:else if sigsRes.error}
+			{:else if loadFailed}
 				{#if proven}
 					<div class="sj-sig-read-error" role="alert">
 						<p class="sj-sig-error">{t('settings.signatures.loadError')}</p>
@@ -341,7 +366,7 @@
 				{:else}
 					<ul class="sj-sig-list">
 						{#each sigs as s (s.id)}
-							{@const ambiguous = sigs.filter((other) => other.alias_email === s.alias_email).length > 1}
+							{@const ambiguous = aliasConflict(s)}
 							<li class="sj-sig-row">
 								<span class="sj-sig-alias">{s.alias_email}</span>
 								{#if ambiguous}<span class="sj-sig-id">#{s.id}</span>{/if}
@@ -349,14 +374,14 @@
 								<label class="sj-sig-flag">
 									<input type="checkbox" data-testid={`sig-default-new-${s.id}`}
 										checked={holdsRole(s, 'new')}
-										disabled={sigsRes.saving}
+										disabled={sigsRes.saving || ambiguous}
 										onclick={(e) => { e.preventDefault(); void setDefault(s, 'new'); }} />
 									{t('settings.signatures.defaultNew')}
 								</label>
 								<label class="sj-sig-flag">
 									<input type="checkbox" data-testid={`sig-default-reply-${s.id}`}
 										checked={holdsRole(s, 'reply')}
-										disabled={sigsRes.saving}
+										disabled={sigsRes.saving || ambiguous}
 										onclick={(e) => { e.preventDefault(); void setDefault(s, 'reply'); }} />
 									{t('settings.signatures.defaultReply')}
 								</label>
@@ -385,7 +410,7 @@
 					{/if}
 					<div class="sj-sig-editor-actions">
 						<Button size="sm" variant="ghost" disabled={sigsRes.saving} onclick={cancelEdit}>{t('common.cancel')}</Button>
-						<Button size="sm" variant="primary" data-testid="sig-save-btn" disabled={sigsRes.saving} onclick={save}>{t('common.save')}</Button>
+						<Button size="sm" variant="primary" data-testid="sig-save-btn" disabled={!canSave} onclick={save}>{t('common.save')}</Button>
 					</div>
 				</div>
 			{/if}
@@ -425,6 +450,8 @@
 		{/snippet}
 	</Dialog>
 </div>
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-sig-page { max-width: 720px; margin: 0 auto; padding: var(--space-6) clamp(var(--space-3), 3vw, var(--space-6)); }

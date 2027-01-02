@@ -9,6 +9,10 @@ use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
 use hyper::{Method, Request, Response};
 use serde_json::{json, Value};
+use setjoin_authz::principals::{
+    agent_audit::{AgentAuditAction, AUDIT_READ_PERMS},
+    AdminPrincipal,
+};
 use setjoin_contracts::ids::ActorId;
 
 const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
@@ -211,18 +215,32 @@ impl JmapCommands {
         } else {
             actor.signed_permissions().to_vec()
         };
+        let principal = if actor.signed_admin()
+            && permissions
+                .iter()
+                .any(|p| AUDIT_READ_PERMS.contains(&p.as_str()))
+        {
+            tx.mint_admin_from_authorized(&authorized, &client_ip)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let admin = audit_navigation(permissions, principal.as_ref());
         let mut capabilities = json!({
             (CORE):{
                 "maxSizeUpload":services.max_upload,"maxConcurrentUpload":4,
                 "maxSizeRequest":super::JMAP_BODY_CAP,"maxConcurrentRequests":4,
                 "maxCallsInRequest":super::MAX_CALLS_IN_REQUEST,
                 "maxSizeMethodArguments":super::MAX_SIZE_METHOD_ARGUMENTS,
-                "maxObjectsInGet":256,"maxObjectsInSet":128,"collationAlgorithms":["i;unicode-casemap"]
+                "maxObjectsInGet":super::get::MAX_IDS,
+                "maxObjectsInSet":crate::email_set_batch_cap_guard::MAX_OBJECTS,
+                "collationAlgorithms":["i;unicode-casemap"]
             },
             (MAIL):{},(CALENDARS):{},(CONTACTS):{},
             (TASKS):tasks,(SUBMISSION):submission,
             (REMINDERS):{},(BLOB):{"maxSizeBlobSet":services.max_upload,"supportedTypeNames":["application/octet-stream"]},
-            (VENDOR):{"snoozeUntilOnEmailSet":true,"sendAtOnEmailSubmissionSet":true,"emailSubmissionGetAndQuery":true,"effectiveAccess":true,"newsletterBundles":true,"admin":{"consoles":consoles(&permissions),"permissions":permissions}},
+            (VENDOR):{"snoozeUntilOnEmailSet":true,"sendAtOnEmailSubmissionSet":true,"emailSubmissionGetAndQuery":true,"effectiveAccess":true,"newsletterBundles":true,"admin":admin},
         });
         capabilities[VENDOR]["appsStrictEntitlements"] = json!(true);
         let account_caps = json!({(MAIL):{},(CALENDARS):{},(CONTACTS):{},(TASKS):tasks,(SUBMISSION):submission,(BLOB):{},(VENDOR):{}});
@@ -373,6 +391,33 @@ fn consoles(perms: &[String]) -> Option<Vec<&'static str>> {
     (!out.is_empty()).then_some(out)
 }
 
+fn audit_navigation(mut permissions: Vec<String>, principal: Option<&AdminPrincipal>) -> Value {
+    permissions.retain(|key| {
+        !AUDIT_READ_PERMS.contains(&key.as_str())
+            || principal.is_some_and(|admin| admin.require_permission(key).is_ok())
+    });
+    let mut ids = consoles(&permissions).unwrap_or_default();
+    let mut admin = json!({"permissions": permissions});
+    if let Some(principal) = principal {
+        if principal.has_ou_agent_audit_assignment()
+            && principal
+                .require_agent_audit(AgentAuditAction::Query)
+                .is_ok()
+        {
+            let export = principal.require_agent_audit(AgentAuditAction::Export);
+            let access_only = !ids.contains(&"access");
+            if access_only {
+                ids.push("access");
+            }
+            admin["agentAudit"] = json!({
+                "query": true, "export": export.is_ok(), "accessOnly": access_only
+            });
+        }
+    }
+    admin["consoles"] = json!((!ids.is_empty()).then_some(ids));
+    admin
+}
+
 pub(super) fn uuid() -> Option<String> {
     let mut b = super::random_bytes().ok()?;
     b[6] = (b[6] & 15) | 64;
@@ -450,6 +495,18 @@ async fn guest_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_live_principal_never_advertises_audit_authority() {
+        assert_eq!(
+            audit_navigation(vec!["audit.read".into(), "audit.export".into()], None),
+            json!({"consoles": null, "permissions": []})
+        );
+        assert_eq!(
+            audit_navigation(vec!["audit.read".into(), "roles.manage".into()], None),
+            json!({"consoles":["access"],"permissions":["roles.manage"]})
+        );
+    }
 
     #[test]
     fn matches_all_jmap_http_peripheral_paths() {

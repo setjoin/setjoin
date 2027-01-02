@@ -150,6 +150,9 @@ async fn run_case(
         "submission-set" if malformed.is_some() => {
             Some("jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)")
         }
+        "submission-set-database-fault" => {
+            Some("jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)")
+        }
         "identity-set-database-fault" => Some("jmap_identity_set_destroy(bigint,bigint[])"),
         "mailbox-set-database-fault" => Some("jmap_mailbox_set_create(bigint,jsonb)"),
         "mailbox-get-database-fault" => Some("jmap_mailbox_get(bigint,bigint[],text[])"),
@@ -259,6 +262,10 @@ fn scope(fx: &Fx, spec: &Spec) -> Scope {
         "outbound_queue_hot",
     ]);
     scope.include("users", "id=ANY($2)");
+    if spec.seed == Seed::Identities {
+        scope.mailbox(&["mailbox_address_claims"]);
+        scope.include("recipient_smime_certs", "owner_user_id=ANY($2)");
+    }
     for table in [
         "user_devices",
         "user_sender_list",
@@ -326,6 +333,8 @@ async fn execute(
         spec.case,
         "submission-set"
             | "submission-set-repeat"
+            | "submission-set-database-fault"
+            | "submission-identity-mixed"
             | "submission-attachment-deferred"
             | "submission-attachment-canonical"
             | "submission-smime-canonical"
@@ -390,7 +399,9 @@ async fn execute(
     let storage = if spec.http.is_some()
         || matches!(
             spec.case,
-            "submission-attachment-canonical" | "submission-smime-canonical"
+            "submission-attachment-canonical"
+                | "submission-smime-canonical"
+                | "submission-identity-mixed"
         ) {
         Some(storage::Storage::start().await)
     } else {
@@ -399,6 +410,10 @@ async fn execute(
     if let Some(store) = &storage {
         store.put(cases::OWN_BLOB, b"JMAP2 attachment body\n");
         store.put(cases::FOREIGN_BLOB, b"JMAP2 foreign attachment\n");
+        if spec.case == "submission-attachment-canonical" {
+            // Only the attachment is missing. The draft must be readable first.
+            store.put(storage::DRAFT_KEY, storage::DRAFT);
+        }
         if matches!(spec.seed, Seed::RawDownloadLarge | Seed::ZipLarge) {
             store.put(cases::LARGE_BLOB, &cases::large_bytes());
         }
@@ -456,11 +471,14 @@ async fn execute(
 
     let result = AssertUnwindSafe(async {
         let scope = scope(fx, spec);
-        let channels = scope
+        let mut channels = scope
             .mailboxes
             .iter()
             .map(|id| format!("tag:{id}"))
             .collect::<Vec<_>>();
+        if spec.seed == Seed::Identities {
+            channels.extend(scope.mailboxes.iter().map(|id| format!("identity:{id}")));
+        }
         let a = &fx.a;
         let generation = if spec.seed == Seed::Transfer {
             let raw: String = owner
@@ -528,6 +546,16 @@ async fn execute(
                     store.clear_log();
                 }
                 let session = wire::session(owner, a.user, a.mailbox).await?;
+                let receipts = "SELECT count(*) FROM rust_operation_receipts
+                    WHERE family='jmap' AND command='submission.set'";
+                let before_receipts = match spec.case {
+                    "submission-identity-mixed"
+                    | "submission-set-db-nul"
+                    | "submission-set-database-fault" => {
+                        Some(owner.query_one(receipts, &[]).await?.try_get::<_, i64>(0)?)
+                    }
+                    _ => None,
+                };
                 let watch = scope.watch(db, owner, &channels).await?;
                 sender.ready().await?;
                 let response = sender.send_request(request()?).await?;
@@ -622,6 +650,15 @@ async fn execute(
                 };
 
                 let mut effects = watch.finish(&scope, owner).await?;
+                if let Some(before) = before_receipts {
+                    let committed = spec.case == "submission-identity-mixed"
+                        && !matches!(unknown, Some((CommitCut::BeforeCommit, _)));
+                    let after: i64 = owner.query_one(receipts, &[]).await?.try_get(0)?;
+                    assert_eq!(after - before, i64::from(committed), "{}", spec.case);
+                    if unknown.is_none() {
+                        assert!(!headers.contains_key("x-operation-id"));
+                    }
+                }
                 if malformed {
                     let body: Value = serde_json::from_slice(&bytes)?;
                     assert_eq!(body["methodResponses"][0][0], "error");

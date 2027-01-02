@@ -70,7 +70,8 @@ fn split_host_port(h: &str) -> Option<&str> {
     if let Some(rest) = h.strip_prefix('[') {
         let end = rest.find(']')?;
         let port = rest[end + 1..].strip_prefix(':')?;
-        return (!port.contains(':')).then_some(&rest[..end]);
+        let host = &rest[..end];
+        return (!host.contains('[') && !port.contains([':', '[', ']'])).then_some(host);
     }
     let i = h.rfind(':')?;
     let host = &h[..i];
@@ -86,9 +87,8 @@ pub async fn local_domain_exists(factory: &TxFactory, domain: &str) -> bool {
         .is_ok_and(|rows| !rows.is_empty())
 }
 
-/// The autoconfig-v1.1 document. Go renders it with `html/template`, whose
-/// escaper turns the leading `<?xml` declaration into `&lt;?xml` (recorded). `imap_tls` selects 993/SSL; submission is
-/// always 587/STARTTLS (no implicit-TLS submission listener is configured).
+/// The autoconfig-v1.1 document. Escape only the domain values.
+/// IMAP uses 993/SSL or 143/STARTTLS. Submission always uses 587/STARTTLS.
 pub fn autoconfig_xml(domain: &str, imap_tls: bool) -> String {
     let d = html_escape(domain);
     let (imap_port, imap_socket) = if imap_tls {
@@ -97,6 +97,25 @@ pub fn autoconfig_xml(domain: &str, imap_tls: bool) -> String {
         ("143", "STARTTLS")
     };
     format!(
-        "&lt;?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<clientConfig version=\"1.1\">\n  <emailProvider id=\"{d}\">\n    <domain>{d}</domain>\n    <displayName>{d}</displayName>\n    <incomingServer type=\"imap\">\n      <hostname>{d}</hostname>\n      <port>{imap_port}</port>\n      <socketType>{imap_socket}</socketType>\n      <username>%EMAILADDRESS%</username>\n      <authentication>password-cleartext</authentication>\n    </incomingServer>\n    <outgoingServer type=\"smtp\">\n      <hostname>{d}</hostname>\n      <port>587</port>\n      <socketType>STARTTLS</socketType>\n      <username>%EMAILADDRESS%</username>\n      <authentication>password-cleartext</authentication>\n    </outgoingServer>\n  </emailProvider>\n</clientConfig>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<clientConfig version=\"1.1\">\n  <emailProvider id=\"{d}\">\n    <domain>{d}</domain>\n    <displayName>{d}</displayName>\n    <incomingServer type=\"imap\">\n      <hostname>{d}</hostname>\n      <port>{imap_port}</port>\n      <socketType>{imap_socket}</socketType>\n      <username>%EMAILADDRESS%</username>\n      <authentication>password-cleartext</authentication>\n    </incomingServer>\n    <outgoingServer type=\"smtp\">\n      <hostname>{d}</hostname>\n      <port>587</port>\n      <socketType>STARTTLS</socketType>\n      <username>%EMAILADDRESS%</username>\n      <authentication>password-cleartext</authentication>\n    </outgoingServer>\n  </emailProvider>\n</clientConfig>\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::autoconfig_xml;
+
+    #[test]
+    fn autoconfig_declares_xml_and_escapes_domain_values() {
+        let declaration = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+        for imap_tls in [false, true] {
+            let xml = autoconfig_xml("a+b&\"<c>.test", imap_tls);
+            let mut lines = xml.lines();
+            assert_eq!(lines.next(), Some(declaration));
+            assert_eq!(lines.next(), Some(r#"<clientConfig version="1.1">"#));
+            let escaped = "a&#43;b&amp;&#34;&lt;c&gt;.test";
+            assert!(xml.contains(&format!(r#"<emailProvider id="{escaped}">"#)));
+            assert!(xml.contains(&format!("<domain>{escaped}</domain>")));
+        }
+    }
 }

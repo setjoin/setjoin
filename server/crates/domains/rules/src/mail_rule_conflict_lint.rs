@@ -363,6 +363,18 @@ struct Route<'a> {
     stops: Vec<&'a Rule<'a>>,
 }
 
+impl Route<'_> {
+    fn reachable_from(&self, targets: &[(&str, bool)], filter: Filter<'_>) -> bool {
+        let recipient = self.rule.recipient();
+        targets.iter().any(|&(to, local)| {
+            let target = AddressMatch::Address(to);
+            (local || recipient != AddressMatch::Any)
+                && recipient.covers(target)
+                && !self.stops.iter().any(|s| s.covers(target, filter))
+        })
+    }
+}
+
 // Build one edge per possible next rule, even for repeated destinations.
 // A global transport redirect re-enters its own tier for local targets.
 // Explicit recipient scopes can also describe known routes outside the domain list.
@@ -381,44 +393,44 @@ fn redirect_loops(
             .iter()
             .filter_map(|next| {
                 let common = rule.filter.intersection(next.rule.filter)?;
-                let recipient = next.rule.recipient();
-                targets
-                    .iter()
-                    .any(|&(to, local)| {
-                        let target = AddressMatch::Address(to);
-                        (local || recipient != AddressMatch::Any)
-                            && recipient.covers(target)
-                            && !next.stops.iter().any(|s| s.covers(target, common))
-                    })
-                    .then_some(next.rule)
+                next.reachable_from(&targets, common).then_some(next)
             })
             .collect();
-        edges.insert(rule.id, next);
+        edges.insert(rule.id, (rule.filter, targets, next));
     }
 
     // Find a return path for each origin. A tail leading into a cycle is not
     // a member. The envelope recipient changes at each hop, the filter does not.
     // Cap both traversal work and retained states for highly branching graphs.
     let mut budget = MAX_EDGE_VISITS;
-    for (&origin, next) in &edges {
+    let has_stops = routes.iter().any(|route| !route.stops.is_empty());
+    for (&origin, (initial, ..)) in &edges {
         let mut seen = BTreeSet::new();
-        let mut stack = vec![(next, Filter::default())];
-        'search: while let Some((neighbors, filter)) = stack.pop() {
-            for rule in neighbors {
+        let mut stack = vec![(origin, *initial)];
+        'search: while let Some((current, filter)) = stack.pop() {
+            let (_, targets, neighbors) = edges.get(&current).ok_or(Error::InvalidRule)?;
+            for route in neighbors {
                 budget = budget.checked_sub(1).ok_or(Error::Limit)?;
+                let rule = route.rule;
                 let Some(common) = filter.intersection(rule.filter) else {
                     continue;
                 };
-                if rule.id == origin {
+                if !route.stops.is_empty() && !route.reachable_from(targets, common) {
+                    continue;
+                }
+                // A narrower sender or subject can activate a stop on an earlier hop.
+                // Recheck from the origin under that filter before claiming a cycle.
+                let restart = has_stops && !rule.filter.covers(filter);
+                if !restart && rule.id == origin {
                     findings.push(Finding::RedirectLoop { rule_id: origin });
                     break 'search;
                 }
-                if seen.insert((rule.id, common)) {
+                let next = if restart { origin } else { rule.id };
+                if seen.insert((next, common)) {
                     if seen.len() > MAX_SEARCH_STATES {
                         return Err(Error::Limit);
                     }
-                    let successors = edges.get(&rule.id).ok_or(Error::InvalidRule)?;
-                    stack.push((successors, common));
+                    stack.push((next, common));
                 }
             }
         }
@@ -660,6 +672,30 @@ mod tests {
             .map(|rule_id| RedirectLoop { rule_id })
             .collect();
         assert_eq!(lint(&rules, LOCAL), Ok(expected));
+    }
+
+    #[test]
+    fn a_later_filter_can_activate_an_earlier_stop_on_a_redirect_cycle() {
+        let mut a = rule(1, 0, &[Redirect(B)]);
+        a.filter.subject = Some("news");
+        let mut b = rule(2, 0, &[Redirect(C)]);
+        b.scope = Inbox(B);
+        let mut stop = rule(4, 0, &[]);
+        stop.scope = Inbox(C);
+        stop.filter.subject = Some("news");
+        stop.stop_processing = true;
+        let mut c = rule(3, 1, &[Redirect(A)]);
+        c.scope = Inbox(C);
+        assert_eq!(lint(&[a, b, c, stop], LOCAL), Ok(vec![]));
+        stop.filter.subject = Some("other");
+        assert_eq!(
+            lint(&[a, b, c, stop], LOCAL),
+            Ok(vec![
+                RedirectLoop { rule_id: 1 },
+                RedirectLoop { rule_id: 2 },
+                RedirectLoop { rule_id: 3 },
+            ])
+        );
     }
 
     #[test]

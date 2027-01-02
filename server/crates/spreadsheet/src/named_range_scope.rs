@@ -228,6 +228,10 @@ impl DefinedNameRegistry {
     /// Rename the sheet and its qualifiers atomically, preserving string literals.
     pub fn rename_sheet(&mut self, index: usize, name: &str) -> Result<()> {
         check_sheet(name)?;
+        // Quoting an unchanged qualifier can push a valid formula past its limit.
+        if self.sheet(index)? == name {
+            return Ok(());
+        }
         self.edit_sheet(index, Some(name))
     }
 
@@ -767,6 +771,29 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_sheet_name_preserves_authored_qualifiers_after_move() -> Result<()> {
+        let mut book = Workbook::with_sheet_name("Rates")?;
+        book.add_sheet("Summary")?;
+        book.set_defined_name("Rate", "RATES!$A$2")?;
+        book.set_scoped_defined_name("Rate", "rates!$B$2", Some(0))?;
+        book.move_sheet(0, 1)?;
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        let mut names = DefinedNameRegistry::from_workbook(&reopened)?;
+
+        assert!(names.rename_sheet(2, "Rates").is_err());
+        names.rename_sheet(1, "Rates")?;
+        assert_eq!(names.resolve("Rate", 0)?.unwrap().formula, "RATES!$A$2");
+        assert_eq!(names.resolve("Rate", 1)?.unwrap().formula, "rates!$B$2");
+
+        // A case-only change is a real rename, including in the local binding.
+        names.rename_sheet(1, "rates")?;
+        assert_eq!(names.sheet_names(), ["Summary", "rates"]);
+        assert_eq!(names.resolve("Rate", 0)?.unwrap().formula, "'rates'!$A$2");
+        assert_eq!(names.resolve("Rate", 1)?.unwrap().formula, "'rates'!$B$2");
+        Ok(())
+    }
+
+    #[test]
     fn failed_rename_rolls_back_every_entry() -> Result<()> {
         let formula = format!("S!A1&\"{}\"", "x".repeat(MAX_FORMULA_CHARS - 7));
         let mut names = DefinedNameRegistry::new(
@@ -782,6 +809,9 @@ mod tests {
         ));
         assert_eq!(names.sheet_names(), ["S"]);
         assert_eq!(names.resolve("Alpha", 0)?.unwrap().formula, "S!B2");
+        assert_eq!(names.resolve("Zulu", 0)?.unwrap().formula, formula);
+        // Retrying the current name must still fit the exact formula limit.
+        names.rename_sheet(0, "S")?;
         assert_eq!(names.resolve("Zulu", 0)?.unwrap().formula, formula);
         Ok(())
     }

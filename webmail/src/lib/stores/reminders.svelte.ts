@@ -1,13 +1,16 @@
 import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { reminderGet, reminderDismiss, reminderSnooze, type Reminder } from '$lib/jmap/client';
+import { SvelteDate } from 'svelte/reactivity';
 
 export type SnoozePreset = '5m' | '1h' | 'tomorrow';
 
 // Resolve a snooze preset to an absolute ISO instant (the reducer wants a future time).
 export function presetToISO(preset: SnoozePreset): string {
-	const d = new Date();
-	if (preset === '5m') d.setMinutes(d.getMinutes() + 5);
-	else if (preset === '1h') d.setHours(d.getHours() + 1);
+	const d = new SvelteDate(Date.now());
+	// Durations use elapsed time even when the local clock repeats an hour.
+	// Tomorrow stays at 09:00 on the next local calendar day.
+	if (preset === '5m') d.setTime(d.getTime() + 5 * 60_000);
+	else if (preset === '1h') d.setTime(d.getTime() + 60 * 60_000);
 	else {
 		d.setDate(d.getDate() + 1);
 		d.setHours(9, 0, 0, 0);
@@ -27,6 +30,8 @@ export class RemindersStore {
 	#login = mailLoginSignal();
 	#closed = false;
 	#revision = 0;
+	#pendingWrites = 0;
+	#refreshPending = false;
 
 	constructor() {
 		this.#login.addEventListener('abort', this.dispose, { once: true });
@@ -34,6 +39,8 @@ export class RemindersStore {
 
 	resetForRevoke() {
 		this.#revision++;
+		this.#pendingWrites = 0;
+		this.#refreshPending = false;
 		this.list = [];
 		this.loading = false;
 	}
@@ -45,46 +52,61 @@ export class RemindersStore {
 	};
 
 	async load(): Promise<void> {
-		if (this.#closed || this.loading) return;
+		if (this.#closed) return;
+		if (this.loading || this.#pendingWrites) {
+			this.#refreshPending = true;
+			return;
+		}
 		const revision = this.#revision;
 		this.loading = true;
 		try {
 			const list = await reminderGet(this.#login);
-			if (revision === this.#revision) this.list = list;
+			if (revision === this.#revision && !this.#refreshPending) this.list = list;
 		} catch {
 			// A transient error can only preserve rows of this still-open login.
 		} finally {
 			if (revision === this.#revision) this.loading = false;
 		}
-	}
-
-	async dismiss(id: string): Promise<void> {
-		if (this.#closed) return;
-		this.list = this.list.filter((r) => r.id !== id); // optimistic
-		try {
-			await reminderDismiss(id);
-		} catch {
+		if (revision === this.#revision && this.#refreshPending) {
+			this.#refreshPending = false;
 			await this.load();
 		}
 	}
 
-	async dismissAll(): Promise<void> {
+	async #remove(id: string | null, write: () => Promise<unknown>): Promise<void> {
 		if (this.#closed) return;
-		this.list = [];
+		// A read that overlaps the write may still include the dismissed firing.
+		// Retire it and coalesce any wakeups until the last write settles.
+		if (this.loading) {
+			this.#revision++;
+			this.loading = false;
+			this.#refreshPending = true;
+		}
+		const revision = this.#revision;
+		this.#pendingWrites++;
+		this.list = id === null ? [] : this.list.filter((r) => r.id !== id);
 		try {
-			await reminderDismiss();
+			await write();
 		} catch {
+			if (revision === this.#revision) this.#refreshPending = true;
+		}
+		if (revision !== this.#revision) return;
+		this.#pendingWrites--;
+		if (!this.#pendingWrites && this.#refreshPending) {
+			this.#refreshPending = false;
 			await this.load();
 		}
 	}
 
-	async snooze(id: string, preset: SnoozePreset): Promise<void> {
-		if (this.#closed) return;
-		this.list = this.list.filter((r) => r.id !== id); // optimistic
-		try {
-			await reminderSnooze(id, presetToISO(preset));
-		} catch {
-			await this.load();
-		}
+	dismiss(id: string): Promise<void> {
+		return this.#remove(id, () => reminderDismiss(id));
+	}
+
+	dismissAll(): Promise<void> {
+		return this.#remove(null, () => reminderDismiss());
+	}
+
+	snooze(id: string, preset: SnoozePreset): Promise<void> {
+		return this.#remove(id, () => reminderSnooze(id, presetToISO(preset)));
 	}
 }

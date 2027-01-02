@@ -13,8 +13,100 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import tomllib
+
 CI = Path(__file__).resolve().parent
 ROOT = CI.parents[1]
+
+# Keep the expected identities independent of the profile. Each row pairs
+# database cases with an in-memory control from the same Rust module.
+WRAPPER_CASES = (
+    (
+        "setjoin-conformance",
+        "harness::tests",
+        (
+            "notify_listener_observes_only_new_commits",
+            "notify_listener_rejects_denied_observer",
+            "notify_listener_accepts_unfiltered_fixture_when_worker_absent",
+        ),
+        "exclusive_lock_key_is_deterministic_ascii_setjoint",
+    ),
+    (
+        "setjoin-identity",
+        "self_service::tests",
+        ("typed_result_rows_reject_partial_results",),
+        "smime_cert_key_pair_matching_accepts_pair_and_rejects_mismatch",
+    ),
+    (
+        "setjoin-admin-adapters",
+        "sidecar_admin::tests",
+        ("http_catalog_and_changes_require_live_domain_authority",),
+        "revision_cannot_wrap",
+    ),
+    (
+        "setjoin-http-adapters",
+        "pdfset_sidecar::tests",
+        ("staging_requires_a_bound_full_rewrite",),
+        "closed_command_schema_and_tile_limits",
+    ),
+    (
+        "setjoin-ldap",
+        "ldap_abp_gal_filter_guard::tests",
+        ("authenticated_search_checks_assignment_before_filter_and_projects_matches",),
+        "invalid_ids_or_colliding_lists_cannot_be_pinned",
+    ),
+    (
+        "setjoin-calendar",
+        "sql::tests",
+        (
+            "carddav_locks_only_the_owned_book_and_resource",
+            "carddav_search_binds_the_actor_even_for_home_queries",
+            "dav_locks_and_verifies_only_the_owned_master",
+            "dav_range_matches_effective_occurrences",
+        ),
+        "dav_events_is_admitted_by_the_user_read_pipeline",
+    ),
+    (
+        "setjoin-smtp",
+        "delivery::tests",
+        ("routing_rechecks_each_address_and_expands_the_whole_envelope",),
+        "vacation_uses_all_unfolded_top_level_fields_only",
+    ),
+    (
+        "setjoin-smtp",
+        "submission::tests",
+        ("full_access_never_supplies_smtp_send_as",),
+        "only_one_replay_after_confirmed_rollback_and_never_for_a_head_conflict",
+    ),
+    (
+        "setjoin-smtp",
+        "submission::submission_wire_tests",
+        ("submission_message_id_binds_wire_blob_queue_and_all_mailbox_copies",),
+        "duplicate_message_ids_and_orphan_folds_are_not_repaired",
+    ),
+    (
+        "setjoin-smtp",
+        "tests",
+        ("mixed_case_rcpt_matches_delivery_without_rewriting_or_relay",),
+        "production_flags_enable_rules_and_vacation_without_any_client",
+    ),
+    (
+        "setjoin-worker-adapters",
+        "drive_workers::tests",
+        ("queued_zero_ref_chunk_survives_live_upload_proofs",),
+        "preview_cmd_and_pdf_lookup_cover_success_and_failures",
+    ),
+    (
+        "setjoind",
+        "exchange_backend::tests",
+        (
+            "streaming_live_check_fences_expired_and_replaced_connections_before_delivery",
+            "streaming_live_check_preserves_detached_missed_frames_and_replay",
+            "streaming_request_opens_and_rechecks_both_inbox_leases",
+        ),
+        "subscription_acknowledgements_are_operation_specific",
+    ),
+)
 
 
 class NativeLane(unittest.TestCase):
@@ -133,43 +225,39 @@ class NativeLane(unittest.TestCase):
         )
         # nextest resolves each exact binary ID in the real wrapper configuration.
         config = (server / ".config/nextest.toml").read_text()
+        filters = {
+            script["run-wrapper"]: "".join(script["filter"].split())
+            for script in tomllib.loads(config)["profile"]["lane"]["scripts"]
+        }
+        self.assertEqual(filters["lane-cov"], f"not({filters['lane-db']})")
         packages = set(re.findall(r"binary_id\(=([\w-]+)\)", config))
-        for package in packages | {"setjoin-conformance", "setjoin-identity"}:
+        for package in packages | {row[0] for row in WRAPPER_CASES}:
             extra = server / "crates" / package
             (extra / "src").mkdir(parents=True)
             (extra / "src/lib.rs").touch()
             (extra / "Cargo.toml").write_text(
                 f'[package]\nname="{package}"\nversion="0.0.0"\nedition="2021"\n'
             )
-        # Exercise the exact libtest identities through both archive wrappers.
-        # A neighboring pure case must still run without a database.
-        listeners = (
-            "notify_listener_observes_only_new_commits",
-            "notify_listener_rejects_denied_observer",
-            "notify_listener_accepts_unfiltered_fixture_when_worker_absent",
-        )
-        pure = "exclusive_lock_key_is_deterministic_ascii_setjoint"
-        (server / "crates/setjoin-conformance/src/lib.rs").write_text(
-            "mod harness { mod tests {\n"
-            + "".join(
-                f"#[test] fn {name}() {{"
-                'assert_ne!(std::env::var("LANE_TEST_DB").unwrap(), '
-                'std::env::var("LANE_BASE_DB").unwrap()); }\n'
-                for name in listeners
+        for package, module, db_cases, pure in WRAPPER_CASES:
+            # Sibling modules can share a parent, as in SMTP submission.
+            source = server / "crates" / package / "src/lib.rs"
+            for part in module.split("::"):
+                child = source.parent / part / "mod.rs"
+                if not child.parent.exists():
+                    child.parent.mkdir()
+                    with source.open("a") as parent:
+                        parent.write(f"mod {part};\n")
+                source = child
+            source.write_text(
+                "".join(
+                    f"#[test] fn {name}() {{"
+                    'assert_ne!(std::env::var("LANE_TEST_DB").unwrap(), '
+                    'std::env::var("LANE_BASE_DB").unwrap()); }\n'
+                    for name in db_cases
+                )
+                + f"#[test] fn {pure}() {{"
+                + 'assert!(std::env::var_os("LANE_TEST_DB").is_none()); }\n'
             )
-            + f"#[test] fn {pure}() {{"
-            + 'assert!(std::env::var_os("LANE_TEST_DB").is_none()); }\n} }\n'
-        )
-        identity_db = "typed_result_rows_reject_partial_results"
-        identity_pure = "smime_cert_key_pair_matching_accepts_pair_and_rejects_mismatch"
-        (server / "crates/setjoin-identity/src/lib.rs").write_text(
-            "mod self_service { mod tests {\n"
-            f"#[test] fn {identity_db}() {{"
-            'assert_ne!(std::env::var("LANE_TEST_DB").unwrap(), '
-            'std::env::var("LANE_BASE_DB").unwrap()); }\n'
-            f"#[test] fn {identity_pure}() {{"
-            'assert!(std::env::var_os("LANE_TEST_DB").is_none()); }\n} }\n'
-        )
         (server / "Cargo.toml").write_text(
             '[workspace]\nresolver="2"\nmembers=["crates/*"]\n'
         )
@@ -334,13 +422,12 @@ class NativeLane(unittest.TestCase):
             [
                 ("lane-smoke", "positive"),
                 ("lane-smoke", "negative"),
-                ("setjoin-identity", f"self_service::tests::{identity_db}"),
-                ("setjoin-identity", f"self_service::tests::{identity_pure}"),
                 ("lane-smoke::wire", "positive"),
                 ("lane-smoke::wire", "nested::negative"),
                 *[
-                    ("setjoin-conformance", f"harness::tests::{name}")
-                    for name in (*listeners, pure)
+                    (package, f"{module}::{name}")
+                    for package, module, db_cases, pure in WRAPPER_CASES
+                    for name in (*db_cases, pure)
                 ],
             ],
         )

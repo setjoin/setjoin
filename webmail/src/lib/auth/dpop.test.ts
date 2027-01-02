@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SvelteMap } from 'svelte/reactivity';
 import { get } from 'svelte/store';
 
 // The auth-generation wiring tests import the REAL auth store (paired with a
@@ -60,6 +61,14 @@ describe('dpop', () => {
 		expect(payload.ath).toBeUndefined(); // default payload matches the golden-vectored shape
 	});
 
+	it.each(['?page=2', '#section', '?page=2#section'])('omits %s from the RFC 9449 htu', async (suffix) => {
+		const { sign } = await generateDpopKey();
+		const target = 'https://example.test/objects/a%3Fb%23c';
+		const proof = await sign('GET', target + suffix);
+		const payload = JSON.parse(atob(proof.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+		expect(payload.htu).toBe(target);
+	});
+
 	it('carries the RFC 9449 ath binding (base64url SHA-256) when a token is supplied', async () => {
 		const { sign } = await generateDpopKey();
 		const proof = await sign('POST', 'https://x/jmap', 'token-material');
@@ -111,7 +120,7 @@ describe('dpop IndexedDB persistence (fake IDB)', () => {
 	// module instance (page reload) reads what an earlier instance put.
 	function makeIDB(
 		rows: Map<string, unknown>,
-		opts: { failOpen?: boolean; failGet?: boolean; failPut?: boolean; failDelete?: boolean } = {}
+		opts: { failOpen?: boolean; failGet?: boolean; failPut?: boolean; failDelete?: boolean; abortWrite?: boolean } = {}
 	) {
 		const open = (_name: string, _version: number): FakeReq => {
 			const req: FakeReq = { onsuccess: null, onerror: null, onupgradeneeded: null };
@@ -127,10 +136,12 @@ describe('dpop IndexedDB persistence (fake IDB)', () => {
 				}
 				req.result = {
 					transaction(_store: string, _mode: string) {
+						let writing = false;
 						const tx = {
 							error: undefined as unknown,
 							oncomplete: null as (() => void) | null,
 							onerror: null as (() => void) | null,
+							onabort: null as (() => void) | null,
 							objectStore: () => ({
 								get: (key: string) => {
 									const getReq: FakeReq = {
@@ -143,31 +154,38 @@ describe('dpop IndexedDB persistence (fake IDB)', () => {
 										if (opts.failGet) {
 											getReq.error = new Error('get failed');
 											getReq.onerror?.();
+											tx.onerror?.();
 										} else {
 											getReq.onsuccess?.();
+											if (!writing) tx.oncomplete?.();
 										}
 									});
 									return getReq;
 								},
 								put: (value: unknown, key: string) => {
-									rows.set(key, value);
+									writing = true;
 									queueMicrotask(() => {
-										if (opts.failPut) {
+										if (opts.abortWrite) {
+											tx.onabort?.();
+										} else if (opts.failPut) {
 											tx.error = new Error('put failed');
 											tx.onerror?.();
 										} else {
+											rows.set(key, value);
 											tx.oncomplete?.();
 										}
 									});
 									return {};
 								},
 								delete: (key: string) => {
-									rows.delete(key);
 									queueMicrotask(() => {
-										if (opts.failDelete) {
+										if (opts.abortWrite) {
+											tx.onabort?.();
+										} else if (opts.failDelete) {
 											tx.error = new Error('delete failed');
 											tx.onerror?.();
 										} else {
+											rows.delete(key);
 											tx.oncomplete?.();
 										}
 									});
@@ -192,15 +210,65 @@ describe('dpop IndexedDB persistence (fake IDB)', () => {
 
 	it('peekDpopKeySync is undefined before the first resolution and mirrors the settled key after', async () => {
 		vi.resetModules();
-		const dpop = await freshDpop(new Map());
+		const dpop = await freshDpop(new SvelteMap<string, unknown>());
 		expect(dpop.peekDpopKeySync()).toBeUndefined();
 		const key = await dpop.getOrCreateDpopKey();
 		expect(dpop.peekDpopKeySync()?.jwk.x).toBe(key.jwk.x);
 	});
 
+	it('shares one key across simultaneous first calls', async () => {
+		vi.resetModules();
+		const dpop = await freshDpop(new SvelteMap<string, unknown>());
+		const [first, second] = await Promise.all([dpop.getOrCreateDpopKey(), dpop.getOrCreateDpopKey()]);
+		expect(second).toBe(first);
+		expect(dpop.peekDpopKeySync()).toBe(first);
+	});
+
+	it('uses the key another tab committed after a cached miss', async () => {
+		const rows = new SvelteMap<string, unknown>();
+		vi.resetModules();
+		const first = await freshDpop(rows);
+		expect(await first.peekDpopKey()).toBeNull();
+		vi.resetModules();
+		const second = await freshDpop(rows);
+		const winner = await second.getOrCreateDpopKey();
+		expect((await first.getOrCreateDpopKey()).jwk).toEqual(winner.jwk);
+		vi.resetModules();
+		const reload = await freshDpop(rows);
+		expect((await reload.peekDpopKey())?.jwk).toEqual(winner.jwk);
+	});
+
+	it('retires a pending lookup and create when the key is reset', async () => {
+		const rows = new SvelteMap<string, unknown>();
+		vi.resetModules();
+		const first = await freshDpop(rows);
+		await first.getOrCreateDpopKey();
+		vi.resetModules();
+		const dpop = await freshDpop(rows);
+		const lookup = dpop.peekDpopKey();
+		const create = dpop.getOrCreateDpopKey();
+		const reset = dpop.resetDpopKey();
+		await expect(create).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(lookup).resolves.toBeNull();
+		await reset;
+		expect(dpop.peekDpopKeySync()).toBeNull();
+		expect(rows.has('dpop-keypair')).toBe(false);
+	});
+
+	it('settles key creation and teardown on a transaction abort without a request error', async () => {
+		vi.resetModules();
+		const rows = new SvelteMap<string, unknown>();
+		const dpop = await freshDpop(rows, { abortWrite: true });
+		const key = await dpop.getOrCreateDpopKey();
+		expect(dpop.peekDpopKeySync()).toBe(key);
+		expect(rows.has('dpop-keypair')).toBe(false);
+		await dpop.resetDpopKey();
+		expect(dpop.peekDpopKeySync()).toBeNull();
+	});
+
 	it('a reloaded page (fresh module) reuses the persisted keypair, private key included', async () => {
 		vi.resetModules();
-		const rows = new Map<string, unknown>();
+		const rows = new SvelteMap<string, unknown>();
 		const first = await freshDpop(rows);
 		const created = await first.getOrCreateDpopKey();
 
@@ -220,26 +288,26 @@ describe('dpop IndexedDB persistence (fake IDB)', () => {
 
 	it('an upgrade-triggering first open still resolves the store (onupgradeneeded path)', async () => {
 		vi.resetModules();
-		const dpop = await freshDpop(new Map());
+		const dpop = await freshDpop(new SvelteMap<string, unknown>());
 		const key = await dpop.getOrCreateDpopKey();
 		expect(key.jwk.kty).toBe('EC');
 	});
 
 	it('an open failure degrades to null (resolveKey catch), never a thrown keygen', async () => {
 		vi.resetModules();
-		const dpop = await freshDpop(new Map(), { failOpen: true });
+		const dpop = await freshDpop(new SvelteMap<string, unknown>(), { failOpen: true });
 		await expect(dpop.peekDpopKey()).resolves.toBeNull();
 	});
 
 	it('a read failure inside the store also degrades to null', async () => {
 		vi.resetModules();
-		const dpop = await freshDpop(new Map(), { failGet: true });
+		const dpop = await freshDpop(new SvelteMap<string, unknown>(), { failGet: true });
 		await expect(dpop.peekDpopKey()).resolves.toBeNull();
 	});
 
 	it('a storage write failure keeps the in-memory key for the session (documented degrade)', async () => {
 		vi.resetModules();
-		const dpop = await freshDpop(new Map(), { failPut: true });
+		const dpop = await freshDpop(new SvelteMap<string, unknown>(), { failPut: true });
 		const key = await dpop.getOrCreateDpopKey();
 		expect(key.jwk.kty).toBe('EC');
 		// Still bound in memory even though the put was refused.
@@ -248,7 +316,7 @@ describe('dpop IndexedDB persistence (fake IDB)', () => {
 
 	it('resetDpopKey deletes the persisted record so a reload mints a fresh key', async () => {
 		vi.resetModules();
-		const rows = new Map<string, unknown>();
+		const rows = new SvelteMap<string, unknown>();
 		const dpop = await freshDpop(rows);
 		await dpop.getOrCreateDpopKey();
 		const persistedKey = [...rows.keys()].find((k) => k !== '__upgraded__');
@@ -261,12 +329,13 @@ describe('dpop IndexedDB persistence (fake IDB)', () => {
 
 	it('a failed delete still drops the in-memory key (best-effort rotation)', async () => {
 		vi.resetModules();
-		const rows = new Map<string, unknown>();
+		const rows = new SvelteMap<string, unknown>();
 		const dpop = await freshDpop(rows, { failDelete: true });
-		await dpop.getOrCreateDpopKey();
+		const retired = await dpop.getOrCreateDpopKey();
 
 		await dpop.resetDpopKey();
 		await expect(dpop.peekDpopKey()).resolves.toBeNull();
+		expect((await dpop.getOrCreateDpopKey()).jwk.x).not.toBe(retired.jwk.x);
 	});
 });
 
@@ -349,6 +418,73 @@ describe('per-tab access-token admission recovery (r3)', () => {
 
 		await expect(dpop.recoverAccessTokenForProofs()).resolves.toBe('tok-current');
 		expect(dpop.accessTokenForProofs()).toBe('tok-current');
+	});
+
+	it.each([null, 'tok-new'])('retires a pending recovery on an explicit bind to %s', async (next) => {
+		const dpop = await freshModule();
+		dpop.rememberAccessTokenForProofs('tok-before');
+		const observer = vi.fn();
+		dpop.onRecoveredAccessTokenRotation(observer);
+		let release!: (response: Response) => void;
+		let started!: () => void;
+		const fetching = new Promise<void>((resolve) => { started = resolve; });
+		const pending = new Promise<Response>((resolve) => { release = resolve; });
+		vi.stubGlobal('fetch', vi.fn(() => {
+			started();
+			return pending;
+		}));
+
+		const stale = dpop.recoverAccessTokenForProofs();
+		await fetching;
+		dpop.rememberAccessTokenForProofs(next);
+		release(new Response(JSON.stringify({ access_token: 'tok-late' })));
+		await expect(stale).rejects.toMatchObject({ name: 'DpopRecoveryError', reason: 'aborted' });
+		expect(dpop.accessTokenForProofs()).toBe(next);
+		expect(sessionStorage.getItem('sj-dpop-access-token')).toBe(next);
+		expect(observer).not.toHaveBeenCalled();
+	});
+
+	it('keeps a replacement recovery shared when the cancelled request finishes', async () => {
+		const dpop = await freshModule();
+		const observer = vi.fn();
+		dpop.onRecoveredAccessTokenRotation(observer);
+		const first = Promise.withResolvers<Response>();
+		const replacement = Promise.withResolvers<Response>();
+		const request = vi.fn<typeof fetch>()
+			.mockReturnValueOnce(first.promise)
+			.mockReturnValueOnce(replacement.promise);
+		vi.stubGlobal('fetch', request);
+
+		const cancelled = dpop.recoverAccessTokenForProofs();
+		await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+		dpop.rememberAccessTokenForProofs('new');
+		const active = dpop.recoverAccessTokenForProofs();
+		await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+		first.resolve(Response.json({ access_token: 'stale' }));
+		await expect(cancelled).rejects.toMatchObject({ reason: 'aborted' });
+		expect(dpop.accessTokenForProofs()).toBe('new');
+		expect(observer).not.toHaveBeenCalled();
+
+		const joined = dpop.recoverAccessTokenForProofs();
+		replacement.resolve(Response.json({ access_token: 'current' }));
+		await expect(Promise.all([active, joined])).resolves.toEqual(['current', 'current']);
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(observer).toHaveBeenCalledExactlyOnceWith('new', 'current');
+		expect(dpop.accessTokenForProofs()).toBe('current');
+	});
+
+	it('times out all waiters when the key lookup stalls before fetch', async () => {
+		const dpop = await freshModule();
+		dpop.recoveryTimeout.ms = 15;
+		vi.stubGlobal('indexedDB', { open: () => ({}) });
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+		const first = dpop.recoverAccessTokenForProofs();
+		const second = dpop.recoverAccessTokenForProofs();
+		await Promise.all([first, second].map((call) =>
+			expect(call).rejects.toMatchObject({ name: 'DpopRecoveryError', reason: 'timeout' })
+		));
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it('proofs signed after recovery carry ath over the RECOVERED token', async () => {
@@ -677,6 +813,17 @@ describe('recovery body-transport error contract (r5)', () => {
 			expect(err.reason).toBe('unavailable');
 		}
 		expect(dpop.accessTokenForProofs()).toBeNull();
+	});
+
+	it('classifies a body read rejecting with SyntaxError as a transport failure', async () => {
+		const dpop = await freshModule();
+		dpop.rememberAccessTokenForProofs('held');
+		stubStallingFetch(false, { failAfterMs: 0, bodyError: new SyntaxError('read failed') });
+		await expect(dpop.recoverAccessTokenForProofs()).rejects.toMatchObject({
+			name: 'DpopRecoveryError',
+			reason: 'unavailable'
+		});
+		expect(dpop.accessTokenForProofs()).toBe('held');
 	});
 
 	it('a COMPLETED body with unusable content still resolves null (server-refusal semantics)', async () => {

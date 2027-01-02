@@ -1,12 +1,28 @@
-//! Frozen backup.Engine: one worker credential, CAS claims, manifest-last commit.
-use crate::{digest, json, store::Store};
+//! Backup engine with a direct publisher session, CAS claims and manifest-last commit.
+mod publisher;
+#[cfg(test)]
+mod signing_tests;
+
+use crate::{
+    digest, json,
+    restore::{parse_pin, BlobManifest, Index},
+    store::Store,
+};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
-use ring::signature::{Ed25519KeyPair, KeyPair};
-use setjoin_pg::{workers::DirectListener, Type, WorkerPool};
+use publisher::{DirectDsn, Publisher, Session};
+use setjoin_config_secret::artifact_signing::{
+    PublicKey, SigningAlgorithm, SigningKey, MAX_PKCS8_LEN,
+};
+use setjoin_pg::{workers::DirectListener, Type, WorkerPool, WorkerTx};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    io::Read,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
 };
+use zeroize::Zeroizing;
+
 #[derive(serde::Serialize)]
 struct ConfigEntry {
     value: String,
@@ -18,38 +34,15 @@ struct Blob {
     minio_ref: String,
     size: i64,
 }
-#[derive(serde::Serialize)]
-struct Manifest {
-    timestamp: String,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    hashes: Vec<String>,
-    count: usize,
-    total_size: i64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    primary_keys: BTreeMap<String, String>,
-}
-#[derive(serde::Serialize)]
-struct Index {
-    schema_version: i32,
-    timestamp: String,
-    config_size_bytes: usize,
-    config_sha256: String,
-    blob_manifest: Manifest,
-    blob_count: usize,
-    blob_total_size_bytes: i64,
-    signing_key_id: String,
-    signing_public_key: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    signature: String,
-}
 pub struct Engine {
     pool: WorkerPool,
-    direct: String,
+    direct: DirectDsn,
     primary: Store,
     backup: Store,
-    signer: Ed25519KeyPair,
+    signer: SigningKey,
+    index_pins: Vec<PublicKey>,
     replica: Option<Store>,
+    replica_publication: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 /// Derives the primary object-store key from `blobs.minio_ref` (stripping a
 /// leading `<bucket>/` prefix when `minio_ref` has the `<bucket>/<hash>` shape
@@ -89,6 +82,130 @@ fn resolve_incremental_bare_key(
     preferred_src == hash
 }
 
+fn check_publication(config: &BTreeMap<String, ConfigEntry>) -> Result<(), String> {
+    // Match restore's JSONB parser, but leave protected-value checks to recovery and restore.
+    for (key, entry) in config {
+        if key.is_empty() || serde_json::from_str::<serde_json::Value>(&entry.value).is_err() {
+            return Err("config.json contains an invalid key or unreadable JSONB value".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_metadata_sizes(config: usize, signed_index: usize) -> Result<(), String> {
+    if config > crate::restore::MAX_METADATA_BYTES {
+        return Err("config.json exceeds restore size limit".into());
+    }
+    if signed_index > crate::restore::MAX_METADATA_BYTES {
+        return Err("backup-manifest.json exceeds restore size limit".into());
+    }
+    Ok(())
+}
+
+fn parse_signing_seed(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut seed = Zeroizing::new([0; 32]);
+    for (i, byte) in seed.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(seed)
+}
+
+fn load_signer(path: &Path) -> Result<SigningKey, String> {
+    const PRIVATE: &str = "backup signing key must be a regular non-symlink 0600 file";
+    const INVALID: &str = "expected a 32-byte hex Ed25519 seed or a PKCS#8 DER signing key";
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| PRIVATE)?;
+    let meta = file.metadata().map_err(|_| PRIVATE)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(PRIVATE.into());
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(MAX_PKCS8_LEN + 1));
+    file.take((MAX_PKCS8_LEN + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| INVALID)?;
+    if raw.len() > MAX_PKCS8_LEN {
+        return Err(INVALID.into());
+    }
+    if let Some(seed) = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|text| parse_signing_seed(text.trim()))
+    {
+        return SigningKey::from_ed25519_seed(seed.as_slice()).map_err(|_| INVALID.into());
+    }
+    SigningKey::from_pkcs8_der(&raw).map_err(|_| INVALID.into())
+}
+
+fn index_pins(signer: &SigningKey, previous: Option<&str>) -> Result<Vec<PublicKey>, String> {
+    let mut pins = vec![signer.public_key()];
+    if let Some(pin) = previous {
+        pins.push(parse_pin(pin)?);
+    }
+    Ok(pins)
+}
+
+type Publication = [(String, Vec<u8>, &'static str); 5];
+
+fn prepare_publication(
+    manifest: BlobManifest,
+    config: Vec<u8>,
+    signer: &SigningKey,
+) -> Result<Publication, String> {
+    let (schema_version, signing_algorithm) = match signer.algorithm() {
+        SigningAlgorithm::Ed25519 => (1, None),
+        SigningAlgorithm::MlDsa65 => (2, Some(SigningAlgorithm::MlDsa65)),
+    };
+    let public = signer.public_key();
+    let mut index = Index {
+        schema_version,
+        timestamp: manifest.timestamp.clone(),
+        config_size_bytes: config.len() as i64,
+        config_sha256: digest(&config),
+        blob_count: manifest.count,
+        blob_total_size_bytes: manifest.total_size,
+        blob_manifest: manifest,
+        signing_algorithm,
+        signing_key_id: digest(public.as_bytes()),
+        signing_public_key: STANDARD_NO_PAD.encode(public.as_bytes()),
+        signature: String::new(),
+    };
+    let signature = signer
+        .sign(json(&index).as_bytes())
+        .map_err(|_| "backup manifest signing failed")?;
+    index.signature = STANDARD_NO_PAD.encode(signature);
+    let signed_index = json(&index).into_bytes();
+    check_metadata_sizes(config.len(), signed_index.len())?;
+    let stamp = &index.timestamp;
+    Ok([
+        (
+            format!("manifests/incr-{stamp}.json"),
+            json(&index.blob_manifest).into_bytes(),
+            "write blob manifest",
+        ),
+        (
+            format!("config-{stamp}.json"),
+            config.clone(),
+            "write config",
+        ),
+        ("config.json".into(), config, "write latest config"),
+        (
+            format!("backup-manifest-{stamp}.json"),
+            signed_index.clone(),
+            "write index",
+        ),
+        (
+            "backup-manifest.json".into(),
+            signed_index,
+            "write latest index",
+        ),
+    ])
+}
+
 fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_default()
 }
@@ -110,35 +227,21 @@ impl Engine {
         if env("RUST_BACKUP_ENGINE_ENABLED") == "false" {
             return Ok(None);
         }
-        let signer = (|| {
-            use std::os::unix::fs::PermissionsExt;
+        let signing = (|| {
             let path = env("BACKUP_SIGNING_KEY_FILE");
             if path.trim().is_empty() {
                 return Err(
                     "BACKUP_SIGNING_KEY_FILE is required when backups are enabled".to_owned(),
                 );
             }
-            let m = std::fs::symlink_metadata(&path)
-                .map_err(|_| "backup signing key must be a regular non-symlink 0600 file")?;
-            if !m.is_file() || m.permissions().mode() & 0o077 != 0 {
-                return Err("backup signing key must be a regular non-symlink 0600 file".into());
-            }
-            let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let raw = raw.trim();
-            let seed = if raw.len() == 64 && raw.is_ascii() {
-                (0..64)
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&raw[i..i + 2], 16))
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()
-            } else {
-                None
-            }
-            .ok_or("backup signing key must contain one 32-byte hex Ed25519 seed")?;
-            Ed25519KeyPair::from_seed_unchecked(&seed)
-                .map_err(|_| "backup signing key must contain one 32-byte hex Ed25519 seed".into())
+            let signer = load_signer(Path::new(&path))?;
+            let previous = std::env::var_os("BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY")
+                .map(|pin| pin.into_string().map_err(|_| "invalid previous backup pin"))
+                .transpose()?;
+            let pins = index_pins(&signer, previous.as_deref())?;
+            Ok((signer, pins))
         })();
-        let signer = match signer {
+        let (signer, index_pins) = match signing {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("backup signing key invalid — backups disabled: {e}");
@@ -149,11 +252,8 @@ impl Engine {
         if request.is_empty() {
             return Err("DB_DSN is required for backup-engine".into());
         }
-        let direct = env("DB_DIRECT_DSN");
-        if direct.is_empty() {
-            return Err("DB_DIRECT_DSN is required for backup-engine LISTEN".into());
-        }
         let worker = env("DB_WORKER_DSN");
+        let direct = DirectDsn::new(&env("DB_DIRECT_DSN"), &worker)?;
         let pool = WorkerPool::from_dsn(&worker, 2).map_err(|e| e.to_string())?;
         let primary_endpoint =
             fallback("S3_ENDPOINT", &fallback("MINIO_ENDPOINT", "127.0.0.1:9000"));
@@ -216,46 +316,77 @@ impl Engine {
             primary,
             backup,
             signer,
+            index_pins,
             replica,
+            replica_publication: Default::default(),
         }))
     }
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<(), String> {
         tokio::pin!(stop);
+        let publisher = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = self.direct.acquire() => result?,
+        };
         let mut initialized = false;
         let mut replicas = tokio::task::JoinSet::new();
-        loop {
-            let connected = tokio::select! {_=&mut stop=>{replicas.abort_all(); while replicas.join_next().await.is_some() {} return Ok(());},r=DirectListener::connect(&self.direct,"backup_run")=>r};
-            let mut listener = match connected {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("backup listener: {e}");
-                    tokio::select! {_=&mut stop=>return Ok(()),_=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}}
-                    continue;
+        let mut active = None;
+        let work = async {
+            loop {
+                match self.direct.listen().await {
+                    Ok(listener) => {
+                        let listener = active.insert(listener);
+                        let Err(e) = self
+                            .serve(listener, &publisher, &mut initialized, &mut replicas)
+                            .await
+                        else {
+                            return;
+                        };
+                        eprintln!("backup listener reconnect: {e}");
+                        if let Some(listener) = active.take() {
+                            let _ = listener.close().await;
+                        }
+                    }
+                    Err(e) => eprintln!("backup listener: {e}"),
                 }
-            };
-            let result = tokio::select! {_=&mut stop=>Ok(()),r=self.serve(&mut listener,&mut initialized,&mut replicas)=>r};
-            let close = listener.close().await.map_err(|e| e.to_string());
-            match result {
-                Ok(()) => {
-                    replicas.abort_all();
-                    while replicas.join_next().await.is_some() {}
-                    close?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    eprintln!("backup listener reconnect: {e}");
-                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        };
+        let result = publisher.run_locked(stop, work).await;
+        replicas.shutdown().await;
+        // A concurrent disconnect can also fail close/unlock during a clean stop.
+        if let Some(listener) = active {
+            if let Err(e) = listener.close().await {
+                eprintln!("backup listener close: {e}");
             }
         }
+        if let Err(e) = publisher.session.release().await {
+            eprintln!("backup publisher release: {e}");
+        }
+        result
     }
-    async fn serve(
+
+    async fn begin_publisher_write(
         &self,
-        listener: &mut DirectListener,
+        publisher: &Publisher<impl Session>,
+    ) -> Result<WorkerTx, String> {
+        let tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        // Checkout can block. Probe the separate lock session after it completes.
+        if let Err(e) = publisher.ensure_connected().await {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+        Ok(tx)
+    }
+
+    async fn drain_pending(
+        &self,
+        publisher: &Publisher<impl Session>,
         initialized: &mut bool,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
         if !*initialized {
-            let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+            let mut tx = self.begin_publisher_write(publisher).await?;
             if let Err(e) = tx
                 .query(
                     "UPDATE backup_runs SET status='pending',started_at=NULL WHERE status='running'",
@@ -264,57 +395,69 @@ impl Engine {
                 .await
             {
                 let _ = tx.rollback().await;
-                eprintln!("backup stale-running reclaim: {}", e.message);
-            } else if let Err(e) = tx.commit().await {
-                eprintln!("backup stale-running reclaim: {}", e.message);
+                return Err(format!("backup stale-running reclaim: {}", e.message));
             }
-            let pending_rows = match self.pool.begin_repeatable_read_only().await {
-                Ok(mut tx) => {
-                    let res = tx
-                        .query(
-                            "SELECT id FROM backup_runs WHERE status='pending' ORDER BY id",
-                            &[],
-                        )
-                        .await;
-                    match res {
-                        Ok(rows) => tx.commit().await.map(|()| rows).map_err(|e| e.message),
-                        Err(e) => {
-                            let _ = tx.rollback().await;
-                            Err(e.message)
-                        }
-                    }
-                }
-                Err(e) => Err(e.message),
-            };
-            match pending_rows {
-                Ok(rows) => {
-                    for row in rows {
-                        self.process(row.get(0), replicas).await;
-                    }
-                }
-                Err(e) => eprintln!("backup pending drain: {e}"),
-            }
+            tx.commit().await.map_err(|e| e.message)?;
             *initialized = true;
         }
+        // LISTEN does not replay notifications missed while disconnected.
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = match tx
+            .query(
+                "SELECT id FROM backup_runs WHERE status='pending' ORDER BY id",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(format!("backup pending drain: {}", e.message));
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        for row in rows {
+            self.process(row.get(0), publisher, replicas).await;
+        }
+        Ok(())
+    }
+    async fn serve(
+        &self,
+        listener: &mut DirectListener,
+        publisher: &Publisher<impl Session>,
+        initialized: &mut bool,
+        replicas: &mut tokio::task::JoinSet<()>,
+    ) -> Result<(), String> {
+        self.drain_pending(publisher, initialized, replicas).await?;
         while let Some(n) = listener.recv().await {
             while replicas.try_join_next().is_some() {}
             if let Ok(id) = n.payload().parse::<i64>() {
-                self.process(id, replicas).await;
+                self.process(id, publisher, replicas).await;
             }
         }
         Err("backup_run LISTEN connection closed".into())
     }
-    async fn process(&self, id: i64, replicas: &mut tokio::task::JoinSet<()>) {
-        if let Err(e) = self.process_inner(id, replicas).await {
+    async fn process(
+        &self,
+        id: i64,
+        publisher: &Publisher<impl Session>,
+        replicas: &mut tokio::task::JoinSet<()>,
+    ) {
+        if let Err(e) = self.process_inner(id, publisher, replicas).await {
             eprintln!("backup run {id}: {e}");
         }
     }
     async fn process_inner(
         &self,
         id: i64,
+        publisher: &Publisher<impl Session>,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
-        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let mut tx = self.begin_publisher_write(publisher).await?;
         let claim = match tx
             .query(
                 "UPDATE backup_runs SET status='running',started_at=now() WHERE id=$1 AND status='pending' RETURNING id",
@@ -351,7 +494,7 @@ impl Engine {
                 }
                 Err(e) => {
                     let _ = tx.rollback().await;
-                    return self.fail(id, vec![e.message], 0, 0, 0).await;
+                    return self.fail(publisher, id, vec![e.message], (0, 0, 0)).await;
                 }
             }
         };
@@ -372,7 +515,7 @@ impl Engine {
                 size,
             });
         }
-        let mut prev_manifest: Option<Option<(BTreeSet<String>, BTreeMap<String, String>)>> = None;
+        let mut prev_manifest: Option<(BTreeSet<String>, BTreeMap<String, String>)> = None;
         let mut copied = 0i32;
         let mut skipped = 0i32;
         let mut errors = vec![];
@@ -400,21 +543,23 @@ impl Engine {
                 .is_ok_and(|s| s as i64 == blob.size)
                 && verify(&self.backup, blob).await.is_ok()
             {
-                let prev = match &prev_manifest {
-                    Some(cached) => cached.as_ref(),
-                    None => {
-                        let loaded = crate::restore::download_manifest(&self.backup)
-                            .await
-                            .ok()
-                            .map(|m| {
-                                let hashes: BTreeSet<String> =
-                                    m.blob_manifest.hashes.into_iter().collect();
-                                (hashes, m.blob_manifest.primary_keys)
-                            });
-                        prev_manifest = Some(loaded);
-                        prev_manifest.as_ref().and_then(Option::as_ref)
-                    }
-                };
+                if prev_manifest.is_none() {
+                    let previous =
+                        crate::restore::download_previous_manifest(&self.backup, &self.index_pins)
+                            .await;
+                    prev_manifest = Some(match previous {
+                        Ok(Some(index)) => {
+                            let manifest = index.blob_manifest;
+                            (manifest.hashes.into_iter().collect(), manifest.primary_keys)
+                        }
+                        Ok(None) => Default::default(),
+                        Err(e) => {
+                            errors.push(e);
+                            break;
+                        }
+                    });
+                }
+                let prev = prev_manifest.as_ref();
                 if resolve_incremental_bare_key(
                     &blob.hash,
                     &preferred_src,
@@ -480,10 +625,9 @@ impl Engine {
             }
             copied += 1;
         }
+        let counts = (blobs.len() as i32, copied, skipped);
         if !errors.is_empty() {
-            return self
-                .fail(id, errors, blobs.len() as i32, copied, skipped)
-                .await;
+            return self.fail(publisher, id, errors, counts).await;
         }
         let config_rows = {
             let mut tx = self
@@ -521,83 +665,49 @@ impl Engine {
                     )
                 })
                 .collect::<BTreeMap<_, _>>(),
-            Err(e) => {
-                return self
-                    .fail(id, vec![e], blobs.len() as i32, copied, skipped)
-                    .await
-            }
+            Err(e) => return self.fail(publisher, id, vec![e], counts).await,
         };
+        if let Err(e) = check_publication(&config) {
+            return self.fail(publisher, id, vec![e], counts).await;
+        }
         let config = json(&config).into_bytes();
         let stamp = jiff::Timestamp::now()
             .to_zoned(jiff::tz::TimeZone::UTC)
             .strftime("%Y%m%dT%H%M%SZ")
             .to_string();
-        let manifest = Manifest {
+        let manifest = BlobManifest {
             timestamp: stamp.clone(),
-            kind: "incr",
+            kind: "incr".into(),
             hashes: blobs.iter().map(|b| b.hash.clone()).collect(),
-            count: blobs.len(),
+            count: blobs.len() as i64,
             total_size: blobs.iter().map(|b| b.size).sum(),
             primary_keys,
         };
-        let mut index = Index {
-            schema_version: 1,
-            timestamp: stamp.clone(),
-            config_size_bytes: config.len(),
-            config_sha256: digest(&config),
-            blob_count: manifest.count,
-            blob_total_size_bytes: manifest.total_size,
-            blob_manifest: manifest,
-            signing_key_id: digest(self.signer.public_key().as_ref()),
-            signing_public_key: STANDARD_NO_PAD.encode(self.signer.public_key().as_ref()),
-            signature: String::new(),
+        let size = config.len() as i64;
+        let total = manifest.total_size;
+        let writes = match prepare_publication(manifest, config, &self.signer) {
+            Ok(writes) => writes,
+            Err(e) => return self.fail(publisher, id, vec![e], counts).await,
         };
-        index.signature =
-            STANDARD_NO_PAD.encode(self.signer.sign(json(&index).as_bytes()).as_ref());
-        let writes = [
-            (
-                format!("manifests/incr-{stamp}.json"),
-                json(&index.blob_manifest).into_bytes(),
-                "write blob manifest",
-            ),
-            (
-                format!("config-{stamp}.json"),
-                config.clone(),
-                "write config",
-            ),
-            ("config.json".into(), config.clone(), "write latest config"),
-            (
-                format!("backup-manifest-{stamp}.json"),
-                json(&index).into_bytes(),
-                "write index",
-            ),
-            (
-                "backup-manifest.json".into(),
-                json(&index).into_bytes(),
-                "write latest index",
-            ),
-        ];
+        // A later run may replace the latest pointers before the replica reads them.
+        let mut replica_objects = Vec::new();
         for (key, data, context) in writes {
+            if self.replica.is_some() {
+                replica_objects.push((key.clone(), data.len(), digest(&data)));
+            }
+            publisher.ensure_connected().await?;
             if let Err(e) = self.backup.put(&key, data).await {
                 return self
-                    .fail(
-                        id,
-                        vec![format!("{context}: {e}")],
-                        blobs.len() as i32,
-                        copied,
-                        skipped,
-                    )
+                    .fail(publisher, id, vec![format!("{context}: {e}")], counts)
                     .await;
             }
         }
-        let count = blobs.len() as i32;
-        let size = config.len() as i64;
-        let total = index.blob_total_size_bytes;
-        match self.pool.begin_read_write().await {
+        let count = counts.0;
+        match self.begin_publisher_write(publisher).await {
             Ok(mut tx) => {
                 let res = tx
                     .query(
-                        "UPDATE backup_runs SET status='completed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,config_size=$4,blob_total_size=$5,manifest_timestamp=$6 WHERE id=$7",
+                        "UPDATE backup_runs SET status='completed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,config_size=$4,blob_total_size=$5,manifest_timestamp=$6 WHERE id=$7 AND status='running'",
                         &[
                             (&count, Type::INT4),
                             (&copied, Type::INT4),
@@ -624,13 +734,24 @@ impl Engine {
                     }
                 }
             }
-            Err(e) => eprintln!("backup terminal completed-UPDATE failed: {}", e.message),
+            Err(e) => eprintln!("backup terminal completed-UPDATE failed: {e}"),
         }
+        publisher.ensure_connected().await?;
         if let Some(replica) = &self.replica {
             let backup = self.backup.clone();
             let replica = replica.clone();
+            let publication = self.replica_publication.clone();
+            let publisher = publisher.clone();
             replicas.spawn(async move {
-                replicate(backup, replica, blobs, stamp).await;
+                replicate(
+                    backup,
+                    replica,
+                    blobs,
+                    replica_objects,
+                    &publication,
+                    &publisher,
+                )
+                .await;
             });
         }
         if let Err(e) = self.retention().await {
@@ -640,17 +761,16 @@ impl Engine {
     }
     async fn fail(
         &self,
+        publisher: &Publisher<impl Session>,
         id: i64,
         errors: Vec<String>,
-        count: i32,
-        copied: i32,
-        skipped: i32,
+        (count, copied, skipped): (i32, i32, i32),
     ) -> Result<(), String> {
         let errors = json(&errors);
-        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let mut tx = self.begin_publisher_write(publisher).await?;
         let res = tx
             .query(
-                "UPDATE backup_runs SET status='failed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,error_log=$4::jsonb WHERE id=$5",
+                "UPDATE backup_runs SET status='failed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,error_log=$4::jsonb WHERE id=$5 AND status='running'",
                 &[
                     (&count, Type::INT4),
                     (&copied, Type::INT4),
@@ -671,9 +791,14 @@ impl Engine {
             }
         }
     }
-    async fn retention(&self) -> Result<(), String> {
+    async fn retention_depths(&self) -> Result<[usize; 3], String> {
         let mut scheme = "7d4w12m".to_owned();
-        if let Ok(mut tx) = self.pool.begin_repeatable_read_only().await {
+        {
+            let mut tx = self
+                .pool
+                .begin_repeatable_read_only()
+                .await
+                .map_err(|e| e.message)?;
             match tx
                 .query(
                     "SELECT value::text FROM system_config WHERE key='backup.retention_policy'",
@@ -684,40 +809,27 @@ impl Engine {
                 Ok(rows) => {
                     tx.commit().await.map_err(|err| err.message)?;
                     if let Some(row) = rows.first() {
-                        if let Ok(v) =
-                            serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(0))
-                        {
-                            if let Some(s) = v["gfs"].as_str().filter(|s| !s.is_empty()) {
-                                scheme = s.into();
-                            }
+                        let policy: serde_json::Value =
+                            serde_json::from_str(&row.get::<_, String>(0))
+                                .map_err(|_| "invalid backup retention policy")?;
+                        let policy = policy
+                            .as_object()
+                            .ok_or("invalid backup retention policy")?;
+                        if let Some(gfs) = policy.get("gfs") {
+                            scheme = gfs.as_str().ok_or("invalid GFS retention policy")?.into();
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     let _ = tx.rollback().await;
+                    return Err(e.message);
                 }
             }
         }
-        let mut depths = [7usize, 4, 12];
-        let bytes = scheme.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if !bytes[i].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if let Ok(n) = scheme[start..i].parse::<usize>() {
-                if let Some(unit) = bytes.get(i) {
-                    if let Some(index) = b"dwm".iter().position(|b| b == unit) {
-                        depths[index] = n;
-                    }
-                }
-            }
-        }
+        parse_retention_depths(&scheme)
+    }
+    async fn retention(&self) -> Result<(), String> {
+        let depths = self.retention_depths().await?;
         let rows = {
             let mut tx = self
                 .pool
@@ -726,7 +838,7 @@ impl Engine {
                 .map_err(|e| e.message)?;
             match tx
                 .query(
-                    "SELECT id,manifest_timestamp FROM backup_runs WHERE status='completed' AND manifest_timestamp IS NOT NULL ORDER BY created_at DESC,id DESC",
+                    "SELECT id,manifest_timestamp FROM backup_runs WHERE status='completed' AND manifest_timestamp IS NOT NULL",
                     &[],
                 )
                 .await
@@ -741,31 +853,9 @@ impl Engine {
                 }
             }
         };
-        let mut seen: [BTreeSet<String>; 3] = Default::default();
-        for row in rows {
-            let id: i64 = row.get(0);
-            let stamp: String = row.get(1);
-            let time = match jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", &stamp) {
-                Ok(t) if t.strftime("%Y%m%dT%H%M%SZ").to_string() == stamp => t,
-                _ => continue,
-            };
-            let week = time.date().iso_week_date();
-            let keys = [
-                time.strftime("%Y-%m-%d").to_string(),
-                format!("{}-W{}", week.year(), week.week()),
-                time.strftime("%Y-%m").to_string(),
-            ];
-            let mut keep = false;
-            for n in 0..3 {
-                if depths[n] > 0 && !seen[n].contains(&keys[n]) && seen[n].len() < depths[n] {
-                    seen[n].insert(keys[n].clone());
-                    keep = true;
-                }
-            }
-            if keep {
-                continue;
-            }
-            let mut removed = true;
+        let mut runs: Vec<_> = rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+        'batch: for batch in prunable_runs(&mut runs, depths) {
+            let (id, stamp) = &batch[0];
             for key in [
                 format!("manifests/incr-{stamp}.json"),
                 format!("config-{stamp}.json"),
@@ -773,11 +863,10 @@ impl Engine {
             ] {
                 if let Err(e) = self.backup.delete(&key).await {
                     eprintln!("backup retention keeps run {id} for retry: {e}");
-                    removed = false;
-                    break;
+                    continue 'batch;
                 }
             }
-            if removed {
+            for &(id, _) in batch {
                 match self.pool.begin_read_write().await {
                     Ok(mut tx) => {
                         match tx
@@ -802,6 +891,67 @@ impl Engine {
         Ok(())
     }
 }
+fn parse_retention_depths(mut scheme: &str) -> Result<[usize; 3], String> {
+    let mut depths = [7, 4, 12];
+    let mut seen = [false; 3];
+    loop {
+        let digits = scheme.bytes().take_while(u8::is_ascii_digit).count();
+        let (count, rest) = scheme.split_at(digits);
+        let tier = b"dwm"
+            .iter()
+            .position(|unit| rest.as_bytes().first() == Some(unit))
+            .ok_or("invalid GFS retention policy")?;
+        if seen[tier] {
+            return Err("duplicate GFS retention tier".into());
+        }
+        seen[tier] = true;
+        depths[tier] = count.parse().map_err(|_| "invalid GFS retention depth")?;
+        scheme = &rest[1..];
+        if scheme.is_empty() {
+            return Ok(depths);
+        }
+    }
+}
+
+fn prunable_runs(
+    runs: &mut [(i64, String)],
+    depths: [usize; 3],
+) -> impl Iterator<Item = &[(i64, String)]> {
+    // A reclaimed job can publish a newer snapshot than a later queued job.
+    runs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let mut seen = Default::default();
+    runs.chunk_by(|a, b| a.1 == b.1)
+        .filter(move |batch| !retain_manifest_stamp(&mut seen, depths, &batch[0].1))
+}
+
+fn retain_manifest_stamp(
+    seen: &mut [BTreeMap<String, String>; 3],
+    depths: [usize; 3],
+    stamp: &str,
+) -> bool {
+    let time = match jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", stamp) {
+        Ok(t) if t.strftime("%Y%m%dT%H%M%SZ").to_string() == stamp => t,
+        _ => return true,
+    };
+    let week = time.date().iso_week_date();
+    let keys = [
+        time.strftime("%Y-%m-%d").to_string(),
+        format!("{}-W{}", week.year(), week.week()),
+        time.strftime("%Y-%m").to_string(),
+    ];
+    let mut keep = false;
+    for (n, key) in keys.into_iter().enumerate() {
+        // Runs completed in the same second share all three object keys.
+        if let Some(retained) = seen[n].get(&key) {
+            keep |= retained == stamp;
+        } else if seen[n].len() < depths[n] {
+            seen[n].insert(key, stamp.to_owned());
+            keep = true;
+        }
+    }
+    keep
+}
+
 async fn verify(store: &Store, blob: &Blob) -> Result<(), String> {
     let key = format!("blobs/{}", blob.hash);
     let size = store
@@ -830,7 +980,14 @@ async fn verify(store: &Store, blob: &Blob) -> Result<(), String> {
     Ok(())
 }
 
-async fn replicate(backup: Store, replica: Store, blobs: Vec<Blob>, stamp: String) {
+async fn replicate(
+    backup: Store,
+    replica: Store,
+    blobs: Vec<Blob>,
+    objects: Vec<(String, usize, String)>,
+    publication: &tokio::sync::Mutex<()>,
+    publisher: &Publisher<impl Session>,
+) {
     for blob in blobs {
         let key = format!("blobs/{}", blob.hash);
         if replica
@@ -852,30 +1009,337 @@ async fn replicate(backup: Store, replica: Store, blobs: Vec<Blob>, stamp: Strin
         .await;
         if let Err(e) = result {
             eprintln!("replica blob {}: {e}", blob.hash);
+            return;
         }
     }
-    for key in [
-        format!("manifests/incr-{stamp}.json"),
-        format!("config-{stamp}.json"),
-        "config.json".into(),
-        format!("backup-manifest-{stamp}.json"),
-        "backup-manifest.json".into(),
-    ] {
-        let result = async {
-            let bytes = backup.get(&key, usize::MAX).await?;
-            replica.put(&key, bytes).await
+    // Check the source pointers under the same lock as their publication.
+    let _guard = publication.lock().await;
+    // Same-second runs also share timestamped keys. Verify every source before replacing any.
+    let mut pending = Vec::new();
+    for (key, size, hash) in objects {
+        match backup.get(&key, size).await {
+            Ok(bytes) if bytes.len() == size && digest(&bytes) == hash => {
+                pending.push((key, bytes));
+            }
+            Ok(_) => {
+                eprintln!("replica manifest {key}: source changed after publication");
+                return;
+            }
+            Err(e) => {
+                eprintln!("replica manifest {key}: {e}");
+                return;
+            }
         }
-        .await;
-        if let Err(e) = result {
+    }
+    for (key, bytes) in pending {
+        if publisher.ensure_connected().await.is_err() {
+            return;
+        }
+        if let Err(e) = replica.put(&key, bytes).await {
             eprintln!("replica manifest {key}: {e}");
+            return;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_incremental_bare_key, resolve_primary_source_key};
-    use std::collections::{BTreeMap, BTreeSet};
+    use super::{resolve_incremental_bare_key, resolve_primary_source_key, DirectDsn, Publisher};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        future::{pending, ready},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone, Default)]
+    struct TestSession {
+        disconnected: CancellationToken,
+        probes: Arc<AtomicUsize>,
+        fail_at: usize,
+    }
+
+    impl super::Session for TestSession {
+        async fn probe(&self) -> Result<(), String> {
+            if self.probes.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+                return Err("probe failed".into());
+            }
+            Ok(())
+        }
+
+        async fn connection_lost(&self) {
+            self.disconnected.cancelled().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_locked_cancels_in_flight_work_on_connection_lost() {
+        let publisher = Publisher::new(TestSession::default());
+        let dropped = CancellationToken::new();
+        let work = async {
+            let _guard = dropped.clone().drop_guard();
+            publisher.session.disconnected.cancel();
+            pending().await
+        };
+        let run = publisher.run_locked(pending(), work);
+        let result = tokio::time::timeout(Duration::from_secs(1), run).await;
+        assert!(matches!(result, Ok(Err(e)) if e == "backup publisher lock connection lost"));
+        assert!(dropped.is_cancelled());
+        assert!(publisher.ensure_connected().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_locked_stop_wins_simultaneous_disconnect() {
+        let publisher = Publisher::new(TestSession::default());
+        publisher.session.disconnected.cancel();
+        let mut started = false;
+        let result = publisher
+            .run_locked(ready(()), async { started = true })
+            .await;
+        assert_eq!(result, Ok(()));
+        assert!(!started);
+    }
+
+    #[tokio::test]
+    async fn run_locked_failed_replica_probe_stops_all_publishers() {
+        let publisher = Publisher::new(TestSession {
+            fail_at: 2,
+            ..Default::default()
+        });
+        let replica = publisher.clone();
+        let work = async {
+            assert!(publisher.ensure_connected().await.is_ok());
+            assert!(replica.ensure_connected().await.is_err());
+            assert!(publisher.ensure_connected().await.is_err());
+            pending().await
+        };
+        let run = publisher.run_locked(pending(), work);
+        let result = tokio::time::timeout(Duration::from_secs(1), run).await;
+        assert!(matches!(result, Ok(Err(_))));
+        assert_eq!(publisher.session.probes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn signing_seed_rejects_signed_byte_pairs() {
+        let mut raw = "aB".repeat(32);
+        assert_eq!(
+            super::parse_signing_seed(&raw).as_deref(),
+            Some(&[0xab; 32])
+        );
+        raw.replace_range(30..32, "+1");
+        assert!(super::parse_signing_seed(&raw).is_none());
+    }
+
+    #[test]
+    fn publication_checks_jsonb_without_reinterpreting_encrypted_rows() -> Result<(), String> {
+        let row = |key: &str, value: &str, encrypted| {
+            BTreeMap::from([(
+                key.to_owned(),
+                super::ConfigEntry {
+                    value: value.to_owned(),
+                    encrypted,
+                },
+            )])
+        };
+        let synthetic = row("fixture", r#"{"n": 1}"#, true);
+        super::check_publication(&synthetic)?;
+        assert_eq!(
+            super::json(&synthetic),
+            r#"{"fixture":{"value":"{\"n\": 1}","encrypted":true}}"#
+        );
+        let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        assert!(super::check_publication(&row("setting", &deep, false)).is_err());
+        assert!(super::check_publication(&row("", "true", false)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_respects_restore_metadata_limits() {
+        let limit = crate::restore::MAX_METADATA_BYTES;
+        assert_eq!(super::check_metadata_sizes(limit, limit), Ok(()));
+        assert_eq!(
+            super::check_metadata_sizes(limit + 1, 1),
+            Err("config.json exceeds restore size limit".into())
+        );
+        assert_eq!(
+            super::check_metadata_sizes(1, limit + 1),
+            Err("backup-manifest.json exceeds restore size limit".into())
+        );
+    }
+
+    #[test]
+    fn malformed_retention_depths_cannot_trigger_pruning() {
+        use super::parse_retention_depths;
+        assert_eq!(parse_retention_depths("7d4w12m"), Ok([7, 4, 12]));
+        assert_eq!(parse_retention_depths("0w1d"), Ok([1, 0, 12]));
+        for bad in [
+            "",
+            "-1d4w12m",
+            "7d0d",
+            "7d4w12",
+            "7d4w12m!",
+            "1.5d",
+            "1年",
+            "18446744073709551616d",
+        ] {
+            assert!(parse_retention_depths(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn retention_uses_snapshot_time_even_when_jobs_finish_out_of_order() {
+        let runs = vec![
+            (3, "20260102T110000Z".to_owned()),
+            (2, "invalid".to_owned()),
+            (1, "20260102T120000Z".to_owned()),
+        ];
+        for depths in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            let mut sorted = runs.clone();
+            assert_eq!(
+                super::prunable_runs(&mut sorted, depths).collect::<Vec<_>>(),
+                [&runs[..1]]
+            );
+        }
+    }
+
+    #[test]
+    fn retention_attempts_each_expired_object_set_once_per_pass() {
+        let mut runs = [
+            (1, "20260102T110000Z".to_owned()),
+            (2, "20260102T120000Z".to_owned()),
+            (3, "20260102T100000Z".to_owned()),
+            (4, "20260102T110000Z".to_owned()),
+        ];
+        let batches = super::prunable_runs(&mut runs, [1, 0, 0])
+            .map(|batch| batch.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(batches, [vec![4, 1], vec![3]]);
+    }
+
+    #[test]
+    fn retention_protects_every_row_sharing_a_kept_stamp() {
+        for depths in [[1, 0, 0], [0, 1, 0], [0, 0, 1], [7, 4, 12]] {
+            let mut seen = Default::default();
+            let mut keep = |stamp: &str| super::retain_manifest_stamp(&mut seen, depths, stamp);
+            assert!(keep("20260102T120000Z"));
+            assert!(!keep("20260102T115959Z"));
+            assert!(keep("20260102T120000Z"));
+            assert!(!keep("20260102T115959Z"));
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_rechecks_lock_before_each_latest_pointer() -> Result<(), String> {
+        use super::{digest, replicate};
+        use crate::recovery::tests::verified_fixture;
+
+        let (_source, source, _) = verified_fixture().await;
+        let (_target, target, _) = verified_fixture().await;
+        let config = "config.json";
+        let manifest = "backup-manifest.json";
+        for key in [config, manifest] {
+            source.put(key, b"new".to_vec()).await?;
+        }
+        for fail_at in [1, 2] {
+            for key in [config, manifest] {
+                target.put(key, b"old".to_vec()).await?;
+            }
+            let publisher = Publisher::new(TestSession {
+                fail_at,
+                ..Default::default()
+            });
+            replicate(
+                source.clone(),
+                target.clone(),
+                vec![],
+                vec![
+                    (config.into(), 3, digest(b"new")),
+                    (manifest.into(), 3, digest(b"new")),
+                ],
+                &tokio::sync::Mutex::new(()),
+                &publisher,
+            )
+            .await;
+            let expected = if fail_at == 1 { b"old" } else { b"new" };
+            assert_eq!(target.get(config, 3).await?, expected);
+            assert_eq!(target.get(manifest, 3).await?, b"old");
+            assert_eq!(publisher.session.probes.load(Ordering::SeqCst), fail_at);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replica_publishes_only_after_matching_blobs_and_metadata() -> Result<(), String> {
+        use super::{digest, replicate, Blob};
+        use crate::recovery::tests::verified_fixture;
+
+        let (_source, source, _) = verified_fixture().await;
+        let (_target, target, _) = verified_fixture().await;
+        let latest = "backup-manifest.json";
+        let config = "config.json";
+        let stamped = "config-20260102T000000Z.json";
+        let blob = Blob {
+            hash: digest(b"new"),
+            minio_ref: String::new(),
+            size: 3,
+        };
+        let key = format!("blobs/{}", blob.hash);
+        let publication = tokio::sync::Mutex::new(());
+        let publisher = Publisher::new(TestSession::default());
+        let run = || {
+            replicate(
+                source.clone(),
+                target.clone(),
+                vec![blob.clone()],
+                vec![
+                    (stamped.into(), 3, digest(b"cfg")),
+                    (config.into(), 3, digest(b"cfg")),
+                    (latest.into(), 3, digest(b"new")),
+                ],
+                &publication,
+                &publisher,
+            )
+        };
+        target.put(stamped, b"old".to_vec()).await?;
+        source.put(stamped, b"cfg".to_vec()).await?;
+        target.put(latest, b"old".to_vec()).await?;
+        source.put(latest, b"new".to_vec()).await?;
+        source.put(config, b"cfg".to_vec()).await?;
+        run().await;
+        assert_eq!(target.get(latest, 3).await?, b"old");
+        assert!(target.head(config).await.is_err());
+
+        source.put(&key, b"new".to_vec()).await?;
+        source.delete(config).await?;
+        run().await;
+        assert_eq!(target.get(stamped, 3).await?, b"old");
+        assert_eq!(target.get(&key, 3).await?, b"new");
+        assert_eq!(target.get(latest, 3).await?, b"old");
+        for bytes in [b"cf".as_slice(), b"bad", b"cfg2"] {
+            source.put(config, bytes.to_vec()).await?;
+            run().await;
+            assert!(target.head(config).await.is_err());
+            assert_eq!(target.get(latest, 3).await?, b"old");
+        }
+        source.put(config, b"cfg".to_vec()).await?;
+        target.put(config, b"old".to_vec()).await?;
+        source.put(latest, b"bad".to_vec()).await?;
+        run().await;
+        assert_eq!(target.get(stamped, 3).await?, b"old");
+        assert_eq!(target.get(config, 3).await?, b"old");
+        assert_eq!(target.get(latest, 3).await?, b"old");
+
+        source.put(latest, b"new".to_vec()).await?;
+        run().await;
+        assert_eq!(target.get(stamped, 3).await?, b"cfg");
+        assert_eq!(target.get(config, 3).await?, b"cfg");
+        assert_eq!(target.get(latest, 3).await?, b"new");
+        Ok(())
+    }
 
     #[test]
     fn resolve_primary_source_key_handles_bare_bucket_and_prefixed_layouts() {
@@ -924,15 +1388,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn engine_retention_fail_and_process_fail_closed() {
+    async fn engine_retention_fail_and_process_fail_closed() -> Result<(), String> {
         use super::Engine;
         use crate::store::Store;
-        use ring::signature::Ed25519KeyPair;
         use setjoin_pg::{Timeouts, WorkerPool};
-        use std::time::Duration;
 
         let fast = WorkerPool::from_dsn_with(
-            "postgres://u:p@127.0.0.1:1/db",
+            "postgres://u@localhost:1/db",
             1,
             Timeouts {
                 pool_wait: Duration::from_millis(20),
@@ -945,21 +1407,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let store = Store::driver("posix", "", "", tmp.to_str().unwrap(), "", "").unwrap();
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let signer = super::SigningKey::from_ed25519_seed(&[1; 32]).unwrap();
         let engine = Engine {
             pool: fast,
-            direct: String::new(),
+            direct: DirectDsn::new("host=direct", "host=worker")?,
             primary: store.clone(),
             backup: store,
+            index_pins: super::index_pins(&signer, None)?,
             signer,
             replica: None,
+            replica_publication: Default::default(),
         };
+        assert!(engine.retention_depths().await.is_err());
         assert!(engine.retention().await.is_err());
-        assert!(engine.fail(1, vec!["err".into()], 0, 0, 0).await.is_err());
+        let publisher = Publisher::new(TestSession::default());
+        assert!(engine
+            .fail(&publisher, 1, vec!["err".into()], (0, 0, 0))
+            .await
+            .is_err());
         let mut replicas = tokio::task::JoinSet::new();
-        assert!(engine.process_inner(1, &mut replicas).await.is_err());
+        // Both startup and reconnect must reach the database before waiting for notifications.
+        for startup_complete in [false, true] {
+            let mut initialized = startup_complete;
+            assert!(engine
+                .drain_pending(&publisher, &mut initialized, &mut replicas)
+                .await
+                .is_err());
+            assert_eq!(initialized, startup_complete);
+        }
+        assert!(engine
+            .process_inner(1, &publisher, &mut replicas)
+            .await
+            .is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }

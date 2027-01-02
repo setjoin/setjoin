@@ -56,6 +56,7 @@ pub enum GuardError {
 
 const APP: &str = "setjoin_app";
 const WORKER: &str = "setjoin_worker";
+const MAX_IDENTIFIER_BYTES: usize = 63;
 
 /// Construct once per resolved configuration, including after credential rotation.
 /// Only the dedicated listener's login varies across deployments.
@@ -146,7 +147,7 @@ impl<'a> PoolGuard<'a> {
 fn valid_direct_login(login: &str) -> bool {
     !matches!(login, APP | WORKER | "postgres" | "setjoin_owner")
         && !login.starts_with("pg_")
-        && login.len() <= 63
+        && login.len() <= MAX_IDENTIFIER_BYTES
         && login.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && login
             .bytes()
@@ -179,6 +180,41 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "set",
         "reset",
         "set_config",
+        "setseed",
+        // These built-ins accept SQL text that is invisible to the static statement check.
+        "query_to_xml",
+        "query_to_xmlschema",
+        "query_to_xml_and_xmlschema",
+        "ts_stat",
+        "ts_rewrite",
+        // These exports return relation data or schema metadata without a caller-scoped predicate.
+        "table_to_xml",
+        "table_to_xmlschema",
+        "table_to_xml_and_xmlschema",
+        "schema_to_xml",
+        "schema_to_xmlschema",
+        "schema_to_xml_and_xmlschema",
+        "database_to_xml",
+        "database_to_xmlschema",
+        "database_to_xml_and_xmlschema",
+        "nextval",
+        "setval",
+        // Session-local sequence values can outlive the previous borrower's transaction.
+        "currval",
+        "lastval",
+        // A held cursor can supply rows or metadata from a previous transaction.
+        "cursor_to_xml",
+        "cursor_to_xmlschema",
+        // Both the views and their backing functions expose SQL from held cursors
+        // and named statements that can survive a previous borrower's commit.
+        "pg_cursors",
+        "pg_cursor",
+        "pg_prepared_statements",
+        "pg_prepared_statement",
+        // A shared login can see other backends' current or last query text.
+        "pg_stat_activity",
+        "pg_stat_get_activity",
+        "pg_stat_get_backend_activity",
         "into",
         "insert",
         "update",
@@ -186,6 +222,17 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
         "merge",
         "share",
         "pg_notify",
+        // Nontransactional logical messages remain in WAL even after rollback.
+        "pg_logical_emit_message",
+        "pg_cancel_backend",
+        "pg_terminate_backend",
+        "pg_advisory_lock",
+        "pg_advisory_lock_shared",
+        "pg_try_advisory_lock",
+        "pg_try_advisory_lock_shared",
+        "pg_advisory_unlock",
+        "pg_advisory_unlock_shared",
+        "pg_advisory_unlock_all",
     ];
     !body
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -193,13 +240,15 @@ fn admit_statement(pool: Pool, sql: &str) -> bool {
 }
 
 fn valid_channel(argument: &str) -> bool {
+    // PostgreSQL truncates overlong identifiers, which can alias distinct channels.
     if let Some(channel) = argument.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return !channel.is_empty()
+        return (1..=MAX_IDENTIFIER_BYTES).contains(&channel.len())
             && channel
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_:.-".contains(&b));
     }
-    argument.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    argument.len() <= MAX_IDENTIFIER_BYTES
+        && argument.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && argument
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')

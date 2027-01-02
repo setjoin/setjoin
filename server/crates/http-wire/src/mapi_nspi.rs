@@ -59,6 +59,14 @@ impl TryFrom<&str> for RequestType {
     type Error = Error;
 
     fn try_from(value: &str) -> Result<Self, Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for RequestType {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "Bind" => Ok(Self::Bind),
             "Unbind" => Ok(Self::Unbind),
@@ -137,6 +145,34 @@ impl<'a> SessionContext<'a> {
 
     pub fn abp_segment(&self) -> &'a str {
         self.abp_segment
+    }
+
+    pub(crate) fn to_owned_context(self) -> OwnedSessionContext {
+        OwnedSessionContext {
+            tenant_id: self.tenant_id,
+            abp_segment: self.abp_segment.into(),
+            session_id: self.session_id,
+            principal: self.principal,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OwnedSessionContext {
+    tenant_id: i64,
+    abp_segment: Box<str>,
+    session_id: [u8; 16],
+    principal: Option<DirectoryPrincipal>,
+}
+
+impl OwnedSessionContext {
+    pub(crate) fn as_context(&self) -> SessionContext<'_> {
+        SessionContext {
+            tenant_id: self.tenant_id,
+            abp_segment: &self.abp_segment,
+            session_id: self.session_id,
+            principal: self.principal,
+        }
     }
 }
 
@@ -1165,7 +1201,10 @@ struct Pending {
 impl Pending {
     fn check_resolution(self, body: &Response<'_>) -> Result<(), Error> {
         if let Response::ResolveNames {
-            minimal_ids, rows, ..
+            error_code,
+            minimal_ids,
+            rows,
+            ..
         } = body
         {
             // Only resolved MIDs consume a row, in input order. Unresolved
@@ -1173,6 +1212,9 @@ impl Pending {
             let ids = minimal_ids.as_deref().unwrap_or_default();
             if ids.len() > self.limit {
                 return Err(Error::LimitExceeded);
+            }
+            if *error_code == 0 && ids.len() != self.limit {
+                return Err(Error::InvalidRow);
             }
             if ids.iter().filter(|&&id| id > 1).count()
                 != rows.as_ref().map_or(0, |set| set.rows.len())
@@ -1233,7 +1275,7 @@ impl Request {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     New,
     Bound,
@@ -1528,6 +1570,80 @@ impl<'s> SessionHandle<'s> {
         let bytes = writer.finish(&frame.auxiliary)?;
         self.complete(&frame.body);
         Ok(bytes)
+    }
+}
+
+/// Owned counterpart of [`SessionHandle`] that preserves `phase` and
+/// `pending` safely across async `.await` boundaries without `unsafe`.
+#[derive(Clone)]
+pub struct OwnedSessionHandle {
+    owner: OwnedSessionContext,
+    phase: Phase,
+    pending: Option<Pending>,
+}
+
+impl OwnedSessionHandle {
+    pub fn new(owner: SessionContext<'_>) -> Self {
+        Self {
+            owner: owner.to_owned_context(),
+            phase: Phase::New,
+            pending: None,
+        }
+    }
+
+    pub fn is_bound(&self) -> bool {
+        self.phase == Phase::Bound
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.phase == Phase::Closed
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = Phase::Closed;
+        self.pending = None;
+    }
+
+    fn with_handle<T>(
+        &mut self,
+        f: impl FnOnce(&mut SessionHandle<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut handle = SessionHandle {
+            owner: self.owner.as_context(),
+            phase: self.phase,
+            pending: self.pending,
+        };
+        let out = f(&mut handle);
+        self.phase = handle.phase;
+        self.pending = handle.pending;
+        out
+    }
+
+    pub fn parse_request<'a>(
+        &mut self,
+        current: SessionContext<'_>,
+        kind: RequestType,
+        bytes: &'a [u8],
+    ) -> Result<Frame<'a, Request>, Error> {
+        self.with_handle(|h| h.parse_request(current, kind, bytes))
+    }
+
+    pub fn encode_response(
+        &mut self,
+        current: SessionContext<'_>,
+        frame: &Frame<'_, Response<'_>>,
+    ) -> Result<Vec<u8>, Error> {
+        self.with_handle(|h| h.encode_response(current, frame))
+    }
+
+    pub fn encode_resolve_names(
+        &mut self,
+        current: SessionContext<'_>,
+        columns: Vec<u32>,
+        groups: Vec<Vec<DirectoryEntry<'_>>>,
+        code_page: u32,
+    ) -> Result<Vec<u8>, Error> {
+        self.with_handle(|h| h.encode_resolve_names(current, columns, groups, code_page))
     }
 }
 
@@ -1999,6 +2115,63 @@ mod tests {
     }
 
     #[test]
+    fn missing_resolution_ids_are_valid_only_for_errors_or_empty_requests() -> Result<(), Error> {
+        let ctx = context();
+        let mut server = bound();
+        let mut client = bound();
+        let reply = |error_code| {
+            frame(Response::ResolveNames {
+                error_code,
+                code_page: 1252,
+                minimal_ids: None,
+                rows: None,
+            })
+        };
+        let empty = client.encode_request(ctx, &frame(resolve(vec![])))?;
+        server.parse_request(ctx, ResolveNames, &empty)?;
+        let missing = server.encode_response(ctx, &reply(0))?;
+        assert_eq!(client.parse_response(ctx, &missing)?, reply(0));
+
+        let request = server.parse_request(ctx, ResolveNames, RESOLVE)?;
+        client.encode_request(ctx, &request)?;
+        assert_eq!(
+            server.encode_response(ctx, &reply(0)),
+            Err(Error::InvalidRow)
+        );
+        assert_eq!(client.parse_response(ctx, &missing), Err(Error::InvalidRow));
+
+        let failure = server.encode_response(ctx, &reply(0x8000_4005))?;
+        assert_eq!(client.parse_response(ctx, &failure)?, reply(0x8000_4005));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_resolution_lists_leave_both_sides_pending() -> Result<(), Error> {
+        let ctx = context();
+        let mut server = bound();
+        let mut client = bound();
+        let request = server.parse_request(ctx, ResolveNames, RESOLVE)?;
+        client.encode_request(ctx, &request)?;
+        let partial = frame(Response::ResolveNames {
+            error_code: 0,
+            code_page: 1252,
+            minimal_ids: Some(vec![0]),
+            rows: None,
+        });
+        assert_eq!(
+            server.encode_response(ctx, &partial),
+            Err(Error::InvalidRow)
+        );
+        let mut short = RESOLVE_REPLY.to_vec();
+        short[13] = 1;
+        short.drain(21..25);
+        assert_eq!(client.parse_response(ctx, &short), Err(Error::InvalidRow));
+        let complete = client.parse_response(ctx, RESOLVE_REPLY)?;
+        assert_eq!(server.encode_response(ctx, &complete)?, RESOLVE_REPLY);
+        Ok(())
+    }
+
+    #[test]
     fn unbacked_resolution_ids_and_results_beyond_the_explicit_table_are_rejected() {
         let mut handle = bound();
         handle
@@ -2133,10 +2306,12 @@ mod tests {
             client.encode_request(ctx, &frame(Request::Unbind { reserved: 0 })),
             Err(Error::InvalidSession)
         );
-        assert_eq!(
-            RequestType::try_from("Execute"),
-            Err(Error::UnsupportedRequestType)
-        );
+        for invalid in ["Execute", "bind", "Bind ", "Bind\0", "B\u{131}nd"] {
+            assert_eq!(
+                RequestType::try_from(invalid),
+                Err(Error::UnsupportedRequestType)
+            );
+        }
     }
 
     #[test]
@@ -2473,9 +2648,12 @@ mod tests {
             client.parse_response(ctx, RESOLVE_REPLY),
             Err(Error::LimitExceeded)
         );
-        let prefix = [0; 14]; // success, CodePage, absent IDs, absent rows
-        let good = [prefix.as_slice(), &[0; 4]].concat();
-        let mut bad = good.clone();
+        let good = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, // success, code page 1252
+            0xff, 1, 0, 0, 0, 0, 0, 0, 0, // one unresolved name
+            0, 0, 0, 0, 0, // absent rows, empty auxiliary buffer
+        ];
+        let mut bad = good.to_vec();
         bad.push(0);
         assert_eq!(client.parse_response(ctx, &bad), Err(Error::TrailingBytes));
         assert!(client.parse_response(ctx, &good).is_ok());
@@ -2588,5 +2766,44 @@ mod tests {
             handle.encode_response(context(), &reply),
             Err(Error::LimitExceeded)
         );
+    }
+
+    #[test]
+    fn owned_session_handle_preserves_phase_and_pending_without_reset() {
+        let sid = [7u8; 16];
+        let scope = Scope {
+            tenant_id: 1,
+            abp_id: 2,
+        };
+        let ctx = SessionContext::new(1, "abp-2", sid)
+            .unwrap()
+            .with_principal(DirectoryPrincipal::Active(scope));
+        let mut handle = OwnedSessionHandle::new(ctx);
+        assert!(!handle.is_bound());
+        assert!(!handle.is_closed());
+        handle.parse_request(ctx, Bind, BIND).unwrap();
+        let bind_reply = handle
+            .encode_response(
+                ctx,
+                &Frame {
+                    body: Response::Bind {
+                        error_code: 0,
+                        server_guid: [1; 16],
+                    },
+                    auxiliary: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(!bind_reply.is_empty());
+        assert!(handle.is_bound());
+        handle.parse_request(ctx, ResolveNames, RESOLVE).unwrap();
+        let mut cloned = handle.clone();
+        assert_eq!(
+            cloned.parse_request(ctx, ResolveNames, RESOLVE),
+            Err(Error::InvalidSequence)
+        );
+        cloned.reset();
+        assert!(cloned.is_closed());
+        assert!(handle.is_bound());
     }
 }

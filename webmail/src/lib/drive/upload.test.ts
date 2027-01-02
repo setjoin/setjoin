@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import { EMPTY_SHA256, splitManifest, uploadFile } from './upload';
+import { EMPTY_SHA256, splitManifest, UploadAbortedError, uploadFile } from './upload';
 
 const apiMocks = vi.hoisted(() => ({
 	headChunk: vi.fn(),
@@ -98,5 +98,63 @@ describe('uploadFile', () => {
 			size: 4,
 			manifest: [{ size: 4 }],
 		});
+	});
+
+	it('reprobes chunks after a disconnect, sends only missing bytes and commits once with the original note', async () => {
+		const file = new Blob([makeBuffer(4194304 + 3)]);
+		const signal = new AbortController().signal;
+		const binding = { target: 11, aclEpoch: 8 };
+		const beforeCommit = vi.fn(async () => {});
+		const options = { baseVersionId: null, note: 'Initial protocol', aclEpoch: 8, signal, beforeCommit };
+		apiMocks.headChunk.mockResolvedValueOnce(false).mockRejectedValueOnce(new TypeError('offline'))
+			.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+		await expect(uploadFile(7, 11, file, options)).rejects.toThrow('offline');
+		expect(apiMocks.putChunk).toHaveBeenCalledOnce();
+		expect(beforeCommit).not.toHaveBeenCalled();
+		expect(apiMocks.putVersion).not.toHaveBeenCalled();
+
+		await uploadFile(7, 11, file, options);
+		const [first, second] = apiMocks.headChunk.mock.calls;
+		expect(apiMocks.headChunk.mock.calls).toEqual([first, second, first, second]);
+		expect(first[2]).toEqual({ binding, signal });
+		expect(second[2]).toEqual({ binding, signal });
+		expect(apiMocks.putChunk).toHaveBeenCalledTimes(2);
+		expect(apiMocks.putChunk.mock.calls.map(([space, sha, bytes, opts]) => [space, sha, bytes.length, opts])).toEqual([
+			[7, first[1], 4194304, { binding, signal }],
+			[7, second[1], 3, { binding, signal }],
+		]);
+		expect(beforeCommit).toHaveBeenCalledOnce();
+		expect(apiMocks.putVersion).toHaveBeenCalledOnce();
+		expect(apiMocks.putVersion).toHaveBeenCalledWith(11, expect.objectContaining({
+			baseVersionId: null, note: 'Initial protocol',
+			manifest: [{ sha256: first[1], size: 4194304 }, { sha256: second[1], size: 3 }],
+		}), signal);
+	});
+
+	it('stops before sending bytes when the user changes while the chunk probe is in flight', async () => {
+		const controller = new AbortController();
+		apiMocks.headChunk.mockImplementationOnce(async () => {
+			controller.abort();
+			return false;
+		});
+		await expect(uploadFile(7, 11, new Blob(['abc']), {
+			baseVersionId: null, signal: controller.signal, aclEpoch: 0,
+		})).rejects.toBeInstanceOf(UploadAbortedError);
+		expect(apiMocks.headChunk).toHaveBeenCalledWith(7, expect.any(String), {
+			binding: { target: 11, aclEpoch: 0 }, signal: controller.signal,
+		});
+		expect(apiMocks.putChunk).not.toHaveBeenCalled();
+		expect(apiMocks.putVersion).not.toHaveBeenCalled();
+	});
+
+	it('revalidates even an empty file before commit and drops an aborted late read', async () => {
+		const controller = new AbortController();
+		const beforeCommit = vi.fn(async () => { controller.abort(); });
+		await expect(uploadFile(7, 11, new Blob([]), {
+			baseVersionId: null, signal: controller.signal, beforeCommit,
+		})).rejects.toBeInstanceOf(UploadAbortedError);
+		expect(beforeCommit).toHaveBeenCalledOnce();
+		expect(apiMocks.headChunk).not.toHaveBeenCalled();
+		expect(apiMocks.putVersion).not.toHaveBeenCalled();
 	});
 });

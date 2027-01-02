@@ -3,11 +3,9 @@
 --
 -- SECURITY DEFINER + apply_worker_ownership: chat_channels has no UPDATE
 -- policy (V119 FORCE-RLS, deny-by-default is the correct fail-closed
--- interim — Global Constraints), so an invoker-rights UPDATE would match 0
--- rows and surface as a bogus "channel missing" (the recurring
--- DEFINER-under-FORCE-RLS trap). Authorization is route-declared
--- (chat.compliance_manage, Task 11a) — this reducer takes the admin id for
--- audit provenance only.
+-- interim — Global Constraints). rust_chat_classify_channel checks and locks
+-- the verified actor's chat.compliance_manage grant before calling here.
+-- Keep this lower-level operation off the application credential.
 --
 -- Only 'regular' -> 'gxp' is a valid transition (BZ195); the reverse is
 -- already forbidden by the V126 trg_chat_channel_no_downgrade_fn trigger
@@ -22,16 +20,24 @@
 -- false compliance claim. Arm 1 (federation_room_create refusing a gxp
 -- channel, BZ210) lives in federation_room_create.sql; this is the reverse
 -- direction, same code.
-CREATE OR REPLACE FUNCTION chat_channel_set_classification(
+CREATE OR REPLACE FUNCTION public.chat_channel_set_classification(
   p_admin_user_id BIGINT, p_channel_id BIGINT, p_new TEXT
 ) RETURNS VOID
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_old     TEXT;
   v_ret     INT;
   v_worm    TEXT;
   v_room_id TEXT;
+  v_chunk   RECORD;
+  v_until   TIMESTAMPTZ;
+  v_mode    TEXT;
+  v_drive_until TIMESTAMPTZ;
 BEGIN
+  IF NOT public.rls_caller_is_privileged() OR p_admin_user_id IS NULL OR p_admin_user_id <= 0 THEN
+    RAISE EXCEPTION 'chat compliance authority required'
+      USING ERRCODE='42501', HINT='{"type":"forbidden"}';
+  END IF;
   IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.chat_compliance'), FALSE) THEN
     RAISE EXCEPTION 'chat compliance is disabled' USING ERRCODE='BZ195',
       HINT='{"type":"invalidArguments","detail":"compliance disabled"}';
@@ -39,13 +45,13 @@ BEGIN
 
   SELECT classification, retention_days, worm_mode, federated_room_id
     INTO v_old, v_ret, v_worm, v_room_id
-    FROM chat_channels WHERE id = p_channel_id;
+    FROM public.chat_channels WHERE id = p_channel_id FOR UPDATE;
   IF v_old IS NULL THEN
     RAISE EXCEPTION 'channel % not found', p_channel_id
       USING ERRCODE='BZ195', HINT='{"type":"invalidArguments","detail":"channel not found"}';
   END IF;
 
-  IF p_new <> 'gxp' OR v_old <> 'regular' THEN
+  IF p_new IS DISTINCT FROM 'gxp' OR v_old <> 'regular' THEN
     RAISE EXCEPTION 'only a regular channel may be upgraded to gxp'
       USING ERRCODE='BZ195',
             HINT='{"type":"invalidArguments","detail":"only regular -> gxp is a valid transition"}';
@@ -61,33 +67,69 @@ BEGIN
       USING ERRCODE='BZ195', HINT='{"type":"invalidArguments"}';
   END IF;
 
-  UPDATE chat_channels SET classification = 'gxp' WHERE id = p_channel_id;
+  v_until := now() + make_interval(days => v_ret);
+  UPDATE public.chat_channels SET classification = 'gxp'
+   WHERE id = p_channel_id AND classification='regular' AND federated_room_id IS NULL
+     AND retention_days=v_ret AND worm_mode=v_worm AND public.rls_caller_is_privileged();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'chat classification changed'
+      USING ERRCODE='BZ195', HINT='{"type":"invalidArguments"}';
+  END IF;
 
   PERFORM chat_access_audit(p_admin_user_id, p_channel_id, 'classification.change', 'channel', p_channel_id,
     jsonb_build_object('classification', v_old), jsonb_build_object('classification', 'gxp'), NULL, NULL);
 
-  -- Gate-1 replacement for the cut chunk re-scope (plan §Global Constraints
-  -- decision 1): stamp a WORM retain_until high-water mark on the channel's
-  -- EXISTING attachment chunks, in their existing 'g' (global-dedup) scope.
-  -- A 'g' chunk with retain_until in the future is GC-proof
-  -- (internal/drive/worker.go:26-40, gcDecide -> gcSkip) and refcount-proof,
-  -- so it cannot be reclaimed while the channel's WORM window runs.
-  -- Immutability of gxp chat attachments comes from the DB triggers + BZ175
-  -- (a chat-referenced node cannot be trashed/moved/renamed/re-versioned
-  -- through Drive), NOT from the scope key. Per-space scope only becomes
-  -- meaningful once Drive P5 lands the S3 Object-Lock call
-  -- (drive_file_put_version.sql:5-6, wormPending:false) — that re-scope
-  -- migration is deferred to P5, where it can be done once, with the
-  -- feature that needs it.
-  PERFORM drive_chunks_extend_retention('g',
-    ARRAY(SELECT DISTINCT vc.chunk_sha256
-            FROM chat_message_attachments a
-            JOIN drive_file_versions v ON v.file_node_id = a.file_node_id
-            JOIN drive_version_chunks vc ON vc.version_id = v.id
-            JOIN chat_messages m ON m.id = a.message_id
-           WHERE m.channel_id = p_channel_id AND vc.scope_key = 'g'),
-    now() + make_interval(days => v_ret));
+  -- Lock each physical object once in the same order as the Drive writers.
+  -- Bind the exact attached revision. Other history and previews are outside
+  -- the transition even if they live in this file.
+  FOR v_chunk IN
+    SELECT c.scope_key,c.sha256 FROM public.drive_chunks c
+    JOIN (
+      SELECT DISTINCT vc.scope_key,vc.chunk_sha256
+        FROM public.chat_messages m
+        JOIN public.chat_message_attachments a
+          ON a.channel_id=m.channel_id AND a.message_id=m.id
+        JOIN public.drive_file_versions v
+          ON v.id=a.version_id AND v.file_node_id=a.file_node_id
+        JOIN public.drive_version_chunks vc ON vc.version_id=v.id
+       WHERE m.channel_id=p_channel_id AND vc.scope_key='g' AND vc.stream='content'
+    ) attached ON (attached.scope_key,attached.chunk_sha256)=(c.scope_key,c.sha256)
+    ORDER BY c.scope_key,c.sha256 FOR UPDATE OF c
+  LOOP
+    -- This separate statement sees acknowledgements committed during a
+    -- lock wait. Only a GXP Drive content owner permits an Object Lock retry.
+    SELECT p.mode,p.deadline INTO v_mode,v_drive_until
+      FROM public.drive_worm_policy(v_chunk.scope_key,v_chunk.sha256) p;
+    IF FOUND AND v_worm='compliance' AND v_mode IS DISTINCT FROM 'compliance' THEN
+      RAISE EXCEPTION 'mixed retention policy unavailable'
+        USING ERRCODE='BZ195', HINT='{"type":"invalidArguments"}';
+    END IF;
+    UPDATE public.drive_chunks c
+       SET retain_until=greatest(c.retain_until,v_until,v_drive_until,
+             CASE WHEN isfinite(c.worm_applied_until) THEN c.worm_applied_until END),
+           worm_applied_until=CASE WHEN v_worm='compliance' AND v_mode='compliance'
+                                   THEN NULL ELSE c.worm_applied_until END
+     WHERE (c.scope_key,c.sha256)=(v_chunk.scope_key,v_chunk.sha256)
+       AND c.scope_key='g' AND EXISTS (
+         SELECT 1 FROM public.chat_message_attachments a
+         JOIN public.chat_messages m ON m.id=a.message_id AND m.channel_id=a.channel_id
+         JOIN public.drive_file_versions v ON v.id=a.version_id AND v.file_node_id=a.file_node_id
+         JOIN public.drive_version_chunks vc ON vc.version_id=v.id AND vc.stream='content'
+         WHERE a.channel_id=p_channel_id AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256
+       );
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'chat attachment retention changed'
+        USING ERRCODE='BZ195', HINT='{"type":"invalidArguments"}';
+    END IF;
+  END LOOP;
 END;
 $$;
 
-SELECT apply_worker_ownership('chat_channel_set_classification(BIGINT, BIGINT, TEXT)'::regprocedure);
+DO $$
+BEGIN
+  PERFORM public.apply_worker_ownership('public.chat_channel_set_classification(bigint,bigint,text)'::regprocedure);
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname='setjoin_app') THEN
+    REVOKE EXECUTE ON FUNCTION public.chat_channel_set_classification(bigint,bigint,text) FROM setjoin_app;
+  END IF;
+END;
+$$;

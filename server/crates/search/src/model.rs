@@ -402,8 +402,8 @@ impl NormalizedQuery {
             });
         }
         if input
-            .bytes()
-            .any(|b| b == 0 || (b < 0x20 && !b.is_ascii_whitespace()))
+            .chars()
+            .any(|c| c.is_control() && !c.is_ascii_whitespace())
         {
             return Err(QueryValidationError::ControlCharacter);
         }
@@ -739,6 +739,27 @@ pub trait SearchIndexer: Send + Sync {
 
     fn commit_generation<'a>(&'a self) -> BoxFuture<'a, Result<u64, SearchError>>;
 
+    /// Capture the epoch, schema and purge count before hydrating a batch.
+    fn upsert_fence(&self) -> Option<(u64, String, u64)> {
+        None
+    }
+
+    fn upsert_batch_fenced<'a>(
+        &'a self,
+        docs: &'a [IndexDocument],
+        lease_lost: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        fence: Option<(u64, String, u64)>,
+    ) -> BoxFuture<'a, Result<usize, SearchError>> {
+        if fence.is_some() {
+            return Box::pin(async {
+                Err(SearchError::Unavailable(
+                    "unsupported upsert fence".to_owned(),
+                ))
+            });
+        }
+        self.upsert_batch_checked(docs, lease_lost)
+    }
+
     /// Lease-fenced variant of [`Self::upsert_batch`]: checks `lease_lost`
     /// inside the critical commit/publication section before mutating on-disk state.
     fn upsert_batch_checked<'a>(
@@ -825,8 +846,7 @@ pub trait SearchIndexer: Send + Sync {
         })
     }
 
-    /// Reload `CURRENT` on disk if an external process (e.g. online `mailctl search rebuild`)
-    /// atomically published a strictly newer epoch.
+    /// Refresh the local index after an external rebuild or purge.
     fn reload_if_disk_epoch_advanced(&self) -> Result<bool, SearchError> {
         Ok(false)
     }

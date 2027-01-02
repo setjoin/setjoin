@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { Badge, CommandBar, type CommandBarItem } from '$lib/components/ui';
-	import { locale } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { pdfLabels } from '$lib/pdf/labels';
 	import { redactionStatus } from '$lib/pdf/operations';
 	import type { PdfCommand, PdfHistory, RedactionEvidence } from '$lib/pdf/types';
@@ -20,10 +20,14 @@
 	const status = $derived(redactionStatus(evidence));
 
 	function action(id: PdfCommand, disabled: boolean, priority = 0): CommandBarItem {
+		const deleted = page?.deleted;
 		return {
 			id, disabled, priority,
-			label: id === 'toggleDelete' && page?.deleted ? labels.restore : labels[id],
-			onclick: () => onCommand(id)
+			label: id === 'toggleDelete' && deleted ? labels.restore : labels[id],
+			onclick: () => {
+				if (id === 'toggleDelete' && deleted !== page?.deleted) return;
+				onCommand(id);
+			}
 		};
 	}
 
@@ -39,7 +43,7 @@
 
 <header>
 	<div class="heading">
-		<h1>PdfSet / <span lang="zh">版集</span></h1>
+		<h1>PdfSet / <span lang="zh">{t('suite.app.pdf.formal')}</span></h1>
 		<div class="verification" role="status" data-redaction-status={status}>
 			{labels.verification}
 			<Badge

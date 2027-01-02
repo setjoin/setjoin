@@ -69,7 +69,10 @@
 	const palette = ['var(--accent)', 'var(--tag-teal-fg)', 'var(--tag-orange-fg)',
 		'var(--tag-rose-fg)', 'var(--tag-purple-fg)', 'var(--tag-blue-fg)'];
 	const color = (i: number) => palette[i % palette.length];
-	const tickLabel = (value: number) => Number(value.toPrecision(4)).toString();
+	function tickLabel(value: number) {
+		const rounded = Number(value.toPrecision(4));
+		return String(Number.isFinite(rounded) ? rounded : value);
+	}
 </script>
 
 <script lang="ts">
@@ -97,6 +100,7 @@
 	});
 
 	function navigate(event: KeyboardEvent, index: number) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		let next: number;
 		switch (event.key) {
 			case 'ArrowRight': next = (index + 1) % tabs.length; break;
@@ -121,7 +125,22 @@
 		});
 		return copy;
 	}
-	let draft = $derived(createDraft(revoked ? undefined : chart, readOnly || revoked));
+	const invalidSeries = $derived.by(() => {
+		if (revoked) return false;
+		if (!Array.isArray(chart.series)) return true;
+		for (const series of chart.series) {
+			if (typeof series?.visible !== 'boolean' || typeof series.label !== 'string' ||
+				typeof series.range !== 'string' || (series.categories !== undefined && typeof series.categories !== 'string')) return true;
+		}
+		return false;
+	});
+	const invalidMetadata = $derived(!revoked && (typeof chart.title !== 'string' || typeof chart.subtitle !== 'string' ||
+		(chart.axis !== null && (typeof chart.axis?.min !== 'number' || typeof chart.axis?.max !== 'number'))));
+	const unsupported = $derived(!revoked && (!types.includes(chart.type) || !positions.includes(chart.legend) ||
+		invalidSeries || invalidMetadata));
+	const chartSource = $derived(revoked || unsupported ? undefined : chart);
+	const chartLocked = $derived(readOnly || revoked || unsupported);
+	let draft = $derived(createDraft(chartSource, chartLocked));
 	let disabled = $derived(draft.locked || draft.saving);
 	let pie = $derived(draft.type === 'pie');
 	let manual = $derived(!pie && !draft.auto);
@@ -253,7 +272,7 @@
 <Drawer open mode="overlay" size="wide" title="Chart inspector" lightDismiss={false}
 	onClose={() => { if (!draft.saving) onCancel(); }}>
 	<div class="inspector">
-		{#if !revoked}
+		{#if !revoked && !unsupported}
 			<figure>
 				<figcaption>
 					<strong>{draft.title.trim() || 'Untitled chart'}</strong>
@@ -411,14 +430,17 @@
 			</div>
 		{/if}
 		<p role="status" aria-live="polite" aria-atomic="true" class:problem={!!error && !draft.locked}>
-			{revoked ? 'Access to this chart was revoked.' : readOnly ? 'Read-only chart.' : draft.saving ? 'Saving chart…'
+			{revoked ? 'Access to this chart was revoked.' : invalidSeries ? 'Invalid chart series.'
+				: invalidMetadata ? 'Invalid chart titles or axis bounds.'
+				: unsupported ? 'Unsupported chart type or legend position.'
+				: readOnly ? 'Read-only chart.' : draft.saving ? 'Saving chart…'
 				: error || `${visible.length} of ${draft.series.length} series visible.`}
 		</p>
 		{#if draft.failed}<p class="problem" role="alert">Could not save the chart. Try again.</p>{/if}
 	</div>
 	{#snippet footer()}
 		<Button variant="secondary" onclick={onCancel} disabled={draft.saving}>{draft.locked ? 'Done' : 'Cancel'}</Button>
-		{#if !revoked}
+		{#if !revoked && !unsupported}
 			<Button disabled={disabled || !!error} onclick={() => void save()}>Save chart</Button>
 		{/if}
 	{/snippet}

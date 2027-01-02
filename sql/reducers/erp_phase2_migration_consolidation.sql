@@ -20,7 +20,24 @@ BEGIN
   IF (OLD.state='staging' AND NEW.state IN ('frozen','rolled_back'))
      OR (OLD.state='frozen' AND NEW.state IN ('cutover','rolled_back'))
      OR (OLD.state='cutover' AND NEW.state='rolled_back') THEN
-    RETURN NEW;
+    IF NEW.state='rolled_back' THEN
+      RETURN NEW;
+    END IF;
+    -- BEFORE UPDATE holds the batch row against the mapping guard's SHARE lock.
+    -- Recheck on both transitions, including batches frozen before party validation.
+    IF EXISTS (
+      SELECT 1 FROM public.erp_migration_mappings m
+      WHERE m.tenant_id=OLD.tenant_id AND m.company_id=OLD.company_id AND m.batch_id=OLD.batch_id
+    ) AND NOT EXISTS (
+      SELECT 1 FROM public.erp_migration_mappings m
+      WHERE m.tenant_id=OLD.tenant_id AND m.company_id=OLD.company_id AND m.batch_id=OLD.batch_id
+        AND m.entity_kind='party' AND NOT EXISTS (
+          SELECT 1 FROM public.erp_parties p
+          WHERE p.tenant_id=m.tenant_id AND p.company_id=m.company_id AND p.party_id=m.target_id
+        )
+    ) THEN
+      RETURN NEW;
+    END IF;
   END IF;
   RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
 END;
@@ -35,6 +52,13 @@ BEGIN
     WHERE tenant_id=NEW.tenant_id AND company_id=NEW.company_id AND batch_id=NEW.batch_id
       AND NOT write_fenced FOR SHARE;
   IF NOT FOUND THEN
+    RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
+  END IF;
+  -- Keep the column constraints' errors for null and nonpositive target IDs.
+  IF NEW.entity_kind='party' AND NEW.target_id>0 AND NOT EXISTS (
+    SELECT 1 FROM public.erp_parties p
+    WHERE p.tenant_id=NEW.tenant_id AND p.company_id=NEW.company_id AND p.party_id=NEW.target_id
+  ) THEN
     RAISE EXCEPTION 'ERP access denied' USING ERRCODE='42501';
   END IF;
   RETURN NEW;
@@ -132,6 +156,8 @@ BEGIN
            p_debit_minor,p_credit_minor,v_member.user_id
     FROM public.erp_consolidation_groups g
     JOIN public.erp_companies c ON c.tenant_id=g.tenant_id AND c.company_id=p_counterparty_company_id
+    JOIN public.erp_consolidation_groups peer ON peer.tenant_id=c.tenant_id AND peer.company_id=c.company_id
+      AND peer.group_code=g.group_code AND peer.currency_code=g.currency_code
     WHERE g.tenant_id=v_member.tenant_id AND g.company_id=v_member.company_id AND g.group_id=p_group_id
       AND c.company_id <> g.company_id AND c.is_active FOR SHARE OF c
     RETURNING elimination_id INTO v_id;

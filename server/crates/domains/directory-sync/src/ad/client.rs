@@ -3,7 +3,10 @@
 //! Transport is implicit TLS on port 636 (the legacy handler path has no other
 //! mode); servers come from `ad_sync_ldap_host` or from DNS SRV discovery of
 //! `_ldap._tcp.<domain>`, and a bind never happens on a plain connection.
-use crate::ldap::client::{first_value, normalize_dn, search_paged, ClientError, LdapClient};
+use super::AdCheckpoint;
+use crate::ldap::client::{
+    first_value, normalize_dn, search_paged, text_value, validate_scalar, ClientError, LdapClient,
+};
 use crate::ldap::filter;
 use ldap3::{Ldap, Scope, SearchEntry, SearchOptions};
 use std::collections::HashMap;
@@ -285,6 +288,9 @@ impl AdClient {
         } else {
             vec![override_host.to_owned()]
         };
+        if hosts.iter().any(|host| host.trim().is_empty()) {
+            return Err("AD endpoint is invalid".into());
+        }
         Ok(Self {
             base_dn: domain_to_base_dn(domain),
             bind_dn: bind_dn.into(),
@@ -312,7 +318,7 @@ impl AdClient {
         if cfg.subject_attribute != SUBJECT_ATTRIBUTE && cfg.subject_attribute != CONSISTENCY_GUID {
             return Err("AD immutable subject attribute is invalid".into());
         }
-        if !cfg.user_filter.is_empty() && filter::compile(&cfg.user_filter).is_none() {
+        if crate::ldap::admit_filter(&cfg.user_filter).is_err() {
             return Err("AD user filter is invalid".into());
         }
         Ok(Self {
@@ -356,9 +362,42 @@ impl AdClient {
         Err(ClientError::Connect("all AD servers unreachable".into()))
     }
 
-    /// Search every user changed at or after `cursor`, with manager anchors
-    /// resolved; also the highest `uSNChanged` seen.
+    /// A bare USN cannot prove which controller supplied it, even with one
+    /// configured host. Legacy callers must enumerate from zero.
     pub async fn search_users(
+        &self,
+        ldap: &mut Ldap,
+        cursor: i64,
+    ) -> Result<(Vec<AdUser>, i64), ClientError> {
+        if cursor < 0 {
+            return Err(ClientError::Search("invalid AD checkpoint".into()));
+        }
+        self.search_since(ldap, 0).await
+    }
+
+    /// Persist the returned checkpoint only after applying the whole batch.
+    /// Resolve the controller on the same bound connection used for paging.
+    pub async fn search_users_with_checkpoint(
+        &self,
+        ldap: &mut Ldap,
+        previous: Option<AdCheckpoint>,
+    ) -> Result<(Vec<AdUser>, AdCheckpoint), ClientError> {
+        let mut checkpoint = match invocation_id(ldap).await? {
+            Some(id) => AdCheckpoint::resume(previous, id),
+            // A directory without controller metadata can only do full reads.
+            // Never downgrade an existing bound checkpoint on a missing lookup.
+            None if previous.and_then(|saved| saved.invocation_id).is_none() => AdCheckpoint {
+                invocation_id: None,
+                usn: 0,
+            },
+            None => return Err(ClientError::Search("AD: missing dsServiceName".into())),
+        };
+        let (users, high) = self.search_since(ldap, checkpoint.usn).await?;
+        checkpoint.usn = high;
+        Ok((users, checkpoint))
+    }
+
+    async fn search_since(
         &self,
         ldap: &mut Ldap,
         cursor: i64,
@@ -374,7 +413,7 @@ impl AdClient {
             .map(str::to_owned)
             .collect();
         let mut users = vec![];
-        let mut max_usn = 0i64;
+        let mut max_usn = cursor;
         let entries = search_pages(ldap, &self.base_dn, &filter, attrs).await?;
         for entry in &entries {
             let (user, include) = user_from_entry(entry, &self.subject_attribute)?;
@@ -422,6 +461,7 @@ impl AdClient {
             }
             for entry in entries {
                 let entry = SearchEntry::construct(entry);
+                validate_scalar(&entry, &self.subject_attribute)?;
                 let subject = immutable_subject(&entry, &self.subject_attribute);
                 if !subject.is_empty() {
                     by_dn.insert(normalize_dn(&entry.dn), subject);
@@ -448,7 +488,7 @@ impl AdClient {
         guid: &str,
     ) -> Result<String, ClientError> {
         let raw = guid_from_string(guid)
-            .ok_or_else(|| ClientError::Search(format!("AD user lookup: invalid objectGUID")))?;
+            .ok_or_else(|| ClientError::Search("AD user lookup: invalid objectGUID".into()))?;
         let filter_text = format!("(objectGUID={})", escape_binary_filter(&raw));
         let (entries, status) = ldap
             .with_timeout(TIMEOUT)
@@ -463,17 +503,16 @@ impl AdClient {
                 status.rc, status.text
             )));
         }
-        if entries.is_empty() {
-            return Err(ClientError::Search(
-                "AD user lookup: no entry matched objectGUID".into(),
-            ));
-        }
-        if entries.len() > 1 {
+        let mut entries = entries.into_iter();
+        let entry = entries.next().ok_or_else(|| {
+            ClientError::Search("AD user lookup: no entry matched objectGUID".into())
+        })?;
+        if entries.next().is_some() {
             return Err(ClientError::Search(
                 "AD user lookup: multiple entries matched objectGUID".into(),
             ));
         }
-        let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
+        let entry = SearchEntry::construct(entry);
         if entry.dn.trim().is_empty() {
             return Err(ClientError::Search(
                 "AD user lookup: matched entry has empty DN".into(),
@@ -576,6 +615,58 @@ impl AdClient {
     }
 }
 
+/// RootDSE names the local NTDS Settings object. Its invocationId changes
+/// when a controller is restored, even if the server name stays the same.
+async fn invocation_id(ldap: &mut Ldap) -> Result<Option<[u8; 16]>, ClientError> {
+    let Some(root) = read_base(ldap, "", "(dsServiceName=*)", "dsServiceName").await? else {
+        return Ok(None);
+    };
+    let dn = text_value(&root, "dsServiceName")
+        .filter(|dn| !dn.trim().is_empty())
+        .ok_or_else(|| ClientError::Search("AD: missing dsServiceName".into()))?;
+    let settings = read_base(ldap, dn, "(objectClass=nTDSDSA)", "invocationId")
+        .await?
+        .ok_or_else(|| ClientError::Search("AD: missing NTDS settings".into()))?;
+    let id: [u8; 16] = raw_value(&settings, "invocationId")
+        .try_into()
+        .map_err(|_| ClientError::Search("AD: invalid invocationId".into()))?;
+    if id == [0; 16] {
+        return Err(ClientError::Search("AD: nil invocationId".into()));
+    }
+    Ok(Some(id))
+}
+
+async fn read_base(
+    ldap: &mut Ldap,
+    dn: &str,
+    filter: &str,
+    attr: &str,
+) -> Result<Option<SearchEntry>, ClientError> {
+    let result = ldap
+        .with_timeout(TIMEOUT)
+        .with_search_options(SearchOptions::new().timelimit(30).sizelimit(1))
+        .search(dn, Scope::Base, filter, vec![attr])
+        .await
+        .map_err(|e| ClientError::Search(format!("AD controller lookup: {e}")))?;
+    let mut entries = result.0.into_iter();
+    let invalid = || ClientError::Search("AD: cannot identify controller".into());
+    if result.1.rc != 0 {
+        return Err(invalid());
+    }
+    let Some(entry) = entries.next() else {
+        return Ok(None);
+    };
+    if entries.next().is_some() {
+        return Err(invalid());
+    }
+    let entry = SearchEntry::construct(entry);
+    if !entry.dn.eq_ignore_ascii_case(dn) {
+        return Err(invalid());
+    }
+    validate_scalar(&entry, attr)?;
+    Ok(Some(entry))
+}
+
 /// The paged loop of `SearchUsers`, bounded by `MAX_SEARCH_PAGES` requests.
 async fn search_pages(
     ldap: &mut Ldap,
@@ -616,13 +707,19 @@ fn raw_value(entry: &SearchEntry, name: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-fn all_values(entry: &SearchEntry, name: &str) -> Vec<String> {
-    entry
-        .attrs
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default()
+fn all_values(entry: &SearchEntry, name: &str) -> Result<Vec<String>, ClientError> {
+    let mut sets = entry.attrs.iter().filter(|(key, _)| {
+        key.split(';')
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case(name))
+    });
+    match (sets.next(), sets.next()) {
+        (None, None) => Ok(Vec::new()),
+        (Some((key, values)), None) if key.eq_ignore_ascii_case(name) => Ok(values.clone()),
+        _ => Err(ClientError::Search(format!(
+            "AD: incomplete or ambiguous {name}"
+        ))),
+    }
 }
 
 /// Go `immutableSubject`: `objectGUID` as GUID text, `msDS-ConsistencyGuid` as
@@ -641,6 +738,13 @@ fn immutable_subject(entry: &SearchEntry, attribute: &str) -> String {
 /// Go `userFromEntry`; `include` is false for an unparsable `uSNChanged`
 /// (logged and skipped, #183) and an unparsable `userAccountControl` is a logged fail-closed error.
 fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool), ClientError> {
+    crate::ldap::client::validate_text(entry, Some(attribute))?;
+    validate_scalar(entry, attribute)?;
+    for name in USER_ATTRS {
+        if name != "proxyAddresses" {
+            validate_scalar(entry, name)?;
+        }
+    }
     let get = |name: &str| first_value(entry, name);
     let mut user = AdUser {
         dn: entry.dn.clone(),
@@ -655,12 +759,11 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
         title: get("title"),
         manager_dn: get("manager"),
         phone: get("telephoneNumber"),
-        proxy_addresses: all_values(entry, "proxyAddresses"),
+        proxy_addresses: all_values(entry, "proxyAddresses")?,
         ..Default::default()
     };
-    let uac = get("userAccountControl");
-    if !uac.is_empty() {
-        let value = sscanf_d(&uac).ok_or_else(|| {
+    if let Some(uac) = text_value(entry, "userAccountControl") {
+        let value = sscanf_d(uac).ok_or_else(|| {
             eprintln!(
                 "setjoin-gateway: ad-sync: refusing AD entry with unparsable userAccountControl dn={:?} value={:?}",
                 entry.dn, uac
@@ -669,9 +772,8 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
         })?;
         user.disabled = value & 2 != 0;
     }
-    let usn = get("uSNChanged");
-    if !usn.is_empty() {
-        match sscanf_d(&usn) {
+    if let Some(usn) = text_value(entry, "uSNChanged") {
+        match sscanf_d(usn) {
             Some(n) => user.usn_changed = n,
             None => {
                 eprintln!(
@@ -715,6 +817,110 @@ pub fn known_manager_subjects(users: &mut [AdUser]) -> (HashMap<String, String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_ad_anchor_cursor_and_disable_flag_abort_the_entry() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::from([(
+                "proxyAddresses".into(),
+                vec!["SMTP:a@example.org".into(), "smtp:b@example.org".into()],
+            )]),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let (user, include) = user_from_entry(&entry, SUBJECT_ATTRIBUTE).unwrap();
+        assert!(include);
+        assert_eq!(user.proxy_addresses.len(), 2);
+        for (key, values) in [
+            ("uSNChanged", ["1", "2"]),
+            ("userAccountControl", ["512", "514"]),
+            ("mail", ["a@example.org", "b@example.org"]),
+            ("userPrincipalName", ["a@example.org", "b@example.org"]),
+            ("sAMAccountName", ["alice", "bob"]),
+            ("manager", ["cn=Alice", "cn=Bob"]),
+        ] {
+            entry
+                .attrs
+                .insert(key.into(), values.map(String::from).into());
+            assert!(matches!(
+                user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+                Err(ClientError::Search(_))
+            ));
+            entry.attrs.remove(key);
+        }
+        entry
+            .attrs
+            .insert("OBJECTGUID".into(), vec!["a".repeat(16)]);
+        assert!(matches!(
+            user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+            Err(ClientError::Search(_))
+        ));
+    }
+
+    #[test]
+    fn ad_proxy_addresses_require_one_complete_attribute() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let decode = |entry: &SearchEntry| user_from_entry(entry, SUBJECT_ATTRIBUTE);
+        let key = "PROXYADDRESSES;range=0-1499";
+        let alias = "smtp:a@example.org";
+        entry.attrs.insert(key.into(), vec![alias.into()]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
+        entry.attrs.insert("proxyAddresses".into(), vec![]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
+        entry.attrs.remove(key);
+        entry
+            .attrs
+            .insert("PROXYADDRESSES".into(), vec![alias.into()]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
+    }
+
+    #[test]
+    fn empty_ad_numbers_follow_parse_failures_instead_of_absent_defaults() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let decode = |entry: &SearchEntry| user_from_entry(entry, SUBJECT_ATTRIBUTE);
+        assert!(matches!(decode(&entry), Ok((user, true)) if !user.disabled));
+        entry
+            .attrs
+            .insert("UserAccountControl".into(), vec![String::new()]);
+        assert!(matches!(decode(&entry), Err(ClientError::Search(_))));
+        entry
+            .attrs
+            .insert("UserAccountControl".into(), vec!["514".into()]);
+        entry.attrs.insert("USNCHANGED".into(), vec![String::new()]);
+        assert!(matches!(decode(&entry), Ok((_, false))));
+        entry.attrs.insert("USNCHANGED".into(), vec!["7".into()]);
+        assert!(
+            matches!(decode(&entry), Ok((user, true)) if user.disabled && user.usn_changed == 7)
+        );
+    }
+
+    #[test]
+    fn binary_guid_does_not_mask_undecodable_ad_fields() {
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::from([("objectGUID".into(), vec![vec![0xff; 16]])]),
+        };
+        let (user, include) = user_from_entry(&entry, SUBJECT_ATTRIBUTE).unwrap();
+        assert!(include);
+        assert_eq!(user.object_guid, "ffffffff-ffff-ffff-ffff-ffffffffffff");
+        for name in ["UserAccountControl", "uSNChanged", "proxyAddresses"] {
+            entry.bin_attrs.insert(name.into(), vec![vec![0xff]]);
+            assert!(matches!(
+                user_from_entry(&entry, SUBJECT_ATTRIBUTE),
+                Err(ClientError::Search(_))
+            ));
+            entry.bin_attrs.remove(name);
+        }
+    }
 
     #[test]
     fn sscanf_matches_go() {

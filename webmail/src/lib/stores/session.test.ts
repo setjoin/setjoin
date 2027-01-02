@@ -71,6 +71,28 @@ describe('effectiveCaps', () => {
 			endMailLogin();
 		}
 	});
+	it('does not retry withdrawn browser discovery when credentials rotate', async () => {
+		updateMailIdentity({
+			userId: 17, email: 'member@example.test', accountType: 'member', hasMailbox: true
+		}, true, false);
+		try {
+			const pending = Promise.withResolvers<Response>();
+			vi.mocked(httpRequest).mockReturnValueOnce(pending.promise)
+				.mockResolvedValueOnce(Response.json({ effectiveCapabilities: { apps: { mail: true } } }));
+			const loading = loadSessionStore();
+			jmapSession.set(null);
+			rotateMailCredentials();
+			pending.resolve(Response.json({ state: 'obsolete' }));
+			await loading;
+			expect(httpRequest).toHaveBeenCalledOnce();
+			expect(get(jmapSession)).toBeNull();
+			expect(get(effectiveCaps).enabledApps).toEqual([]);
+			expect(get(sessionResolved)).toBe(true);
+		} finally {
+			endMailLogin();
+		}
+	});
+
 	it.each([['logout', endMailLogin], ['rotation', rotateMailCredentials]] as const)('ignores stale discovery and completion after %s', async (_, invalidate) => {
 		const pending = Promise.withResolvers<Response>();
 		vi.mocked(httpRequest).mockReturnValueOnce(pending.promise);
@@ -91,6 +113,22 @@ describe('effectiveCaps', () => {
 		pending.resolve(Response.json({ state: 'old' }));
 		await first;
 		expect(get(jmapSession)?.state).toBe('new');
+		expect(get(sessionResolved)).toBe(true);
+	});
+
+	it('keeps an explicit capability withdrawal during browser discovery body decoding', async () => {
+		const body = Promise.withResolvers<unknown>();
+		const response = Response.json({});
+		const decode = vi.spyOn(response, 'json').mockReturnValueOnce(body.promise);
+		vi.mocked(httpRequest).mockResolvedValueOnce(response);
+		const loading = loadSessionStore();
+		await vi.waitFor(() => expect(decode).toHaveBeenCalledOnce());
+		jmapSession.set(null);
+		expect(vi.mocked(httpRequest).mock.calls[0][1]?.stillCurrent?.()).toBe(false);
+		body.resolve({ state: 'obsolete', effectiveCapabilities: { apps: { mail: true } } });
+		await loading;
+		expect(get(jmapSession)).toBeNull();
+		expect(get(effectiveCaps).enabledApps).toEqual([]);
 		expect(get(sessionResolved)).toBe(true);
 	});
 

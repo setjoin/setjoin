@@ -5,6 +5,7 @@
 // HTML body always still passes DOMPurify sanitize (renderEmailBodyHTML); a
 // trusted sender never bypasses the sanitizer (see sanitize.test.ts).
 
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 import { typedFetch, httpRequest } from '$lib/http';
 import { registerAuthSessionTeardown } from '$lib/stores/auth';
 
@@ -55,6 +56,13 @@ class ImageTrustStore {
 	// Bumped on optimistic local mutations. A load that started before a mutation
 	// must not overwrite that mutation with its older server snapshot.
 	#mutationEpoch = 0;
+	// A re-add retires the rollback row, but the DELETE can still race a GET.
+	#pendingDeletes = 0;
+	// Overlapping removals share the original row until every request settles.
+	#removals = new SvelteMap<string, {
+		pending: number; index: number; removed: TrustedSender | null; unconfirmed: boolean;
+	}>();
+	#additions = new SvelteMap<string, { pending: number }>();
 
 	has(sender: string): boolean {
 		const s = sender.trim().toLowerCase();
@@ -65,6 +73,9 @@ class ImageTrustStore {
 	reset(): void {
 		this.#generation += 1;
 		this.#mutationEpoch += 1;
+		this.#pendingDeletes = 0;
+		this.#removals.clear();
+		this.#additions.clear();
 		this.#loading = null;
 		this.senders = [];
 		this.loaded = false;
@@ -85,7 +96,7 @@ class ImageTrustStore {
 				if (generation !== this.#generation) return;
 				// A local add/remove happened while this read was in flight; keep the
 				// newer local state instead of replacing it with the stale snapshot.
-				if (mutationEpoch !== this.#mutationEpoch) return;
+				if (mutationEpoch !== this.#mutationEpoch || this.#pendingDeletes || this.#additions.size) return;
 				if (!isTrustedSenderList(data)) return;
 				this.senders = data.senders;
 				this.loaded = true;
@@ -105,12 +116,15 @@ class ImageTrustStore {
 	async add(sender: string): Promise<void> {
 		const s = sender.trim().toLowerCase();
 		if (!s) return;
-		const generation = this.#generation;
-		const had = this.has(s);
-		if (!had) {
+		if (this.#removals.delete(s)) this.loaded = false;
+		let addition = this.#additions.get(s);
+		if (!this.has(s)) {
+			addition = { pending: 0 };
+			this.#additions.set(s, addition);
 			this.#mutationEpoch += 1;
-			this.senders = [{ sender: s, createdAt: new Date().toISOString() }, ...this.senders];
+			this.senders = [{ sender: s, createdAt: new SvelteDate().toISOString() }, ...this.senders];
 		}
+		if (addition) addition.pending++;
 		try {
 			await typedFetch('/api/settings/trusted-senders', {
 				method: 'POST',
@@ -118,12 +132,13 @@ class ImageTrustStore {
 				body: JSON.stringify({ sender: s }),
 				loginRedirect: null
 			});
+			if (addition && this.#additions.get(s) === addition) {
+				this.#additions.delete(s);
+				this.#mutationEpoch++;
+			}
 		} catch (e) {
-			if (
-				!had &&
-				generation === this.#generation &&
-				this.senders.some((r) => r.sender === s)
-			) {
+			if (addition && this.#additions.get(s) === addition && --addition.pending === 0) {
+				this.#additions.delete(s);
 				this.#mutationEpoch += 1;
 				this.senders = this.senders.filter((r) => r.sender !== s);
 			}
@@ -140,38 +155,47 @@ class ImageTrustStore {
 	async remove(sender: string, signal?: AbortSignal): Promise<void> {
 		const s = sender.trim().toLowerCase();
 		const generation = this.#generation;
-		const index = this.senders.findIndex((r) => r.sender === s);
-		const removed = index >= 0 ? this.senders[index] : null;
-		if (removed) {
-			this.#mutationEpoch += 1;
-			this.senders = this.senders.filter((r) => r.sender !== s);
+		// A pending GET may contain this sender even when the cache is empty.
+		this.#mutationEpoch++;
+		let removal = this.#removals.get(s);
+		if (!removal) {
+			const index = this.senders.findIndex((r) => r.sender === s);
+			removal = {
+				pending: 0, index, removed: this.senders[index] ?? null, unconfirmed: this.#additions.delete(s)
+			};
+			this.#removals.set(s, removal);
+			if (removal.removed) this.senders = this.senders.filter((r) => r.sender !== s);
 		}
+		removal.pending++;
+		this.#pendingDeletes++;
 		try {
 			await httpRequest(`/api/settings/trusted-senders/${encodeURIComponent(s)}`, {
 				method: 'DELETE',
 				loginRedirect: null,
 				signal
 			});
+			removal.removed = null;
 		} catch (e) {
-			if (generation === this.#generation) {
-				if (isDefiniteServerRejection(e)) {
-					// Restore only this failed row at its original position, so another
-					// concurrent confirmed removal is never resurrected by a stale snapshot.
-					if (removed && !this.senders.some((r) => r.sender === s)) {
-						this.#mutationEpoch += 1;
-						const next = [...this.senders];
-						next.splice(Math.min(index, next.length), 0, removed);
-						this.senders = next;
-					}
-				} else {
-					// The remote outcome is unknown and server trust may already be
-					// revoked. Keep the row removed and fail closed: invalidate the
-					// cache so auto-loading cannot use stale trust until a fresh GET.
-					this.#mutationEpoch += 1;
-					this.loaded = false;
-				}
+			if (this.#removals.get(s) === removal && (removal.unconfirmed || !isDefiniteServerRejection(e))) {
+				removal.removed = null;
+				this.loaded = false;
 			}
 			throw e;
+		} finally {
+			if (generation === this.#generation) {
+				this.#pendingDeletes--;
+				// Also discard reads started while the DELETE was pending.
+				this.#mutationEpoch += 1;
+			}
+			if (this.#removals.get(s) === removal && --removal.pending === 0) {
+				this.#removals.delete(s);
+				const { removed, index } = removal;
+				if (removed && !this.has(s)) {
+					const next = [...this.senders];
+					next.splice(Math.min(index, next.length), 0, removed);
+					this.senders = next;
+				}
+			}
 		}
 	}
 }

@@ -141,6 +141,10 @@ pub fn valid_offline_window(value: &str) -> bool {
     matches!(value, "7d" | "30d" | "90d" | "180d" | "365d" | "all")
 }
 
+fn view_payload(prefs: &str) -> String {
+    format!("view.put:{prefs}")
+}
+
 /// Store the validated preferences document in the actor's row.
 pub async fn view_put(
     factory: &TxFactory,
@@ -149,7 +153,7 @@ pub async fn view_put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
-    let env = user_envelope(user, operation, prefs);
+    let env = user_envelope(user, operation, &view_payload(prefs));
     factory
         .run_user_write_contract_pipelined(
             user,
@@ -240,6 +244,10 @@ pub async fn newsletter_get(
     )))
 }
 
+fn newsletter_payload(patch: &str) -> String {
+    format!("newsletter.put:{patch}")
+}
+
 pub async fn newsletter_put(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -247,7 +255,7 @@ pub async fn newsletter_put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
-    let env = user_envelope(user, operation, patch);
+    let env = user_envelope(user, operation, &newsletter_payload(patch));
     factory
         .run_user_write_contract_pipelined(
             user,
@@ -301,6 +309,16 @@ pub async fn signature_others(
 
 pub const MAX_SIGNATURES: i64 = 100;
 
+fn signature_payload(
+    alias: &str,
+    html: &str,
+    text: &str,
+    is_default: bool,
+    default_for: &str,
+) -> String {
+    serde_json::json!(["signature.put", alias, html, text, is_default, default_for]).to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn signature_put(
     factory: &TxFactory,
@@ -316,7 +334,7 @@ pub async fn signature_put(
     let env = user_envelope(
         user,
         operation,
-        &format!("signature.put:{alias}:{is_default}:{default_for}"),
+        &signature_payload(alias, html, text, is_default, default_for),
     );
     factory
         .run_user_write_contract_pipelined(
@@ -352,7 +370,26 @@ pub async fn signature_delete(
 
 #[cfg(test)]
 mod tests {
-    use super::undo_delay_int;
+    use super::{newsletter_payload, signature_payload, undo_delay_int, view_payload};
+
+    #[test]
+    fn view_replacement_and_newsletter_merge_bind_distinct_commands() {
+        let document = r#"{"bundleNewsletters":false}"#;
+        assert_ne!(view_payload(document), newsletter_payload(document));
+        assert_ne!(view_payload(document), view_payload("{}"));
+        assert_ne!(newsletter_payload(document), newsletter_payload("{}"));
+    }
+
+    #[test]
+    fn signature_payload_distinguishes_html_and_text_edits() {
+        let payload = |html: &str, text: &str| {
+            signature_payload("team@example.invalid", html, text, false, "none")
+        };
+        let original = payload("a:b", "c");
+        assert_ne!(original, payload("a", "c"));
+        assert_ne!(original, payload("a:b", "b:c"));
+        assert_ne!(original, payload("a", "b:c"));
+    }
 
     #[test]
     fn undo_delay_int_defaults_non_finite_and_out_of_range() {

@@ -89,9 +89,17 @@ fn telemetry_requires_canonical_fields_and_enforces_per_device_quota() {
     assert!(!limiter.admitted(42));
 }
 
+#[test]
+fn telemetry_denies_an_unrepresentable_quota_window() {
+    let limiter = TelemetryRateLimiter::new(1, Duration::MAX);
+    assert!(!limiter.admitted(42));
+}
+
 #[derive(Default)]
 struct MockSecEventStore {
     current_generation: Option<i32>,
+    cancel_on_claim: Option<tokio::sync::watch::Sender<bool>>,
+    sweeps: Mutex<Vec<&'static str>>,
     attempted: Mutex<Vec<(i64, i32)>>,
     claimed: Mutex<Vec<(Event, i32)>>,
     settled_done: Mutex<Vec<(i64, i32)>>,
@@ -111,7 +119,12 @@ impl SecurityEventStore for MockSecEventStore {
                 Some(g.remove(0))
             }
         };
-        Box::pin(async move { Ok(next) })
+        Box::pin(async move {
+            if let Some(cancel) = &self.cancel_on_claim {
+                cancel.send_replace(true);
+            }
+            Ok(next)
+        })
     }
     fn settle_done(&self, id: i64, gen: i32) -> BoxFuture<'_, Result<u64, String>> {
         self.attempted.lock().unwrap().push((id, gen));
@@ -150,9 +163,11 @@ impl SecurityEventStore for MockSecEventStore {
         _max_attempts: i32,
         _limit: i64,
     ) -> BoxFuture<'_, Result<(), String>> {
+        self.sweeps.lock().unwrap().push("exhausted");
         Box::pin(async { Ok(()) })
     }
     fn prune_delivered(&self) -> BoxFuture<'_, Result<u64, String>> {
+        self.sweeps.lock().unwrap().push("prune");
         Box::pin(async { Ok(0) })
     }
 }
@@ -206,6 +221,86 @@ async fn secevents_runner_settles_done_and_retry_over_store_seam() {
 }
 
 #[tokio::test]
+async fn secevents_sweeps_require_a_live_sink_and_no_cancellation() {
+    for (configured, cancelled) in [(false, false), (true, true), (true, false)] {
+        let sink = configured.then(|| Arc::new(MockSecSink) as Arc<dyn Sink>);
+        let runner = SecurityEventRunner::new(MockSecEventStore::default(), sink);
+        let (_tx, rx) = tokio::sync::watch::channel(cancelled);
+        assert!(!runner.terminalize_exhausted(&rx).await);
+        assert!(!runner.prune_delivered(&rx).await);
+        let sweeps = runner.store().sweeps.lock().unwrap();
+        if configured && !cancelled {
+            assert_eq!(*sweeps, ["exhausted", "prune"]);
+        } else {
+            assert!(sweeps.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn secevents_cancellation_during_claim_retries_without_starting_delivery() {
+    struct CountingSink(Mutex<usize>);
+    impl Sink for CountingSink {
+        fn deliver(&self, _: Event) -> SinkFuture<'_> {
+            *self.0.lock().unwrap() += 1;
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let event = Event {
+        id: 1,
+        event_type: "changed".into(),
+        payload: "{}".into(),
+        attempts: 1,
+    };
+    let store = MockSecEventStore {
+        cancel_on_claim: Some(tx),
+        claimed: Mutex::new(vec![(event, 10)]),
+        ..Default::default()
+    };
+    let sink = Arc::new(CountingSink(Mutex::new(0)));
+    let runner = SecurityEventRunner::new(store, Some(sink.clone()));
+    runner.tick(&rx).await;
+    assert_eq!(*sink.0.lock().unwrap(), 0);
+    assert!(runner.store().settled_done.lock().unwrap().is_empty());
+    assert_eq!(
+        *runner.store().settled_retry.lock().unwrap(),
+        [(1, 10, "delivery cancelled: context canceled".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn secevents_cancellation_settles_only_the_current_claim() {
+    struct StopOnDelivery(tokio::sync::watch::Sender<bool>);
+    impl Sink for StopOnDelivery {
+        fn deliver(&self, _: Event) -> SinkFuture<'_> {
+            Box::pin(async move {
+                self.0.send_replace(true);
+                Ok(())
+            })
+        }
+    }
+
+    let event = |id| Event {
+        id,
+        event_type: "changed".into(),
+        payload: "{}".into(),
+        attempts: 1,
+    };
+    let store = MockSecEventStore {
+        claimed: Mutex::new(vec![(event(1), 10), (event(2), 11)]),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let runner = SecurityEventRunner::new(store, Some(Arc::new(StopOnDelivery(tx))));
+    runner.tick(&rx).await;
+    let store = runner.store();
+    assert_eq!(*store.settled_done.lock().unwrap(), [(1, 10)]);
+    assert_eq!(*store.claimed.lock().unwrap(), [(event(2), 11)]);
+}
+
+#[tokio::test]
 async fn a_stale_delivery_cannot_complete_or_retry_the_new_lease() {
     let event = |attempts| Event {
         id: 1,
@@ -231,6 +326,7 @@ use setjoin_platform::setup_control::{SetupControlRunner, SetupControlStore};
 struct MockSetupStore {
     users: i64,
     domains: i64,
+    finish: Result<(), String>,
 }
 impl SetupControlStore for MockSetupStore {
     fn user_count(&self) -> setjoin_platform::setup_control::BoxFuture<'_, Result<i64, String>> {
@@ -264,7 +360,7 @@ impl SetupControlStore for MockSetupStore {
         _job: i64,
         _outcome: Option<&'a str>,
     ) -> setjoin_platform::setup_control::BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { self.finish.clone() })
     }
 }
 
@@ -273,6 +369,7 @@ async fn setup_control_rejects_bad_token_and_populated_system() {
     let store = MockSetupStore {
         users: 3,
         domains: 1,
+        finish: Ok(()),
     };
     let runner = SetupControlRunner::new(&store, None, "secret-setup-token");
     let request =
@@ -299,6 +396,41 @@ async fn setup_control_rejects_bad_token_and_populated_system() {
         )
         .await;
     assert_eq!(response.status(), 409);
+}
+
+#[tokio::test]
+async fn setup_restore_requires_confirmed_job_completion() {
+    use http_body_util::{BodyExt, Full};
+    use setjoin_backup::store::Store;
+
+    let directory = tempfile::tempdir().unwrap();
+    let bucket = directory.path().to_str().unwrap();
+    let primary = Store::driver("posix", "", "", bucket, "", "").unwrap();
+    let payload = serde_json::json!({
+        "provider": "posix", "bucket": bucket, "type": "config",
+        "access_key": "unused", "secret_key": "unused"
+    });
+    for (finish, status, label) in [
+        (Ok(()), 200, "completed"),
+        (Err("write failed".into()), 500, "failed"),
+    ] {
+        let store = MockSetupStore {
+            users: 0,
+            domains: 0,
+            finish,
+        };
+        let runner = SetupControlRunner::new(&store, Some(&primary), "test");
+        let request = hyper::Request::post("/setup/restore")
+            .header("x-setup-token", "test")
+            .body(Full::new(bytes::Bytes::from(payload.to_string())))
+            .unwrap();
+        let response = runner.handle(request).await;
+        assert_eq!(response.status(), status);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["restore_job_id"], 1);
+        assert_eq!(result["status"], label);
+    }
 }
 
 #[test]

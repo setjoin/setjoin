@@ -1,4 +1,5 @@
 // G12 Stage 0. Synthetic observations only. The server owns access and writes.
+import { SvelteMap } from 'svelte/reactivity';
 import type { ChatMessage, ChatSearchFilters } from '../chat/api';
 
 interface Viewer {
@@ -86,20 +87,22 @@ function readable(row: SearchMessage, channel: ChannelAccess): boolean {
 }
 
 function visibleMessages(access: MessageAccess | null, snapshot: MessageSnapshot) {
-	const visible = new Map<number, VisibleMessage>();
+	const visible = new SvelteMap<number, VisibleMessage>();
 	if (!access || !positive(access.userId) || !Number.isSafeInteger(access.sessionGeneration) ||
 		access.sessionGeneration < 0 || !sameViewer(access, snapshot)) return visible;
 
-	const channels = new Map<number, ChannelAccess | null>();
+	const channels = new SvelteMap<number, ChannelAccess | null>();
 	for (const channel of access.channels) {
+		if (!channel) return visible;
 		channels.set(channel.channelId, channels.has(channel.channelId) ? null : channel);
 	}
 
 	// Search keys by global ID, while a Chat jump uses (channelId, seq).
 	// Both must be unique among admitted rows before inspecting a body.
-	const candidates = new Map<number, SearchMessage | null>();
-	const positions = new Map<string, number>();
+	const candidates = new SvelteMap<number, SearchMessage | null>();
+	const positions = new SvelteMap<string, number>();
 	for (const row of snapshot.messages) {
+		if (!row) return visible;
 		const channel = channels.get(row.channelId);
 		if (!channel || !readable(row, channel)) continue;
 		const position = `${row.channelId}:${row.seq}`;

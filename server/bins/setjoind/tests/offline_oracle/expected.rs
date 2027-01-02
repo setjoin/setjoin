@@ -68,9 +68,11 @@ fn refusal(action: &str, label: &str, path: &str, repeated: bool) -> Option<Valu
             "null" | "duplicate-null" | "unknown-field" | "trailing" | "partial-qos" | "too-large"
             | "typed" | "fraction" | "invalid",
         ) => plain(400, "invalid JSON"),
-        ("ack", "spoofed-owner" | "typed" | "trailing" | "invalid" | "zero-id" | "over-limit") => {
-            plain(400, "device_id required")
-        }
+        (
+            "ack",
+            "spoofed-owner" | "typed" | "trailing" | "invalid" | "zero-id" | "negative-id"
+            | "over-limit",
+        ) => plain(400, "device_id required"),
         ("approve" | "deny" | "revoke" | "wipe", "foreign") => {
             transition("device 986002 not found")
         }
@@ -283,7 +285,7 @@ impl Call<'_> {
             "ack" => {
                 // Missing and foreign device IDs get the same public response,
                 // but the BZ101 rollback leaves no receipt or state change.
-                if !matches!(label, "missing" | "negative-id" | "foreign") {
+                if !matches!(label, "missing" | "foreign") {
                     let (actor, id, device) = if label == "peer-ack" {
                         (fx.b.user, 986002, 985011)
                     } else {

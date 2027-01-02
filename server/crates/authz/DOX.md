@@ -45,18 +45,21 @@ ownership key. Normal and narrow attachment verification retain the claim only
 after signature/type checks. Authority still comes from the sealed user/mailbox
 and each family's live grants and target predicates.
 
-## ES256 verification on ring (#388)
+## EC verification on ring (#388)
 
-`es256::VerifyingKey` verifies ES256 with `ring` (`ECDSA_P256_SHA256_FIXED`);
-p256 0.13 was removed. `jwks::parse` validates each JWK point once with
-ring's public-point check (on the curve, coordinates below the field prime),
-run through an ephemeral ECDH agreement because ring exposes the check no
-other way. Invalid keys are skipped as before. `token::signed_claims` rejects
-a signature that is not 64 bytes before the key lookup. `ring` rejects `r`
-or `s` outside `[1, n-1]` after the lookup. The tests cover independently signed
-inputs in `tests/fixtures/jwt-signatures.json`, high-S values, malformed
-signatures and off-curve JWKS points. Test signers use p256 0.14 (RustCrypto
-signs, ring verifies).
+`es256::VerifyingKey` binds each uncompressed public point to ES256 on
+P-256 or ES384 on P-384. Ring checks points during JWK parsing. The curve
+determines the required coordinate and signature widths. A declared JWK
+algorithm must agree with the curve. A token or DPoP proof must declare
+that exact algorithm. Reject a wrong signature length before looking up
+the key. Reject duplicate key IDs and private or ambiguous JWK material.
+
+The [RFC 7518 signature format](https://www.rfc-editor.org/rfc/rfc7518#section-3.4)
+uses fixed-width `r || s`, 64 bytes for ES256 and 96 for ES384.
+[DPoP](https://www.rfc-editor.org/rfc/rfc9449#section-4.2) keeps SHA-256
+for both `ath` and `jkt` on either curve. Access and proof keys may differ.
+Independent P-256 and P-384 signers exercise both ring verifiers, including
+wrong-curve, malformed, replayed and mixed-key cases.
 
 Advisory analysis, RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5, secret-dependent
 branches in subtraction, zero counting, division and Montgomery
@@ -64,13 +67,13 @@ multiplication): this crate only verified signatures. ECDSA verification has
 no secret input (public key, signature, signing input), so a timing leak
 could reveal nothing secret. `UintRef` and `BoxedMontyForm` do not exist in
 0.5.x. The use was not exploitable. It was removed anyway, so
-`cargo deny check advisories` passes with no ignore. The ES256 verification seam never signs or holds a private EC key; first-party
+`cargo deny check advisories` passes with no ignore. The EC verification seam never signs or holds a private EC key; first-party
 key custody is described below. Known divergence (pre-existing, kept): go-jose
 fails the whole JWKS document on an off-curve key, while Rust skips only that key.
 
 ## Shared authorize chain (moved verbatim from server-rust/AGENTS.md, #385)
 
-Shared `authorize` chain: ES256/JWKS or configured legacy keys,
+Shared `authorize` chain: ES256 or ES384 via JWKS or configured legacy keys,
 guest belt, denylist and primary-mailbox/
 lifecycle checks. `None` grants no authority.
 Sealed `AuthContext` takes user from the verified token, mailbox from that
@@ -85,6 +88,14 @@ tenants. Per-target domain/OU/set guards remain with each family. JMAP
 state keeps its DB round trip. `AuthContext::auth_time()` is the signed `auth_time`
 claim (Go's `SessionAuthTime`, #292), `None` when unsigned. `Authorized::device_id()` is the signed
 `device.id` fingerprint (Go's `Claims.Device.ID`, #307), empty without a device claim.
+
+For the unmounted [ActiveSync Provision command](../../bins/setjoind/src/exchange_backend/eas_provision.rs),
+`GateAdmission::bind_eas_device` requires an HTTP bearer admission for the
+same actor, generation and primary mailbox as the write transaction. It
+refuses guests, blocked or limited sessions, impersonation and agent grants.
+Only authz can pass the mint witness and signed fingerprint to the
+[transaction binding](../pg/DOX.md#authenticated-user-scope). The host still
+checks the current session and independent enrollment before commit and delivery.
 
 ## Stored password formats (#342)
 
@@ -143,6 +154,17 @@ Live mailbox minting checks enablement and lifecycle for the selected mailbox. S
   `send_as` or `send_on_behalf`. Only owners and `send_as` delegates can obtain
   a `SendAsCapability` from `require_send_as()`. `FullAccess` alone grants
   read, mutation and calendar access without either send proof.
+  General `ReadCapability` requires ownership, `read` or `full_access`.
+  `require_set_seen()` mints a separate `SetSeenCapability` for the same
+  principals. Only `TxFactory::run_mailbox_set_seen` accepts it. The factory
+  takes a typed map of message IDs to booleans and an optional state token,
+  binds the actor, mailbox and operation from the verified command, and runs
+  the [fixed Seen reducer](../../../sql/reducers/jmap_email_set_seen.sql).
+  This proof cannot open a transaction or run caller-selected SQL.
+  `SubmitCapability::metadata_read` admits only the exact registered SQL
+  for Mailbox/get and EmailSubmission/get or query. The factory rejects raw
+  SQL, interactive transactions, audited Email reads and decrypt audit with
+  this restricted capability.
   `require_collaborate()` issues a distinct `CollaborateCapability` to owners
   and delegates with `full_access`, `send_as` or `send_on_behalf` for shared
   drafts and `mail_work`. Neither collaboration nor submission satisfies
@@ -174,18 +196,24 @@ JWTs). Go signs SM3(JWS input) directly, without ZA; its SM2 signature is ASN.1
 DER. SEC1 and PKCS#8 PEMs are accepted. `Jwks::with_profile_keys` adds these
 deployment-owned keys to the existing signature seam; the gateway wires
 optional `SM2_PRIVATE_KEY_FILE` and `DRIVE_NATIVE_TOKEN_SECRET` (falling back
-to `JWT_SECRET` when co-located with private-key access). ES256 remains the
-canonical user session format resolved exclusively by JWKS kid, and every
+to `JWT_SECRET` when co-located with private-key access). ES256 and ES384 use the
+first-party JWKS key ID, and every
 existing claim, session, ownership and guest gate remains at admission. Guest
 credential verification/admission completion is owned by #406.
 
-`signing_keys::KeySet::load` reads active/retiring `signing_keys` rows, opens the
-existing EK01 column envelope using the raw JWT secret, and loads PKCS#8 P-256
-keys. Retired keys never verify or appear in JWKS. An empty active set generates
-and seals one key with ring, inserts with `ON CONFLICT DO NOTHING`, and re-reads
-the winner. No cutover rotation. Public SPKI hashing derives Go's `es256-` kid.
-Snapshots are startup-loaded like Go. `sign` emits fixed-width JWS r||s, and the
-legacy signing helpers use audited primitives only. No secret implements Debug.
+`signing_keys::KeySet` opens EK01-protected PKCS#8 material at startup,
+checks the stored public key and retains the active private signer.
+JWKS includes public keys with status `active` or `retiring`. A `retired`
+row cannot verify after reload. Each key ID has an algorithm prefix and
+the first eight bytes of the SPKI SHA-256 digest in hex. An empty store
+defaults to ES256. A concurrent bootstrap reads back the winning key.
+
+Explicitly selecting a different EC algorithm retires the observed active
+row and inserts the new key in one SQL statement. A failed replacement
+rolls back the status update. A concurrent issuer must see the selected
+algorithm when it reads back the active row. Follow the [key switch
+procedure](../../bins/auth/DOX.md#changing-the-first-party-ec-signer)
+before changing issuance. Omission reuses the current EC key.
 
 Verification: `tests/legacy_jwt.rs` tests SM2, Drive-native (`mailserver-drive-native-1`), and negative `HS256` rejection vectors; `tests/signing_keys.rs` uses the assigned disposable DB and the fixture keys in `tests/conformance/identity-login/keys.json`. These are
 synthetic fixture keys, never production material.
@@ -218,7 +246,7 @@ shape and registered-claim checks without gateway mailbox/guest/scope admission.
 It alone grants no endpoint authority: identity's sealed SessionProof applies
 access type and the #405 DPoP boundary after the auth process's shared
 positive revocation-cache admission (#332). Auth
-loads existing ES256 plus deployment HS256/SM2 keys once, without rotation.
+loads the current EC snapshot and any configured profile keys on startup.
 
 ## Shared URL admission (#333)
 
@@ -232,6 +260,29 @@ disables proxies and redirects. Webhook delivery, JMAP one-click unsubscribe,
 chat previews and mail policy requests retain their caller-specific timeouts.
 Callers check literal IP addresses before sending. Registration preserves
 Go's ValidateURL behavior for HTTP, HTTPS and nonstandard numeric hostnames.
+
+## Agent audit authority
+
+Only the Agent audit query and export routes can use the
+[dedicated proof](src/principals/agent_audit.rs). It binds the verified
+administrator, action and eligible organization units (OUs) for each
+permission. It cannot open a general read or write transaction.
+General audit permissions remain global-only.
+
+The [fixed read](src/principals/agent_audit.sql) checks current assignments
+and the reason policy in the same snapshot as the page and its total. A
+domain restriction denies the operation. Each OU assignment must resolve
+to a department. A permission shared with a scope set cannot supply OU
+reach. An independent eligible key can still authorize a query. An
+unrestricted proof requires a live global grant for an admitted key.
+
+[JMAP discovery](../domains/jmap/DOX.md#scoped-agent-audit-discovery)
+checks for an eligible OU assignment separately from the reach of the
+action proof. A global export grant can cover both actions without
+removing a separate OU assignment. The assignment check supplies no proof.
+
+See [Agent audit scope](../domains/agent/DOX.md#agent-audit-scope) and
+[the live role and policy tests](tests/policy_gate_db.rs).
 
 ## Go NumericDate and scoped-path admission (#354)
 
@@ -261,7 +312,7 @@ Concrete Drive handlers supply their actual path. Intercept's member check is
 bucket-only and does not grant endpoint authority. `token::presented` is Go's
 first-header/first-cookie final selection moved verbatim from auth ingress;
 the conservative staging extractor remains available for other adapters.
-Arc<KeySource> delegates both ES256 lookup and configured legacy keys; wrapping a
+Arc<KeySource> delegates both EC lookup and configured legacy keys; wrapping a
 source must not erase HS256/SM2 support. The #333 Drive usage wire case covers the
 legacy-key path through the actual concrete adapter, not just a direct verifier.
 The Drive-only source proof accepts absent iat as Go does (the mirror receives a
@@ -314,7 +365,7 @@ consuming a nonce. Verification binds the timestamp, request URI and body
 hash to the device HMAC. Runtime requests use the external URI. Public
 [telemetry](../domains/static/DOX.md#device-telemetry-417) signs the inner
 URI after stripping `/api` and grants only device attribution. Runtime DPoP
-requires the access token hash, verifies ES256 and the JWK thumbprint,
+requires the access token hash, verifies ES256 or ES384 and the JWK thumbprint,
 and uses a bounded 300 s replay cache.
 
 `geoip::CountryDb` validates a MaxMind MMDB and optional SHA-256 pin. Default download-cache
@@ -381,26 +432,30 @@ exercise mapped CIDRs plus strict per-member database-list parsing.
 `policy` is the existing F03 model, simulator, store and runtime Engine promoted
 verbatim into the foundation so password protocols and auth runtime can share it
 without a family dependency. F03 re-exports its original public namespace.
-No new SQL or policy decisions accompany this move. Existing F03 evaluation,
-evaluation_vectors and policy_store targets remain the verification lane.
+`policy::store` reads `public.ca_runtime_policies` on the request pool in
+ascending priority order. This read-only security barrier view exposes
+only evaluator fields for undeleted `on` and `report_only` policies.
+`setjoin_app` has no direct access to `conditional_access_policies`,
+`ca_signin_log` or their sequences. Verify with `evaluation`,
+`evaluation_vectors` and `policy_store`.
 
-Auth runtime uses `Engine::invalidate_auth` for its Go-specific reload failure
-contract (clear stale break-glass exclusions). Gateway `invalidate` retains its
-existing last-successful exclusion behavior; the shared metadata/scope caches
-and evaluator semantics are otherwise unchanged.
+On a break-glass read error, the standalone auth listener's
+`Engine::invalidate_auth` clears stale exclusions. The gateway's
+`Engine::invalidate` retains the last successful set.
 
 
 ## Mailbox mail-read grants (#419)
 
 `mailbox::can_read` accepts a verified `MailboxAuthContext` and a target mailbox
 selector. The primary account passes directly; other accounts require a live
-read/send_as/send_on_behalf/full_access grant. manage_calendar alone denies mail.
+read or full_access grant. Submission and calendar permissions alone deny content.
 Its one SELECT carries authenticated user ownership and uses `read_user_scoped`
 for FORCE-RLS `mailbox_delegates`, with no pooled role change or cached grant.
-F16 narrow attachments and JMAP HTTP account admission share this gate. Their
-object reads still constrain rows to the authenticated actor or the freshly
-admitted exact delegated mailbox. An unrelated account selector does not remove
-the own-attachments fallback. No write, audit, state bump or notification occurs.
+F16 uses this gate before its worker verifies the selected attachment.
+JMAP download uses the same live grant and exact mailbox through
+`mail_attachment_readable`. An identical attachment in a personal mailbox
+cannot restore a revoked delegated read. No write, audit, state bump or
+notification occurs.
 The attachment HTTP tests check all grant levels, cross-user/selector denial,
 revocation between reads, range and 304, using the app request credential.
 
@@ -460,7 +515,7 @@ unchanged for the callers that still use them.
 ## Auth-issuance seams (#350, #351, #352)
 
 `dpop::verify_without_ath` shares the `dpop::verify` checks (`htm`, `htu`, `jti`
-replay, `iat`, `exp`/`nbf`, ES256 signature and `jwk` thumbprint) while omitting
+replay, `iat`, `exp`/`nbf`, EC signature and `jwk` thumbprint) while omitting
 `ath` for `GET/HEAD /auth/session/token` admission recovery (#352/#281);
 `dpop::verify` retains strict `ath` enforcement. `DeviceResolver::resolve_for_user`
 shares `DeviceResolver::resolve`'s `#499`-ordered ownership-before-nonce check for
@@ -473,7 +528,7 @@ or `require_strength` cheapest missing factors, default `["totp","webauthn"]`),
 ## `AuthAuthority` seam & public-only SM2 (#543)
 
 `auth_authority::AuthAuthority` (zero domain dependencies) abstracts in-process
-vs remote (`RemoteAuthAuthority`) auth HTTP dispatch, ES256 key lookup, legacy
+vs remote (`RemoteAuthAuthority`) auth HTTP dispatch, EC key lookup, legacy
 verifier access, JWKS JSON, SCIM session disable, token introspection/revocation,
 Drive native-token minting, and reload; `AuthKeySource(Arc<dyn AuthAuthority>)`
 adapts it to `token::KeySource`. `jwks::Jwks::new` and `RemoteAuthAuthority::new`
@@ -514,21 +569,51 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
   `ProtocolSurface::Agent` (`allows_guest() == false`, `allows_step_up() == false`,
   `allows_device_bound_session() == false`, `enforces_http_csrf_or_origin() == true`).
 - `GateCredential::AgentToken(&str)` (`sja_...` SHA-256 hashed) and
-  `GateCredential::AgentOAuthJwt { token, expected_resource }` (strict `ES256`, `typ = "agent_access"`,
+  `GateCredential::AgentOAuthJwt { token, expected_resource }` (strict `ES256` or `ES384`, `typ = "agent_access"`,
   RFC 8707 `aud`, RFC 8693 `act: { grant_id, client_id }`, max 900s lifetime, live `oauth_client` grant)
   authenticate exclusively on `ProtocolSurface::Agent`, enforcing Stage-0 strict `Origin` /
   `Sec-Fetch-Site: cross-site` checks before DB work, failing closed on `feature.agent_access = FALSE`,
   rejecting disabled or guest users and revoked/expired/14d-idle grants, and intersecting live
   `user_permissions ∩ grant_scopes ∩ org_policy` (plus token `scope`).
-- `sja_...` tokens and `agent_access` ES256 JWTs are refused on all 11 non-Agent surfaces; first-party
+- `sja_...` tokens and `agent_access` EC JWTs are refused on all 11 non-Agent surfaces; first-party
   JWTs are refused on `ProtocolSurface::Agent`; `GateAdmission::mint_admin` is unreachable on `ProtocolSurface::Agent`.
-- `AuthAuthority::mint_agent_token` signs 15-min ES256 agent access JWTs via `KeySet::sign`;
+- `AuthAuthority::mint_agent_token` signs 15-minute EC agent access JWTs via `KeySet::sign`;
   `TxFactory::resolve_agent_oauth_code_user` / `resolve_agent_oauth_refresh_user` map OAuth credentials
   to owning `(user_id, email)` via private `AdminWorkerPool` `PreAuthReadTx`.
 
+### Human approval evidence
+
+For a human JWT POST to the agent confirmation route, `PolicyGate` captures
+the actor, action, signed ACR, completed factors and request context in
+[sealed approval evidence](src/policy_gate/agent_approval.rs). The HTTP
+client classifier matches threat admission for web and mobile requests.
+Recognize `pwd` as password, `hwk` as WebAuthn and `swk` with `user` as
+push. Keep explicit `totp`. The first-party issuer uses `otp` for both
+TOTP and backup codes, so it alone cannot establish a TOTP-specific
+factor. An ACR or `mfa` marker alone supplies no completed factor.
+
+Capture the proven numeric device binding once. Never replay the proof
+or use a token's session identifier in its place. Worker denylist checks
+remain at admission. If device trust is active at claim, require an
+admission that checked it, then deny a current actor-specific wipe or
+revocation. [Execution](../domains/agent/DOX.md#confirmation-at-execution)
+uses fresh scoped facts even if the request's policy cache is stale.
+
+Normalize the confirmation country to uppercase before either evaluation.
+The SQL lookup also normalizes the supplied country. A session device ID
+remains text, even when it looks like a hex digest. Native registration,
+the worker denylist and the current actor check hash its UTF-8 bytes once.
+This differs from the numeric device ID established by request proof.
+
+When both conditional access and `feature.user_risk` are enabled, use
+the higher of the signed level and the locked current actor's level for
+risk remediation. A missing or lowered row cannot clear an elevated signed
+level. Disabling the risk feature leaves stored rows inert. Malformed
+live evidence for an active level aborts the confirmation.
+
 ## Shared policy runtime (#678)
 
-`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
+`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool reads shared policy metadata and resolves membership for the user. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
 
 `PolicyGate::admit` verifies device HMACs over the full external path and query and projects conditional-access grants onto `GateAdmission::limited_web()`. The gate checks the authenticated user's current terms acceptance. Attachment GET and HEAD requests additionally accept a narrow proof signed with the current or retiring attachment key and enforce DPoP and sign-in frequency. Ordinary first-party tokens use the configured session verifier. Agent credentials and scoped Drive-native tokens retain their existing surfaces. DAV Negotiate uses the transport's protocol name, and the caller applies any returned tarpit delay.
 

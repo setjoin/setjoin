@@ -85,6 +85,7 @@ pub mod smtp_vrfy_expn_disable_guard;
 pub mod srs_envelope_rewrite;
 pub mod starttls_strip_detect_guard;
 pub mod submission;
+mod submission_fence;
 mod tls;
 pub mod tls_cipher_floor;
 pub mod tls_dane_policy_guard;
@@ -125,7 +126,10 @@ impl DataResult {
             subject_mailbox: row.try_get(2).ok()?,
             enrolled: row.try_get(3).ok()?,
         };
-        if (result.message.is_none() && result.subject_mailbox.is_some())
+        if result.message.is_some_and(|id| id <= 0)
+            || result.subject_user.is_some_and(|id| id <= 0)
+            || result.subject_mailbox.is_some_and(|id| id <= 0)
+            || (result.message.is_none() && result.subject_mailbox.is_some())
             || (result.subject_mailbox.is_none() && result.subject_user.is_some())
             || (result.subject_user.is_none() && result.enrolled)
         {
@@ -525,6 +529,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
     let mut io = BufReader::new(stream);
     io.get_mut().write_all(b"220 mailserver ESMTP\r\n").await?;
     let mut phase = Phase::Greeting;
+    let mut esmtp = false;
     let mut envelope = Envelope::default();
     let mut proxies = ProxyBatch::default();
     let mut partial = None;
@@ -547,13 +552,13 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                         io.get_mut().write_all(b"501 Syntax error\r\n").await?;
                         return Ok(false);
                     }
-                    framing::Line::TooLong => {
+                    framing::Line::TooLong { .. } => {
                         io.get_mut()
                             .write_all(b"500 5.5.2 Line too long\r\n")
                             .await?;
                         continue;
                     }
-                    framing::Line::Invalid => {
+                    framing::Line::Invalid { .. } => {
                         io.get_mut()
                             .write_all(b"500 5.5.2 Invalid command line\r\n")
                             .await?;
@@ -574,9 +579,21 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
             .filter(|r| token.eq_ignore_ascii_case(r.name()))
             .map(|r| r.name())
             .unwrap_or(&upper);
+        let malformed = match command {
+            "EHLO" | "HELO" => {
+                arg.is_empty() || arg.chars().any(|c| c.is_control() || c.is_whitespace())
+            }
+            "STARTTLS" | "RSET" | "DATA" | "QUIT" => token.len() != line.len(),
+            _ => false,
+        };
+        if malformed {
+            io.get_mut().write_all(b"501 Syntax error\r\n").await?;
+            continue;
+        }
         let reply = match command {
             "EHLO" | "HELO" => {
                 phase = Phase::Ehlo;
+                esmtp = command == "EHLO";
                 envelope = Envelope::default();
                 proxies = ProxyBatch::default();
                 partial = None;
@@ -593,7 +610,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     bytes_received,
                 )
                 .await;
-                if command == "EHLO" {
+                if esmtp {
                     let capabilities = framing::ehlo(
                         !upgraded && server.has_starttls(),
                         framing::AuthCapabilities::None,
@@ -608,6 +625,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     "530 5.7.0 Must issue STARTTLS first\r\n"
                 } else if phase != Phase::Ehlo {
                     "503 Send EHLO/HELO first\r\n"
+                } else if !esmtp && !ehlo_verb_allowlist_guard::basic_path(arg) {
+                    "501 Syntax error\r\n"
                 } else {
                     envelope = match Envelope::mail(arg) {
                         Ok(mail) => mail,
@@ -642,6 +661,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     "501 Syntax error\r\n"
                 } else if phase != Phase::Mail && phase != Phase::Rcpt {
                     "503 Bad sequence of commands\r\n"
+                } else if !esmtp && !ehlo_verb_allowlist_guard::basic_path(arg) {
+                    "501 Syntax error\r\n"
                 } else {
                     // #271 item 1: RFC 5321 §4.5.5 allows an empty reverse path
                     // (`MAIL FROM:<>`) for bounces/DSNs; `phase` already enforces
@@ -696,6 +717,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     .and_then(|transfer| {
                         if phase != Phase::Rcpt && partial.is_none() {
                             Err("503 Need MAIL and RCPT before DATA\r\n")
+                        } else if command == "BDAT" && !esmtp {
+                            Err(framing::SEQUENCE)
                         } else if envelope.to.is_empty() {
                             Err("554 5.5.1 No valid recipients\r\n")
                         } else {
@@ -826,6 +849,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     // #271 item 4: RFC 3207 §4.2 requires discarding all prior
                     // SMTP session state (including EHLO/HELO) after STARTTLS.
                     phase = Phase::Greeting;
+                    esmtp = false;
                     helo.clear();
                     envelope = Envelope::default();
                     proxies = ProxyBatch::default();
@@ -1189,21 +1213,25 @@ async fn recipient_exists(server: &Server, recipient: &mut String) -> Lookup {
         db,
         "SELECT EXISTS( \
         SELECT 1 FROM aliases a JOIN mailboxes m ON m.id=a.mailbox_id \
-        WHERE a.email=lower($1) AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
-        UNION SELECT 1 FROM mailboxes m WHERE m.email=lower($1) \
+        WHERE lower(a.email)=lower($1) AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
+        UNION SELECT 1 FROM mailboxes m WHERE lower(m.email)=lower($1) \
         AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
         UNION SELECT 1 FROM domains d JOIN mailboxes m ON m.id=d.catch_all_mailbox_id \
-        WHERE lower($1) LIKE '%@' || d.name AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting')",
+        WHERE lower(d.name)=lower(split_part($1,'@',2)) AND $1 NOT LIKE '%@%@%' \
+        AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting')",
         &[(&addr, setjoin_pg::Type::TEXT)],
     )
     .await
     else {
         return Lookup::Failed;
     };
-    if rows.first().is_some_and(|row| row.get::<_, bool>(0)) {
-        Lookup::Found
-    } else {
-        Lookup::Missing
+    let [row] = rows.as_slice() else {
+        return Lookup::Failed;
+    };
+    match row.try_get::<_, bool>(0) {
+        Ok(true) => Lookup::Found,
+        Ok(false) => Lookup::Missing,
+        Err(_) => Lookup::Failed,
     }
 }
 
@@ -1279,6 +1307,105 @@ mod proptest_test;
 mod tests {
     use super::*;
     use setjoin_pg::WorkerSkipGuc;
+
+    #[tokio::test]
+    async fn mixed_case_rcpt_matches_delivery_without_rewriting_or_relay() {
+        use futures_util::FutureExt;
+        use setjoin_conformance::{fixture, harness::Db};
+
+        let Some(db) = Db::for_case("mixed_case_rcpt") else {
+            return;
+        };
+        let owner = db.connect().await.unwrap();
+        let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+        let server = Server::new().with_database(pool.clone());
+        let account = fixture::account(&owner, "MiXeD").await.unwrap();
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let domain: String = owner
+                .query_one("SELECT name FROM domains WHERE id=$1", &[&account.domain])
+                .await
+                .unwrap()
+                .get(0);
+            owner
+                .execute(
+                    "INSERT INTO aliases(mailbox_id,domain_id,email) VALUES ($1,$2,$3)",
+                    &[
+                        &account.mailbox,
+                        &account.domain,
+                        &format!("AlIaS@{domain}"),
+                    ],
+                )
+                .await
+                .unwrap();
+            let direct = format!("mixed@{}", domain.to_ascii_uppercase());
+            let alias = format!("ALIAS@{domain}");
+            let other = format!("other@{domain}");
+            let check = async |address: &str, expected: bool| {
+                let mut rcpt = address.to_owned();
+                let result = admit_recipient(&server, &mut rcpt).await;
+                if expected {
+                    assert!(matches!(result, Ok(None)), "{address}");
+                } else {
+                    assert!(matches!(result, Err(Lookup::Missing)), "{address}");
+                }
+                assert_eq!(rcpt, address);
+                assert_eq!(
+                    delivery::resolve_recipient_mailbox(&pool, address).await,
+                    expected.then_some((account.mailbox, Some(account.user)))
+                );
+            };
+            // Exercise both explicit routes before a catch-all could mask a miss.
+            check(&direct, true).await;
+            check(&alias, true).await;
+            check(&other, false).await;
+            owner
+                .execute(
+                    "UPDATE domains SET name=upper(name),catch_all_mailbox_id=$1 WHERE id=$2",
+                    &[&account.mailbox, &account.domain],
+                )
+                .await
+                .unwrap();
+            check(&other, true).await;
+            check(&format!("other@remote.{domain}"), false).await;
+            let mut remote = format!("other@{domain}@remote.test");
+            assert!(matches!(
+                admit_recipient(&server, &mut remote).await,
+                Err(Lookup::Missing)
+            ));
+            let shared = Server::new()
+                .with_database(pool.clone())
+                .with_recipient_proxy_routing(|_| Some("/cn=missing".into()));
+            let mut reserved = format!("IMCEAEX-_cn=missing@{domain}");
+            assert!(matches!(
+                admit_recipient(&shared, &mut reserved).await,
+                Err(Lookup::Missing)
+            ));
+
+            owner
+                .execute(
+                    "UPDATE mailboxes SET receive_enabled=false WHERE id=$1 AND user_id=$2",
+                    &[&account.mailbox, &account.user],
+                )
+                .await
+                .unwrap();
+            owner
+                .execute(
+                    "UPDATE mailbox_lifecycle SET delivery_state='rejecting' WHERE mailbox_id=$1",
+                    &[&account.mailbox],
+                )
+                .await
+                .unwrap();
+            for address in [&direct, &alias, &other] {
+                check(address, false).await;
+            }
+        })
+        .catch_unwind()
+        .await;
+        fixture::remove(&owner, &account).await.unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
 
     #[tokio::test]
     async fn shared_listener_rejects_reserved_targets_without_legacy_fallback() {

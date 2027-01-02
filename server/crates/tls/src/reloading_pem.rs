@@ -45,6 +45,7 @@ pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Default cooldown before retrying the exact same failing `(cert_sig, key_sig)`.
 pub const DEFAULT_FAILURE_COOLDOWN: Duration = Duration::from_secs(3);
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileSig {
     dev: u64,
@@ -53,6 +54,14 @@ struct FileSig {
     mtime_nsec: i64,
     ctime: i64,
     ctime_nsec: i64,
+    len: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileSig {
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
     len: u64,
 }
 
@@ -73,18 +82,9 @@ impl FileSig {
 
     #[cfg(not(unix))]
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .unwrap_or_default();
         Self {
-            dev: 0,
-            ino: 0,
-            mtime: modified.as_secs() as i64,
-            mtime_nsec: modified.subsec_nanos() as i64,
-            ctime: 0,
-            ctime_nsec: 0,
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
             len: meta.len(),
         }
     }
@@ -101,7 +101,7 @@ impl FileSig {
     }
 }
 
-fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+fn read_bounded_pem(path: &Path, label: &str, expected: FileSig) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{label} {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{label} {}: not a regular file", path.display()));
@@ -112,6 +112,9 @@ fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("{label} {}: {e}", path.display()))?;
     if !fmeta.is_file() {
         return Err(format!("{label} {}: not a regular file", path.display()));
+    }
+    if FileSig::from_metadata(&fmeta) != expected {
+        return Err(format!("{label} {}: changed before read", path.display()));
     }
     let mut buf = Vec::new();
     file.take((1u64 << 20) + 1)
@@ -127,18 +130,51 @@ fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Validate a PEM certificate chain and private key pair in memory (#322):
-/// requires at least one parseable certificate, a parseable private key, and
-/// matching public/private keys under rustls's aws-lc-rs provider.
+// PEM decoding only checks the envelope. CertifiedKey checks the leaf against
+// the key, so parse the rest before publishing the chain. This does not verify trust.
+fn validate_chain_encoding(chain: &[CertificateDer<'_>]) -> Result<(), String> {
+    // Budget the complete TLS 1.3 Certificate against rustls's MAX_HANDSHAKE_SIZE:
+    // handshake header, empty request context and certificate_list length.
+    let mut remaining: usize = 0xffff - (4 + 1 + 3);
+    for (index, cert) in chain.iter().enumerate() {
+        remaining = remaining
+            .checked_sub(3 + 2) // DER length and empty extensions length
+            .and_then(|bytes| bytes.checked_sub(cert.len()))
+            .ok_or_else(|| "TLS Certificate message exceeds 65535 bytes".to_owned())?;
+        if index != 0 {
+            rustls::server::ParsedCertificate::try_from(cert)
+                .map_err(|_| "invalid certificate DER in chain".to_owned())?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
+    let mut keys = PrivateKeyDer::pem_slice_iter(pem);
+    let key = keys
+        .next()
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no private key".to_owned())?;
+    if keys.next().is_some() {
+        return Err("additional private key or malformed trailing PEM".into());
+    }
+    Ok(key)
+}
+
+/// Validate a nonempty, parseable PEM chain and matching private key in memory (#322).
 pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>, String> {
+    if cert_pem.len() > MAX_PEM_BYTES || key_pem.len() > MAX_PEM_BYTES {
+        return Err(format!("TLS PEM input exceeds {MAX_PEM_BYTES} byte limit"));
+    }
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid certificate PEM: {e}"))?;
     if chain.is_empty() {
         return Err("certificate PEM contains no certificate".into());
     }
-    let key = PrivateKeyDer::from_pem_slice(key_pem)
-        .map_err(|e| format!("invalid private key PEM: {e}"))?;
+    validate_chain_encoding(&chain)?;
+    let key = parse_private_key(key_pem).map_err(|e| format!("invalid private key PEM: {e}"))?;
     let certified = CertifiedKey::from_der(chain, key, &crate::policy::base_provider())
         .map_err(|e| format!("invalid certificate/key pair: {e}"))?;
     certified
@@ -147,8 +183,13 @@ pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Certifie
     Ok(Arc::new(certified))
 }
 
-fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, String> {
-    let cert_bytes = read_bounded_pem(cert_path, "TLS certificate")?;
+fn load_pair(
+    cert_path: &Path,
+    key_path: &Path,
+    cert_sig: FileSig,
+    key_sig: FileSig,
+) -> Result<Arc<CertifiedKey>, String> {
+    let cert_bytes = read_bounded_pem(cert_path, "TLS certificate", cert_sig)?;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("TLS certificate {}: {e}", cert_path.display()))?;
@@ -158,14 +199,20 @@ fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, Str
             cert_path.display()
         ));
     }
-    let key_bytes = read_bounded_pem(key_path, "TLS key")?;
-    let key = PrivateKeyDer::from_pem_slice(&key_bytes)
+    validate_chain_encoding(&chain)?;
+    let key_bytes = read_bounded_pem(key_path, "TLS key", key_sig)?;
+    let key = parse_private_key(&key_bytes)
         .map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;
     let certified = CertifiedKey::from_der(chain, key, &crate::policy::base_provider())
         .map_err(|e| format!("TLS certificate/key pair: {e}"))?;
     certified
         .keys_match()
         .map_err(|e| format!("TLS certificate/key pair: {e}"))?;
+    if FileSig::read(cert_path).ok() != Some(cert_sig)
+        || FileSig::read(key_path).ok() != Some(key_sig)
+    {
+        return Err("TLS certificate/key pair changed during load".into());
+    }
     Ok(Arc::new(certified))
 }
 
@@ -229,7 +276,7 @@ impl ReloadingPem {
             .map_err(|e| format!("TLS certificate {}: {e}", cert_path.display()))?;
         let key_sig =
             FileSig::read(&key_path).map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;
-        let certified = load_pair(&cert_path, &key_path)?;
+        let certified = load_pair(&cert_path, &key_path, cert_sig, key_sig)?;
         Ok(Self {
             cert_path,
             key_path,
@@ -303,7 +350,7 @@ impl ReloadingPem {
         }
 
         self.reload_attempts.fetch_add(1, Ordering::Relaxed);
-        match load_pair(&self.cert_path, &self.key_path) {
+        match load_pair(&self.cert_path, &self.key_path, new_cert_sig, new_key_sig) {
             Ok(new_certified) => {
                 let mut w = self.state.write().unwrap_or_else(|e| e.into_inner());
                 w.certified = Arc::clone(&new_certified);
@@ -360,7 +407,68 @@ impl rustls::client::ResolvesClientCert for ReloadingPem {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_pem_pair;
+    use super::{load_pair, validate_chain_encoding, validate_pem_pair, CertificateDer, FileSig};
+
+    #[test]
+    fn tls13_certificate_budget_includes_handshake_and_list_framing() {
+        let pair = rcgen::generate_simple_self_signed(["mail.example.test".to_owned()]).unwrap();
+        let issuer = pair.cert.der();
+        // Only CertifiedKey parses the leaf, so vary its length independently of DER.
+        let max_leaf = 65_535 - 8 - 2 * 5 - issuer.len();
+        let chain = |len| [CertificateDer::from(vec![0; len]), issuer.clone()];
+        assert!(validate_chain_encoding(&chain(max_leaf)).is_ok());
+        assert!(validate_chain_encoding(&chain(max_leaf + 1)).is_err());
+    }
+
+    #[test]
+    fn valid_pair_cannot_be_loaded_under_stale_file_signatures() {
+        use std::fs;
+
+        let pair = rcgen::generate_simple_self_signed(["mail.example.test".to_owned()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("setjoin-tls-sigs-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        fs::write(&cert, pair.cert.pem()).unwrap();
+        fs::write(&key, pair.signing_key.serialize_pem()).unwrap();
+        let old_cert = FileSig::read(&cert).unwrap();
+        let old_key = FileSig::read(&key).unwrap();
+
+        // Change both lengths between stat and open without invalidating either PEM.
+        fs::write(&cert, format!("{}\n", pair.cert.pem())).unwrap();
+        fs::write(&key, format!("{}\n", pair.signing_key.serialize_pem())).unwrap();
+        let new_cert = FileSig::read(&cert).unwrap();
+        let new_key = FileSig::read(&key).unwrap();
+        let stale_cert = load_pair(&cert, &key, old_cert, new_key);
+        let stale_key = load_pair(&cert, &key, new_cert, old_key);
+        let current = load_pair(&cert, &key, new_cert, new_key);
+        fs::remove_file(cert).unwrap();
+        fs::remove_file(key).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert!(stale_cert.is_err());
+        assert!(stale_key.is_err());
+        assert_eq!(current.unwrap().cert[0], *pair.cert.der());
+    }
+
+    #[test]
+    fn validate_pem_pair_enforces_the_file_limit_per_input() {
+        let pair = rcgen::generate_simple_self_signed(["mail.example.test".to_owned()]).unwrap();
+        let padded = |pem: String| {
+            let mut bytes = pem.into_bytes();
+            bytes.push(b'\n');
+            bytes.resize(super::MAX_PEM_BYTES, b' ');
+            bytes
+        };
+        let mut cert = padded(pair.cert.pem());
+        let mut key = padded(pair.signing_key.serialize_pem());
+        assert!(validate_pem_pair(&cert, &key).is_ok());
+        cert.push(b'\n');
+        assert!(validate_pem_pair(&cert, &key).is_err());
+        cert.pop();
+        key.push(b'\n');
+        assert!(validate_pem_pair(&cert, &key).is_err());
+    }
 
     #[test]
     fn validate_pem_pair_checks_cert_key_and_matching_pair() {

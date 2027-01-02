@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { tick } from 'svelte';
+import { t } from '$lib/i18n';
 import type { AuthUser } from '$lib/stores/auth';
 
 // Possession scheme v7 §3.1: the /settings general page routes passkey
@@ -81,6 +83,63 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 
 	afterEach(() => vi.unstubAllGlobals());
 
+	it('keeps newer profile edits across the save refresh and clears them on account change', async () => {
+		const refresh = Promise.withResolvers<void>();
+		mocks.checkAuth.mockImplementationOnce(async () => {
+			await refresh.promise;
+			mocks.user.update((account) => account && { ...account, displayName: 'Submitted' });
+		});
+		render(Page);
+		const name = screen.getByLabelText('Display name');
+		const unload = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+		await fireEvent.input(name, { target: { value: 'Submitted' } });
+		await fireEvent.click(screen.getByRole('button', { name: /Save changes/ }));
+		await waitFor(() => expect(mocks.checkAuth).toHaveBeenCalledTimes(1));
+		await fireEvent.input(name, { target: { value: 'alice' } });
+		expect(unload()).toBe(false);
+		await fireEvent.input(name, { target: { value: 'Later draft' } });
+		refresh.resolve();
+		await screen.findByRole('button', { name: /Save changes/ });
+		expect(name).toHaveValue('Later draft');
+		expect(unload()).toBe(false);
+		await fireEvent.input(name, { target: { value: 'Submitted' } });
+		expect(unload()).toBe(true);
+
+		await fireEvent.input(name, { target: { value: 'Local draft' } });
+		mocks.user.update((account) => account && { ...account, totp_enabled: true });
+		await tick();
+		expect(name).toHaveValue('Local draft');
+		mocks.user.set({ email: 'other@example.test', isAdmin: false, hasMailbox: true });
+		await waitFor(() => expect(name).toHaveValue('other'));
+		expect(unload()).toBe(true);
+	});
+
+	it('cancels a pending profile save on account change and ignores a late error', async () => {
+		const pending = Promise.withResolvers<Response>();
+		const signals: AbortSignal[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+			if (url === '/api/user/profile' && init?.signal) {
+				signals.push(init.signal);
+				return pending.promise;
+			}
+			return Response.json({});
+		}));
+		render(Page);
+		await fireEvent.input(screen.getByLabelText('Display name'), { target: { value: 'Old draft' } });
+		const save = screen.getByRole('button', { name: /Save changes/ });
+		await fireEvent.click(save);
+		await waitFor(() => expect(signals).toHaveLength(1));
+		expect(save).toBeDisabled();
+		mocks.user.set({ email: 'other@example.test', isAdmin: false, hasMailbox: true });
+		await waitFor(() => expect(screen.getByLabelText('Display name')).toHaveValue('other'));
+		expect(signals[0].aborted).toBe(true);
+		expect(save).toBeEnabled();
+		pending.resolve(Response.json({ error: 'Previous profile error' }, { status: 503 }));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(screen.queryByText('Previous profile error')).toBeNull();
+		expect(mocks.checkAuth).not.toHaveBeenCalled();
+	});
+
 	it('retries the failed passkey list without starting a new enrollment', async () => {
 		mocks.fetchPasskeyCredentials.mockRejectedValueOnce(new Error('Unavailable'));
 		render(Page);
@@ -148,6 +207,42 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		expect(screen.queryByText(/Retired laptop/)).toBeNull();
 	});
 
+	it('blocks authenticator setup until a pending passkey registration settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		mocks.enrollPasskey.mockReturnValueOnce(pending.promise);
+		render(Page);
+		const add = await screen.findByRole('button', { name: 'Add passkey' });
+		await waitFor(() => expect(add).toBeEnabled());
+		await fireEvent.click(add);
+		const setup = screen.getByRole('button', { name: 'Set up authenticator' });
+		expect(setup).toBeDisabled();
+		pending.resolve();
+		await waitFor(() => expect(setup).toBeEnabled());
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+	});
+
+	it('keeps authenticator removal and passkey registration mutually exclusive through reauthentication', async () => {
+		mocks.user.update((user) => user && { ...user, totp_enabled: true });
+		const pending = Promise.withResolvers<void>();
+		mocks.enrollPasskey.mockReturnValueOnce(pending.promise);
+		render(Page);
+		const add = await screen.findByRole('button', { name: 'Add passkey' });
+		await waitFor(() => expect(add).toBeEnabled());
+		const remove = screen.getByRole('button', { name: t('settings.authenticator.disable') });
+		await fireEvent.click(remove);
+		expect(screen.getByTestId('totp-remove-form')).toBeVisible();
+		expect(add).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		expect(add).toBeEnabled();
+
+		await fireEvent.click(add);
+		expect(remove).toBeDisabled();
+		pending.reject(new ReauthRequiredError());
+		await screen.findByLabelText('Authenticator code');
+		expect(remove).toBeDisabled();
+		expect(screen.queryByTestId('totp-remove-form')).toBeNull();
+	});
+
 	it('PASSKEY REGISTRATION: a gated begin opens the handoff, and the fresh proof retries with the token', async () => {
 		mocks.enrollPasskey
 			.mockRejectedValueOnce(new ReauthRequiredError())
@@ -163,6 +258,27 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		// proof rides the gated registration call.
 		await waitFor(() => expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(2, 'tok-1'));
 		expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(1, undefined);
+	});
+
+	it('discards the proof after passkey registration fails so a new attempt starts without it', async () => {
+		mocks.enrollPasskey
+			.mockRejectedValueOnce(new ReauthRequiredError())
+			.mockRejectedValueOnce(new Error('Registration cancelled'))
+			.mockRejectedValueOnce(new ReauthRequiredError());
+		mocks.beginMFAReauth.mockResolvedValueOnce({ reauthToken: 'tok-1', expiresIn: 300 });
+		render(Page);
+		const add = await screen.findByRole('button', { name: 'Add passkey' });
+		await waitFor(() => expect(add).toBeEnabled());
+		await fireEvent.click(add);
+		await fireEvent.input(await screen.findByLabelText('Account password'), { target: { value: 'pw' } });
+		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
+		expect(await screen.findByText(t('settings.passkeys.add_failed'))).toBeVisible();
+		expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(2, 'tok-1');
+		expect(add).toBeEnabled();
+
+		await fireEvent.click(add);
+		expect(mocks.enrollPasskey).toHaveBeenNthCalledWith(3, undefined);
+		expect(await screen.findByTestId('mfa-reauth-form')).toBeVisible();
 	});
 
 	it('TOTP SETUP: reauth_required opens the handoff; the retry mints the pending secret', async () => {
@@ -191,11 +307,42 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		await fireEvent.input(screen.getByLabelText('Account password'), { target: { value: 'pw' } });
 		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
 		await waitFor(() => expect(screen.getByText('SECRET')).toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Add passkey' })).toBeDisabled();
 		await fireEvent.input(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
 		await fireEvent.click(screen.getByText('Verify & enable'));
 		await waitFor(() =>
 			expect(mocks.confirmTOTP).toHaveBeenCalledWith('123456', { reauthToken: 'tok-1', enrollmentId: 'e-uuid-7' })
 		);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Add passkey' })).toBeEnabled());
+	});
+
+	it('requires a new code for the new enrollment after confirmation loses its proof', async () => {
+		mocks.setupTOTP
+			.mockResolvedValueOnce({ secret: 'First setup', provisioningUri: '', enrollmentId: 'first' })
+			.mockResolvedValueOnce({ secret: 'Second setup', provisioningUri: '', enrollmentId: 'second' });
+		mocks.confirmTOTP.mockRejectedValueOnce(new ReauthRequiredError()).mockResolvedValueOnce(undefined);
+		mocks.beginMFAReauth.mockResolvedValueOnce({ reauthToken: 'renewed', expiresIn: 300 });
+		render(Page);
+		const setup = await screen.findByText('Set up authenticator');
+		await waitFor(() => expect(setup.closest('button')).toBeEnabled());
+		await fireEvent.click(setup);
+		await fireEvent.input(await screen.findByLabelText('Verification code'), { target: { value: '123456' } });
+		await fireEvent.click(screen.getByText('Verify & enable'));
+		await screen.findByTestId('mfa-reauth-form');
+		expect(screen.queryByText('First setup')).toBeNull();
+		await fireEvent.input(screen.getByLabelText('Account password'), { target: { value: 'pw' } });
+		await fireEvent.click(screen.getByTestId('mfa-reauth-confirm'));
+		await screen.findByText('Second setup');
+		expect(mocks.setupTOTP).toHaveBeenNthCalledWith(2, 'renewed');
+		expect(mocks.confirmTOTP).toHaveBeenCalledTimes(1);
+		const code = screen.getByLabelText('Verification code');
+		expect(code).toHaveValue('');
+		expect(screen.getByText('Verify & enable').closest('button')).toBeDisabled();
+		await fireEvent.input(code, { target: { value: '654321' } });
+		await fireEvent.click(screen.getByText('Verify & enable'));
+		expect(mocks.confirmTOTP).toHaveBeenNthCalledWith(2, '654321', {
+			reauthToken: 'renewed', enrollmentId: 'second'
+		});
 	});
 
 	it('AUTH-GENERATION FENCING: a SAME-ACCOUNT session change (refresh/rotation) drops the displayed secret and pending handoff (§3.1, r2 defect 10)', async () => {

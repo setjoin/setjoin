@@ -1,13 +1,18 @@
 //! Drive branches, versions, exports and Office launch at the mounted gateway.
+//! Every case seeds a version. Use an idle, loaded LANE_TEMPLATE_DB so the
+//! wrapper can reap each clone with all versions and their parents intact.
 #![forbid(unsafe_code)]
 use crate::drive_checks::{clock, notices, patch, push, rows, uuid, Window};
 use crate::drive_effects::{id, new_id, one, problem, same_rows, utc, Effects};
 use setjoin_conformance::check;
 #[path = "common/drive_b_checks.rs"]
 mod expect;
+#[path = "common/drive_b_isolation.rs"]
+mod isolation;
 use crate::common;
 use crate::drive_wire;
 use crate::fixture;
+use isolation::ledger;
 #[path = "common/drive_b_observation.rs"]
 mod observation;
 use crate::storage_wire;
@@ -462,6 +467,21 @@ async fn restore_version_invalid() -> Result<(), BoxError> {
 #[tokio::test]
 async fn restore_version_explicit_base_retry() -> Result<(), BoxError> {
     run("restore_version", "base_retry").await
+}
+
+#[tokio::test]
+async fn restore_version_after_upgrade_replays_the_scoped_copy() -> Result<(), BoxError> {
+    run("restore_version", "scope_copy").await
+}
+
+#[tokio::test]
+async fn restore_version_after_upgrade_rejects_corrupt_source() -> Result<(), BoxError> {
+    run("restore_version", "scope_corrupt").await
+}
+
+#[tokio::test]
+async fn restore_version_after_upgrade_rolls_back_late_storage_failure() -> Result<(), BoxError> {
+    run("restore_version", "scope_refused").await
 }
 
 #[tokio::test]
@@ -955,6 +975,7 @@ async fn put_version_retries_soft_checkout_on_original_ref() -> Result<(), BoxEr
 /// before that transaction commits. Release it only when the save is waiting.
 async fn during_checkout(
     db: &Db,
+    observer: &tokio_postgres::Client,
     holder: i64,
     file: i64,
     branch: i64,
@@ -962,14 +983,15 @@ async fn during_checkout(
 ) -> Result<Reply, BoxError> {
     let mut editor = db.connect_command().await?;
     let tx = editor.transaction().await?;
-    let role: String = tx
+    let session = tx
         .query_one(
-            "SELECT current_user::text, set_config('app.current_user_id',$1::bigint::text,true)",
+            "SELECT current_user::text, pg_backend_pid(),
+                    set_config('app.current_user_id',$1::bigint::text,true)",
             &[&holder],
         )
-        .await?
-        .get(0);
-    assert_eq!(role, "setjoin_app");
+        .await?;
+    assert_eq!(session.try_get::<_, &str>(0)?, "setjoin_app");
+    let editor_pid: i32 = session.try_get(1)?;
     let mode: String = tx
         .query_one(
             "SELECT drive_file_lock($1,$2,'hard',$3)->>'mode'",
@@ -978,30 +1000,45 @@ async fn during_checkout(
         .await?
         .get(0);
     assert_eq!(mode, "hard");
-    let release = async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let waiting: bool = tx
-                    .query_one(
-                        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted
-                            AND transactionid = pg_current_xact_id()::xid)",
-                        &[],
-                    )
-                    .await?
-                    .get(0);
-                if waiting {
-                    return Ok::<_, BoxError>(());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    // Both reducers take the tree advisory lock before locking drive_files.
+    // Poll outside the editor transaction for a fresh activity snapshot.
+    // The ASCII contract may be clipped to the activity buffer minus its NUL.
+    let blocked = async {
+        loop {
+            let waiter = observer
+                .query_opt(
+                    "SELECT pid FROM pg_catalog.pg_stat_activity
+                      WHERE datname=current_database() AND usename='setjoin_app'
+                        AND state='active' AND wait_event_type='Lock'
+                        AND query=left($2,pg_size_bytes(current_setting('track_activity_query_size'))::int-1)
+                        AND $1=ANY(pg_catalog.pg_blocking_pids(pid))",
+                    &[&editor_pid, &setjoin_drive::sql::PUT_VERSION.sql],
+                )
+                .await?;
+            if waiter.is_some() {
+                return Ok::<_, BoxError>(());
             }
-        })
-        .await
-        .map_err(|_| "save did not wait for the editor's checkout")??;
-        tx.commit().await?;
-        Ok::<_, BoxError>(())
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     };
-    let (response, ()) = tokio::try_join!(save, release)?;
-    Ok(response)
+    tokio::pin!(save);
+    let proof = tokio::select! {
+        biased;
+        early = &mut save => early.and_then(|reply| {
+            Err(format!("save returned HTTP {} before waiting for checkout", reply.status).into())
+        }),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), blocked) => {
+            result.unwrap_or_else(|_| Err("save did not wait for the editor's checkout".into()))
+        }
+    };
+    if let Err(error) = proof {
+        tx.rollback()
+            .await
+            .map_err(|rollback| format!("{error}, checkout rollback failed: {rollback}"))?;
+        return Err(error);
+    }
+    tx.commit().await?;
+    save.await
 }
 
 #[tokio::test]
@@ -1027,6 +1064,21 @@ async fn resolve_branch_keep_both() -> Result<(), BoxError> {
 #[tokio::test]
 async fn put_version_worm_bookkeeping() -> Result<(), BoxError> {
     run("put_version", "worm_bookkeeping").await
+}
+
+#[tokio::test]
+async fn put_version_worm_lookup_failure_is_pending() -> Result<(), BoxError> {
+    run("put_version", "worm_lookup").await
+}
+
+#[tokio::test]
+async fn put_version_worm_zero_row_ack_is_pending() -> Result<(), BoxError> {
+    run("put_version", "worm_zero_ack").await
+}
+
+#[tokio::test]
+async fn put_version_worm_replay_ignores_substituted_manifest() -> Result<(), BoxError> {
+    run("put_version", "worm_replay").await
 }
 
 #[tokio::test]
@@ -1139,14 +1191,10 @@ async fn create_branch_trailing_document() -> Result<(), BoxError> {
 }
 async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let db = Db::for_case("drive3-http").ok_or("Drive test database required")?;
-    let original = db.connect().await?;
-    let toggles = original
-        .query(
-            "SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.drive_compliance','feature.office_editing','feature.office_local_open')",
-            &[],
-        )
-        .await?;
+    let db = match isolation::dispatch()? {
+        isolation::Execution::Here(db) => db,
+        isolation::Execution::Reaped => return Ok(()),
+    };
     let (c, mut s) = fixture::seed(&db).await?;
     c.execute(
         "UPDATE feature_toggles SET enabled=false WHERE key='feature.office_local_open'",
@@ -1163,13 +1211,26 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let foreign = setjoin_conformance::fixture::account(&c, "drive3-foreign").await?;
     assert_ne!(foreign.user, s.account.user);
     assert_ne!(foreign.mailbox, s.account.mailbox);
-    let mut private_schema = None;
     let mut commit_wire = None;
     let mut partial_wire = None;
     let mut partial_injected = None;
     let mut race_task = None;
     let mut server = None;
     let exercise = async {
+        if case.starts_with("scope_") {
+            // Use an authentic whole-file digest before the classification
+            // change. The old key remains global and the destination is new.
+            c.execute(
+                "UPDATE drive_file_versions SET content_sha256='84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882'
+                 WHERE id=$1 AND file_node_id=$2 AND author_user_id=$3",
+                &[&s.version,&s.node,&s.account.user],
+            ).await?;
+            c.execute(
+                "UPDATE drive_spaces SET classification='gxp',acl_mode='acl',retention_days=30,worm_mode='compliance'
+                 WHERE id=$1 AND owner_user_id=$2",
+                &[&s.space,&s.account.user],
+            ).await?;
+        }
         if case.starts_with("worm_") {
             c.batch_execute(
                 "UPDATE feature_toggles SET enabled=true WHERE key='feature.drive_compliance'",
@@ -1845,7 +1906,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             )
             .await?;
         }
-        if route == "restore_version" && case == "base_retry" {
+        if route == "restore_version" && (case == "base_retry" || case.starts_with("scope_")) {
             wire = json!({"baseVersionId": s.version}).to_string();
         }
         if route == "restore_version" && case == "whitespace" {
@@ -1986,8 +2047,13 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             "0123456789"
         };
         let retention_fail = case == "worm_failure";
+        let scope_copy = case.starts_with("scope_");
+        let refuse_copy = case == "scope_refused";
+        let corrupt_source = case == "scope_corrupt";
+        let copied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let endpoint = common::fake_upstream(move |mut r| {
             let observed = observed.clone();
+            let copied = copied.clone();
             async move {
                 if r.uri().query() == Some("location=") {
                     return Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"));
@@ -2024,6 +2090,25 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 if is_object && missing {
                     return Response::builder().status(404).body(common::full("missing object")).unwrap();
                 }
+                if is_object && scope_copy {
+                    use std::sync::atomic::Ordering;
+                    if path.starts_with("/mailblobs/drive/g/") {
+                        assert_eq!(method,hyper::Method::GET);
+                        if corrupt_source {
+                            return Response::new(common::full("012345678X"));
+                        }
+                    } else if method==hyper::Method::PUT {
+                        assert_eq!(r.headers()["if-none-match"],"*");
+                        assert_eq!(body.as_ref(),content_bytes.as_bytes());
+                        if refuse_copy {
+                            return Response::builder().status(403).body(common::full("refused")).unwrap();
+                        }
+                        assert!(!copied.swap(true,Ordering::SeqCst),"destination was overwritten");
+                        return Response::new(common::full(""));
+                    } else if !copied.load(Ordering::SeqCst) {
+                        return Response::builder().status(404).body(common::full("missing destination")).unwrap();
+                    }
+                }
                 if let Some(range) = range {
                     let (lo, hi) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
                     let lo: usize = lo.parse().unwrap();
@@ -2047,11 +2132,18 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         let mut request_dsn = db.app_dsn().to_owned();
         if matches!(
             case,
-            "fault" | "metadata_fault" | "audit_fault" | "worm_bookkeeping" | "revoked"
+            "fault"
+                | "metadata_fault"
+                | "audit_fault"
+                | "worm_bookkeeping"
+                | "worm_lookup"
+                | "worm_zero_ack"
+                | "revoked"
         ) {
             let (schema, dsn) =
                 plant_private(&c, &request_dsn, s.account.user, route, case).await?;
-            private_schema = Some(schema);
+            c.batch_execute(&format!("UPDATE {schema}.control SET armed=true"))
+                .await?;
             request_dsn = dsn;
         }
         if matches!(case, "commit_before" | "commit_after") {
@@ -2072,16 +2164,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             partial_wire = Some(task);
             partial_injected = Some(injected);
         }
-        if let Some(schema) = private_schema.as_ref() {
-            if matches!(
-                case,
-                "fault" | "metadata_fault" | "audit_fault" | "worm_bookkeeping" | "revoked"
-            ) {
-                c.batch_execute(&format!("UPDATE {schema}.control SET armed=true"))
-                    .await?;
-            }
-        }
-
         io.lock().unwrap().clear();
         let adapter = {
             let __tx_app = common::patient_exec(&request_dsn, 2)?
@@ -2200,7 +2282,12 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         let mut cursor = None::<String>;
         let attempts = if matches!(
             case,
-            "repeat" | "audit_repeat" | "branch_retry" | "base_retry"
+            "repeat"
+                | "audit_repeat"
+                | "branch_retry"
+                | "base_retry"
+                | "worm_replay"
+                | "scope_copy"
         ) {
             2
         } else if matches!((route, case), ("history", "page") | ("content", "framing")) {
@@ -2210,6 +2297,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         };
         let mut issued = std::collections::HashSet::<String>::new();
         for attempt in 0..attempts {
+            if case == "worm_replay" && attempt == 1 {
+                let mut request: Value = serde_json::from_str(&wire)?;
+                request["manifest"][0]["sha256"] = json!("f".repeat(64));
+                wire = request.to_string();
+            }
             let mut target = path.clone();
             let mut headers = extra_headers.clone();
             if route == "history" && attempt > 0 {
@@ -2240,7 +2332,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             let request = capture(addr, method, &target, &credential, &wire, &headers);
             let escalation = checkout_branch.filter(|_| case == "branch_checkout");
             let response = if let Some(branch) = escalation {
-                during_checkout(&db, foreign.user, s.node, branch, request).await?
+                during_checkout(&db, &c, foreign.user, s.node, branch, request).await?
             } else {
                 request.await?
             };
@@ -2254,8 +2346,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 task.await??;
                 ledger("Reaped Drive metadata revocation barrier")?;
             }
-            if let Some(task) = commit_wire.take() {
-                let cut = tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
+            if let Some(task) = commit_wire.as_mut() {
+                // Keep the handle for teardown if the timeout fires.
+                let cut = tokio::time::timeout(std::time::Duration::from_secs(5), task).await?;
+                drop(commit_wire.take());
+                let cut = cut??;
                 let committed = case == "commit_after";
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, committed);
                 assert!(!response.headers.contains_key("x-operation-id"));
@@ -2333,49 +2428,21 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         task.abort();
         let _ = task.await;
     }
+    let mut cleanup = Ok(());
     if let Some(task) = partial_wire {
         task.abort();
         let _ = task.await;
-        ledger("Reaped Drive partial-row DB proxy")?;
+        cleanup = ledger("Reaped Drive partial-row DB proxy");
     }
     if let Some(task) = commit_wire {
         task.abort();
         let _ = task.await;
-        ledger("Reaped Drive failed COMMIT proxy")?;
+        cleanup = cleanup.and(ledger("Reaped Drive failed COMMIT proxy"));
     }
-    if let Some(schema) = private_schema {
-        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-        ledger(&format!("Removed owned {schema}"))?;
-    }
-    c.execute(
-        "DELETE FROM drive_audit_alarms WHERE space_id=$1 OR created_by=$2",
-        &[&s.space, &s.account.user],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_export_grants WHERE space_id=$1",
-        &[&s.space],
-    )
-    .await?;
-    if case.starts_with("worm_") {
-        c.batch_execute(&format!(
-            "BEGIN; SET LOCAL session_replication_role=replica; UPDATE drive_spaces SET classification='regular' WHERE owner_user_id={}; COMMIT;",
-            s.account.user
-        ))
-        .await?;
-    }
-    fixture::cleanup(&c, &s).await?;
-    setjoin_conformance::fixture::remove(&c, &foreign).await?;
-    for toggle in toggles {
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-            &[&toggle.get::<_, String>(0), &toggle.get::<_, bool>(1)],
-        )
-        .await?;
-    }
+    // The version guard requires a live parent even for ordinary files.
+    // The wrapper drops all fixture state after the child process exits.
     match result {
-        Ok(r) => r,
+        Ok(r) => r.and(cleanup),
         Err(p) => std::panic::resume_unwind(p),
     }
 }
@@ -2435,16 +2502,6 @@ async fn capture(
         failed,
     })
 }
-fn ledger(line: &str) -> Result<(), BoxError> {
-    use std::io::Write;
-    if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(path)?,
-            "{line}"
-        )?;
-    }
-    Ok(())
-}
 async fn plant_private(
     c: &tokio_postgres::Client,
     dsn: &str,
@@ -2477,13 +2534,14 @@ async fn plant_private(
                     END IF;
                     RETURN v_out;
                 END $$"),
-            "worm_bookkeeping" => format!("
+            "worm_bookkeeping" | "worm_zero_ack" => format!("
                 CREATE FUNCTION {schema}.fail() RETURNS trigger
                 LANGUAGE plpgsql SECURITY DEFINER AS $$
                 BEGIN
                     IF NEW.scope_key IN(SELECT 's'||id FROM public.drive_spaces WHERE owner_user_id={actor})
                        AND NEW.worm_applied_until IS DISTINCT FROM OLD.worm_applied_until
                        AND (SELECT armed FROM {schema}.control) THEN
+                        IF '{kind}'='worm_zero_ack' THEN RETURN NULL; END IF;
                         RAISE EXCEPTION 'drive3 retention bookkeeping fault';
                     END IF;
                     RETURN NEW;
@@ -2513,8 +2571,9 @@ async fn plant_private(
                     END IF;
                     RETURN public.rust_drive_content_meta($1,$2);
                 END $$"),
-            "fault" => {
+            "fault" | "worm_lookup" => {
                 let table = match route {
+                    "put_version" => Some("drive_file_versions"),
                     "content" | "consume_export" => Some("drive_file_versions"),
                     "list_branches" => Some("drive_file_branches"),
                     _ => None,
@@ -2569,11 +2628,7 @@ async fn plant_private(
         Ok::<_, BoxError>(())
     }
     .await;
-    if let Err(e) = result {
-        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-        return Err(e);
-    }
+    result?;
     let dsn = if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
         format!(
             "{dsn}{}options=-csearch_path%3D{schema}%2Cpublic",

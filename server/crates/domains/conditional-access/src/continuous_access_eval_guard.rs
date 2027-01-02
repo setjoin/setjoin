@@ -289,8 +289,9 @@ impl ContinuousAccessEvalGuard {
         }
 
         // A full ledger must never leave an earlier token usable. Keep the
-        // required epoch until this or a newer event can be recorded.
+        // required epoch and cutoff until this or a newer event can be recorded.
         self.required_epoch = live.revocation_epoch;
+        self.last_event_at = Some(occurred_at);
         self.last_now = now;
         self.receipts.retain(|r| r.valid_through >= now);
         if self.receipts.len() >= MAX_EVENTS_PER_SESSION {
@@ -299,7 +300,6 @@ impl ContinuousAccessEvalGuard {
         self.receipts.try_reserve(1).map_err(|_| Denial::Capacity)?;
         self.receipts.push(Receipt { jti, valid_through });
         self.epoch = live.revocation_epoch;
-        self.last_event_at = Some(occurred_at);
         Ok(())
     }
 
@@ -852,8 +852,16 @@ mod tests {
             g.check(next, token(&b, epoch), 11, || proof(2)),
             Err(MissingEvent)
         );
+        assert_eq!(
+            g.apply_event(live(&b, epoch + 2), RiskElevated, 10, [100; 32], 12),
+            Err(StaleEvent)
+        );
         assert_eq!(g.apply_event(next, MfaReset, 11, [99; 32], 12), Ok(()));
         assert_eq!(g.receipts.len(), 1);
+        assert_eq!(
+            g.check(next, token(&b, epoch + 1), 12, || proof(11)),
+            Err(StaleToken)
+        );
         assert_eq!(
             g.check(next, token(&b, epoch + 1), 12, || proof(12)),
             Ok(())

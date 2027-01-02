@@ -1,7 +1,89 @@
 //! Streaming S3 requests; authenticated independently by the process oracle.
 use crate::{digest, hex, hmac};
-use reqwest::{Client, Method, Response};
+use reqwest::{header, Client, Method, Response, StatusCode};
 use std::path::Path;
+
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+
+// Copy bytes only. Filesystem copies also propagate the source permissions
+// onto private staging files and restore targets.
+async fn copy_file_bytes(source: &Path, destination: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::AsyncWriteExt;
+    let mut input = tokio::fs::File::open(source)
+        .await
+        .map_err(|e| e.to_string())?;
+    let src = input.metadata().await.map_err(|e| e.to_string())?;
+    if src.is_dir() {
+        return Err("posix: copy source is a directory".into());
+    }
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .truncate(false)
+        .open(destination)
+        .await
+        .map_err(|e| e.to_string())?;
+    let dst = output.metadata().await.map_err(|e| e.to_string())?;
+    if (src.dev(), src.ino()) == (dst.dev(), dst.ino()) {
+        return Err("posix: copy destination aliases source".into());
+    }
+    output.set_len(0).await.map_err(|e| e.to_string())?;
+    tokio::io::copy(&mut input, &mut output)
+        .await
+        .map_err(|e| e.to_string())?;
+    output.flush().await.map_err(|e| e.to_string())
+}
+
+async fn file_digest(path: &Path) -> Result<(String, u64), String> {
+    let owned = path.to_owned();
+    tokio::task::spawn_blocking(move || crate::file_digest(&owned))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+async fn open_upload(path: &Path) -> Result<(tokio::fs::File, String, u64), String> {
+    use std::io::Seek;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        // POSIX publication can replace the path while this file is being hashed.
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let (hash, size) = crate::digest_open_file(&mut file)?;
+        file.rewind().map_err(|e| e.to_string())?;
+        Ok((tokio::fs::File::from_std(file), hash, size))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn check_copy_source(key: &str, size: u64, hash: &str, copied: u64) -> Result<(), String> {
+    if copied != size {
+        return Err("copy source size mismatch".into());
+    }
+    let expected = key.strip_prefix("blobs/").unwrap_or(key);
+    if crate::restore::valid_hash(expected) && hash != expected {
+        return Err("copy source sha-256 mismatch".into());
+    }
+    Ok(())
+}
+
+fn check_full_read(status: StatusCode, headers: &header::HeaderMap) -> Result<(), String> {
+    if status != StatusCode::OK || headers.contains_key(header::CONTENT_RANGE) {
+        return Err("expected a complete object response".into());
+    }
+    Ok(())
+}
+
+fn check_completion(status: StatusCode) -> Result<(), String> {
+    match status {
+        StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(()),
+        _ => Err(format!(
+            "object store did not confirm completion: HTTP {status}"
+        )),
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     client: Client,
@@ -35,8 +117,24 @@ impl Store {
             format!("https://{endpoint}")
         };
         let endpoint = url::Url::parse(&endpoint).map_err(|e| format!("parse endpoint: {e}"))?;
+        let local = endpoint.host_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("localhost")
+                || s.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && local) {
+            return Err(
+                "storage: insecure endpoint requires explicit https:// (http:// is loopback-only)"
+                    .into(),
+            );
+        }
+        if endpoint.path() != "/" || endpoint.query().is_some() {
+            return Err("storage: endpoint must not include a path prefix or query".into());
+        }
         setjoin_tls::install_default_provider();
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(1800))
             .build()
             .map_err(|e| e.to_string())?;
@@ -85,24 +183,10 @@ impl Store {
             } else {
                 String::new()
             }
+        } else if endpoint.contains("://") {
+            endpoint.to_owned()
         } else {
-            let explicit = endpoint.contains("://");
-            let parsed = url::Url::parse(&if explicit {
-                endpoint.into()
-            } else {
-                format!("http://{endpoint}")
-            })
-            .map_err(|e| e.to_string())?;
-            let local = parsed.host_str().is_some_and(|s| {
-                s.eq_ignore_ascii_case("localhost")
-                    || s.trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            });
-            if parsed.scheme() != "https" && !(parsed.scheme() == "http" && local) {
-                return Err("storage: insecure endpoint requires explicit https:// (http:// is loopback-only)".into());
-            }
-            parsed.to_string().trim_end_matches('/').to_owned()
+            format!("http://{endpoint}")
         };
         let mut store = Self::new(&normalized, region, bucket, access, secret)?;
         store.oss = provider == "oss";
@@ -129,16 +213,32 @@ impl Store {
         key: &str,
         payload: &str,
     ) -> Result<reqwest::RequestBuilder, String> {
+        if matches!(self.bucket.as_str(), "" | "." | "..") || key.is_empty() {
+            return Err("invalid object bucket or key".into());
+        }
         let mut url = self.endpoint.clone();
-        {
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|_| "invalid object store endpoint")?;
-            segments.clear().push(&self.bucket);
-            for part in key.split('/') {
-                segments.push(part);
+        if url.cannot_be_a_base() {
+            return Err("invalid object store endpoint".into());
+        }
+        // SigV4 requires escaping even reserved bytes that URL path segments allow.
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut path = String::new();
+        for part in std::iter::once(self.bucket.as_str()).chain(key.split('/')) {
+            if matches!(part, "." | "..") {
+                return Err("invalid object key segment".into());
+            }
+            path.push('/');
+            for byte in part.bytes() {
+                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                    path.push(char::from(byte));
+                } else {
+                    path.push('%');
+                    path.push(char::from(HEX[usize::from(byte >> 4)]));
+                    path.push(char::from(HEX[usize::from(byte & 15)]));
+                }
             }
         }
+        url.set_path(&path);
         if self.aws_operation_query {
             let operation = match method {
                 Method::GET => "GetObject",
@@ -252,12 +352,22 @@ impl Store {
         response: Result<Response, reqwest::Error>,
         key: &str,
     ) -> Result<Response, String> {
-        let response = response.map_err(|e| format!("object store request: {e}"))?;
+        let mut response = response.map_err(|e| format!("object store request: {e}"))?;
         if response.status().is_success() {
+            check_completion(response.status())?;
             Ok(response)
         } else {
             let status = response.status();
-            let message = response.text().await.unwrap_or_default();
+            // Provider errors reach JSONB job logs, which cannot store NUL.
+            let mut body = Vec::new();
+            while body.len() < MAX_ERROR_BODY_BYTES {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                let take = chunk.len().min(MAX_ERROR_BODY_BYTES - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            let message = String::from_utf8_lossy(&body).replace('\0', "\u{fffd}");
             Err(format!(
                 "s3://{}/{key}: HTTP {}: {}",
                 self.bucket,
@@ -266,21 +376,30 @@ impl Store {
             ))
         }
     }
+    async fn read_response(&self, method: Method, key: &str) -> Result<Response, String> {
+        let request = self.request(method, key, &digest(b""))?;
+        let response = self.checked(request.send().await, key).await?;
+        check_full_read(response.status(), response.headers())?;
+        Ok(response)
+    }
     pub async fn put_file(&self, key: &str, path: &Path) -> Result<(), String> {
         if let Some(local) = &self.local {
             let stage = local.stage(key)?;
-            tokio::fs::copy(path, &stage.temp)
-                .await
-                .map_err(|e| e.to_string())?;
+            copy_file_bytes(path, &stage.temp).await?;
             return stage.commit().await;
         }
-        let owned = path.to_owned();
-        let (hash, size) = tokio::task::spawn_blocking(move || crate::file_digest(&owned))
-            .await
-            .map_err(|e| e.to_string())??;
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| e.to_string())?;
+        self.upload_file(key, path, None).await
+    }
+    async fn upload_file(
+        &self,
+        key: &str,
+        path: &Path,
+        expected_size: Option<u64>,
+    ) -> Result<(), String> {
+        let (file, hash, size) = open_upload(path).await?;
+        if let Some(expected) = expected_size {
+            check_copy_source(key, expected, &hash, size)?;
+        }
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
         self.checked(
             self.request(Method::PUT, key, &hash)?
@@ -319,9 +438,7 @@ impl Store {
     pub async fn get_file(&self, key: &str, path: &Path) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         if let Some(local) = &self.local {
-            tokio::fs::copy(local.path(key, true)?, path)
-                .await
-                .map_err(|e| e.to_string())?;
+            copy_file_bytes(&local.path(key, true)?, path).await?;
             return tokio::fs::File::open(path)
                 .await
                 .map_err(|e| e.to_string())?
@@ -329,12 +446,7 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string());
         }
-        let mut response = self
-            .checked(
-                self.request(Method::GET, key, &digest(b""))?.send().await,
-                key,
-            )
-            .await?;
+        let mut response = self.read_response(Method::GET, key).await?;
         let mut out = tokio::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -344,6 +456,7 @@ impl Store {
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
             out.write_all(&chunk).await.map_err(|e| e.to_string())?;
         }
+        out.flush().await.map_err(|e| e.to_string())?;
         out.sync_all().await.map_err(|e| e.to_string())
     }
     pub async fn get(&self, key: &str, limit: usize) -> Result<Vec<u8>, String> {
@@ -362,12 +475,7 @@ impl Store {
             }
             return Ok(data);
         }
-        let mut response = self
-            .checked(
-                self.request(Method::GET, key, &digest(b""))?.send().await,
-                key,
-            )
-            .await?;
+        let mut response = self.read_response(Method::GET, key).await?;
         let mut data = vec![];
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
             if chunk.len() > limit.saturating_sub(data.len()) {
@@ -384,12 +492,7 @@ impl Store {
                 .map(|m| m.len())
                 .map_err(|e| e.to_string());
         }
-        let r = self
-            .checked(
-                self.request(Method::HEAD, key, &digest(b""))?.send().await,
-                key,
-            )
-            .await?;
+        let r = self.read_response(Method::HEAD, key).await?;
         r.headers()
             .get("Content-Length")
             .and_then(|h| h.to_str().ok())
@@ -412,29 +515,29 @@ impl Store {
         if let Some(local) = &self.local {
             let stage = local.stage(dest_key)?;
             source.get_file(source_key, &stage.temp).await?;
+            // The source can change between verification and this transfer.
+            let (hash, copied) = file_digest(&stage.temp).await?;
+            check_copy_source(dest_key, size, &hash, copied)?;
             return stage.commit().await;
         }
         if let Some(local) = &source.local {
             return self
-                .put_file(dest_key, &local.path(source_key, true)?)
+                .upload_file(dest_key, &local.path(source_key, true)?, Some(size))
                 .await;
         }
         // Frozen aws-sdk-go-v2 hashes a seekable source before rewinding it
         // for upload. Keep that streamed pre-read, without a spool or buffer.
         let payload = if !self.minio && !self.oss {
-            source.body_digest(source_key).await?.0
+            let (hash, n) = source.body_digest(source_key).await?;
+            check_copy_source(dest_key, size, &hash, n)?;
+            hash
         } else {
             "UNSIGNED-PAYLOAD".into()
         };
-        let response = source
-            .checked(
-                source
-                    .request(Method::GET, source_key, &digest(b""))?
-                    .send()
-                    .await,
-                source_key,
-            )
-            .await?;
+        let response = source.read_response(Method::GET, source_key).await?;
+        if response.content_length().is_some_and(|n| n != size) {
+            return Err("copy source size mismatch".into());
+        }
         let body = reqwest::Body::wrap_stream(response.bytes_stream());
         self.checked(
             self.request(Method::PUT, dest_key, &payload)?
@@ -451,17 +554,9 @@ impl Store {
     pub async fn body_digest(&self, key: &str) -> Result<(String, u64), String> {
         use sha2::{Digest, Sha256};
         if let Some(local) = &self.local {
-            let path = local.path(key, true)?;
-            return tokio::task::spawn_blocking(move || crate::file_digest(&path))
-                .await
-                .map_err(|e| e.to_string())?;
+            return file_digest(&local.path(key, true)?).await;
         }
-        let mut response = self
-            .checked(
-                self.request(Method::GET, key, &digest(b""))?.send().await,
-                key,
-            )
-            .await?;
+        let mut response = self.read_response(Method::GET, key).await?;
         let mut hash = Sha256::new();
         let mut size = 0;
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
@@ -485,6 +580,167 @@ impl Store {
             key,
         )
         .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_jsonb_error_log() -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let mut store = Store::new(&endpoint, "", "bucket", "", "")?;
+        store.client = Client::builder().no_proxy().build()?;
+        let prefix = "failed\0here";
+        let padding = "x".repeat(MAX_ERROR_BODY_BYTES - prefix.len());
+        let serve = async {
+            let (mut socket, _) = listener.accept().await?;
+            let (read, mut write) = socket.split();
+            let mut request = BufReader::new(read).lines();
+            while let Some(line) = request.next_line().await? {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = format!("{prefix}{padding}tail");
+            let response = format!(
+                "HTTP/1.1 500 Error\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            write.write_all(response.as_bytes()).await
+        };
+        let (sent, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(serve, store.get("config.json", 1))
+        })
+        .await?;
+        sent?;
+        assert_eq!(
+            result.unwrap_err(),
+            format!("s3://bucket/config.json: HTTP 500: failed\u{fffd}here{padding}")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_stream_keeps_hashed_file_across_posix_replacement() -> Result<(), String> {
+        use tokio::io::AsyncReadExt;
+        let (_cleanup, source, _) = crate::recovery::tests::verified_fixture().await;
+        let blob = format!("blobs/{}", digest(b"abc"));
+        let local = source.local.as_ref().ok_or("missing POSIX store")?;
+        let path = local.path(&blob, true)?;
+        let (mut file, hash, size) = open_upload(&path).await?;
+        source.put(&blob, b"abd".to_vec()).await?;
+        assert_eq!(source.get(&blob, 3).await?, b"abd");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(bytes, b"abc");
+        assert_eq!((hash, size), (digest(&bytes), 3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_copy_rejects_changed_local_bytes_before_put() -> Result<(), String> {
+        let (_cleanup, source, _) = crate::recovery::tests::verified_fixture().await;
+        let mut target = Store::new("https://storage.invalid", "", "bucket", "", "")?;
+        // Prevent any request even if the pre-upload check regresses.
+        target.endpoint = url::Url::parse("data:,").map_err(|e| e.to_string())?;
+        let hash = digest(b"abc");
+        let blob = format!("blobs/{hash}");
+        assert_eq!(source.body_digest(&blob).await?, (hash.clone(), 3));
+        source.put(&blob, b"abd".to_vec()).await?;
+        for key in [&hash, &blob] {
+            assert_eq!(
+                target.copy_from_key(&source, &blob, key, 3).await,
+                Err("copy source sha-256 mismatch".into())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn publication_and_pruning_require_completed_operations() {
+        for status in [StatusCode::OK, StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            assert_eq!(check_completion(status), Ok(()));
+        }
+        for status in [
+            StatusCode::ACCEPTED,
+            StatusCode::PARTIAL_CONTENT,
+            StatusCode::MULTI_STATUS,
+        ] {
+            assert!(check_completion(status).is_err(), "{status}");
+        }
+    }
+
+    #[test]
+    fn full_reads_reject_partial_or_absent_bodies() {
+        let mut headers = header::HeaderMap::new();
+        assert_eq!(check_full_read(StatusCode::OK, &headers), Ok(()));
+        for status in [StatusCode::PARTIAL_CONTENT, StatusCode::NO_CONTENT] {
+            assert!(check_full_read(status, &headers).is_err());
+        }
+        headers.insert(
+            header::CONTENT_RANGE,
+            header::HeaderValue::from_static("bytes 0-1/3"),
+        );
+        assert!(check_full_read(StatusCode::OK, &headers).is_err());
+    }
+
+    #[test]
+    fn signed_object_path_encodes_reserved_bytes_once() -> Result<(), String> {
+        let store = Store::new("https://storage.invalid", "", "bucket", "", "")?;
+        let request = store
+            .with_aws_operation_query()
+            .request(Method::GET, "dir//a+b: c/%2F/é-._~", &digest(b""))?
+            .build()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            request.url().path(),
+            "/bucket/dir//a%2Bb%3A%20c/%252F/%C3%A9-._~"
+        );
+        assert_eq!(request.url().query(), Some("x-id=GetObject"));
+        Ok(())
+    }
+
+    #[test]
+    fn endpoint_cannot_override_object_path_or_query() -> Result<(), String> {
+        let new = |endpoint| Store::new(endpoint, "", "bucket", "", "");
+        assert!(new("https://storage.invalid/team/").is_err());
+        assert!(new("https://storage.invalid/?versionId=other").is_err());
+        let request = new("https://storage.invalid/")?
+            .with_aws_operation_query()
+            .request(Method::DELETE, "dir/dump", &digest(b""))?
+            .build()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(request.url().path(), "/bucket/dir/dump");
+        assert_eq!(request.url().query(), Some("x-id=DeleteObject"));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_store_enforces_transport_and_exact_object_paths() -> Result<(), String> {
+        let new = |endpoint| Store::new(endpoint, "", "bucket", "", "");
+        assert!(new("http://storage.invalid").is_err());
+        assert!(new("file:///bucket").is_err());
+        new("http://localhost")?;
+        let store = new("https://storage.invalid")?;
+        for key in ["", "dir/../dump", "dir/./dump", "../dump"] {
+            assert!(store.request(Method::GET, key, &digest(b"")).is_err());
+        }
+        for bucket in ["", ".", ".."] {
+            let mut invalid = store.clone();
+            invalid.bucket = bucket.into();
+            assert!(invalid
+                .request(Method::DELETE, "dir/dump", &digest(b""))
+                .is_err());
+        }
+        let _ = store.request(Method::GET, "dir/dump", &digest(b""))?;
         Ok(())
     }
 }

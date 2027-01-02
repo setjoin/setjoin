@@ -267,6 +267,31 @@ async fn direct_tls_is_authoritative_and_http2_authority_is_preserved() {
 }
 
 #[tokio::test]
+async fn cert_monitor_requires_a_distinct_worker_dsn_before_starting() {
+    let files = TlsFixture::new("monitor-dsn");
+    let frontend = files.frontend();
+    for worker in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("request"),
+        Some(" request "),
+    ] {
+        let result = setjoind::tls_runtime::start(frontend.clone(), &|name| match name {
+            "RUST_WORKERS_ON" => Some("cert-monitor".into()),
+            "DB_DSN" => Some("request".into()),
+            "DB_WORKER_DSN" => worker.map(str::to_owned),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            result.err().as_deref(),
+            Some("cert-monitor requires DB_WORKER_DSN distinct from DB_DSN")
+        );
+    }
+}
+
+#[tokio::test]
 async fn cert_monitor_reads_the_served_chain_and_session_resumes() {
     use tokio_rustls::rustls::{pki_types::ServerName, HandshakeKind};
     let Some(db) = setjoin_conformance::harness::Db::for_case("tlsfront-live-workers") else {
@@ -1330,7 +1355,7 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
     drop(sender);
     driver.await.unwrap().unwrap();
 
-    // 2. Classical client without client cert -> X25519 + PeerCertificate absent.
+    // 2. Classical client without client cert -> P-384 + PeerCertificate absent.
     let mut cfg_no_cert =
         rustls::ClientConfig::builder_with_provider(setjoin_tls::classical_client_provider())
             .with_safe_default_protocol_versions()
@@ -1348,7 +1373,7 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
             .1
             .negotiated_key_exchange_group()
             .map(|g| g.name()),
-        Some(NamedGroup::X25519)
+        Some(NamedGroup::secp384r1)
     );
     let (mut sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(tls2))
         .await

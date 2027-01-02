@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { getAbortSignal, untrack, type ComponentProps } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		TradeError, type createV032TradeClient, type StockMovePostRequest, type TradeOptions
 	} from '$lib/api/erp/v032Trade';
@@ -15,6 +16,8 @@
 	import WarehouseRouting from '$lib/components/erp/warehouses/WarehouseRouting.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { documentIdentity } from '../documentIdentity.svelte';
+	import { isAccessDenied, isSignedI64, routeEnabled, validLiveScope } from '../ownData';
 
 	// The host supplies current access independently of any retained inventory records.
 	interface InventoryData {
@@ -54,7 +57,7 @@
 	}
 
 	let { data = { enabled: false } }: { data?: InventoryData } = $props();
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const title = $derived(copy[$locale].modules.inventory[0]);
 	const labels = $derived({
 		en: {
@@ -76,21 +79,56 @@
 
 	const host = $derived(enabled ? data : undefined);
 	const activeTenantId = $derived(own(host, 'activeTenantId'));
-	const activeCompanyId = $derived(own(host, 'activeCompanyId'));
-	const actorId = $derived(own(host, 'actorId'));
-	const identityId = $derived(own(host, 'identityId'));
-	const client = $derived(own(host, 'liveClient'));
-	const grant = $derived(record(own(host, 'moveGrant'), 'companyId', 'actorId', 'canPost', 'revoked'));
+	let tenantRequired = $state(false);
+	const tenantAvailable = $derived(!!host && (activeTenantId === undefined
+		? !tenantRequired && !Object.hasOwn(host, 'activeTenantId') : !!identity(activeTenantId)));
+	const activeCompanyId = $derived(tenantAvailable ? own(host, 'activeCompanyId') : null);
 
+	// These grants and rows carry company IDs but no tenant. Bind each original record once.
+	const owners = new WeakMap<object, string>();
+	const stock = $derived(tenantAvailable ? own(host, 'stock') : undefined);
+	const lots = $derived.by(() => {
+		const rows: unknown[] = [];
+		if (activeTenantId && Array.isArray(stock)) {
+			for (let i = 0; i < stock.length; i++) rows.push(own(stock, i));
+		}
+		return rows;
+	});
+	const currentLots = $derived(lots.every(item => currentRecord(item)));
+	$effect.pre(() => {
+		if (host && Object.hasOwn(host, 'activeTenantId')) tenantRequired = true;
+		if (!tenantAvailable || !activeTenantId) return;
+		for (const item of [own(host, 'moveGrant'), own(host, 'valuationCapability'),
+			own(host, 'countAccess'), own(host, 'count'), own(host, 'reorderingScope'), ...(currentLots ? lots : [])]) {
+			const key = item !== null && typeof item === 'object' && documentIdentity(item);
+			if (key && !owners.has(key)) owners.set(key, activeTenantId);
+		}
+	});
+	function currentRecord<T>(item: T): T | undefined {
+		if (!tenantAvailable) return;
+		if (!activeTenantId) return item;
+		if (!item || typeof item !== 'object') return;
+		const key = documentIdentity(item);
+		if (key && (!owners.has(key) || owners.get(key) === activeTenantId)) return item;
+	}
+	function identity(value: string | null | undefined) {
+		return typeof value === 'string' && value.trim() ? value : null;
+	}
+	const actorId = $derived(identity(own(host, 'actorId')));
+	const identityId = $derived(identity(own(host, 'identityId')));
+	const client = $derived(own(host, 'liveClient'));
+	const grant = $derived(record(currentRecord(own(host, 'moveGrant')), 'companyId', 'actorId', 'canPost', 'revoked'));
+
+	const denied = new SvelteSet<string>();
 	const candidate = $derived.by(() => {
 		const stockMovePost = own(client, 'stockMovePost');
-		if (!client || typeof stockMovePost !== 'function' || !activeTenantId || !activeCompanyId
-			|| !actorId?.trim() || !identityId?.trim() || grant?.canPost !== true || grant.revoked !== false
+		if (!client || typeof stockMovePost !== 'function' || !validLiveScope(activeTenantId, activeCompanyId)
+			|| !actorId || !identityId || grant?.canPost !== true || grant.revoked !== false
 			|| grant.companyId !== activeCompanyId || grant.actorId !== actorId) return null;
 
 		const move = own(host, 'liveMove');
 		const idempotencyKey = own(move, 'idempotencyKey');
-		if (!idempotencyKey || own(move, 'actorId') !== actorId
+		if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim() || own(move, 'actorId') !== actorId
 			|| own(move, 'identityId') !== identityId) return null;
 		const request = record(own(move, 'request'), 'tenantId', 'companyId', 'productId', 'warehouseId',
 			'lotId', 'moveKind', 'qtyMilli', 'unitCostMinor', 'referenceKey');
@@ -98,14 +136,22 @@
 
 		const { tenantId, companyId, productId, warehouseId, lotId, moveKind,
 			qtyMilli, unitCostMinor, referenceKey } = request;
+		if (![productId, warehouseId, moveKind, referenceKey].every(identity)) return null;
+		if (lotId !== null && !identity(lotId)) return null;
+		if (![qtyMilli, unitCostMinor].every(isSignedI64)) return null;
 		const payload: StockMovePostRequest = {
 			tenantId, companyId, productId, warehouseId, lotId, moveKind, qtyMilli, unitCostMinor, referenceKey
 		};
 		for (const key of ['poId', 'orderId'] as const) {
-			const value = own(request, key);
+			if (!(key in request)) continue;
+			const desc = Object.getOwnPropertyDescriptor(request, key);
+			if (!desc || !Object.hasOwn(desc, 'value')) return null;
+			const value = request[key];
+			if (value != null && !identity(value)) return null;
 			if (value !== undefined) payload[key] = value;
 		}
-		return { stockMovePost, actorId, identityId, idempotencyKey, request: payload };
+		const key = JSON.stringify([tenantId, companyId, actorId, identityId, idempotencyKey]);
+		return denied.has(key) ? null : { stockMovePost, actorId, identityId, idempotencyKey, request: payload, key };
 	});
 
 	function commandField(request: StockMovePostRequest, key: keyof StockMovePostRequest) {
@@ -127,20 +173,23 @@
 	}
 
 	// Only a different command or access transition should invalidate the request lifetime.
-	let live = $state.raw(untrack(() => candidate));
-	$effect.pre(() => {
-		if (!sameCommand(live, candidate)) live = candidate;
-	});
-
+	let prevKey = untrack(() => candidate);
+	let live = $state.raw(prevKey);
 	let status = $state<'idle' | 'pending' | 'posted' | 'error' | 'stale'>('idle');
 	let receipt = $state('');
+	$effect.pre(() => {
+		if (sameCommand(prevKey, candidate)) return;
+		prevKey = candidate;
+		live = candidate;
+		status = 'idle';
+		receipt = '';
+	});
+
 	let lifetime: AbortSignal;
 	$effect.pre(() => {
 		// A return to the same company must never revive a previous request.
 		void live;
 		lifetime = getAbortSignal();
-		status = 'idle';
-		receipt = '';
 	});
 
 	async function post(command: NonNullable<typeof live>) {
@@ -154,13 +203,16 @@
 				enabled: true, signal, stillCurrent, idempotencyKey: command.idempotencyKey
 			});
 			if (!stillCurrent()) return;
+			if (typeof id !== 'string' || !id.trim()) {
+				status = 'error';
+				return;
+			}
 			receipt = id;
 			status = 'posted';
 		} catch (error) {
 			if (!stillCurrent()) return;
-			const expired = (error instanceof DOMException && error.name === 'AbortError')
-				|| (error instanceof TradeError && [401, 403].includes(error.problem.status));
-			status = expired ? 'stale' : 'error';
+			if (isAccessDenied(error instanceof TradeError ? error.problem : error)) denied.add(command.key);
+			else status = error instanceof DOMException && error.name === 'AbortError' ? 'stale' : 'error';
 		}
 	}
 </script>
@@ -175,10 +227,10 @@
 	{@const warehouseScope = record(own(host, 'warehouseScope'), 'companyId', 'tenantId', 'actorId',
 		'capabilityVersion', 'canPreview', 'revoked')}
 	{@const warehouseAccess = warehouseScope && warehouseScope.companyId === activeCompanyId
-		&& (activeTenantId === undefined || warehouseScope.tenantId === activeTenantId)
+		&& (activeTenantId === undefined ? !tenantRequired : warehouseScope.tenantId === activeTenantId)
 		&& warehouseScope.actorId === actorId ? warehouseScope : undefined}
 	{@const warehouseSnapshot = own(host, 'warehouseSnapshot') ?? own(host, 'snapshot')}
-	{@const countAccess = record(own(host, 'countAccess'), 'revoked')}
+	{@const countAccess = record(currentRecord(own(host, 'countAccess')), 'revoked')}
 	{@const cycleAccess = countAccess?.revoked === false && activeCompanyId
 		&& own(countAccess, 'activeCompanyId') === activeCompanyId && own(countAccess, 'identityKey') !== undefined
 		? countAccess : null}
@@ -187,7 +239,9 @@
 		<WarehouseRouting enabled scope={warehouseAccess} snapshot={record(warehouseSnapshot, 'companyId',
 			'tenantId', 'actorId', 'capabilityVersion', 'revoked', 'asOfMs', 'warehouses', 'locations', 'routes')} />
 		{#if !client}
-			<StockMoveLedger enabled {activeCompanyId} {actorId} {grant} />
+			{#key activeTenantId}
+				<StockMoveLedger enabled {activeCompanyId} {actorId} {grant} />
+			{/key}
 		{:else if !live || status === 'stale'}
 			<p role="status">{copy[$locale].unavailable}</p>
 		{:else}
@@ -213,12 +267,15 @@
 				</section>
 			{/key}
 		{/if}
-		<LotExpirySelector enabled {activeCompanyId} {identityId} stock={own(host, 'stock')} />
-		<InventoryValuation enabled {activeCompanyId} {identityId}
-			capability={record(own(host, 'valuationCapability'), 'companyId', 'identityId', 'revoked')} />
-		<CycleCountPanel enabled access={cycleAccess} count={own(host, 'count')} />
-		<ReorderingRules enabled {activeCompanyId} scope={record(own(host, 'reorderingScope'),
-			'companyId', 'identityKey', 'capabilityKey', 'canPreview', 'revoked')} />
+		{#key activeTenantId}
+			<LotExpirySelector enabled {activeCompanyId} {identityId}
+				stock={currentLots ? stock : undefined} />
+			<InventoryValuation enabled {activeCompanyId} {identityId}
+				capability={record(currentRecord(own(host, 'valuationCapability')), 'companyId', 'identityId', 'revoked')} />
+			<CycleCountPanel enabled access={cycleAccess} count={currentRecord(own(host, 'count'))} />
+			<ReorderingRules enabled {activeCompanyId} scope={record(currentRecord(own(host, 'reorderingScope')),
+				'companyId', 'identityKey', 'capabilityKey', 'canPreview', 'revoked')} />
+		{/key}
 	</div>
 {/if}
 

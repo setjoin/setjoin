@@ -1,6 +1,6 @@
 -- pgTAP test for retention reducer
 BEGIN;
-SELECT plan(9);
+SELECT plan(33);
 
 DO $$
 DECLARE
@@ -35,7 +35,7 @@ BEGIN
   ) VALUES (
     v_mailbox_id, v_folder_id, '<retain-msg@test>', 'a@b.com', '[]'::JSONB,
     'retain@testretain.example',
-    'hello', now(), 100, TRUE, FALSE, '<retain-msg@test>', 'ref-retain-msg'
+    'hello', now(), 100, TRUE, FALSE, '<retain-msg@test>', 'inbound/' || repeat('c', 64)
   )
   RETURNING id INTO v_msg_id;
 
@@ -104,6 +104,7 @@ BEGIN
 
   PERFORM set_config('app.enf_msg', v_msg_id::TEXT, TRUE);
   PERFORM set_config('app.enf_mb', v_mailbox_id::TEXT, TRUE);
+  PERFORM set_config('app.enf_policy', v_policy_id::TEXT, TRUE);
   PERFORM set_config('app.enf_state0',
     (SELECT jmap_email_state FROM mailboxes WHERE id = v_mailbox_id)::TEXT, TRUE);
 END;
@@ -123,6 +124,59 @@ SELECT is(
    FROM mailboxes WHERE id = current_setting('app.enf_mb')::BIGINT),
   ARRAY[400::BIGINT, current_setting('app.enf_state0')::BIGINT + 1],
   'enforce_retention frees mailbox quota + bumps JMAP state exactly once (V077)');
+
+-- Only four rows still charge quota. Two rows share the same inbound key,
+-- and the unexpired message in another mailbox still references the c key.
+WITH expired AS (
+  INSERT INTO messages (mailbox_id, folder_id, message_id, from_addr, thread_id,
+                        received_at, size_bytes, is_deleted, deleted_at, raw_ref)
+  SELECT f.mailbox_id, f.id, v.label, 'sender@retention.test', v.label,
+         now() - interval '2 days', 25, v.deleted,
+         CASE WHEN v.deleted THEN now() - interval '1 day' END, v.ref
+  FROM folders f CROSS JOIN (VALUES
+    ('ret-inbound', FALSE, 'inbound/' || repeat('a', 64)),
+    ('ret-copy',    TRUE,  'inbound/' || repeat('a', 64)),
+    ('ret-sent',    TRUE,  'blobs/' || repeat('b', 64)),
+    ('ret-shared',  FALSE, 'inbound/' || repeat('c', 64)),
+    ('ret-bare',    FALSE, repeat('d', 64)),
+    ('ret-inline',  FALSE, E'Subject: retention\n\ninline')
+  ) AS v(label, deleted, ref)
+  WHERE f.mailbox_id = current_setting('app.enf_mb')::BIGINT AND f.role = 'inbox'
+  RETURNING id, received_at
+)
+INSERT INTO message_retention_tags (message_id, received_at, policy_id, expires_at)
+SELECT id, received_at, current_setting('app.enf_policy')::BIGINT, now() - interval '1 day'
+FROM expired;
+
+CREATE FUNCTION pg_temp.retention_hint_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'retention hint failed' USING ERRCODE = 'XX000';
+END;
+$$;
+CREATE TRIGGER retention_hint_fault BEFORE INSERT ON orphaned_message_blobs
+FOR EACH ROW WHEN (NEW.raw_ref = 'blobs/' || repeat('b', 64))
+EXECUTE FUNCTION pg_temp.retention_hint_fault();
+SELECT throws_ok('SELECT enforce_retention(100)', 'XX000', 'retention hint failed',
+                 'a queue failure aborts policy expiration');
+DROP TRIGGER retention_hint_fault ON orphaned_message_blobs;
+SELECT is(
+  (SELECT ARRAY[used_bytes, jmap_email_state]
+   FROM mailboxes WHERE id = current_setting('app.enf_mb')::BIGINT),
+  ARRAY[400::BIGINT, current_setting('app.enf_state0')::BIGINT + 1],
+  'failed cleanup rolls back quota and JMAP changes');
+
+SELECT is(enforce_retention(100), 6, 'retry expires all six messages including soft deletes');
+SELECT is(
+  (SELECT ARRAY[used_bytes, jmap_email_state]
+   FROM mailboxes WHERE id = current_setting('app.enf_mb')::BIGINT),
+  ARRAY[300::BIGINT, current_setting('app.enf_state0')::BIGINT + 7],
+  'only charged rows release quota while every removal advances JMAP state');
+SELECT is(
+  (SELECT array_agg(raw_ref ORDER BY raw_ref) FROM orphaned_message_blobs
+   WHERE raw_ref IN ('inbound/' || repeat('a', 64), 'blobs/' || repeat('b', 64),
+                     'inbound/' || repeat('c', 64), repeat('d', 64), E'Subject: retention\n\ninline')),
+  ARRAY['blobs/' || repeat('b', 64), 'inbound/' || repeat('a', 64)],
+  'queue only distinct SMTP keys with no surviving message in any mailbox');
 
 -- ── ADR-003: tag_retention resolves the mailbox's domain via account_scope() ──
 -- DIVERGENT ids by construction (mk_account: user_id ∈ 70000+, mailbox_id ∈
@@ -160,13 +214,115 @@ SELECT ok(
             AND expires_at < now() + interval '91 days'),
   'tag_retention resolves the domain policy via account_scope (divergent ids)');
 
+-- V029 forbids a physical delete during a hold. Change the remaining
+-- candidates after the first removal so selection always precedes the edit.
+SELECT mk_account('ret_late') AS late_mb \gset
+UPDATE mailboxes SET used_bytes = 70 WHERE id = :late_mb
+RETURNING domain_id AS late_domain, jmap_email_state AS late_email,
+          jmap_mailbox_state AS late_mailbox \gset
+INSERT INTO retention_policies (name, domain_id, retain_days, action)
+SELECT name, :late_domain, 1, 'delete'
+FROM (VALUES ('Late hold'), ('Late archive'), ('Late delete'), ('Late replacement')) p(name);
+
+INSERT INTO messages (mailbox_id, folder_id, message_id, from_addr, thread_id,
+                      received_at, size_bytes, raw_ref)
+SELECT f.mailbox_id, f.id, v.label, 'late@retention.test', v.label,
+       now() - interval '2 days', 10, 'blobs/' || repeat(v.n::text, 64)
+FROM folders f CROSS JOIN (VALUES
+  (1, 'late-first'), (2, 'late-hold'), (3, 'late-archive'), (4, 'late-extend'),
+  (5, 'late-forever'), (6, 'late-replace'), (7, 'late-boundary')
+) v(n, label)
+WHERE f.mailbox_id = :late_mb AND f.role = 'inbox'
+ORDER BY v.n;
+
+CREATE TEMP TABLE late_messages ON COMMIT DROP AS
+SELECT id, received_at, message_id AS label, raw_ref FROM messages WHERE mailbox_id = :late_mb;
+
+INSERT INTO message_retention_tags (message_id, received_at, policy_id, expires_at)
+SELECT m.id, m.received_at, p.id,
+       CASE WHEN m.label = 'late-boundary' THEN now() ELSE now() - interval '1 day' END
+FROM late_messages m JOIN retention_policies p ON p.domain_id = :late_domain
+ AND p.name = CASE m.label WHEN 'late-hold' THEN 'Late hold'
+                           WHEN 'late-archive' THEN 'Late archive' ELSE 'Late delete' END;
+
+CREATE FUNCTION pg_temp.retention_late_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  v_domain BIGINT;
+BEGIN
+  SELECT domain_id INTO v_domain FROM mailboxes WHERE id = OLD.mailbox_id;
+  UPDATE retention_policies
+     SET action = CASE name WHEN 'Late hold' THEN 'hold' ELSE 'archive' END
+   WHERE domain_id = v_domain AND name IN ('Late hold', 'Late archive');
+
+  UPDATE message_retention_tags t
+     SET expires_at = CASE WHEN m.label = 'late-extend' THEN now() + interval '1 day' END
+    FROM pg_temp.late_messages m
+   WHERE t.message_id = m.id AND t.received_at = m.received_at
+     AND m.label IN ('late-extend', 'late-forever');
+
+  UPDATE message_retention_tags t
+     SET policy_id = (SELECT id FROM retention_policies
+                      WHERE domain_id = v_domain AND name = 'Late replacement')
+    FROM pg_temp.late_messages m
+   WHERE t.message_id = m.id AND t.received_at = m.received_at AND m.label = 'late-replace';
+  RETURN OLD;
+END;
+$$;
+CREATE TRIGGER retention_late_edit AFTER DELETE ON messages
+FOR EACH ROW WHEN (OLD.message_id = 'late-first') EXECUTE FUNCTION pg_temp.retention_late_edit();
+
+SELECT is(enforce_retention(6), 1, 'late edits protect the selected rows without refilling the batch');
+DROP TRIGGER retention_late_edit ON messages;
+
+SELECT results_eq(
+  $$ SELECT m.message_id, p.name, p.action, t.expires_at
+     FROM pg_temp.late_messages l
+     JOIN messages m ON m.id = l.id AND m.received_at = l.received_at
+     JOIN message_retention_tags t ON t.message_id = m.id AND t.received_at = m.received_at
+     JOIN retention_policies p ON p.id = t.policy_id
+     ORDER BY m.message_id COLLATE "C" $$,
+  $$ VALUES
+    ('late-archive',  'Late archive',     'archive', now() - interval '1 day'),
+    ('late-boundary', 'Late delete',      'delete',  now()),
+    ('late-extend',   'Late delete',      'delete',  now() + interval '1 day'),
+    ('late-forever',  'Late delete',      'delete',  NULL),
+    ('late-hold',     'Late hold',        'hold',    now() - interval '1 day'),
+    ('late-replace',  'Late replacement', 'delete',  now() - interval '1 day') $$,
+  'the surviving messages retain their current policy and expiry');
+SELECT is(
+  (SELECT ARRAY[used_bytes, jmap_email_state, jmap_mailbox_state] FROM mailboxes WHERE id = :late_mb),
+  ARRAY[60::bigint, :late_email + 1, :late_mailbox + 1],
+  'only the first removal releases quota and advances both states');
+SELECT is(
+  ARRAY(SELECT entity_id FROM jmap_changes_journal
+        WHERE mailbox_id = :late_mb AND datatype = 'email' AND op = 'destroyed'),
+  ARRAY(SELECT id FROM late_messages WHERE label = 'late-first'),
+  'only the first removal publishes a destroyed change');
+SELECT is(
+  ARRAY(SELECT message_id FROM message_trace
+        WHERE event = 'expired' AND details->>'mailbox_id' = :'late_mb'),
+  ARRAY['late-first'], 'only the first removal leaves an expiry trace');
+SELECT is(
+  ARRAY(SELECT label FROM late_messages JOIN orphaned_message_blobs USING (raw_ref)),
+  ARRAY['late-first'], 'only the first removal queues a blob hint');
+
+SELECT is(enforce_retention(6), 2, 'a fresh batch accepts the replacement and the exact cutoff');
+SELECT is(enforce_retention(6), 0, 'hold, archive, future and NULL expiries remain protected');
+UPDATE retention_policies SET action = 'delete' WHERE domain_id = :late_domain AND name = 'Late hold';
+SELECT is(enforce_retention(1), 1, 'release allows the expired held message to be removed');
+SELECT is(enforce_retention(6), 0, 'retry after release reports no new removals');
+SELECT is(
+  ARRAY(SELECT label FROM late_messages l JOIN message_retention_tags t
+        ON t.message_id = l.id AND t.received_at = l.received_at ORDER BY label COLLATE "C"),
+  ARRAY['late-archive', 'late-extend', 'late-forever'],
+  'the FK removes exactly the tags of deleted messages');
+
 -- ── #55: enforce_retention must narrow its catch to BZ015 (litigation hold)
 -- ONLY, mirroring content_purge_messages (which had this exact hazard and was
 -- narrowed first). A blanket `WHEN OTHERS` silently swallows OOM/constraint/
 -- permission errors and reports success. ──
 
--- (a) A legitimate litigation-hold row (messages.held = TRUE → the DELETE
--- trigger trg_messages_hold_check raises BZ015) is still skipped without error.
+-- (a) An existing litigation hold excludes the row before DELETE.
 DO $$
 DECLARE
   v_mb  BIGINT := mk_account('ret_hold');
@@ -197,13 +353,79 @@ $$;
 
 SELECT lives_ok(
   $$ SELECT enforce_retention(1000) $$,
-  'enforce_retention does not throw when a row is under litigation hold (BZ015 caught)');
+  'enforce_retention does not throw when a row is under litigation hold');
 
 SELECT ok(
   EXISTS (SELECT 1 FROM messages WHERE id = current_setting('app.hold_msg')::BIGINT),
   'the litigation-held message survives enforce_retention (skipped, not deleted)');
 
--- (b) A non-BZ015 failure must PROPAGATE instead of being swallowed as a
+-- (b) V029 forbids physical deletion while a retention tag has no expiry.
+-- Make the first tag indefinite during DELETE, before trg_recoverable_message
+-- runs. The real BZ015 veto rolls back the tag edit but not the sequence.
+SELECT mk_account('ret_veto') AS veto_mb \gset
+UPDATE mailboxes SET used_bytes = 30 WHERE id = :veto_mb
+RETURNING domain_id AS veto_domain, jmap_email_state AS veto_email,
+          jmap_mailbox_state AS veto_mailbox \gset
+INSERT INTO retention_policies (name, domain_id, retain_days, action)
+VALUES ('Veto policy', :veto_domain, 1, 'delete') RETURNING id AS veto_policy \gset
+
+INSERT INTO messages (mailbox_id, folder_id, message_id, from_addr, thread_id,
+                      received_at, size_bytes, raw_ref)
+SELECT f.mailbox_id, f.id, v.label, 'sender@retention.test', v.label,
+       now() - interval '2 days', v.bytes, 'blobs/' || repeat(v.hex_digit, 64)
+FROM folders f CROSS JOIN (VALUES
+  (1, 'ret-veto', 10, 'e'), (2, 'ret-next', 20, 'f')
+) v(n, label, bytes, hex_digit)
+WHERE f.mailbox_id = :veto_mb AND f.role = 'inbox'
+ORDER BY v.n;
+
+CREATE TEMP TABLE veto_candidates ON COMMIT DROP AS
+SELECT id, received_at, message_id AS label, raw_ref FROM messages WHERE mailbox_id = :veto_mb;
+INSERT INTO message_retention_tags (message_id, received_at, policy_id, expires_at)
+SELECT id, received_at, :veto_policy, now() - interval '1 day' FROM veto_candidates;
+
+CREATE TEMP SEQUENCE veto_attempts;
+CREATE FUNCTION pg_temp.retention_veto() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE message_retention_tags SET expires_at = NULL
+  WHERE message_id = OLD.id AND received_at = OLD.received_at;
+  PERFORM nextval('pg_temp.veto_attempts');
+  RETURN OLD;
+END;
+$$;
+CREATE TRIGGER retention_veto BEFORE DELETE ON messages
+FOR EACH ROW WHEN (OLD.mailbox_id = :veto_mb AND OLD.message_id = 'ret-veto')
+EXECUTE FUNCTION pg_temp.retention_veto();
+
+SELECT is(enforce_retention(2), 1, 'a BZ015 veto skips one removal and the batch continues');
+DROP TRIGGER retention_veto ON messages;
+SELECT ok((SELECT is_called AND last_value = 1 FROM pg_temp.veto_attempts),
+          'the eligible message reached DELETE exactly once');
+SELECT is(
+  ARRAY(SELECT m.message_id FROM messages m
+        JOIN message_retention_tags t ON t.message_id = m.id AND t.received_at = m.received_at
+        WHERE m.mailbox_id = :veto_mb AND t.policy_id = :veto_policy
+          AND t.expires_at = now() - interval '1 day'),
+  ARRAY['ret-veto'], 'the veto preserves the message and restores its original tag');
+SELECT is(
+  (SELECT ARRAY[used_bytes, jmap_email_state, jmap_mailbox_state] FROM mailboxes WHERE id = :veto_mb),
+  ARRAY[10::bigint, :veto_email + 1, :veto_mailbox + 1],
+  'only the next message releases quota and advances both states');
+SELECT is(
+  ARRAY(SELECT entity_id FROM jmap_changes_journal
+        WHERE mailbox_id = :veto_mb AND datatype = 'email' AND op = 'destroyed'),
+  ARRAY(SELECT id FROM veto_candidates WHERE label = 'ret-next'),
+  'only the next message publishes a destroyed change');
+SELECT is(
+  ARRAY(SELECT message_id FROM message_trace
+        WHERE event = 'expired' AND details->>'mailbox_id' = :'veto_mb'),
+  ARRAY['ret-next'], 'only the next message leaves an expiry trace');
+SELECT is(
+  ARRAY(SELECT label FROM veto_candidates JOIN orphaned_message_blobs USING (raw_ref)),
+  ARRAY['ret-next'], 'only the next message queues a blob hint');
+SELECT is(enforce_retention(2), 1, 'a new batch can remove the previously vetoed message');
+
+-- (c) A non-BZ015 failure must PROPAGATE instead of being swallowed as a
 -- litigation-hold skip. A BEFORE DELETE trigger raises an unrelated error
 -- (XX000) for a sentinel row.
 CREATE OR REPLACE FUNCTION _ret_boom() RETURNS trigger LANGUAGE plpgsql AS $boom$

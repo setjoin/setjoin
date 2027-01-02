@@ -26,6 +26,7 @@ const rule: Rule = {
 	stopProcessing: true, conditions: [{ field: 'subject', op: 'contains', value: 'Invoice' }],
 	actions: [{ type: 'flag' }], flatEditorLossless: true, restoreVerified: true
 };
+const textFalse = 'false' as unknown as boolean;
 type Row = Editor['rows'][number];
 function editor(row: Row, draft: Row | null = null): Editor {
 	return { kind: row.kind, writable: true, rows: [row], phase: 'ready', draft, undo: null };
@@ -43,6 +44,9 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 			expect(refresh).toMatchObject({ retry: true, showCreate: false, editor: { rows: [row], draft: row } });
 			expect(readList(refresh.editor, [row]).editor).toMatchObject({ phase: 'ready', draft: row });
 			expect(readList(refresh.editor, [row, row]).retry).toBe(true);
+			const incomplete = [row];
+			incomplete.length = 2;
+			expect(readList(refresh.editor, incomplete)).toMatchObject({ retry: true, editor: { rows: [row] } });
 		});
 
 		it(`${row.kind} requires explicit discard on new, switch and back`, () => {
@@ -67,7 +71,7 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 			expect(simulateChange(current, request, receipt)).toMatchObject({ result: 'confirm', editor: current });
 			expect(simulateChange(current, { ...request, decision: 'cancel' }, receipt).editor).toEqual(current);
 			const confirmed = { ...request, decision: 'confirm' } as const;
-			for (const rejected of [{ ...receipt, ok: false }, { ...receipt, id: 'wrong' }]) {
+			for (const rejected of [{ ...receipt, ok: false }, { ...receipt, ok: textFalse }, { ...receipt, id: 'wrong' }]) {
 				expect(simulateChange(current, confirmed, rejected)).toMatchObject({
 					name, operation: 'delete', result: 'failed', retry: true, editor: current
 				});
@@ -90,12 +94,39 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 			});
 			expect(simulateChange(current, request, { ...receipt, operation: 'delete' }).editor).toEqual(current);
 			expect(simulateChange({ ...current, writable: false }, request, receipt).result).toBe('blocked');
+			expect(simulateChange({ ...current, writable: textFalse }, request, receipt).result).toBe('blocked');
 			expect(simulateChange(readList(current, 'failed').editor, request, receipt).result).toBe('blocked');
 			expect(simulateChange(current, request, receipt)).toMatchObject({
 				name: 'Revised', operation: 'save', result: 'success', editor: { rows: [draft], draft: null }
 			});
 		});
 	}
+
+	it('does not replace a quick step with a template sharing its ID', () => {
+		const current = { ...editor(template, template), rows: [{ ...step, id: template.id }] };
+		const request = { operation: 'save', id: template.id } as const;
+		expect(simulateChange(current, request, { ...request, kind: 'template', ok: true }))
+			.toMatchObject({ result: 'blocked', editor: current });
+	});
+
+	it('blocks deletion when the editor cannot verify the full list', () => {
+		const rows = [template];
+		rows.length = 2;
+		const request = { operation: 'delete', id: template.id, decision: 'confirm' } as const;
+		for (const items of [rows, rows.slice().reverse(), [template, { ...template, name: 'Other' }]]) {
+			const current = { ...editor(template), rows: items };
+			expect(simulateChange(current, request, { ...request, kind: 'template', ok: true }))
+				.toMatchObject({ result: 'blocked', editor: current });
+		}
+	});
+
+	it('blocks a rule deletion when distinct numeric IDs round to the same value', () => {
+		const id = Number('9007199254740992');
+		const current = editor({ ...rule, id });
+		const request = { operation: 'delete', id, decision: 'confirm' } as const;
+		const receipt = { operation: 'delete', kind: 'rule', id: Number('9007199254740993'), ok: true } as const;
+		expect(simulateChange(current, request, receipt)).toMatchObject({ result: 'blocked', editor: current });
+	});
 
 	it('sorts copies by position or name, breaks ties by ID and blocks a name collision', () => {
 		const rows = [step, { ...step, id: 's0' }, { ...step, id: 's2', position: 1 }];
@@ -127,6 +158,9 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 		expect(summary.actions[1].removeLabel).toBe('Remove action 2 (categorize) from Triage');
 		const invalid: QuickStep = { ...step, actions: [{ type: 'forward_to', params: { address: 'bad' } }] };
 		expect(simulateChange(editor(step, invalid), { operation: 'save', id: step.id }).result).toBe('blocked');
+		const actions = [...step.actions];
+		actions.length += 1;
+		expect(simulateChange(editor(step, { ...step, actions }), { operation: 'save', id: step.id }).result).toBe('blocked');
 		expect(Object.isFrozen(summary.actions[0])).toBe(true);
 		expect(Object.isFrozen(step.actions[0])).toBe(false);
 	});
@@ -149,6 +183,8 @@ describe('T35 • rule and signature fidelity', () => {
 		});
 		expect(controls.toggleLabel).toContain(advanced.name);
 		expect(ruleControls(rule, false)).toMatchObject({ canToggle: false, reason: 'permission' });
+		expect(ruleControls(rule, textFalse)).toMatchObject({ canToggle: false, canRestore: false, reason: 'permission' });
+		expect(ruleControls({ ...rule, flatEditorLossless: textFalse }, true).reason).toBe('cannot-round-trip');
 		expect(ruleControls(rule, true).toggleLabel).toContain(rule.name);
 		expect(simulateChange(editor(advanced, { ...rule, id: 2 }), { operation: 'save', id: 2 }).result).toBe('blocked');
 		const remove = { operation: 'delete', id: advanced.id } as const;
@@ -159,10 +195,15 @@ describe('T35 • rule and signature fidelity', () => {
 	});
 
 	it('does not offer undo for delivery rules or unverified restore paths', () => {
+		const actions = [...rule.actions];
+		actions.length += 1;
+		expect(deletionReview({ ...rule, actions }).recovery).toBe('confirm-first');
+		expect(ruleControls({ ...rule, actions, enabled: false }, true))
+			.toMatchObject({ canToggle: false, canRestore: false, reason: 'cannot-round-trip' });
 		expect(ruleControls({ ...forwarding, enabled: false }, true)).toMatchObject({
 			canToggle: false, checked: false, reason: 'delivery-action'
 		});
-		for (const item of [forwarding, { ...rule, restoreVerified: false }]) {
+		for (const item of [forwarding, { ...rule, restoreVerified: false }, { ...rule, restoreVerified: textFalse }]) {
 			const review = deletionReview(item);
 			expect(review.label).toContain(item.name);
 			expect(review.impact).toContain('Stops future processing');
@@ -171,6 +212,15 @@ describe('T35 • rule and signature fidelity', () => {
 			expect(simulateChange(editor(item), remove).result).toBe('confirm');
 			expect(simulateChange(editor(item), { ...remove, decision: 'cancel' }).editor).toEqual(editor(item));
 		}
+	});
+
+	it('withholds replay previews for incomplete rule or action lists', () => {
+		const rules = [rule];
+		rules.length = 2;
+		expect(previewReplay(rules)).toEqual([]);
+		const actions = [...rule.actions];
+		actions.length = 2;
+		expect(previewReplay([{ ...rule, actions }])).toEqual([]);
 	});
 
 	it('previews in priority and numeric ID order without executing or forwarding', () => {
@@ -239,6 +289,13 @@ describe('T65 • inert welcome mail', () => {
 	};
 	const selection = { locale: 'de', field: 'body_html', start: 9, end: 13 } as const;
 
+	it('blocks operations that would reuse a welcome revision or sequence', () => {
+		const last = { ...welcome, revision: Number.MAX_SAFE_INTEGER };
+		expect(insertVariable(last, selection, 'Email').editor).toEqual(last);
+		expect(beginWelcome(last, 'load')).toEqual(last);
+		expect(beginWelcome({ ...welcome, sequence: Number.MAX_SAFE_INTEGER }, 'test').pending).toBeNull();
+	});
+
 	for (const field of ['subject', 'body_text', 'body_html'] as const) {
 		it(`returns focus to the current ${field} and preserves other fields and locales`, () => {
 			const start = field === 'body_html' ? 9 : 6;
@@ -256,15 +313,28 @@ describe('T65 • inert welcome mail', () => {
 		});
 	}
 
+	it('rejects a caret or selection boundary inside a surrogate pair without changing the draft', () => {
+		const de = { ...welcome.locales.de, subject: 'A😀B' };
+		const editor = { ...welcome, locales: { ...welcome.locales, de } };
+		const insert = (start: number, end: number) =>
+			insertVariable(editor, { locale: 'de', field: 'subject', start, end }, 'Email');
+		for (const [start, end] of [[2, 2], [1, 2], [2, 3]]) {
+			expect(insert(start, end)).toEqual({ editor, focus: null, reason: 'invalid-selection' });
+		}
+		expect(insert(1, 3).editor.locales.de.subject).toBe('A{{Email}}B');
+	});
+
 	it('never redirects unsupported, stale or restricted selections to plain text', () => {
 		expect(insertVariable(welcome, { ...selection, field: null }, 'Email')).toEqual({
 			editor: welcome, focus: null, reason: 'unsupported-field'
 		});
 		expect(insertVariable(welcome, { ...selection, locale: 'zh' }, 'Email').reason).toBe('inactive-locale');
 		expect(insertVariable(welcome, { ...selection, start: -1 }, 'Email').reason).toBe('invalid-selection');
-		const restricted = { ...welcome, writable: false };
-		expect(insertVariable(restricted, selection, 'Email').reason).toBe('permission');
-		expect(beginWelcome(restricted, 'test')).toEqual(restricted);
+		for (const writable of [false, textFalse]) {
+			const restricted = { ...welcome, writable };
+			expect(insertVariable(restricted, selection, 'Email').reason).toBe('permission');
+			expect(beginWelcome(restricted, 'test')).toEqual(restricted);
+		}
 		expect(beginWelcome(welcome, 'save')).toEqual(welcome);
 	});
 
@@ -298,6 +368,9 @@ describe('T65 • inert welcome mail', () => {
 			const edited = insertVariable(welcome, selection, 'Email').editor;
 			const first = beginWelcome(edited, operation);
 			const failed = finishWelcome(first, { sequence: 1, operation, ok: false });
+			expect(finishWelcome(first, { sequence: 1, operation, ok: textFalse })).toEqual(failed);
+			expect(finishWelcome({ ...first, writable: textFalse }, { sequence: 1, operation, ok: true }))
+				.toMatchObject({ status: 'ignored', editor: { dirty: true } });
 			expect(failed).toMatchObject({
 				operation, status: 'failed', retry: true, mailSent: false, editor: { dirty: true, locales: edited.locales }
 			});
@@ -323,10 +396,15 @@ describe('T65 • inert welcome mail', () => {
 		} as const;
 		for (const field of ['left', 'top', 'width', 'height', 'textWidth'] as const) {
 			const values = [NaN, Infinity, -Infinity];
+			if (field === 'textWidth') values.push(-1);
 			if (field === 'width' || field === 'height') values.push(0, -1);
 			for (const value of values) {
 				expect(welcomeLayout({ ...observation, test: { ...test, [field]: value } }).clipped).toEqual(['Test']);
 			}
+		}
+		for (const value of [NaN, Infinity, -Infinity]) {
+			expect(welcomeLayout({ ...observation, bodyBottom: value }).overlaps).toBe(true);
+			expect(welcomeLayout({ ...observation, caretBottom: value }).overlaps).toBe(true);
 		}
 	});
 

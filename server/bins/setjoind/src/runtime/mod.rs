@@ -63,6 +63,9 @@ pub struct RuntimeOptions {
     /// Legacy provider alone cannot satisfy the TLS service preflight.
     pub exchange_host_provider: Option<Arc<dyn crate::ExchangeHostProvider>>,
     pub exchange_backend: Option<ServiceBackend>,
+    /// Independent, live customer/release bindings for SMTP cutover writes.
+    /// Without a resolver, protected DATA defers while ordinary mail can flow.
+    pub smtp_ews_approver_keys: Option<Arc<dyn setjoin_smtp::EwsApproverKeys>>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
     /// Use [`spawn_listen_hub`] so cancelling `shutdown` leaves LISTEN
     /// available until this runtime has drained its peers.
@@ -102,6 +105,7 @@ impl RuntimeOptions {
             exchange_protocols: Default::default(),
             exchange_host_provider: None,
             exchange_backend: None,
+            smtp_ews_approver_keys: None,
             auth_authority: None,
             listen_hub: None,
             activated,
@@ -117,6 +121,43 @@ impl RuntimeOptions {
             worker_pool: None,
         }
     }
+}
+
+fn listener_setting(
+    name: &str,
+    setting: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match setting {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be UTF-8")),
+    }
+}
+
+pub(super) fn shared_listen_hub_dsn(
+    get: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    let request = listener_setting("DB_DSN", get("DB_DSN"))?.filter(|dsn| !dsn.is_empty());
+    let direct = listener_setting("DB_DIRECT_DSN", get("DB_DIRECT_DSN"))?;
+    Ok(direct.filter(|dsn| !dsn.is_empty()).or(request))
+}
+
+fn listen_hub_plan(
+    injected: bool,
+    build_factory: bool,
+    direct: impl FnOnce() -> Result<String, std::env::VarError>,
+) -> Result<(Option<String>, Duration), String> {
+    let local = if !injected && build_factory {
+        listener_setting("DB_DIRECT_DSN", direct())?.filter(|dsn| !dsn.is_empty())
+    } else {
+        None
+    };
+    let reserve = if injected || local.is_some() {
+        Duration::from_secs(2)
+    } else {
+        Duration::ZERO
+    };
+    Ok((local, reserve))
 }
 
 /// Run the selected non-standalone-auth subsystems (`http`, `protocols`,
@@ -137,6 +178,7 @@ pub async fn run_with_options(
     if options.shutdown.is_cancelled() {
         return Ok(());
     }
+    drain_deadline(std::time::Instant::now(), options.drain_timeout)?;
     if let Some(err) = crate::acme::retirement_error_from_env() {
         return Err(err);
     }
@@ -155,13 +197,13 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let configuration_exec = std::env::var("DB_DSN")
-        .ok()
+    let listener_env = |name: &str| listener_setting(name, std::env::var(name));
+    let configuration_exec = listener_env("DB_DSN")?
         .filter(|s| !s.is_empty())
         .map(|dsn| AppPool::from_dsn(&dsn, 2).map_err(|e| e.0))
         .transpose()?;
-    let listen = std::env::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8090".into());
-    let trusted = std::env::var("GATEWAY_TRUSTED_PROXIES").unwrap_or_default();
+    let listen = listener_env("GATEWAY_LISTEN")?
+        .unwrap_or_else(|| format!("{}:8090", std::net::Ipv4Addr::LOCALHOST));
     let has_https = options.activated.https.is_some();
     if subsystems.http {
         crate::tls_runtime::guard_activation(&|name| std::env::var(name).ok(), has_https)?;
@@ -347,11 +389,13 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let hub_reserve = if options.listen_hub.is_some() {
-        Duration::from_secs(2)
-    } else {
-        Duration::ZERO
-    };
+    let build_factory = options.tx_factory.is_none()
+        && (subsystems.http || subsystems.protocols)
+        && configuration_exec.is_some();
+    let (local_hub_dsn, hub_reserve) =
+        listen_hub_plan(options.listen_hub.is_some(), build_factory, || {
+            std::env::var("DB_DIRECT_DSN")
+        })?;
     let promote_store = blob_cleanup_store
         .clone()
         .or_else(|| crate::blob_store::S3Store::from_env().ok().map(Arc::new));
@@ -389,13 +433,12 @@ pub async fn run_with_options(
     let mut supervisor = if subsystems.workers {
         let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_default();
         if options.worker_pool.is_some() || !worker_dsn.is_empty() {
-            let owner_dsn = std::env::var("DB_OWNER_DSN").ok().filter(|s| !s.is_empty());
             let sup_drain = options
                 .drain_timeout
                 .saturating_sub(hub_reserve)
                 .max(Duration::from_millis(200));
+            // DEPLOY-004 leaves partition DDL to the separate maintenance timer.
             let sup_cfg = crate::supervisor::SupervisorConfig::new(worker_dsn)
-                .with_owner_dsn(owner_dsn)
                 .with_audit_keys(
                     std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
                     std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
@@ -686,7 +729,7 @@ pub async fn run_with_options(
     let mut _local_hub_guard = None;
     let shared_tx_factory = match options.tx_factory.clone() {
         Some(tx) => Some(tx),
-        None if (subsystems.http || subsystems.protocols) && configuration_exec.is_some() => {
+        None if build_factory => {
             let app_dsn = std::env::var("DB_DSN").map_err(|e| format!("DB_DSN: {e}"))?;
             let pool_size = std::env::var("GATEWAY_DB_POOL")
                 .ok()
@@ -711,16 +754,11 @@ pub async fn run_with_options(
                         .with_audit_keys(enc, hmac)
                 }
             };
-            if options.listen_hub.is_none() {
-                if let Some(direct) = std::env::var("DB_DIRECT_DSN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                {
-                    let (hub, guard) =
-                        spawn_listen_hub(direct).map_err(|e| format!("open LISTEN hub: {e}"))?;
-                    _local_hub_guard = Some(guard);
-                    options.listen_hub = Some(hub);
-                }
+            if let Some(direct) = local_hub_dsn {
+                let (hub, guard) =
+                    spawn_listen_hub(direct).map_err(|e| format!("open LISTEN hub: {e}"))?;
+                _local_hub_guard = Some(guard);
+                options.listen_hub = Some(hub);
             }
             let (tx, rx) = tokio::sync::watch::channel(false);
             let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
@@ -793,6 +831,7 @@ pub async fn run_with_options(
             chain_ready = Some((app_pool, direct));
         }
 
+        let trusted = listener_env("GATEWAY_TRUSTED_PROXIES")?.unwrap_or_default();
         let config = Config {
             trusted_proxies: TrustedProxies::parse(&trusted)
                 .map_err(|e| format!("GATEWAY_TRUSTED_PROXIES: {e}"))?,
@@ -800,7 +839,7 @@ pub async fn run_with_options(
             edge_limit,
         };
         let mut http_limits = crate::http_limits::HttpLimits::default();
-        if let Ok(value) = std::env::var("GATEWAY_MAX_CONNECTIONS") {
+        if let Some(value) = listener_env("GATEWAY_MAX_CONNECTIONS")? {
             http_limits.max_connections = value
                 .parse()
                 .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?;
@@ -888,7 +927,7 @@ pub async fn run_with_options(
         None
     };
     let imap = if subsystems.protocols {
-        crate::imap_runtime::start_with_tx_factory(
+        crate::imap_runtime::start_with_store(
             activated.imap,
             activated.imaps,
             &|name| std::env::var(name).ok(),
@@ -897,6 +936,9 @@ pub async fn run_with_options(
                 .map(|gate| gate as Arc<dyn setjoin_imap::ThreatGate>),
             webhook.clone(),
             shared_tx_factory.clone(),
+            promote_store
+                .clone()
+                .map(|store| store as Arc<dyn crate::blob_store::ObjectStore>),
         )?
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),
@@ -906,7 +948,7 @@ pub async fn run_with_options(
         None
     };
     let smtp = if subsystems.protocols {
-        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_trust_cache_and_tx(
+        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_services(
             activated.smtp,
             activated.smtps,
             activated.submission,
@@ -914,7 +956,11 @@ pub async fn run_with_options(
             threat_gate,
             webhook.clone(),
             smime_cache,
-            shared_tx_factory,
+            crate::smtp_runtime::ListenerServices {
+                shared_tx: shared_tx_factory,
+                ews_approver_keys: options.smtp_ews_approver_keys,
+                ..Default::default()
+            },
         ))
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),
@@ -1508,9 +1554,7 @@ pub async fn run_with_options(
         });
     }
     // All active listeners are bound and initialized; notify systemd READY=1.
-    if !root_stop.is_cancelled() {
-        let _ = options.sd_notify.notify_ready();
-    }
+    let readiness = options.sd_notify.notify_ready_or_cancel(&root_stop);
 
     // Serve HTTP/HTTPS (or wait for shutdown when HTTP subsystem is disabled).
     let serve_stop = root_stop.clone();
@@ -1532,7 +1576,8 @@ pub async fn run_with_options(
             },
         );
     };
-    tokio::pin!(serving);
+    // The cooperative drain must own and drop the connection sets on timeout.
+    let mut serving = Box::pin(serving);
     let mut serving_done = false;
     let mut tls_failure = None;
     tokio::select! {
@@ -1561,7 +1606,7 @@ pub async fn run_with_options(
     //   T0+25..28s  : abort stragglers, reap handles, release tracked safe leases
     //   <= T0+30s   : bounded ListenHub::shutdown() before hard exit ceiling
     let t0 = std::time::Instant::now();
-    let hard_deadline = t0 + options.drain_timeout;
+    let hard_deadline = drain_deadline(t0, options.drain_timeout)?;
     let coop_budget = if options.drain_timeout >= Duration::from_secs(30) {
         Duration::from_secs(25)
     } else {
@@ -1588,7 +1633,7 @@ pub async fn run_with_options(
     });
 
     if let Some(err) = settle_drain(
-        async {
+        async move {
             if !serving_done {
                 serving.await;
             }
@@ -1620,10 +1665,20 @@ pub async fn run_with_options(
     }
 
     eprintln!("setjoind: shutting down");
+    readiness.map_err(|err| format!("sd_notify READY failed: {err}"))?;
     tls_failure.map_or(Ok(()), Err)
 }
 
 const MAX_TLS_ABORT_REAP_WAIT: Duration = Duration::from_millis(50);
+
+fn drain_deadline(
+    start: std::time::Instant,
+    timeout: Duration,
+) -> Result<std::time::Instant, String> {
+    start
+        .checked_add(timeout)
+        .ok_or_else(|| "unsupported shutdown drain timeout".into())
+}
 
 fn tls_abort_reap_budget(now: std::time::Instant, hard_deadline: std::time::Instant) -> Duration {
     hard_deadline
@@ -1633,7 +1688,7 @@ fn tls_abort_reap_budget(now: std::time::Instant, hard_deadline: std::time::Inst
 
 #[allow(clippy::too_many_arguments)]
 async fn settle_drain(
-    http_drain: impl std::future::Future<Output = ()>,
+    http_drain: impl std::future::Future<Output = ()> + 'static,
     bg_tasks: &mut tokio::task::JoinSet<(&'static str, Result<(), String>)>,
     storage_drain: impl std::future::Future<Output = ()>,
     tls_shutdown: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
@@ -1650,7 +1705,11 @@ async fn settle_drain(
     let tls_error = Arc::new(std::sync::Mutex::new(None::<String>));
     let mut tls_handle = Some(tokio::spawn(tls_shutdown));
 
-    let coop_result = tokio::time::timeout(coop_budget, async {
+    // Charge shutdown setup to the cooperative window so it cannot consume the reap reserve.
+    let coop_deadline = tokio::time::Instant::from_std(hard_deadline)
+        .checked_sub(drain_timeout.saturating_sub(coop_budget))
+        .unwrap_or_else(tokio::time::Instant::now);
+    let coop_result = tokio::time::timeout_at(coop_deadline, async {
         let bg_drain = async {
             while let Some(joined) = bg_tasks.join_next().await {
                 record_bg_join(&mut first_error, joined, false);
@@ -1914,6 +1973,161 @@ pub fn build_supervised_schedule_tasks_with_extras<S: crate::blob_store::ObjectS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn listener_settings_only_default_when_absent() {
+        use std::env::VarError;
+        use std::os::unix::ffi::OsStringExt;
+
+        for name in [
+            "DB_DSN",
+            "GATEWAY_LISTEN",
+            "GATEWAY_TRUSTED_PROXIES",
+            "GATEWAY_MAX_CONNECTIONS",
+        ] {
+            assert_eq!(listener_setting(name, Err(VarError::NotPresent)), Ok(None));
+            assert_eq!(
+                listener_setting(name, Ok(String::new())),
+                Ok(Some(String::new()))
+            );
+            let invalid = std::ffi::OsString::from_vec(b"invalid-marker-\xff".to_vec());
+            assert_eq!(
+                listener_setting(name, Err(VarError::NotUnicode(invalid))),
+                Err(format!("{name} must be UTF-8"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_listen_hub_rejects_malformed_dsns_before_fallback() {
+        use std::env::VarError;
+        use std::os::unix::ffi::OsStringExt;
+
+        for invalid in ["DB_DSN", "DB_DIRECT_DSN"] {
+            let result = shared_listen_hub_dsn(|name| {
+                if name == invalid {
+                    let bytes = std::ffi::OsString::from_vec(vec![0xff]);
+                    Err(VarError::NotUnicode(bytes))
+                } else {
+                    Ok("valid".to_owned())
+                }
+            });
+            assert_eq!(result, Err(format!("{invalid} must be UTF-8")));
+        }
+        for direct in [Err(VarError::NotPresent), Ok(String::new())] {
+            let result = shared_listen_hub_dsn(|name| match name {
+                "DB_DIRECT_DSN" => direct.clone(),
+                _ => Ok("request".to_owned()),
+            });
+            assert_eq!(result, Ok(Some("request".to_owned())));
+        }
+        assert_eq!(
+            shared_listen_hub_dsn(|name| Ok(name.to_owned())),
+            Ok(Some("DB_DIRECT_DSN".to_owned()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_listen_hub_reserves_the_same_shutdown_time_as_an_injected_hub() {
+        use std::env::VarError;
+        use std::os::unix::ffi::OsStringExt;
+
+        let direct = || Ok("direct".to_owned());
+        let reserve = Duration::from_secs(2);
+        assert_eq!(
+            listen_hub_plan(false, true, direct),
+            Ok((Some("direct".to_owned()), reserve))
+        );
+        assert_eq!(listen_hub_plan(true, true, direct), Ok((None, reserve)));
+        assert_eq!(
+            listen_hub_plan(false, false, direct),
+            Ok((None, Duration::ZERO))
+        );
+        assert_eq!(
+            listen_hub_plan(false, true, || Err(VarError::NotPresent)),
+            Ok((None, Duration::ZERO))
+        );
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        assert_eq!(
+            listen_hub_plan(false, true, || Err(VarError::NotUnicode(invalid))),
+            Err("DB_DIRECT_DSN must be UTF-8".to_owned())
+        );
+    }
+
+    #[test]
+    fn drain_deadline_rejects_unrepresentable_timeouts() {
+        let start = std::time::Instant::now();
+        assert!(drain_deadline(start, Duration::MAX).is_err());
+        assert_eq!(drain_deadline(start, Duration::ZERO), Ok(start));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_setup_counts_toward_the_cooperative_drain_budget() {
+        let mut bg_tasks = JoinSet::new();
+        let start = tokio::time::Instant::now();
+        let budget = Duration::from_secs(30);
+        let cooperative = Duration::from_secs(25);
+        let http_stopped = CancellationToken::new();
+        let on_drop = http_stopped.clone().drop_guard();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let error = settle_drain(
+            async move {
+                let _guard = on_drop;
+                std::future::pending::<()>().await;
+            },
+            &mut bg_tasks,
+            std::future::ready(()),
+            std::future::ready(Ok(())),
+            std::future::ready(()),
+            None,
+            Some(Box::pin(async move {
+                assert!(
+                    http_stopped.is_cancelled(),
+                    "HTTP still owned during hub shutdown"
+                );
+            })),
+            budget,
+            cooperative,
+            (start + budget).into_std(),
+            Duration::from_secs(2),
+            || tokio::time::Instant::now().into_std(),
+        )
+        .await;
+        assert_eq!(error, None);
+        assert!((cooperative..=cooperative + Duration::from_millis(1)).contains(&start.elapsed()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooperative_drain_cannot_outlive_the_original_hard_deadline() {
+        let mut bg_tasks = JoinSet::new();
+        let start = tokio::time::Instant::now();
+        let budget = Duration::from_millis(10);
+        tokio::time::advance(Duration::from_millis(6)).await;
+        let error = settle_drain(
+            std::future::pending(),
+            &mut bg_tasks,
+            std::future::ready(()),
+            std::future::ready(Ok(())),
+            std::future::ready(()),
+            None,
+            Some(Box::pin(std::future::ready(()))),
+            budget,
+            Duration::from_millis(50),
+            (start + budget).into_std(),
+            Duration::ZERO,
+            || tokio::time::Instant::now().into_std(),
+        )
+        .await;
+        assert_eq!(
+            error.as_deref(),
+            Some("listen hub shutdown skipped: hard drain deadline exceeded")
+        );
+        // Tokio timers round up to millisecond granularity.
+        assert!((budget..=budget + Duration::from_millis(1)).contains(&start.elapsed()));
+    }
 
     #[tokio::test]
     async fn interrupted_supervisor_settlement_is_a_shutdown_error() {

@@ -8,6 +8,16 @@ import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
 import { addressBooks } from '$lib/stores/contacts';
+import { protectRead } from '$lib/mail/protectedMail';
+import { imageTrust } from '$lib/stores/imageTrust.svelte';
+import { endMailLogin } from '$lib/offline/personalSession';
+import { showToast } from '$lib/components/ui';
+import { t } from '$lib/i18n';
+
+vi.mock('$lib/components/ui', async (importOriginal) => ({
+	...await importOriginal<typeof import('$lib/components/ui')>(),
+	showToast: vi.fn(),
+}));
 
 const { loadAddressBooksSpy } = vi.hoisted(() => ({
 	loadAddressBooksSpy: vi.fn(),
@@ -256,6 +266,48 @@ describe('MessageCard external identity label', () => {
 });
 
 describe('MessageCard tracker banner (U3 Item A)', () => {
+	it.each(['no logout', 'logout before receipt', 'logout before Undo'])('binds image approval and Undo to the original sender and login (%s)', async scenario => {
+		vi.mocked(showToast).mockClear();
+		const approval = Promise.withResolvers<void>();
+		const add = vi.spyOn(imageTrust, 'add').mockReturnValue(approval.promise);
+		const remove = vi.spyOn(imageTrust, 'remove').mockResolvedValue(undefined);
+		try {
+			const email = makeEmail('<p>Photo</p><img src="https://example.test/photo.jpg">');
+			const view = render(MessageCard, {
+				email, expanded: true, onToggle: noop, onReply: noop, onForward: noop,
+			});
+			await fireEvent.click(view.getByText('Show HTML'));
+			await fireEvent.click(view.getByText(t('inbox.images_always')));
+			expect(add).toHaveBeenCalledExactlyOnceWith('sender@example.com');
+			await view.rerender({ email: { ...email, keywords: { $flagged: true } } });
+			expect(view.queryByText('Load images')).toBeNull();
+			await view.rerender({ email: { ...email, from: [{ email: 'other@example.test' }] } });
+			expect(view.getByText('Load images')).toBeVisible();
+
+			if (scenario === 'logout before receipt') endMailLogin();
+			approval.resolve();
+			await approval.promise;
+			await Promise.resolve();
+			await tick();
+			if (scenario === 'logout before receipt') {
+				expect(showToast).not.toHaveBeenCalled();
+				return;
+			}
+			expect(showToast).toHaveBeenCalledExactlyOnceWith(
+				t('inbox.images_always_toast', { sender: 'sender@example.com' }),
+				expect.objectContaining({ onAction: expect.any(Function) }),
+			);
+			if (scenario === 'logout before Undo') endMailLogin();
+			const options = vi.mocked(showToast).mock.calls[0][1];
+			if (typeof options === 'object') await options?.onAction?.();
+			if (scenario === 'logout before Undo') expect(remove).not.toHaveBeenCalled();
+			else expect(remove).toHaveBeenCalledExactlyOnceWith('sender@example.com');
+		} finally {
+			add.mockRestore();
+			remove.mockRestore();
+		}
+	});
+
 	it('shows "N trackers blocked" plus an escape hatch when the body carries a tracker pixel', async () => {
 		const email = makeEmail('<img src="https://sendgrid.net/open.gif" width="1" height="1"><p>hi</p>');
 		const { getByText, findByText } = render(MessageCard, {
@@ -362,7 +414,82 @@ describe('MessageCard SplitButton Reply/Reply All (#739)', () => {
 });
 
 describe('MessageCard vCard attachment import', () => {
-	it('downloads the vCard attachment via httpRequest and posts it to contacts import', async () => {
+	it('disables every vCard on the same message until the pending import settles', async () => {
+		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
+		const receipt = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			if (String(input).startsWith('/jmap/download/')) return new Response('BEGIN:VCARD\nEND:VCARD');
+			if (String(input) === '/api/contacts/import/vcf') return receipt.promise;
+			return Response.json([]);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(MessageCard, {
+			email: {
+				...makeEmail('<p>Contacts</p>'),
+				attachments: ['alice', 'bob'].map(blobId => ({ blobId, name: blobId + '.vcf', type: 'text/vcard', size: 64 })),
+			},
+			accountId: 'acc-1', expanded: true, onToggle: noop, onReply: noop, onForward: noop,
+		});
+		const buttons = screen.getAllByRole('button', { name: /add to contacts/i });
+		expect(buttons).toHaveLength(2);
+		await fireEvent.click(buttons[0]);
+		await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url) === '/api/contacts/import/vcf')).toBe(true));
+		for (const button of buttons) expect(button).toBeDisabled();
+		receipt.resolve(Response.json({ imported: 1 }));
+		await waitFor(() => {
+			for (const button of buttons) expect(button).toBeEnabled();
+		});
+	});
+
+	it.each(['logout', 'unmount', 'download revocation and restoration', 'temporary encryption'] as const)('does not post a late vCard after %s', async (retire) => {
+		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
+		const body = Promise.withResolvers<Blob>();
+		const response = new Response();
+		const read = vi.spyOn(response, 'blob').mockReturnValue(body.promise);
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) =>
+			String(input).startsWith('/jmap/download/') ? response : Response.json([]));
+		vi.stubGlobal('fetch', fetchMock);
+		const email: Email = {
+			...makeEmail('<p>Contact</p>'),
+			attachments: [{ blobId: 'card', type: 'text/vcard', name: 'alice.vcf', size: 64 }],
+		};
+		const view = render(MessageCard, {
+			email,
+			accountId: 'acc-1', expanded: true, onToggle: noop, onReply: noop, onForward: noop,
+		});
+		await fireEvent.click(screen.getByRole('button', { name: /add to contacts/i }));
+		await waitFor(() => expect(read).toHaveBeenCalledOnce());
+		if (retire === 'logout') endMailLogin();
+		else if (retire === 'unmount') view.unmount();
+		else {
+			if (retire === 'temporary encryption') {
+				await view.rerender({ email: protectRead({
+					...email, cryptoType: 'smime-encrypted', decryptState: 'decrypted', bodyText: 'Contact',
+				}, 'acc-1', new AbortController().signal) });
+				expect(screen.getByRole('link', { name: 'Download alice.vcf' })).toBeVisible();
+			} else {
+				await view.rerender({ email: { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } } });
+			}
+			expect(screen.queryByRole('button', { name: /add to contacts/i })).toBeNull();
+			await view.rerender({ email });
+			expect(screen.getByRole('button', { name: /add to contacts/i })).toBeEnabled();
+		}
+		body.resolve(new Blob(['BEGIN:VCARD\nEND:VCARD']));
+		await body.promise;
+		await tick();
+		const download = fetchMock.mock.calls.find(([url]) => String(url).startsWith('/jmap/download/'));
+		expect(download?.[1]?.signal?.aborted).toBe(true);
+		expect(fetchMock.mock.calls.some(([url]) => String(url) === '/api/contacts/import/vcf')).toBe(false);
+	});
+
+	it.each([
+		{ receipt: { imported: 1 }, success: true },
+		{ receipt: { imported: 2 }, success: true },
+		{ receipt: {}, success: false },
+		{ receipt: { imported: -1 }, success: false },
+		{ receipt: { imported: '1' }, success: false },
+	])('reports a vCard import only for a positive count in $receipt', async ({ receipt, success }) => {
+		vi.mocked(showToast).mockClear();
 		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
 		const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 			const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -379,7 +506,7 @@ describe('MessageCard vCard attachment import', () => {
 				});
 			}
 			if (url === '/api/contacts/import/vcf') {
-				return new Response(JSON.stringify({ imported: 1 }), {
+				return new Response(JSON.stringify(receipt), {
 					status: 200,
 					headers: { 'content-type': 'application/json' },
 				});
@@ -420,6 +547,10 @@ describe('MessageCard vCard attachment import', () => {
 		expect(importCall?.[1]?.body).toBeInstanceOf(FormData);
 		const form = importCall?.[1]?.body as FormData;
 		expect(form.get('addressBookId')).toBe('ab-1');
+		await waitFor(() => expect(showToast).toHaveBeenCalledExactlyOnceWith(
+			t(success ? 'inbox.add_to_contacts_success' : 'inbox.add_to_contacts_failed'),
+			{ variant: success ? 'success' : 'danger' },
+		));
 	});
 });
 
@@ -439,6 +570,10 @@ describe('MessageCard concurrent vCard import with empty address-book cache', ()
 					const u =
 						typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 					if (u.startsWith('/api/settings/trusted-senders')) return json([]);
+					if (u === '/.well-known/jmap') return json({
+						accounts: { '71': { isPersonal: true } },
+						primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }
+					});
 					if (u.startsWith('/jmap/download/')) {
 						return new Response('BEGIN:VCARD\nVERSION:3.0\nFN:Sample\nEND:VCARD', {
 							status: 200,
@@ -456,7 +591,7 @@ describe('MessageCard concurrent vCard import with empty address-book cache', ()
 							await new Promise<void>((res) => resolvers.push(res));
 							return json({
 								methodResponses: [
-									[c[0], { list: [{ id: 'ab-1', name: 'Personal', isDefault: true }] }, c[2]],
+									[c[0], { accountId: '71', list: [{ id: 'ab-1', name: 'Personal', isDefault: true }] }, c[2]],
 								],
 							});
 						}

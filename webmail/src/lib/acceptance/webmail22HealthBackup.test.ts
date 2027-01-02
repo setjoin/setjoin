@@ -17,6 +17,7 @@ describe('T28 and T64 – independent status and version observations', () => {
 	it('keeps exact time for assistive tools and displays the requested local day', () => {
 		const iso = '2024-06-15T19:00:00.123456+02:00';
 		const local = displayTime(iso, context);
+		expect(displayTime([iso] as unknown as string, context)).toBeNull();
 		expect(local?.dateTime).toBe(iso);
 		expect(local?.text).toContain('16');
 		const pacific = { locale: 'en-US', timeZone: 'America/Los_Angeles' };
@@ -70,7 +71,17 @@ describe('T28 and T64 – independent status and version observations', () => {
 		const firstPage = fleetView(read(summary), read(page), context);
 		expect(firstPage.summary.platforms.map(row => row.count)).toEqual([43, 10, null]);
 		expect(firstPage.summary).toMatchObject({ total: 53, dataAt: { dateTime: first } });
+		const by_platform = new Array<typeof summary.by_platform[number]>(1);
+		expect(fleetView(read({ ...summary, by_platform }), read(page), context).summary)
+			.toMatchObject({ state: 'failed', retry: true, platforms: [] });
 		expect(firstPage.devices).toMatchObject({ first: 1, last: 50, nextOffset: 50 });
+		for (const deviceIds of [new Array<number>(50), [Number.MAX_SAFE_INTEGER + 1]]) {
+			expect(fleetView(read(summary), read({ ...page, deviceIds }), context).devices)
+				.toMatchObject({ state: 'failed', retry: true, ids: [], first: null, last: null, nextOffset: null });
+		}
+		const overflow = { ...page, offset: Number.MAX_SAFE_INTEGER - 49 };
+		expect(fleetView(read(summary), read(overflow), context).devices)
+			.toMatchObject({ first: null, last: null, nextOffset: null });
 		const tail = fleetView(read(summary, 'failed'), read({ offset: 50, deviceIds: [51, 52, 53] }), context);
 		expect(tail.summary.retry).toBe(true);
 		expect(tail.devices).toMatchObject({ first: 51, last: 53, nextOffset: null, retry: false });
@@ -86,6 +97,10 @@ describe('T28 and T64 – independent status and version observations', () => {
 	it('keeps an old version during retry and never infers missing configuration', () => {
 		const advisory = { status: 'current', publishedAt: first, expiresAt: later, latestVersion: '2.0' } as const;
 		const version = { version: '2.0', advisory };
+		for (const invalid of [{ expiresAt: '' }, { publishedAt: '' }]) {
+			expect(versionView(read({ ...version, advisory: { ...advisory, ...invalid } }), context).status)
+				.toBe('unknown');
+		}
 		expect(versionView(read(version), context)).toMatchObject({
 			status: 'stale', published: { dateTime: first }, expires: { dateTime: later }, readOnly: true
 		});
@@ -129,6 +144,47 @@ describe('T59 and T64 – run receipts', () => {
 		}
 	});
 
+	it('keeps a newer malformed poll from letting an older completion release the start lock', () => {
+		const running = receiveRuns(emptyRuns('scan'), 1, first, { type: 'list', rows: [scan] });
+		const completed = { type: 'poll', row: { ...scan, status: 'completed' } } as const;
+		for (const event of [{ type: 'poll', row: scan }, { type: 'poll-failed' }] as const) {
+			const interrupted = receiveRuns(running, 3, '2024-06-15T17:00:25', event);
+			expect(runView(interrupted, null, true, context)).toMatchObject({
+				pollId: scan.id, interrupted: true, recheck: true, canStart: false
+			});
+			expect(receiveRuns(interrupted, 2, later, completed)).toBe(interrupted);
+			expect(runView(receiveRuns(interrupted, 4, later, completed), null, true, context).canStart).toBe(true);
+		}
+	});
+
+	it('keeps the tracked run locked after a poll without a usable run ID', () => {
+		const initial = emptyRuns('scan');
+		const running = receiveRuns(initial, 1, first, { type: 'list', rows: [scan] });
+		for (const row of [null as unknown as typeof scan, { ...scan, id: 0 }]) {
+			const poll = { type: 'poll', row } as const;
+			expect(receiveRuns(initial, 3, later, poll)).toBe(initial);
+			for (const at of [later, 'invalid']) {
+				const interrupted = receiveRuns(running, 3, at, poll);
+				expect(runView(interrupted, null, true, context)).toMatchObject({
+					pollId: scan.id, interrupted: true, recheck: true, canStart: false
+				});
+				expect(receiveRuns(interrupted, 2, later, { type: 'poll', row: { ...scan, status: 'completed' } }))
+					.toBe(interrupted);
+			}
+		}
+	});
+
+	it('does not treat an unknown backup status as a terminal result', () => {
+		const running = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [backup] });
+		const row = { ...backup, status: 'unknown' } as unknown as typeof backup;
+		for (const event of [{ type: 'list', rows: [row] }, { type: 'poll', row }] as const) {
+			const next = receiveRuns(running, 2, later, event);
+			expect(runView(next, null, true, context)).toMatchObject({
+				pollId: backup.id, current: { status: 'running' }, recheck: true, canStart: false
+			});
+		}
+	});
+
 	it('keeps cluster retries independent and requires a successful empty list', () => {
 		const initial = emptyRuns('scan');
 		const failed = receiveRuns(initial, 1, first, { type: 'list-failed' });
@@ -154,6 +210,43 @@ describe('T59 and T64 – run receipts', () => {
 		}
 	});
 
+	it('blocks starts after a newer list arrives without an explicit time zone', () => {
+		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		const failed = receiveRuns(ready, 3, '2024-06-15T17:00:25', { type: 'list', rows: [backup] });
+		expect(runView(failed, null, true, context)).toMatchObject({ state: 'failed', canStart: false, recheck: true });
+		expect(receiveRuns(failed, 2, later, { type: 'list', rows: [] })).toBe(failed);
+		const denied = receiveRuns(failed, 4, later, { type: 'restricted' });
+		expect(receiveRuns(denied, 5, 'invalid', { type: 'list', rows: [] })).toBe(denied);
+	});
+
+	it('requires a fresh list after an accepted start with an invalid sequence', () => {
+		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		const accepted = { type: 'accepted', id: backup.id } as const;
+		expect(receiveRuns(ready, 1, later, accepted)).toBe(ready);
+		for (const sequence of [0, NaN, Infinity, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+			const unknown = receiveRuns(ready, sequence, later, accepted);
+			expect(runView(unknown, null, true, context)).toMatchObject({
+				start: 'unconfirmed', canStart: false, pollId: null, recheck: true
+			});
+			expect(receiveRuns(unknown, 1, first, { type: 'list', rows: [] })).toBe(unknown);
+			const fresh = receiveRuns(unknown, 2, later, { type: 'list', rows: [backup] });
+			expect(runView(fresh, null, true, context)).toMatchObject({ pollId: backup.id, canStart: false });
+		}
+	});
+
+	it('keeps an accepted start locked when its timestamp is invalid', () => {
+		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		for (const id of [null, backup.id]) {
+			const unknown = receiveRuns(ready, 2, '2024-02-30T12:00:00Z', { type: 'accepted', id });
+			expect(runView(unknown, null, true, context)).toMatchObject({
+				start: 'unconfirmed', canStart: false, pollId: null, recheck: true
+			});
+			expect(receiveRuns(unknown, 2, later, { type: 'list', rows: [] })).toBe(unknown);
+			const fresh = receiveRuns(unknown, 3, later, { type: 'list', rows: [backup] });
+			expect(runView(fresh, null, true, context)).toMatchObject({ pollId: backup.id, canStart: false });
+		}
+	});
+
 	it('releases an unconfirmed start only after a fresh matching list succeeds', () => {
 		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
 		const unknown = receiveRuns(ready, 2, first, { type: 'accepted', id: null });
@@ -161,10 +254,23 @@ describe('T59 and T64 – run receipts', () => {
 			start: 'unconfirmed', busy: true, canStart: false, pollId: null, recheck: true
 		});
 		expect(receiveRuns(unknown, 1, first, { type: 'list', rows: [] })).toBe(unknown);
+		for (const event of [{ type: 'start-failed' }, { type: 'accepted', id: 7 }] as const) {
+			const duplicate = receiveRuns(unknown, 3, later, event);
+			expect(duplicate).toBe(unknown);
+			expect(runView(duplicate, null, true, context).canStart).toBe(false);
+		}
 		const failed = receiveRuns(unknown, 3, later, { type: 'list-failed' });
 		expect(failed.start).toBe('unconfirmed');
 		const mismatched = receiveRuns(failed, 4, later, { type: 'list', rows: [scan] });
 		expect(mismatched.start).toBe('unconfirmed');
+		const malformed = receiveRuns(mismatched, 5, later, { type: 'list', rows: '' as unknown as typeof backup[] });
+		expect(runView(malformed, null, true, context)).toMatchObject({
+			state: 'failed', start: 'unconfirmed', canStart: false, recheck: true
+		});
+		const incomplete = [{ ...backup, status: 'completed' } as const];
+		incomplete.length = 2;
+		expect(receiveRuns(mismatched, 5, later, { type: 'list', rows: incomplete }))
+			.toMatchObject({ state: 'failed', start: 'unconfirmed' });
 		for (const rows of [[], [{ ...backup, status: 'completed' }]] as const) {
 			const refreshed = receiveRuns(mismatched, 5, later, { type: 'list', rows });
 			expect(runView(refreshed, null, true, context)).toMatchObject({
@@ -207,6 +313,8 @@ describe('isolated restore evidence', () => {
 
 	it('requires an eligible set and matching isolated proof with all checks', () => {
 		expect(restoreView(set, null, later, context).status).toBe('unverified');
+		expect(restoreView({ ...set, verified: 'false' as unknown as boolean }, proof, later, context).status)
+			.toBe('ineligible');
 		for (const changes of [{ verified: false }, { expiresAt: later }, { createdAt: 'invalid' }]) {
 			expect(restoreView({ ...set, ...changes }, proof, later, context).status).toBe('ineligible');
 		}
@@ -226,6 +334,11 @@ describe('isolated restore evidence', () => {
 
 	it('warns only beyond 90 days and never enables a live restore', () => {
 		const boundary = { ...proof, provedAt: '2024-03-17T17:00:00Z' };
+		const next = '2024-06-15T19:00:00.000000001+02:00';
+		expect(restoreView(set, { ...proof, provedAt: next }, first, context).status).toBe('unverified');
+		expect(restoreView(set, boundary, next, context).status).toBe('stale');
+		expect(restoreView(set, { ...boundary, provedAt: '2024-03-17T17:00:00.000001Z' }, next, context)
+			.status).toBe('passed');
 		expect(restoreView(set, boundary, first, context))
 			.toMatchObject({ status: 'passed', drillPassed: true, liveRestoreEnabled: false });
 		expect(restoreView(set, boundary, later, context))
@@ -236,6 +349,17 @@ describe('isolated restore evidence', () => {
 describe('T61 – hosting history and deployment receipts', () => {
 	const options = { mounted: true, canUpgrade: true, cancel: 'none' } as const;
 	const job = { status: '', steps: null };
+
+	it('requires explicit permissions and mount state for backup and deployment controls', () => {
+		const denied = 'false' as unknown as boolean;
+		const loaded = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		expect(runView(loaded, null, denied, context).canStart).toBe(false);
+		expect(hostingView('installed', null, denied).officeLink).toBeNull();
+		expect(deploymentView(read(job), context, { ...options, canUpgrade: denied }).mayStart).toBe(false);
+		const detached = { ...options, mounted: denied };
+		expect(deploymentView(read(job), context, detached).mayStart).toBe(false);
+		expect(deploymentView(read({ ...job, status: 'deploying' }), context, detached).poll).toBe(false);
+	});
 
 	it('keeps retired hosting disabled and separates empty, interrupted and unconfirmed jobs', () => {
 		expect(hostingView('installed', 'review', false)).toMatchObject({
@@ -266,6 +390,8 @@ describe('T61 – hosting history and deployment receipts', () => {
 			}
 		}
 		const step = { name: 'verify', status: 'failed', error: 'fixture failure' };
+		expect(deploymentView(read({ status: 'done', steps: new Array<typeof step>(1) }), context, options))
+			.toMatchObject({ next: 'retry', retry: true, mayStart: false, steps: [] });
 		expect(deploymentView(read({ status: 'failed', steps: [step] }), context, options))
 			.toMatchObject({ next: 'recovery', poll: false, failedStep: step });
 		expect(deploymentView(read({ status: 'failed', steps: null }), context, options).failedStep).toBeNull();
@@ -275,6 +401,10 @@ describe('T61 – hosting history and deployment receipts', () => {
 	it('rejects missing and duplicate hosts and reviews three explicit roles before confirmation', () => {
 		const review = (hosts: readonly string[]) => reviewSelection({ kind: 'deploy', hosts }, true);
 		expect(review(['a', ' ', 'c']).kind).toBe('missing-host');
+		const hosts = ['a', 'b'];
+		hosts.length = 3;
+		expect(review(hosts).kind).toBe('missing-host');
+		expect(decide(preview(review(hosts)), 'confirm').mockSubmissions).toBe(0);
 		expect(review(['a', ' A ', 'c']).kind).toBe('duplicate-host');
 		const selection = review(['a', 'b', 'c']);
 		if (selection.kind !== 'deploy') throw new Error('Expected deployment review');
@@ -282,6 +412,8 @@ describe('T61 – hosting history and deployment receipts', () => {
 			{ host: 'a', role: 'primary' }, { host: 'b', role: 'standby' }, { host: 'c', role: 'standby' }
 		]);
 		const initial = preview(selection);
+		const exhausted = { ...initial, mockSubmissions: Number.MAX_SAFE_INTEGER };
+		expect(decide(exhausted, 'confirm')).toBe(exhausted);
 		expect(decide(initial, 'cancel').mockSubmissions).toBe(0);
 		expect(decide(decide(initial, 'confirm'), 'accepted'))
 			.toMatchObject({ state: 'accepted', mockSubmissions: 1 });
@@ -291,6 +423,12 @@ describe('T61 – hosting history and deployment receipts', () => {
 describe('T64 – synthetic reviews and branding', () => {
 	it('counts only explicit, single-flight import submissions and preserves partial results', () => {
 		const file = { kind: 'import', name: 'fixture.json', target: 'lab', scope: 'settings', valid: true } as const;
+		const denied = 'false' as unknown as boolean;
+		for (const blocked of [reviewSelection(file, denied), reviewSelection({ ...file, valid: denied }, true)]) {
+			expect(decide(preview(blocked), 'confirm').mockSubmissions).toBe(0);
+		}
+		const upload = { ...file, payload: 'fixture contents' };
+		expect(reviewSelection(upload, true)).toEqual(file);
 		const invalid = reviewSelection({ ...file, valid: false }, true);
 		expect(invalid.kind).toBe('invalid-file');
 		expect(decide(preview(invalid), 'confirm').mockSubmissions).toBe(0);
@@ -300,6 +438,7 @@ describe('T64 – synthetic reviews and branding', () => {
 		expect(decide(decide(selected, 'cancel'), 'confirm').mockSubmissions).toBe(0);
 		const pending = decide(selected, 'confirm');
 		expect(decide(pending, 'confirm')).toBe(pending);
+		expect(decide(pending, null as unknown as Parameters<typeof decide>[1]).state).toBe('failed');
 		const failed = decide(pending, 'failed');
 		expect(failed).toMatchObject({ state: 'failed', review: file });
 		expect(decide(pending, { imported: 2, skipped: 1 }))

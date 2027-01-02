@@ -129,6 +129,8 @@ fn unescape(s: &str) -> Vec<u8> {
 pub const BODY: &[u8] = b"JMAP2 attachment body\n";
 pub const FOREIGN: &[u8] = b"JMAP2 foreign attachment\n";
 pub const UPLOAD: &[u8] = b"JMAP2 uploaded body\n";
+pub(super) const DRAFT_KEY: &str = "raw-inbox-only";
+pub(super) const DRAFT: &[u8; 10] = b"X: a\r\n\r\nok";
 
 impl Storage {
     pub fn verify(&self, spec: &super::Spec) -> Result<(), super::BoxError> {
@@ -149,7 +151,10 @@ impl Storage {
         let head = |key: &str| json!({"operation":"HEAD","key":key,"range":null});
         let get = |key: &str| json!({"operation":"GET","key":key,"range":null});
         let log = match spec.case {
-            "submission-attachment-canonical" => vec![get(MISSING_BLOB)],
+            "submission-attachment-canonical" => {
+                objects.insert(DRAFT_KEY.into(), DRAFT.to_vec());
+                vec![get(DRAFT_KEY), get(MISSING_BLOB)]
+            }
             "zip-success" | "zip-large" => {
                 let mut keys = vec![
                     OWN_BLOB,

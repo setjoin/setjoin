@@ -27,18 +27,19 @@
 	// disconnect/slug $effects (component-lifecycle territory), template-only
 	// $derived projections, and the landing-page create/join form. See
 	// store.svelte.ts's own header for the full boundary rationale.
-	import { onDestroy, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { DisconnectReason } from 'livekit-client';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type Meeting } from '$lib/meet/api';
-	import { meetingCode } from '$lib/meet/links';
+	import { isMeetingCode, meetingCode } from '$lib/meet/links';
 	import { MeetStore } from '$lib/meet/store.svelte';
 	import type { PresentationCleanup } from '$lib/meet/presentationStore.svelte';
 	import { subscribeEvent } from '$lib/jmap/websocket';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { effectiveCaps, isGuestSession } from '$lib/stores/session';
 	import { authIdentity, registerAuthSessionTeardown, user } from '$lib/stores/auth';
+	import { mailLoginSignal, mailTeardownPending } from '$lib/offline/personalSession';
 	import { Button, Input, EmptyState, Spinner, Badge, showToast } from '$lib/components/ui';
 	import { locale, localeCode, t } from '$lib/i18n';
 	import PreJoin from './PreJoin.svelte';
@@ -60,7 +61,7 @@
 	import { isExternalParticipant } from '$lib/meet/participantAttributes';
 	import { subscribeGuestMeetEvents } from '$lib/chat/guestEventSource';
 
-	const store = new MeetStore();
+	let store = $state.raw(new MeetStore());
 
 	// Cleanup belongs to the departed Meeting, never the replacement session.
 	// Keep its existing Retry toast visible until handled/dismissed; failed
@@ -124,16 +125,16 @@
 	});
 
 	const formId = $props.id();
-	const account = $derived($user ? authIdentity($user) : null);
+	let account = $state<string | null>(null);
 	const canCreate = $derived(
-		(!$isGuestSession && $user?.accountType !== 'guest') || $effectiveCaps.allowMeetCreate
+		account !== null && ((!$isGuestSession && $user?.accountType !== 'guest') || $effectiveCaps.allowMeetCreate)
 	);
 	let creating = $state(false);
 	let checkState = $state<'none' | 'needed' | 'checking' | 'checked' | 'failed'>('none');
 	let createdId = $state<number | null>(null);
 	let titleError = $state('');
 	let invalidLink = $state(false);
-	const busy = $derived(creating || checkState === 'checking' || store.view === 'loading');
+	const busy = $derived(!account || creating || checkState === 'checking' || store.view === 'loading');
 	let attempt = 0;
 
 	function resetLanding() {
@@ -147,15 +148,44 @@
 		joinLinkInput = '';
 	}
 
+	onMount(() => {
+		// Retire synchronously, even for a logout followed by the same user
+		// signing in again before Svelte flushes. Logout starts before its
+		// HTTP response and the final auth teardown notification.
+		let login: AbortSignal | undefined;
+		function retireSession() {
+			if (!account) return;
+			login?.removeEventListener('abort', retireSession);
+			account = null;
+			resetLanding();
+			store.teardownLiveRoom();
+			store = new MeetStore();
+		}
+		const stopTeardown = registerAuthSessionTeardown(retireSession);
+		const stopUser = user.subscribe((actor) => {
+			const next = actor && !mailTeardownPending() ? authIdentity(actor) : null;
+			if (next === account) return;
+			retireSession();
+			account = next;
+			if (account) {
+				login = mailLoginSignal();
+				login.addEventListener('abort', retireSession, { once: true });
+			}
+		});
+		return () => {
+			stopUser();
+			stopTeardown();
+			login?.removeEventListener('abort', retireSession);
+			attempt++;
+			store.teardownLiveRoom();
+		};
+	});
+
+	// Reset after the initial account subscription and before route validation.
 	$effect(() => {
 		void account;
 		void canCreate;
 		untrack(resetLanding);
-	});
-	const stopTeardown = registerAuthSessionTeardown(resetLanding);
-	onDestroy(() => {
-		stopTeardown();
-		attempt++;
 	});
 
 	function landingAttempt() {
@@ -341,7 +371,7 @@
 	 *  interactions including the OS picker, never ending the meeting. */
 	function presentationFallback(): void {
 		void store.presentation.end();
-		void store.room?.toggleScreenShare();
+		if (store.room && !store.room.screenSharing) void store.room.toggleScreenShare();
 	}
 
 	async function doKick(identity: string): Promise<void> {
@@ -377,7 +407,7 @@
 	// roster-with-roles read route if the UI ever needs to render it accurately.
 	let sheetParticipants = $derived<SheetParticipant[]>(
 		store.room
-			? store.room.participants.map((p) => ({
+			? store.room.participants.filter((p) => !(p.identity in store.bannedMembers)).map((p) => ({
 					identity: p.identity,
 					displayName: p.name || p.identity,
 					role: p.identity.startsWith('g:') ? ('guest' as const) : ('member' as const),
@@ -415,17 +445,22 @@
 	// review #A2) unwraps the envelope once at the hub, so `evt` is already
 	// the inner event. All reconciliation logic lives in store.applyEvent.
 	$effect(() => {
-		const handler = (evt: { event?: string; meetingId?: number; payload?: Record<string, unknown> | null }) => store.applyEvent(evt);
+		if (!account) return;
+		const owner = store;
+		const handler = (evt: { event?: string; meetingId?: number; payload?: Record<string, unknown> | null }) => {
+			if (owner === store) owner.applyEvent(evt);
+		};
 		const guestSession = $user?.accountType === 'guest' || $isGuestSession;
 		return guestSession
-			? subscribeGuestMeetEvents(handler, () => void store.reconcileCurrentMeeting())
+			? subscribeGuestMeetEvents(handler, () => void owner.reconcileCurrentMeeting())
 			: subscribeEvent('MeetEvent', handler);
 	});
 	// Wave 2.8 (#555): register active meeting scope on SyncCoordinator for
 	// reconnect catch-up without re-subscribing the underlying Meet event stream
 	// when store.meeting resolves.
 	$effect(() => {
-		const meetingId = store.meeting?.meetingId;
+		const owner = store;
+		const meetingId = owner.meeting?.meetingId;
 		if (meetingId == null) return;
 		const guestSession = $user?.accountType === 'guest' || $isGuestSession;
 		return getWebmailSyncCoordinator(guestSession ? 'guest' : 'member').register({
@@ -436,13 +471,12 @@
 			runDeltaStep: async (ctx) => {
 				ctx.fence.assertCommitAllowed();
 				if (ctx.trigger === 'reconnect') {
-					await store.reconcileCurrentMeeting();
+					await owner.reconcileCurrentMeeting();
 				}
 				return { kind: 'complete', recordsProcessed: 0 };
 			},
 		});
 	});
-	onDestroy(() => store.room?.disconnect());
 
 	// B3 Task 7: an unexpected Disconnected while assigned to a breakout (the
 	// client crashed mid-move, or simply missed the breakout_assigned push
@@ -481,23 +515,22 @@
 		}
 	});
 
+	const routeSlug = $derived(page.url.searchParams.get('slug'));
+	let previousSlug: string | null = null;
 	$effect(() => {
-		const slug = page.url.searchParams.get('slug');
-		// untrack: openBySlug's SYNCHRONOUS prefix (teardownLiveRoom) reads
-		// store fields — without untrack those become dependencies of THIS
-		// effect, so the moment connectRoom set `store.room` the effect
-		// re-ran, tore the just-connected room down mid-render (a null
-		// `room.room` crash under the in-room template) and bounced the
-		// caller back to PreJoin — every ?slug= deep-link join was broken
-		// (found live by the B1 webmail-UI gate; the landing-page path never
-		// tracked extra deps because loadMeetings reads nothing before its
-		// first await). Deps stay page.url only — the design-#14 contract
-		// (re-open on every slug CHANGE, the knock-toast Open action) is
-		// unchanged.
+		if (!account) return;
+		const slug = routeSlug;
+		const owner = store;
+		// Only a new link opens PreJoin. A replacement login must not replay
+		// the previous user's link or start another device preview. Keep room
+		// reads out of the effect so publishing a room cannot tear it down.
 		untrack(() => {
 			resetLanding();
-			if (slug) void store.openBySlug(slug);
-			else void store.loadMeetings();
+			const validSlug = slug !== null && isMeetingCode(slug);
+			invalidLink = slug !== null && !validSlug;
+			if (validSlug && slug !== previousSlug) void owner.openBySlug(slug);
+			else owner.teardownRoom();
+			previousSlug = slug;
 		});
 	});
 
@@ -597,7 +630,7 @@
 		onDecline={() => store.declinePreJoin()}
 	>
 		{#snippet children()}
-			<PreJoin onJoin={(choice) => store.handlePreJoin(choice, $isGuestSession)} />
+			<PreJoin joining={store.savedChoice !== null} onJoin={(choice) => store.handlePreJoin(choice, $isGuestSession)} />
 		{/snippet}
 	</RecordingConsentGate>
 {:else if store.view === 'knocking' && store.meeting && store.knockCreds}
@@ -690,7 +723,7 @@
 							<WhiteboardPanel
 								room={store.room}
 								theme={currentTheme()}
-								chatChannelId={chatEnabled ? (store.meeting.chatChannelId ?? null) : null}
+								chatChannelId={chatEnabled && store.meeting.chatChannelMember ? (store.meeting.chatChannelId ?? null) : null}
 								onClose={() => (store.whiteboardOpen = false)}
 							/>
 							{#snippet failed(error, reset)}
@@ -716,8 +749,9 @@
 				{/if}
 				<div class="meet-app__video-region" class:meet-app__video-region--collapsed={store.whiteboardOpen || presentationVisible}>
 					<MeetingRoom
-						localParticipant={store.room.room.localParticipant}
+						localParticipant={store.room.localParticipant}
 						remoteParticipants={store.room.participants}
+						mediaRevision={store.room.mediaRevision}
 						connectionQuality={store.room.connectionQuality}
 						raisedHands={store.room.raisedHands}
 						view={galleryView}
@@ -767,6 +801,7 @@
 					onPresentDocument={
 						store.presentation.enabled &&
 						store.currentBreakoutId === null &&
+						!store.whiteboardOpen &&
 						!store.presentation.isLive &&
 						!store.presentation.isPreviewing
 							? () => (store.presentation.pickerOpen = true)
@@ -774,9 +809,11 @@
 					}
 				/>
 			</div>
-			{#if store.sidePanel === 'lobby' && (store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost')}
-				<div class="meet-app__side">
+			{#if store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost'}
+				{@const lobbyOpen = store.sidePanel === 'lobby'}
+				<div class:meet-app__side={lobbyOpen} hidden={!lobbyOpen}>
 					<LobbyPanel
+						open={lobbyOpen}
 						meetingId={store.meeting.meetingId}
 						pendingRequests={store.meeting.pendingJoinRequests}
 						guestAllowed={store.meeting.guestAllowed}
@@ -791,9 +828,11 @@
 					<MeetChatPanel bind:this={chatPanelRef} channelId={store.meeting.chatChannelId} {hasGuestParticipant} onClose={() => (store.sidePanel = null)} />
 				</div>
 			{/if}
-			{#if store.sidePanel === 'breakouts' && (store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost')}
-				<div class="meet-app__side">
+			{#if store.meeting.breakoutsEnabled && (store.meeting.myRole === 'host' || store.meeting.myRole === 'cohost')}
+				{@const breakoutsOpen = store.sidePanel === 'breakouts'}
+				<div class:meet-app__side={breakoutsOpen} hidden={!breakoutsOpen}>
 					<BreakoutsPanel
+						visible={breakoutsOpen}
 						meetingId={store.meeting.meetingId}
 						breakouts={store.meeting.breakouts}
 						assignments={store.breakoutAssignments}
@@ -802,6 +841,7 @@
 						selfCurrentBreakoutId={store.currentBreakoutId}
 						onJoinRoom={(id) => void store.actions.moveToBreakout(id)}
 						onReturnToMain={() => void store.actions.rejoinMain()}
+						onClose={() => (store.sidePanel = null)}
 					/>
 				</div>
 			{/if}

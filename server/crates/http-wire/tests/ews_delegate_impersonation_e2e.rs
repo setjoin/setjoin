@@ -362,11 +362,12 @@ fn smtp_and_sid_resolve_the_same_mailbox_but_require_separate_assignments() {
 }
 
 fn scheduled_oof(message: &str) -> String {
+    // Leap day falls on Tuesday in 1972. The interval ends 24 hours later in March.
     format!(
         "<m:SetUserOofSettingsRequest>{OOF_TARGET}<t:UserOofSettings>\
          <t:OofState>Scheduled</t:OofState><t:ExternalAudience>Known</t:ExternalAudience>\
-         <t:Duration><t:StartTime>2028-02-29T09:00:00Z</t:StartTime>\
-         <t:EndTime>2028-03-01T09:00:00Z</t:EndTime></t:Duration>\
+         <t:Duration><t:StartTime>1972-02-29T09:00:00Z</t:StartTime>\
+         <t:EndTime>1972-03-01T09:00:00Z</t:EndTime></t:Duration>\
          <t:InternalReply xml:lang='en-GB'><t:Message>{message}</t:Message></t:InternalReply>\
          <t:ExternalReply><t:Message>Away</t:Message></t:ExternalReply>\
          </t:UserOofSettings></m:SetUserOofSettingsRequest>"
@@ -437,8 +438,8 @@ fn scheduled_oof_readback_preserves_replies_and_separates_the_policy_limit() {
     assert_eq!(
         settings.duration,
         Some(oof::Duration {
-            start: "2028-02-29T09:00:00Z",
-            end: "2028-03-01T09:00:00Z"
+            start: "1972-02-29T09:00:00Z",
+            end: "1972-03-01T09:00:00Z"
         })
     );
     let ack = oof::encode_set_response();
@@ -466,8 +467,8 @@ fn scheduled_oof_readback_preserves_replies_and_separates_the_policy_limit() {
     assert!(reply.contains("<t:ExternalAudience>Known</t:ExternalAudience>"));
     assert!(reply.contains("<m:AllowExternalOof>All</m:AllowExternalOof>"));
     assert!(reply.contains(
-        "<t:Duration><t:StartTime>2028-02-29T09:00:00Z</t:StartTime>\
-         <t:EndTime>2028-03-01T09:00:00Z</t:EndTime></t:Duration>"
+        "<t:Duration><t:StartTime>1972-02-29T09:00:00Z</t:StartTime>\
+         <t:EndTime>1972-03-01T09:00:00Z</t:EndTime></t:Duration>"
     ));
     assert!(reply.contains(
         "<t:InternalReply xml:lang=\"en-GB\">\
@@ -490,7 +491,7 @@ fn oof_checks_the_interval_and_utf8_reply_budget_after_dispatch() {
     assert!(reply.contains(&message));
     for (invalid, error) in [
         (
-            xml.replace("2028-03-01T09:00:00Z", "2028-02-29T09:00:00.000Z"),
+            xml.replace("1972-03-01T09:00:00Z", "1972-02-29T09:00:00.000Z"),
             oof::Error::InvalidDuration,
         ),
         (

@@ -28,12 +28,12 @@ impl Budget {
         }
         Ok(())
     }
-    fn void(&mut self) -> Result<(), &'static str> {
+    fn void(&mut self) -> Hit {
         self.voids += 1;
         if self.voids > MAX_VOID {
             return Err("permerror");
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -50,13 +50,19 @@ pub async fn check(
 type Hit = Result<bool, &'static str>;
 fn lookup_error(error: DnsError, budget: &mut Budget) -> Hit {
     match error {
-        DnsError::NotFound => budget.void().map(|()| false),
+        DnsError::NotFound => budget.void(),
         DnsError::Temporary => Err("temperror"),
     }
 }
 struct Cidr {
     v4: u8,
     v6: u8,
+}
+fn prefix_length(text: &str, max: u8) -> Option<u8> {
+    if (text.len() > 1 && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|n| *n <= max)
 }
 fn dual_cidr(spec: &str) -> Option<Cidr> {
     let mut cidr = Cidr { v4: 32, v6: 128 };
@@ -65,12 +71,12 @@ fn dual_cidr(spec: &str) -> Option<Cidr> {
         None => (spec, None),
     };
     if let Some(v4) = v4.strip_prefix('/') {
-        cidr.v4 = v4.parse().ok().filter(|n| *n <= 32)?;
+        cidr.v4 = prefix_length(v4, 32)?;
     } else if !v4.is_empty() {
         return None;
     }
     if let Some(v6) = v6 {
-        cidr.v6 = v6.parse().ok().filter(|n| *n <= 128)?;
+        cidr.v6 = prefix_length(v6, 128)?;
     }
     Some(cidr)
 }
@@ -104,11 +110,7 @@ fn network(address: &str, v4: bool, ip: Option<IpAddr>) -> Hit {
         (IpAddr::V6(parsed), 128)
     };
     let prefix = match prefix {
-        Some(text) => text
-            .parse::<u8>()
-            .ok()
-            .filter(|n| *n <= max)
-            .ok_or("permerror")?,
+        Some(text) => prefix_length(text, max).ok_or("permerror")?,
         None => max,
     };
     let Some(ip) = ip else { return Ok(false) };
@@ -153,8 +155,23 @@ fn depth<'a>(
             return "permerror";
         }
         let address = client(ip);
+        let terms = record.split_whitespace().skip(1);
+        // RFC 7208 §6: check both singleton modifiers before a mechanism can match.
         let mut redirect = None;
-        for term in record.split_whitespace().skip(1) {
+        let mut exp = None;
+        for (key, value) in terms.clone().filter_map(|term| term.split_once('=')) {
+            let slot = if key.eq_ignore_ascii_case("redirect") {
+                &mut redirect
+            } else if key.eq_ignore_ascii_case("exp") {
+                &mut exp
+            } else {
+                continue;
+            };
+            if value.is_empty() || slot.replace(value).is_some() {
+                return "permerror";
+            }
+        }
+        for term in terms {
             let (qualifier, rest) = match term.as_bytes()[0] {
                 b'+' | b'-' | b'~' | b'?' => (term.as_bytes()[0], &term[1..]),
                 _ => (b'+', term),
@@ -162,10 +179,9 @@ fn depth<'a>(
             let lowered = rest.to_lowercase();
             let name_end = lowered.find([':', '/', '=']).unwrap_or(lowered.len());
             let (name, tail) = lowered.split_at(name_end);
-            if let Some(value) = tail.strip_prefix('=') {
-                // Modifiers: redirect is applied last, exp and unknown ones are ignored.
-                if name == "redirect" && redirect.is_none() {
-                    redirect = Some(macros(value, domain, sender, helo, ip));
+            if tail.starts_with('=') {
+                if rest != term {
+                    return "permerror";
                 }
                 continue;
             }
@@ -177,9 +193,12 @@ fn depth<'a>(
                 },
                 None => (None, tail),
             };
+            if target == Some("") {
+                return "permerror";
+            }
             let target = target.map(|t| macros(t, domain, sender, helo, ip));
             let matched: Hit = match name {
-                "all" => Ok(true),
+                "all" if tail.is_empty() => Ok(true),
                 "ip4" | "ip6" => match (spec, name) {
                     (Some(operand), name) => network(operand, name == "ip4", address),
                     (None, _) => Err("permerror"),
@@ -227,8 +246,9 @@ fn depth<'a>(
                         if let Err(e) = budget.term() {
                             return e;
                         }
-                        match dns.lookup(DnsType::Ip, &host).await {
-                            Ok(values) => Ok(!values.is_empty()),
+                        match dns.has_a_record(&host).await {
+                            Ok(true) => Ok(true),
+                            Ok(false) => budget.void(),
                             Err(error) => lookup_error(error, budget),
                         }
                     }
@@ -249,10 +269,11 @@ fn depth<'a>(
                 Ok(false) => {}
             }
         }
-        if let Some(target) = redirect {
+        if let Some(value) = redirect {
             if let Err(e) = budget.term() {
                 return e;
             }
+            let target = macros(&value.to_lowercase(), domain, sender, helo, ip);
             return match depth(dns, &target, ip, sender, helo, level + 1, budget).await {
                 "none" => "permerror",
                 verdict => verdict,
@@ -272,6 +293,7 @@ async fn addresses(
         return Ok(false);
     };
     match dns.lookup(DnsType::Ip, host).await {
+        Ok(values) if values.is_empty() => budget.void(),
         Ok(values) => Ok(values
             .iter()
             .filter_map(|v| self::client(v))
@@ -287,6 +309,7 @@ async fn mx(
     budget: &mut Budget,
 ) -> Hit {
     let hosts = match dns.lookup(DnsType::Mx, host).await {
+        Ok(hosts) if hosts.is_empty() => return budget.void(),
         Ok(hosts) => hosts,
         Err(error) => return lookup_error(error, budget),
     };

@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { SvelteMap } from 'svelte/reactivity';
+	import { onDestroy, untrack } from 'svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { V034RequestError, type createV034Phase2Client, type V034Request } from '$lib/api/erp/v034Phase2';
 	import HrLeavePreview from '$lib/components/erp/hr-leave/HrLeavePreview.svelte';
 	import type { DirectorySnapshot } from '$lib/components/erp/hr-leave/hrLeave';
@@ -11,6 +12,8 @@
 	import type { TimesheetProject, TimesheetScope } from '$lib/components/erp/project-timesheets/timesheet';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { documentIdentity } from '../documentIdentity.svelte';
+	import { isAccessDenied, isSignedI64, routeEnabled, validLiveScope } from '../ownData';
 
 	// The host supplies a separately authorized payroll action with its original session
 	// and grant keys. None of the local preview drafts are payroll inputs.
@@ -65,7 +68,7 @@
 		return value && fields.every(key => own(value, key) !== undefined) ? value : null;
 	}
 
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? withOwnFields(own(data, 'liveClient'), 'payrollRunPrepare') : null);
 	const payroll = $derived(client ? withOwnFields(own(data, 'payroll'),
 		'request', 'identityId', 'scopeKey', 'capabilityKey', 'idempotencyKey') : null);
@@ -73,13 +76,6 @@
 		'tenantId', 'companyId', 'requesterId', 'canSubmit', 'receipts', 'approvers') : null);
 	const scope = $derived(enabled ? withOwnFields(own(data, 'scope'),
 		'companyId', 'identityId', 'scopeKey', 'capabilityKey') : null);
-	const project = $derived.by(() => {
-		const value = enabled ? withOwnFields(own(data, 'project'), 'id', 'name', 'tasks') : null;
-		if (!value) return null;
-		const { id, name, tasks } = value;
-		const billableCap = own(value, 'billableCap');
-		return billableCap === undefined ? { id, name, tasks } : { id, name, tasks, billableCap };
-	});
 	const snapshot = $derived(enabled ? withOwnFields(own(data, 'snapshot'), 'scopeKey', 'employees') : null);
 
 	// Standalone previews are valid, but a partial company or identity switch invalidates both drafts.
@@ -88,62 +84,141 @@
 
 	// A directory key belongs to one CompanyTx. Keep only its binding, never employee rows.
 	const directoryOwners = new SvelteMap<string, string>();
+	const employeeOwners = new WeakMap<object, string>();
+	const employeeRecords = $derived.by(() => {
+		const rows = snapshot?.employees;
+		if (!Array.isArray(rows)) return null;
+		const records: object[] = [];
+		for (let i = 0; i < rows.length; i++) {
+			const row = own(rows, i);
+			const key = row && documentIdentity(row);
+			if (!key) return null;
+			records.push(key);
+		}
+		return records;
+	});
 	const directoryOwner = $derived.by(() => {
 		if (!previewsAgree) return null;
-		return JSON.stringify([context?.tenantId, context?.companyId ?? scope?.companyId,
-			context?.requesterId ?? scope?.identityId, scope?.scopeKey, scope?.capabilityKey]);
+		const keys = [context?.tenantId, context?.companyId ?? scope?.companyId,
+			context?.requesterId ?? scope?.identityId, scope?.scopeKey, scope?.capabilityKey];
+		return keys.every(key => key === undefined || typeof key === 'string') ? JSON.stringify(keys) : null;
 	});
-	$effect.pre(() => {
-		if (snapshot && directoryOwner && !directoryOwners.has(snapshot.scopeKey)) {
-			directoryOwners.set(snapshot.scopeKey, directoryOwner);
+	const projectOwners = new WeakMap<object, string>();
+	const sourceProject = $derived(enabled ? withOwnFields(own(data, 'project'), 'id', 'name', 'tasks') : null);
+	const projectRecords = $derived.by(() => {
+		if (!sourceProject || !Array.isArray(sourceProject.tasks)) return [];
+		const records = [documentIdentity(sourceProject)];
+		for (let i = 0; i < sourceProject.tasks.length; i++) {
+			const task = own(sourceProject.tasks, i);
+			records.push(task ? documentIdentity(task) : undefined);
 		}
+		return records;
+	});
+	const project = $derived.by(() => {
+		if (!sourceProject || !scope || !directoryOwner || !projectRecords.length ||
+			projectRecords.some(key => !key || (projectOwners.has(key) && projectOwners.get(key) !== directoryOwner))) return null;
+		const { id, name, tasks } = sourceProject;
+		const billableCap = own(sourceProject, 'billableCap');
+		return billableCap === undefined ? { id, name, tasks } : { id, name, tasks, billableCap };
 	});
 	const directory = $derived.by(() => {
-		if (!snapshot || !directoryOwner) return null;
+		if (!snapshot || !directoryOwner || !employeeRecords ||
+			employeeRecords.some(key => employeeOwners.has(key) && employeeOwners.get(key) !== directoryOwner)) return null;
 		const owner = directoryOwners.get(snapshot.scopeKey);
 		return owner === undefined || owner === directoryOwner ? snapshot : null;
 	});
+	$effect.pre(() => {
+		if (!directoryOwner) return;
+		if (directory && employeeRecords) {
+			if (!directoryOwners.has(directory.scopeKey)) directoryOwners.set(directory.scopeKey, directoryOwner);
+			for (const key of employeeRecords) {
+				if (!employeeOwners.has(key)) employeeOwners.set(key, directoryOwner);
+			}
+		}
+		if (!project) return;
+		for (const key of projectRecords) {
+			if (key && !projectOwners.has(key)) projectOwners.set(key, directoryOwner);
+		}
+	});
 
 	// Matching keys can rotate together, so the action itself must track each key.
-	const action = $derived.by(() => {
-		if (!client || !payroll || !canSubmit(context) || !scope) return null;
-		const { request, identityId, scopeKey, capabilityKey } = payroll;
-		const inScope = own(request, 'tenantId') === context.tenantId && own(request, 'companyId') === context.companyId &&
-			scope.companyId === context.companyId && identityId === context.requesterId &&
-			identityId === scope.identityId && !!scopeKey?.trim() && scopeKey === scope.scopeKey &&
-			!!capabilityKey?.trim() && capabilityKey === scope.capabilityKey;
-		return inScope ? {
-			idempotencyKey: payroll.idempotencyKey, request: { ...request }, client, controller: new AbortController()
-		} : null;
+	const denied = new SvelteSet<string>();
+	const candidate = $derived.by(() => {
+		if (!client || typeof client.payrollRunPrepare !== 'function' || !payroll || !canSubmit(context) || !scope) return null;
+		const { identityId, scopeKey, capabilityKey, idempotencyKey } = payroll;
+		if (scope.companyId !== context.companyId || identityId !== context.requesterId || identityId !== scope.identityId ||
+			typeof scopeKey !== 'string' || !scopeKey.trim() || scopeKey !== scope.scopeKey ||
+			typeof capabilityKey !== 'string' || !capabilityKey.trim() || capabilityKey !== scope.capabilityKey ||
+			typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) return null;
+
+		// Never spread a host request. Only the checked fields belong to this command.
+		const request = withOwnFields(payroll.request, 'tenantId', 'companyId', 'periodStart', 'periodEnd',
+			'grossMinor', 'socialMinor', 'taxMinor', 'netMinor');
+		if (!request) return null;
+		const { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor } = request;
+		if (tenantId !== context.tenantId || companyId !== context.companyId) return null;
+		if (!validLiveScope(tenantId, companyId)) return null;
+		if (![periodStart, periodEnd].every(value => typeof value === 'string' && value.trim())) return null;
+		if (![grossMinor, socialMinor, taxMinor, netMinor].every(isSignedI64)) return null;
+		const key = JSON.stringify([tenantId, companyId, identityId, scopeKey, capabilityKey, idempotencyKey]);
+		if (denied.has(key)) return null;
+		return {
+			identityId, scopeKey, capabilityKey, idempotencyKey, key, send: client.payrollRunPrepare,
+			controller: new AbortController(),
+			request: { tenantId, companyId, periodStart, periodEnd, grossMinor, socialMinor, taxMinor, netMinor }
+		};
 	});
 
-	let status = $state<'idle' | 'pending' | 'failed' | 'prepared' | 'stale'>('idle');
+	function sameAction(a: typeof candidate, b: typeof candidate) {
+		if (!a || !b) return a === b;
+		const fields = Object.keys(a.request) as (keyof typeof a.request)[];
+		function comparable(value: unknown) {
+			return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value;
+		}
+		return a.send === b.send && a.identityId === b.identityId &&
+			a.scopeKey === b.scopeKey && a.capabilityKey === b.capabilityKey && a.idempotencyKey === b.idempotencyKey &&
+			fields.every(key => key.endsWith('Minor')
+				? Object.is(comparable(a.request[key]), comparable(b.request[key]))
+				: Object.is(a.request[key], b.request[key]));
+	}
+
+	let prevKey = untrack(() => candidate);
+	let action = $state.raw(prevKey);
+	let status = $state<'idle' | 'pending' | 'failed' | 'prepared'>('idle');
 	let runId = $state('');
 	$effect.pre(() => {
-		const current = action;
+		if (sameAction(prevKey, candidate)) return;
+		prevKey?.controller.abort();
+		prevKey = candidate;
+		action = candidate;
 		status = 'idle';
 		runId = '';
-		return () => current?.controller.abort();
 	});
+	onDestroy(() => prevKey?.controller.abort());
 
 	async function prepare() {
 		const current = action;
-		if (!current || (status !== 'idle' && status !== 'failed')) return;
+		if (!current || !client || (status !== 'idle' && status !== 'failed')) return;
 		const { signal } = current.controller;
-		const stillCurrent = () => !signal.aborted && action === current;
+		const stillCurrent = () => !signal.aborted && action === current && sameAction(current, candidate);
+		if (!stillCurrent()) return;
 		status = 'pending';
 		try {
-			const id = await current.client.payrollRunPrepare(current.request, {
+			const id = await current.send.call(client, current.request, {
 				enabled: true, idempotencyKey: current.idempotencyKey, signal, stillCurrent
 			});
 			if (!stillCurrent()) return;
+			if (typeof id !== 'string' || !id.trim()) {
+				status = 'failed';
+				return;
+			}
 			runId = id;
 			status = 'prepared';
 		} catch (error) {
 			if (!stillCurrent()) return;
-			if (error instanceof V034RequestError && [401, 403].includes(error.problem.status)) {
+			if (isAccessDenied(error instanceof V034RequestError ? error.problem : error)) {
+				denied.add(current.key);
 				current.controller.abort();
-				status = 'stale';
 			} else {
 				status = 'failed';
 			}
@@ -156,7 +231,7 @@
 		{#if client}
 			<section lang={$locale} aria-label={text.title}>
 				<Card title={text.title}>
-					{#if action && status !== 'stale'}
+					{#if action}
 						<p>
 							{text.company} {action.request.companyId} ·
 							{action.request.periodStart} – {action.request.periodEnd}
@@ -178,8 +253,10 @@
 			</section>
 		{/if}
 		<HrLeavePreview enabled snapshot={directory} />
-		<ExpenseClaimPreview enabled context={previewsAgree ? context : null} />
-		<ProjectTimesheets enabled scope={previewsAgree ? scope : null} project={previewsAgree ? project : null} />
+		{#key directoryOwner}
+			<ExpenseClaimPreview enabled context={previewsAgree ? context : null} />
+			<ProjectTimesheets enabled scope={directoryOwner ? scope : null} {project} />
+		{/key}
 	</div>
 {/if}
 

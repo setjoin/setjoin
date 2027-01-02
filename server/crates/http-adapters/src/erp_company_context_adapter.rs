@@ -3,7 +3,7 @@
 //! and enters CompanyTx in the transaction that performs the operation.
 #![forbid(unsafe_code)]
 
-use hyper::{HeaderMap, StatusCode};
+use hyper::{header, HeaderMap, Response, StatusCode};
 use setjoin_contracts::{erp_contracts::CompanyTxScope, ids::Generation};
 use setjoin_edge_contract::erp_sidecar_gate::ErpSession;
 
@@ -11,6 +11,19 @@ use crate::problem::Problem;
 
 const TENANT: &str = "x-tenant-id";
 const COMPANY: &str = "x-company-id";
+
+pub(crate) fn problem_headers<B>(reply: &mut Response<B>) {
+    if reply.status() == StatusCode::UNAUTHORIZED {
+        reply.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
+        );
+    } else if reply.status() == StatusCode::METHOD_NOT_ALLOWED {
+        reply
+            .headers_mut()
+            .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+    }
+}
 
 #[derive(Default)]
 pub struct ErpCompanyContextAdapter {

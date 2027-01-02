@@ -21,6 +21,7 @@ setjoin-http-wire = { path = "../../http-wire", default-features = false }
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 ring = "=0.17.14"
+zeroize = "=1.9.1"
 uuid = { version = "=1.29.0", features = ["v4"] }
 tokio = { version = "=1.54.1", features = ["rt", "sync"] }
 

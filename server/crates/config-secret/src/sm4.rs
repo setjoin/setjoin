@@ -26,7 +26,12 @@ impl Sm4 {
 }
 
 /// Returns `ciphertext || tag`.
-pub(crate) fn seal(cipher: &Sm4, nonce: &[u8; NONCE_LEN], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(
+    cipher: &Sm4,
+    nonce: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Option<Vec<u8>> {
     cipher
         .0
         .encrypt(
@@ -36,7 +41,7 @@ pub(crate) fn seal(cipher: &Sm4, nonce: &[u8; NONCE_LEN], plaintext: &[u8], aad:
                 aad,
             },
         )
-        .expect("SM4-GCM seal cannot fail for a 12-byte nonce")
+        .ok()
 }
 
 /// Verifies the tag before any plaintext is produced.
@@ -89,7 +94,7 @@ mod tests {
         let nonce = [9u8; 12];
         for len in [0usize, 1, 15, 16, 17, 40] {
             let pt = vec![0xa5u8; len];
-            let sealed = seal(&c, &nonce, &pt, b"aad");
+            let sealed = seal(&c, &nonce, &pt, b"aad").unwrap();
             assert_eq!(open(&c, &nonce, &sealed, b"aad").unwrap(), pt);
             assert!(open(&c, &nonce, &sealed, b"other").is_none());
             let mut bad = sealed.clone();

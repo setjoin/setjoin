@@ -1,6 +1,9 @@
 //! T05 (#14) Outlook for Mac preflight with synthetic EWS and shared cache inputs.
 //! A hierarchy checkpoint proves neither local cache reuse nor a Mac client result.
 
+#[path = "exchange_t05_mac_evidence.rs"]
+mod mac_evidence;
+
 use setjoin_contracts::ids::{ActorId, MailboxId, MessageId};
 use setjoin_http_wire::ews_dispatch::{dispatch, Error, Operation, Request, Response};
 use setjoin_http_wire::ews_soap::validate_response;

@@ -36,7 +36,7 @@ fn revalidate_fields(
     env: &Envelope,
     fresh: Result<(), String>,
 ) -> Result<(), String> {
-    recovery::registered(latest, env).and_then(|()| fresh)
+    recovery::registered(latest, env).and(fresh)
 }
 
 async fn recheck(db: &mut LockedSchema, set: &VerifiedSet) -> Result<Result<(), String>, String> {
@@ -319,6 +319,10 @@ mod tests {
         let mut changed = matching.clone();
         changed["recoverySetId"] = json!("eeeeeeee-0000-4000-8000-000000000005");
         assert!(revalidate_fields(&changed, &env, Ok(())).is_err());
+        assert_eq!(
+            revalidate_fields(&changed, &env, Err("recovery set expired".into())),
+            Err("registered recovery evidence is missing, stale or inconsistent".into())
+        );
 
         assert!(revalidate_fields(&matching, &env, Err("recovery set expired".into())).is_err());
     }

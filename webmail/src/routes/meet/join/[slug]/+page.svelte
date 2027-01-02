@@ -25,16 +25,19 @@
 	else); this component only renders the outcome.
 -->
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
+	import { derived as deriveStore } from 'svelte/store';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { authenticated, authInitializing } from '$lib/stores/auth';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type MeetToken } from '$lib/meet/api';
-	import { MeetRoom } from '$lib/meet/room.svelte';
+	import { isMeetingCode } from '$lib/meet/links';
+	import {
+		CaptureDeviceError, DEFAULT_PREJOIN_CHOICE, PreJoinRoom, type MeetRoom, type PreJoinChoice,
+	} from '$lib/meet/room.svelte';
 	import { RoomEvent } from 'livekit-client';
 	import { classifyPostDisconnect } from '$lib/meet/guestReconnect';
-	import type { MeetCodec } from '$lib/meet/codecProbe';
 	import { Card, Button, Input, EmptyState, Spinner } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import PreJoin from '$lib/components/meet/PreJoin.svelte';
@@ -45,27 +48,26 @@
 	import type { SheetParticipant } from '$lib/components/meet/ControlsBar.svelte';
 
 	const slug = $derived(page.params.slug ?? '');
+	// A recheck can start and finish between renders. Each store transition retires the old attempt.
+	let guestSession = Symbol();
+	const authSnapshot = deriveStore([authInitializing, authenticated], ([checking, signedIn]) => {
+		if (signedIn) guestSession = Symbol();
+		return { checking, signedIn, guestSession };
+	});
+	const authState = $derived($authSnapshot.checking ? 'checking' : $authSnapshot.signedIn ? 'signed-in' : 'guest');
+	const lobbyKey = $derived({ slug, auth: $authSnapshot });
 
-	interface DeviceChoice {
-		micOn: boolean;
-		camOn: boolean;
-		codec: MeetCodec;
-		blurEnabled: boolean;
-	}
-	// design #11's default-muted posture, reused here for the case a guest
-	// gets admitted before ever touching the embedded PreJoin.
-	const DEFAULT_CHOICE: DeviceChoice = { micOn: false, camOn: false, codec: 'vp8', blurEnabled: false };
-
-	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting';
+	type View = 'form' | 'waiting' | 'connecting' | 'in-room' | 'removed' | 'ended' | 'reconnecting' | 'device-error';
 	let view = $state<View>('form');
 
 	let displayName = $state('');
 	let submitting = $state(false);
 	let formError = $state('');
+	let redirectFailed = $state(false);
 
 	let requestId = $state<number | null>(null);
 	let secret = $state('');
-	let deviceChoice = $state<DeviceChoice | null>(null);
+	let deviceChoice = $state<PreJoinChoice | null>(null);
 	let askAgainPending = $state(false);
 	let askAgainError = $state('');
 	let leftWaiting = $state(false);
@@ -73,11 +75,12 @@
 	const nameId = $props.id();
 	let attempt = 0;
 	let opening: MeetRoom | null = null;
+	let reconnectMute: Pick<MeetRoom, 'localMuted' | 'localCameraOff'> | null = null;
 
 	function currentAttempt() {
 		const id = attempt;
-		const target = slug;
-		return () => id === attempt && target === slug;
+		const key = lobbyKey;
+		return () => id === attempt && key === lobbyKey;
 	}
 
 	let room = $state<MeetRoom | null>(null);
@@ -95,36 +98,66 @@
 
 	// The same component can receive a new meeting link. Release the old
 	// attempt before accepting a different name or polling a different host.
-	$effect(() => {
-		void slug;
-		return () => {
-			leave();
-			displayName = '';
-		};
+	let prevKey: typeof lobbyKey | undefined;
+	$effect.pre(() => {
+		if (prevKey && prevKey !== lobbyKey) {
+			untrack(leave);
+			if (prevKey.slug !== slug || prevKey.auth.guestSession !== lobbyKey.auth.guestSession) displayName = '';
+		}
+		prevKey = lobbyKey;
 	});
+	onDestroy(leave);
+
+	function currentGuest(): boolean {
+		return prevKey === lobbyKey && authState === 'guest' && isMeetingCode(slug);
+	}
 
 	$effect(() => {
-		if (!$authInitializing && $authenticated && slug) {
-			untrack(leave);
-			void goto(`/meet?slug=${encodeURIComponent(slug)}`, { replaceState: true });
-		}
+		const { checking, signedIn } = $authSnapshot;
+		if (!checking && signedIn && isMeetingCode(slug)) untrack(() => void redirectToMeeting());
 	});
+
+	async function redirectToMeeting() {
+		if (prevKey !== lobbyKey || authState !== 'signed-in' || !isMeetingCode(slug)) return;
+		const current = currentAttempt();
+		redirectFailed = false;
+		try {
+			await goto(`/meet?slug=${encodeURIComponent(slug)}`, { replaceState: true });
+		} catch {
+			if (current()) redirectFailed = true;
+		}
+	}
 
 	function errText(e: unknown): string {
-		return e instanceof MeetError ? e.detail : t('common.error');
+		return e instanceof MeetError && typeof e.detail === 'string' && e.detail.trim()
+			? e.detail : t('common.error');
+	}
+
+	async function requestEntry(name: string) {
+		const previousId = requestId;
+		const res = await meetApi.guestJoinRequest(slug, name);
+		// Polling needs both credentials. An expired lobby also needs a new key to restart.
+		if (!Number.isSafeInteger(res?.requestId) || res.requestId <= 0 || res.requestId === previousId
+			|| typeof res.secret !== 'string' || !res.secret.trim()
+			// Headers can preserve control bytes forbidden in HTTP field values (RFC 9110 §5.5).
+			|| /[^\t\x20-\x7e\x80-\xff]/u.test(res.secret)
+			|| new Headers({ [meetApi.LOBBY_SECRET_HEADER]: res.secret }).get(meetApi.LOBBY_SECRET_HEADER) !== res.secret) {
+			throw new Error('Invalid guest join response');
+		}
+		return res;
 	}
 
 	async function submitJoinRequest(e: Event): Promise<void> {
 		e.preventDefault();
 		const name = displayName.trim();
-		if (submitting || !name || view !== 'form' || $authenticated) return;
+		if (submitting || !name || view !== 'form' || !currentGuest()) return;
 		attempt++;
 		const current = currentAttempt();
 		leftWaiting = false;
 		submitting = true;
 		formError = '';
 		try {
-			const res = await meetApi.guestJoinRequest(slug, name);
+			const res = await requestEntry(name);
 			if (!current()) return;
 			requestId = res.requestId;
 			secret = res.secret;
@@ -136,7 +169,7 @@
 		}
 	}
 
-	function captureChoice(choice: DeviceChoice): void {
+	function captureChoice(choice: PreJoinChoice): void {
 		deviceChoice = choice;
 	}
 
@@ -152,7 +185,7 @@
 	let pendingAdmittedToken = $state<MeetToken | null>(null);
 
 	function handleAdmitted(token: MeetToken, recordingActive: boolean, captionsOnAtAdmit: boolean, ccIdentity: string): void {
-		if (requestId === null) return;
+		if (requestId === null || !currentGuest()) return;
 		guestCaptionsOn = captionsOnAtAdmit;
 		guestCcIdentity = ccIdentity;
 		if (recordingActive) {
@@ -164,26 +197,39 @@
 	}
 
 	async function connectRoom(token: MeetToken): Promise<void> {
-		if (requestId === null || opening) return;
+		if (requestId === null || opening || !currentGuest()) return;
 		const current = currentAttempt();
-		const choice = deviceChoice ?? DEFAULT_CHOICE;
+		const choice = deviceChoice ?? DEFAULT_PREJOIN_CHOICE;
 		// B3 retro fix (design findings #4/#5): the admitted grant's own
 		// ccIdentity ('cc:' || meetingId, meeting_lobby.sql) — the old gap
 		// (this surface carried no meeting id, so a guest's MeetRoom always
 		// failed closed to '') is dissolved; the guest attests real cc frames
 		// exactly like a member does.
-		const r = new MeetRoom(choice.codec, guestCcIdentity);
+		const r = new PreJoinRoom(choice, guestCcIdentity, current);
+		if (reconnectMute?.localMuted) r.localMuted = true;
+		if (reconnectMute?.localCameraOff) r.localCameraOff = true;
 		opening = r;
 		view = 'connecting';
-		r.localMuted = !choice.micOn;
-		r.localCameraOff = !choice.camOn;
 		// design #7: a direct listener on the underlying Room, not a reactive
 		// $effect over connectionState — a real Disconnected is a one-shot
 		// event, and `view === 'in-room'` read here (plain, not tracked) is
 		// exactly the guard that skips a voluntary leave() (which sets view
 		// away from 'in-room' before the SDK's own Disconnected fires).
 		r.room.on(RoomEvent.Disconnected, () => {
-			if (current() && room === r && view === 'in-room') void handlePostDisconnect();
+			if (!current()) return;
+			if (opening === r) {
+				// Device startup may still be pending after the transport closes.
+				attempt++;
+				view = 'reconnecting';
+				closeOpeningRoom();
+			} else if (room === r && view === 'in-room') {
+				attempt++;
+				reconnectMute = { localMuted: r.localMuted, localCameraOff: r.localCameraOff };
+				room = null;
+				view = 'reconnecting';
+				r.disconnect();
+				void handlePostDisconnect();
+			}
 		});
 		try {
 			await r.connect(token.token, token.wsPath, { blurEnabled: choice.blurEnabled });
@@ -193,9 +239,10 @@
 			}
 			room = r;
 			view = 'in-room';
-		} catch {
-			r.disconnect();
-			if (current()) view = 'reconnecting';
+		} catch (error) {
+			// Leaving during device selection has already closed the old room.
+			if (opening === r) closeOpeningRoom();
+			if (current()) view = error instanceof CaptureDeviceError ? 'device-error' : 'reconnecting';
 		} finally {
 			if (opening === r) opening = null;
 		}
@@ -206,12 +253,12 @@
 	// LobbyWaiting remounts and restarts its own pending/poll machine clean.
 	async function askAgain(): Promise<void> {
 		const name = displayName.trim();
-		if (!name || askAgainPending || view !== 'waiting') return;
+		if (!name || askAgainPending || view !== 'waiting' || !currentGuest()) return;
 		const current = currentAttempt();
 		askAgainPending = true;
 		askAgainError = '';
 		try {
-			const res = await meetApi.guestJoinRequest(slug, name);
+			const res = await requestEntry(name);
 			if (!current()) return;
 			requestId = res.requestId;
 			secret = res.secret;
@@ -224,17 +271,15 @@
 	}
 
 	async function handlePostDisconnect(): Promise<void> {
-		if (requestId == null || reconciling || opening) return;
+		if (requestId == null || reconciling || opening || !currentGuest()) return;
 		const current = currentAttempt();
 		reconciling = true;
 		const outcome = await classifyPostDisconnect(slug, requestId, secret);
 		if (!current()) return;
 		reconciling = false;
 		if (outcome.kind === 'removed') {
-			room = null;
 			view = 'removed';
 		} else if (outcome.kind === 'ended') {
-			room = null;
 			view = 'ended';
 		} else if (outcome.kind === 'admitted') {
 			// med-shard3-021 (CWE-359): route the reconnect through the SAME
@@ -252,6 +297,15 @@
 		}
 	}
 
+	function closeOpeningRoom(): void {
+		const r = opening;
+		if (!r) return;
+		opening = null;
+		r.localMuted = true;
+		r.localCameraOff = true;
+		r.disconnect();
+	}
+
 	function leave(): void {
 		// Invalidate callbacks before disconnect can emit another room event.
 		attempt++;
@@ -260,6 +314,7 @@
 		secret = '';
 		pendingAdmittedToken = null;
 		deviceChoice = null;
+		reconnectMute = null;
 		guestCaptionsOn = false;
 		guestCcIdentity = '';
 		formError = '';
@@ -270,12 +325,7 @@
 		leftWaiting = false;
 		room?.disconnect();
 		room = null;
-		if (opening) {
-			opening.localMuted = true;
-			opening.localCameraOff = true;
-			opening.disconnect();
-			opening = null;
-		}
+		closeOpeningRoom();
 	}
 
 	async function leaveWaiting() {
@@ -306,23 +356,32 @@
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-inner">
 			<Card title={t('meet.guestJoin.heading')} headingLevel={1}>
-				<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>
-				{#if leftWaiting}<p role="status">{t('meet.waiting.leftHere')}</p>{/if}
-				<form class="sj-guestjoin-form" onsubmit={submitJoinRequest}>
-					<Input
-						id={nameId}
-						disabled={submitting}
-						label={t('meet.guestJoin.nameLabel')}
-						placeholder={t('meet.guestJoin.namePlaceholder')}
-						bind:value={displayName}
-						autocomplete="name"
-						required
-					/>
-					{#if formError}<p class="sj-guestjoin-error" role="alert">{formError}</p>{/if}
-					<Button type="submit" variant="primary" disabled={submitting || !displayName.trim()}>
-						{submitting ? t('common.loading') : t('meet.guestJoin.submit')}
-					</Button>
-				</form>
+				{#if !isMeetingCode(slug)}
+					<p class="sj-guestjoin-error" role="alert">{t('meet.app.invalidLink')}</p>
+				{:else if authState === 'signed-in' && redirectFailed}
+					<p class="sj-guestjoin-error" role="alert">{t('common.error')}</p>
+					<Button variant="primary" onclick={redirectToMeeting}>{t('common.retry')}</Button>
+				{:else if authState !== 'guest'}
+					<p role="status">{t('common.loading')}</p>
+				{:else}
+					<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>
+					{#if leftWaiting}<p role="status">{t('meet.waiting.leftHere')}</p>{/if}
+					<form class="sj-guestjoin-form" onsubmit={submitJoinRequest}>
+						<Input
+							id={nameId}
+							disabled={submitting}
+							label={t('meet.guestJoin.nameLabel')}
+							placeholder={t('meet.guestJoin.namePlaceholder')}
+							bind:value={displayName}
+							autocomplete="name"
+							required
+						/>
+						{#if formError}<p class="sj-guestjoin-error" role="alert">{formError}</p>{/if}
+						<Button type="submit" variant="primary" disabled={submitting || !displayName.trim()}>
+							{submitting ? t('common.loading') : t('meet.guestJoin.submit')}
+						</Button>
+					</form>
+				{/if}
 			</Card>
 		</div>
 	</div>
@@ -379,11 +438,15 @@
 	<div class="sj-guestjoin-page"><EmptyState title={t('meet.waiting.removed')} /></div>
 {:else if view === 'ended'}
 	<div class="sj-guestjoin-page"><EmptyState title={t('meet.waiting.ended')} /></div>
-{:else if view === 'reconnecting'}
+{:else if view === 'reconnecting' || view === 'device-error'}
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-reconnecting">
-			<Spinner />
-			<p>{t('meet.guestJoin.reconnecting')}</p>
+			{#if reconciling}
+				<Spinner />
+				<p role="status">{t('meet.guestJoin.reconnecting')}</p>
+			{:else}
+				<p class="sj-guestjoin-error" role="alert">{view === 'device-error' ? t('meet.prejoin.deniedTitle') : t('common.error')}</p>
+			{/if}
 			<Button variant="secondary" disabled={reconciling} onclick={handlePostDisconnect}>{t('common.retry')}</Button>
 			<Button variant="ghost" onclick={leaveWaiting}>{t('meet.waiting.leave')}</Button>
 		</div>
@@ -392,8 +455,9 @@
 	<div class="sj-guestjoin-room">
 		<p class="sj-guestjoin-chat-notice">{t('meet.chat.guestNotice')}</p>
 		<MeetingRoom
-			localParticipant={room.room.localParticipant}
+			localParticipant={room.localParticipant}
 			remoteParticipants={room.participants}
+			mediaRevision={room.mediaRevision}
 			connectionQuality={room.connectionQuality}
 			raisedHands={room.raisedHands}
 			view={galleryView}

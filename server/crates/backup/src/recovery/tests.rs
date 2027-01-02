@@ -209,6 +209,34 @@ async fn registered_objects_and_context() {
         .is_err());
 }
 
+#[tokio::test]
+async fn unrestorable_nul_cannot_replace_recovery_commit() -> Result<(), String> {
+    let (_cleanup, store, verified) = verified_fixture().await;
+    let marker = format!("recovery-sets/{ID}/manifest.json");
+    let previous = store.body_digest(&marker).await?;
+    let config = |key: &str, value: &str| {
+        json(&serde_json::json!({(key): {"encrypted": false, "value": value}})).into_bytes()
+    };
+    let literal = config("key", r#""\\u0000""#);
+    assert!(serde_json::from_slice::<UniqueConfig>(&literal).is_ok());
+    for bytes in [
+        config("k\0ey", "1"),
+        config("key", r#"{"\u0000":1}"#),
+        config("key", r#"["\\\u0000"]"#),
+        config("key", r#"{"a":"\u0000","a":1}"#),
+    ] {
+        let mut m = verified.envelope().manifest.clone();
+        store.put(&m.configuration.object_key, bytes).await?;
+        m.configuration = artifact(&store, &m.configuration.object_key).await?;
+        assert_eq!(
+            commit(&store, m, keys().hmac).await.err().as_deref(),
+            Some("invalid protected configuration")
+        );
+        assert_eq!(store.body_digest(&marker).await?, previous);
+    }
+    Ok(())
+}
+
 #[test]
 fn configuration_requires_unique_keys_and_jsonb_text() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use hyper::body::Body as _;
 use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
 
@@ -58,11 +59,13 @@ pub fn security_headers(h: &mut HeaderMap, scheme: &str) {
 /// Go's `RequestID`: echo a valid inbound `X-Request-ID` (<= 64 bytes, no
 /// control characters or whitespace), else format `random` as UUIDv4.
 pub fn request_id(inbound: Option<&HeaderValue>, random: [u8; 16]) -> String {
-    if let Some(v) = inbound.map(HeaderValue::as_bytes) {
-        if !v.is_empty() && v.len() <= 64 && v.iter().all(|b| *b > 32 && *b != 127) {
-            if let Ok(s) = std::str::from_utf8(v) {
-                return s.to_owned();
-            }
+    if let Some(id) = inbound
+        .map(HeaderValue::as_bytes)
+        .filter(|v| (1..=64).contains(&v.len()))
+        .and_then(|v| std::str::from_utf8(v).ok())
+    {
+        if !id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return id.to_owned();
         }
     }
     let mut b = random;
@@ -79,6 +82,19 @@ pub fn request_id(inbound: Option<&HeaderValue>, random: [u8; 16]) -> String {
     )
 }
 
+pub(crate) fn body_for_status(status: StatusCode, body: String) -> String {
+    if status.is_informational()
+        || matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        String::new()
+    } else {
+        body
+    }
+}
+
 fn build<E: Send + Sync + 'static>(
     body: String,
     status: StatusCode,
@@ -86,7 +102,7 @@ fn build<E: Send + Sync + 'static>(
     scheme: &str,
     request_id: &str,
 ) -> Response<BoxBody<Bytes, E>> {
-    let mut response = Response::new(framed_body(body));
+    let mut response = Response::new(framed_body(body_for_status(status, body)));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     security_headers(headers, scheme);
@@ -131,7 +147,7 @@ pub fn chunked_json_response(
         scheme,
         id,
     );
-    if chunked {
+    if chunked && !response.body().is_end_stream() {
         response
             .headers_mut()
             .insert("transfer-encoding", HeaderValue::from_static("chunked"));

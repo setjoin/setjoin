@@ -18,16 +18,23 @@
 		onComplete?: (request: Completion) => Promise<Completion>;
 	}
 
-	type Action = 'pending' | 'failed' | { completedOn: string };
+	type Action = 'pending' | 'superseded' | 'failed' | { completedOn: string };
 
 	let { planner, tasks, atMs, readOnly = false, revoked = false, onComplete }: Props = $props();
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
-	const accountId = $derived(revoked ? null : planner.accountId);
+	const accountId = $derived(revoked ? null : planner?.accountId);
 	// Keep locks across clock ticks and snapshot refreshes. A retired account's
 	// requests can settle only into the map they captured before submission.
-	const actions = $derived(accountId ? new SvelteMap<string, Action>() : null);
-	const view = $derived(actions ? planFocus(planner, tasks, atMs) : null);
+	let prevKey: string | null = null;
+	let actions = $state.raw<SvelteMap<string, Action> | null>(null);
+	$effect.pre(() => {
+		if (!revoked && (typeof accountId !== 'string' || !accountId.trim())) return;
+		if (accountId === prevKey) return;
+		prevKey = accountId;
+		actions = accountId ? new SvelteMap<string, Action>() : null;
+	});
+	const view = $derived(accountId ? planFocus(planner, tasks, atMs) : null);
 	const writable = $derived(!readOnly && !!onComplete);
 	const rows = $derived.by(() => {
 		if (!view) return [];
@@ -40,9 +47,20 @@
 	});
 	const completed = $derived(rows.filter(row => row.done).length);
 
+	$effect(() => {
+		if (!view || !actions?.size) return;
+		// Once the planner confirms a terminal state, only the in-flight lock survives.
+		for (const { id, status } of planner.sourceTasks) {
+			if (status !== 'completed' && status !== 'cancelled') continue;
+			const action = actions.get(id);
+			if (action === 'pending') actions.set(id, 'superseded');
+			else if (action && action !== 'superseded') actions.delete(id);
+		}
+	});
+
 	async function complete(taskId: string, button: HTMLButtonElement) {
 		const locks = actions;
-		if (!locks || !accountId || !view || !onComplete || readOnly) return;
+		if (!locks || !accountId || accountId !== prevKey || !view || !onComplete || readOnly) return;
 		const previous = locks.get(taskId);
 		if (previous !== undefined && previous !== 'failed') return;
 		if (!view.rows.some(row => row.id === taskId && !row.done)) return;
@@ -52,17 +70,21 @@
 		locks.set(taskId, 'pending');
 		// Keep keyboard focus in this row when the native button becomes disabled.
 		if (document.activeElement === button) button.closest('li')?.focus();
+		let result: Action;
 		try {
 			const receipt = await onComplete(request);
 			const confirmed = receipt.accountId === request.accountId && receipt.taskId === taskId
 				&& receipt.status === 'completed';
-			locks.set(taskId, confirmed ? { completedOn: day } : 'failed');
+			result = confirmed ? { completedOn: day } : 'failed';
 		} catch {
-			locks.set(taskId, 'failed');
+			result = 'failed';
 		}
+		if (locks.get(taskId) === 'superseded') locks.delete(taskId);
+		else locks.set(taskId, result);
 	}
 </script>
 
+{#key accountId}
 <section lang={$locale} aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title">{labels.title}</h2>
@@ -81,7 +103,7 @@
 			<ol aria-labelledby="{uid}-title">
 				{#each rows as row (row.id)}
 					{@const title = row.title || labels.untitled}
-					{@const pending = row.action === 'pending'}
+					{@const pending = row.action === 'pending' || row.action === 'superseded'}
 					{@const failed = row.action === 'failed'}
 					{@const action = pending ? labels.pending : failed ? labels.retry : labels.complete}
 					<li tabindex="-1">
@@ -123,6 +145,7 @@
 		{/if}
 	{/if}
 </section>
+{/key}
 
 <style>
 	section {

@@ -1,6 +1,5 @@
 //! Consolidated integration test suite `suite_serial_drain` (preserves exact submodule test coverage).
 
-#[allow(dead_code)]
 pub mod common;
 mod delivered; // precheck: helper
 #[allow(dead_code)]

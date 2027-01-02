@@ -79,7 +79,7 @@
 <script lang="ts">
 	import { Badge, Card } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
-	import { validateCustomerInvoice, type CustomerInvoice } from './customerInvoice';
+	import { validCompanyId, validateCustomerInvoice, type CustomerInvoice } from './customerInvoice';
 
 	let { enabled = false, activeCompanyId, revoked, invoice }: {
 		enabled?: boolean;
@@ -91,7 +91,7 @@
 
 	const preview = $derived.by(() => {
 		if (enabled !== true || revoked !== false
-			|| typeof activeCompanyId !== 'string' || !activeCompanyId.trim()
+			|| !validCompanyId(activeCompanyId)
 			|| (invoice != null && invoice.companyId !== activeCompanyId)) return null;
 		return validateCustomerInvoice(invoice);
 	});

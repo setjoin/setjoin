@@ -1,7 +1,9 @@
-import { test, expect, attachErrorGuardToPage, type Page } from './fixtures/test';
+import { test, expect, attachErrorGuardToPage, type APIRequestContext, type Page } from './fixtures/test';
 import { createErrorGuard } from './fixtures/error-guard';
+import { requireDisposableStack } from './fixtures/live-policies';
 import { TEST_USERS } from './fixtures/test-data';
 import { loginAs, loginAsAdmin } from './helpers';
+import type { WelcomeEmailConfig } from '../src/lib/admin/client';
 
 /**
  * Admin provisioning journey (W3): create a domain → create a user in it →
@@ -20,28 +22,65 @@ const DOMAIN = `e2e-admin-${ts}.test`;
 const USER_EMAIL = `probe@${DOMAIN}`;
 const USER_PASSWORD = 'Zx9#Quorum2026'; // policy: 4 char classes, no email-substring overlap
 
-// Captured from the create ACKs; afterEach tears down through the PRODUCT's
-// own delete endpoints (raw SQL teardown fights the primary-mailbox trigger
-// and the welcome email's FK web — the API path owns that cascade).
+const welcomePath = '/api/admin/system/welcome-email';
+
+async function readWelcome(request: APIRequestContext): Promise<WelcomeEmailConfig> {
+  const response = await request.get(welcomePath, { maxRedirects: 0 });
+  expect(response.status()).toBe(200);
+  return response.json();
+}
+
+async function setWelcome(request: APIRequestContext, config: WelcomeEmailConfig) {
+  const response = await request.put(welcomePath, {
+    data: config,
+    headers: { 'X-Audit-Reason': 'Isolated admin provisioning journey' },
+    maxRedirects: 0,
+  });
+  expect(response.status()).toBe(204);
+  expect(await readWelcome(request)).toEqual(config);
+}
+
+// Capture the create ACKs for strict product API teardown.
 let createdUserId = 0;
 let createdDomainId = 0;
 
 test.describe('Admin provisioning journey @admin', () => {
+  let welcomeToRestore: WelcomeEmailConfig | undefined;
+
+  // Delivery is asynchronous and the default retention policy protects new mail.
+  // Keep this disposable mailbox empty through deletion, leaving retention intact.
+  test.beforeEach(async ({ request, baseURL }, testInfo) => {
+    if (!baseURL) throw new Error('Missing provisioning gateway');
+    requireDisposableStack(baseURL, testInfo.config.workers);
+    const config = await readWelcome(request);
+    expect(typeof config.enabled).toBe('boolean');
+    if (config.enabled) {
+      welcomeToRestore = config;
+      await setWelcome(request, { ...config, enabled: false });
+    }
+  });
+
   test.afterEach(async ({ request }) => {
-    // STRICT teardown: user deletion through the product API is itself part of
-    // the journey's contract — it was broken THREE layers deep when this spec
-    // first ran (retention-tag FK, primary-mailbox trigger timing, audit-log
-    // FK vs append-only guard; fixed in V084/V085/V086).
     if (createdUserId) {
-      const res = await request.delete(`/api/admin/users/${createdUserId}`);
+      const res = await request.delete(`/api/admin/users/${createdUserId}`, { maxRedirects: 0 });
       expect(res.status(), 'admin user delete must succeed').toBe(204);
+      const deleted = await request.get(`/api/admin/users/${createdUserId}`, { maxRedirects: 0 });
+      expect(deleted.status(), 'deleted user must be absent').toBe(404);
     }
     if (createdDomainId) {
-      const res = await request.delete(`/api/admin/domains/${createdDomainId}`);
+      const res = await request.delete(`/api/admin/domains/${createdDomainId}`, { maxRedirects: 0 });
       expect(res.status(), 'admin domain delete must succeed').toBe(204);
     }
     createdUserId = 0;
     createdDomainId = 0;
+  });
+
+  // Playwright runs this hook even if setup or the deletion assertions fail.
+  test.afterEach(async ({ request }) => {
+    if (welcomeToRestore) {
+      await setWelcome(request, welcomeToRestore);
+      welcomeToRestore = undefined;
+    }
   });
 
   test('create domain → create user (sad path in-dialog) → new user reaches /apps', async ({ page, browser, baseURL, ignoreHTTPSErrors, allowExpectedErrors }) => {
@@ -56,7 +95,10 @@ test.describe('Admin provisioning journey @admin', () => {
       { timeout: 10000 },
     );
     await page.getByRole('dialog').getByRole('button', { name: /^(save|add|create)/i }).click();
-    createdDomainId = ((await (await domainAck).json()) as { id: number }).id;
+    const domain = await domainAck;
+    expect(domain.status()).toBe(201);
+    createdDomainId = ((await domain.json()) as { id: number }).id;
+    expect(createdDomainId).toBeGreaterThan(0);
     await expect(page.getByRole('cell', { name: DOMAIN, exact: true })).toBeVisible({ timeout: 10000 });
 
     // ── User: sad path first — a policy-rejected password must surface IN the

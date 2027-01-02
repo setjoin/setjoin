@@ -172,6 +172,7 @@ describe('drive FILE confinement — drive_import_file rejects non-mirror src_pa
 		);
 		await expect(h.drive_import_file('/etc/passwd')).rejects.toThrow(/not an importable mirrored file/);
 		await expect(h.drive_import_file(other.file)).rejects.toThrow(/not an importable mirrored file/);
+		await expect(h.drive_import_file([other.file])).rejects.toThrow(/invalid path/);
 		expect(native.driveImportFile).not.toHaveBeenCalled();
 	});
 
@@ -235,6 +236,7 @@ describe('drive FILE confinement — drive_import_file rejects non-mirror src_pa
 	it('isPathInsideRoots unit matrix (pure helper)', () => {
 		const { root, file } = makeImportRoot();
 		expect(isPathInsideRoots(file, [root])).toBe(true);
+		expect(isPathInsideRoots(root + '/sub/../report.docx', [root])).toBe(false);
 		expect(isPathInsideRoots('/etc/passwd', [root])).toBe(false);
 		expect(isPathInsideRoots('relative', [root])).toBe(false);
 		expect(isPathInsideRoots(file, [])).toBe(false);
@@ -278,6 +280,7 @@ describe('drive NETWORK confinement — chunk URLs outside approved origins reje
 			url('http://drive.gateway.example'), // scheme downgrade: parsed origin differs
 			url('https://drive.gateway.example:8443'), // port-exact origin equality
 			url('https://drive.gateway.example.attacker.example'),
+			url('https://user@drive.gateway.example'),
 			'/api/drive/chunks/deadbeef', // relative path — would fail natively too, but fails closed here first
 			'file:///etc/passwd',
 			'ftp://drive.gateway.example/x',

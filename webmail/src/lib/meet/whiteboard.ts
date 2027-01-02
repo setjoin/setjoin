@@ -10,11 +10,9 @@
 // Split in two halves on purpose (the task's own TDD split): the protocol
 // glue below (cap enforcement, the version-diff broadcast filter, and
 // wireRoomSync) is plain data-in/data-out logic, fully testable in jsdom
-// with fake objects — no React, no canvas. Only `mountWhiteboard` itself
-// touches React/Excalidraw and needs a real browser canvas, so it is
-// deliberately left untested at the unit level here (mocked at this
-// module's import seam by WhiteboardPanel.test.ts instead, per this
-// project's own guidance for exactly this situation).
+// with fake objects — no React, no canvas. WhiteboardPanel.test.ts exercises the
+// mount lifecycle with a deferred Excalidraw API and a mocked React root.
+import { SvelteMap } from 'svelte/reactivity';
 import { createRoot, type Root } from 'react-dom/client';
 import { createElement } from 'react';
 import { Excalidraw, exportToBlob, reconcileElements, CaptureUpdateAction } from '@excalidraw/excalidraw';
@@ -55,7 +53,7 @@ export function diffChangedElements<T extends VersionedElement>(
 }
 
 export function versionsOf<T extends VersionedElement>(elements: readonly T[]): Map<string, number> {
-	return new Map(elements.map((el) => [el.id, el.version]));
+	return new SvelteMap(elements.map((el) => [el.id, el.version] as const));
 }
 
 /** The room.svelte.ts (Task 6) surface this file's sync glue drives —
@@ -77,6 +75,10 @@ export interface WhiteboardHandle {
 	getSceneElements(): unknown[];
 	setTheme(theme: WhiteboardTheme): void;
 	unmount(): void;
+}
+
+export interface MountedWhiteboardHandle extends WhiteboardHandle {
+	setExport(onExport: MountWhiteboardOptions['onExport']): void;
 }
 
 /** Wires a mounted whiteboard to the room's data-channel plane (Task 6's
@@ -122,13 +124,19 @@ declare global {
  *  Self-hosted assets only: EXCALIDRAW_ASSET_PATH points at the fonts
  *  committed under static/excalidraw/ (copied from the pinned package at
  *  task time) — never the package's default CDN. */
-export function mountWhiteboard(el: HTMLElement, opts: MountWhiteboardOptions): WhiteboardHandle {
+export function mountWhiteboard(el: HTMLElement, opts: MountWhiteboardOptions): MountedWhiteboardHandle {
 	if (typeof window !== 'undefined' && !window.EXCALIDRAW_ASSET_PATH) {
 		window.EXCALIDRAW_ASSET_PATH = '/excalidraw/';
 	}
 
 	let api: ExcalidrawImperativeAPI | null = null;
-	let lastVersions = new Map<string, number>();
+	let lastVersions = versionsOf([]);
+	let { theme, onExport } = opts;
+	let disposed = false;
+	// React can supply the API after room sync has already delivered a scene
+	// and subsequent deltas. Bound the whole backlog and preserve frame order.
+	const pendingScene: RemoteExcalidrawElement[][] = [];
+	let pendingCount = 0;
 
 	function handleChange(elements: readonly OrderedExcalidrawElement[]): void {
 		if (isOverCap(elements)) {
@@ -140,43 +148,60 @@ export function mountWhiteboard(el: HTMLElement, opts: MountWhiteboardOptions): 
 		if (changed.length > 0) opts.onChange(changed);
 	}
 
-	async function handleExport(): Promise<void> {
-		if (!api || !opts.onExport) return;
+	async function handleExport(callback: (blob: Blob) => void): Promise<void> {
+		if (!api || callback !== onExport) return;
 		const blob = await exportToBlob({
 			elements: api.getSceneElements(),
 			appState: api.getAppState(),
 			files: api.getFiles(),
 			mimeType: 'image/png',
 		});
-		opts.onExport(blob);
+		if (callback === onExport) callback(blob);
 	}
 
 	const root: Root = createRoot(el);
 
-	function renderScene(theme: WhiteboardTheme): void {
+	function mergeRemote(target: ExcalidrawImperativeAPI, bounded: RemoteExcalidrawElement[]): void {
+		// Error isolation: a reconcile/apply failure (a frame Excalidraw's
+		// own validation rejects) is contained to THIS frame and logged —
+		// never allowed to abort the room's dispatch loop until reconnect.
+		try {
+			const merged = reconcileElements(target.getSceneElementsIncludingDeleted(), bounded, target.getAppState());
+			lastVersions = versionsOf(merged);
+			target.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER });
+		} catch (err) {
+			console.error('whiteboard: dropped a malformed remote frame', err);
+		}
+	}
+
+	function renderScene(): void {
+		const callback = onExport;
 		root.render(
 			createElement(Excalidraw, {
 				excalidrawAPI: (a: ExcalidrawImperativeAPI) => {
+					if (disposed) return;
 					api = a;
+					pendingCount = 0;
+					for (const frame of pendingScene.splice(0)) mergeRemote(a, frame);
 				},
 				onChange: handleChange,
 				theme,
 				renderTopRightUI: () =>
-					opts.onExport
+					callback
 						? createElement(
 								'button',
-								{ type: 'button', onClick: () => void handleExport() },
+								{ type: 'button', onClick: () => void handleExport(callback) },
 								t('meet.wb.exportToChat'),
 							)
 						: null,
 			}),
 		);
 	}
-	renderScene(opts.theme);
+	renderScene();
 
 	return {
 		applyRemote(elements: unknown): void {
-			if (!api) return;
+			if (disposed) return;
 			// Malformed-frame hardening: a peer frame is untrusted data on a
 			// plane every participant can write. A non-array payload degrades to
 			// the established empty-merge path; array members that are not even
@@ -189,25 +214,33 @@ export function mountWhiteboard(el: HTMLElement, opts: MountWhiteboardOptions): 
 			// Defensive cap on the RECEIVE side too (a buggy/stale peer's own
 			// cap check must not be the only backstop) — silently truncated,
 			// no onFull toast here (that's the LOCAL-edit signal only).
-			const bounded = isOverCap(remote) ? remote.slice(0, WB_ELEMENT_CAP) : remote;
-			// Error isolation: a reconcile/apply failure (a frame Excalidraw's
-			// own validation rejects) is contained to THIS frame and logged —
-			// never allowed to abort the room's dispatch loop until reconnect.
-			try {
-				const merged = reconcileElements(api.getSceneElementsIncludingDeleted(), bounded, api.getAppState());
-				lastVersions = versionsOf(merged);
-				api.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER });
-			} catch (err) {
-				console.error('whiteboard: dropped a malformed remote frame', err);
+			const limit = WB_ELEMENT_CAP - pendingCount;
+			const bounded = remote.length > limit ? remote.slice(0, limit) : remote;
+			if (!api) {
+				if (bounded.length) {
+					pendingScene.push(bounded);
+					pendingCount += bounded.length;
+				}
+				return;
 			}
+			mergeRemote(api, bounded);
 		},
 		getSceneElements(): unknown[] {
 			return api ? [...api.getSceneElements()] : [];
 		},
-		setTheme(theme: WhiteboardTheme): void {
-			renderScene(theme);
+		setTheme(next): void {
+			theme = next;
+			renderScene();
+		},
+		setExport(next): void {
+			onExport = next;
+			renderScene();
 		},
 		unmount(): void {
+			disposed = true;
+			pendingScene.length = 0;
+			api = null;
+			onExport = undefined;
 			root.unmount();
 		},
 	};

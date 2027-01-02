@@ -121,6 +121,22 @@ describe('MigrationBatchConsole', () => {
 		await rerender({ batches: [{ ...row, status: 'cutover', revision: 'r5' }] });
 		expect(within(screen.getByRole('table')).getByText('Cutover')).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: `${label} ${row.name}` })).toBeNull();
+		expect(screen.queryByText(`${label} requested for ${row.name}.`)).toBeNull();
+	});
+
+	it('clears the request notice when the reviewed batch disappears and does not restore it on return', async () => {
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction: vi.fn() });
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		const notice = screen.getByText('Freeze requested for Finance.');
+		await rerender({ batches: [paused, { ...copying }] });
+		expect(notice).toHaveTextContent('Freeze requested for Finance.');
+		await rerender({ batches: [paused] });
+		expect(screen.queryByText(/Finance/)).toBeNull();
+		expect(notice.textContent).toBe('');
+		await rerender({ batches: [copying] });
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(screen.queryByText(/requested for Finance/)).toBeNull();
 	});
 
 	it('requires fresh acknowledgement of silent notifications on retry and resets it on cancel', async () => {
@@ -144,6 +160,24 @@ describe('MigrationBatchConsole', () => {
 		expect(onAction).toHaveBeenCalledExactlyOnceWith({ batchId: 'archive', revision: 'r4', action: 'retry-failed' });
 	});
 
+	it('requires a new silent notification acknowledgement after a rejected request', async () => {
+		const onAction = vi.fn().mockRejectedValueOnce(new Error('rejected')).mockResolvedValue(undefined);
+		render(MigrationBatchConsole, { batches: [failed], onAction });
+		await fireEvent.click(button('Retry failed Archive'));
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Confirm retry failed'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Request failed');
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+
+		await fireEvent.click(button('Confirm retry failed'));
+		expect(onAction).toHaveBeenCalledOnce();
+		expect(screen.getByRole('checkbox')).toHaveFocus();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Confirm retry failed'));
+		expect(onAction).toHaveBeenCalledTimes(2);
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it('blocks incomplete assessments, findings and unavailable callbacks', async () => {
 		const rows = [
 			batch('Partial', 'copying', { preflight: null }),
@@ -158,6 +192,47 @@ describe('MigrationBatchConsole', () => {
 		expect(screen.getByText('Assessment incomplete')).toBeVisible();
 		expect(button('Freeze Partial')).toBeDisabled();
 		expect(button('Retry failed External')).toBeDisabled();
+	});
+
+	it.each([
+		{ preflight: { blockers: {}, warnings: [] } },
+		{ preflight: { blockers: [], warnings: [null] } },
+		{ preflight: { blockers: [], warnings: ['   '] } },
+		{ silentNotifications: null },
+		{ status: 'unknown' }
+	])('drops an open confirmation on malformed batch data %j', async change => {
+		const onAction = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(tab('Ready 1'));
+		await fireEvent.click(button('Freeze Finance'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		await rerender({ batches: [{ ...copying, ...change } as unknown as MigrationBatch] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Cannot load batches.');
+		await rerender({ batches: [copying] });
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onAction).not.toHaveBeenCalled();
+	});
+
+	it('rejects duplicate batch IDs even when a risk filter hides the conflicting blocker', async () => {
+		const onAction = vi.fn();
+		const onReload = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction, onReload });
+		await fireEvent.click(tab('Ready 1'));
+		await fireEvent.click(button('Freeze Finance'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		await rerender({ batches: [copying, { ...copying, preflight: null }] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Duplicate batch IDs');
+		await fireEvent.click(button('Reload batches'));
+		expect(onReload).toHaveBeenCalledOnce();
+		await rerender({ batches: [copying] });
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onAction).not.toHaveBeenCalled();
 	});
 
 	it('invalidates confirmation on a new revision, read-only access or revocation', async () => {
@@ -181,6 +256,39 @@ describe('MigrationBatchConsole', () => {
 		expect(onAction).not.toHaveBeenCalled();
 	});
 
+	it('requires a fresh confirmation when the host replaces the action handler for the same batch', async () => {
+		const onAction = vi.fn();
+		const replacement = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(button('Freeze Finance'));
+		await rerender({ onAction: replacement });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(replacement).not.toHaveBeenCalled();
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		expect(replacement).toHaveBeenCalledExactlyOnceWith({ batchId: 'finance', revision: 'r4', action: 'freeze' });
+		expect(screen.getByText('Freeze requested for Finance.')).toBeVisible();
+		await rerender({ onAction });
+		expect(screen.queryByText(/requested for Finance/)).toBeNull();
+		expect(onAction).not.toHaveBeenCalled();
+	});
+
+	it('invalidates silent acknowledgement when warnings change without a revision bump', async () => {
+		const onAction = vi.fn();
+		const row = (warning: string) => ({ ...failed, preflight: { blockers: [], warnings: [warning] } });
+		const { rerender } = render(MigrationBatchConsole, { batches: [row('Full scan required')], onAction });
+		await fireEvent.click(button('Retry failed Archive'));
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await rerender({ batches: [row('Full scan required')] });
+		expect(screen.getByRole('checkbox')).toBeChecked();
+		await rerender({ batches: [row('Large version history')] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await fireEvent.click(button('Retry failed Archive'));
+		expect(screen.getByRole('dialog')).toHaveTextContent('Large version history');
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		expect(onAction).not.toHaveBeenCalled();
+	});
+
 	it('prevents duplicate submissions and permits recovery without exposing raw failures', async () => {
 		let reject!: (error: Error) => void;
 		const pending = new Promise<void>((_, fail) => { reject = fail; });
@@ -199,6 +307,44 @@ describe('MigrationBatchConsole', () => {
 		await fireEvent.click(button('Confirm freeze'));
 		expect(onAction).toHaveBeenCalledTimes(2);
 		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('keeps the same command locked across a failed refresh until the pending request settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onAction = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		await rerender({ loading: true });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await rerender({ loading: false, error: 'Cannot load batches.' });
+		await rerender({ error: null, batches: [{ ...copying }, paused] });
+		expect(button('Freeze Finance')).toBeDisabled();
+		expect(button('Resume Research')).toBeEnabled();
+		await act(() => pending.reject(new Error('old request')));
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(button('Freeze Finance')).toBeEnabled();
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		expect(onAction).toHaveBeenCalledTimes(2);
+		expect(screen.getByText('Freeze requested for Finance.')).toBeVisible();
+	});
+
+	it('blocks a conflicting action on the same revision until the pending action settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onAction = vi.fn().mockReturnValueOnce(pending.promise);
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		expect(onAction).toHaveBeenCalledExactlyOnceWith({ batchId: 'finance', revision: 'r4', action: 'freeze' });
+
+		await rerender({ batches: [{ ...copying, status: 'paused' }, paused] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(button('Resume Finance')).toBeDisabled();
+		expect(button('Resume Research')).toBeEnabled();
+		await act(pending.resolve);
+		expect(button('Resume Finance')).toBeEnabled();
+		expect(screen.queryByText('Freeze requested for Finance.')).toBeNull();
 	});
 
 	it('announces a revision change and unlocks actions while the old request is pending', async () => {
@@ -234,6 +380,24 @@ describe('MigrationBatchConsole', () => {
 		expect(screen.queryByText(/Finance/)).toBeNull();
 		await act(next.resolve);
 		expect(screen.getByText('Resume requested for Research.')).toBeVisible();
+	});
+
+	it.each(['', '   '])('blocks a stale confirmation when a refresh fails with a blank message (%j)', async error => {
+		const onAction = vi.fn();
+		const onReload = vi.fn();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction, onReload });
+		await fireEvent.click(button('Freeze Finance'));
+		expect(screen.getByRole('dialog')).toBeVisible();
+		await rerender({ error });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Cannot load batches. Reload the batch list.');
+		await fireEvent.click(button('Reload batches'));
+		expect(onReload).toHaveBeenCalledOnce();
+		await rerender({ error: null });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(onAction).not.toHaveBeenCalled();
 	});
 
 	it('replaces stale data during loading, load failure and empty results', async () => {

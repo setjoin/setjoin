@@ -1,3 +1,5 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 // J02 Stage 0. Original numbers are opaque keys, including any leading zeroes.
 const classifiedKinds = Object.freeze(['feature', 'version-note', 'license-note', 'duplicate'] as const);
 
@@ -57,11 +59,16 @@ function present(value: string | undefined): boolean {
 }
 
 function validIds(ids: readonly string[]): boolean {
-	return ids.every(id => present(id) && id === id.trim()) && new Set(ids).size === ids.length;
+	if (!Array.isArray(ids)) return false;
+	// Array.every skips holes, which would let an empty slot count as a first-round ID.
+	for (const id of ids) {
+		if (!present(id) || id !== id.trim()) return false;
+	}
+	return new SvelteSet(ids).size === ids.length;
 }
 
 function checklistIds(list: Checklist): ReadonlySet<string> | null {
-	return present(list.sourceRef) && validIds(list.originalIds) ? new Set(list.originalIds) : null;
+	return present(list.sourceRef) && validIds(list.originalIds) ? new SvelteSet(list.originalIds) : null;
 }
 
 function snapshotReview({ ownerDecision, ...review }: FamilyReview) {
@@ -125,28 +132,38 @@ function approvedStatus(recommendation: FamilyReview['recommendation'], downgrad
 /** Compare synthetic records by original number. A target binds a decision to the
  * exact material reviewed locally. Authenticating the owner requires a server. */
 export function adjudicateTwelveRoundFamilies(input: TwelveRoundDossier) {
-	const { originals, firstRound, stillUnverified, ownerId } = input;
+	const { firstRound, stillUnverified, ownerId } = input;
+	// Keep empty slots out of joins, but count them as errors even in an otherwise full batch.
+	const originals = input.originals.filter(row => row != null);
 	const ids = originals.map(row => row.originalId);
-	const originalById = new Map(originals.map(row => [row.originalId, row]));
-	const firstRoundIds = checklistIds(firstRound);
+	const originalById = new SvelteMap(originals.map(row => [row.originalId, row] as const));
+	const firstRoundIds = firstRound.originalIds?.length ? checklistIds(firstRound) : null;
 	const unverifiedIds = checklistIds(stillUnverified);
 	const problems: string[] = [];
-	if (ids.length !== 65 || !validIds(ids)) problems.push('expected-65-unique-originals');
+	if (ids.length !== 65 || ids.length !== input.originals.length || !validIds(ids)) {
+		problems.push('expected-65-unique-originals');
+	}
 	if (!firstRoundIds) problems.push('invalid-first-round');
 	if (!unverifiedIds) problems.push('invalid-unverified-list');
 
-	const downgrades = Object.freeze(input.downgrades.map(proposal => Object.freeze({
+	const downgrades = Object.freeze(input.downgrades.filter(row => row != null).map(proposal => Object.freeze({
 		...proposal,
 		matched: originalById.has(proposal.originalId),
 		stillUnverified: unverifiedIds?.has(proposal.originalId) ?? null
 	})));
-	if (downgrades.length !== 17 || !validIds(downgrades.map(row => row.originalId))) {
+	if (downgrades.length !== 17 || downgrades.length !== input.downgrades.length ||
+		!validIds(downgrades.map(row => row.originalId))) {
 		problems.push('expected-17-unique-downgrades');
 	}
 	if (downgrades.some(row => !row.matched)) problems.push('unmatched-downgrade');
-	const reviews = Object.freeze(input.reviews.map(snapshotReview));
-	if (!validIds(reviews.map(row => row.originalId))) problems.push('invalid-review-ids');
+	const reviews = Object.freeze(input.reviews.filter(row => row != null).map(snapshotReview));
+	if (reviews.length !== input.reviews.length || !validIds(reviews.map(row => row.originalId))) {
+		problems.push('invalid-review-ids');
+	}
 	if (reviews.some(row => !originalById.has(row.originalId))) problems.push('unmatched-review');
+	// As in j02_candidate_audit::verify, check the whole batch before applying any decision.
+	const receiptRefs = reviews.flatMap(({ ownerDecision }) => ownerDecision ? [ownerDecision.receiptRef] : []);
+	if (new SvelteSet(receiptRefs).size !== receiptRefs.length) problems.push('duplicate-receipt-ref');
 
 	const rows = originals.map(original => {
 		const candidate = Object.freeze({ ...original });

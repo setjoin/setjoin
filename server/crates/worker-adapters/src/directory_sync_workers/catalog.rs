@@ -106,12 +106,12 @@ impl Built {
         }
     }
 
-    fn interval(&self) -> Duration {
-        let minutes = match self {
+    fn scheduled(self) -> Res<(Self, Duration)> {
+        let minutes = match &self {
             Built::Ldap(w) => w.interval_min,
             Built::Ad(w) => w.interval_min,
         };
-        Duration::from_secs(minutes.max(1) as u64 * 60)
+        Ok((self, super::sync_interval(minutes)?))
     }
 
     async fn cycle(&self) {
@@ -125,8 +125,8 @@ impl Built {
     }
 
     /// `SyncWorker.Run`: an immediate cycle, then one per interval, until stopped.
-    async fn run(self, mut stop: oneshot::Receiver<()>) {
-        let mut ticker = tokio::time::interval(self.interval());
+    async fn run(self, mut stop: oneshot::Receiver<()>, interval: Duration) {
+        let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -178,24 +178,35 @@ const STOP_GRACE: Duration = Duration::from_millis(500);
 /// Signal every worker first, then join them against ONE shared deadline: N stalled workers
 /// take about `STOP_DEADLINE` in total, not `STOP_DEADLINE` x N. A worker still running at
 /// the deadline is aborted (its lease expires on its own).
-async fn stop_all(running: Vec<Running>) {
-    let mut tasks = Vec::with_capacity(running.len());
-    for r in running {
-        let _ = r.stop.send(());
-        tasks.push(r.task);
+async fn stop_all(mut running: Vec<&mut Running>) {
+    for r in &mut running {
+        if let Some(stop) = r.stop.take() {
+            let _ = stop.send(());
+        }
     }
     let deadline = tokio::time::Instant::now() + STOP_DEADLINE + STOP_GRACE;
-    for mut task in tasks {
-        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-            task.abort();
-            log("worker did not stop before the shared deadline; aborted");
+    let abort_at = deadline - STOP_GRACE / 2;
+    let mut aborted = Vec::new();
+    for r in running {
+        if tokio::time::timeout_at(abort_at, &mut r.task)
+            .await
+            .is_err()
+        {
+            r.task.abort();
+            aborted.push(&mut r.task);
+            log("worker did not stop before the shared deadline; abort requested");
+        }
+    }
+    for task in aborted {
+        if tokio::time::timeout_at(deadline, task).await.is_err() {
+            log("worker still stopping; deferring replacement");
         }
     }
 }
 
 struct Running {
     generation: i64,
-    stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
 
@@ -293,21 +304,12 @@ impl IdentitySourceRuntime {
             ..Default::default()
         };
         for row in &rows {
-            let (enabled, id, key, kind, generation, envelope): (
-                bool,
-                Option<i64>,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-                Option<Vec<u8>>,
-            ) = (
-                row.get(0),
-                row.get(1),
-                row.get(2),
-                row.get(3),
-                row.get(4),
-                row.get(5),
-            );
+            let enabled: bool = row.get(0);
+            let id: Option<i64> = row.get(1);
+            let key: Option<String> = row.get(2);
+            let kind: Option<String> = row.get(3);
+            let generation: Option<i64> = row.get(4);
+            let envelope: Option<Vec<u8>> = row.get(5);
             snapshot.master_enabled = enabled;
             let (Some(id), Some(key), Some(kind), Some(generation)) = (id, key, kind, generation)
             else {
@@ -406,17 +408,18 @@ impl IdentitySourceRuntime {
     /// without failing healthy sibling sources or blocking boot (#186).
     async fn supervise(&self, mut entries: Vec<Entry>) -> Vec<(i64, i64, String, String)> {
         let mut workers = self.workers.lock().await;
+        workers.retain(|_, w| !w.task.is_finished());
         entries.sort_by_key(|e| e.source_id);
         let mut failures = Vec::new();
-        let mut built: HashMap<i64, Built> = HashMap::new();
+        let mut built = HashMap::new();
         for entry in &entries {
             if workers
                 .get(&entry.source_id)
-                .is_some_and(|w| w.generation == entry.generation)
+                .is_some_and(|w| w.stop.is_some() && w.generation == entry.generation)
             {
                 continue;
             }
-            match self.build(entry) {
+            match self.build(entry).and_then(Built::scheduled) {
                 Ok(worker) => {
                     built.insert(entry.source_id, worker);
                 }
@@ -429,27 +432,28 @@ impl IdentitySourceRuntime {
             .iter()
             .map(|e| (e.source_id, e.generation))
             .collect();
-        let stale: Vec<i64> = workers
-            .iter()
-            .filter(|(id, w)| wanted.get(id) != Some(&w.generation))
-            .map(|(id, _)| *id)
+        let stopping = workers
+            .iter_mut()
+            .filter(|(id, w)| w.stop.is_none() || wanted.get(id) != Some(&w.generation))
+            .map(|(_, w)| w)
             .collect();
-        let stopping: Vec<Running> = stale.iter().filter_map(|id| workers.remove(id)).collect();
         stop_all(stopping).await;
+        // A cancellation request alone does not fence a still-running generation.
+        workers.retain(|_, w| w.stop.is_some() || !w.task.is_finished());
         for entry in &entries {
             if workers.contains_key(&entry.source_id) {
                 continue;
             }
-            let Some(worker) = built.remove(&entry.source_id) else {
+            let Some((worker, interval)) = built.remove(&entry.source_id) else {
                 continue;
             };
             let (stop, stopped) = oneshot::channel();
-            let task = tokio::spawn(worker.run(stopped));
+            let task = tokio::spawn(worker.run(stopped, interval));
             workers.insert(
                 entry.source_id,
                 Running {
                     generation: entry.generation,
-                    stop,
+                    stop: Some(stop),
                     task,
                 },
             );
@@ -648,7 +652,7 @@ mod tests {
         });
         Running {
             generation: 1,
-            stop,
+            stop: Some(stop),
             task,
         }
     }
@@ -658,7 +662,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stalled_workers_stop_in_one_shared_window() {
         let started = tokio::time::Instant::now();
-        stop_all((0..8).map(|_| stalled(Some(STOP_DEADLINE))).collect()).await;
+        let mut workers: Vec<_> = (0..8).map(|_| stalled(Some(STOP_DEADLINE))).collect();
+        stop_all(workers.iter_mut().collect()).await;
         let took = started.elapsed();
         assert!(took >= STOP_DEADLINE, "stopped too early: {took:?}");
         assert!(
@@ -667,24 +672,41 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_stop_keeps_the_generation_tracked_until_exit() {
+        use futures_util::FutureExt;
+
+        let pool = WorkerPool::from_dsn("postgres://localhost/mailserver_test", 1).unwrap();
+        let runtime = IdentitySourceRuntime::new(pool, |_, _, _, _| Err(String::new()), 15, 15);
+        let gone = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        runtime
+            .workers
+            .lock()
+            .await
+            .insert(7, stalled_counted(None, gone.clone()));
+
+        assert!(runtime.stop().now_or_never().is_none());
+        assert_eq!(runtime.running().await, vec![(7, 1)]);
+        runtime.stop().await;
+        assert_eq!(gone.load(Ordering::SeqCst), 1);
+        assert!(runtime.running().await.is_empty());
+    }
+
     /// A worker that never stops cannot extend the deadline, however many there are.
     #[tokio::test(start_paused = true)]
     async fn hung_workers_are_aborted_at_the_shared_deadline() {
         let gone = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let started = tokio::time::Instant::now();
-        stop_all(
-            (0..8)
-                .map(|_| stalled_counted(None, gone.clone()))
-                .collect(),
-        )
-        .await;
+        let mut workers: Vec<_> = (0..8)
+            .map(|_| stalled_counted(None, gone.clone()))
+            .collect();
+        stop_all(workers.iter_mut().collect()).await;
         let took = started.elapsed();
         assert!(
             took < STOP_DEADLINE + STOP_GRACE + Duration::from_secs(2),
             "8 hung workers took {took:?}"
         );
         // Aborting must actually destroy the workers, not just stop waiting for them.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             gone.load(std::sync::atomic::Ordering::SeqCst),
             8,

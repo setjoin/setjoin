@@ -59,6 +59,13 @@ describe('validateBankFeeds', () => {
 		expect(review(input)).toEqual(result);
 	});
 
+	it('rejects a missing import history entry even between valid references', () => {
+		const importedIds = ['prior'];
+		importedIds[2] = 'later';
+		const incomplete = { ...feed, importedIds };
+		expect(validateBankFeeds({ ...snapshot, feeds: [incomplete] }, access)).toBeNull();
+	});
+
 	it('keeps duplicate history per account and never nets distinct currencies', () => {
 		const other = {
 			...feed, accountId: 'b', currency: 'JPY', transactions: [{ ...row, currency: 'JPY' }]

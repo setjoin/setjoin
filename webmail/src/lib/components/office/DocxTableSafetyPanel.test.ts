@@ -59,6 +59,11 @@ describe('DocxTableSafetyPanel', () => {
 		expect(status).toHaveTextContent('No tables found.');
 	});
 
+	it('accepts a wide merge and a second region that exactly fill the grid', () => {
+		setup({ ...report, maxNestingDepth: 1, gridCells: 10, mergedCells: 2 });
+		expect(screen.getByRole('status')).toHaveTextContent('The check found no table issues.');
+	});
+
 	it('only renders isolated numbers and never copies document content or diagnostics into the DOM', () => {
 		const input = {
 			...report, refusedVMerge: 1, refusedGridSpan: 2,
@@ -78,13 +83,16 @@ describe('DocxTableSafetyPanel', () => {
 	it.each([
 		['missing', null],
 		['partial', { maxGridSpan: 1 }],
+		['inherited counters', Object.create(report) as DocxTableSafetyReport],
 		['negative', { ...report, refusedVMerge: -1 }],
 		['fractional', { ...report, maxNestingDepth: 1.2 }],
 		['nonfinite', { ...report, spanLimit: Infinity }],
-		['unsafe integer', { ...report, gridCells: Number.MAX_SAFE_INTEGER + 1 }],
+		['out-of-range integer', { ...report, gridCells: Number.MAX_SAFE_INTEGER + 1 }],
 		['invalid limit', { ...report, depthLimit: 0 }],
 		['text in a count', { ...report, refusedGridSpan: '0\u202eprivate' }],
 		['impossible merge count', { ...report, mergedCells: 618 }],
+		['wide span without a merge', { ...report, mergedCells: 0 }],
+		['insufficient slots for both merges', { ...report, maxNestingDepth: 1, gridCells: 9, mergedCells: 2 }],
 		['missing depth', { ...report, maxNestingDepth: 0 }],
 		['missing span', { ...report, maxGridSpan: 0 }],
 		['incomplete grid', { ...report, gridCells: 4, mergedCells: 0 }]

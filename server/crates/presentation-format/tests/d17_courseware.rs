@@ -288,6 +288,43 @@ fn collisions_in_generated_metadata_fail_the_respective_artifact() {
 }
 
 #[test]
+fn excluded_note_boundaries_match_the_line_budget_and_pdf_scan() {
+    for separator in ["\r\n", "\r", "\n", "\u{2028}", "\u{2029}"] {
+        let note = format!("prefix{separator}  PDF-PAGES  {separator}suffix");
+        for include_speaker_notes in [false, true] {
+            let hidden =
+                SlideshowDeck::new(vec![slide(A, "public", ""), slide(HIDDEN, "draft", &note)]);
+            let options = ExportOptions {
+                include_speaker_notes,
+                ..ExportOptions::default()
+            };
+            let report = failure(&hidden, &[timing(A)], options);
+            assert_eq!(report.video_manifest, Check::Ready { items: 1 });
+            assert_eq!(report.handouts, Check::Ready { items: 1 });
+            assert_eq!(report.pdf, Check::Failed(Issue::NotesCollision));
+            assert!(!format!("{report:?}").contains("PDF-PAGES"));
+        }
+        let options = ExportOptions::default();
+        let collision = format!("prefix{separator} public {separator}suffix");
+        let visible = SlideshowDeck::new(vec![slide(A, "public", &collision)]);
+        assert_eq!(
+            failure(&visible, &[timing(A)], options).video_manifest,
+            Check::Failed(Issue::NotesCollision)
+        );
+
+        // One public line and 8191 blank note lines fit exactly.
+        let bounded = |n| SlideshowDeck::new(vec![slide(A, "public", &separator.repeat(n))]);
+        let exact = bounded(8191);
+        assert!(Courseware::new(ORIGINAL, &exact)
+            .export(&[timing(A)], options)
+            .is_ok());
+        let over = failure(&bounded(8192), &[timing(A)], options);
+        assert_eq!(over.rehearsal, Check::Failed(Issue::TextLimit));
+        assert_eq!(over.pdf, Check::NotRun);
+    }
+}
+
+#[test]
 fn notes_cannot_escape_via_another_slide_or_caption_or_hidden_slide_opt_in() {
     let mut times = timings();
     times[0].tracks[0].cues = vec![cue(0, 1500, OMIT)];

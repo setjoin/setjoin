@@ -23,7 +23,8 @@
 	let { enabled = false, context, session, onPreview }: Props = $props();
 	const statusId = $props.id();
 	let counted = $state('');
-	let previewed = $state(false);
+	let phase = $state<'draft' | 'pending' | 'failed' | 'done'>('draft');
+	const locked = $derived(phase === 'pending' || phase === 'done');
 	const inspection = $derived(enabled === true ? inspectSession(context, session) : inspectSession());
 	const result = $derived(validateReconciliation(inspection, counted));
 
@@ -32,7 +33,7 @@
 		// Neither typing nor switching languages should invalidate the draft.
 		void inspection;
 		counted = '';
-		previewed = false;
+		phase = 'draft';
 	});
 
 	const text = $derived(copy[$locale]);
@@ -76,17 +77,30 @@
 		if (result.status === 'mismatch' && display) {
 			return text.mismatch.replace('{amount}', display.money(result.difference));
 		}
-		if (result.status === 'balanced' && previewed && display) {
+		if (result.status === 'balanced' && phase === 'failed') return text.failed;
+		if (result.status === 'balanced' && phase === 'done' && display) {
 			return text.previewed.replace('{amount}', display.money(result.preview.countedMinor));
 		}
 		return text[result.status];
 	});
 
+	function updateCount(value: string) {
+		if (value === counted) return;
+		counted = value;
+		if (phase !== 'pending') phase = 'draft';
+	}
+
 	function preview() {
-		if (result.status !== 'balanced' || previewed) return;
-		const payload = result.preview;
-		previewed = true;
-		onPreview?.(payload);
+		if (result.status !== 'balanced' || locked) return;
+		const submitted = result;
+		phase = 'pending';
+		try {
+			onPreview?.({ ...submitted.preview });
+			phase = 'done';
+		} catch {
+			phase = 'failed';
+		}
+		if (result !== submitted) phase = 'draft';
 	}
 </script>
 
@@ -122,15 +136,14 @@
 						hint={text.hint}
 						aria-invalid={result.status === 'invalidCount'}
 						aria-describedby={statusId}
-						bind:value={counted}
-						oninput={() => { previewed = false; }}
+						bind:value={() => counted, updateCount}
 					/>
 				{/if}
 				<div class="feedback">
 					<p id={statusId} role="status" aria-live="polite" aria-atomic="true">{status}</p>
 					{#if inspection.status === 'ready'}
-						<Button onclick={preview} disabled={result.status !== 'balanced' || previewed}>
-							{text.action}
+					<Button onclick={preview} disabled={result.status !== 'balanced' || locked}>
+						{phase === 'failed' ? text.retry : text.action}
 						</Button>
 					{/if}
 				</div>

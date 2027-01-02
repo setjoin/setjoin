@@ -601,7 +601,7 @@ impl Case {
         let a = self.a.clone();
         let purged = purge_user_rows(c, a.user, &self.email).await;
         drop(self);
-        let removed: Result<(), Err> = fixture::remove(c, &a).await.map(|_| ()).map_err(Into::into);
+        let removed = fixture::remove(c, &a).await;
         settle(purged, removed)
     }
 }

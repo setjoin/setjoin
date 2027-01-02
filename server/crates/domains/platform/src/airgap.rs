@@ -1,55 +1,42 @@
 //! Offline update store. Only authenticated metadata can advertise bytes.
 use jiff::{tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
+use setjoin_config_secret::artifact_signing::{
+    deserialize_signing_algorithm, SigningAlgorithm, SigningKey,
+};
+use setjoin_contracts::json::{parse_json, Object};
 mod offline;
 use offline::{marshal_go, TrustStore};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::RwLock,
 };
 
-macro_rules! go_object {
-    ($name:ident {$($field:ident:$ty:ty),+$(,)?})=>{
-        #[derive(Default,Clone,Serialize)]
-        pub struct $name {$(pub $field:$ty),+}
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D:serde::Deserializer<'de>>(decoder:D)->Result<Self,D::Error>{
-                struct Fields;
-                impl<'de> serde::de::Visitor<'de> for Fields {
-                    type Value=$name;
-                    fn expecting(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("offline update metadata")}
-                    fn visit_unit<E:serde::de::Error>(self)->Result<Self::Value,E>{Ok($name::default())}
-                    fn visit_map<M:serde::de::MapAccess<'de>>(self,mut fields:M)->Result<Self::Value,M::Error>{
-                        let mut body=$name::default();
-                        while let Some(key)=fields.next_key::<String>()? {
-                            match key.as_str() {$(stringify!($field)=>if let Some(value)=fields.next_value::<Option<$ty>>()? {body.$field=value;},)+
-                                _=>return Err(serde::de::Error::custom("unknown offline metadata field")),
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
-}
-go_object!(Target {
-    schema_version: i32,
-    metadata_version: u64,
-    expires_at: String,
-    slug: String,
-    version: String,
-    platform: String,
-    filename: String,
-    size_bytes: i64,
-    sha256: String,
-    key_id: String,
-    signature: String,
-});
+/// Field order, including the empty signature slot, is the signed Go wire order.
 #[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Target {
+    pub schema_version: i32,
+    pub metadata_version: u64,
+    pub expires_at: String,
+    pub slug: String,
+    pub version: String,
+    pub platform: String,
+    pub filename: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub key_id: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_signing_algorithm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signing_algorithm: Option<SigningAlgorithm>,
+    pub signature: String,
+}
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Bundle {
     pub version: String,
     pub platform: String,
@@ -72,6 +59,20 @@ struct State {
     bundles: BTreeMap<String, Admitted>,
     floor: BTreeMap<String, u64>,
 }
+impl State {
+    fn distinct_paths(&self, replacement: Option<&Bundle>) -> bool {
+        let mut paths = BTreeSet::new();
+        self.bundles
+            .values()
+            .map(|entry| &entry.bundle)
+            .filter(|bundle| replacement.is_none_or(|next| next.slug != bundle.slug))
+            .chain(replacement)
+            .all(|bundle| {
+                paths.insert(format!("{}.json", bundle.slug))
+                    && paths.insert(format!("{}_{}", bundle.slug, bundle.filename))
+            })
+    }
+}
 pub struct Store {
     dir: PathBuf,
     trust: Option<TrustStore>,
@@ -83,16 +84,27 @@ pub struct Store {
 /// floor now lives in a sibling file of the store directory (`<dir>.floor`, never inside it:
 /// the directory's contents are the served index) and only ever rises.
 fn floor_path(dir: &Path) -> PathBuf {
-    let mut name = dir.as_os_str().to_owned();
+    let mut name = dir.components().collect::<PathBuf>().into_os_string();
     name.push(".floor");
     PathBuf::from(name)
 }
 fn read_floor(dir: &Path) -> Result<BTreeMap<String, u64>, String> {
-    match std::fs::read(floor_path(dir)) {
-        Ok(raw) => setjoin_contracts::json::parse_json(&raw).map_err(|e| e.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(error.to_string()),
+    let mut floor = BTreeMap::<String, u64>::new();
+    // Earlier paths ending in "/" or "/." put the floor inside the store.
+    for path in [floor_path(dir), dir.join(".floor"), dir.join("..floor")] {
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let saved: BTreeMap<String, u64> =
+            setjoin_contracts::json::parse_json(&raw).map_err(|e| e.to_string())?;
+        for (slug, version) in saved {
+            let current = floor.entry(slug).or_default();
+            *current = (*current).max(version);
+        }
     }
+    Ok(floor)
 }
 fn write_floor(dir: &Path, floor: &BTreeMap<String, u64>) -> std::io::Result<()> {
     use std::io::Write;
@@ -107,11 +119,19 @@ fn write_floor(dir: &Path, floor: &BTreeMap<String, u64>) -> std::io::Result<()>
     Ok(())
 }
 impl Target {
+    fn algorithm(&self) -> Result<SigningAlgorithm, &'static str> {
+        match (self.schema_version, self.signing_algorithm) {
+            (1, None) => Ok(SigningAlgorithm::Ed25519),
+            (2, Some(algorithm)) => Ok(algorithm),
+            _ => Err("invalid offline target signing algorithm or version"),
+        }
+    }
+
     fn parse(raw: &str) -> Result<(Self, (Timestamp, Offset)), String> {
-        let target: Self = setjoin_contracts::json::parse_json(raw.as_bytes())
-            .map_err(|_| "invalid offline target metadata")?;
-        if target.schema_version != 1
-            || target.metadata_version == 0
+        let Object(target): Object<Self> =
+            parse_json(raw.as_bytes()).map_err(|_| "invalid offline target metadata")?;
+        target.algorithm()?;
+        if target.metadata_version == 0
             || target.slug.is_empty()
             || target.filename.is_empty()
             || target.size_bytes <= 0
@@ -143,10 +163,35 @@ impl Target {
         target.signature.clear();
         marshal_go(&target).map_err(|e| e.to_string())
     }
+
+    /// For offline publishers only. The store receives public roots and signed targets.
+    pub fn sign(mut self, key: &SigningKey) -> Result<Self, String> {
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        if self.algorithm()? != key.algorithm() {
+            return Err("offline target signer mismatch".into());
+        }
+        let signature = key
+            .sign(&self.canonical()?)
+            .map_err(|_| "offline target signing failed")?;
+        self.signature = STANDARD_NO_PAD.encode(signature);
+        Ok(self)
+    }
+
+    fn verify(&self, trust: &TrustStore) -> Result<(), String> {
+        self.algorithm()?;
+        trust
+            .verify_detached(
+                &self.key_id,
+                self.signing_algorithm,
+                &self.canonical()?,
+                &self.signature,
+            )
+            .map_err(str::to_owned)
+    }
 }
 
 pub fn valid_part(part: &str) -> bool {
-    !part.is_empty() && !matches!(part, "." | "..") && !part.contains(['/', '\\'])
+    !part.is_empty() && !matches!(part, "." | "..") && !part.contains(['/', '\\', '\0'])
 }
 impl Store {
     pub fn load(dir: impl AsRef<Path>, root: impl AsRef<Path>) -> Result<Self, String> {
@@ -185,13 +230,17 @@ impl Store {
                 .map_err(|e| format!("updates: read anti-rollback floor: {e}"))?;
         }
         for path in paths {
-            let Some(bundle) = std::fs::read(&path)
+            let Some(Object(bundle)) = std::fs::read(&path)
                 .ok()
-                .and_then(|raw| serde_json::from_slice::<Bundle>(&raw).ok())
+                .and_then(|raw| parse_json::<Object<Bundle>>(&raw).ok())
             else {
                 continue;
             };
-            if !valid_part(&bundle.slug) || !valid_part(&bundle.filename) || bundle.size_bytes < 0 {
+            if path.file_stem() != Some(std::ffi::OsStr::new(&bundle.slug))
+                || !valid_part(&bundle.slug)
+                || !valid_part(&bundle.filename)
+                || bundle.size_bytes < 0
+            {
                 continue;
             }
             let Ok((metadata, expiry)) = store.authenticate(&bundle) else {
@@ -215,6 +264,9 @@ impl Store {
                 );
             }
         }
+        if !state.distinct_paths(None) {
+            return Err("updates: conflicting offline bundle paths".into());
+        }
         drop(state);
         Ok(store)
     }
@@ -224,10 +276,9 @@ impl Store {
             .as_ref()
             .ok_or("air-gap bundle lacks authenticated target metadata")?;
         let (target, expiry) = Target::parse(&bundle.target_metadata)?;
-        trust
-            .verify_detached(&target.key_id, &target.canonical()?, &target.signature)
-            .map_err(|e| e.to_string())?;
+        target.verify(trust)?;
         if target.slug != bundle.slug
+            || target.key_id != bundle.key_id
             || target.filename != bundle.filename
             || target.version != bundle.version
             || target.platform != bundle.platform
@@ -367,12 +418,8 @@ impl Store {
                 "offline target metadata does not match uploaded bytes",
             ));
         }
-        trust
-            .verify_detached(
-                &target.key_id,
-                &target.canonical().map_err(internal)?,
-                &target.signature,
-            )
+        target
+            .verify(trust)
             .map_err(|_| failed(400, "offline target signature verification failed"))?;
         let bundle = Bundle {
             version: target.version.clone(),
@@ -406,6 +453,9 @@ impl Store {
         );
         if floor != 0 && target.metadata_version <= floor {
             return Err(failed(409, "offline target metadata rollback detected"));
+        }
+        if !state.distinct_paths(Some(&bundle)) {
+            return Err(failed(409, "conflicting offline bundle paths"));
         }
         let used = state
             .bundles
@@ -536,12 +586,310 @@ impl Store {
 mod tests {
     use super::*;
 
+    // Freeze the Go publisher's order, empty signature slot and escaped version.
+    const V1: &str = r#"{"schema_version":1,"metadata_version":7,"expires_at":"2100-01-01T00:00:00Z","slug":"desktop","version":"1\u003c\u0026\u003e\u2028\u2029","platform":"linux","filename":"client.bin","size_bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","key_id":"client","signature":""}"#;
+
+    #[test]
+    fn offline_go_v1_and_tagged_ed25519_are_not_interchangeable() {
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let oracle = Ed25519KeyPair::from_seed_unchecked(&[45; 32]).unwrap();
+        let roots = serde_json::json!({"schema_version":1,"purpose":"offline-update","keys":[{
+            "id":"client","algorithm":"ed25519","public_key":STANDARD_NO_PAD.encode(oracle.public_key())
+        }]});
+        let trust = TrustStore::parse_roots(roots.to_string().as_bytes()).unwrap();
+        let (mut target, _) = Target::parse(V1).unwrap();
+        target.signature = STANDARD_NO_PAD.encode(oracle.sign(V1.as_bytes()).as_ref());
+        target.verify(&trust).unwrap();
+        let mut tagged = target.clone();
+        tagged.schema_version = 2;
+        tagged.signing_algorithm = Some(SigningAlgorithm::Ed25519);
+        assert!(tagged.verify(&trust).is_err());
+        let key = SigningKey::from_ed25519_seed(&[45; 32]).unwrap();
+        let mut tagged = tagged.sign(&key).unwrap();
+        tagged.verify(&trust).unwrap();
+        tagged.schema_version = 1;
+        tagged.signing_algorithm = None;
+        assert!(tagged.verify(&trust).is_err());
+    }
+
+    #[test]
+    fn offline_go_wrapped_ed25519_survives_reload_only_for_v1() {
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        // The final encoded character of a 32 or 64 byte value has unused bits.
+        fn wrapped(bytes: &[u8]) -> String {
+            let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut raw = STANDARD_NO_PAD.encode(bytes);
+            let last = raw.pop().unwrap() as u8;
+            let index = alphabet.iter().position(|&c| c == last).unwrap();
+            raw.push(alphabet[index | 1] as char);
+            raw.insert_str(32, "\r\n");
+            raw
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("updates");
+        let roots = parent.path().join("roots.json");
+        let oracle = Ed25519KeyPair::from_seed_unchecked(&[48; 32]).unwrap();
+        let document = serde_json::json!({"schema_version":1,"purpose":"offline-update","keys":[{
+            "id":"client","algorithm":"ed25519","public_key":wrapped(oracle.public_key().as_ref())
+        }]});
+        std::fs::write(&roots, document.to_string()).unwrap();
+        let store = Store::load(&dir, &roots).unwrap();
+        let upload = |target: &Target| {
+            store
+                .upload(
+                    "desktop".into(),
+                    serde_json::to_string(target).unwrap(),
+                    Some(("client.bin".into(), b"abc".to_vec())),
+                )
+                .map_err(|failure| failure.status)
+        };
+        let (mut target, _) = Target::parse(V1).unwrap();
+        target.signature = wrapped(oracle.sign(V1.as_bytes()).as_ref());
+        let mut invalid = target.clone();
+        invalid.signature.push('=');
+        assert_eq!(upload(&invalid).err(), Some(400));
+        invalid = target.clone();
+        invalid.metadata_version += 1;
+        assert_eq!(upload(&invalid).err(), Some(400));
+        assert!(!floor_path(&dir).exists());
+        upload(&target).unwrap();
+        let mut tagged = target.clone();
+        tagged.metadata_version += 1;
+        tagged.schema_version = 2;
+        tagged.signing_algorithm = Some(SigningAlgorithm::Ed25519);
+        let signature = oracle.sign(&tagged.canonical().unwrap());
+        tagged.signature = wrapped(signature.as_ref());
+        assert_eq!(upload(&tagged).err(), Some(400));
+        tagged.signature = tagged.signature.replace("\r\n", "");
+        assert_eq!(upload(&tagged).err(), Some(400));
+        tagged.signature = STANDARD_NO_PAD.encode(signature.as_ref());
+        tagged.signature.insert_str(32, "\r\n");
+        assert_eq!(upload(&tagged).err(), Some(400));
+        let reloaded = Store::load(&dir, &roots).unwrap();
+        let file = reloaded.file("desktop", "client.bin").unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"abc");
+        assert_eq!(read_floor(&dir).unwrap()["desktop"], 7);
+    }
+
+    #[test]
+    fn offline_ml_dsa_upload_and_reload_authenticate_before_advancing_the_floor() {
+        use aws_lc_rs::signature::{self as aws, KeyPair};
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        let pair = aws::PqdsaKeyPair::from_seed(&aws::ML_DSA_65_SIGNING, &[41; 32]).unwrap();
+        let key = SigningKey::from_pkcs8(
+            SigningAlgorithm::MlDsa65,
+            pair.to_pkcs8v1().unwrap().as_ref(),
+        )
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("updates");
+        let roots = parent.path().join("roots.json");
+        let pin = |public: &[u8]| {
+            let document = serde_json::json!({"schema_version":1,"purpose":"offline-update","keys":[{
+                "id":"client","algorithm":"ml-dsa-65","public_key":STANDARD_NO_PAD.encode(public)
+            }]});
+            std::fs::write(&roots, document.to_string()).unwrap();
+        };
+        let unsigned = V1
+            .replace(r#""schema_version":1"#, r#""schema_version":2"#)
+            .replace(
+                r#""signature""#,
+                r#""signing_algorithm":"ml-dsa-65","signature""#,
+            );
+        let (target, _) = Target::parse(&unsigned).unwrap();
+        assert!(target
+            .clone()
+            .sign(&SigningKey::from_ed25519_seed(&[41; 32]).unwrap())
+            .is_err());
+        let target = target.sign(&key).unwrap();
+        let signature = STANDARD_NO_PAD.decode(&target.signature).unwrap();
+        assert_eq!(signature.len(), 3309);
+        aws::UnparsedPublicKey::new(&aws::ML_DSA_65, pair.public_key().as_ref())
+            .verify(unsigned.as_bytes(), &signature)
+            .unwrap();
+        let raw = serde_json::to_string(&target).unwrap();
+        let upload = |store: &Store, raw: &str| {
+            store
+                .upload(
+                    "desktop".into(),
+                    raw.to_owned(),
+                    Some(("client.bin".into(), b"abc".to_vec())),
+                )
+                .map_err(|failure| failure.status)
+        };
+        let other = aws::PqdsaKeyPair::from_seed(&aws::ML_DSA_65_SIGNING, &[42; 32]).unwrap();
+        pin(other.public_key().as_ref());
+        let wrong_store = Store::load(&dir, &roots).unwrap();
+        assert_eq!(upload(&wrong_store, &raw).err(), Some(400));
+        pin(pair.public_key().as_ref());
+        let store = Store::load(&dir, &roots).unwrap();
+        for bad in [
+            raw.replace("ml-dsa-65", "ed25519"),
+            raw.replace("ml-dsa-65", "unknown"),
+            raw.replace(r#""ml-dsa-65""#, "null"),
+            raw.replace(r#""signing_algorithm":"ml-dsa-65","#, ""),
+            raw.replace(
+                r#""ml-dsa-65""#,
+                r#""ml-dsa-65","signing_algorithm":"ml-dsa-65""#,
+            ),
+            raw.replace(r#""schema_version":2"#, r#""schema_version":1"#),
+            raw.replace(r#""key_id":"client""#, r#""key_id":"other""#),
+            raw.replace(r#""metadata_version":7"#, r#""metadata_version":9"#),
+            raw.replace(
+                &target.signature,
+                &STANDARD_NO_PAD.encode(&signature[..3308]),
+            ),
+        ] {
+            assert_eq!(upload(&store, &bad).err(), Some(400));
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(!floor_path(&dir).exists());
+        let bundle = upload(&store, &raw).unwrap();
+        assert_eq!(bundle.target_metadata, raw);
+        assert_eq!(read_floor(&dir).unwrap()["desktop"], 7);
+        let reloaded = Store::load(&dir, &roots).unwrap();
+        let path = reloaded.file("desktop", "client.bin").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"abc");
+        assert_eq!(upload(&reloaded, &raw).err(), Some(409));
+
+        pin(other.public_key().as_ref());
+        assert!(Store::load(&dir, &roots)
+            .unwrap()
+            .file("desktop", "client.bin")
+            .is_none());
+        pin(pair.public_key().as_ref());
+        let mut forged = bundle;
+        forged.metadata_version = 9;
+        forged.target_metadata = raw.replace(r#""metadata_version":7"#, r#""metadata_version":9"#);
+        std::fs::write(dir.join("desktop.json"), Store::encode_bundle(&forged)).unwrap();
+        let reloaded = Store::load(&dir, &roots).unwrap();
+        assert!(reloaded.file("desktop", "client.bin").is_none());
+        assert_eq!(reloaded.state.read().unwrap().floor["desktop"], 7);
+    }
+
+    #[test]
+    fn load_only_indexes_and_raises_the_floor_for_the_signed_slug_sidecar() {
+        use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("updates");
+        std::fs::create_dir(&dir).unwrap();
+        let roots = parent.path().join("roots.json");
+        let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+        let document = serde_json::json!({"schema_version":1,"purpose":"offline-update","keys":[{
+            "id":"client","algorithm":"ed25519","public_key":STANDARD_NO_PAD.encode(pair.public_key())
+        }]});
+        std::fs::write(&roots, document.to_string()).unwrap();
+        let payload = dir.join("desktop.arm_client.bin");
+        std::fs::write(&payload, b"data").unwrap();
+        let mut target = Target {
+            schema_version: 1,
+            metadata_version: 7,
+            expires_at: "2100-01-01T00:00:00Z".into(),
+            slug: "desktop.arm".into(),
+            version: "1.0".into(),
+            platform: "desktop".into(),
+            filename: "client.bin".into(),
+            size_bytes: 4,
+            sha256: format!("{:x}", Sha256::digest(b"data")),
+            key_id: "client".into(),
+            ..Target::default()
+        };
+        target.signature = STANDARD_NO_PAD.encode(pair.sign(&target.canonical().unwrap()).as_ref());
+        let bundle = Bundle {
+            target_metadata: serde_json::to_string(&target).unwrap(),
+            slug: target.slug,
+            version: target.version,
+            platform: target.platform,
+            filename: target.filename,
+            size_bytes: target.size_bytes,
+            sha256: target.sha256,
+            metadata_version: target.metadata_version,
+            expires_at: target.expires_at,
+            key_id: target.key_id,
+            ..Bundle::default()
+        };
+        let misplaced = dir.join("other_payload.json");
+        std::fs::write(&misplaced, Store::encode_bundle(&bundle)).unwrap();
+        let store = Store::load(&dir, &roots).unwrap();
+        assert_eq!(store.appcast(), "{\"updates\":[]}\n");
+        assert!(store.file(&bundle.slug, &bundle.filename).is_none());
+        assert!(store.state.read().unwrap().floor.is_empty());
+
+        std::fs::rename(misplaced, dir.join("desktop.arm.json")).unwrap();
+        let store = Store::load(&dir, &roots).unwrap();
+        assert_eq!(store.file(&bundle.slug, &bundle.filename), Some(payload));
+        assert_eq!(store.state.read().unwrap().floor[&bundle.slug], 7);
+    }
+
+    #[test]
+    fn bundle_paths_cannot_alias_another_payload_or_sidecar() {
+        let bundle = |slug: &str, filename: &str| Bundle {
+            slug: slug.into(),
+            filename: filename.into(),
+            ..Bundle::default()
+        };
+        let mut state = State::default();
+        let current = bundle("desktop_arm", "client.json");
+        state.bundles.insert(
+            current.slug.clone(),
+            Admitted {
+                bundle: current.clone(),
+                expiry: Timestamp::MAX,
+            },
+        );
+        assert!(state.distinct_paths(None));
+        assert!(state.distinct_paths(Some(&current)));
+        assert!(state.distinct_paths(Some(&bundle("desktop_arm", "next.bin"))));
+        assert!(state.distinct_paths(Some(&bundle("desktop", "client.json"))));
+        assert!(!state.distinct_paths(Some(&bundle("desktop", "arm.json"))));
+        assert!(!state.distinct_paths(Some(&bundle("desktop_arm_client", "other.bin"))));
+
+        let alias = bundle("desktop", "arm_client.json");
+        assert!(!state.distinct_paths(Some(&alias)));
+        state.bundles.insert(
+            alias.slug.clone(),
+            Admitted {
+                bundle: alias,
+                expiry: Timestamp::MAX,
+            },
+        );
+        assert!(!state.distinct_paths(None));
+    }
+
+    #[test]
+    fn rollback_floor_survives_store_path_variants() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("updates");
+        std::fs::create_dir(&dir).unwrap();
+        let saved = BTreeMap::from([("desktop".to_owned(), 7), ("mobile".to_owned(), 4)]);
+        write_floor(&dir.join(""), &saved).unwrap();
+        assert!(parent.path().join("updates.floor").is_file());
+        assert_eq!(read_floor(&dir).unwrap(), saved);
+        std::fs::write(dir.join(".floor"), br#"{"desktop":5,"mobile":9}"#).unwrap();
+        assert_eq!(read_floor(&dir.join(".")).unwrap()["desktop"], 7);
+        std::fs::write(dir.join("..floor"), br#"{"desktop":8}"#).unwrap();
+        let merged = read_floor(&dir.join(".")).unwrap();
+        assert_eq!(merged["desktop"], 8);
+        assert_eq!(merged["mobile"], 9);
+        std::fs::write(dir.join(".floor"), b"{").unwrap();
+        assert!(read_floor(&dir).is_err());
+    }
+
     #[test]
     fn valid_part_rejects_backslashes_and_traversal() {
         assert!(valid_part("desktop-2.5.0.tar.gz"));
         assert!(!valid_part(r"foo\bar.tar.gz"));
         assert!(!valid_part("../evil.tar.gz"));
         assert!(!valid_part("a/b.tar.gz"));
+        assert!(!valid_part("client\0.bin"));
         assert!(!valid_part(""));
     }
 

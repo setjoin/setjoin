@@ -21,6 +21,20 @@ describe('parseChatDeepLink', () => {
 	it('returns null when neither param is present', () => {
 		expect(parseChatDeepLink(new URL('https://app/chat'))).toBeNull();
 	});
+
+	it('reserves the optimistic sequence without excluding the last server sequence', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		expect(parseChatDeepLink(new URL(`https://app/chat?channel=7&seq=${max}`))).toBeNull();
+		expect(parseChatDeepLink(new URL(`https://app/chat?channel=7&seq=${max - 1}`))).toEqual({ channelId: 7, seq: max - 1 });
+	});
+
+	it.each(['0', '-1', '1.5', '1e3', '0x10', '%20', '9007199254740993'])(
+		'rejects invalid or imprecise channel and sequence values (%s)',
+		(value) => {
+			expect(parseChatDeepLink(new URL(`https://app/chat?channel=${value}&seq=1`))).toBeNull();
+			expect(parseChatDeepLink(new URL(`https://app/chat?channel=1&seq=${value}`))).toBeNull();
+		},
+	);
 });
 
 describe('stripChatDeepLinkParams', () => {

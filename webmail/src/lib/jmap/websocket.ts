@@ -103,6 +103,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 		if (connected === next) return;
 		connected = next;
 		for (const handler of [...connectionStateListeners]) {
+			if (connected !== next) break;
 			try {
 				handler(next);
 			} catch (e) {
@@ -197,7 +198,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 	function subscribeEvent<T extends object>(atType: string, handler: (event: T) => void): () => void {
 		return subscribeType(atType, (payload) => {
 			const event = payload.event;
-			if (!event || typeof event !== 'object') return;
+			if (!event || typeof event !== 'object' || Array.isArray(event)) return;
 			handler(event as T);
 		});
 	}
@@ -209,7 +210,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 	// from the same registry).
 	function dispatch(changes: Record<string, string>): void {
 		for (const l of listeners) {
-			if (!l.types.some((t) => t in changes)) continue;
+			if (!l.types.some((t) => Object.hasOwn(changes, t))) continue;
 			try {
 				l.handler(changes);
 			} catch (e) {
@@ -250,6 +251,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			console.error('WebSocket parse error', e);
 			return;
 		}
+		if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
 		if (typeof msg.type === 'string' && controlHandlers.has(msg.type)) {
 			const payload = msg as unknown as Record<string, unknown>;
 			for (const h of controlHandlers.get(msg.type)!) {
@@ -315,6 +317,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			// disconnect solely if the socket stayed up past the stability threshold.
 			backoff.markConnected();
 			notifyConnectionState(true);
+			if (ws !== socket) return;
 			// Advertise the union of every registered listener's types (re-advertised
 			// here on every (re)connect from the live registry).
 			sendPushEnable();
@@ -325,6 +328,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			// #222: pushes sent while the socket was down are gone — tell every
 			// listener that opted in so it can resync from its last known state.
 			if (everOpened) notifyReconnect();
+			if (ws !== socket) return;
 			everOpened = true;
 			// A8: a (re)connect transition is a drain trigger for the offline
 			// action-queue (bootstrap + reconnect replay shape) — the JMAP session is
@@ -333,7 +337,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			// channel never depends on the drain (overlapping triggers collapse on
 			// the drain's in-flight guard).
 			import('$lib/jmap/offline-client')
-				.then((m) => m.drainPendingActions())
+				.then((m) => { if (ws === socket) m.drainPendingActions(); })
 				.catch(() => {});
 		};
 
@@ -345,12 +349,13 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 		socket.onclose = () => {
 			if (ws !== socket) return;
 			ws = null;
-			notifyConnectionState(false);
 			const delayMs = backoff.markDisconnected();
 			reconnectTimer = setTimeout(() => {
 				reconnectTimer = null;
 				open();
 			}, delayMs);
+			// A listener can synchronously log out and must be able to cancel this retry.
+			notifyConnectionState(false);
 		};
 
 		socket.onerror = () => {
@@ -494,20 +499,22 @@ export function subscribe(
 
 // unwrapTypeMap resolves the per-account TYPE map from a RFC 8887 StateChange
 // `changed` object (`{ <accountId>: { Email, Mailbox, Thread, Calendar, … } }`).
-// A WS connection is scoped to a single account, so any account entry is the one
-// we want; we return the first. Exported for unit testing.
+// A WS connection is scoped to a single account. Exported for unit testing.
 export function unwrapTypeMap(
 	changed: Record<string, Record<string, string>> | null | undefined
 ): Record<string, string> {
-	if (!changed) return {};
+	if (!changed || typeof changed !== 'object' || Array.isArray(changed)) return {};
 	// Account attribution: the socket is server-scoped to ONE authenticated
 	// account, so a well-formed frame carries exactly one accountId key. A
 	// multi-key map is not attributable on this connection — drop it (empty
 	// map dispatches to nothing) instead of blindly applying an arbitrary
 	// entry's state for an account this connection may not represent.
 	const ids = Object.keys(changed);
-	if (ids.length !== 1) return {};
-	return changed[ids[0]] ?? {};
+	if (ids.length !== 1 || !ids[0].trim()) return {};
+	const changes = changed[ids[0]];
+	if (!changes || typeof changes !== 'object' || Array.isArray(changes) ||
+		Object.values(changes).some(state => typeof state !== 'string')) return {};
+	return changes;
 }
 
 export function disconnect(): void {

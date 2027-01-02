@@ -93,6 +93,16 @@ fn scope_is_redacted_and_every_identifier_must_be_positive() {
             ));
             assert_denied(&mut session, scope);
             assert!(session.guard.is_none() && session.offline.is_none());
+            if scope.generation > 0 {
+                assert!(matches!(
+                    session.open_keystore(":memory:".into(), &FakeSecureStore::new(), "open"),
+                    Err(SessionError::Locked)
+                ));
+                assert!(matches!(
+                    open(&mut session, FIRST),
+                    Err(SessionError::Locked)
+                ));
+            }
         }
     }
 }
@@ -154,6 +164,27 @@ fn first_scoped_open_retires_legacy_cores_even_on_invalid_input() {
 }
 
 #[test]
+fn invalid_first_generation_blocks_legacy_unlock_without_consuming_generation_one() {
+    for generation in [i64::MIN, -1, 0] {
+        let mut session = CapabilitySession::default();
+        let invalid = SessionScope {
+            generation,
+            ..FIRST
+        };
+        assert!(matches!(
+            open(&mut session, invalid),
+            Err(SessionError::Locked)
+        ));
+        assert!(matches!(
+            session.open_keystore(":memory:".into(), &FakeSecureStore::new(), "open"),
+            Err(SessionError::Locked)
+        ));
+        open(&mut session, FIRST).unwrap();
+        assert!(session.scoped_guard(FIRST).is_ok());
+    }
+}
+
+#[test]
 fn scoped_mode_blocks_unscoped_handles_and_cannot_be_downgraded() {
     let mut session = CapabilitySession::default();
     let old = cached(&mut session);
@@ -193,6 +224,7 @@ fn wiped_guard_cannot_keep_an_offline_capability_alive() {
     let mut session = CapabilitySession::default();
     let old = cached(&mut session);
     session.scoped_guard(FIRST).unwrap().mark_wiped().unwrap();
+    assert!(!session.unscoped_vault_is_wiped());
     assert_denied(&mut session, FIRST);
     assert_retired(old);
 }
@@ -229,6 +261,30 @@ fn switching_then_returning_does_not_resurrect_old_work() {
 }
 
 #[test]
+fn malformed_switch_retires_cached_cores_and_consumes_the_generation() {
+    let mut session = CapabilitySession::default();
+    let old = cached(&mut session);
+    let malformed = SessionScope {
+        owner_id: 0,
+        ..NEXT
+    };
+    let result = session.install(malformed, i64::MAX, now_ms, || unreachable!());
+    assert!(matches!(result, Err(SessionError::Locked)));
+    assert_retired(old);
+    assert_denied(&mut session, FIRST);
+    assert!(matches!(
+        open(&mut session, NEXT),
+        Err(SessionError::Locked)
+    ));
+    let fresh = SessionScope {
+        generation: 3,
+        ..NEXT
+    };
+    open(&mut session, fresh).unwrap();
+    assert!(session.scoped_guard(fresh).is_ok());
+}
+
+#[test]
 fn failed_switch_retires_before_unlock_and_consumes_the_attempted_generation() {
     let mut session = CapabilitySession::default();
     let old = cached(&mut session);
@@ -240,6 +296,23 @@ fn failed_switch_retires_before_unlock_and_consumes_the_attempted_generation() {
     assert_denied(&mut session, FIRST);
     assert_denied(&mut session, NEXT);
     assert!(open(&mut session, NEXT).is_err());
+}
+
+#[test]
+fn failed_unlock_at_expiry_prevents_reopening_after_clock_rollback() {
+    let mut session = CapabilitySession::default();
+    let mut clock = [Some(90), Some(100)].into_iter();
+    let result = session.install(
+        FIRST,
+        100,
+        || clock.next().unwrap(),
+        || Err(guard_core::GuardError::Database("open failed".into()).into()),
+    );
+    assert!(matches!(result, Err(SessionError::Guard(_))));
+
+    let retry = session.install(NEXT, 100, || Some(99), unlock);
+    assert!(matches!(retry, Err(SessionError::Locked)));
+    assert!(session.guard.is_none() && session.fence.active.is_none());
 }
 
 #[test]

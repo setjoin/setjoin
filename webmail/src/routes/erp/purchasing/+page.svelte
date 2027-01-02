@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import type { ComponentProps } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import {
 		TradeError, type createV032TradeClient, type PurchaseOrderApproveRequest, type TradeOptions
 	} from '$lib/api/erp/v032Trade';
@@ -15,6 +16,8 @@
 	import VendorRfq from '$lib/components/erp/vendor-rfq/VendorRfq.svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
+	import { documentIdentity, isPlainData } from '../documentIdentity.svelte';
+	import { isAccessDenied, routeEnabled, validLiveScope } from '../ownData';
 
 	interface PurchasingSnapshot {
 		rfq?: Omit<ComponentProps<typeof VendorRfq>, 'enabled'>;
@@ -55,16 +58,23 @@
 	let { data = { enabled: false } }: { data?: PurchasingData } = $props();
 	const orderDescription = $props.id();
 	const title = $derived(copy[$locale].modules.purchasing[0]);
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? own(data, 'liveClient') : undefined);
 	const approval = $derived(client ? own(data, 'approval') : undefined);
-	const revoked = $derived(enabled ? own(data, 'revoked') : undefined);
+	const revoked = $derived(enabled && hasOwn(data, 'revoked') ? own(data, 'revoked') !== false : undefined);
 	const tenantId = $derived(enabled ? own(data, 'tenantId') : undefined);
 	const activeCompanyId = $derived(enabled ? own(data, 'activeCompanyId') : undefined);
 
-	// Keep a distinct lifetime even if the user switches back to the same order.
-	const live = $derived.by(() => {
-		if (!client || revoked !== false || !tenantId || !activeCompanyId) return null;
+	function currentGrant(check: () => boolean) {
+		try {
+			return check() === true;
+		} catch {
+			return false;
+		}
+	}
+
+	const candidate = $derived.by(() => {
+		if (!client || revoked !== false || !validLiveScope(tenantId, activeCompanyId)) return null;
 		const send = own(client, 'purchaseOrderApprove');
 		const grant = own(approval, 'signal');
 		const stillCurrent = own(approval, 'stillCurrent');
@@ -72,18 +82,36 @@
 		const request = own(approval, 'request');
 		const poId = own(request, 'poId');
 		if (!(grant instanceof AbortSignal) || grant.aborted || typeof send !== 'function'
-			|| !idempotencyKey || !poId || tenantId !== own(request, 'tenantId')
+			|| typeof idempotencyKey !== 'string' || !idempotencyKey.trim()
+			|| typeof poId !== 'string' || !poId.trim() || tenantId !== own(request, 'tenantId')
 			|| activeCompanyId !== own(request, 'companyId')
-			|| typeof stillCurrent !== 'function' || stillCurrent() !== true) return null;
+			|| typeof stillCurrent !== 'function' || !currentGrant(stillCurrent)) return null;
+		return { send, grant, stillCurrent, idempotencyKey, poId };
+	});
+
+	// Keep a distinct lifetime even if the user switches back to the same order.
+	const send = $derived(candidate?.send);
+	const grant = $derived(candidate?.grant);
+	const check = $derived(candidate?.stillCurrent);
+	const idempotencyKey = $derived(candidate?.idempotencyKey);
+	const poId = $derived(candidate?.poId);
+	const denied = new SvelteMap<AbortSignal, readonly string[]>();
+	const live = $derived.by(() => {
+		if (!tenantId || !activeCompanyId || !send || !grant || !idempotencyKey || !poId) return null;
+		const orderKey = JSON.stringify([tenantId, activeCompanyId, poId]);
+		if (denied.get(grant)?.includes(orderKey)) return null;
 		return {
 			send, request: { tenantId, companyId: activeCompanyId, poId }, idempotencyKey,
-			stillCurrent, grant, controller: new AbortController()
+			grant, orderKey, controller: new AbortController()
 		};
 	});
 	let status = $state<'idle' | 'pending' | 'approved' | 'error' | 'stale'>('idle');
+	let prevKey: typeof live | undefined;
 
 	$effect.pre(() => {
 		const scope = live;
+		if (prevKey === scope) return;
+		prevKey = scope;
 		status = 'idle';
 		if (!scope) return;
 		const revoke = () => {
@@ -100,10 +128,12 @@
 
 	async function approve() {
 		const scope = live;
-		if (!scope || status !== 'idle') return;
+		const originalCheck = check;
+		if (!scope || !originalCheck || status !== 'idle') return;
 		const { signal } = scope.controller;
 		const stillCurrent = () => !signal.aborted && scope === live && status !== 'stale'
-			&& !scope.grant.aborted && scope.stillCurrent() === true;
+			&& !scope.grant.aborted && currentGrant(originalCheck)
+			&& (check === originalCheck || (!!check && currentGrant(check)));
 		if (!stillCurrent()) {
 			status = 'stale';
 			return;
@@ -116,28 +146,16 @@
 			});
 			result = 'approved';
 		} catch (error) {
-			const denied = error instanceof TradeError && [401, 403].includes(error.problem.status);
-			result = denied || (error instanceof DOMException && error.name === 'AbortError') ? 'stale' : 'error';
+			if (isAccessDenied(error instanceof TradeError ? error.problem : error)) {
+				if (stillCurrent()) denied.set(scope.grant, [...(denied.get(scope.grant) ?? []), scope.orderKey]);
+				result = 'stale';
+			} else result = error instanceof DOMException && error.name === 'AbortError' ? 'stale' : 'error';
 		}
 		if (signal.aborted || scope !== live) return;
 		status = stillCurrent() ? result : 'stale';
 	}
 
-	// Children read and spread these records directly. Reject accessors and custom
-	// prototypes throughout a panel, including its nested scope and documents.
-	function plainData(value: unknown, seen = new WeakSet<object>()): boolean {
-		if (value === null || typeof value !== 'object') return typeof value !== 'function';
-		if (seen.has(value)) return true;
-		seen.add(value);
-		const proto = Object.getPrototypeOf(value);
-		if (proto !== null && proto !== (Array.isArray(value) ? Array.prototype : Object.prototype)) return false;
-		return Object.getOwnPropertyNames(value).every(key => {
-			const desc = Object.getOwnPropertyDescriptor(value, key);
-			return desc && 'value' in desc && plainData(Reflect.get(value, key), seen);
-		});
-	}
-
-	const panels = $derived(enabled ? own(data, 'snapshot') ?? data : undefined);
+	const panels = $derived(enabled ? (hasOwn(data, 'snapshot') ? own(data, 'snapshot') : data) : undefined);
 	const rfq = $derived(own(panels, 'rfq'));
 	const purchaseOrder = $derived(own(panels, 'purchaseOrder'));
 	const threeWayMatch = $derived(own(panels, 'threeWayMatch'));
@@ -149,32 +167,6 @@
 	const vendorBills = $derived(own(panels, 'vendorBills'));
 	const vendorPayments = $derived(own(panels, 'vendorPayments'));
 
-	// Svelte 5.56 can wrap one document in several proxies. It checks for its
-	// private target symbol before wrapping. Verify that round trip on a local
-	// object, and use the target only for identity, never for reading panel data.
-	function stateTargetKey() {
-		let key: symbol | undefined;
-		const target = new Proxy({}, {
-			has(_, prop) {
-				if (typeof prop === 'symbol') key = prop;
-				return false;
-			}
-		});
-		const wrapped = $state(target);
-		return key && Object.is(Reflect.get(wrapped, key), target) ? key : undefined;
-	}
-
-	const targetKey = stateTargetKey();
-	function documentIdentity(record: object): object | undefined {
-		if (!targetKey || typeof record !== 'object') return;
-		if (!(targetKey in record)) return record;
-		// A Svelte proxy exposes the target virtually, never as an own or inherited property.
-		if (Object.hasOwn(record, targetKey) || Object.getPrototypeOf(record) !== Object.prototype
-			|| targetKey in Object.prototype) return;
-		const target: unknown = Reflect.get(record, targetKey);
-		if (target && typeof target === 'object') return target;
-	}
-
 	// Only legacy hosts that never supplied route scope can omit it.
 	let companyRequired = $state(false);
 	let tenantRequired = $state(false);
@@ -184,9 +176,15 @@
 		if (hasOwn(data, 'activeCompanyId')) companyRequired = true;
 		if (hasOwn(data, 'tenantId')) tenantRequired = true;
 		if (!tenantId) return;
+		const matchKeys = matchRecords.map(record => record ? documentIdentity(record) : undefined);
+		if (matchKeys.every((key): key is object => !!key &&
+			(!documentTenants.has(key) || documentTenants.get(key) === tenantId))) {
+			for (const key of matchKeys) {
+				if (!documentTenants.has(key)) documentTenants.set(key, tenantId);
+			}
+		}
 		for (const record of [
-			own(purchaseOrder, 'policy'), ...matchRecords,
-			own(vendorBills, 'context'), own(vendorPayments, 'run')
+			own(purchaseOrder, 'policy'), own(vendorBills, 'context'), own(vendorPayments, 'run')
 		]) {
 			const identity = record && documentIdentity(record);
 			if (identity && !documentTenants.has(identity)) documentTenants.set(identity, tenantId);
@@ -204,7 +202,7 @@
 				const owner = documentTenants.get(identity);
 				if (owner && owner !== tenantId) return;
 			}
-			return plainData(panel) ? panel : undefined;
+			return isPlainData(panel) ? panel : undefined;
 		}
 		const scope = own(rfq, 'scope');
 		return {

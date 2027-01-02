@@ -21,6 +21,15 @@ separate [B15 inventory and editor](#b15-complex-objects-1132).
 
 ## Contract
 
+**Package bindings.** Require one internal `officeDocument` relationship
+in `_rels/.rels` resolving to `word/document.xml`. Package relationship IDs
+are unique, nonempty and whitespace-free. Missing `_rels/.rels` returns
+`MissingPart`. Invalid package relationship bindings make the package
+read-only. OPC elements may use prefixes, but their binding attributes
+must be unqualified on the declaring element. A malformed content-type
+override or duplicate absolute part name (ASCII case-insensitive) causes
+an XML error on open.
+
 **Editable subset.** `Document::open` accepts only a `word/document.xml` whose
 root is `w:document` with one `w:body`; body children are `w:p` paragraphs plus
 an optional final `w:sectPr`. Paragraph children are an optional leading
@@ -50,14 +59,27 @@ the value would be ambiguous. Literal tabs/newlines inside `w:t`, `w:tab`/`w:br`
 attributes, and non-whitespace text where the schema does not allow it are also
 read-only. Text replacement maps `\t` to `w:tab`, `\n` to `w:br`, normalizes
 `\r\n`/`\r` to a break, escapes XML text, and rejects characters invalid in
-XML 1.0. Text is read as the concatenation of runs; tabs and plain line breaks
-are exposed as `\t` and `\n`.
+XML 1.0. Text concatenates visible runs, with `\t` for tabs and `\n` for
+plain line breaks. Even in hidden runs, whitespace elements must be empty.
+
+**Run visibility.** [Visibility](src/style_cascade.rs) starts with the
+document default. Each enabled `w:vanish` in the applicable table (Flow),
+paragraph and character style chains toggles visibility. A missing base
+ends that chain. Direct run formatting overrides the result, including
+explicit off. Paragraph marks and historical formatting do not contribute.
+Invalid visibility or ambiguous inheritance blocks projection or editing.
+
+Hidden text remains in the package and counts against input limits.
+Run and paragraph text, B02 layout and clean PDF output omit it. Run indices
+still include hidden runs. Editing a hidden run or reusing its formatting
+with `Keep` preserves visibility across save and reopen. See
+[visibility tests](tests/visibility.rs).
 
 **Text edits.** `set_run_text` changes one run and keeps its raw `w:rPr` and raw
 run/paragraph start tags. `set_paragraph_text` updates an empty or one-run
-paragraph, or collapses runs whose raw `w:rPr` is byte-identical; it returns
-`EditError::MixedRunStyles` without mutating anything when styles differ, so
-callers edit those runs individually or rewrite the paragraph explicitly with
+paragraph, or collapses runs with byte-identical raw `w:rPr` and matching
+visibility. A mismatch returns `EditError::MixedRunStyles` without mutation.
+Edit those runs individually or rewrite the paragraph explicitly with
 `set_paragraph_runs`. Out-of-range and invalid-character edits are atomic
 errors.
 
@@ -103,8 +125,8 @@ rejected) or six hex digits; size is `1..=1638` half-points. A new
 `w:rPr` is written in schema order `rStyle`, `rFonts`, `b`, `i`, `strike`,
 `color`, `sz`, `u`; `w:u` is `single` and `w:szCs`/`w:lang`/other unexposed
 properties are not synthesized (`Keep` is the lossless choice for existing raw
-formatting). Style ids are written XML-escaped and are not resolved against
-`word/styles.xml`; the engine does not validate that a referenced style exists.
+formatting). The editor XML-escapes style IDs and consults `word/styles.xml`
+for visibility. It does not require every referenced style to exist.
 
 Insertion and deletion range errors, `Keep` out-of-range references, invalid
 style fields, invalid XML characters and read-only documents are atomic errors:
@@ -132,15 +154,19 @@ until edited. It then rebuilds only `word/document.xml`, preserving untouched
 paragraphs, separators, `w:sectPr`, head and tail verbatim. Other entries retain
 compressed bytes, CRC, timestamps and extra fields. The rebuilt part retains
 compression, time and permissions but loses entry comments and extra fields.
-Save checks rendered XML, total uncompressed size (replacement plus unchanged
-entries) and final ZIP size before returning bytes. `Document::save_as_new_file`
+Save reparses rendered XML under the 1,000,000-node limit and checks
+total uncompressed size (replacement plus unchanged entries) and final
+ZIP size before returning bytes. `Document::save_as_new_file`
 uses `create_new` after these checks and removes partial writes on failure.
 Rejected edits and saves preserve the input and all existing files.
 
 **Resource bounds.** Default `Limits` cap the compressed package (32 MiB),
 entry count (512), summed declared uncompressed size (64 MiB) and
-`word/document.xml` (8 MiB, also applied to rendered XML). DTDs are rejected by
-the XML parser; duplicate, unsafe (`..`, absolute, backslash) and encrypted
+each of `word/document.xml` and optional `word/styles.xml` (8 MiB per part,
+also applied to rendered document XML). Both share the decompression budget.
+The visibility parser limits style sheets to 262,144 nodes, 4,096 styles and
+32 levels of inheritance. The XML parser rejects DTDs.
+Duplicate, unsafe (`..`, absolute, backslash) and encrypted
 entries fail closed. Every part read during inspection draws from one shared
 actual-decompressed-bytes budget bounded by the summed-uncompressed limit, so a
 forged declared size cannot expand past the budget; metadata buffers are
@@ -189,8 +215,11 @@ immediately after a space so a break at a space never starts the next line with
 forbidden punctuation or strands opening punctuation at the line end. Trailing
 spaces hang outside measured line width; leading spaces count once content
 follows. `\n` forces a
-soft line break, `\t` advances by `LayoutConfig::default_tab_stop_twips`, and
-`\r` is ordinary text unless normalized by the caller. Alignment shifts line
+soft line break. A tab advances to the next stop in integer twips, even
+when already on a stop. Combining kana marks U+3099 and U+309A share the
+base cell across runs and retain their own vertical metrics. PDF text and
+link positions use the same advances. `\r` is ordinary text unless
+normalized by the caller. Alignment shifts line
 `x` (center/right) without expanding justified spaces.
 
 **Paragraph layout.** `LayoutParagraph` carries runs (`LayoutRun`), spacing
@@ -230,7 +259,8 @@ and `page_count`/`paragraph_first_page`/`paragraph_page_range`/
 short x long twips, `Landscape` long x short), `Margins`, header/footer
 distances and reserved heights, `different_first_page`, `different_odd_even`,
 `HeaderFooterBinding { odd, even, first }`, and `PageNumbering`
-(`PageNumberStart::Continue` or `StartAt(n)` with zero rejected). Reserved
+(`PageNumberStart::Continue` or `StartAt(n)`). A displayed restart at zero
+uses even parity unless the distinct first page takes precedence. Reserved
 header/footer heights shrink the body rectangle:
 `body_top = max(top_margin, header_distance + header_height)` and
 `body_bottom = min(page_height - bottom_margin, page_height - footer_distance -
@@ -244,10 +274,10 @@ first/even page intentionally renders blank (`None`) rather than falling back
 to `Odd`; the odd binding is the fallback only when the corresponding distinct
 flag is off. `HeaderFooterLayout` records the selected variant, rendered text and
 box `Rect`; `PageLayout` records physical dimensions, orientation, margins,
-body rect and header/footer boxes. Continuous numbering starts at the previous
-section's last displayed number plus one; restarted numbering starts at the
-configured value; section-relative page numbers are always one-based within
-the section.
+body rect and header/footer boxes. Only `Continue` requires a successor to
+the previous section's last displayed number. After `u32::MAX`, continuing
+fails with `LayoutError::InvalidSection` and an explicit restart remains
+valid. Section-relative page numbers always start at one.
 
 **Missing fonts and no manual page breaks.** Font selection uses the
 `eastAsia` slot (or `default_east_asian_font`) for wide CJK characters and
@@ -289,7 +319,9 @@ an error before editing. For standalone parts, `from_xml` and `xml` leave
 relationship resolution and packaging to the caller.
 
 Block indices count body paragraphs and tables together. Re-read `blocks()`
-after each structural edit. `set_text` addresses individual text nodes,
+after each structural edit. `set_text` uses source order including hidden
+text nodes. Picture offsets use visible content. Flow rejects hidden drawings
+and refuses row promotion that could rebind property prefixes.
 `set_cell_text` replaces the selected cell's paragraphs, and deleting an
 anchor paragraph requires moving its pictures first. Inserted rows supply
 one value per grid column with empty values inside existing vertical merges.
@@ -305,6 +337,9 @@ excludes margin, header and footer reservations. Table columns use cumulative
 grid proportions across that width. Each row breaks on whole line bands.
 Minimum height padding can split at any twip. A fitting `cantSplit` row
 moves intact and an oversized one uses the same bounded fragmentation.
+For a row starting a new page, omit each cell's leading gap when checking
+fit, including gaps carried by vertical merges. This applies below repeated
+headers. The original header group retains the gap before the first body row.
 Only a contiguous leading header group repeats, only on overflow and only
 when the copies leave room for the next line or kept row. Repeated rows
 and continuations reference source indices and never enter saved XML.
@@ -367,9 +402,9 @@ as ordinary runs. B01 and B03 retain their separate input rules.
   bookmark. `paginate` uses B03 with B02 metrics and section numbering,
   allowing up to eight layout passes for page field widths to stabilize.
   `resolve` reports `MissingLayout` until pagination and after edits.
-  Reopen retains numeric caches for copying only. Deleted targets render a
-  visible error and return `BrokenReference` for every kind. Their references
-  still reserve the IDs after reopen.
+  Reopen retains numeric caches, including zero, for copying only.
+  Deleted targets render a visible error and return `BrokenReference` for
+  every kind. Their references still reserve the IDs after reopen.
 - The writable field subset is the generated `w:fldSimple` and caption
   markup. Other fields, ambiguous pairs and bookmarks spanning blocks
   fail closed. Unrelated same-paragraph bookmarks survive edits. Limits
@@ -382,6 +417,16 @@ as ordinary runs. B01 and B03 retain their separate input rules.
 with identical captions, chapter numbering, field updates, broken targets,
 pagination, malformed input and resource limits. Native Microsoft Word
 LTSC 2024 comparison remains pending.
+
+## Notes and bibliography (B07 / #1071)
+
+[`ReferenceDocument`](src/references/mod.rs) can delete a paragraph inside
+a bookmark span or remove a complete pair. It rejects a section boundary,
+a partial pair or a reused bookmark ID, comparing decimal IDs across wrappers.
+Note replacement requires one direct paragraph containing all text and no
+table. It replaces all text slots together. Source and citation edits retain
+other contributor roles when reading personal or corporate authors.
+See [reference edit tests](tests/references_b07.rs).
 
 ## B15 complex objects (#1132)
 
@@ -468,7 +513,13 @@ or any runtime.
   thread anchor and resolved state), thread-wide resolve/reopen, and subtree
   deletion. Comment range markers survive accept/reject; sibling comments are
   never dropped, and a range whose text is removed collapses to an empty
-  anchor.
+  anchor. The comment guards allow only `w:ins` and `w:del` between a
+  paragraph and its range markers or reference runs. `w:delText` carries
+  deleted body text, including insertions nested in a deletion. Keep comment
+  bodies in `w:t` and preserve pending revisions when renumbering notes.
+- [`CommentThreads`](src/comment_threads.rs) binds a thread to the final
+  paragraph ID and reserves IDs from earlier comment paragraphs too.
+  A reply cannot reuse any of them.
 - Comment threading and resolved state use the standard MS-DOCX extension
   representation instead of auxiliary attributes on `w:comment`. Each
   `w:comment`'s final `<w:p>` carries `w14:paraId`
@@ -639,7 +690,8 @@ second rounding carries across midnight into the next day. Time-only and
 elapsed-duration cells preserve their serial and format as `HH:MM:SS` without
 fabricating calendar dates: time-only formats wrap modulo 86,400 seconds
 (`0.999999` -> `00:00:00`, `45458.5` -> `12:00:00`) while elapsed-duration
-formats stay unwrapped (`1.5` -> `36:00:00`). Formula
+formats stay unwrapped (`1.5` -> `36:00:00`). Built-in formats 32–35 and
+55–56 are clocks. Formats 31, 36, 54 and 57 remain calendar formats. Formula
 cells classify cached scalar values as `ConfirmedValue` only when fresh and
 non-error; missing/empty caches, `t="str"` cached strings and workbooks with
 `calcPr/@fullCalcOnLoad="1"` or `forceFullCalc="1"` are
@@ -655,7 +707,10 @@ Numeric formula caches (including cells formatted as Text) must still be valid
 finite numbers, and ISO date cells (`t="d"`, literal or cached formula result)
 must be valid ISO 8601 dates or datetimes (valid Gregorian calendar date,
 optional `T` time with bounds and optional `Z`/`±HH:MM` offset); malformed
-values fail closed with `InvalidXlsx`.
+values fail closed with `InvalidXlsx`. For zero-padded scientific notation,
+check the original digits of literals and numeric formula caches. Only exact
+integers of magnitude at most 2^53 receive padding. Preserve other lexemes
+without floating-point rounding or expanding the exponent.
 
 **Mapping and isolated preview.** One `MergeMapping` (template,
 `recipient_column`, `FieldMapping { placeholder, column, required }`) works
@@ -686,6 +741,15 @@ plus cloned text; diagnostics beyond the budget are omitted (their headers or
 formulas are never cloned) and folded into one `DiagnosticsTruncated`
 summary per affected row, which still blocks the row.
 
+[Field evaluation](src/mail_merge_eval.rs) follows accepted revisions.
+Deleted and moved-from fields consume no result slot and cannot advance
+the record. Discarded markers cannot separate or close a live field.
+For B10 [review templates](src/mail_merge/generate.rs), carry accepted
+page breaks before paragraphs, keep and widow controls, kinsoku, alignment,
+spacing and indents into the generated DOCX. Count the resulting XML against
+the byte limit and select PDF pages from that layout. See the
+[reopen and page selection tests](tests/docx_b10_mailmerge_pdf_e2e.rs).
+
 ## B05 heading navigation and TOCs (#1070)
 
 [`toc::Engine`](src/toc/mod.rs) operates on immutable DOCX bytes. Use
@@ -708,7 +772,19 @@ replaces only `word/document.xml`.
 - `Report::at(section, paragraph)` uses zero-based section and global XML
   paragraph indices, including TOC paragraphs. `by_bookmark` resolves
   paired, unambiguous `_Toc` bookmarks. Refresh installs missing targets
-  in document order, reserving names still referenced by old entries.
+  in document order outside inherited content locks. Refresh of an editable
+  field fails when a locked heading needs a new bookmark. Reserve names
+  across bookmarks, hyperlink anchors and field references, including
+  split instructions and uncached targets. Reservations and duplicate checks
+  trim names and fold ASCII case. Bookmark lookup still uses exact names.
+  The page number follows the first visible title text. Reuse a `_Toc`
+  start only in that segment, bounded by page or column breaks. Place new
+  targets outside hyperlinks and preserved fields in the same segment.
+  Fail refresh if no such position exists. Splitting a run there keeps its formatting.
+  Generated XML reuses in-scope WordprocessingML bindings. Each pass counts
+  preserved bytes, bookmarks and generated fields together against 8 MiB.
+  Hidden runs consume the source text budget but contribute no headings,
+  breaks, link labels or cached text. Field markers still count.
   Each heading carries a physical page index and a displayed page number.
   Missing, broken, conflicting or stale results identify the field,
   paragraph and XML byte offset. `input_diagnostics` preserves original
@@ -724,9 +800,10 @@ replaces only `word/document.xml`.
   32 TOCs, 20,000 total entries, levels 1 through 9, 4,096 instruction
   bytes per field, 256 caller mappings and eight pagination passes.
   Complex TOCs must occupy dedicated consecutive paragraphs, optionally
-  inside a block content control. Unsupported switches, unrelated complex
-  fields, tables and unsupported section breaks fail closed. Style
-  inheritance, theme formatting and native Word layout remain unverified.
+  inside a block content control. Preserve supported outer DATE, REF and SEQ
+  fields. Unsupported switches or fields, tables and unsupported section
+  breaks fail closed. General style inheritance beyond visibility, theme
+  formatting and native Word layout remain unverified.
 
 `tests/toc_b05.rs` exercises synthetic DOCX edits, reflow of a multi-page
 TOC, locked and deleted results, section restarts, custom styles, bounded
@@ -940,16 +1017,22 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   snapshot before layout/PDF emission, emits zero `/Subtype /Text` annotations,
   zero XMP metadata, a minimal `/Info` dictionary (`Producer` plus optional
   caller-provided `Title` only), and a `/ToUnicode` CMap containing only glyphs
-  actually drawn on the exported pages. `PdfMarkupMode::WithMarkup(MarkupOptions)`
-  lays out the exact same accepted body text (preserving page count, line wraps,
-  headers/footers and page numbers) and renders filtered revisions
+  actually drawn on the exported pages. Both modes paginate accepted text
+  with supported direct paragraph properties. `PdfMarkupMode::WithMarkup(MarkupOptions)`
+  preserves the same body pages, line wraps, headers, footers and page numbers.
+  It renders filtered revisions
   (`revision_ids`) and comments (`CommentFilter::{All, UnresolvedOnly,
   Selected, None}`) anchored to their exact accepted character offset's
   `PlacedLine` across multi-page paragraphs, as margin change bars, compact
-  callouts and printable `/Subtype /Text` annotations (`/F 4`). When callout
-  lines exceed the originating page's margin/strip space, printable continuation
+  callouts and printable `/Subtype /Text` annotations (`/F 4`). On reopen,
+  check the note author and multiline `/Contents` separately from `/Info`
+  title metadata, including supplementary Unicode characters. Collapsed
+  anchors distinguish empty lines after hard breaks, even when earlier
+  multibyte text wrapped. When callout lines exceed the originating page's
+  margin or strip space, printable continuation
   markup page(s) are emitted so no selected revision or comment is dropped from
-  print output. Excluded revisions (including nested `Insert`/`Delete` inside
+  print output. Wrap callouts to each print region and fail export if
+  a continuation cannot fit the text. Excluded revisions (including nested `Insert`/`Delete` inside
   a visible parent revision) and unselected comments are stripped completely.
 - **Page selection:** `PdfPageSelection::All` or `Ranges(Vec<PageRange>)` /
   `PdfPageSelection::parse("1-3,5")` with strict 1-based validation (empty,
@@ -967,8 +1050,10 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   restricted to emitted glyphs so text stays selectable and extractable without
   adding font crates or bundled font binaries. Body lines honor resolved
   paragraph run font sizes and `LayoutConfig::default_tab_stop_twips` tab
-  stops; per-run bold/italic/color/family metadata is not yet carried on B02
-  `PlacedLine`, so body rendering uses Helvetica/Type0 fallback. No
+  stops. Split text spans when the resolved font metrics change, even
+  within one PDF face, so each span retains its measured advance.
+  The writer reads bold and italic from the layout runs for each
+  line, using Helvetica faces for WinAnsi and simulated styles for Type0. No
   TrueType/OpenType outline embedding or font subsetting is performed; visual
   glyph substitution relies on host PDF viewer CJK fonts.
 - **Safe hyperlinks:** Clickable `/Subtype /Link` `/URI` annotations are
@@ -978,6 +1063,10 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   punctuation). Unsafe schemes (`javascript:`, `data:`, `file:`, `vbscript:`,
   `ftp:`), spaces and control bytes are rejected/ignored; PDF literal delimiters
   (`\`, `(`, `)`) are escaped to prevent PDF injection.
+  Detect links across runs and soft wraps up to a hard break. Each visible line fragment on a selected
+  page links to the full target. Explicit labels suppress overlapping
+  automatic links. Bound rectangles to the measured label without minimum
+  width padding. Omit fragments with no horizontal extent after clipping.
 
 `src/export_pdf.rs` unit tests and `tests/export_pdf_b08.rs` cover `CleanCopy`
 zero-byte leakage (including after FlateDecode decompression if present) across
@@ -992,6 +1081,13 @@ objects, selectable ASCII + CJK + supplementary-plane `/ToUnicode`, multi-sectio
 B02 headers/footers/page numbers, `O(N)` URL scanning on large whitespace,
 non-ASCII auto-detected URLs, and hyperlink escaping plus unsafe-scheme
 refusal.
+
+The [B13 offline relay proof](src/ltsc_2024_roundtrip.rs) checks a fixed
+review package and exports two clean pages. Only the `Handoff` heading
+uses bold. The [relay tests](tests/ext_b13_word_relay_print_e2e.rs) check
+the font selected for each text run after reopening the review thread and
+compare individual page exports with the full proof. Native Word LTSC 2024
+editing and print comparison remain unverified.
 
 ## B14 templates and long documents (#1073)
 
@@ -1077,8 +1173,8 @@ separate approval and isolation. These tests establish no native parity.
   run's `w:rPr` (replace runs via `set_paragraph_runs` / insert+delete or edit
   its text). `RunFormat::Styled` intentionally writes only the exposed
   `RunStyle` subset and drops unexposed raw properties; use `RunFormat::Keep`
-  for lossless reuse of an existing run's raw `w:rPr`. Style references are not
-  resolved against `word/styles.xml`.
+  for lossless reuse of an existing run's raw `w:rPr`. B01 resolves visibility
+  without applying a general style cascade.
 - The B01 `Document` package parser still treats comments and tracked changes
   (including formatting and move revisions) as read-only; only the separate
   pure `review` model creates and accepts them. Fields, lists, page breaks,

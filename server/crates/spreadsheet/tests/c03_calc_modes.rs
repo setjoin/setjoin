@@ -587,11 +587,16 @@ fn automatic_except_tables_still_recalculates_structured_references() -> Result<
     book.append_table_row("Sales", &[CellValue::Number(4.0)])?;
     assert_eq!(number(&book, 0, "D1"), 7.0);
     assert_eq!(number(&book, 0, "B3"), 8.0);
+    book.set_formula(0, a1("D2"), "B3+1")?;
+    assert_eq!(number(&book, 0, "D2"), 9.0);
     assert!(book.remove_table("Sales"));
-    assert_eq!(
-        book.effective_value(0, a1("D1")),
-        Some(&CellValue::Error("#REF!".into()))
-    );
+    for addr in ["D1", "B3", "D2"] {
+        assert_eq!(
+            book.effective_value(0, a1(addr)),
+            Some(&CellValue::Error("#REF!".into())),
+            "{addr}"
+        );
+    }
     Ok(())
 }
 

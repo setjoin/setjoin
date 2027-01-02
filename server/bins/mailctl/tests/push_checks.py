@@ -108,16 +108,18 @@ def apns(case, device, encoded=ENCODED):
 
 
 def webpush(payload=PAYLOAD):
+    fixture = Path(__file__).with_name("fixtures") / "push-web-public.der"
+    public = fixture.read_bytes()[-65:]
     claims = {
         "aud": "{HTTP}",
         "exp": "{EXPIRY}",
-        "sub": "mailto:mailto:admin@localhost",
+        "sub": "mailto:admin@localhost",
     }
     vapid = {
         "header": {"typ": "JWT", "alg": "ES256"},
         "signature_verified": True,
         "claims": claims,
-        "public_key": "",
+        "public_key": base64.urlsafe_b64encode(public).rstrip(b"=").decode("ascii"),
     }
     # Salt, size, uncompressed point length and key, final record marker, GCM tag.
     overhead = 16 + 4 + 1 + 65 + 1 + 16
@@ -249,7 +251,7 @@ def push(case, requests):
         "push-test-webpush-1": 'webpush send: Post "{HTTP}/[redacted]": URL is not allowed (must be http/https to a public host)',
         "push-fcm-dead": "fcm: HTTP 404: " + dead,
         "push-hms-dead": "hms rejected 80300007: " + dead,
-        "push-hms-http-failure": 'hms: HTTP 503: {"code":"80000000"}',
+        "push-hms-http-failure": "hms: HTTP 503",
     }
     lines = []
     sent = failed = 0

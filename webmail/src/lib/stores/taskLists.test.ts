@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
+import { endMailLogin } from '$lib/offline/personalSession';
 import type { AssignedTask, Task, TaskList } from '$lib/types/jmap';
 
 const taskListGet = vi.fn();
@@ -76,6 +77,24 @@ beforeEach(() => {
 	taskListTaskSet.mockReset();
 	taskAssignedGet.mockReset().mockResolvedValue([]);
 	taskAssignedSetStatus.mockReset().mockResolvedValue(undefined);
+});
+
+it('withdraws shared rows and ignores pending list discovery when the login ends', async () => {
+	const pending = Promise.withResolvers<TaskList[]>();
+	taskListGet.mockReturnValueOnce(pending.promise);
+	taskLists.set([listRow('previous')]);
+	activeView.set({ kind: 'list', listId: 'previous' });
+	listTasks.set([taskRow('old')]);
+	assignedTasks.set([assignedRow('old')]);
+	const read = loadLists();
+	endMailLogin();
+	expect(get(taskLists)).toEqual([]);
+	expect(get(listTasks)).toEqual([]);
+	expect(get(assignedTasks)).toEqual([]);
+	expect(get(activeView)).toEqual({ kind: 'personal' });
+	pending.resolve([listRow('late')]);
+	await expect(read).resolves.toBe(false);
+	expect(get(taskLists)).toEqual([]);
 });
 
 it('rejects both old view and direct list responses after revocation', async () => {
@@ -279,7 +298,7 @@ describe('captured-list action seam', () => {
 		expect(get(listTasks).map((task) => task.id)).toEqual(['fresh-targeted']);
 	});
 
-	it('reset() invalidates in-flight loadLists, loadActiveView, and refreshListTaskTarget responses and rejections', async () => {
+	it.each([['reset', reset], ['logout', endMailLogin]] as const)('%s invalidates in-flight loadLists, loadActiveView, and refreshListTaskTarget responses and rejections', async (_, retire) => {
 		let resolveLists!: (v: TaskList[]) => void;
 		let resolveAssigned!: (v: AssignedTask[]) => void;
 		let resolveListView!: (v: { state: string; list: Task[] }) => void;
@@ -298,7 +317,8 @@ describe('captured-list action seam', () => {
 		const listViewP = loadActiveView();
 		const targetedP = refreshListTaskTarget('L1');
 
-		reset();
+		retire();
+		expect(get(activeView)).toEqual({ kind: 'personal' });
 
 		resolveLists([listRow('L-stale')]);
 		resolveAssigned([assignedRow('a-stale')]);
@@ -373,6 +393,33 @@ describe('setAssignedStatus — optimistic update with rollback', () => {
 		await expect(setAssignedStatus('a1', 'in-progress')).rejects.toThrow('denied');
 		expect(get(assignedTasks)[0].status).toBe('needs-action');
 	});
+
+	it.each(['confirmed', 'rejected', 'refreshed'])('restores only the valid row on overlapping edits (%s)', async outcome => {
+		const original = assignedRow('a1');
+		let expected = original;
+		assignedTasks.set([original]);
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		taskAssignedSetStatus.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const editing = setAssignedStatus('a1', 'in-progress');
+		const completing = setAssignedStatus('a1', 'completed');
+		if (outcome === 'confirmed') {
+			first.resolve();
+			await editing;
+			expected = { ...original, status: 'in-progress' };
+		} else {
+			first.reject(new Error('edit failed'));
+			await expect(editing).rejects.toThrow('edit failed');
+		}
+		expect(get(assignedTasks)[0].status).toBe('completed');
+		if (outcome === 'refreshed') {
+			expected = assignedRow('a1', { title: 'Fresh' });
+			assignedTasks.set([expected]);
+		}
+		second.reject(new Error('completion failed'));
+		await expect(completing).rejects.toThrow('completion failed');
+		expect(get(assignedTasks)).toEqual([expected]);
+	});
 });
 
 describe('loadLists', () => {
@@ -383,6 +430,7 @@ describe('loadLists', () => {
 	});
 	it.each([
 		{ status: 403, type: 'forbidden' },
+		{ status: 200, type: 'accountNotFound' },
 		{ status: 404, type: 'notFound' }
 	])('withdraws the selected list when TaskList/tasks denies read access', async ({ status, type }) => {
 		taskListGet
@@ -677,6 +725,52 @@ describe('shared task list member write confirmation (#901)', () => {
 });
 
 describe('independent membership retirement (#901)', () => {
+	it('filters assigned rows from a retired membership even after readmission', async () => {
+		const lists = [listRow('L1'), listRow('L2')];
+		taskLists.set(lists);
+		activeView.set({ kind: 'assigned' });
+		const pending = Promise.withResolvers<AssignedTask[]>();
+		taskAssignedGet.mockReturnValueOnce(pending.promise);
+		const reading = loadActiveView();
+		taskListGet.mockResolvedValueOnce([lists[1]]).mockResolvedValueOnce(lists);
+		await loadLists();
+		await loadLists();
+		expect(get(taskLists)).toEqual(lists);
+
+		const personal = assignedRow('personal');
+		const kept = assignedRow('kept', { listId: 'L2' });
+		pending.resolve([personal, assignedRow('stale', { listId: 'L1' }), kept]);
+		await reading;
+		expect(get(assignedTasks)).toEqual([personal, kept]);
+		const fresh = assignedRow('fresh', { listId: 'L1' });
+		taskAssignedGet.mockResolvedValueOnce([personal, fresh, kept]);
+		await loadActiveView();
+		expect(get(assignedTasks)).toEqual([personal, fresh, kept]);
+	});
+
+	it('withdraws only a confirmed deletion even if refreshing the summary fails', async () => {
+		const lists = [listRow('L1'), listRow('L2')];
+		const rows = [assignedRow('removed', { listId: 'L1' }), assignedRow('kept', { listId: 'L2' })];
+		taskLists.set(lists);
+		assignedTasks.set(rows);
+		activeView.set({ kind: 'list', listId: 'L1' });
+		listTasks.set([taskRow('visible')]);
+		listState.set('2');
+		taskListSet.mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce({ destroyed: ['L1'] });
+		await expect(deleteTaskList('L1')).rejects.toThrow('denied');
+		expect(get(taskLists)).toEqual(lists);
+		expect(get(assignedTasks)).toEqual(rows);
+		expect(taskListGet).not.toHaveBeenCalled();
+
+		taskListGet.mockRejectedValueOnce(new Error('offline'));
+		await expect(deleteTaskList('L1')).rejects.toThrow('offline');
+		expect(get(taskLists)).toEqual([lists[1]]);
+		expect(get(assignedTasks)).toEqual([rows[1]]);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+	});
+
 	it('refreshes granted list A after a write when another list B is withdrawn', async () => {
 		const listA = listRow('granted-list-a-901.test');
 		const listB = listRow('withdrawn-list-b-901.test');

@@ -3,14 +3,15 @@
 //! handles on revocation. Decisions grant no persistent authority.
 #![forbid(unsafe_code)]
 
-use crate::oab_manifest_adapter::Publication;
+use crate::{mapi_dispatch as mapi, oab_manifest_adapter::Publication};
 use setjoin_authz::principals::{MailboxAuthority, MailboxPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+use setjoin_directory_sync::proxy_addresses::{LegacyExchangeDnResolver, Recipient, Resolution};
 use setjoin_http_wire::{
-    mapi_ics_sync_state::{
-        CounterRange, Delta, Error as SyncError, SyncScope, SyncState, WatermarkError,
-    },
-    mapi_nspi::DirectoryPrincipal,
+    ews_create_item::Mailbox,
+    ews_dispatch as ews,
+    mapi_ics_sync_state::{Delta, Error as SyncError, SyncScope, SyncState, WatermarkError},
+    mapi_nspi::{self as nspi, DirectoryPrincipal},
     mapi_rop::MAX_ROPS,
     oab_binpatch::{Error as BookError, Scope},
     oab_manifest_verifier::{verify_manifest, CachedBook, Error as ManifestError, Plan},
@@ -76,7 +77,9 @@ impl Binding {
             || self.session_id == [0; 16]
             || self.generation == Generation(0)
             || self.grant.as_ref().is_some_and(|id| id.trim().is_empty())
-            || !self.authority.can_read()
+            // A submit grant can bind the draft and submission operations
+            // without granting a store, ICS or directory read.
+            || !(self.authority.can_read() || self.authority.can_submit())
         {
             return Err(Error::Denied);
         }
@@ -88,6 +91,15 @@ pub struct Admission<'a> {
     pub bound: &'a Binding,
     /// Independently resolved for this operation. None on revocation or lookup failure.
     pub live: Option<&'a Binding>,
+}
+
+/// One live GAL read for this mailbox. Supply all visible recipients with
+/// their current proxy lists, excluding hidden objects and removed aliases.
+/// Never reuse a Bind-time snapshot or select the tenant from an IMCEAEX host.
+pub struct LegacyDirectory<'a> {
+    pub store: StoreScope,
+    pub grant: DirectoryPrincipal,
+    pub visible: &'a [Recipient<'a>],
 }
 
 #[derive(Clone, Copy)]
@@ -188,26 +200,10 @@ impl Admission<'_> {
         if !more && &state == page.state {
             return Ok(None);
         }
-        let delta = state.delta_to(page.state).map_err(sync_error)?;
-        // Bound expanded changes and object IDs separately, without enumerating ranges.
-        let debit = |remaining: usize, range: &CounterRange| {
-            let count = range.last.checked_sub(range.first)?.checked_add(1)?;
-            remaining.checked_sub(usize::try_from(count).ok()?)
-        };
-        delta
-            .unseen_changes
-            .ranges()
-            .iter()
-            .try_fold(MAX_ROPS, debit)
-            .ok_or(Error::InvalidWatermark)?;
-        delta
-            .added_ids
-            .ranges()
-            .iter()
-            .chain(delta.removed_ids.ranges())
-            .try_fold(MAX_ROPS, debit)
-            .ok_or(Error::InvalidWatermark)?;
-        Ok(Some(delta))
+        state
+            .download_delta_to(page.state, MAX_ROPS)
+            .map(Some)
+            .map_err(sync_error)
     }
 
     /// The target identifies the authorized directory or publication for this
@@ -218,6 +214,19 @@ impl Admission<'_> {
         grant: DirectoryPrincipal,
         nspi: Nspi<'_>,
     ) -> Result<DirectoryPlan, Error> {
+        let scope = self.check_directory(target, grant)?;
+        match nspi {
+            Nspi::Available => Ok(DirectoryPlan::Nspi),
+            Nspi::Denied => Err(Error::Denied),
+            Nspi::Unavailable(book) => book.plan(target, scope),
+        }
+    }
+
+    fn check_directory(
+        &self,
+        target: StoreScope,
+        grant: DirectoryPrincipal,
+    ) -> Result<Scope, Error> {
         self.admit_store(target, StoreAccess::Read)?;
         let scope = Scope {
             tenant_id: target.tenant_id,
@@ -226,11 +235,111 @@ impl Admission<'_> {
         if grant.scope() != Some(scope) {
             return Err(Error::Denied);
         }
-        match nspi {
-            Nspi::Available => Ok(DirectoryPlan::Nspi),
-            Nspi::Denied => Err(Error::Denied),
-            Nspi::Unavailable(book) => book.plan(target, scope),
+        Ok(scope)
+    }
+
+    fn legacy_resolver<'a>(
+        &self,
+        directory: &LegacyDirectory<'a>,
+    ) -> Result<LegacyExchangeDnResolver<'a>, Error> {
+        self.check_directory(directory.store, directory.grant)?;
+        LegacyExchangeDnResolver::from_snapshot(directory.visible).map_err(|_| Error::Denied)
+    }
+
+    /// EwsHost::read for directory DNs only. A disputed DN cannot supply
+    /// a reply mailbox, even if just one claimant has a primary address.
+    pub fn resolve_ews_dn(
+        &self,
+        directory: &LegacyDirectory<'_>,
+        call: &ews::Dispatch<'_, '_>,
+    ) -> Result<String, Error> {
+        let ews::Request::ResolveNames {
+            unresolved_entry,
+            search_scope:
+                ews::SearchScope::ActiveDirectory | ews::SearchScope::ActiveDirectoryContacts,
+        } = call.request()
+        else {
+            return Err(Error::Denied);
+        };
+        if call.mailbox_id() != directory.store.mailbox.get() {
+            return Err(Error::Denied);
         }
+        let resolver = self.legacy_resolver(directory)?;
+        let result = resolver.reply_address_for_x500(directory.store.tenant_id, unresolved_entry);
+        let mailbox = match result {
+            Ok(Resolution::Resolved(address)) => Some(Mailbox {
+                name: None,
+                email_address: address.to_owned(),
+            }),
+            Ok(Resolution::Ambiguous | Resolution::NotFound) | Err(_) => None,
+        };
+        call.encode_response(ews::Response::ResolveNames {
+            mailboxes: mailbox.as_slice(),
+            includes_last: true,
+        })
+        .map_err(|_| Error::Denied)
+    }
+
+    /// Project PidTagSmtpAddress for a bound NSPI ResolveNames. Keep the
+    /// directory's original segment and compare it with the transport.
+    /// The wire encoder emits rows only for unique hits.
+    pub fn resolve_nspi_names<'s>(
+        &self,
+        directory: &LegacyDirectory<'_>,
+        abp_segment: &'s str,
+        scope: mapi::Scope<'_>,
+        request: &nspi::Request,
+    ) -> Result<mapi::Reply<'s>, Error> {
+        let nspi::Request::ResolveNames {
+            reserved: 0,
+            state: None,
+            columns: Some(columns),
+            names,
+        } = request
+        else {
+            return Err(Error::Denied);
+        };
+        let tenant_id = directory.store.tenant_id;
+        let context = nspi::SessionContext::new(tenant_id, abp_segment, self.bound.session_id)
+            .map_err(|_| Error::Denied)?
+            .with_principal(directory.grant);
+        if scope.context != context
+            || scope.abp_id != self.bound.abp_id
+            || columns.as_slice() != [0x39fe_001f]
+            || names.len() > nspi::MAX_NAMES
+        {
+            return Err(Error::Denied);
+        }
+        let resolver = self.legacy_resolver(directory)?;
+        let mut groups = Vec::with_capacity(names.len());
+        for name in names {
+            let mut group = Vec::new();
+            if let Ok(matches) = resolver.directory_candidates(tenant_id, name) {
+                let ambiguous = matches.len() > 1;
+                for address in matches {
+                    let value = match address {
+                        Some(address) => nspi::Value::Unicode(address.to_owned()),
+                        None if ambiguous => nspi::Value::Absent,
+                        None => continue,
+                    };
+                    group.push(nspi::DirectoryEntry {
+                        abp_id: scope.abp_id,
+                        hidden_from_gal: false,
+                        row: nspi::Row {
+                            tenant_id,
+                            abp_segment,
+                            values: vec![value],
+                        },
+                    });
+                }
+            }
+            groups.push(group);
+        }
+        Ok(mapi::Reply::DirectoryResolveNames {
+            columns: columns.clone(),
+            groups,
+            code_page: 1252,
+        })
     }
 }
 
@@ -276,8 +385,12 @@ impl OabFallback<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ews_handler::tests::sample;
     use setjoin_authz::principals::DelegatePermission;
-    use setjoin_http_wire::oab_binpatch::Revision;
+    use setjoin_directory_sync::proxy_addresses::ProxyAddresses;
+    use setjoin_http_wire::{
+        ews_soap, mapi_http::Frame, mapi_ics_sync_state::CounterRange, oab_binpatch::Revision,
+    };
     use sha2::{Digest, Sha256};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -326,6 +439,241 @@ mod tests {
                 ..store
             },
         ]
+    }
+
+    const CURRENT: &str = "/o=New/cn=Ada";
+    const OLD: &str = "/o=Old/cn=Ada +_West";
+    const ENCAPSULATED: &str = "IMCEAEX-_o=Old_cn=Ada+20+2B+5FWest@route.test";
+    const DISPUTED: &str = "/o=Old/cn=Shared";
+    const PRIMARY: &str = "Current@example.test";
+
+    fn recipients(revoked: bool) -> [Recipient<'static>; 3] {
+        let mut proxies = vec![
+            "SMTP:Current@example.test",
+            "smtp:previous@example.test",
+            "X500:/o=New/cn=Ada",
+            "X500:/o=Old/cn=Shared",
+        ];
+        if !revoked {
+            proxies.push("X500:/o=Old/cn=Ada +_West");
+        }
+        [
+            Recipient {
+                tenant_id: POLICY.tenant_id,
+                recipient_id: 41,
+                legacy_exchange_dn: Some(CURRENT),
+                proxy_addresses: ProxyAddresses::parse(&proxies).unwrap(),
+            },
+            Recipient {
+                tenant_id: POLICY.tenant_id,
+                recipient_id: 42,
+                legacy_exchange_dn: Some(DISPUTED),
+                proxy_addresses: ProxyAddresses::parse(&["smtp:alias@example.test"]).unwrap(),
+            },
+            Recipient {
+                tenant_id: 4,
+                recipient_id: 41,
+                legacy_exchange_dn: Some(OLD),
+                proxy_addresses: ProxyAddresses::parse(&["SMTP:foreign@example.test"]).unwrap(),
+            },
+        ]
+    }
+
+    #[test]
+    fn legacy_dn_ews_roundtrip_requires_one_live_primary() {
+        let bound = binding();
+        for revoked in [false, true] {
+            let rows = recipients(revoked);
+            let directory = LegacyDirectory {
+                store: bound.store,
+                grant: ACTIVE,
+                visible: &rows,
+            };
+            for (name, resolved) in [
+                (CURRENT, true),
+                (OLD, !revoked),
+                ("x500:/O=OLD/CN=ADA +_WEST", !revoked),
+                (ENCAPSULATED, !revoked),
+                (
+                    "smtp:IMCEAEX-_o=Old_cn=Ada+20+2B+5FWest@route.test",
+                    !revoked,
+                ),
+                (DISPUTED, false),
+                ("/o=Old/cn=Unknown", false),
+                ("IMCEAEX-_o=New_cn=+41da@route.test", false),
+                ("previous@example.test", false),
+            ] {
+                let xml = sample("ResolveNames").replace("Alice", name);
+                let call = ews::dispatch(xml.as_bytes(), 11, &[7; 32]).unwrap();
+                let reply = active(&bound).resolve_ews_dn(&directory, &call).unwrap();
+                ews_soap::validate_response(reply.as_bytes(), ews::Operation::ResolveNames)
+                    .unwrap();
+                if resolved {
+                    assert!(reply.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+                    assert_eq!(reply.matches("<t:Resolution>").count(), 1);
+                    assert!(reply.contains(&format!("<t:EmailAddress>{PRIMARY}</t:EmailAddress>")));
+                    assert!(reply.contains("<t:RoutingType>SMTP</t:RoutingType>"));
+                } else {
+                    assert!(reply.contains("ErrorNameResolutionNoResults"));
+                    assert!(!reply.contains("<m:ResolutionSet"));
+                    assert!(!reply.contains("<t:EmailAddress>"));
+                    assert!(!reply.contains("NoError"));
+                }
+            }
+        }
+    }
+
+    fn frame<T>(body: T) -> Frame<'static, T> {
+        Frame {
+            body,
+            auxiliary: vec![],
+        }
+    }
+
+    fn nspi_scope() -> mapi::Scope<'static> {
+        mapi::Scope {
+            context: nspi::SessionContext::new(POLICY.tenant_id, "staff", [1; 16])
+                .unwrap()
+                .with_principal(ACTIVE),
+            abp_id: POLICY.abp_id,
+        }
+    }
+
+    fn resolve_request() -> nspi::Request {
+        nspi::Request::ResolveNames {
+            reserved: 0,
+            state: None,
+            columns: Some(vec![0x39fe_001f]),
+            names: [
+                OLD,
+                "/o=Old/cn=Unknown",
+                DISPUTED,
+                ENCAPSULATED,
+                "x500:/O=OLD/CN=ADA +_WEST",
+                "IMCEAEX-_o=New_cn=+41da@route.test",
+                CURRENT,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        }
+    }
+
+    #[test]
+    fn legacy_dn_nspi_roundtrip_rechecks_aliases_after_bind() {
+        use nspi::RequestType::{Bind, ResolveNames};
+        let bound = binding();
+        let scope = nspi_scope();
+        let ctx = scope.context;
+        let mut client = nspi::SessionHandle::new(ctx);
+        let mut server = nspi::SessionHandle::new(ctx);
+        let bind = frame(nspi::Request::Bind {
+            flags: 0,
+            state: None,
+        });
+        let bytes = client.encode_request(ctx, &bind).unwrap();
+        assert_eq!(server.parse_request(ctx, Bind, &bytes).unwrap(), bind);
+        let success = frame(nspi::Response::Bind {
+            error_code: 0,
+            server_guid: [9; 16],
+        });
+        let bytes = server.encode_response(ctx, &success).unwrap();
+        assert_eq!(client.parse_response(ctx, &bytes).unwrap(), success);
+
+        for (revoked, ids, count) in [
+            (false, vec![2, 0, 1, 2, 2, 0, 2], 4),
+            (true, vec![0, 0, 1, 0, 0, 0, 2], 1),
+        ] {
+            let rows = recipients(revoked);
+            let directory = LegacyDirectory {
+                store: bound.store,
+                grant: ACTIVE,
+                visible: &rows,
+            };
+            let request = frame(resolve_request());
+            let bytes = client.encode_request(ctx, &request).unwrap();
+            let parsed = server.parse_request(ctx, ResolveNames, &bytes).unwrap();
+            assert_eq!(parsed, request);
+            let mapi::Reply::DirectoryResolveNames {
+                columns,
+                groups,
+                code_page,
+            } = active(&bound)
+                .resolve_nspi_names(&directory, "staff", scope, &parsed.body)
+                .unwrap()
+            else {
+                panic!("expected scoped ResolveNames groups");
+            };
+            let bytes = server
+                .encode_resolve_names(ctx, columns, groups, code_page)
+                .unwrap();
+            let expected = (0..count)
+                .map(|_| nspi::Row {
+                    tenant_id: POLICY.tenant_id,
+                    abp_segment: "staff",
+                    values: vec![nspi::Value::Unicode(PRIMARY.into())],
+                })
+                .collect();
+            assert_eq!(
+                client.parse_response(ctx, &bytes).unwrap().body,
+                nspi::Response::ResolveNames {
+                    error_code: 0,
+                    code_page: 1252,
+                    minimal_ids: Some(ids),
+                    rows: Some(nspi::RowSet {
+                        columns: vec![0x39fe_001f],
+                        rows: expected,
+                    }),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_dn_rejects_lost_authority_before_projection() {
+        let bound = binding();
+        let xml = sample("ResolveNames").replace("Alice", OLD);
+        let call = ews::dispatch(xml.as_bytes(), 11, &[7; 32]).unwrap();
+        let rows = recipients(false);
+        let request = resolve_request();
+        let denied = |admission: Admission<'_>, store, grant| {
+            let directory = LegacyDirectory {
+                store,
+                grant,
+                visible: &rows,
+            };
+            assert_eq!(
+                admission.resolve_ews_dn(&directory, &call),
+                Err(Error::Denied)
+            );
+            assert!(matches!(
+                admission.resolve_nspi_names(&directory, "staff", nspi_scope(), &request),
+                Err(Error::Denied)
+            ));
+        };
+        let revoked = Admission {
+            bound: &bound,
+            live: None,
+        };
+        denied(revoked, bound.store, ACTIVE);
+        denied(active(&bound), bound.store, DirectoryPrincipal::Revoked);
+        for store in foreign(bound.store) {
+            denied(active(&bound), store, ACTIVE);
+        }
+        let directory = LegacyDirectory {
+            store: bound.store,
+            grant: ACTIVE,
+            visible: &rows,
+        };
+        let other = ews::dispatch(xml.as_bytes(), 12, &[7; 32]).unwrap();
+        assert_eq!(
+            active(&bound).resolve_ews_dn(&directory, &other),
+            Err(Error::Denied)
+        );
+        assert!(matches!(
+            active(&bound).resolve_nspi_names(&directory, "other", nspi_scope(), &request),
+            Err(Error::Denied)
+        ));
     }
 
     #[test]
@@ -432,21 +780,46 @@ mod tests {
     fn store_rights_distinguish_drafts_edits_and_submission() {
         use DelegatePermission::{FullAccess, Read, SendAs, SendOnBehalf};
         use StoreAccess::{CreateMessage, Mutate, Submit};
-        for (permission, create, mutate, submit) in [
-            (Read, false, false, false),
-            (FullAccess, true, true, false),
-            (SendAs, true, false, true),
-            (SendOnBehalf, true, false, true),
+        for (permission, read, create, mutate, submit) in [
+            (Read, true, false, false, false),
+            (FullAccess, true, true, true, false),
+            (SendAs, false, true, false, true),
+            (SendOnBehalf, false, true, false, true),
         ] {
             let bound = Binding {
                 authority: MailboxAuthority::Delegated([permission].into()),
                 ..binding()
             };
+            assert_eq!(bound.validate(), Ok(()));
             let check = |access| active(&bound).admit_store(bound.store, access).is_ok();
-            assert!(check(StoreAccess::Read));
+            assert_eq!(check(StoreAccess::Read), read);
             assert_eq!(check(CreateMessage), create);
             assert_eq!(check(Mutate), mutate);
             assert_eq!(check(Submit), submit);
+            if !read {
+                let admission = active(&bound);
+                let state = snapshot(&[], &[], &[]);
+                let floor = watermark(&state);
+                assert_eq!(
+                    admission.admit_ics(floor, &state.checkpoint().unwrap(), floor, false),
+                    Err(Error::Denied)
+                );
+                assert_eq!(
+                    admission.admit_directory(bound.store, ACTIVE, Nspi::Available),
+                    Err(Error::Denied)
+                );
+                assert_eq!(
+                    admission.admit_directory(
+                        bound.store,
+                        ACTIVE,
+                        Nspi::Unavailable(&fallback(&publication()))
+                    ),
+                    Err(Error::Denied)
+                );
+                for target in foreign(bound.store) {
+                    assert_eq!(admission.admit_store(target, Submit), Err(Error::Denied));
+                }
+            }
         }
         let bound = binding();
         for access in [StoreAccess::Read, CreateMessage, Mutate, Submit] {
@@ -607,6 +980,65 @@ mod tests {
             );
         }
         assert_eq!(saved.checkpoint().unwrap(), bytes);
+    }
+
+    #[test]
+    fn ics_preview_counts_read_and_unread_changes_alongside_content() {
+        // #1557 and the independent review of r2-02-01. A newer read revision
+        // can advance alone. Membership still needs a new change number.
+        let bound = binding();
+        let admission = active(&bound);
+        let preview = |saved: &SyncState, bytes: &[u8], page: &SyncState| {
+            admission.admit_ics(watermark(saved), bytes, watermark(page), false)
+        };
+        let page = |cn, last_id, revision, last_read| {
+            snapshot(&[range(1, cn)], &[range(1, last_id)], &[])
+                .with_read_state(revision, &[range(2, last_read)])
+                .unwrap()
+        };
+        let saved = snapshot(&[range(1, 1)], &[range(1, 2)], &[])
+            .with_read_state(7, &[range(1, 1)])
+            .unwrap();
+        let bytes = saved.checkpoint().unwrap();
+        let read_only = page(1, 2, 8, 2);
+        let flags = preview(&saved, &bytes, &read_only).unwrap().unwrap();
+        assert_eq!(flags.read_ids.ranges(), &[range(2, 2)]);
+        assert_eq!(flags.unread_ids.ranges(), &[range(1, 1)]);
+        assert!(flags.unseen_changes.ranges().is_empty());
+        assert!(flags.added_ids.ranges().is_empty());
+        assert!(flags.removed_ids.ranges().is_empty());
+        assert!(flags.deleted_ids.ranges().is_empty());
+
+        let mixed = page(2, 3, 8, 2);
+        let delta = preview(&saved, &bytes, &mixed).unwrap().unwrap();
+        assert_eq!(delta.unseen_changes.ranges(), &[range(2, 2)]);
+        assert_eq!(delta.added_ids.ranges(), &[range(3, 3)]);
+        assert_eq!(delta.read_ids.ranges(), &[range(2, 2)]);
+        assert_eq!(delta.unread_ids.ranges(), &[range(1, 1)]);
+        assert!(delta.removed_ids.ranges().is_empty());
+        assert!(delta.deleted_ids.ranges().is_empty());
+        for bad in [page(2, 3, 7, 2), page(2, 3, 6, 2), page(1, 3, 8, 2)] {
+            assert_eq!(preview(&saved, &bytes, &bad), Err(Error::InvalidWatermark));
+        }
+        assert_eq!(saved.checkpoint().unwrap(), bytes);
+        assert_eq!(preview(&saved, &bytes, &read_only), Ok(Some(flags)));
+
+        // 254 reads, one unread and one added message fill the 256-ID page.
+        let saved = snapshot(&[range(1, 1)], &[range(1, 256)], &[])
+            .with_read_state(7, &[range(1, 1)])
+            .unwrap();
+        let bytes = saved.checkpoint().unwrap();
+        let full = page(2, 257, 8, 255);
+        let delta = preview(&saved, &bytes, &full).unwrap().unwrap();
+        assert_eq!(delta.read_ids.ranges(), &[range(2, 255)]);
+        assert_eq!(delta.unread_ids.ranges(), &[range(1, 1)]);
+        assert_eq!(delta.added_ids.ranges(), &[range(257, 257)]);
+        assert_eq!(
+            preview(&saved, &bytes, &page(2, 257, 8, 256)),
+            Err(Error::InvalidWatermark)
+        );
+        assert_eq!(saved.checkpoint().unwrap(), bytes);
+        assert_eq!(preview(&saved, &bytes, &full), Ok(Some(delta)));
     }
 
     #[test]

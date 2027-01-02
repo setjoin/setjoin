@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card, Select, Switch, Button, Dialog, Spinner, showToast } from '$lib/components/ui';
 	import ReasonPrompt from './ReasonPrompt.svelte';
 	import {
@@ -14,10 +15,11 @@
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
-	let loading = $state(true);
+	let loadState = $state<'loading' | 'ready' | 'failed'>('loading');
 	let error = $state('');
 	let jitEnabled = $state(false);
 	let pendingToggle = $state<boolean | null>(null);
+	let savingToggle = $state(false);
 	let savingDefaults = $state(false);
 
 	let defaultMaxStr = $state('480');
@@ -29,7 +31,7 @@
 	}
 
 	let options = $derived(
-		[...new Set<number>([...DURATION_PRESETS, Number(defaultMaxStr)])]
+		[...new SvelteSet<number>([...DURATION_PRESETS, Number(defaultMaxStr)])]
 			.sort((a, b) => a - b)
 			.map((m) => ({ value: String(m), label: fmt(m) }))
 	);
@@ -40,10 +42,10 @@
 			jitEnabled = features.find((f) => f.key === 'rbac.jit')?.enabled ?? false;
 			defaultMaxStr = String(defaults.defaultMaxDurationMinutes);
 			defaultRequire = defaults.defaultRequireJustification;
+			loadState = 'ready';
 		} catch (e) {
+			loadState = 'failed';
 			error = parseError(e).message;
-		} finally {
-			loading = false;
 		}
 	});
 
@@ -52,14 +54,20 @@
 		pendingToggle = e.currentTarget.checked;
 	}
 
-	async function apply(enabled: boolean, reason: string) {
+	async function apply(reason: string) {
+		if (savingToggle || pendingToggle === null) return;
+		const enabled = pendingToggle;
 		pendingToggle = null;
+		savingToggle = true;
+		error = '';
 		try {
 			await adminFeatureSet('rbac.jit', enabled, reason);
 			jitEnabled = enabled;
 		} catch (e) {
 			error = parseError(e).message;
 			jitEnabled = !enabled; // revert the optimistic flip
+		} finally {
+			savingToggle = false;
 		}
 	}
 
@@ -71,6 +79,7 @@
 	}
 
 	async function saveDefaults() {
+		if (savingDefaults || loadState !== 'ready') return;
 		savingDefaults = true;
 		error = '';
 		try {
@@ -89,13 +98,14 @@
 
 {#if error}<div class="sj-alert-danger" role="alert">{error}</div>{/if}
 
-{#if loading}
+{#if loadState === 'loading'}
 	<div class="jit-settings-loading"><Spinner size={20} label={t('common.loading')} /></div>
-{:else}
+{:else if loadState === 'ready'}
 	<Card>
 		<div class="jit-settings">
 			<Switch
 				bind:checked={jitEnabled}
+				disabled={savingToggle}
 				label={t('admin.jit.toggle_label')}
 				description={t('admin.jit.toggle_desc')}
 				onchange={onToggle}
@@ -109,9 +119,10 @@
 				<strong>{t('admin.jit.defaults_title')}</strong>
 				<span class="jit-settings-desc">{t('admin.jit.defaults_desc')}</span>
 			</div>
-			<Select label={t('admin.jit.policy_max_window')} {options} bind:value={defaultMaxStr} />
+			<Select label={t('admin.jit.policy_max_window')} {options} bind:value={defaultMaxStr} disabled={savingDefaults} />
 			<Switch
 				checked={defaultRequire}
+				disabled={savingDefaults}
 				label={t('admin.jit.policy_require_justif')}
 				onchange={(e) => (defaultRequire = e.currentTarget.checked)}
 			/>
@@ -137,7 +148,7 @@
 			<ReasonPrompt
 				area="rbac"
 				submitLabel={pendingToggle ? t('admin.jit.toggle_confirm_cta') : t('admin.jit.disable_confirm_cta')}
-				onSubmit={(reason) => void apply(pendingToggle!, reason)}
+				onSubmit={(reason) => void apply(reason)}
 				onCancel={cancelToggle}
 			/>
 		{/snippet}

@@ -7,16 +7,17 @@
 
 /**
  * Parse a chat deep-link URL's `?channel=&seq=` params. Returns null when
- * either is absent or non-numeric — no partial jump (openChannelAt needs
- * both a channelId and a seq).
+ * either value is missing or invalid. The largest safe sequence is
+ * reserved for local optimistic rows and cannot identify a server message.
  */
 export function parseChatDeepLink(url: URL): { channelId: number; seq: number } | null {
 	const channelParam = url.searchParams.get('channel');
 	const seqParam = url.searchParams.get('seq');
-	if (!channelParam || !seqParam) return null;
+	if (!channelParam || !seqParam || !/^\d+$/.test(channelParam) || !/^\d+$/.test(seqParam)) return null;
 	const channelId = Number(channelParam);
 	const seq = Number(seqParam);
-	if (!Number.isFinite(channelId) || !Number.isFinite(seq)) return null;
+	if (!Number.isSafeInteger(channelId) || channelId <= 0) return null;
+	if (!Number.isSafeInteger(seq) || seq <= 0 || seq >= Number.MAX_SAFE_INTEGER) return null;
 	return { channelId, seq };
 }
 

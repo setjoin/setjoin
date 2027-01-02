@@ -11,24 +11,30 @@
 	import {
 		discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved
 	} from '$lib/stores/session';
+	import { hasCalendarAppGrant } from '../calendarAppGrant';
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
 	const personalCalendar = $derived.by(() => {
-		const primary = $jmapSession?.primaryAccounts;
-		const accounts = $jmapSession?.accounts;
+		if (!$jmapSession || !Object.hasOwn($jmapSession, 'primaryAccounts') || !Object.hasOwn($jmapSession, 'accounts')) return false;
+		const { primaryAccounts: primary, accounts } = $jmapSession;
 		if (!primary || Array.isArray(primary) || !Object.hasOwn(primary, calendars)) return false;
 		const id = primary[calendars];
 		if (!isPositiveBigIntId(id) || !accounts || Array.isArray(accounts) || !Object.hasOwn(accounts, id)) return false;
 		const account = accounts[id];
-		const caps = account?.accountCapabilities;
-		if (account?.isPersonal !== true || !caps || Array.isArray(caps) || !Object.hasOwn(caps, calendars)) return false;
+		if (!account || Array.isArray(account) || !Object.hasOwn(account, 'isPersonal')
+			|| account.isPersonal !== true || !Object.hasOwn(account, 'accountCapabilities')) return false;
+		const caps = account.accountCapabilities;
+		if (!caps || Array.isArray(caps) || !Object.hasOwn(caps, calendars)) return false;
 		const grant = caps[calendars];
 		return grant !== null && typeof grant === 'object' && !Array.isArray(grant);
 	});
 
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
-		&& !$isGuestSession && !$impersonating && $effectiveCaps.enabledApps.includes('calendar') && personalCalendar);
+	const allowed = $derived($authenticated && $sessionResolved
+		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
+		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
+		&& !$isGuestSession && !$impersonating && hasCalendarAppGrant($jmapSession)
+		&& $effectiveCaps.enabledApps.includes('calendar') && personalCalendar);
 	const owner = $derived(!checking && allowed
 		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }
 		: null);

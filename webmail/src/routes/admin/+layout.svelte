@@ -3,7 +3,10 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions } from '$lib/stores/auth';
+	import {
+		authenticated, authGeneration, authIdentity, user, logout, authInitializing,
+		adminConsoles, adminPermissions, scopedAgentAudit
+	} from '$lib/stores/auth';
 	import { isGuestSession, jmapSession, loadSessionStore, sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
 	import { adminNavigation, routeForPath } from '$lib/admin/guard';
@@ -15,11 +18,13 @@
 	let { children } = $props();
 
 	let mobileOpen = $state(false);
-	const navigation = $derived(adminNavigation($adminConsoles, $adminPermissions));
+	const navigation = $derived(adminNavigation($adminConsoles, $adminPermissions, $scopedAgentAudit));
 	const route = $derived(routeForPath(page.url.pathname));
 	const activeConsole = $derived(navigation.consoles.find(c => c.id === route?.id) ?? navigation.consoles[0]);
 	const sidebarItems = $derived(activeConsole?.items ?? []);
-	let assistOpen = $state(false);
+	const sessionKey = $derived($user ? `${$authGeneration}:${authIdentity($user)}` : null);
+	let assistOwner = $state<string | null>(null);
+	const assistOpen = $derived(assistOwner !== null && assistOwner === sessionKey);
 	let retryingSession = $state(false);
 	let sidebarEl = $state<HTMLElement | null>(null);
 	let hamburgerEl = $state<HTMLButtonElement | null>(null);
@@ -75,7 +80,7 @@
 
 	const canAssist = $derived(canRenderRoute && $sessionResolved);
 	$effect(() => {
-		if (!canAssist) assistOpen = false;
+		if (!canAssist || !assistOpen) assistOwner = null;
 	});
 
 	async function retrySession() {
@@ -124,7 +129,7 @@
 	{#if !$jmapSession}
 		<ErrorFallback headingLevel={1} title={t('admin.jit.session_failed')} onRetry={() => void retrySession()} />
 	{:else if $user}
-		{#key authIdentity($user)}
+		{#key sessionKey}
 			{@render children()}
 		{/key}
 	{/if}
@@ -233,7 +238,7 @@
 						class="assist-toggle-btn"
 						onclick={(event) => {
 							event.currentTarget.focus({ preventScroll: true });
-							assistOpen = !assistOpen;
+							assistOwner = assistOpen ? null : sessionKey;
 						}}
 						aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
 						aria-haspopup="dialog"
@@ -250,17 +255,21 @@
 					{#if selfService}
 						{@render personalRoles()}
 					{:else}
-						{@render children()}
+						{#key sessionKey}
+							{@render children()}
+						{/key}
 					{/if}
 				</div>
 			</section>
 		</div>
 
 		{#if canAssist}
-			<AssistDrawer
-				open={assistOpen}
-				onClose={() => (assistOpen = false)}
-			/>
+			{#key sessionKey}
+				<AssistDrawer
+					open={assistOpen}
+					onClose={() => (assistOwner = null)}
+				/>
+			{/key}
 		{/if}
 	</div>
 {/if}

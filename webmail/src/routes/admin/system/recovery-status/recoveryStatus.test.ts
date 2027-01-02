@@ -29,6 +29,14 @@ describe('application recovery point', () => {
 		}
 	});
 
+	it('rejects conflicting receipt fields even when an escaped key aliases a later field', () => {
+		const conflictingStatus = pointText.replace('{', '{"status":"failed",');
+		expect(recoveryPoint(conflictingStatus, provedAt)).toEqual({ status: 'invalid' });
+		const point = recoveryPoint(pointText, provedAt);
+		const conflictingSet = proofText.replace('{', '{"recoverySet\\u0049d":"' + rehearsal.proofId + '",');
+		expect(restoreProof(conflictingSet, point, provedAt)).toEqual({ status: 'invalid' });
+	});
+
 	it('accepts create output without a fresh flag and keeps restore unproven', () => {
 		const point = recoveryPoint(pointText, createdAt);
 		expect(point).toEqual({ status: 'created', id: set.recoverySetId, createdAt, expiresAt });

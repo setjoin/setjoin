@@ -231,6 +231,13 @@ BEGIN
       v_next.all_day := coalesce((p_patch->>'isAllDay')::boolean, v_before.all_day);
       v_next.timezone := coalesce(p_patch->>'timeZone', v_before.timezone);
       v_next.status := coalesce(p_patch->>'status', v_before.status);
+      -- A new move inherits the master. Later patches keep the stored
+      -- value unless the client explicitly changes this occurrence.
+      v_next.transp := CASE p_patch->>'freeBusyStatus'
+        WHEN 'free' THEN 'TRANSPARENT'
+        WHEN 'busy' THEN 'OPAQUE'
+        ELSE v_before.transp
+      END;
       v_next.color := coalesce(p_patch->>'color', v_before.color);
       IF p_patch ? 'privacy' THEN
         v_next.classification := CASE p_patch->>'privacy'
@@ -298,7 +305,7 @@ BEGIN
         v_calendar_id, v_master.uid, v_master.component_type,
         v_next.title, v_next.description, v_next.location, v_master.url,
         v_next.start_at, v_next.end_at, v_next.all_day, v_next.timezone, v_next.status,
-        v_master.transp, v_master.is_meeting, v_master.meeting_url,
+        v_next.transp, v_master.is_meeting, v_master.meeting_url,
         v_master.organizer_email, v_master.organizer_name,
         v_next.color, v_next.classification, v_next.valarm,
         p_recurrence_id, v_master.uid, public.generate_etag(), 1, v_next_seq
@@ -312,6 +319,7 @@ BEGIN
         all_day        = EXCLUDED.all_day,
         timezone       = EXCLUDED.timezone,
         status         = EXCLUDED.status,
+        transp         = EXCLUDED.transp,
         color          = EXCLUDED.color,
         classification = EXCLUDED.classification,
         valarm         = EXCLUDED.valarm,

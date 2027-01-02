@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use super::rtc_session_policy::{Identity, RoomId};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const MAX_PARTICIPANTS: usize = 256;
@@ -66,9 +67,11 @@ struct Seat {
 pub struct RaisedHand {
     pub participant: Participant,
     pub sequence: u64,
+    queue_id: u64,
 }
 
 pub struct HandRaiseQueue {
+    queue_id: u64,
     scope: Scope,
     limit: usize,
     seats: Vec<Seat>,
@@ -86,7 +89,13 @@ impl HandRaiseQueue {
         if !(1..=MAX_RAISED_HANDS).contains(&limit) {
             return Err(Denial::InvalidLimit);
         }
+        // A replacement queue can issue the same sequence to the same participant.
+        static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
+        let queue_id = NEXT_QUEUE_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Denial::SequenceExhausted)?;
         Ok(Self {
+            queue_id,
             scope,
             limit,
             seats: Vec::new(),
@@ -203,6 +212,7 @@ impl HandRaiseQueue {
         let hand = RaisedHand {
             participant,
             sequence,
+            queue_id: self.queue_id,
         };
         self.hands.push(hand);
         self.last_sequence = sequence;
@@ -436,8 +446,13 @@ mod tests {
         assert_eq!(q.raise(&host), Err(Denial::Ended));
         assert_eq!(q.join(user(1), Role::Host).err(), Some(Denial::Ended));
         let mut replacement = HandRaiseQueue::new(ROOM, 1)?;
-        replacement.join(user(1), Role::Host)?;
+        let current = replacement.join(user(1), Role::Host)?;
         assert_eq!(replacement.lower_all(&host), Err(Denial::Inactive));
+        let latest = replacement.raise(&current)?;
+        assert_eq!(latest.sequence, hand.sequence);
+        assert_eq!(replacement.lower(&current, hand), Err(Denial::StaleHand));
+        assert_eq!(replacement.hands(&current)?, &[latest]);
+        replacement.lower(&current, latest)?;
         Ok(())
     }
 

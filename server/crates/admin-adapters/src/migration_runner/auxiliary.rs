@@ -215,6 +215,12 @@ fn events(data: &str) -> (Vec<crate::ics::Event>, Vec<String>) {
     }
     (events, errors)
 }
+
+enum LegacyParent {
+    Calendar(i64),
+    AddressBook(i64),
+}
+
 impl Inner {
     pub(super) async fn import_aux_item(
         &self,
@@ -347,10 +353,7 @@ impl Inner {
             if let Err(e) = self
                 .legacy_conflict(
                     db,
-                    "calendar_events",
-                    "calendar_id",
-                    "uid",
-                    calendar,
+                    LegacyParent::Calendar(calendar),
                     &mut event.uid,
                     owner,
                     strategy,
@@ -428,10 +431,7 @@ impl Inner {
     async fn legacy_conflict(
         &self,
         db: &Db,
-        table: &str,
-        parent: &str,
-        uidcol: &str,
-        parent_id: i64,
+        target: LegacyParent,
         uid: &mut String,
         mailbox: i64,
         strategy: &str,
@@ -439,22 +439,31 @@ impl Inner {
         if !matches!(strategy, "skip" | "rename" | "overwrite") {
             return Ok(());
         }
+        let (parent_id, table, parent, uidcol, parent_table, scope) = match target {
+            LegacyParent::Calendar(id) => (
+                id,
+                "calendar_events",
+                "calendar_id",
+                "uid",
+                "calendars",
+                " AND EXISTS(SELECT 1 FROM calendars a WHERE a.id=t.calendar_id AND a.mailbox_id=$3)",
+            ),
+            LegacyParent::AddressBook(id) => (
+                id,
+                "contacts",
+                "addressbook_id",
+                "vcard_uid",
+                "addressbooks",
+                " AND EXISTS(SELECT 1 FROM addressbooks a WHERE a.id=t.addressbook_id AND a.mailbox_id=$3)",
+            ),
+        };
         let ownership = if mailbox > 0 {
-            if table == "calendar_events" {
-                " AND EXISTS(SELECT 1 FROM calendars a WHERE a.id=t.calendar_id AND a.mailbox_id=$3)"
-            } else {
-                " AND EXISTS(SELECT 1 FROM addressbooks a WHERE a.id=t.addressbook_id AND a.mailbox_id=$3)"
-            }
+            scope
         } else {
             " AND $3::bigint>=0"
         };
         let sql=format!("SELECT EXISTS(SELECT 1 FROM {table} t WHERE t.{parent}=$1 AND t.{uidcol}=$2{ownership})");
         if strategy == "overwrite" {
-            let parent_table = if table == "calendar_events" {
-                "calendars"
-            } else {
-                "addressbooks"
-            };
             let sql = format!(
                 "WITH m AS MATERIALIZED (SELECT id FROM mailboxes WHERE id IN (SELECT mailbox_id FROM {parent_table} WHERE id=$1 AND ($3<=0 OR mailbox_id=$3)) FOR KEY SHARE), p AS MATERIALIZED (SELECT a.id FROM {parent_table} a WHERE a.id=$1 AND a.mailbox_id IN (SELECT id FROM m) FOR SHARE) DELETE FROM {table} t USING p WHERE t.{parent}=p.id AND t.{uidcol}=$2"
             );
@@ -508,10 +517,7 @@ impl Inner {
             if let Err(e) = self
                 .legacy_conflict(
                     db,
-                    "contacts",
-                    "addressbook_id",
-                    "vcard_uid",
-                    book,
+                    LegacyParent::AddressBook(book),
                     &mut card.uid,
                     mailbox,
                     strategy,

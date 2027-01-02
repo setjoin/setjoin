@@ -84,6 +84,32 @@ describe('MrpBom preview', () => {
 		expect(within(updated).getByText('1.0000000000000002')).toBeInTheDocument();
 	});
 
+	it('keeps the draft intact when the entered quantity or its product would round', async () => {
+		const onPreview = vi.fn<(order: WorkOrder) => void>();
+		render(MrpBom, { props: { enabled: true, access, workOrder, onPreview } });
+		await fireEvent.input(component(), { target: { value: 'Rim' } });
+		for (const value of ['9007199254740993', '3002399751580331']) {
+			await fireEvent.input(quantity(), { target: { value } });
+			await fireEvent.click(add());
+			expect(screen.getByRole('status')).toHaveTextContent('outside the supported range');
+			expect(screen.getByRole('status')).toHaveTextContent('Cart → Rim');
+			expect(quantity()).toHaveAttribute('aria-invalid', 'true');
+			expect(component()).toHaveValue('Rim');
+			expect(screen.getAllByRole('listitem')).toHaveLength(3);
+			expect(screen.queryByRole('button', { name: 'Undo last addition' })).toBeNull();
+			expect(onPreview).not.toHaveBeenCalled();
+		}
+
+		await fireEvent.input(quantity(), { target: { value: '0.10' } });
+		await fireEvent.click(add());
+		expect(screen.getByText('0.3')).toBeInTheDocument();
+		expect(onPreview).toHaveBeenCalledTimes(1);
+		expect(onPreview).toHaveBeenCalledWith({
+			...workOrder,
+			edges: [...workOrder.edges, { parentId: 'Cart', componentId: 'Rim', quantity: 0.1 }]
+		});
+	});
+
 	it('blocks a cyclic snapshot before rendering the tree or enabling additions', () => {
 		const edges = [...workOrder.edges, { parentId: 'Wheel', componentId: 'Cart', quantity: 1 }];
 		render(MrpBom, { props: { enabled: true, access, workOrder: { ...workOrder, edges } } });
@@ -218,6 +244,21 @@ describe('MrpBom preview', () => {
 		await view.rerender({ access: { ...access, identityKey: ' ' } });
 		expect(screen.getByRole('status')).toHaveTextContent('Preview unavailable.');
 		expect(screen.queryByText(workOrder.reference)).toBeNull();
+	});
+
+	it('hides the cached order and discards the draft on a non-string company key', async () => {
+		const view = render(MrpBom, { props: { enabled: true, access, workOrder } });
+		await fireEvent.input(component(), { target: { value: 'Pending' } });
+
+		// Simulate a malformed grant crossing the host boundary.
+		await view.rerender({ access: { ...access, companyId: 42 as unknown as string } });
+		expect(screen.getByRole('status')).toHaveTextContent('Preview unavailable.');
+		expect(screen.queryByText(workOrder.reference)).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+
+		await view.rerender({ access });
+		expect(component()).toHaveValue('');
 	});
 
 	it('discards local edits on snapshot replacement and when disabled', async () => {

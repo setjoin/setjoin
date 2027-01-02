@@ -7,7 +7,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { messages } from './messages';
 	import {
-		previewReversal, validateVoucher,
+		isNonblank, previewReversal, snapshotLines, validateVoucher, validateVoucherHeader,
 		type CompanyAccess, type ReversalMethod, type Voucher, type VoucherLine
 	} from './voucher';
 
@@ -19,15 +19,29 @@
 
 	let { enabled = false, company, voucher }: Props = $props();
 
+	const fields = ['account', 'debit', 'credit'] as const;
+	const lineBreak = /[\r\n]/;
 	const revoked = $derived(enabled === true && company?.status === 'revoked');
-	const companyId = $derived(company?.status === 'active' ? company.companyId : null);
-	const identityId = $derived(company?.status === 'active' ? company.identityId : null);
 	const session = $derived.by(() => {
-		if (enabled !== true || typeof companyId !== 'string' || !companyId.trim()) return null;
-		if (typeof identityId !== 'string' || !identityId.trim()) return null;
+		if (enabled !== true || company?.status !== 'active') return null;
+		if (!Object.hasOwn(company, 'status') || !Object.hasOwn(company, 'companyId')
+			|| !Object.hasOwn(company, 'identityId')) return null;
+		const { companyId, identityId } = company;
+		if (!isNonblank(companyId) || !isNonblank(identityId)) return null;
 		if (!voucher || voucher.companyId !== companyId) return null;
 		if (voucher.status !== 'draft' && voucher.status !== 'posted') return null;
-		return { companyId, identityId, voucher };
+		const day = validateVoucherHeader(voucher);
+		if (day === null) return null;
+		const lines = snapshotLines(voucher.lines);
+		if (!lines) return null;
+		// Single-line inputs strip CR and LF, leaving the editor and preview with different values.
+		if (voucher.status === 'draft' && lines.some(line =>
+			fields.some(field => lineBreak.test(line[field])))) return null;
+		const key = JSON.stringify([
+			companyId, identityId, voucher.reference, voucher.date, voucher.currency, voucher.status,
+			lines.map(({ account, debit, credit }) => [account, debit, credit])
+		]);
+		return { key, voucher, day, lines };
 	});
 
 	const uid = $props.id();
@@ -38,13 +52,12 @@
 	});
 
 	const blank = () => ({ account: '', debit: '', credit: '' });
-	const fields = ['account', 'debit', 'credit'] as const;
 	const sides = ['debit', 'credit'] as const;
 
 	const initialSheet = $derived.by(() => {
 		const source = session?.voucher;
 		const draft = source?.status === 'draft';
-		const lines = source?.lines.map(({ account, debit, credit }, key) => ({
+		const lines = session?.lines.map(({ account, debit, credit }, key) => ({
 			key, account, debit, credit
 		})) ?? [];
 		while (draft && lines.length < 2) lines.push({ key: lines.length, ...blank() });
@@ -53,7 +66,10 @@
 
 	// Seed server rendering too. A new session resets edits, review and reversal before DOM updates.
 	let sheet = $state.raw(untrack(() => initialSheet));
+	let prevKey = untrack(() => session?.key);
 	$effect.pre(() => {
+		if (prevKey === session?.key) return;
+		prevKey = session?.key;
 		sheet = initialSheet;
 	});
 
@@ -73,6 +89,11 @@
 			.filter(Boolean).join(' · ');
 	});
 
+	function guardTransfer(event: ClipboardEvent | DragEvent) {
+		const data = 'clipboardData' in event ? event.clipboardData : event.dataTransfer;
+		if (lineBreak.test(data?.getData('text/plain') ?? '')) event.preventDefault();
+	}
+
 	function change(index: number, field: keyof VoucherLine, value: string) {
 		if (!editing) return;
 		const lines = sheet.lines.slice();
@@ -82,14 +103,14 @@
 
 	async function resize(remove?: number) {
 		if (!editing || (remove !== undefined && sheet.lines.length <= 2)) return;
-		const source = session;
+		const source = session?.key;
 		const lines = sheet.lines.slice();
 		if (remove === undefined) lines.push({ key: lines[lines.length - 1].key + 1, ...blank() });
 		else lines.splice(remove, 1);
 		sheet = { ...sheet, lines };
 		const next = lines[Math.min(remove ?? lines.length, lines.length - 1)];
 		await tick();
-		if (editing && session === source) document.getElementById(uid + '-account-' + next.key)?.focus();
+		if (editing && session?.key === source) document.getElementById(uid + '-account-' + next.key)?.focus();
 	}
 
 	function toggleReview() {
@@ -110,24 +131,21 @@
 			{#if revoked}
 				<p role="status">{copy.revoked}</p>
 			{:else if session}
-				{#key session}
-					{@render content(session.voucher)}
+				{#key session.key}
+					{@render content(session.voucher, session.day)}
 				{/key}
 			{/if}
 		</Card>
 	</section>
 {/if}
 
-{#snippet content(source: Voucher)}
-	{@const day = Date.parse(source.date + 'T00:00:00Z')}
+{#snippet content(source: Voucher, day: number)}
 	<div class="sheet">
 		<header>
 			<h2 id={uid}>{copy.title} <bdi>{source.reference}</bdi></h2>
 			<Badge dot variant={sheet.draft ? 'info' : 'success'}
 				label={sheet.draft ? copy.draft : copy.posted} />
-			{#if Number.isFinite(day)}
-				<time datetime={source.date}>{copy.date.format(day)}</time>
-			{/if}
+			<time datetime={source.date}>{copy.date.format(day)}</time>
 		</header>
 		<p id="{uid}-units">{copy.units} · <bdi>{source.currency}</bdi></p>
 		<p>{editing ? copy.instructions : sheet.draft ? copy.local : copy.locked}</p>
@@ -192,7 +210,7 @@
 							{#each fields as field (field)}
 								{@const amount = field !== 'account'}
 								{@const invalid = issue?.fields.includes(field)}
-								<td class="field" class:amount>
+								<td class="field" class:amount onpaste={guardTransfer} ondrop={guardTransfer}>
 									<Input id="{uid}-{field}-{line.key}"
 										aria-label="{copy[field]} {i + 1}"
 										aria-describedby={[

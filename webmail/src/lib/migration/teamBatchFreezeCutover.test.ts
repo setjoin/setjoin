@@ -128,6 +128,17 @@ describe('H09 synthetic team batch freeze and cutover', () => {
 			.toBe('cutover');
 	});
 
+	it('rejects malformed inventories rather than treating them as empty or complete', () => {
+		const transfer = { ...sourceSessions, activeIds: [], handoffs: [] };
+		Reflect.set(transfer, 'activeIds', '');
+		expectBlocked({ sourceSessions: transfer }, 'source-sessions');
+		expectBlocked({ action: 'rollback', rollback: { ...rollback, targetSessions: transfer } }, 'rollback');
+		const change = { ...changes[1] };
+		Reflect.set(change, 'fileReferenceIds', '');
+		expectBlocked({ changes: [changes[0], change, changes[2]] }, 'file-reference');
+		expectBlocked({ scan: { ...scan, results: Array<CheckedChange>(1) } }, 'change-mismatch');
+	});
+
 	it('requires a complete full scan when a reliable delta is unavailable', () => {
 		expectBlocked({ reliableDelta: false }, 'full-scan-required');
 		const full = { ...scan, mode: 'full' } as const;

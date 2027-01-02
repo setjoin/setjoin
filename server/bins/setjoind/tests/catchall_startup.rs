@@ -1,15 +1,9 @@
 //! Operator seams: native catch-alls without Go, both rollbacks and build refusal.
-use crate::common;
-use common::BoxError;
+use crate::common::{self, mux_oracle::catchall_oracle as assets, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_edge_contract::routes::{edge_routes, Target};
-use std::{
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-};
-#[path = "catchall_oracle/assets.rs"]
-mod assets;
+use std::process::{Child, Command, Stdio};
 
 fn ledger(text: &str) {
     use std::io::Write;

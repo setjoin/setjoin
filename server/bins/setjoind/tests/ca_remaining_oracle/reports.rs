@@ -199,14 +199,18 @@ impl Fixture<'_> {
                 json!({"window":"7d","window_has_data":scaled!=0,"matched":3*scaled,"would_block":2*scaled,"would_step_up":scaled,"would_notify":0,"distinct_users":2*scaled,"would_block_admins":scaled})
             }
             "simulate" => {
-                let excluded = label == "from-signin";
+                let excluded = matches!(label, "from-signin" | "signin-grants");
                 let mut beta = json!({"policy_id":POL_B,"name":"ca2-beta","priority":9702,"scope":"user","outcome":"excluded"});
                 let mut delta = json!({"policy_id":POL_D,"name":"ca2-delta","priority":9704,"scope":"global","outcome":"excluded"});
                 if excluded {
                     json!({"matched_policy":null,"decision":"applied","evaluated":[beta,delta]})
                 } else {
-                    beta["outcome"] = json!("skipped");
-                    beta["first_failed"] = json!("scope:user");
+                    if label == "signin-override" {
+                        beta["outcome"] = json!("would_block");
+                    } else {
+                        beta["outcome"] = json!("skipped");
+                        beta["first_failed"] = json!("scope:user");
+                    }
                     delta["outcome"] = json!("applied");
                     json!({"matched_policy":POL_D,"decision":"allow","grants":[{"type":"allow"}],"evaluated":[beta,delta]})
                 }

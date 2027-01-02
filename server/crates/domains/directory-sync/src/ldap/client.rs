@@ -294,12 +294,11 @@ impl LdapClient {
                 status.rc, status.text
             )));
         }
-        let users = entries
+        entries
             .into_iter()
             .take(max_entries)
             .map(|e| self.user_from_entry(&SearchEntry::construct(e)))
-            .collect();
-        Ok(users)
+            .collect()
     }
 
     /// Paged subtree search for user entries, then manager anchor resolution.
@@ -319,7 +318,10 @@ impl LdapClient {
             .paged(ldap, text, self.attrs(), page)
             .await
             .map_err(|e| ClientError::Search(format!("LDAP search: {e}")))?;
-        let mut users: Vec<LdapUser> = entries.iter().map(|e| self.user_from_entry(e)).collect();
+        let mut users = entries
+            .iter()
+            .map(|e| self.user_from_entry(e))
+            .collect::<Result<Vec<_>, _>>()?;
         self.resolve_manager_subjects(ldap, &mut users).await?;
         Ok(users)
     }
@@ -334,9 +336,32 @@ impl LdapClient {
         search_paged(ldap, &self.base_dn, filter_text, attrs, page, None).await
     }
 
-    fn user_from_entry(&self, entry: &SearchEntry) -> LdapUser {
+    fn user_from_entry(&self, entry: &SearchEntry) -> Result<LdapUser, ClientError> {
+        validate_text(entry, None)?;
+        for name in USER_ATTRS {
+            validate_scalar(entry, name)?;
+        }
+        if !self.subject_attribute.is_empty() {
+            validate_scalar(entry, &self.subject_attribute)?;
+        }
+        let lock = text_value(entry, "nsAccountLock");
+        let locked_at = text_value(entry, "pwdAccountLockedTime");
+        if lock.is_some_and(|value| !matches!(value, "TRUE" | "FALSE")) {
+            return Err(ClientError::Search("LDAP: invalid nsAccountLock".into()));
+        }
+        if locked_at == Some("") {
+            return Err(ClientError::Search(
+                "LDAP: invalid pwdAccountLockedTime".into(),
+            ));
+        }
+        let uac = text_value(entry, "userAccountControl");
+        if uac.is_some_and(|value| parse_int64(value).is_none()) {
+            return Err(ClientError::Search(
+                "LDAP: invalid userAccountControl".into(),
+            ));
+        }
         let get = |name: &str| first_value(entry, name);
-        LdapUser {
+        Ok(LdapUser {
             dn: entry.dn.clone(),
             manager_dn: get("manager"),
             email: get("mail"),
@@ -350,12 +375,12 @@ impl LdapClient {
             modify_stamp: get("modifyTimestamp"),
             immutable_subject: get(&self.subject_attribute),
             disabled: entry_disabled(
-                &get("nsAccountLock"),
-                &get("pwdAccountLockedTime"),
-                &get("userAccountControl"),
+                lock.unwrap_or_default(),
+                locked_at.unwrap_or_default(),
+                uac.unwrap_or_default(),
             ),
             manager_subject: String::new(),
-        }
+        })
     }
 
     async fn resolve_manager_subjects(
@@ -395,6 +420,8 @@ impl LdapClient {
             }
             for entry in entries {
                 let entry = SearchEntry::construct(entry);
+                validate_text(&entry, None)?;
+                validate_scalar(&entry, &self.subject_attribute)?;
                 let subject = first_value(&entry, &self.subject_attribute);
                 if !subject.is_empty() {
                     by_dn.insert(normalize_dn(&entry.dn), subject);
@@ -429,7 +456,7 @@ impl LdapClient {
             if !valid_attribute_name(attribute) {
                 return Err(format!("invalid LDAP subject attribute {attribute:?}"));
             }
-            if !seen.insert(attribute.as_str()) {
+            if !seen.insert(attribute.to_ascii_lowercase()) {
                 return Err(format!("duplicate LDAP subject attribute {attribute:?}"));
             }
         }
@@ -442,6 +469,9 @@ impl LdapClient {
             .paged(ldap, text, candidates.to_vec(), 500)
             .await
             .map_err(|e| format!("LDAP immutable-anchor discovery: {e}"))?;
+        for entry in &entries {
+            validate_text(entry, None).map_err(|e| e.to_string())?;
+        }
         Ok(discovery_facts(&entries, candidates))
     }
 }
@@ -458,9 +488,10 @@ pub(crate) async fn search_paged(
 ) -> Result<Vec<SearchEntry>, String> {
     let canonical =
         filter::compile(filter_text).ok_or("LDAP Result Code 201 \"Filter Compile Error\"")?;
+    let page = i32::try_from(page).map_err(|_| "LDAP page size exceeds maxInt")?;
     let adapters: Vec<Box<dyn Adapter<'_, _, _>>> = vec![
         Box::new(EntriesOnly::new()),
-        Box::new(PagedResults::new(page as i32)),
+        Box::new(PagedResults::new(page)),
     ];
     let handle = match time_limit {
         Some(seconds) => ldap
@@ -483,16 +514,54 @@ pub(crate) async fn search_paged(
     Ok(out)
 }
 
-pub(crate) fn first_value(entry: &SearchEntry, name: &str) -> String {
+// ldap3 stores undecodable attributes separately. Treating these as absent
+// can turn an unreadable lock flag into an enabled account.
+pub(crate) fn validate_text(entry: &SearchEntry, binary: Option<&str>) -> Result<(), ClientError> {
+    if entry
+        .bin_attrs
+        .keys()
+        .any(|key| binary.is_none_or(|name| !key.eq_ignore_ascii_case(name)))
+    {
+        return Err(ClientError::Search("LDAP attribute is not UTF-8".into()));
+    }
+    Ok(())
+}
+
+// LDAP values are unordered. Require one unoptioned description with one
+// value when present, so an optioned lock or anchor cannot appear absent.
+pub(crate) fn validate_scalar(entry: &SearchEntry, name: &str) -> Result<(), ClientError> {
+    let text = entry.attrs.iter().map(|(key, values)| (key, values.len()));
+    let binary = entry
+        .bin_attrs
+        .iter()
+        .map(|(key, values)| (key, values.len()));
+    let mut counts = text.chain(binary).filter(|(key, _)| {
+        key.split(';')
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case(name))
+    });
+    match (counts.next(), counts.next()) {
+        (None, None) => Ok(()),
+        (Some((key, 1)), None) if key.eq_ignore_ascii_case(name) => Ok(()),
+        _ => Err(ClientError::Search(format!(
+            "ambiguous LDAP attribute {name}"
+        ))),
+    }
+}
+
+pub(crate) fn text_value<'a>(entry: &'a SearchEntry, name: &str) -> Option<&'a str> {
     if name.is_empty() {
-        return String::new();
+        return None;
     }
     entry
         .attrs
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .and_then(|(_, v)| v.first().cloned())
-        .unwrap_or_default()
+        .and_then(|(_, v)| v.first().map(String::as_str))
+}
+
+pub(crate) fn first_value(entry: &SearchEntry, name: &str) -> String {
+    text_value(entry, name).unwrap_or_default().to_owned()
 }
 
 /// Known `normalized dn -> subject` from the page, and the manager DNs still unknown.
@@ -545,6 +614,9 @@ fn discovery_facts(entries: &[SearchEntry], candidates: &[String]) -> Vec<Anchor
             };
             let mut values: HashMap<String, usize> = HashMap::new();
             for entry in entries {
+                if validate_scalar(entry, attribute).is_err() {
+                    continue;
+                }
                 let value = first_value(entry, attribute);
                 if value.is_empty() {
                     continue;
@@ -566,6 +638,117 @@ fn discovery_facts(entries: &[SearchEntry], candidates: &[String]) -> Vec<Anchor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_sync_fields_fail_and_cannot_qualify_as_anchors() {
+        let mut client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        client.set_subject_attribute("entryUUID").unwrap();
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::from([("entryUUID".into(), vec!["a".into()])]),
+            bin_attrs: HashMap::new(),
+        };
+        let candidates = ["entryUUID".into()];
+        assert!(discovery_facts(std::slice::from_ref(&entry), &candidates)[0].ready);
+        for (key, values) in [
+            (
+                "modifyTimestamp",
+                vec!["20260101000000Z", "20260102000000Z"],
+            ),
+            ("nsAccountLock", vec!["FALSE", "TRUE"]),
+            ("nsAccountLock", vec![]),
+            ("pwdAccountLockedTime", vec![]),
+            ("userAccountControl", vec![]),
+            ("mail", vec!["a@example.org", "b@example.org"]),
+            ("manager", vec!["cn=Bob", "cn=Carol"]),
+            ("NSAccountLock;lang-en", vec!["TRUE"]),
+            ("userAccountControl;range=0-*", vec!["514"]),
+            ("ENTRYuuid", vec!["b"]),
+            ("entryUUID;binary", vec!["b"]),
+        ] {
+            let values = values.into_iter().map(String::from).collect();
+            entry.attrs.insert(key.into(), values);
+            assert!(matches!(
+                client.user_from_entry(&entry),
+                Err(ClientError::Search(_))
+            ));
+            if key == "ENTRYuuid" || key == "entryUUID;binary" {
+                assert!(!discovery_facts(std::slice::from_ref(&entry), &candidates)[0].ready);
+            }
+            entry.attrs.remove(key);
+        }
+        assert_eq!(
+            client.user_from_entry(&entry).unwrap().immutable_subject,
+            "a"
+        );
+    }
+
+    #[test]
+    fn undecodable_user_attributes_are_not_missing_values() {
+        let client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        for name in ["nsAccountLock", "modifyTimestamp", "mail"] {
+            let entry = SearchEntry {
+                dn: "cn=Alice".into(),
+                attrs: HashMap::new(),
+                bin_attrs: HashMap::from([(name.into(), vec![vec![0xff]])]),
+            };
+            assert!(matches!(
+                client.user_from_entry(&entry),
+                Err(ClientError::Search(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_lock_attributes_cannot_enable_an_ldap_user() {
+        let client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::new(),
+        };
+        for (name, value, disabled) in [
+            ("NSACCOUNTLOCK", "", None),
+            ("nsAccountLock", "true", None),
+            ("nsAccountLock", "invalid", None),
+            ("pwdAccountLockedTime", "", None),
+            ("nsAccountLock", "FALSE", Some(false)),
+            ("nsAccountLock", "TRUE", Some(true)),
+            ("pwdAccountLockedTime", "20260101000000Z", Some(true)),
+        ] {
+            entry.attrs.insert(name.into(), vec![value.into()]);
+            let result = client.user_from_entry(&entry);
+            match disabled {
+                None => assert!(matches!(result, Err(ClientError::Search(_)))),
+                Some(expected) => assert!(matches!(result, Ok(user) if user.disabled == expected)),
+            }
+            entry.attrs.remove(name);
+        }
+    }
+
+    #[test]
+    fn malformed_account_control_cannot_enable_an_ldap_user() {
+        let client = LdapClient::new("directory.example.org", 636, true, "", "", "");
+        let mut entry = SearchEntry {
+            dn: "cn=Alice".into(),
+            attrs: HashMap::new(),
+            bin_attrs: HashMap::new(),
+        };
+        assert!(matches!(client.user_from_entry(&entry), Ok(user) if !user.disabled));
+        for value in ["", "invalid", "9223372036854775808"] {
+            entry
+                .attrs
+                .insert("USERACCOUNTCONTROL".into(), vec![value.into()]);
+            assert!(matches!(
+                client.user_from_entry(&entry),
+                Err(ClientError::Search(_))
+            ));
+        }
+        entry
+            .attrs
+            .insert("USERACCOUNTCONTROL".into(), vec!["514".into()]);
+        assert!(matches!(client.user_from_entry(&entry), Ok(user) if user.disabled));
+    }
 
     #[test]
     fn lock_states() {

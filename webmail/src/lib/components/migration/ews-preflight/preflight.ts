@@ -94,7 +94,7 @@ function positive(value: number) {
 }
 
 function digest(value: string) {
-	return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+	return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
 }
 
 function validVersion(version: FenceVersion) {

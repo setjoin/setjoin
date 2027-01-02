@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { describe, expect, it } from 'vitest';
 import {
 	DEFAULT_VIEWPORT_MODE, nextViewportSequence, openWasmViewport,
@@ -95,6 +96,21 @@ describe('PdfSet offline viewport qualification', () => {
 		expect(() => nextViewportSequence(last)).toThrow('SequenceExhausted');
 	});
 
+	it('rejects malformed sequence fields without consuming a different request', () => {
+		const view = open();
+		const { sequence } = view.begin(render, extent);
+		const invalid = [0, -1, 1.5, NaN, Infinity, 2 ** 32, '1', null];
+		for (const token of invalid) {
+			expect(() => view.finish({ kind: 'tile', sequence: token, tile }, usage)).toThrow('InvalidReply');
+		}
+		expect(view.finish(success(sequence), usage)).toEqual(tile);
+		for (const token of invalid) {
+			expect(() => view.validate({ kind: 'selectionHitTest', sequence: token, point: extent }))
+				.toThrow('InvalidMessage');
+		}
+		view.validate({ kind: 'selectionHitTest', sequence, point: extent });
+	});
+
 	it('supersedes every render, rejects replay and cancels pending or ready frames', () => {
 		const view = open();
 		const first = view.begin(render, extent);
@@ -154,9 +170,50 @@ describe('PdfSet offline viewport qualification', () => {
 		view.validate(Object.assign(Object.create(null), { kind: 'selectionHitTest', sequence, point: extent }));
 	});
 
+	it('consumes a matching sequence even on a malformed reply envelope', () => {
+		const view = open();
+		const { sequence } = view.begin(render, extent);
+		const malformed = Object.assign([], success(sequence));
+		expect(() => view.finish(malformed, usage)).toThrow('InvalidReply');
+		expect(() => view.finish(success(sequence), usage)).toThrow('Stale');
+
+		const next = view.begin(render, extent);
+		expect(() => view.finish(malformed, usage)).toThrow('Stale');
+		expect(view.finish(success(next.sequence), usage)).toEqual(tile);
+	});
+
+	it('cannot publish an old tile over a render started while reading the result', () => {
+		const view = open();
+		const first = view.begin(render, extent);
+		const smaller = { x: 100, y: 100 };
+		let sequence = 0;
+		const superseded = new Proxy(tile, {
+			get(target, key) {
+				if (key === 'width') sequence = view.begin({ ...render, page: 2 }, smaller).sequence;
+				return Reflect.get(target, key);
+			}
+		});
+		expect(() => view.finish({ ...success(first.sequence), tile: superseded }, usage)).toThrow('Stale');
+		const hit = { kind: 'selectionHitTest', sequence, point: extent };
+		expect(() => view.validate(hit)).toThrow('NotReady');
+		expect(view.finish(success(sequence), usage)).toEqual(tile);
+		expect(() => view.validate(hit)).toThrow('InvalidGeometry');
+	});
+
+	it('rejects an interaction if its frame is retired while reading the point', () => {
+		const { view, sequence } = ready();
+		const point = new Proxy(extent, {
+			get(target, key) {
+				if (key === 'x') view.retire(sequence);
+				return Reflect.get(target, key);
+			}
+		});
+		expect(() => view.validate({ kind: 'selectionHitTest', sequence, point })).toThrow('Stale');
+	});
+
 	it('uses the same values for validation, tile output and copy verification', () => {
 		function singleRead<T extends object>(value: T): T {
-			const seen = new Set<PropertyKey>();
+			const seen = new SvelteSet<PropertyKey>();
 			return new Proxy(value, {
 				get(target, key) {
 					if (seen.has(key)) throw new Error(`Repeated read of ${String(key)}`);
@@ -196,6 +253,8 @@ describe('PdfSet offline viewport qualification', () => {
 			const message = Object.defineProperty({ ...save }, field, accessor);
 			expect(() => view.validate(message, evidence)).toThrow('InvalidMessage');
 		}
+		const receipt = Object.defineProperty({ ...evidence }, 'copySha256', accessor);
+		expect(() => view.validate(save, receipt)).toThrow('AuditRequired');
 		const message = Object.defineProperty(save, 'copySha256', accessor);
 		expect(() => view.validate(message, evidence)).toThrow('AuditRequired');
 	});
@@ -225,6 +284,7 @@ describe('PdfSet offline viewport qualification', () => {
 			binding: { scope: 'Editor', command: 'FocusNext', shortcut, announcement: 'Next region' }
 		} satisfies ViewportInteraction;
 		view.validate(mirror);
+		view.validate({ ...mirror, binding: { ...mirror.binding, announcement: '頁\u{e0100}' } });
 		for (const [key, shift, command] of [
 			['Tab', true, 'FocusPrevious'], ['Home', false, 'FocusFirst'], ['End', false, 'FocusLast'],
 			['ArrowLeft', false, 'FocusPrevious'], ['ArrowUp', false, 'FocusPrevious'],
@@ -240,7 +300,8 @@ describe('PdfSet offline viewport qualification', () => {
 			{ shortcut: { ...shortcut, key: 'Home' } }, { shortcut: { ...shortcut, key: 'End' } },
 			{ shortcut: { ...shortcut, key: 'Tab', shift: true } },
 			{ shortcut: { ...shortcut, key: 'ArrowUp' }, command: 'FocusLast' },
-			{ announcement: '\u200b' }, { announcement: '\u202ehidden' }, { announcement: '頁'.repeat(86) }
+			{ announcement: '\u200b' }, { announcement: '\u{e0100}' }, { announcement: ' \u2061 ' },
+			{ announcement: '\u202ehidden' }, { announcement: '頁'.repeat(86) }
 		]) {
 			expect(() => view.validate({ ...mirror, binding: { ...mirror.binding, ...change } }))
 				.toThrow('InvalidMirror');
@@ -284,6 +345,8 @@ describe('PdfSet offline viewport qualification', () => {
 		const { view, sequence } = ready();
 		const save = { kind: 'saveRedactedCopy', sequence, copySha256 };
 		expect(() => view.validate({ ...save, audit }, evidence)).toThrow('AuditRequired');
+		const inherited: CopyAudit = Object.assign(Object.create({ copySha256 }), { method: 'true_burn', audit });
+		expect(() => view.validate(save, inherited)).toThrow('AuditRequired');
 		for (const receipt of [
 			undefined, { ...evidence, audit: undefined }, { ...evidence, method: 'overlay' as const },
 			{ ...evidence, copySha256: tile.sha256 }, { ...evidence, audit: { ...audit, passed: false } },

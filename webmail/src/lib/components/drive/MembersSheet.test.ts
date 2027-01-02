@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, within } from '@testing-library/svelte/svelte5';
 import MembersSheet from './MembersSheet.svelte';
 import type { DriveMember } from '$lib/drive/api';
@@ -62,8 +63,8 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 	});
 
 	it('searches by directory identity, grants the selected member, and reloads', async () => {
-		listMembers.mockResolvedValue([]);
-		grantMember.mockResolvedValue(undefined);
+		listMembers.mockResolvedValueOnce([]).mockResolvedValueOnce([member()]);
+		grantMember.mockResolvedValue({ status: 'granted' });
 		directorySearch.mockResolvedValue([candidate()]);
 		render(MembersSheet, { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() });
 		await vi.waitFor(() => expect(listMembers).toHaveBeenCalledWith(3));
@@ -75,6 +76,9 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Add member' }));
 		await vi.waitFor(() => expect(grantMember).toHaveBeenCalledWith(3, 9, 'viewer'));
 		await vi.waitFor(() => expect(listMembers).toHaveBeenCalledTimes(2));
+		// A grant can be revoked before the refresh. Only the returned roster counts.
+		expect(await screen.findByText('Bob')).toBeVisible();
+		expect(screen.queryByText('Alice')).toBeNull();
 	});
 
 	it('filters current members from directory results', async () => {
@@ -93,10 +97,72 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 
 	it('does not search until the query has at least two characters', async () => {
 		listMembers.mockResolvedValue([]);
+		directorySearch.mockResolvedValue([]);
 		render(MembersSheet, { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() });
-		await fireEvent.input(screen.getByPlaceholderText('Search by name or email'), { target: { value: 'a' } });
-		await Promise.resolve();
+		const input = screen.getByPlaceholderText('Search by name or email');
+		await fireEvent.input(input, { target: { value: 'a' } });
+		await fireEvent.input(input, { target: { value: ' \u{20000} ' } });
 		expect(directorySearch).not.toHaveBeenCalled();
+		await fireEvent.input(input, { target: { value: ' \u{20000}a ' } });
+		expect(directorySearch.mock.calls).toEqual([['\u{20000}a', 8]]);
+	});
+
+	it('only offers decimal directory IDs after the current roster excludes existing members', async () => {
+		const roster = Promise.withResolvers<DriveMember[]>();
+		listMembers.mockReturnValue(roster.promise);
+		directorySearch.mockResolvedValue([
+			candidate({ id: '7', displayName: 'Existing' }),
+			candidate({ id: '1e2', displayName: 'Exponent' }),
+			candidate({ id: '0xA', displayName: 'Hex' }),
+			candidate(),
+		]);
+		render(MembersSheet, { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() });
+		await fireEvent.input(screen.getByPlaceholderText('Search by name or email'), { target: { value: 'example' } });
+		await tick();
+		expect(screen.queryByRole('list', { name: 'Search results' })).toBeNull();
+		roster.resolve([member()]);
+		const results = within(await screen.findByRole('list', { name: 'Search results' }));
+		expect(results.getAllByRole('button')).toHaveLength(1);
+		expect(results.getByRole('button', { name: /Alice/ })).toBeTruthy();
+	});
+
+	it('cannot revoke a stale roster entry in another space, even after a failed reload', async () => {
+		const old = Promise.withResolvers<DriveMember[]>();
+		listMembers.mockReturnValueOnce(old.promise).mockResolvedValueOnce([member({ displayName: 'Current' })])
+			.mockRejectedValueOnce(new Error('offline'));
+		const props = { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() };
+		const { rerender } = render(MembersSheet, props);
+		await rerender({ ...props, spaceId: 4 });
+		await screen.findByText('Current');
+		old.resolve([member()]);
+		await tick();
+		expect(screen.queryByText('Bob')).toBeNull();
+		expect(screen.getByText('Current')).toBeTruthy();
+		await rerender({ ...props, spaceId: 5 });
+		await screen.findByRole('alert');
+		expect(screen.queryByText('Current')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Remove member' })).toBeNull();
+	});
+
+	it('does not clear another space’s selection or refresh its roster after a late grant', async () => {
+		const grant = Promise.withResolvers<void>();
+		listMembers.mockResolvedValue([]);
+		grantMember.mockReturnValue(grant.promise);
+		directorySearch.mockResolvedValueOnce([candidate()]).mockResolvedValueOnce([candidate({ id: '10', displayName: 'Carol' })]);
+		const props = { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() };
+		const { rerender } = render(MembersSheet, props);
+		await fireEvent.input(screen.getByPlaceholderText('Search by name or email'), { target: { value: 'alice' } });
+		await fireEvent.click(await screen.findByRole('button', { name: /Alice/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Add member' }));
+		expect(grantMember).toHaveBeenCalledWith(3, 9, 'viewer');
+		await rerender({ ...props, spaceId: 4 });
+		await fireEvent.input(screen.getByPlaceholderText('Search by name or email'), { target: { value: 'carol' } });
+		await fireEvent.click(await screen.findByRole('button', { name: /Carol/ }));
+		grant.resolve();
+		await tick();
+		expect(screen.getByText('Carol')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Add member' })).toBeEnabled();
+		expect(listMembers).toHaveBeenCalledTimes(2);
 	});
 
 	it('ignores a stale search response after a newer query resolves', async () => {
@@ -167,6 +233,15 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 		expect((screen.getByRole('button', { name: 'Add member' }) as HTMLButtonElement).disabled).toBe(true);
 	});
 
+	it.each([0, 1.5, Number.MAX_SAFE_INTEGER + 1, 7])('rejects an invalid or duplicate roster identity %s before enabling changes', async userId => {
+		listMembers.mockResolvedValue([member(), member({ userId, email: 'me@example.com', displayName: 'Me' })]);
+		render(MembersSheet, { open: true, spaceId: 3, isManager: true, selfEmail: 'me@example.com', onClose: vi.fn() });
+		await screen.findByRole('alert');
+		expect(screen.queryByRole('button', { name: 'Remove member' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Leave space' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Add member' })).toBeDisabled();
+	});
+
 	it('revokes a member', async () => {
 		listMembers.mockResolvedValue([member()]);
 		revokeMember.mockResolvedValue(undefined);
@@ -176,15 +251,40 @@ describe('MembersSheet (Task 15: self-fetch)', () => {
 		await vi.waitFor(() => expect(revokeMember).toHaveBeenCalledWith(3, 7));
 	});
 
+	it('keeps a rejected leave open for retry and submits only once while pending', async () => {
+		const leave = Promise.withResolvers<void>();
+		listMembers.mockResolvedValue([member({ email: 'me@example.com' })]);
+		revokeMember.mockReturnValueOnce(leave.promise).mockResolvedValueOnce(undefined);
+		const onClose = vi.fn();
+		const onLeft = vi.fn();
+		render(MembersSheet, { open: true, spaceId: 3, isManager: false, selfEmail: 'me@example.com', onClose, onLeft });
+		const button = await screen.findByRole('button', { name: 'Leave space' });
+		await fireEvent.click(button);
+		await fireEvent.click(button);
+		expect(revokeMember).toHaveBeenCalledTimes(1);
+		leave.reject(new Error('offline'));
+		await screen.findByRole('alert');
+		expect(onClose).not.toHaveBeenCalled();
+		expect(onLeft).not.toHaveBeenCalled();
+		await fireEvent.click(button);
+		await vi.waitFor(() => expect(onLeft).toHaveBeenCalledOnce());
+		expect(onClose).toHaveBeenCalledOnce();
+		expect(listMembers).toHaveBeenCalledOnce();
+	});
+
 	it('leaving calls onClose and onLeft after revoking self', async () => {
+		const leave = Promise.withResolvers<void>();
 		listMembers.mockResolvedValue([member({ userId: 1, email: 'me@example.com', role: 'editor' })]);
-		revokeMember.mockResolvedValue(undefined);
+		revokeMember.mockReturnValueOnce(leave.promise);
 		const onClose = vi.fn();
 		const onLeft = vi.fn();
 		render(MembersSheet, { open: true, spaceId: 3, isManager: false, selfEmail: 'me@example.com', onClose, onLeft });
 		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Leave space' })).toBeTruthy());
 		await fireEvent.click(screen.getByRole('button', { name: 'Leave space' }));
 		await vi.waitFor(() => expect(revokeMember).toHaveBeenCalledWith(3, 1));
+		await fireEvent.click(screen.getByLabelText('Close'));
+		expect(onClose).not.toHaveBeenCalled();
+		leave.resolve();
 		await vi.waitFor(() => expect(onClose).toHaveBeenCalled());
 		expect(onLeft).toHaveBeenCalled();
 	});

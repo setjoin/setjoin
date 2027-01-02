@@ -1,6 +1,7 @@
 //! Pinned XLSX editing through the Office save contract.
 #![forbid(unsafe_code)]
 
+use crate::external_editor::valid_lock;
 use crate::{deadline, decode, invalid, sql, token_hash, token_hash_bytes, user_envelope, Launch};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -63,6 +64,13 @@ pub struct Edit {
     edited_sheets: Option<Value>,
 }
 
+pub(super) fn valid_filename(name: &str) -> bool {
+    !name.contains(['/', '\\', '\0'])
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.trim().is_empty() && ext.eq_ignore_ascii_case("xlsx"))
+}
+
 fn identity(book: &Workbook) -> Value {
     let sheets: Vec<_> = book
         .sheets()
@@ -92,8 +100,18 @@ fn read(bytes: &[u8]) -> Result<Workbook, Refusal> {
     if count > LIMITS.max_entries {
         return Err(Refusal::Limit);
     }
+    let directory_size = u32::from_le_bytes([end[12], end[13], end[14], end[15]]);
+    let directory_offset = u32::from_le_bytes([end[16], end[17], end[18], end[19]]);
+    if u64::from(directory_offset) + u64::from(directory_size) != (bytes.len() - 22) as u64
+        || bytes[bytes.len().saturating_sub(42)..].starts_with(b"PK\x06\x07")
+    {
+        return Err(Refusal::InvalidPackage);
+    }
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|_| Refusal::InvalidPackage)?;
-    if archive.len() != count || archive.offset() != 0 {
+    if archive.len() != count
+        || archive.offset() != 0
+        || archive.central_directory_start() != u64::from(directory_offset)
+    {
         return Err(Refusal::InvalidPackage);
     }
     // Detect hidden local entries, overlapping data and ambiguous names
@@ -129,21 +147,21 @@ fn calculate(book: &mut Workbook) -> Result<(), Refusal> {
     let report = book.recalculate()?;
     // C01 reports some unsupported expressions as native error results.
     // Never accept input caches as proof of a successful computation.
-    if report.has_cycles()
-        || report.recalculated != report.total_formulas
-        || book.sheets().iter().enumerate().any(|(index, s)| {
-            s.cells().any(|(addr, c)| {
-                c.is_formula()
-                    && matches!(
-                        book.effective_value(index, addr),
-                        None | Some(CellValue::Error(_))
-                    )
-            })
-        })
-    {
+    if report.has_cycles() || report.recalculated != report.total_formulas {
         return Err(Refusal::FormulaError);
     }
-    Ok(())
+    let mut result_text = 0usize;
+    for (index, sheet) in book.sheets().iter().enumerate() {
+        for (addr, cell) in sheet.cells() {
+            if cell.is_formula() {
+                match book.effective_value(index, addr) {
+                    None | Some(CellValue::Error(_)) => return Err(Refusal::FormulaError),
+                    Some(value) => result_text = result_text.saturating_add(cell_text_bytes(value)),
+                }
+            }
+        }
+    }
+    check_usage(book, None, result_text)
 }
 
 fn cell_text_bytes(value: &CellValue) -> usize {
@@ -235,12 +253,7 @@ impl Edit {
         if p["canWrite"] != true || positive("versionId")? != expected_base_version_id {
             return Err(Refusal::InvalidLaunch);
         }
-        if p["contentType"] != CONTENT_TYPE
-            || !p["name"].as_str().is_some_and(|name| {
-                name.rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xlsx"))
-            })
-        {
+        if p["contentType"] != CONTENT_TYPE || !p["name"].as_str().is_some_and(valid_filename) {
             return Err(Refusal::WrongFormat);
         }
         let source_content_sha256 = token_hash_bytes(bytes);
@@ -316,7 +329,7 @@ impl Edit {
         formula: &str,
     ) -> Result<(), Refusal> {
         check_usage(&self.workbook, Some((sheet, addr)), formula.len())?;
-        self.apply(|book| book.set_formula(sheet, addr, formula))
+        self.apply_style_edit(|book| book.set_formula(sheet, addr, formula))
     }
 
     pub fn set_format(
@@ -404,7 +417,7 @@ impl Edit {
     /// Freeze a deterministic retry payload before starting any I/O.
     pub fn prepare(&mut self) -> Result<Prepared, Refusal> {
         let sheets = self.edited_sheets.as_ref().unwrap_or(&self.pin.sheets);
-        let bytes = checked_bytes(&mut self.workbook, sheets)?;
+        let bytes = checked_bytes(&mut self.workbook.clone(), sheets)?;
         let sha = token_hash_bytes(&bytes);
         let manifest = json!([{"sha256":sha, "size":bytes.len(), "xlsx":sheets}]).to_string();
         if manifest.len() > MAX_MANIFEST {
@@ -455,18 +468,19 @@ impl Prepared {
     fn receipt(&self, result: Value) -> Result<Receipt, StatementFailure> {
         let version_id = result["versionId"]
             .as_i64()
-            .filter(|v| *v > 0)
+            .filter(|v| *v > self.pin.expected_base_version_id)
             .ok_or_else(invalid)?;
         let conflict = result["conflict"].as_bool().ok_or_else(invalid)?;
         let replayed = result["replayed"].as_bool().ok_or_else(invalid)?;
         let branch_id = match result.get("branchId") {
             Some(Value::Null) if !conflict => None,
-            Some(id) => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
-            None => return Err(invalid()),
+            Some(id) if conflict => Some(id.as_i64().filter(|v| *v > 0).ok_or_else(invalid)?),
+            _ => return Err(invalid()),
         };
         // V013 omits responseClass on replay.
         let class = if conflict { "branched" } else { "accepted" };
-        if !replayed && result["responseClass"] != class {
+        let check_class = !replayed || result.get("responseClass").is_some();
+        if check_class && result["responseClass"] != class {
             return Err(invalid());
         }
         Ok(Receipt {
@@ -541,15 +555,16 @@ impl Prepared {
             || key.contains('\0')
             || request.token.is_empty()
             || request.token.len() > 4096
-            || request.lock.is_some_and(|v| v.is_empty() || v.len() > 1024)
+            || request.lock.is_some_and(|v| !valid_lock(v.as_bytes()))
         {
             return CommandOutcome::RolledBack(Rejection::Body(invalid()));
         }
         let hash = token_hash(request.token);
         let lock = request.lock.map(token_hash);
         let env = user_envelope(user.user(), user.generation(), request.operation);
-        factory
-            .run_user_effect_write(user, &env, deadline(), async move |tx| {
+        let mut replay = None;
+        let outcome = factory
+            .run_user_effect_write(user, &env, deadline(), async |tx| {
                 tx.query_contract(&sql::HANDOFF_SPACE_LOCK, &[&pin.space])
                     .await?;
                 let rows = tx
@@ -563,8 +578,10 @@ impl Prepared {
                     .ok_or_else(invalid)?
                     .try_get(0)
                     .map_err(|_| invalid())?;
-                let path = if upload {
-                    Some(self.register(tx).await?)
+                let staged = if upload {
+                    let path = self.register(tx).await?;
+                    let before = crate::change_seq(tx, user.user(), &pin.launch_id).await?;
+                    Some((path, before))
                 } else {
                     None
                 };
@@ -593,12 +610,22 @@ impl Prepared {
                     return Err(invalid());
                 }
                 let receipt = self.receipt(decode(&rows)?)?;
-                if !receipt.replayed {
-                    promote(path.ok_or_else(invalid)?, &self.bytes).await?;
+                if receipt.replayed {
+                    if staged.is_some() {
+                        replay = Some(receipt);
+                        return Err(invalid());
+                    }
+                    return Ok(receipt);
                 }
+                let (path, before) = staged.ok_or_else(invalid)?;
+                if crate::change_seq(tx, user.user(), &pin.launch_id).await? <= before {
+                    return Err(invalid());
+                }
+                promote(path, &self.bytes).await?;
                 Ok(receipt)
             })
-            .await
+            .await;
+        crate::finish_save(outcome, replay)
     }
 }
 

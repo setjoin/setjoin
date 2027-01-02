@@ -249,6 +249,87 @@ describe('/agent/oauth/authorize consent page', () => {
 		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
 	});
 
+	it.each([
+		'client_id', 'redirect_uri', 'response_type', 'resource',
+		'code_challenge', 'code_challenge_method', 'scope', 'state',
+	])('rejects repeated %s before loading consent', async (name) => {
+		mocks.page.url.searchParams.append(name, 'second');
+		render(OAuthAuthorizePage);
+		expect(await screen.findByTestId('agent-oauth-error')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		expect(mocks.httpRequest).not.toHaveBeenCalled();
+		expect(mocks.fetchPasskeyCredentials).not.toHaveBeenCalled();
+	});
+
+	it('preserves opaque state through the preview and denial callback', async () => {
+		const state = ' +opaque &= value ';
+		mocks.page.url.searchParams.set('state', state);
+		mocks.httpRequest.mockImplementationOnce(async (path: string) =>
+			json({ ...PREVIEW_OK, state: new URL(path, mocks.page.url).searchParams.get('state') }),
+		);
+		render(OAuthAuthorizePage);
+		await fireEvent.click(await screen.findByTestId('agent-oauth-deny-btn'));
+		expect(assignSpy).toHaveBeenCalledTimes(1);
+		expect(new URL(String(assignSpy.mock.calls[0][0])).searchParams.getAll('state')).toEqual([state]);
+	});
+
+	it.each([
+		{ clientId: 'another-client' },
+		{ redirectUri: 'https://other.example.test/callback' },
+		{ resource: 'https://other.example.test/mcp' },
+		{ codeChallengeMethod: 'plain' },
+		{ state: 'another-request' },
+		{ scopes: 'mail:read' },
+		{ scopes: [null] },
+		{ scopes: [] },
+		{ scopes: ['mail:read'] },
+	])('withholds decisions for a mismatched or malformed preview %j', async (change) => {
+		mocks.httpRequest.mockResolvedValueOnce(json({ ...PREVIEW_OK, ...change }));
+		render(OAuthAuthorizePage);
+		expect(await screen.findByTestId('agent-oauth-error')).toBeVisible();
+		expect(screen.queryByTestId('agent-oauth-approve-btn')).toBeNull();
+		expect(screen.queryByTestId('agent-oauth-deny-btn')).toBeNull();
+		expect(assignSpy).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		'https://other.example.test/callback?code=one&state=st-ui-1',
+		`${PREVIEW_OK.redirectUri}?state=st-ui-1`,
+		`${PREVIEW_OK.redirectUri}?code=one&code=two&state=st-ui-1`,
+		`${PREVIEW_OK.redirectUri}?code=two&state=st-ui-1`,
+		`${PREVIEW_OK.redirectUri}?code=one&state=other`,
+		`${PREVIEW_OK.redirectUri}?code=one&state=st-ui-1&error=access_denied`,
+	])('locks an ambiguous approval without navigating to %s', async (redirectTo) => {
+		mocks.httpRequest.mockResolvedValueOnce(json(PREVIEW_OK))
+			.mockResolvedValueOnce(json({ ...PREVIEW_OK, code: 'one', redirectTo }));
+		render(OAuthAuthorizePage);
+		await fireEvent.click(await screen.findByTestId('agent-oauth-approve-btn'));
+		expect(await screen.findByTestId('agent-oauth-outcome-unknown')).toBeVisible();
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
+		expect(screen.getByTestId('agent-oauth-deny-btn')).toBeDisabled();
+		expect(assignSpy).not.toHaveBeenCalled();
+		expect(mocks.httpRequest).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['a+b', 'changed'])('checks the original callback query with label %s and no state', async (label) => {
+		const redirectUri = 'https://client.example.test/callback?label=a%20b';
+		const redirectTo = `https://client.example.test/callback?label=${label}&code=one&iss=https%3A%2F%2Fmail.example`;
+		mocks.page.url.searchParams.set('redirect_uri', redirectUri);
+		mocks.page.url.searchParams.delete('state');
+		const preview = { ...PREVIEW_OK, redirectUri, state: null };
+		mocks.httpRequest.mockResolvedValueOnce(json(preview))
+			.mockResolvedValueOnce(json({ ...preview, code: 'one', redirectTo }));
+		render(OAuthAuthorizePage);
+		await fireEvent.click(await screen.findByTestId('agent-oauth-approve-btn'));
+		if (label === 'changed') {
+			expect(await screen.findByTestId('agent-oauth-outcome-unknown')).toBeVisible();
+			expect(assignSpy).not.toHaveBeenCalled();
+		} else {
+			await waitFor(() => expect(assignSpy).toHaveBeenCalledWith(redirectTo));
+		}
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
+	});
+
 	it('reports cancellation of step-up without redirecting or granting consent', async () => {
 		mocks.httpRequest.mockImplementation(async (_path: string, opts?: RequestOptions) =>
 			isGet(opts) ? json(PREVIEW_OK) : json({ type: 'reauth_required' }, 403)
@@ -280,7 +361,7 @@ describe('/agent/oauth/authorize consent page', () => {
 		expect(assignSpy).not.toHaveBeenCalled();
 	});
 
-	it('requires reopening an unsafe login continuation', async () => {
+	it('requires reopening an oversized login continuation', async () => {
 		mocks.page.url.searchParams.set('state', 's'.repeat(4096));
 		mocks.authenticated.set(false);
 		render(OAuthAuthorizePage);
@@ -558,12 +639,12 @@ describe('/agent/oauth/authorize consent page', () => {
 		});
 		expect(signals[0]?.aborted).toBe(true);
 
-		second.resolve(json({ ...PREVIEW_OK, clientId: 'bob-client', clientName: 'Bob Client' }));
+		second.resolve(json({ ...PREVIEW_OK, clientName: 'Bob Client' }));
 		await waitFor(() => {
 			expect(screen.getAllByText('Bob Client')[0]).toBeVisible();
 		});
 
-		first.resolve(json({ ...PREVIEW_OK, clientId: 'alice-client', clientName: 'Alice Stale Client' }));
+		first.resolve(json({ ...PREVIEW_OK, clientName: 'Alice Stale Client' }));
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
 		expect(screen.getAllByText('Bob Client')[0]).toBeVisible();
@@ -580,8 +661,8 @@ describe('/agent/oauth/authorize consent page', () => {
 				getCount += 1;
 				return json(
 					getCount === 1
-						? { ...PREVIEW_OK, clientId: 'alice-client', clientName: 'Alice Client' }
-						: { ...PREVIEW_OK, clientId: 'bob-client', clientName: 'Bob Client' },
+						? { ...PREVIEW_OK, clientName: 'Alice Client' }
+						: { ...PREVIEW_OK, clientName: 'Bob Client' },
 				);
 			}
 			postCount += 1;

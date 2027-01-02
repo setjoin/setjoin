@@ -55,6 +55,49 @@ describe('XlsxChartInspector', () => {
 		expect(table).toHaveTextContent('1 · 8, 2 · 12, 5 · 10');
 	});
 
+	it.each([{ type: 'radar' }, { type: '' }, { legend: 'topRight' }])(
+		'withholds preview and save for unsupported settings %o until a supported chart arrives', async settings => {
+			const { chart, readRange, onSave, rerender } = setup(settings as Partial<XlsxChartConfig>);
+			expect(screen.getByRole('status')).toHaveTextContent('Unsupported chart type or legend position');
+			expect(screen.queryByRole('img')).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Save chart' })).toBeNull();
+			expect(readRange).not.toHaveBeenCalled();
+			expect(onSave).not.toHaveBeenCalled();
+			await rerender({ chart: { ...chart, type: 'column', legend: 'right' } });
+			expect(screen.getByRole('img')).toHaveAccessibleName(/Column chart/);
+			expect(button('Save chart')).toBeEnabled();
+		}
+	);
+
+	it('withholds range reads and save when series visibility is not a boolean', async () => {
+		const series = { label: 'Online', range: 'Data!B2:B4', visible: 'false' as unknown as boolean };
+		const { chart, readRange, rerender } = setup({ series: [series] });
+		expect(screen.getByRole('status')).toHaveTextContent('Invalid chart series');
+		expect(screen.queryByRole('img')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save chart' })).toBeNull();
+		expect(readRange).not.toHaveBeenCalled();
+		await rerender({ chart: { ...chart, series: [{ ...series, visible: true }] } });
+		expect(readRange).toHaveBeenCalledWith(series.range);
+		expect(button('Save chart')).toBeEnabled();
+	});
+
+	it.each([
+		{ title: 42 }, { subtitle: null }, { axis: { min: 1, max: null } }, { axis: { max: 10 } }
+	])('rejects malformed titles or bounds before creating a chart draft %o', settings => {
+		const { readRange } = setup(settings as unknown as Partial<XlsxChartConfig>);
+		expect(screen.getByRole('status')).toHaveTextContent('Invalid chart titles or axis bounds');
+		expect(screen.queryByRole('img')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Save chart' })).toBeNull();
+		expect(readRange).not.toHaveBeenCalled();
+	});
+
+	it('keeps finite axis endpoints when rounding would overflow', () => {
+		setup({ axis: { min: -Number.MAX_VALUE, max: Number.MAX_VALUE } });
+		const ticks = screen.getByRole('img').querySelectorAll('text');
+		expect(ticks[0]).toHaveTextContent(String(-Number.MAX_VALUE));
+		expect(ticks[1]).toHaveTextContent(String(Number.MAX_VALUE));
+	});
+
 	it('updates chart geometry, titles and legend without mutating the supplied chart', async () => {
 		const { chart, onSave } = setup();
 		const svg = screen.getByRole('img');
@@ -219,6 +262,9 @@ describe('XlsxChartInspector', () => {
 			trigger.focus();
 			const { onCancel, onSave, unmount } = setup();
 			expect(screen.getByRole('tablist')).toHaveAccessibleName('Chart settings');
+			expect(await fireEvent.keyDown(tab('Chart'), { key: 'ArrowLeft', altKey: true })).toBe(true);
+			expect(await fireEvent.keyDown(tab('Chart'), { key: 'ArrowRight', isComposing: true })).toBe(true);
+			expect(tab('Chart')).toHaveAttribute('aria-selected', 'true');
 			await fireEvent.keyDown(tab('Chart'), { key: 'ArrowLeft' });
 			expect(tab('Axis')).toHaveFocus();
 			expect(tab('Axis')).toHaveAttribute('aria-selected', 'true');
@@ -267,12 +313,14 @@ describe('XlsxChartInspector', () => {
 	});
 
 	it('blocks duplicate saves and retains edits after a failed save', async () => {
-		const { onSave } = setup();
+		const { onSave, rerender } = setup();
 		let fail!: () => void;
 		onSave.mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = () => reject(new Error()); }));
 		await edit('Title', 'Revised');
 		await fireEvent.click(button('Save chart'));
 		expect(button('Save chart')).toBeDisabled();
+		await rerender({ readRange: () => [2, 3, 4] });
+		expect(field('Title')).toHaveValue('Revised');
 		expect(field('Title')).toBeDisabled();
 		await fireEvent.click(button('Save chart'));
 		expect(onSave).toHaveBeenCalledOnce();

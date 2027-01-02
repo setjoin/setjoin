@@ -1,16 +1,14 @@
 //! Root mux, application gates and negotiated webmail resources through the host.
-use crate::common;
+use crate::common::{self, mux_oracle::catchall_oracle as assets, BoxError};
 use crate::reply::Expected;
-use common::BoxError;
 use futures_util::FutureExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_conformance::{check, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
-use std::{path::PathBuf, sync::Arc};
-#[path = "catchall_oracle/assets.rs"]
-mod assets;
+use std::sync::Arc;
+
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Native-only faults injected through a shadowing schema on the catch-all's executor

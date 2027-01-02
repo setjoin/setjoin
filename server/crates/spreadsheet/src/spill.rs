@@ -14,10 +14,11 @@ use std::collections::BTreeMap;
 use roxmltree::Node;
 
 use crate::address::CellAddr;
+use crate::error::{Error, Result};
+use crate::grid::{merge_cell_range, merge_input_bytes, with_merge_fragment};
 use crate::model::Sheet;
 use crate::recalc::CellLocation;
 use crate::value::CellValue;
-use crate::xml::{attr_value, parse_xml, MAIN_NS};
 
 /// Hard cap on dense cells materialized by one spill target. Prevents a
 /// pathological range such as `=A:XFD` from exhausting memory even when it
@@ -322,44 +323,43 @@ impl SpillState {
 
 /// Extract validated merged-cell rectangles from a worksheet's preserved
 /// `<mergeCells>` layout fragment.
-pub(crate) fn parse_merge_ranges(sheet: &Sheet) -> Vec<(CellAddr, CellAddr)> {
-    let Some((_, raw)) = sheet
+pub(crate) fn parse_merge_ranges(sheet: &Sheet) -> Result<Vec<(CellAddr, CellAddr)>> {
+    // The input package and XML parser already bound the worksheet. Read-only
+    // placement checks apply tighter limits when revisiting the same fragment.
+    bounded_merge_ranges(sheet, usize::MAX, usize::MAX)
+}
+
+pub(crate) fn bounded_merge_ranges(
+    sheet: &Sheet,
+    max_bytes: usize,
+    max_ranges: usize,
+) -> Result<Vec<(CellAddr, CellAddr)>> {
+    let mut fragments = sheet
         .layout
         .after_data
         .iter()
-        .find(|(name, _)| name == "mergeCells")
-    else {
-        return Vec::new();
+        .filter(|(name, _)| name == "mergeCells");
+    let Some((_, raw)) = fragments.next() else {
+        return Ok(Vec::new());
     };
-    let wrapped = format!("<setjoin-root xmlns=\"{MAIN_NS}\">{raw}</setjoin-root>");
-    let Ok(document) = parse_xml(&wrapped, "worksheet mergeCells") else {
-        return Vec::new();
-    };
-    let mut ranges = Vec::new();
-    for container in document.root_element().children().filter(Node::is_element) {
-        if container.tag_name().name() != "mergeCells" {
-            continue;
-        }
-        for entry in container.children().filter(Node::is_element) {
-            if entry.tag_name().name() != "mergeCell" {
-                continue;
-            }
-            let Some(reference) = attr_value(entry, "ref") else {
-                continue;
-            };
-            let Some((start_text, end_text)) = reference.split_once(':') else {
-                continue;
-            };
-            if let (Ok(start), Ok(end)) =
-                (CellAddr::from_a1(start_text), CellAddr::from_a1(end_text))
-            {
-                if start.row() <= end.row() && start.column() <= end.column() {
-                    ranges.push((start, end));
-                }
-            }
-        }
+    if fragments.next().is_some() {
+        return Err(Error::Invalid("duplicate mergeCells fragment".into()));
     }
-    ranges
+    let attrs = &sheet.layout.root_attrs;
+    if merge_input_bytes(raw, attrs) > max_bytes {
+        return Err(Error::LimitExceeded("merge fragment size".into()));
+    }
+    with_merge_fragment(raw, attrs, |container| {
+        let mut ranges = Vec::new();
+        for entry in container.children().filter(Node::is_element) {
+            if ranges.len() >= max_ranges {
+                return Err(Error::LimitExceeded("merge range count".into()));
+            }
+            let (_, start, end) = merge_cell_range(entry, "worksheet mergeCells")?;
+            ranges.push((start, end));
+        }
+        Ok(ranges)
+    })
 }
 
 /// Inspect a candidate `rows x cols` spill anchored at `anchor` for boundary

@@ -1,20 +1,17 @@
 //! Recording, caption, presentation and annotation routes on the mounted gateway.
 use crate::common;
 use crate::meet_checks::*;
-use setjoin_conformance::check;
-use sha2::{Digest, Sha256};
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use crate::peripherals;
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::Request;
-use meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use peripherals::{Asr, Fake, ASR_TOKEN, FAKE_EGRESS, KEY, SECRET};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
+use sha2::{Digest, Sha256};
 
 macro_rules! cases {
     ($($name:ident = $route:literal, $case:literal;)*) => {$(
@@ -37,6 +34,9 @@ cases! {
     rec_start_repeat = "rec_start", "repeat";
     rec_start_busy = "rec_start", "busy";
     rec_start_egress_fail = "rec_start", "egress_fail";
+    rec_start_missing_egress_id = "rec_start", "missing_egress_id";
+    rec_start_blank_egress_id = "rec_start", "blank_egress_id";
+    rec_start_partial_egress_reply = "rec_start", "partial_egress";
     rec_start_guest = "rec_start", "guest";
     rec_start_commit_before = "rec_start", "commit_before";
     rec_start_commit_after = "rec_start", "commit_after";
@@ -325,7 +325,11 @@ fn expected_status(route: &str, case: &str) -> u16 {
         ("cap_stop", "no_asr") => 204,
         ("rec_start", "not_live" | "repeat") | ("rec_stop", "none" | "repeat") => 409,
         ("rec_start", "busy") => 503,
-        ("rec_start", "egress_fail") | ("rec_stop", "egress_fail") => 502,
+        (
+            "rec_start",
+            "egress_fail" | "missing_egress_id" | "blank_egress_id" | "partial_egress",
+        )
+        | ("rec_stop", "egress_fail") => 502,
         ("rec_start", "guest") => 403,
         ("cap_start", "busy") => 503,
         ("cap_start", "asr_fail") | ("cap_stop", "asr_fail") => 502,
@@ -855,7 +859,7 @@ async fn snapshot_b(
     Ok(out)
 }
 
-/// Drive objects the presentation cases seed, then the shared meet cleanup.
+/// Release presentation references before the shared Meet and Drive cleanup.
 async fn clean(
     c: &tokio_postgres::Client,
     a: &fixture::Account,
@@ -864,28 +868,6 @@ async fn clean(
     let users = vec![a.user, b.user];
     c.execute(
         "DELETE FROM meeting_presentations WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))",
-        &[&users],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_nodes WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
-        &[&users],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM drive_audit_log WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id = ANY($1))",
-        &[&users],
-    )
-    .await
-    .ok();
-    c.batch_execute(&format!(
-        "BEGIN; SET LOCAL session_replication_role=replica; \
-         DELETE FROM drive_audit_log WHERE space_id IN (SELECT id FROM drive_spaces WHERE owner_user_id IN ({0},{1})); COMMIT;",
-        a.user, b.user
-    ))
-    .await?;
-    c.execute(
-        "DELETE FROM drive_spaces WHERE owner_user_id = ANY($1)",
         &[&users],
     )
     .await?;
@@ -963,6 +945,9 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         match (route, case) {
             ("rec_start", "busy") => fake.fail_with("StartRoomCompositeEgress", 429, "resource_exhausted"),
             ("rec_start", "egress_fail") => fake.fail_with("StartRoomCompositeEgress", 500, "internal"),
+            ("rec_start", "missing_egress_id") => fake.reply_with("StartRoomCompositeEgress", 200, json!({})),
+            ("rec_start", "blank_egress_id") => fake.reply_with("StartRoomCompositeEgress", 200, json!({"egressId":" \t"})),
+            ("rec_start", "partial_egress") => fake.reply_with("StartRoomCompositeEgress", 206, json!({"egressId":FAKE_EGRESS})),
             ("rec_stop", "egress_fail") => fake.fail_with("StopEgress", 500, "internal"),
             _ => {}
         }
@@ -1151,7 +1136,7 @@ impl Action<'_> {
             (_, "no_asr") => return unavailable(path, "captions is not configured (ASR runtime missing)"),
             ("rec_start", "busy") => return problem("recording capacity is in use; try again shortly", "egress-busy", "egressBusy"),
             ("cap_start", "busy") => return problem("caption capacity is in use; try again shortly", "captions-busy", "captionsBusy"),
-            ("rec_start", "egress_fail") => return plain("could not start the recording"),
+            ("rec_start", "egress_fail" | "missing_egress_id" | "blank_egress_id" | "partial_egress") => return plain("could not start the recording"),
             ("rec_stop", "egress_fail") => return plain("stopping, but the egress stop call failed; will be retried"),
             ("cap_start", "asr_fail") => return plain("could not start captions"),
             ("cap_stop", "asr_fail") => return plain("stopping, but the captions stop call failed; will be retried"),

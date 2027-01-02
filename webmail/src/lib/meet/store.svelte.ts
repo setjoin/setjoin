@@ -6,11 +6,8 @@
 // `MeetActionHost` directly (its fields ARE the interface, no accessor
 // indirection needed), so `new MeetActions(store)` needs zero changes to
 // actions.svelte.ts or its test — the interface shape was already exactly
-// this. Instantiated FRESH per MeetApp mount (`const store = new
-// MeetStore()`), not a module-level singleton like chatStore/driveLocks/
-// calendarEvents — the original component-local `$state` reset to defaults
-// on every mount (route away from /meet and back = a brand new component
-// instance = fresh state), and a shared singleton would silently change that.
+// this. MeetApp instantiates a fresh store per mount and replaces it when
+// the signed-in session ends, even if the route remains mounted.
 //
 // `applyEvent` (mirrors ChatStore.applyEvent) is the ~240-line WS
 // push-reconciliation handler MeetApp.svelte used to inline directly in its
@@ -32,19 +29,19 @@
 // meeting state).
 import * as meetApi from '$lib/meet/api';
 import { MeetError, type Meeting, type MeetToken } from '$lib/meet/api';
-import { MeetRoom } from '$lib/meet/room.svelte';
+import {
+	CaptureDeviceError, DEFAULT_PREJOIN_CHOICE, PreJoinRoom, type MeetRoom, type PreJoinChoice,
+} from '$lib/meet/room.svelte';
 import { MeetActions, type MeetActionHost, type MeetView, type MoveInterstitial } from '$lib/meet/actions.svelte';
 import { PresentationStore } from '$lib/meet/presentationStore.svelte';
-import type { MeetCodec } from '$lib/meet/codecProbe';
 import { goto } from '$app/navigation';
 import { t } from '$lib/i18n';
 import { showToast } from '$lib/components/ui';
 
-export type PreJoinChoice = { micOn: boolean; camOn: boolean; codec: MeetCodec; blurEnabled: boolean };
-
-const DEFAULT_CHOICE: PreJoinChoice = { micOn: false, camOn: false, codec: 'vp8', blurEnabled: false };
+export type { PreJoinChoice };
 
 function errText(e: unknown): string {
+	if (e instanceof CaptureDeviceError) return t('meet.prejoin.deniedTitle');
 	return e instanceof MeetError ? e.detail : t('common.error');
 }
 
@@ -69,13 +66,14 @@ export class MeetStore implements MeetActionHost {
 	whiteboardOpen = $state(false);
 	knockCreds = $state<{ requestId: number; secret: string } | null>(null);
 
-	// B2 retro F8: a monotonic generation counter — every openMeeting/
-	// openBySlug/openEndedMeeting call captures its own value before the
-	// await and compares after; a call superseded by a NEWER open* call drops
-	// its response instead of clobbering state the newer call already set.
-	// Plain field (not $state) — never rendered, only compared inside async
-	// closures, exactly like the original component-local `let`.
+	// Every teardown (including a new open) retires pending reads, joins,
+	// knocks and room moves, even when reopening the same meeting ID.
 	openGeneration = 0;
+	#openingRoom: MeetRoom | null = null;
+	#selfIdentity = '';
+	#breakoutClose = 0;
+	// A push during a reconnect read wins only for the state it updated.
+	#reconciling: { recording: boolean; captions: boolean; breakouts: boolean } | null = null;
 
 	// B2 Task 10 (D5/D-1/D-7): the in-room recording banner is server state,
 	// seeded from the join envelope's OWN recordingActive (E-F3 — the
@@ -122,11 +120,9 @@ export class MeetStore implements MeetActionHost {
 	// Full-stage move/return interstitial (design D6). null = not moving.
 	moveInterstitial = $state<MoveInterstitial>(null);
 
-	/** B2 retro F1/E-F3: the caller's own PreJoin choice, replayed for the
-	 *  pendingAdmittedToken consent-gate connect. Plain field (not $state,
-	 *  matches the original component-local closure variable) — never
-	 *  rendered, only read inside connect flows. */
-	savedChoice: PreJoinChoice | null = null;
+	/** Locks PreJoin during admission and carries its choices through the
+	 *  recording consent gate and any subsequent room moves. */
+	savedChoice = $state.raw<PreJoinChoice | null>(null);
 
 	controlsRecordingState = $derived<'idle' | 'starting' | 'recording' | 'stopping'>(
 		recordingControlState(this.recordingActive, this.recordingRequested, this.recordingStopping)
@@ -145,14 +141,21 @@ export class MeetStore implements MeetActionHost {
 	// sync $effect (effects live component-side — the MeetStore posture).
 	readonly presentation = new PresentationStore();
 
+	#current(gen: number, meetingId: number): boolean {
+		return gen === this.openGeneration && this.meeting?.meetingId === meetingId;
+	}
+
 	seedBanned(m: Meeting): void {
 		this.bannedMembers = Object.fromEntries(m.banned.map((b) => [b.identity, b.displayName]));
 	}
 
 	async loadMeetings(): Promise<void> {
+		const gen = this.openGeneration;
 		try {
-			this.meetings = await meetApi.listMeetings();
+			const meetings = await meetApi.listMeetings();
+			if (gen === this.openGeneration) this.meetings = meetings;
 		} catch (e) {
+			if (gen !== this.openGeneration) return;
 			showToast(errText(e));
 		}
 	}
@@ -162,6 +165,15 @@ export class MeetStore implements MeetActionHost {
 	// PREVIOUS room's mic/cam hot. Shared by openMeeting/openBySlug (called
 	// first-line) and leave/teardownRoom.
 	teardownLiveRoom(): void {
+		this.openGeneration++;
+		this.meeting = null;
+		this.errorMessage = '';
+		this.savedChoice = null;
+		this.knockCreds = null;
+		this.#openingRoom?.disconnect();
+		this.#openingRoom = null;
+		this.#selfIdentity = '';
+		this.#reconciling = null;
 		this.room?.disconnect();
 		this.room = null;
 		this.recordingActive = false;
@@ -203,17 +215,13 @@ export class MeetStore implements MeetActionHost {
 
 	async openMeeting(meetingId: number): Promise<void> {
 		this.teardownLiveRoom();
-		const gen = ++this.openGeneration;
+		const gen = this.openGeneration;
 		this.view = 'loading';
 		try {
 			const m = await meetApi.getMeeting(meetingId);
 			if (gen !== this.openGeneration) return; // superseded by a newer open* call
 			this.meeting = m;
 			this.seedBanned(m);
-			// A recording_state push for the PREVIOUS meeting landing inside the
-			// await window above would have re-set the seed flag against the OLD
-			// `meeting` — reset so the NEW meeting's join envelope seeds cleanly.
-			this.recordingSeededByPush = false;
 			this.view = 'prejoin';
 		} catch (e) {
 			if (gen !== this.openGeneration) return;
@@ -224,7 +232,7 @@ export class MeetStore implements MeetActionHost {
 
 	async openBySlug(slug: string): Promise<void> {
 		this.teardownLiveRoom();
-		const gen = ++this.openGeneration;
+		const gen = this.openGeneration;
 		this.view = 'loading';
 		try {
 			const m = await meetApi.resolveSlug(slug);
@@ -239,7 +247,6 @@ export class MeetStore implements MeetActionHost {
 				return;
 			}
 			this.seedBanned(m);
-			this.recordingSeededByPush = false;
 			this.view = 'prejoin';
 		} catch (e) {
 			if (gen !== this.openGeneration) return;
@@ -248,12 +255,10 @@ export class MeetStore implements MeetActionHost {
 		}
 	}
 
-	/** D-2: Recent-list rows open the ENDED view directly — getMeeting is
-	 *  post-end capable via meeting_attendee_role. Recent rows only render on
-	 *  the landing view (no live room to leak), so no teardownLiveRoom() call
-	 *  here — the shared generation counter (F8) still applies. */
+	/** D-2: Recent-list rows open the ENDED view directly. */
 	async openEndedMeeting(meetingId: number): Promise<void> {
-		const gen = ++this.openGeneration;
+		this.teardownLiveRoom();
+		const gen = this.openGeneration;
 		this.view = 'loading';
 		try {
 			const m = await meetApi.getMeeting(meetingId);
@@ -267,21 +272,20 @@ export class MeetStore implements MeetActionHost {
 		}
 	}
 
-	/** D5: "Don't join" — the caller never connects; back to the landing
-	 *  screen, same shape as a normal teardown minus a room to disconnect. */
 	declinePreJoin(): void {
-		this.meeting = null;
-		this.view = 'landing';
-		this.recordingConsented = false;
-		this.recordingSeededByPush = false;
-		void this.loadMeetings();
+		this.teardownRoom();
 	}
 
 	async handlePreJoin(choice: PreJoinChoice, authenticatedGuest = false): Promise<void> {
-		if (!this.meeting) return;
-		this.savedChoice = choice;
+		if (!this.meeting || this.view !== 'prejoin' || this.savedChoice) return;
+		const gen = this.openGeneration;
+		const { meetingId, slug } = this.meeting;
+		// One submission per prejoin, including the knock and consent steps.
+		this.savedChoice = { ...choice };
 		try {
-			const res = await meetApi.join(this.meeting.meetingId);
+			const res = await meetApi.join(meetingId);
+			if (!this.#current(gen, meetingId)) return;
+			if (res.meeting.meetingId !== meetingId) throw new Error('Unexpected meeting');
 			// B3 retro fix (eng finding #7/#11): the join response's OWN
 			// `meeting` is the freshest read available at this point — a
 			// breakout assignment (or any other server fact) made while the
@@ -303,15 +307,19 @@ export class MeetStore implements MeetActionHost {
 			// B3 Task 15: seed the chip from the join envelope's OWN state.
 			this.captionsOn = res.meeting.captionsOn;
 			this.captionsConfigured = res.captionsConfigured ?? false;
-			await this.connectRoom(res.token, res.wsPath, choice);
+			await this.connectRoom(res.token, res.wsPath, this.savedChoice);
 		} catch (e) {
+			if (!this.#current(gen, meetingId)) return;
 			if (e instanceof MeetError && (e.code === 'BZ187' || (authenticatedGuest && e.code === 'BZ215'))) {
 				try {
-					this.knockCreds = authenticatedGuest
-						? await meetApi.knock(this.meeting.meetingId, this.meeting.slug)
-						: await meetApi.knock(this.meeting.meetingId);
+					const creds = authenticatedGuest
+						? await meetApi.knock(meetingId, slug)
+						: await meetApi.knock(meetingId);
+					if (!this.#current(gen, meetingId)) return;
+					this.knockCreds = creds;
 					this.view = 'knocking';
 				} catch (knockErr) {
+					if (!this.#current(gen, meetingId)) return;
 					this.errorMessage = errText(knockErr);
 					this.view = 'error';
 				}
@@ -327,10 +335,11 @@ export class MeetStore implements MeetActionHost {
 	 *  where a recording STARTS while they wait in the lobby: route through
 	 *  the SAME consent gate one more time before ever connecting (the guest
 	 *  join page's pendingAdmittedToken pattern, mirrored for authed members).
-	 *  B3 retro fix (design findings #4/#5): ccIdentity is unused here — a
-	 *  knocking member already has a live `meeting`, so connectRoom derives
-	 *  the SAME `cc:{meetingId}` identity from it directly. */
-	handleKnockAdmitted(token: MeetToken, rec: boolean, captionsOnAtAdmit: boolean, _ccIdentity: string): void {
+	 *  When present, the grant's captions identity must match this meeting. */
+	handleKnockAdmitted(token: MeetToken, rec: boolean, captionsOnAtAdmit: boolean, ccIdentity: string): void {
+		if (!this.meeting || this.room || this.#openingRoom || this.pendingAdmittedToken) return;
+		if (this.view === 'prejoin' || this.view === 'ended') return;
+		if (ccIdentity && ccIdentity !== `cc:${this.meeting.meetingId}`) return;
 		if (!this.recordingSeededByPush) {
 			this.recordingActive = rec;
 			this.recordingStopping = false;
@@ -346,10 +355,10 @@ export class MeetStore implements MeetActionHost {
 		// meeting_lobby.sql to also project captionsConfigured, a
 		// reducer/SQL change outside this webmail-only task's remit.
 		this.captionsOn = captionsOnAtAdmit;
-		if (rec && !this.recordingConsented) {
+		if ((rec || this.recordingActive) && !this.recordingConsented) {
 			this.pendingAdmittedToken = token;
 		} else {
-			void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_CHOICE);
+			void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_PREJOIN_CHOICE);
 		}
 	}
 
@@ -357,40 +366,54 @@ export class MeetStore implements MeetActionHost {
 	 *  extracted so MeetApp's template stays a thin call-through. */
 	confirmPendingAdmission(): void {
 		const token = this.pendingAdmittedToken;
+		if (!token || !this.meeting) return;
 		this.pendingAdmittedToken = null;
 		this.recordingConsented = true;
-		if (token) void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_CHOICE);
+		void this.connectRoom(token.token, token.wsPath, this.savedChoice ?? DEFAULT_PREJOIN_CHOICE);
 	}
 
 	declinePendingAdmission(): void {
-		this.pendingAdmittedToken = null;
 		this.declinePreJoin();
 	}
 
 	async connectRoom(token: string, wsPath: string, choice: PreJoinChoice): Promise<void> {
-		// B3 Task 6/7 (F8): the server-attested cc:{meetingId} captions bot
-		// identity for THIS meeting — a data-channel frame from anyone else
-		// claiming to be the bot is dropped (room.svelte.ts's own defense).
-		const r = new MeetRoom(choice.codec, this.meeting ? `cc:${this.meeting.meetingId}` : '');
-		r.localMuted = !choice.micOn;
-		r.localCameraOff = !choice.camOn;
-		await r.connect(token, wsPath, { blurEnabled: choice.blurEnabled });
-		this.room = r;
-		// MEET plan M3: bind + attach the presentation store to the live
-		// room. The client gate seeds from THIS envelope's own projection
-		// (default OFF until the M2 projection key lands); the live-summary
-		// provider closes over THIS store's meeting projection — sync()'s
-		// reauthorization reads meeting_get's `presentation` summary, then
-		// the authorized checkpoint read. The envelope seeds visibility,
-		// never a presenter grant.
-		this.presentation.enabled = this.meeting?.presentationEnabled ?? false;
-		this.presentation.bind(this.meeting?.meetingId ?? 0, () => this.meeting?.presentation ?? null);
-		this.presentation.attach(r);
-		// D10: a member already assigned to an open breakout is join-redirected
-		// straight there by meeting_join itself — seed from the server fact
-		// rather than assuming main.
-		this.currentBreakoutId = this.meeting?.myBreakoutId ?? null;
-		this.view = 'in-room';
+		if (!this.meeting || this.room || this.#openingRoom) return;
+		const gen = this.openGeneration;
+		const { meetingId, myBreakoutId } = this.meeting;
+		let r: PreJoinRoom | undefined;
+		try {
+			r = new PreJoinRoom(choice, `cc:${meetingId}`);
+			this.#openingRoom = r;
+			await r.connect(token, wsPath, { blurEnabled: choice.blurEnabled });
+			if (!this.#current(gen, meetingId)) return;
+			// Only a current connection may bind the presentation or seed
+			// the server's initial breakout assignment.
+			this.presentation.enabled = this.meeting.presentationEnabled ?? false;
+			this.presentation.bind(meetingId, () => this.meeting?.presentation ?? null);
+			this.presentation.attach(r);
+			// The grant identifies this connection. A push read during the
+			// handshake may already describe a different assignment.
+			this.currentBreakoutId = myBreakoutId ?? null;
+			this.#selfIdentity = r.room.localParticipant.identity;
+			this.#openingRoom = null;
+			this.room = r;
+			this.view = 'in-room';
+			if (this.#selfIdentity && Object.hasOwn(this.breakoutAssignments, this.#selfIdentity)) {
+				this.#followAssignment(this.breakoutAssignments[this.#selfIdentity]);
+			} else {
+				this.#followAssignment(this.meeting.myBreakoutId ?? null);
+			}
+		} catch (e) {
+			// Lobby admission also calls this method without awaiting it.
+			if (!this.#current(gen, meetingId)) return;
+			this.errorMessage = errText(e);
+			this.view = 'error';
+		} finally {
+			if (r && this.#openingRoom === r) {
+				this.#openingRoom = null;
+				r.disconnect();
+			}
+		}
 	}
 
 	leave(): void {
@@ -399,9 +422,14 @@ export class MeetStore implements MeetActionHost {
 
 	teardownRoom(): void {
 		this.teardownLiveRoom();
-		this.meeting = null;
 		this.view = 'landing';
 		void this.loadMeetings();
+	}
+
+	#followAssignment(breakoutId: number | null): void {
+		if (this.view !== 'in-room' || (!this.moveInterstitial && breakoutId === this.currentBreakoutId)) return;
+		if (breakoutId === null) void this.actions.rejoinMain();
+		else void this.actions.moveToBreakout(breakoutId);
 	}
 
 	/** Reconcile state after a guest EventSource opens or reconnects. Named
@@ -409,29 +437,38 @@ export class MeetStore implements MeetActionHost {
 	 * the authority for any recording/end/captions/breakout event missed in
 	 * the gap. */
 	async reconcileCurrentMeeting(): Promise<void> {
+		const gen = this.openGeneration;
 		const targetId = this.meeting?.meetingId;
 		if (targetId == null) return;
+		const pushed = { recording: false, captions: false, breakouts: false };
+		this.#reconciling = pushed;
 		try {
 			const m = await meetApi.getMeeting(targetId);
-			if (this.meeting?.meetingId !== targetId) return;
-			this.meeting = m;
-			this.seedBanned(m);
-			this.recordingActive = m.recordingActive;
-			this.recordingStopping = false;
-			this.recordingRequested = false;
-			this.captionsOn = m.captionsOn;
+			if (!this.#current(gen, targetId) || m.meetingId !== targetId || this.#reconciling !== pushed) return;
 			if (m.state === 'ended') {
-				this.room?.disconnect();
+				this.teardownLiveRoom();
+				this.meeting = m;
 				this.view = 'ended';
 				return;
 			}
-			if (this.view === 'in-room' && m.myBreakoutId !== this.currentBreakoutId) {
-				if (m.myBreakoutId == null) void this.actions.rejoinMain();
-				else void this.actions.moveToBreakout(m.myBreakoutId);
+			if (!pushed.recording) {
+				this.recordingActive = m.recordingActive;
+				this.recordingStopping = false;
+				this.recordingRequested = false;
 			}
+			if (!pushed.captions) this.captionsOn = m.captionsOn;
+			this.seedBanned(m);
+			if (pushed.breakouts) return; // replacing the projection would also reseed the panel
+			this.meeting = m;
+			// Roaming hosts have no assignment even while visiting an open child.
+			if ((m.myRole === 'host' || m.myRole === 'cohost') && m.myBreakoutId === null &&
+				m.breakouts.some((b) => b.breakoutId === this.currentBreakoutId)) return;
+			this.#followAssignment(m.myBreakoutId);
 		} catch {
 			// Best-effort reconciliation. The authenticated EventSource remains
 			// open and the next named event or reconnect retries naturally.
+		} finally {
+			if (this.#reconciling === pushed) this.#reconciling = null;
 		}
 	}
 
@@ -467,20 +504,21 @@ export class MeetStore implements MeetActionHost {
 				if (evt.payload && 'locked' in evt.payload) this.meeting = { ...this.meeting, locked: !!evt.payload.locked };
 				if (evt.payload && 'guestAllowed' in evt.payload) this.meeting = { ...this.meeting, guestAllowed: !!evt.payload.guestAllowed };
 				if (evt.payload?.state === 'ended') {
-					this.room?.disconnect();
+					const previous = this.meeting;
+					this.teardownLiveRoom();
+					const gen = this.openGeneration;
+					this.view = 'loading';
 					// D-2: the prejoin/in-room snapshot predates the recording
 					// rows — refetch BEFORE the ended view (and its
 					// RecordingsList/AttendancePanel) renders. Still transitions
 					// on a failed refetch rather than stranding the caller
 					// mid-teardown.
-					const targetId = this.meeting.meetingId;
 					void meetApi
-						.getMeeting(targetId)
+						.getMeeting(previous.meetingId)
+						.catch(() => previous)
 						.then((m) => {
-							if (this.meeting?.meetingId === targetId) this.meeting = m;
-						})
-						.catch(() => undefined)
-						.finally(() => {
+							if (gen !== this.openGeneration) return;
+							this.meeting = m;
 							this.view = 'ended';
 						});
 				}
@@ -501,7 +539,8 @@ export class MeetStore implements MeetActionHost {
 					this.recordingActive = false;
 					this.recordingStopping = false;
 					this.recordingRequested = false;
-				}
+				} else return;
+				if (this.#reconciling) this.#reconciling.recording = true;
 				// F2a: "push wins" — a later join/knock-admission envelope's own
 				// recordingActive no longer overwrites what a push already set.
 				this.recordingSeededByPush = true;
@@ -524,7 +563,9 @@ export class MeetStore implements MeetActionHost {
 			// for a member surface (the join/knock-admit seeds above are
 			// one-shot snapshots).
 			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
-				this.captionsOn = !!evt.payload?.on;
+				if (typeof evt.payload?.on !== 'boolean') return;
+				if (this.#reconciling) this.#reconciling.captions = true;
+				this.captionsOn = evt.payload.on;
 			}
 			return;
 		}
@@ -562,19 +603,24 @@ export class MeetStore implements MeetActionHost {
 			}
 			return;
 		}
-		if (evt.event === 'recording_ready') {
-			// D-2 / the A4b stale-response drop: scope BEFORE the await, then
-			// compare the captured id AFTER it — a late response for a meeting
-			// the caller has since left is discarded, never applied.
+		if (evt.event === 'recording_ready' || evt.event === 'breakout_opened') {
+			// Both hints require a fresh projection. Reopening the same meeting
+			// retires the previous read just as switching meetings does.
 			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
+				const gen = this.openGeneration;
 				const targetId = this.meeting.meetingId;
+				const close = this.#breakoutClose;
 				void meetApi.getMeeting(targetId).then((m) => {
-					if (this.meeting?.meetingId === targetId) this.meeting = m;
+					if (this.#current(gen, targetId) && m.meetingId === targetId && close === this.#breakoutClose) this.meeting = m;
+				}).catch((error) => {
+					if (this.#current(gen, targetId)) showToast(errText(error));
 				});
 			}
 			return;
 		}
 		if (evt.event === 'join_request_created') {
+			const gen = this.openGeneration;
+			const close = this.#breakoutClose;
 			const sameRoom = this.view === 'in-room' && this.meeting?.meetingId === evt.meetingId;
 			// UX #9: LobbyPanel is toggleable (sidePanel), not always-docked —
 			// "LobbyPanel inside the room is the surface" only holds while it's
@@ -582,45 +628,37 @@ export class MeetStore implements MeetActionHost {
 			// whether the panel is open, so a host already in-room sees a knock
 			// arrive live, in the panel OR via toast.
 			void meetApi.getMeeting(evt.meetingId).then((m) => {
-				if (sameRoom) this.meeting = m;
+				if (gen !== this.openGeneration || m.meetingId !== evt.meetingId) return;
+				if (sameRoom && close === this.#breakoutClose) this.meeting = m;
 				if (sameRoom && this.sidePanel === 'lobby') return; // panel is the surface while open — never both
 				const req = m.pendingJoinRequests[m.pendingJoinRequests.length - 1];
 				if (!req) return;
 				showToast(t('meet.knockToast.title', { name: req.displayName }), {
 					actionLabel: t('meet.knockToast.open'),
-					onAction: sameRoom
-						? () => {
-								this.sidePanel = 'lobby';
-							}
-						: () => void goto(`/meet?slug=${m.slug}`),
+					onAction: () => {
+						if (gen !== this.openGeneration) return;
+						if (sameRoom) this.sidePanel = 'lobby';
+						else void goto(`/meet?slug=${m.slug}`);
+					},
 				});
+			}).catch((error) => {
+				if (gen === this.openGeneration) showToast(errText(error));
 			});
 			return;
 		}
 		// ── B3 Task 7: breakouts ─────────────────────────────────────────────
-		if (evt.event === 'breakout_opened') {
-			// A count-only payload — the panel needs the actual room rows, so
-			// refetch (mirrors recording_ready's own re-fetch shape).
-			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
-				const targetId = this.meeting.meetingId;
-				void meetApi.getMeeting(targetId).then((m) => {
-					if (this.meeting?.meetingId === targetId) this.meeting = m;
-				});
-			}
-			return;
-		}
 		if (evt.event === 'breakout_assigned') {
 			if (!this.meeting || evt.meetingId !== this.meeting.meetingId) return;
 			const identity = evt.payload?.identity;
-			if (typeof identity !== 'string') return;
-			const breakoutId = (evt.payload?.breakoutId as number | null | undefined) ?? null;
+			const breakoutId = evt.payload?.breakoutId;
+			if (typeof identity !== 'string' || !identity) return;
+			if (breakoutId !== null && (typeof breakoutId !== 'number' || !Number.isSafeInteger(breakoutId) || breakoutId <= 0)) return;
+			if (this.#reconciling) this.#reconciling.breakouts = true;
 			// The panel map update — for EVERY identity, self included, no
 			// re-fetch; self additionally triggers the move choreography below.
 			this.breakoutAssignments = { ...this.breakoutAssignments, [identity]: breakoutId };
-			const selfIdentity = this.room?.room.localParticipant.identity;
-			if (identity === selfIdentity && this.view === 'in-room' && breakoutId !== null) {
-				void this.actions.moveToBreakout(breakoutId);
-			}
+			const selfIdentity = this.#selfIdentity || this.room?.room.localParticipant.identity;
+			if (identity === selfIdentity) this.#followAssignment(breakoutId);
 			return;
 		}
 		if (evt.event === 'breakout_closed') {
@@ -630,10 +668,11 @@ export class MeetStore implements MeetActionHost {
 			// all.
 			if (!this.meeting || evt.meetingId !== this.meeting.meetingId) return;
 			// Every assignment resets to main server-side — mirror it locally.
+			if (this.#reconciling) this.#reconciling.breakouts = true;
+			this.#breakoutClose++;
+			this.meeting = { ...this.meeting, breakouts: [], myBreakoutId: null };
 			this.breakoutAssignments = {};
-			if (this.currentBreakoutId !== null && this.view === 'in-room') {
-				void this.actions.rejoinMain();
-			}
+			this.#followAssignment(null);
 			return;
 		}
 	}

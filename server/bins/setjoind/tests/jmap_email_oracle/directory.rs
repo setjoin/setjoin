@@ -27,13 +27,25 @@ impl Step<'_> {
                  "mayDelete":true,"signature":"Old signature","replyTo":"reply@oracle.example"}
             ]}),
             "identity-changes" => {
-                json!({"oldState":"0","newState":state,"created":[],"updated":[primary],"destroyed":[],"hasMoreChanges":false})
+                return Ok(problem(
+                    "cannotCalculateChanges",
+                    400,
+                    "client must resync (sinceState too old)",
+                ))
             }
             "identity-set" | "identity-set-repeat" => {
                 let key = json!({"mailbox_id":f.mailbox,"id":alias_id});
                 let stamp = e.stamp(&e.committed("aliases", key.clone())?["updated_at"])?;
                 e.patch("aliases",key,json!({"display_name":"New Alias","signature":"New signature","reply_to":"new@oracle.example","updated_at":stamp}))?;
                 e.patch("users", user, json!({"updated_at":stamp}))?;
+                // mailbox_lifecycle_alias_sync refreshes exactly the edited address claim.
+                e.bump(
+                    "mailbox_address_claims",
+                    json!({"mailbox_id":f.mailbox,"address_kind":"alias",
+                        "normalized_address":"alias-owner@oracle.example"}),
+                    "generation",
+                    1,
+                )?;
                 json!({"notCreated":{"x":{"type":"forbidden","description":"Identities cannot be created via JMAP"}},
                     "updated":{alias.clone():{"id":alias}},"notUpdated":{},
                     "notDestroyed":{"1":{"type":"forbidden","description":"Identities cannot be deleted via JMAP"},"bad":{"type":"notFound"}}})

@@ -14,7 +14,7 @@ export function formatMessage(pattern: string, values: Record<string, unknown>):
 	return parseICU(pattern, values);
 }
 
-function parseICU(pattern: string, values: Record<string, unknown>): string {
+function parseICU(pattern: string, values: Record<string, unknown>, pluralCount?: number): string {
 	let result = '';
 	let i = 0;
 
@@ -31,7 +31,11 @@ function parseICU(pattern: string, values: Record<string, unknown>): string {
 			continue;
 		}
 
-		if (pattern[i] === '{') {
+		// A nested plural owns its own # tokens. Never rescan substituted values.
+		if (pattern[i] === '#' && pluralCount !== undefined) {
+			result += String(pluralCount);
+			i++;
+		} else if (pattern[i] === '{') {
 			const end = findMatchingBrace(pattern, i + 1);
 			if (end === pattern.length) {
 				// Unmatched brace — treat as literal
@@ -67,13 +71,13 @@ function findMatchingBrace(pattern: string, start: number): number {
 /** Resolve the body of a single ICU argument: key, key+type, or key+type+selectors. */
 function resolveICUBody(body: string, values: Record<string, unknown>): string {
 	const firstComma = body.indexOf(',');
+	const key = (firstComma === -1 ? body : body.substring(0, firstComma)).trim();
+	const value = Object.hasOwn(values, key) ? values[key] : undefined;
 	if (firstComma === -1) {
 		// Simple variable: {name}
-		const key = body.trim();
-		return values[key] !== undefined ? String(values[key]) : `{${body}}`;
+		return value !== undefined ? String(value) : `{${body}}`;
 	}
 
-	const key = body.substring(0, firstComma).trim();
 	const rest = body.substring(firstComma + 1).trim();
 
 	// Find the second comma (separates type from selectors)
@@ -83,13 +87,13 @@ function resolveICUBody(body: string, values: Record<string, unknown>): string {
 
 	if (type === 'plural') {
 		const selectors = parseSelectors(optionsStr);
-		const count = toNumber(values[key]);
+		const count = toNumber(value);
 		return resolvePlural(count, selectors, values);
 	}
 
 	if (type === 'select') {
 		const selectors = parseSelectors(optionsStr);
-		const choice = values[key] !== undefined ? String(values[key]) : 'other';
+		const choice = value !== undefined ? String(value) : 'other';
 		const text = selectors[choice] ?? selectors['other'];
 		if (text === undefined) return `{${body}}`;
 		return parseICU(text, values);
@@ -111,7 +115,7 @@ function findNextCommaOutsideBraces(str: string): number {
 
 /** Parse plural/select selector→text pairs from options string. */
 function parseSelectors(str: string): Record<string, string> {
-	const result: Record<string, string> = {};
+	const result: Record<string, string> = Object.create(null);
 	let i = 0;
 
 	while (i < str.length) {
@@ -161,7 +165,7 @@ function resolvePlural(
 	// Exact match takes priority
 	const exactKey = '=' + count;
 	if (selectors[exactKey] !== undefined) {
-		return parseICU(substituteHash(selectors[exactKey], count), values);
+		return parseICU(selectors[exactKey], values, count);
 	}
 
 	// CLDR plural categories (English-style: one vs other)
@@ -169,15 +173,7 @@ function resolvePlural(
 	const category = count === 1 ? 'one' : 'other';
 	const text = selectors[category] ?? selectors['other'];
 	if (text === undefined) return `{count, plural, …}`; // fallback
-	return parseICU(substituteHash(text, count), values);
-}
-
-// ICU plural clauses use bare `#` as shorthand for the formatted count (e.g.
-// "{count, plural, one{# item} other{# items}}"). Substitute BEFORE the
-// recursive parseICU pass so a literal `#` never collides with `{name}`-style
-// placeholders elsewhere in the same clause.
-function substituteHash(text: string, count: number): string {
-	return text.replace(/#/g, String(count));
+	return parseICU(text, values, count);
 }
 
 function toNumber(value: unknown): number {

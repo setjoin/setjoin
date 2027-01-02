@@ -192,6 +192,37 @@ fn malformed_tokens_and_dsns_fail_closed() {
 }
 
 #[test]
+fn dsn_query_preserves_one_host_and_one_valid_port() {
+    let scope = SecretScope {
+        kind: SecretKind::Dsn,
+        ..SCOPE
+    };
+    let parse = |tail: &str| {
+        let uri = format!("postgresql://example.invalid{tail}");
+        SecretMaterial::new(scope, 1, uri.as_bytes())
+    };
+    for tail in [
+        "/db?host=other.invalid",
+        "/db?sslmode=require&%68ost=other.invalid",
+        "/db?host%61ddr=other.invalid",
+        "/db?port=0",
+        "/db?p%6Frt=65536",
+        "/db?port=1%2C2",
+        "/db?port=1&port=2",
+        ":1/db?port=2",
+    ] {
+        assert_eq!(parse(tail).err(), Some(Denial::InvalidMaterial));
+    }
+    for tail in [
+        "/db?port=1",
+        "/db?%70ort=6553%35&sslmode=require",
+        ":1/db?application_name=host%3Dother.invalid",
+    ] {
+        assert!(parse(tail).is_ok());
+    }
+}
+
+#[test]
 fn every_identity_and_generation_must_be_positive() {
     for bad in [i64::MIN, -1, 0] {
         for scope in [

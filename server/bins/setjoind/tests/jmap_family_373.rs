@@ -270,14 +270,15 @@ const TASK_SET_SUCCESS: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Buy milk"}}},"c1"]]}"#,
     )
 };
+// Friday evening at -07:00 falls on Saturday in UTC, two hours after the start.
 const TASK_SET_OFFSETS: Case = Case {
     name: "task-set-offsets",
-    request: r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Zone test","startAt":"2030-02-02T08:00:00+08:00","dueAt":"2030-02-01T19:00:00-07:00","reminderAt":"2030-02-02T02:00:00+01:00"}}},"c1"]]}"#,
+    request: r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Zone test","startAt":"2019-02-02T08:00:00+08:00","dueAt":"2019-02-01T19:00:00-07:00","reminderAt":"2019-02-02T02:00:00+01:00"}}},"c1"]]}"#,
     ..TASK_SET_SUCCESS
 };
 const TASK_SET_LOCAL_TIME: Case = Case {
     name: "task-set-offset-required",
-    request: r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Zone test","dueAt":"2030-02-02T08:00"}}},"c1"]]}"#,
+    request: r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Zone test","dueAt":"2019-02-02T08:00"}}},"c1"]]}"#,
     ..TASK_SET_INVALID_INPUT
 };
 const TASK_SET_REPEAT: Case = Case {

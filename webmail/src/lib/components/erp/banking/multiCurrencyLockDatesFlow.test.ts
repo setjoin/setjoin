@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { typedFetch } from '$lib/http';
+import { httpRequest } from '$lib/http';
 import { createV031AccountingClient, type JournalEntryPostRequest } from '$lib/api/erp/v031Accounting';
 import {
 	createErpCardT43, type T43Context, type T43Post, type T43Receipt, type T43Reverse
@@ -10,7 +10,7 @@ import { canPost, transitionPeriod, type FiscalPeriod, type FxSnapshot } from '.
 
 vi.mock('$lib/http', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/http')>();
-	return { ...actual, typedFetch: vi.fn() };
+	return { ...actual, httpRequest: vi.fn() };
 });
 
 const companyId = '9007199254740993';
@@ -193,12 +193,12 @@ describe('multi-currency bank feeds and hard lock dates (#1977)', () => {
 				{ account_id: '201', credit_minor: deposit.amount }
 			]
 		};
-		const send = vi.mocked(typedFetch).mockReset();
+		const send = vi.mocked(httpRequest).mockReset();
 		const override = { ...request, lockDate: null };
 		await expect(client.journalEntryPost(override, { enabled: true }))
 			.rejects.toThrow('Unexpected accounting field');
 		expect(send).not.toHaveBeenCalled();
-		send.mockResolvedValueOnce('8');
+		send.mockResolvedValueOnce(Response.json('8'));
 		await expect(client.journalEntryPost(request, { enabled: true })).resolves.toBe('8');
 		expect(send).toHaveBeenCalledOnce();
 		expect(JSON.parse(String(send.mock.calls[0][1]?.body))).toStrictEqual({

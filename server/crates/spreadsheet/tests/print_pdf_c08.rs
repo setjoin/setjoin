@@ -459,6 +459,37 @@ fn csv_formula_injection_is_literal_text_by_default() {
 }
 
 #[test]
+fn csv_preview_warns_on_quoted_prefixes_even_with_formula_opt_in() {
+    for raw in ["\u{feff} \u{200b}@text", "＝1", "\nplain", " \tplain"] {
+        let input = format!("field\n\"{raw}\"\n");
+        let import = parse(&input, &CsvOptions::comma().with_allow_formulas(true));
+        assert_eq!(import.columns[0].formula_text_cells, 1);
+        assert_eq!(import.warnings.len(), 1);
+        assert_eq!(
+            import.warnings[0].kind,
+            ImportWarningKind::FormulaInjectionRisk
+        );
+        let cell = &import.rows[0].cells[0];
+        assert_eq!(cell.value, CellValue::Text(raw.to_owned()));
+        assert!(cell.formula.is_none());
+    }
+}
+
+#[test]
+fn csv_formula_limit_counts_the_normalized_body() {
+    let options = CsvOptions::comma().with_allow_formulas(true);
+    let body = format!("1{}+1", " ".repeat(8_189));
+    let import = parse(&format!("formula\n\"={body}\"\n"), &options);
+    let book = import.to_workbook("Calc").expect("formula at limit");
+    let cell = book.cell(0, a1("A2")).expect("formula cell");
+    assert_eq!(cell.formula.as_deref(), Some(body.as_str()));
+    assert!(matches!(
+        parse_err(&format!("formula\n\"={body}0\"\n"), &options),
+        PrintPdfError::Csv(diagnostic) if diagnostic.kind == CsvDiagnosticKind::TypeConversion
+    ));
+}
+
+#[test]
 fn csv_formula_opt_in_imports_formula_and_workbook_holds_it() {
     let options = CsvOptions::comma().with_allow_formulas(true);
     let import = parse("id,formula\n1,=B2*2\n", &options);

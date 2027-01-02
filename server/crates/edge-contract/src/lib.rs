@@ -9,10 +9,12 @@
 pub mod envelope;
 pub mod erp_api_contract;
 pub mod erp_sidecar_gate;
-pub mod generated;
 mod route_catalog;
 pub mod routes;
+#[macro_use]
+mod wire;
 
+pub mod generated;
 pub use generated::*;
 
 #[cfg(test)]
@@ -87,8 +89,68 @@ mod tests {
         let ok: ReadyStatus = serde_json::from_str(r#"{"status":"ok"}"#)?;
         assert_eq!(ok.status, ReadyVerdict::Ok);
         assert_eq!(serde_json::to_string(&ok)?, r#"{"status":"ok"}"#);
-        let invalid = serde_json::from_str::<ReadyStatus>(r#"{"status":"degraded"}"#);
-        assert!(invalid.is_err(), "ReadyStatus must reject non-'ok' values");
+        for verdict in [
+            r#""degraded""#,
+            r#""OK""#,
+            r#"{"ok":null}"#,
+            r#"["ok"]"#,
+            "null",
+            "true",
+            "0",
+        ] {
+            assert!(
+                serde_json::from_str::<ReadyVerdict>(verdict).is_err(),
+                "{verdict}"
+            );
+            let wire = format!(r#"{{"status":{verdict}}}"#);
+            assert!(
+                serde_json::from_str::<ReadyStatus>(&wire).is_err(),
+                "{wire}"
+            );
+        }
+        assert!(serde_json::from_str::<ReadyStatus>(r#"{"status":"ok","status":"ok"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_objects_reject_positional_arrays_at_every_level() {
+        assert!(serde_json::from_str::<ReadyStatus>(r#"["ok"]"#).is_err());
+        assert!(serde_json::from_str::<ApplyRetroRequest>("[]").is_err());
+        assert!(serde_json::from_str::<AdminAgentFeatureSetRequest>(r#"[true,"review"]"#).is_err());
+        let nested = serde_json::json!({"buckets":[["30d",12,4096]]});
+        assert!(serde_json::from_value::<OfflineSizeEstimate>(nested).is_err());
+        for wire in [
+            r#"["subject","contains","news"]"#,
+            r#"[["subject","contains","news"]]"#,
+            r#"{"conditions":[["subject","contains","news"]]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RuleConditionProgram>(wire).is_err(),
+                "{wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_float_serialization_rejects_nonfinite_values() -> Result<(), serde_json::Error> {
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let value = RuleConditionValue::Float64(number);
+            assert!(serde_json::to_string(&value).is_err());
+            assert!(serde_json::to_value(&value).is_err());
+            let leaf = RuleConditionLeaf {
+                field: "spam_score".to_owned(),
+                op: "lt".to_owned(),
+                value: Some(value),
+            };
+            assert!(serde_json::to_vec(&leaf).is_err());
+        }
+        for number in [f64::MIN, -0.0, 0.75, f64::MAX] {
+            let value = RuleConditionValue::Float64(number);
+            assert_eq!(
+                serde_json::to_string(&value)?,
+                serde_json::to_string(&number)?
+            );
+        }
         Ok(())
     }
 
@@ -163,6 +225,23 @@ mod tests {
         assert_eq!(empty_window.window, Some(RetroWindowInput::Empty));
         let omitted_window: ApplyRetroRequest = serde_json::from_str(r#"{}"#)?;
         assert_eq!(omitted_window.window, None);
+        assert!(serde_json::from_str::<ApplyRetroRequest>(r#"{"window":null}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn template_parameter_required_rejects_null() -> Result<(), serde_json::Error> {
+        use serde_json::json;
+        let mut wire = json!({"parameters":[{"key":"tag","label":"Tag","type":"text"}]});
+        let patch: RuleTemplateUpdateInput = serde_json::from_value(wire.clone())?;
+        assert_eq!(serde_json::to_value(patch)?, wire);
+        for required in [false, true] {
+            wire["parameters"][0]["required"] = json!(required);
+            let patch: RuleTemplateUpdateInput = serde_json::from_value(wire.clone())?;
+            assert_eq!(serde_json::to_value(patch)?, wire);
+        }
+        wire["parameters"][0]["required"] = json!(null);
+        assert!(serde_json::from_value::<RuleTemplateUpdateInput>(wire).is_err());
         Ok(())
     }
 

@@ -20,6 +20,29 @@ const AUTHENTICATED_TTL: i64 = 60;
 const LEEWAY: u64 = 60;
 /// Go's `webhookMaxBodyBytes`.
 pub const WEBHOOK_MAX_BODY: usize = 1 << 20;
+// Bound decoded bytes, including chunked and compressed peer responses.
+const MAX_SIDECAR_BODY: usize = 4 << 20;
+
+async fn sidecar_body(mut response: reqwest::Response) -> Result<bytes::Bytes, ()> {
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+        || response
+            .content_length()
+            .is_some_and(|length| length > MAX_SIDECAR_BODY as u64)
+    {
+        return Err(());
+    }
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if chunk.len() > MAX_SIDECAR_BODY - body.len() {
+            return Err(());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
 
 /// Go's `meet.Config` read from the process environment.
 #[derive(Clone)]
@@ -32,11 +55,28 @@ pub struct LiveKit {
     asr_url: String,
     asr_token: String,
     s3: EgressS3,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
 }
 
-/// Go's `meet.EgressS3`: the staging sink the recording start embeds
-/// per request. `endpoint` carries its scheme exactly as Go composes it.
+/// Both signaling and recording may use plaintext only on loopback.
+pub(crate) fn valid_sidecar_authority(authority: &hyper::http::uri::Authority, tls: bool) -> bool {
+    let host = authority.host();
+    if host.is_empty()
+        || authority.as_str().contains('@')
+        || (authority.as_str() != host && authority.port_u16().unwrap_or(0) == 0)
+    {
+        return false;
+    }
+    tls || host.eq_ignore_ascii_case("localhost")
+        || host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Staging sink for recording starts. The empty default disables submission.
 #[derive(Clone, Default)]
 pub struct EgressS3 {
     access_key: String,
@@ -55,17 +95,25 @@ impl EgressS3 {
         secret_key: &str,
         bucket: &str,
     ) -> Self {
-        let has_scheme = endpoint
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-            || endpoint
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-        let endpoint = if has_scheme {
-            endpoint.into()
+        let endpoint = if endpoint.contains("://") {
+            endpoint.to_owned()
         } else {
             format!("{}{endpoint}", if secure { "https://" } else { "http://" })
         };
+        let Ok(uri) = endpoint.parse::<hyper::Uri>() else {
+            return Self::default();
+        };
+        let tls = match uri.scheme_str() {
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
+            Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
+            _ => return Self::default(),
+        };
+        if !uri
+            .authority()
+            .is_some_and(|authority| valid_sidecar_authority(authority, tls))
+        {
+            return Self::default();
+        }
         Self {
             access_key: access_key.into(),
             secret_key: secret_key.into(),
@@ -74,21 +122,25 @@ impl EgressS3 {
         }
     }
 
-    /// `S3_*` with the legacy `MINIO_*` fallback and Go's defaults.
+    /// Match the object store's precedence, including the MINIO_SECURE override.
     pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let value = |name: &str, legacy: &str, default: &str| {
-            std::env::var(name)
-                .ok()
+            lookup(name)
                 .filter(|s| !s.is_empty())
-                .or_else(|| std::env::var(legacy).ok().filter(|s| !s.is_empty()))
+                .or_else(|| lookup(legacy).filter(|s| !s.is_empty()))
                 .unwrap_or_else(|| default.into())
         };
         let secure = matches!(
-            value("S3_SECURE", "MINIO_SECURE", "false").as_str(),
+            value("MINIO_SECURE", "S3_SECURE", "false").as_str(),
             "true" | "True" | "TRUE" | "1" | "t" | "T"
         );
+        let local = format!("{}:9000", std::net::Ipv4Addr::LOCALHOST);
         Self::from_values(
-            &value("S3_ENDPOINT", "MINIO_ENDPOINT", "127.0.0.1:9000"),
+            &value("S3_ENDPOINT", "MINIO_ENDPOINT", &local),
             secure,
             &value("S3_ACCESS_KEY", "MINIO_ACCESS_KEY", ""),
             &value("S3_SECRET_KEY", "MINIO_SECRET_KEY", ""),
@@ -103,6 +155,16 @@ impl EgressS3 {
 pub enum PeripheralError {
     Busy,
     Failed,
+}
+
+/// An opaque failure to issue a grant, process a webhook or complete a sidecar call.
+#[derive(Debug, Eq, PartialEq)]
+pub struct LiveKitError;
+
+impl From<()> for LiveKitError {
+    fn from((): ()) -> Self {
+        Self
+    }
 }
 
 impl LiveKit {
@@ -125,8 +187,9 @@ impl LiveKit {
             s3: EgressS3::default(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .expect("static HTTP client"),
+                .ok(),
         }
     }
 
@@ -168,9 +231,12 @@ impl LiveKit {
         Self::new("", "", "", false, false)
     }
 
-    /// Go's `Config.Configured()`: all three LIVEKIT_* values are set.
+    /// All three LIVEKIT_* values are set and the HTTP client is available.
     pub fn configured(&self) -> bool {
-        !self.key.is_empty() && !self.secret.is_empty() && !self.url.is_empty()
+        self.client.is_some()
+            && !self.key.is_empty()
+            && !self.secret.is_empty()
+            && !self.url.is_empty()
     }
 
     /// Go builds an `EgressController` only when configured and enabled.
@@ -193,6 +259,10 @@ impl LiveKit {
         }
     }
 
+    fn client(&self) -> Result<&reqwest::Client, ()> {
+        self.client.as_ref().ok_or(())
+    }
+
     fn sign(&self, claims: &Value) -> Result<String, ()> {
         if self.key.is_empty() || self.secret.is_empty() {
             return Err(());
@@ -205,8 +275,13 @@ impl LiveKit {
         Ok(format!("{head}.{body}.{sig}"))
     }
 
-    fn registered(&self, subject: &str, valid_for: i64) -> serde_json::Map<String, Value> {
+    fn registered(
+        &self,
+        subject: &str,
+        valid_for: i64,
+    ) -> Result<(serde_json::Map<String, Value>, i64), ()> {
         let now = now();
+        let expires = now.checked_add(valid_for).ok_or(())?;
         let mut m = serde_json::Map::new();
         m.insert("iss".into(), json!(self.key));
         if !subject.is_empty() {
@@ -214,32 +289,29 @@ impl LiveKit {
         }
         m.insert("iat".into(), json!(now));
         m.insert("nbf".into(), json!(now));
-        m.insert("exp".into(), json!(now + valid_for));
-        m
+        m.insert("exp".into(), json!(expires));
+        Ok((m, expires))
     }
 
     /// Go's `MintToken`: the reducer-composed grant spec translated to a
     /// LiveKit join token. `roomCreate` and `recorder` cannot be expressed.
-    pub fn mint(&self, spec: &GrantSpec) -> Result<(String, String), ()> {
+    pub fn mint(&self, spec: &GrantSpec) -> Result<(String, String), LiveKitError> {
         let mut ttl = spec.ttl_seconds;
         if spec.identity.starts_with("u:") {
             ttl = ttl.min(AUTHENTICATED_TTL);
         }
-        if ttl < 1 {
-            return Err(());
+        if ttl < 1 || spec.room.trim().is_empty() || spec.identity.trim().is_empty() {
+            return Err(LiveKitError);
         }
-        let mut claims = self.registered(&spec.identity, ttl);
-        if !spec.identity.is_empty() {
-            claims.insert("identity".into(), json!(spec.identity));
-        }
+        let (mut claims, expires) = self.registered(&spec.identity, ttl)?;
+        let expires = jiff::Timestamp::from_second(expires).map_err(|_| LiveKitError)?;
+        claims.insert("identity".into(), json!(spec.identity));
         if !spec.name.is_empty() {
             claims.insert("name".into(), json!(spec.name));
         }
         let mut video = serde_json::Map::new();
         video.insert("roomJoin".into(), json!(true));
-        if !spec.room.is_empty() {
-            video.insert("room".into(), json!(spec.room));
-        }
+        video.insert("room".into(), json!(spec.room));
         video.insert("canPublish".into(), json!(spec.can_publish));
         video.insert("canSubscribe".into(), json!(spec.can_subscribe));
         video.insert("canPublishData".into(), json!(spec.can_publish_data));
@@ -256,20 +328,7 @@ impl LiveKit {
             claims.insert("attributes".into(), json!({"setjoin.external":"true"}));
         }
         let token = self.sign(&Value::Object(claims))?;
-        Ok((token, expires_at(ttl)))
-    }
-
-    async fn twirp(
-        &self,
-        service: &str,
-        method: &str,
-        grant: Value,
-        body: Value,
-    ) -> Result<(), ()> {
-        self.twirp_bytes(service, method, grant, body)
-            .await
-            .map(|_| ())
-            .map_err(|_| ())
+        Ok((token, expires.to_string()))
     }
 
     async fn twirp_call(
@@ -292,13 +351,16 @@ impl LiveKit {
         grant: Value,
         body: Value,
     ) -> Result<bytes::Bytes, PeripheralError> {
-        let mut claims = self.registered("", 6 * 3600);
+        let (mut claims, _) = self
+            .registered("", 6 * 3600)
+            .map_err(|()| PeripheralError::Failed)?;
         claims.insert("video".into(), grant);
         let token = self
             .sign(&Value::Object(claims))
             .map_err(|()| PeripheralError::Failed)?;
         let response = self
-            .client
+            .client()
+            .map_err(|()| PeripheralError::Failed)?
             .post(format!(
                 "{}/twirp/livekit.{service}/{method}",
                 self.http_url().trim_end_matches('/')
@@ -315,11 +377,10 @@ impl LiveKit {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("json"));
-        let bytes = response
-            .bytes()
+        let bytes = sidecar_body(response)
             .await
             .map_err(|_| PeripheralError::Failed)?;
-        if status.is_success() {
+        if status == reqwest::StatusCode::OK {
             return Ok(bytes);
         }
         Err(twirp_error(status.as_u16(), json, &bytes))
@@ -332,6 +393,9 @@ impl LiveKit {
         room: &str,
         staging_key: &str,
     ) -> Result<String, PeripheralError> {
+        if self.s3.endpoint.is_empty() {
+            return Err(PeripheralError::Failed);
+        }
         let out = self
             .twirp_call(
                 "Egress",
@@ -355,16 +419,23 @@ impl LiveKit {
                 }),
             )
             .await?;
-        Ok(out
-            .get("egressId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned())
+        let (id, active, _) = egress_entry(&out).map_err(|()| PeripheralError::Failed)?;
+        let room_name = out.get("roomName").or_else(|| out.get("room_name"));
+        if !active
+            || out
+                .get("status")
+                .is_some_and(|status| status == "EGRESS_ENDING" || status == 2)
+            || out.get("error").is_some_and(|e| e.as_str() != Some(""))
+            || room_name.is_some_and(|r| r.as_str() != Some(room))
+        {
+            return Err(PeripheralError::Failed);
+        }
+        Ok(id)
     }
 
     async fn asr(&self, path: &str, body: Value) -> Result<u16, ()> {
         let mut request = self
-            .client
+            .client()?
             .post(format!("{}{path}", self.asr_url))
             .header("content-type", "application/json")
             .body(body.to_string());
@@ -388,58 +459,76 @@ impl LiveKit {
     }
 
     /// Go's `captions.Stop`.
-    pub async fn captions_stop(&self, room: &str) -> Result<(), ()> {
+    pub async fn captions_stop(&self, room: &str) -> Result<(), LiveKitError> {
         match self.asr("/stop", json!({"room":room})).await {
             Ok(200) => Ok(()),
-            _ => Err(()),
+            _ => Err(LiveKitError),
         }
     }
 
     /// Idempotently pre-creates a room (auto-create is off in livekit.yaml).
-    pub async fn create_room(&self, room: &str, empty: u32, departure: u32) -> Result<(), ()> {
-        self.twirp(
-            "RoomService",
-            "CreateRoom",
-            json!({"roomCreate":true}),
-            json!({"name":room,"emptyTimeout":empty,"departureTimeout":departure}),
-        )
-        .await
+    pub async fn create_room(
+        &self,
+        room: &str,
+        empty: u32,
+        departure: u32,
+    ) -> Result<(), LiveKitError> {
+        let out = self
+            .twirp_call(
+                "RoomService",
+                "CreateRoom",
+                json!({"roomCreate":true}),
+                json!({"name":room,"emptyTimeout":empty,"departureTimeout":departure}),
+            )
+            .await
+            .map_err(|_| LiveKitError)?;
+        if out.as_object().is_some_and(|fields| fields.is_empty()) {
+            return Ok(());
+        }
+        let name = identifier(out.get("name").ok_or(LiveKitError)?)?;
+        (name == room && out.get("code").is_none())
+            .then_some(())
+            .ok_or(LiveKitError)
+    }
+
+    async fn evict(&self, method: &str, room: &str, body: Value) -> Result<(), LiveKitError> {
+        let grant = json!({"roomAdmin":true,"room":room});
+        match self.twirp_call("RoomService", method, grant, body).await {
+            Ok(Value::Object(fields)) if fields.is_empty() => Ok(()),
+            _ => Err(LiveKitError),
+        }
     }
 
     /// The kick/assign eviction call.
-    pub async fn remove_participant(&self, room: &str, identity: &str) -> Result<(), ()> {
-        self.twirp(
-            "RoomService",
-            "RemoveParticipant",
-            json!({"roomAdmin":true,"room":room}),
-            json!({"room":room,"identity":identity}),
-        )
-        .await
+    pub async fn remove_participant(&self, room: &str, identity: &str) -> Result<(), LiveKitError> {
+        let body = json!({"room":room,"identity":identity});
+        self.evict("RemoveParticipant", room, body).await
     }
 
     /// The end/close eviction call (#176: signed with room-scoped `roomAdmin`).
-    pub async fn delete_room(&self, room: &str) -> Result<(), ()> {
-        self.twirp(
-            "RoomService",
-            "DeleteRoom",
-            json!({"roomAdmin":true,"room":room}),
-            json!({"room":room}),
-        )
-        .await
+    pub async fn delete_room(&self, room: &str) -> Result<(), LiveKitError> {
+        self.evict("DeleteRoom", room, json!({"room":room})).await
     }
 
-    pub async fn stop_egress(&self, egress_id: &str) -> Result<(), ()> {
-        self.twirp(
-            "Egress",
-            "StopEgress",
-            json!({"roomRecord":true}),
-            json!({"egressId":egress_id}),
-        )
-        .await
+    pub async fn stop_egress(&self, egress_id: &str) -> Result<(), LiveKitError> {
+        let out = self
+            .twirp_call(
+                "Egress",
+                "StopEgress",
+                json!({"roomRecord":true}),
+                json!({"egressId":egress_id}),
+            )
+            .await
+            .map_err(|_| LiveKitError)?;
+        if out.as_object().is_some_and(|fields| fields.is_empty()) {
+            return Ok(());
+        }
+        let (id, _, _) = egress_entry(&out)?;
+        (id == egress_id).then_some(()).ok_or(LiveKitError)
     }
 
     /// Go's `ListRooms`: every room name live on the SFU.
-    pub async fn list_rooms(&self) -> Result<Vec<String>, ()> {
+    pub async fn list_rooms(&self) -> Result<Vec<String>, LiveKitError> {
         let out = self
             .twirp_call(
                 "RoomService",
@@ -448,12 +537,12 @@ impl LiveKit {
                 json!({}),
             )
             .await
-            .map_err(|_| ())?;
-        Ok(names(&out, "rooms", "name"))
+            .map_err(|_| LiveKitError)?;
+        names(&out, "rooms", "name").map_err(|_| LiveKitError)
     }
 
     /// Go's `ListParticipants`: identities connected to one room.
-    pub async fn list_participants(&self, room: &str) -> Result<Vec<String>, ()> {
+    pub async fn list_participants(&self, room: &str) -> Result<Vec<String>, LiveKitError> {
         let out = self
             .twirp_call(
                 "RoomService",
@@ -462,13 +551,13 @@ impl LiveKit {
                 json!({"room":room}),
             )
             .await
-            .map_err(|_| ())?;
-        Ok(names(&out, "participants", "identity"))
+            .map_err(|_| LiveKitError)?;
+        names(&out, "participants", "identity").map_err(|_| LiveKitError)
     }
 
     /// Go's `ListEgress` projection: `(egress id, active, start unix ns)`. The
     /// start falls back to `updatedAt` while the pipeline has not gone active.
-    pub async fn list_egress(&self) -> Result<Vec<(String, bool, i64)>, ()> {
+    pub async fn list_egress(&self) -> Result<Vec<(String, bool, i64)>, LiveKitError> {
         let out = self
             .twirp_call(
                 "Egress",
@@ -477,49 +566,40 @@ impl LiveKit {
                 json!({}),
             )
             .await
-            .map_err(|_| ())?;
-        // ProtoJSON can omit an empty repeated field. Any incomplete list
-        // could otherwise make the worker declare a live recording vanished.
-        let root = out.as_object().ok_or(())?;
-        if root.is_empty() {
-            return Ok(Vec::new());
-        }
-        let items = root.get("items").and_then(Value::as_array).ok_or(())?;
-        items.iter().map(egress_entry).collect()
+            .map_err(|_| LiveKitError)?;
+        let entries = proto_list(&out, "items")?
+            .iter()
+            .map(egress_entry)
+            .collect::<Result<Vec<_>, _>>()?;
+        unique(entries, |entry| &entry.0).map_err(|_| LiveKitError)
     }
 
     /// The bot probes its own configured FunASR endpoint with the recognition dialer.
-    pub async fn captions_ready(&self) -> Result<(), ()> {
+    pub async fn captions_ready(&self) -> Result<(), LiveKitError> {
         let response = self
-            .client
+            .client()?
             .get(format!("{}/readyz", self.asr_url))
             .bearer_auth(&self.asr_token)
             .send()
             .await
-            .map_err(|_| ())?;
-        (response.status().as_u16() == 200).then_some(()).ok_or(())
+            .map_err(|_| LiveKitError)?;
+        (response.status().as_u16() == 200)
+            .then_some(())
+            .ok_or(LiveKitError)
     }
 
     /// Go's `httpCaptionsClient.Status`: rooms the bot is captioning.
-    pub async fn captions_status(&self) -> Result<Vec<String>, ()> {
-        let mut request = self.client.get(format!("{}/status", self.asr_url));
+    pub async fn captions_status(&self) -> Result<Vec<String>, LiveKitError> {
+        let mut request = self.client()?.get(format!("{}/status", self.asr_url));
         if !self.asr_token.is_empty() {
             request = request.bearer_auth(&self.asr_token);
         }
-        let response = request.send().await.map_err(|_| ())?;
+        let response = request.send().await.map_err(|_| LiveKitError)?;
         if response.status().as_u16() != 200 {
-            return Err(());
+            return Err(LiveKitError);
         }
-        let bytes = response.bytes().await.map_err(|_| ())?;
-        let v: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        Ok(v.get("rooms")
-            .and_then(Value::as_array)
-            .map(|r| {
-                r.iter()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default())
+        let bytes = sidecar_body(response).await?;
+        caption_rooms(&bytes).map_err(|_| LiveKitError)
     }
 
     /// Go's `webhook.Receive`: HS256 token from the configured key pair
@@ -529,7 +609,7 @@ impl LiveKit {
         let Some(raw) = authorization.filter(|v| !v.is_empty()) else {
             return false;
         };
-        if self.secret.is_empty() {
+        if self.key.is_empty() || self.secret.is_empty() {
             return false;
         }
         let parts: Vec<&str> = raw.split('.').collect();
@@ -542,13 +622,13 @@ impl LiveKit {
         else {
             return false;
         };
-        let Ok(header) = serde_json::from_slice::<Value>(&head_raw) else {
+        let Ok(header) = setjoin_http_wire::input::parse_json::<Value>(&head_raw) else {
             return false;
         };
         if header.get("alg").and_then(Value::as_str) != Some("HS256") {
             return false;
         }
-        let Ok(claims) = serde_json::from_slice::<Value>(&payload_raw) else {
+        let Ok(claims) = setjoin_http_wire::input::parse_json::<Value>(&payload_raw) else {
             return false;
         };
         if claims.get("iss").and_then(Value::as_str) != Some(self.key.as_str()) {
@@ -564,7 +644,7 @@ impl LiveKit {
         let at = now() as u64;
         let numeric = |name: &str| -> Result<Option<f64>, ()> {
             match claims.get(name) {
-                None | Some(Value::Null) => Ok(None),
+                None => Ok(None),
                 Some(v) => v.as_f64().map(Some).ok_or(()),
             }
         };
@@ -634,26 +714,6 @@ fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
-}
-
-/// Go's `time.Time` JSON: RFC 3339 with trailing zeros of the fraction trimmed.
-fn expires_at(ttl: i64) -> String {
-    let d = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        + Duration::from_secs(ttl as u64);
-    let base = jiff::Timestamp::from_second(d.as_secs() as i64)
-        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .strftime("%Y-%m-%dT%H:%M:%S")
-        .to_string();
-    let nanos = format!("{:09}", d.subsec_nanos());
-    let fraction = nanos.trim_end_matches('0');
-    if fraction.is_empty() {
-        format!("{base}Z")
-    } else {
-        format!("{base}.{fraction}Z")
-    }
 }
 
 /// The reducer-composed grant spec (Go's `grantSpec`); case-insensitive keys
@@ -741,31 +801,52 @@ fn text(raw: Option<&str>) -> Result<String, ()> {
 }
 
 fn int64(raw: Option<&str>) -> Result<i64, ()> {
-    let integral = |f: f64| {
-        (f.fract() == 0.0 && f >= -9.223372036854776e18 && f < 9.223372036854776e18)
-            .then_some(f as i64)
-            .ok_or(())
+    let decoded;
+    let number = match raw {
+        None | Some("null") => return Ok(0),
+        Some(v) if v.starts_with('"') => {
+            decoded = serde_json::from_str::<String>(v).map_err(|_| ())?;
+            decoded.as_str()
+        }
+        Some(v) => v,
     };
-    match raw {
-        None | Some("null") => Ok(0),
-        Some(v) => match serde_json::from_str::<Value>(v).map_err(|_| ())? {
-            Value::Number(n) => n
-                .as_i64()
-                .map_or_else(|| integral(n.as_f64().ok_or(())?), Ok),
-            Value::String(s) => s
-                .parse::<i64>()
-                .or_else(|_| integral(s.parse::<f64>().map_err(|_| ())?)),
-            _ => Err(()),
-        },
+    // Keep the original decimal digits. A float can round a fraction into
+    // an integer or change a recording size above 2^53.
+    let (mantissa, exponent) = match number.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().map_err(|_| ())?),
+        None => (number, 0),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((_, "")) => return Err(()),
+        Some(parts) => parts,
+        None => (mantissa, ""),
+    };
+    let integer = whole.strip_prefix('-').unwrap_or(whole);
+    if integer.is_empty()
+        || !integer.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(());
     }
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() || significant == "-" {
+        return Ok(0);
+    }
+    let zeros = i64::from(exponent) + whole.len() as i64 - significant.len() as i64;
+    let factor = 10_i64
+        .checked_pow(u32::try_from(zeros).map_err(|_| ())?)
+        .ok_or(())?;
+    let coefficient = significant.parse::<i64>().map_err(|_| ())?;
+    coefficient.checked_mul(factor).ok_or(())
 }
 
 /// Go's `ReceiveWebhookEvent` decode step for the fields the receiver uses.
 /// A body protojson would refuse (bad JSON, wrong types, duplicates) is an
 /// error, which Go reports as an invalid signature.
-pub fn parse_webhook(body: &[u8]) -> Result<WebhookEvent, ()> {
-    let text_body = std::str::from_utf8(body).map_err(|_| ())?;
-    let root = object(text_body.trim())?.unwrap_or_default();
+pub fn parse_webhook(body: &[u8]) -> Result<WebhookEvent, LiveKitError> {
+    let text_body = std::str::from_utf8(body).map_err(|_| LiveKitError)?;
+    let root = object(text_body)?.ok_or(LiveKitError)?;
     let event = text(field(&root, "event", "event")?)?;
     let room = match field(&root, "room", "room")? {
         Some(raw) => match object(raw)? {
@@ -802,12 +883,26 @@ const STATUS: [&str; 7] = [
     "EGRESS_LIMIT_REACHED",
 ];
 
+fn egress_id(item: &Value) -> Result<&str, ()> {
+    if item.get("egress_id").is_some() {
+        // A snake_case alias alongside the canonical key is ambiguous.
+        return Err(());
+    }
+    identifier(item.get("egressId").ok_or(())?)
+}
+
 fn egress_entry(item: &Value) -> Result<(String, bool, i64), ()> {
-    let id = item
-        .get("egressId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty() && id.trim() == *id)
-        .ok_or(())?;
+    if item.get("code").is_some() {
+        return Err(());
+    }
+    let id = egress_id(item)?;
+    match (item.get("roomName"), item.get("room_name")) {
+        (Some(_), Some(_)) => return Err(()),
+        (Some(name), None) | (None, Some(name)) => {
+            identifier(name)?;
+        }
+        (None, None) => {}
+    }
     let status = match item.get("status") {
         None => 0, // ProtoJSON omits EGRESS_STARTING.
         Some(Value::String(name)) => STATUS.iter().position(|s| *s == name).ok_or(())?,
@@ -816,13 +911,16 @@ fn egress_entry(item: &Value) -> Result<(String, bool, i64), ()> {
     if status >= STATUS.len() {
         return Err(());
     }
-    let timestamp = |key: &str| match item.get(key) {
-        None => Ok(0),
-        Some(Value::String(s)) => s.parse::<i64>().map_err(|_| ()),
-        Some(value) => value.as_i64().ok_or(()),
+    let timestamp = |key: &str, alias: &str| match (item.get(key), item.get(alias)) {
+        (Some(_), Some(_)) => Err(()),
+        (None, None) => Ok(0),
+        (Some(value), None) | (None, Some(value)) => match value {
+            Value::String(s) => s.parse::<i64>().map_err(|_| ()),
+            _ => value.as_i64().ok_or(()),
+        },
     };
-    let started = timestamp("startedAt")?;
-    let updated = timestamp("updatedAt")?;
+    let started = timestamp("startedAt", "started_at")?;
+    let updated = timestamp("updatedAt", "updated_at")?;
     if started < 0 || updated < 0 {
         return Err(());
     }
@@ -898,62 +996,120 @@ fn egress_info(pairs: &Pairs) -> Result<EgressInfo, ()> {
 
 pub use setjoin_contracts::ids::parse_uuid;
 
-fn names(v: &Value, list: &str, field: &str) -> Vec<String> {
-    v.get(list)
+// Identifiers must match subsequent lookups exactly. Never normalize a bad
+// identifier into a different room, participant or recording.
+fn identifier(value: &Value) -> Result<&str, ()> {
+    value
+        .as_str()
+        .filter(|id| !id.is_empty() && id.trim() == *id && !id.chars().any(char::is_control))
+        .ok_or(())
+}
+
+// LiveKit can omit the sole repeated field in an empty ProtoJSON response.
+// A different envelope or one malformed entry invalidates the entire snapshot.
+fn proto_list<'a>(v: &'a Value, list: &str) -> Result<&'a [Value], ()> {
+    let root = v.as_object().ok_or(())?;
+    match root.get(list) {
+        Some(Value::Array(items)) if root.len() == 1 => Ok(items),
+        None if root.is_empty() => Ok(&[]),
+        _ => Err(()),
+    }
+}
+
+fn names(v: &Value, list: &str, field: &str) -> Result<Vec<String>, ()> {
+    let ids = proto_list(v, list)?
+        .iter()
+        .map(|item| identifier(item.get(field).ok_or(())?).map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    unique(ids, String::as_str)
+}
+
+fn unique<T>(rows: Vec<T>, key: impl Fn(&T) -> &str) -> Result<Vec<T>, ()> {
+    let mut seen = std::collections::HashSet::new();
+    if rows.iter().any(|row| !seen.insert(key(row))) {
+        return Err(());
+    }
+    Ok(rows)
+}
+
+fn caption_rooms(bytes: &[u8]) -> Result<Vec<String>, ()> {
+    // ASR always sends an explicit rooms array, including when idle.
+    let v: Value = setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())?;
+    let ids = v
+        .as_object()
+        .filter(|root| root.len() == 1)
+        .and_then(|root| root.get("rooms"))
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .map(|x| {
-                    x.get(field)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned()
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        .ok_or(())?
+        .iter()
+        .map(|room| identifier(room).map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    unique(ids, String::as_str)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn list_egress_rejects_incomplete_snapshots_and_accepts_the_next_lookup() {
+    #[test]
+    fn breakout_token_is_bound_to_the_child_and_authenticated_participant() {
+        let key = format!(
+            "{:x}",
+            u128::from_be_bytes(crate::http::random_16().unwrap())
+        );
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mut spec = GrantSpec {
+            room: "00000000-0000-4000-8000-000000000002".into(),
+            identity: "u:42".into(),
+            ..GrantSpec::default()
+        };
+        for (requested, expected) in [(900, 60), (12, 12)] {
+            spec.ttl_seconds = requested;
+            let (token, expires) = livekit.mint(&spec).unwrap();
+            let payload = URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap();
+            let claims: Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(claims["sub"], "u:42");
+            assert_eq!(claims["identity"], "u:42");
+            assert_eq!(
+                expires.parse::<jiff::Timestamp>().unwrap(),
+                jiff::Timestamp::from_second(claims["exp"].as_i64().unwrap()).unwrap()
+            );
+            assert_eq!(claims["video"]["room"], spec.room);
+            assert_eq!(claims["video"]["roomJoin"], true);
+            assert!(claims["video"].get("roomAdmin").is_none());
+            assert_eq!(
+                claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+                expected
+            );
+        }
+        spec.identity.clear();
+        assert!(livekit.mint(&spec).is_err());
+        spec.identity = "u:42".into();
+        spec.room.clear();
+        assert!(livekit.mint(&spec).is_err());
+    }
+
+    async fn twirp_responses(
+        path: &'static str,
+        replies: impl Iterator<Item = &'static str> + Send + 'static,
+    ) -> (LiveKit, tokio::task::JoinHandle<()>) {
         use http_body_util::{BodyExt, Full};
         use hyper::service::service_fn;
         use hyper_util::rt::TokioIo;
         use std::{convert::Infallible, net::Ipv4Addr};
 
-        let invalid = [
-            r#"{"items":[{"egressId":"EG_live""#,
-            "null",
-            "[]",
-            r#"{"error":"unavailable"}"#,
-            r#"{"items":null}"#,
-            r#"{"items":{}}"#,
-            r#"{"items":[{"egressId":"EG_live"}],"items":[]}"#,
-            r#"{"items":[{"egressId":"EG_other"},{}]}"#,
-            r#"{"items":[{"egressId":" "}]}"#,
-            r#"{"items":[{"egressId":"EG_live","status":"UNKNOWN"}]}"#,
-            r#"{"items":[{"egressId":"EG_live","status":99}]}"#,
-            r#"{"items":[{"egressId":"EG_live","startedAt":"bad"}]}"#,
-        ];
-        let valid = r#"{"items":[
-            {"egressId":"EG_live","status":"EGRESS_ACTIVE","startedAt":"9007199254740993"},
-            {"egressId":"EG_starting","updatedAt":42},
-            {"egressId":"EG_done","status":3}
-        ]}"#;
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let peer = tokio::spawn(async move {
-            for body in invalid.into_iter().chain([valid, "{}", r#"{"items":[]}"#]) {
+            for body in replies {
                 let (socket, _) = listener.accept().await.unwrap();
                 let service = service_fn(
                     move |req: hyper::Request<hyper::body::Incoming>| async move {
-                        assert_eq!(req.uri().path(), "/twirp/livekit.Egress/ListEgress");
+                        assert_eq!(req.uri().path(), path);
                         req.into_body().collect().await.unwrap();
                         Ok::<_, Infallible>(hyper::Response::new(Full::new(
                             bytes::Bytes::from_static(body.as_bytes()),
@@ -967,7 +1123,272 @@ mod tests {
                     .unwrap();
             }
         });
-        let client = LiveKit::new("k", "s", &url, true, false);
+        (LiveKit::new("k", "s", &url, true, false), peer)
+    }
+
+    #[tokio::test]
+    async fn sidecar_cap_applies_to_decoded_streams_and_rejects_ranged_success() {
+        use flate2::{write::GzEncoder, Compression};
+        use http_body_util::{BodyExt, Full};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::{convert::Infallible, io::Write, net::Ipv4Addr};
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            for (json, size, ranged) in [
+                ("{}", MAX_SIDECAR_BODY + 1, false),
+                (r#"{"rooms":[]}"#, MAX_SIDECAR_BODY + 1, false),
+                ("{}", 2, true),
+                ("{}", MAX_SIDECAR_BODY, false),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| async move {
+                        req.into_body().collect().await.unwrap();
+                        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                        encoder.write_all(json.as_bytes()).unwrap();
+                        encoder.write_all(&vec![b' '; size - json.len()]).unwrap();
+                        let mut reply =
+                            hyper::Response::builder().header("content-encoding", "gzip");
+                        if ranged {
+                            reply = reply.header("content-range", "bytes 0-1/100");
+                        }
+                        Ok::<_, Infallible>(
+                            reply
+                                .body(Full::new(bytes::Bytes::from(encoder.finish().unwrap())))
+                                .unwrap(),
+                        )
+                    },
+                );
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = LiveKit::new("k", "s", &url, false, true).with_asr(&url, "");
+        assert!(client.list_rooms().await.is_err());
+        assert!(client.captions_status().await.is_err());
+        assert!(client.list_rooms().await.is_err());
+        assert_eq!(client.list_rooms().await, Ok(vec![]));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_room_rejects_malformed_or_mismatched_replies() {
+        let invalid = [
+            "",
+            "{",
+            "null",
+            "[]",
+            "{}{}",
+            r#"{"code":"unavailable"}"#,
+            r#"{"name":"main","code":"unavailable"}"#,
+            r#"{"sid":"RM_main"}"#,
+            r#"{"name":42}"#,
+            r#"{"name":"other"}"#,
+            r#"{"name":"other","name":"main"}"#,
+        ];
+        let valid = ["{}", r#"{"name":"main","sid":"RM_main"}"#];
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.RoomService/CreateRoom",
+            invalid.into_iter().chain(valid),
+        )
+        .await;
+        for body in invalid {
+            assert!(client.create_room("main", 300, 20).await.is_err(), "{body}");
+        }
+        for body in valid {
+            assert!(client.create_room("main", 300, 20).await.is_ok(), "{body}");
+        }
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_requires_an_empty_protojson_acknowledgement() {
+        let invalid = ["", "{", "null", "[]", "{}{}", r#"{"code":"unavailable"}"#];
+        for (path, participant) in [
+            ("/twirp/livekit.RoomService/RemoveParticipant", true),
+            ("/twirp/livekit.RoomService/DeleteRoom", false),
+        ] {
+            let replies = invalid.into_iter().chain(["{}"]);
+            let (client, peer) = twirp_responses(path, replies.clone()).await;
+            for body in replies {
+                let result = if participant {
+                    client.remove_participant("main", "u:42").await
+                } else {
+                    client.delete_room("main").await
+                };
+                assert_eq!(result.is_ok(), body == "{}", "{path} {body:?}");
+            }
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_stop_rejects_malformed_or_mismatched_replies() {
+        let invalid = [
+            "",
+            "{",
+            "null",
+            "[]",
+            r#"{"code":"unavailable"}"#,
+            r#"{"egressId":"EG_live","code":"unavailable"}"#,
+            r#"{"egressId":"EG_other"}"#,
+            r#"{"egressId":"EG_other","egressId":"EG_live"}"#,
+            r#"{"egressId":"EG_live","egress_id":"EG_other"}"#,
+            r#"{"egressId":"EG_live","status":"UNKNOWN"}"#,
+        ];
+        let valid = ["{}", r#"{"egressId":"EG_live","status":"EGRESS_ENDING"}"#];
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/StopEgress",
+            invalid.into_iter().chain(valid),
+        )
+        .await;
+        for body in invalid {
+            assert!(client.stop_egress("EG_live").await.is_err(), "{body}");
+        }
+        for body in valid {
+            assert!(client.stop_egress("EG_live").await.is_ok(), "{body}");
+        }
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recording_start_requires_a_usable_egress_id() {
+        let invalid = [
+            "{}",
+            r#"{"egressId":null}"#,
+            r#"{"egressId":42}"#,
+            r#"{"egressId":""}"#,
+            r#"{"egressId":" \t"}"#,
+            r#"{"egressId":" EG_live"}"#,
+            r#"{"egressId":"EG_one","egressId":"EG_two"}"#,
+            r#"{"egressId":"EG_one","egress_id":"EG_two"}"#,
+            r#"{"egressId":"EG_one","error":"failed"}"#,
+            r#"{"egressId":"EG_one","code":"unavailable"}"#,
+            r#"{"egressId":"EG_one","status":"EGRESS_FAILED"}"#,
+            r#"{"egressId":"EG_one","status":"EGRESS_ENDING"}"#,
+            r#"{"egressId":"EG_one","roomName":"other"}"#,
+            r#"{"egressId":"EG_one","room_name":"other"}"#,
+            r#"{"egressId":"EG_one","roomName":"main","room_name":"other"}"#,
+            r#"{"egressId":"EG_one","roomName":"main","room_name":"main"}"#,
+        ];
+        let valid = [
+            r#"{"egressId":"EG_live"}"#,
+            r#"{"egressId":"EG_live","room_name":"main"}"#,
+        ];
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/StartRoomCompositeEgress",
+            invalid.into_iter().chain(valid),
+        )
+        .await;
+        let client = client.with_s3(EgressS3::from_values("localhost:9000", false, "", "", ""));
+        for body in invalid {
+            assert_eq!(
+                client.start_room_composite("main", "file.mp4").await,
+                Err(PeripheralError::Failed),
+                "{body}"
+            );
+        }
+        for body in valid {
+            assert_eq!(
+                client.start_room_composite("main", "file.mp4").await,
+                Ok("EG_live".into()),
+                "{body}"
+            );
+        }
+        peer.await.unwrap();
+    }
+
+    #[test]
+    fn livekit_lists_distinguish_empty_from_incomplete_snapshots() {
+        for (list, field) in [("rooms", "name"), ("participants", "identity")] {
+            let read = |v: Value| names(&v, list, field);
+            assert_eq!(read(json!({})), Ok(vec![]));
+            assert_eq!(read(json!({(list): []})), Ok(vec![]));
+            assert!(read(json!({(list): [], "error": "partial"})).is_err());
+            let valid = json!({(field): "main"});
+            assert_eq!(read(json!({(list): [valid]})), Ok(vec!["main".into()]));
+            assert!(read(json!({(list): [valid, valid]})).is_err());
+            for bad in [json!(null), json!([]), json!({"error": "unavailable"})] {
+                assert!(read(bad).is_err());
+            }
+            for bad in [json!(null), json!({}), json!("main")] {
+                assert!(read(json!({(list): bad})).is_err());
+                assert!(read(json!({(list): [valid, bad]})).is_err());
+            }
+            for id in [json!(null), json!(7), json!(""), json!(" "), json!(" main")] {
+                assert!(read(json!({(list): [valid, {(field): id}]})).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn captions_require_an_explicit_complete_room_list() {
+        for bad in [
+            "{}",
+            "null",
+            r#"{"rooms":null}"#,
+            r#"{"rooms":{}}"#,
+            r#"{"rooms":[],"error":"partial"}"#,
+            r#"{"rooms":["main",null]}"#,
+            r#"{"rooms":["main","main"]}"#,
+            r#"{"rooms":["main",42]}"#,
+            r#"{"rooms":["main",""]}"#,
+            r#"{"rooms":["main"," \t"]}"#,
+            r#"{"rooms":["main"],"rooms":[]}"#,
+        ] {
+            assert!(caption_rooms(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(caption_rooms(br#"{"rooms":[]}"#), Ok(vec![]));
+        assert_eq!(
+            caption_rooms(br#"{"rooms":["main","child"]}"#),
+            Ok(vec!["main".into(), "child".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn list_egress_rejects_incomplete_snapshots_and_accepts_the_next_lookup() {
+        let invalid = [
+            r#"{"items":[{"egressId":"EG_live""#,
+            "null",
+            "[]",
+            r#"{"error":"unavailable"}"#,
+            r#"{"items":null}"#,
+            r#"{"items":{}}"#,
+            r#"{"items":[{"egressId":"EG_live"}],"items":[]}"#,
+            r#"{"items":[{"egressId":"EG_other"},{}]}"#,
+            r#"{"items":[{"egressId":"EG_live"},{"egressId":"EG_other","code":"unavailable"}]}"#,
+            r#"{"items":[{"egressId":"EG_live"},{"egressId":"EG_live","status":3}]}"#,
+            r#"{"items":[{"egressId":" "}]}"#,
+            r#"{"items":[{"egressId":"EG_live","status":"UNKNOWN"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","status":99}]}"#,
+            r#"{"items":[{"egressId":"EG_live","roomName":" main"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","room_name":42}]}"#,
+            r#"{"items":[{"egressId":"EG_live","roomName":"main","room_name":"main"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","startedAt":"bad"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","startedAt":"1","started_at":"2"}]}"#,
+            r#"{"items":[{"egressId":"EG_live","updatedAt":1,"updated_at":1}]}"#,
+            r#"{"items":[{"egressId":"EG_live","started_at":"bad"}]}"#,
+        ];
+        let valid = r#"{"items":[
+            {"egressId":"EG_live","status":"EGRESS_ACTIVE","startedAt":"9007199254740993"},
+            {"egressId":"EG_starting","updatedAt":42,"roomName":"main"},
+            {"egressId":"EG_alias","started_at":"9007199254740993","updatedAt":42},
+            {"egressId":"EG_pending","updated_at":"43","room_name":"main"},
+            {"egressId":"EG_done","status":3}
+        ]}"#;
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/ListEgress",
+            invalid.into_iter().chain([valid, "{}", r#"{"items":[]}"#]),
+        )
+        .await;
         for body in invalid {
             assert!(client.list_egress().await.is_err(), "{body}");
         }
@@ -976,6 +1397,8 @@ mod tests {
             [
                 ("EG_live".to_owned(), true, 9_007_199_254_740_993),
                 ("EG_starting".to_owned(), true, 42),
+                ("EG_alias".to_owned(), true, 9_007_199_254_740_993),
+                ("EG_pending".to_owned(), true, 43),
                 ("EG_done".to_owned(), false, 0),
             ]
         );
@@ -986,26 +1409,82 @@ mod tests {
 
     #[test]
     fn egress_s3_does_not_double_prepend_scheme() {
-        let http = EgressS3::from_values("http://127.0.0.1:9000", false, "a", "b", "c");
-        assert_eq!(http.endpoint, "http://127.0.0.1:9000");
+        let http = EgressS3::from_values("http://localhost:9000", false, "a", "b", "c");
+        assert_eq!(http.endpoint, "http://localhost:9000");
 
         let https = EgressS3::from_values("https://s3.example.com:9000", false, "a", "b", "c");
         assert_eq!(https.endpoint, "https://s3.example.com:9000");
 
-        let upper = EgressS3::from_values("HTTP://127.0.0.1:9000", true, "a", "b", "c");
-        assert_eq!(upper.endpoint, "HTTP://127.0.0.1:9000");
+        let upper = EgressS3::from_values("HTTP://[::1]:9000", true, "a", "b", "c");
+        assert_eq!(upper.endpoint, "HTTP://[::1]:9000");
 
-        let bare_insecure = EgressS3::from_values("127.0.0.1:9000", false, "a", "b", "c");
-        assert_eq!(bare_insecure.endpoint, "http://127.0.0.1:9000");
+        let bare_insecure = EgressS3::from_values("localhost:9000", false, "a", "b", "c");
+        assert_eq!(bare_insecure.endpoint, "http://localhost:9000");
 
         let bare_secure = EgressS3::from_values("s3.example.com:9000", true, "a", "b", "c");
         assert_eq!(bare_secure.endpoint, "https://s3.example.com:9000");
     }
 
+    #[test]
+    fn egress_s3_minio_secure_overrides_s3_secure() {
+        let sink = |minio: &str, s3: &str| {
+            EgressS3::from_lookup(|name| match name {
+                "S3_ENDPOINT" => Some("s3.example:9000".into()),
+                "MINIO_SECURE" => Some(minio.into()),
+                "S3_SECURE" => Some(s3.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(sink("true", "false").endpoint, "https://s3.example:9000");
+        assert!(sink("false", "true").endpoint.is_empty());
+        assert_eq!(sink("", "true").endpoint, "https://s3.example:9000");
+        let local = EgressS3::from_lookup(|_| None);
+        assert_eq!(
+            local.endpoint,
+            format!("http://{}:9000", std::net::Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_s3_rejects_remote_plaintext_before_recording_start() {
+        let (client, peer) = twirp_responses(
+            "/twirp/livekit.Egress/StartRoomCompositeEgress",
+            std::iter::once(r#"{"egressId":"EG_live"}"#),
+        )
+        .await;
+        for (endpoint, secure) in [
+            ("s3.example:9000", false),
+            ("http://s3.example:9000", true),
+            ("HTTP://localhost.example:9000", false),
+            ("http://localhost@s3.example", false),
+            ("http://localhost:bad", false),
+            ("ftp://localhost", true),
+        ] {
+            let sink = EgressS3::from_values(endpoint, secure, "a", "b", "c");
+            assert!(sink.endpoint.is_empty(), "{endpoint}");
+            assert!(sink.access_key.is_empty() && sink.secret_key.is_empty());
+            let rejected = client.clone().with_s3(sink);
+            assert_eq!(
+                rejected.start_room_composite("main", "file.mp4").await,
+                Err(PeripheralError::Failed)
+            );
+        }
+        // Only the valid sink may consume the peer's single success response.
+        let sink = EgressS3::from_values("https://s3.example", false, "a", "b", "c");
+        let client = client.with_s3(sink);
+        assert_eq!(
+            client.start_room_composite("main", "file.mp4").await,
+            Ok("EG_live".into())
+        );
+        peer.await.unwrap();
+    }
+
     #[tokio::test]
     async fn captions_ready_probes_readyz_status() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             for code in ["200 OK", "500 Internal Server Error"] {
@@ -1017,12 +1496,78 @@ mod tests {
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         });
-        let lk = LiveKit::new("k", "s", "http://127.0.0.1:1", false, true)
-            .with_asr(&format!("http://{addr}"), "asr-tok");
+        let lk = LiveKit::unconfigured().with_asr(&format!("http://{addr}"), "asr-tok");
         assert!(lk.captions_ready().await.is_ok());
         assert!(lk.captions_ready().await.is_err());
         let _ = srv.await;
         assert!(lk.captions_ready().await.is_err());
+    }
+
+    #[test]
+    fn webhook_requires_a_configured_issuer_and_numeric_time_claims_when_present() {
+        let secret = format!(
+            "{:x}",
+            u128::from_be_bytes(crate::http::random_16().unwrap())
+        );
+        let client = LiveKit::new("test", &secret, "", false, false);
+        let body = br#"{"event":"participant_left"}"#;
+        let digest = STANDARD.encode(Sha256::digest(body));
+        let mut claims = json!({"iss":"test","sha256":digest});
+        let verify = |receiver: &LiveKit, claims: &Value| {
+            let token = client.sign(claims).unwrap();
+            receiver.verify_webhook(Some(&token), body)
+        };
+        assert!(verify(&client, &claims));
+        claims["nbf"] = json!(0);
+        claims["exp"] = json!(now() + 3600);
+        assert!(verify(&client, &claims));
+        for name in ["exp", "nbf"] {
+            let mut invalid = claims.clone();
+            invalid[name] = Value::Null;
+            assert!(!verify(&client, &invalid), "{name}");
+        }
+        claims["iss"] = json!("");
+        let missing_key = LiveKit::new("", &secret, "", false, false);
+        assert!(!verify(&missing_key, &claims));
+    }
+
+    #[test]
+    fn webhook_rejects_duplicate_signed_algorithm_or_expiration() {
+        let key = crate::http::random_16().unwrap();
+        let secret = URL_SAFE_NO_PAD.encode(key);
+        let client = LiveKit::new("test", &secret, "", false, false);
+        let body = br#"{"event":"participant_left"}"#;
+        let digest = STANDARD.encode(Sha256::digest(body));
+        let verify = |header: &str, extra: &str| {
+            let exp = now() + 3600;
+            let claims = format!(r#"{{"iss":"test","sha256":"{digest}",{extra}"exp":{exp}}}"#);
+            let head = URL_SAFE_NO_PAD.encode(header);
+            let payload = URL_SAFE_NO_PAD.encode(claims);
+            let input = format!("{head}.{payload}");
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(input.as_bytes());
+            let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+            client.verify_webhook(Some(&format!("{input}.{signature}")), body)
+        };
+        let header = r#"{"alg":"HS256"}"#;
+        assert!(verify(header, ""));
+        assert!(!verify(header, r#""exp":0,"#));
+        assert!(!verify(r#"{"alg":"none","alg":"HS256"}"#, ""));
+    }
+
+    #[test]
+    fn webhook_requires_an_object_with_only_json_whitespace_around_it() {
+        let event = r#"{"event":"participant_left","participant":{"identity":"u:19"}}"#;
+        for body in [
+            "null".to_owned(),
+            format!("\u{a0}{event}"),
+            format!("{event}\u{b}"),
+        ] {
+            assert!(parse_webhook(body.as_bytes()).is_err());
+        }
+        let valid = format!(" \t{event}\r\n");
+        let parsed = parse_webhook(valid.as_bytes()).unwrap();
+        assert_eq!(parsed.participant.as_deref(), Some("u:19"));
     }
 
     #[test]
@@ -1048,6 +1593,25 @@ mod tests {
                 "egressId":"record-a","roomName":"main","status":"EGRESS_COMPLETE",
                 "fileResults":[{"size":"9007199254740993","duration":"2500"},{"duration":"500"},{}]
             })
+        );
+    }
+
+    #[test]
+    fn webhook_decodes_recording_numbers_without_float_rounding() {
+        let event = parse_webhook(
+            br#"{"egressInfo":{"fileResults":[
+                {"size":9007199254740993.0,"duration":"9.223372036854775807e18"},
+                {"size":"90071992547409930e-1","duration":2.50e3}
+            ]}}"#,
+        )
+        .unwrap();
+        let info = event.egress.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&info.info_json).unwrap()["fileResults"],
+            json!([
+                {"size":"9007199254740993","duration":"9223372036854775807"},
+                {"size":"9007199254740993","duration":"2500"}
+            ])
         );
     }
 
@@ -1079,6 +1643,9 @@ mod tests {
             r#"{"egressInfo":{"status":2147483648}}"#,
             r#"{"egressInfo":{"fileResults":[{"size":1},{"duration":0.125}]}}"#,
             r#"{"egressInfo":{"fileResults":[{"size":"9223372036854775808"}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"size":"-9223372036854775809"}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"duration":9007199254740992.5}]}}"#,
+            r#"{"egressInfo":{"fileResults":[{"duration":"1e-400"}]}}"#,
             r#"{"egressInfo":{"fileResults":[{"size":false}]}}"#,
             r#"{"egressInfo":{"fileResults":[null]}}"#,
         ] {

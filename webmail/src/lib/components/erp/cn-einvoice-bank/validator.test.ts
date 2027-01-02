@@ -66,6 +66,20 @@ describe('CN digital invoice draft', () => {
 		}
 	});
 
+	it.each([0, 6, 9, 13] as const)('requires the exact original %i%% rate for a red letter', vatRate => {
+		const original = { ...invoice, vatRate };
+		for (const vat of ['0', '6', '9', '13', '', '06', '600']) {
+			const result = validateDraft({ ...red, vat }, [original]);
+			if (vat === String(vatRate)) {
+				expect(result).toStrictEqual({
+					ok: true, preview: { kind: 'red', vatRate, originalNumber: original.number, reason: 'return' }
+				});
+			} else {
+				expect(result).toStrictEqual({ ok: false, issue: 'vat' });
+			}
+		}
+	});
+
 	it.each(['pending', 'confirmed', 'issued'] as const)('blocks another request when %s', redLetterStatus => {
 		expect(validateDraft(red, [{ ...invoice, redLetterStatus }])).toEqual({ ok: false, issue: 'blocked' });
 	});

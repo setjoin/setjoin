@@ -45,19 +45,6 @@ pub struct Descriptor {
     pub choices: Vec<Offer>,
 }
 
-// Delivery breaks priority ties by ID. Only a strictly higher priority qualifies
-// for cleanup. The engine returns the first covering stop in delivery order, so
-// a tie cannot hide a qualifying earlier stop.
-fn eligible(finding: Finding, rules: &[PersonalRule<'_>]) -> bool {
-    let Finding::Shadowed { rule_id, by } = finding else {
-        return true;
-    };
-    let priority = |id| rules.iter().find(|r| r.id == id).map(|r| r.priority);
-    priority(by)
-        .zip(priority(rule_id))
-        .is_some_and(|(stop, target)| stop < target)
-}
-
 /// Return findings in delivery order. The scoped planner validates every row
 /// and applies scoped dismissals through [crate::health::diagnose]. It checks
 /// `rescues >= 3 && rescues * 10 >= matches` in widened integers. Zero matches
@@ -68,9 +55,6 @@ pub fn diagnose(scope: Scope, snapshot: &Snapshot<'_>) -> Result<Vec<Diagnostic>
     let mut diagnostics = Vec::new();
     for group in offers.chunk_by(|a, b| a.finding == b.finding) {
         let finding = group.first().ok_or(InvalidSnapshot)?.finding;
-        if !eligible(finding, snapshot.rules) {
-            continue;
-        }
         let mut actions: Vec<Descriptor> = Vec::new();
         for &offer in group {
             let action = CleanupAction::from(offer.action);
@@ -96,11 +80,7 @@ pub fn confirm(
     requested: Offer,
     confirmed: Option<Offer>,
 ) -> Result<Plan, Rejection> {
-    let plan = cleanup::plan(scope, current, requested, confirmed)?;
-    if !eligible(requested.finding, current.rules) {
-        return Err(Rejection::Unavailable);
-    }
-    Ok(plan)
+    cleanup::plan(scope, current, requested, confirmed)
 }
 
 #[cfg(test)]
@@ -230,6 +210,89 @@ mod tests {
         assert_eq!(findings(&rows), [Finding::Shadowed { rule_id: 2, by: 5 }]);
         rows[1].priority = 3;
         assert!(findings(&rows).is_empty());
+    }
+
+    #[test]
+    fn shadow_proof_trims_only_sql_header_whitespace() {
+        let shadow = Finding::Shadowed { rule_id: 2, by: 8 };
+        for (field, stop, later, expected) in [
+            (
+                "to_or_cc",
+                " \t\ra@example.org\n\x0c\x0b",
+                "a@example.org",
+                true,
+            ),
+            ("to_or_cc", "a@example.org", "\ta@example.org ", true),
+            (
+                "list_id",
+                " news.example.org ",
+                "\nnews.example.org\t",
+                true,
+            ),
+            ("to_or_cc", " a@example.org ", "b@example.org", false),
+            ("to_or_cc", "a@example.org", "a@ example.org", false),
+            ("to_or_cc", "a@example.org", "\u{a0}a@example.org", false),
+            ("list_id", " news.example.org ", "other.example.org", false),
+            ("from_addr", " a@example.org ", "a@example.org", false),
+            ("subject", " report ", "report", false),
+            ("subject", "weekly", "report", false), // Only the body matches this value.
+        ] {
+            let broad = serde_json::from_value(json!({
+                "field":field,"op":"equals","value":stop
+            }))
+            .unwrap();
+            let narrow = serde_json::from_value(json!({"operator":"AND","conditions":[
+                {"field":field,"op":"equals","value":later},
+                {"field":"body","op":"equals","value":"weekly"}
+            ]}))
+            .unwrap();
+            let mut first = rule(8, 0, &broad);
+            first.stop_processing = true;
+            assert_eq!(
+                findings(&[rule(2, 1, &narrow), first]),
+                expected.then_some(shadow).as_slice(),
+                "{field} {stop:?} vs {later:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_conditions_can_narrow_a_shadowed_rule_but_cannot_prove_a_stop() {
+        let sender = json!({"field":"from_addr","op":"equals","value":"a@example.org"});
+        let subject = json!({"field":"subject","op":"contains","value":"report"});
+        let attached = json!({"field":"has_attachments","op":"is_true"});
+        let either = json!({"operator":"OR","conditions":[subject, attached]});
+        let broad = serde_json::from_value(sender.clone()).unwrap();
+        let mut stop = rule(8, 0, &broad);
+        stop.stop_processing = true;
+        let shadow = Finding::Shadowed { rule_id: 2, by: 8 };
+        for program in [
+            json!([subject, sender]),
+            json!({"operator":"AND","conditions":[sender, either]}),
+            json!([{"operator":"NOT","conditions":[subject]}, {"conditions":[sender]}]),
+        ] {
+            let narrow = serde_json::from_value(program).unwrap();
+            let mut rows = [rule(2, 1, &narrow), stop.clone()];
+            assert_eq!(findings(&rows), [shadow]);
+            rows[0].conditions = &broad;
+            rows[1].conditions = &narrow;
+            assert!(findings(&rows).is_empty());
+        }
+
+        let any = all_mail();
+        let conditional = serde_json::from_value(json!({
+            "operator":"OR","conditions":[sender, subject]
+        }))
+        .unwrap();
+        stop.conditions = &any;
+        let mut rows = [rule(2, 1, &conditional), stop];
+        let review = diagnose(owner(), &snapshot(&rows)).unwrap();
+        let merge = offered(&review, shadow, Choice::Merge);
+        rows[1].conditions = &broad;
+        assert_eq!(
+            confirm(owner(), &snapshot(&rows), merge, Some(merge)),
+            Err(Rejection::Unavailable)
+        );
     }
 
     #[test]

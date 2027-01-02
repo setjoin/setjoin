@@ -1,6 +1,7 @@
 // i18n/index.ts — lightweight Svelte 5 i18n framework.
 // Source language: English. Translation keys in en.ts / de.ts / zh.ts.
-import { writable, get } from 'svelte/store';
+import { SvelteDate, SvelteMap } from 'svelte/reactivity';
+import { writable, fromStore } from 'svelte/store';
 import { formatMessage } from './icu';
 import { i18nRuntime } from './runtime.svelte';
 
@@ -8,7 +9,7 @@ export type Locale = 'en' | 'de' | 'zh';
 export type Translations = Record<string, string>;
 
 const bundles: Partial<Record<Locale, Translations>> = {};
-const inflight = new Map<Locale, Promise<Translations>>();
+const inflight = new SvelteMap<Locale, Promise<Translations>>();
 const loaders: Record<Locale, () => Promise<{ default: Translations }>> = {
 	en: () => import('./en'),
 	de: () => import('./de'),
@@ -16,6 +17,12 @@ const loaders: Record<Locale, () => Promise<{ default: Translations }>> = {
 };
 
 export const locale = writable<Locale>('en');
+const activeLocale = fromStore(locale);
+let localeRequest: Promise<Locale> | undefined;
+
+function isLocale(value: unknown): value is Locale {
+	return value === 'en' || value === 'de' || value === 'zh';
+}
 
 // ── A1: Locale metadata ──
 
@@ -84,7 +91,7 @@ export const META: Record<Locale, LocaleMeta> = {
 
 /** Get metadata for the active locale. */
 export function meta(): LocaleMeta {
-	const current = get(locale);
+	const current = activeLocale.current;
 	return META[current] ?? META.en;
 }
 
@@ -106,7 +113,7 @@ const LOCALE_MAP: Record<string, string> = { en: 'en-US', de: 'de-DE', zh: 'zh-C
  * locale from the live store instead of hardcoding a literal.
  */
 export function localeCode(): string {
-	const current = get(locale);
+	const current = activeLocale.current;
 	return LOCALE_MAP[current] ?? 'en-US';
 }
 
@@ -138,7 +145,7 @@ export function formatDate(
 	value: Date | string | number,
 	style: 'short' | 'medium' | 'long' | 'full' = 'medium',
 ): string {
-	const date = value instanceof Date ? value : new Date(value);
+	const date = value instanceof Date ? value : new SvelteDate(value);
 	// ECMAScript parses an ISO date without a time at UTC midnight. Format
 	// those exact calendar components without shifting them into yesterday.
 	const calendarDay = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
@@ -154,7 +161,7 @@ export function formatDate(
  * 24-hour clock (project voice rule). Used for scheduled-send / reminder copy.
  */
 export function formatDateTime(value: Date | string | number): string {
-	const date = value instanceof Date ? value : new Date(value);
+	const date = value instanceof Date ? value : new SvelteDate(value);
 	return new Intl.DateTimeFormat(localeCode(), {
 		weekday: 'short',
 		day: 'numeric',
@@ -182,23 +189,30 @@ export { formatMessage } from './icu';
 // ── setLocale ──
 
 function commitLocale(l: Locale, catalog: Translations, persist: boolean): void {
+	// Storage can reject a write. Do it before publishing any visible change.
+	if (persist && typeof localStorage !== 'undefined') localStorage.setItem('locale', l);
+	localeRequest = undefined;
 	bundles[l] = catalog;
 	i18nRuntime.catalog = catalog;
 	i18nRuntime.locale = l;
 	i18nRuntime.revision += 1;
-	locale.set(l);
-	if (persist && typeof localStorage !== 'undefined') localStorage.setItem('locale', l);
 	if (typeof document !== 'undefined') {
 		document.documentElement.lang = l;
 		document.documentElement.dir = META[l]?.direction ?? 'ltr';
 	}
-	if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
-		navigator.serviceWorker.controller.postMessage({ type: 'SETJOIN_PUSH_LOCALE', locale: l });
+	try {
+		if (typeof navigator !== 'undefined') {
+			navigator.serviceWorker?.controller?.postMessage({ type: 'SETJOIN_PUSH_LOCALE', locale: l });
+		}
+	} catch {
+		// A detached worker cannot receive the hint. The UI switch is already committed.
 	}
+	locale.set(l);
 }
 
 /** Commit an already-loaded locale synchronously (primarily compatibility/tests). */
 export function setLocale(l: Locale): void {
+	if (!isLocale(l)) throw new Error('Unsupported locale');
 	const catalog = bundles[l];
 	if (!catalog) throw new Error(`Locale ${l} is not loaded; call switchLocale() first`);
 	commitLocale(l, catalog, true);
@@ -206,6 +220,7 @@ export function setLocale(l: Locale): void {
 
 /** Load and validate a catalog without changing the active UI. */
 export async function loadLocale(l: Locale): Promise<Translations> {
+	if (!isLocale(l)) throw new Error('Unsupported locale');
 	const existing = bundles[l];
 	if (existing) return existing;
 	const pending = inflight.get(l);
@@ -225,17 +240,30 @@ export async function loadLocale(l: Locale): Promise<Translations> {
 	return promise;
 }
 
+function requestLocale(l: Locale, persist: boolean): Promise<Locale> {
+	const request: Promise<Locale> = loadLocale(l)
+		.then((catalog) => {
+			// A superseded bootstrap must still wait for the winning catalog before mount.
+			if (request !== localeRequest) return localeRequest ?? activeLocale.current;
+			commitLocale(l, catalog, persist);
+			return l;
+		})
+		.catch((err) => {
+			if (request === localeRequest) localeRequest = undefined;
+			throw err;
+		});
+	localeRequest = request;
+	return request;
+}
+
 /** Load first, then atomically switch. Failure leaves locale/focus/state intact. */
 export async function switchLocale(l: Locale): Promise<void> {
-	const catalog = await loadLocale(l);
-	commitLocale(l, catalog, true);
+	await requestLocale(l, true);
 }
 
 /** Resolve persisted/browser language before the first localized mount. */
-export async function bootstrapLocale(l: Locale = detectLocale()): Promise<Locale> {
-	const catalog = await loadLocale(l);
-	commitLocale(l, catalog, false);
-	return l;
+export function bootstrapLocale(l: Locale = detectLocale()): Promise<Locale> {
+	return requestLocale(l, false);
 }
 
 // ── t() with ICU auto-detection ──
@@ -251,29 +279,33 @@ export function t(key: string, params?: Record<string, string | number>): string
 	// destructive root-wide keyed remount.
 	const bundle = i18nRuntime.catalog;
 	void i18nRuntime.revision;
-	let text = bundle[key] ?? bundles.en?.[key] ?? key;
+	const fallback = bundles.en;
+	let text = Object.hasOwn(bundle, key) ? bundle[key]
+		: fallback && Object.hasOwn(fallback, key) ? fallback[key] : key;
 	if (params) {
 		// A6: auto-detect ICU syntax
 		if (text.includes(', plural,') || text.includes(', select,')) {
 			text = formatMessage(text, params as Record<string, unknown>);
 		} else {
-			for (const [k, v] of Object.entries(params)) {
-				text = text.replaceAll(`{${k}}`, String(v));
-			}
+			// Only scan the template. Sender names and subjects are literal data.
+			text = text.replace(/\{([^{}]+)\}/g, (token, name: string) =>
+				Object.hasOwn(params, name) ? String(params[name]) : token);
 		}
 	}
 	return text;
 }
 
 export function registerBundle(l: string, trans: Translations) {
-	if (l === 'en' || l === 'de' || l === 'zh') bundles[l] = trans;
+	if (isLocale(l)) bundles[l] = trans;
 }
 
 export function detectLocale(): Locale {
 	// 1. Explicit persisted choice wins always (§11.2 rule 1).
-	if (typeof localStorage !== 'undefined') {
-		const stored = localStorage.getItem('locale') as Locale | null;
-		if (stored && (stored === 'en' || stored === 'de' || stored === 'zh')) return stored;
+	try {
+		const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('locale') : null;
+		if (isLocale(stored)) return stored;
+	} catch {
+		// Browser policy may deny access even to the localStorage getter.
 	}
 
 	// 2. Browser / system language (§11.2 rule 2).
@@ -288,8 +320,7 @@ export function detectLocale(): Locale {
 		for (const lang of langs) {
 			if (!lang) continue;
 			const primary = lang.toLowerCase().split('-')[0];
-			if (primary === 'zh') return 'zh';
-			if (primary === 'de') return 'de';
+			if (isLocale(primary)) return primary;
 		}
 	}
 

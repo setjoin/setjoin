@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import ErrorFallback from './ErrorFallback.svelte';
+import * as deferredViews from './deferredViews';
 import { ProblemError } from '$lib/http';
 import { setLocale } from '$lib/i18n';
 
@@ -17,24 +18,48 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	setLocale('en');
 });
 
 describe('ErrorFallback', () => {
 	it('renders themed localized fallback and triggers onRetry on Retry click', async () => {
 		const onRetry = vi.fn();
+		const load = vi.spyOn(deferredViews, 'loadErrorDetails');
 		render(ErrorFallback, {
 			error: new Error('boom'),
 			onRetry,
 		});
 
 		expect(screen.getByRole('alert')).toBeInTheDocument();
+		expect(load).not.toHaveBeenCalled();
 		expect(screen.getByText('Something went wrong in this view')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 		expect(onRetry).toHaveBeenCalledTimes(1);
 	});
 
-	it('localizes headings, buttons, and details in zh and de', () => {
+	it('keeps recovery immediate and only the safe reference available if the disclosure cannot load', async () => {
+		const onRetry = vi.fn();
+		const load = vi.spyOn(deferredViews, 'loadErrorDetails').mockRejectedValueOnce(new Error('private URL'));
+		const { container } = render(ErrorFallback, {
+			error: { requestId: 'req-offline', message: 'private message', status: 503, code: 'BZ080' },
+			onRetry,
+			showInboxLink: true,
+		});
+		const retry = screen.getByRole('button', { name: 'Retry' });
+		expect(screen.getByRole('link', { name: 'Go to Inbox' })).toHaveAttribute('href', '/inbox');
+		retry.focus();
+		const summary = await screen.findByText('Error details');
+		expect(load).toHaveBeenCalledOnce();
+		expect(retry).toHaveFocus();
+		await fireEvent.click(summary);
+		expect(screen.getByText('x-request-id: req-offline')).toBeVisible();
+		expect(container.textContent).not.toMatch(/private|503|BZ080/);
+		await fireEvent.click(retry);
+		expect(onRetry).toHaveBeenCalledOnce();
+	});
+
+	it('localizes headings, buttons, and details in zh and de', async () => {
 		setLocale('zh');
 		const { unmount } = render(ErrorFallback, {
 			error: Object.assign(new Error('err'), { requestId: 'req-zh-1' }),
@@ -44,7 +69,7 @@ describe('ErrorFallback', () => {
 		expect(screen.getByText('此视图出现问题')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
 		expect(screen.getByRole('link', { name: '前往收件箱' })).toHaveAttribute('href', '/inbox');
-		expect(screen.getByText('错误详情')).toBeInTheDocument();
+		expect(await screen.findByText('错误详情')).toBeInTheDocument();
 		unmount();
 
 		setLocale('de');
@@ -56,7 +81,7 @@ describe('ErrorFallback', () => {
 		expect(screen.getByText('In dieser Ansicht ist ein Fehler aufgetreten')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Erneut versuchen' })).toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'Zum Posteingang' })).toHaveAttribute('href', '/inbox');
-		expect(screen.getByText('Fehlerdetails')).toBeInTheDocument();
+		expect(await screen.findByText('Fehlerdetails')).toBeInTheDocument();
 	});
 
 	it('renders optional Go to Inbox link with custom href/label when provided', () => {
@@ -86,11 +111,12 @@ describe('ErrorFallback', () => {
 			onRetry: vi.fn(),
 		});
 
+		const summary = await screen.findByText('Error details');
 		const detailsEl = container.querySelector('details');
 		expect(detailsEl).not.toBeNull();
 		expect(detailsEl!.open).toBe(false);
 
-		await fireEvent.click(screen.getByText('Error details'));
+		await fireEvent.click(summary);
 		expect(detailsEl!.open).toBe(true);
 		expect(detailsEl!.textContent).toContain('req-user-42');
 		expect(detailsEl!.textContent).not.toContain('503');
@@ -120,9 +146,10 @@ describe('ErrorFallback', () => {
 			onRetry: vi.fn(),
 		});
 
+		const summary = await screen.findByText('Error details');
 		const detailsEl = container.querySelector('details');
 		expect(detailsEl).not.toBeNull();
-		await fireEvent.click(screen.getByText('Error details'));
+		await fireEvent.click(summary);
 
 		expect(detailsEl!.textContent).toContain('req-admin-99');
 		expect(detailsEl!.textContent).toContain('503');

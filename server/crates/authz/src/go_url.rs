@@ -3,8 +3,17 @@ fn ishex(b: u8) -> bool {
     b.is_ascii_hexdigit()
 }
 
-/// `unescape(s, mode)` validity. `host` adds the host-mode refusals.
-fn escapes_ok(s: &str, host: bool) -> bool {
+enum EscapeMode {
+    Generic,
+    Host,
+    Zone,
+}
+
+fn host_ascii(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:[]<>\"".contains(&c)
+}
+
+fn escapes_ok(s: &str, mode: EscapeMode) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -16,43 +25,24 @@ fn escapes_ok(s: &str, host: bool) -> bool {
                 if !ishex(b[i + 1]) || !ishex(b[i + 2]) {
                     return false;
                 }
-                if host {
+                if matches!(mode, EscapeMode::Host) {
                     let high = (b[i + 1] as char).to_digit(16).unwrap_or(0);
                     if high < 8 && &s[i..i + 3] != "%25" {
+                        return false;
+                    }
+                } else if matches!(mode, EscapeMode::Zone) {
+                    let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) else {
+                        return false;
+                    };
+                    if !matches!(byte, b'%' | b' ') && !host_ascii(byte) {
                         return false;
                     }
                 }
                 i += 3;
                 continue;
             }
-            c if host && c < 0x80 => {
-                let allowed = c.is_ascii_alphanumeric()
-                    || matches!(
-                        c,
-                        b'-' | b'_'
-                            | b'.'
-                            | b'~'
-                            | b'!'
-                            | b'$'
-                            | b'&'
-                            | b'\''
-                            | b'('
-                            | b')'
-                            | b'*'
-                            | b'+'
-                            | b','
-                            | b';'
-                            | b'='
-                            | b':'
-                            | b'['
-                            | b']'
-                            | b'<'
-                            | b'>'
-                            | b'"'
-                    );
-                if !allowed {
-                    return false;
-                }
+            c if !matches!(mode, EscapeMode::Generic) && c.is_ascii() && !host_ascii(c) => {
+                return false;
             }
             _ => {}
         }
@@ -61,7 +51,7 @@ fn escapes_ok(s: &str, host: bool) -> bool {
     true
 }
 
-/// `unescape` (percent-decoding) of a host that already passed `escapes_ok(.., true)`.
+/// Percent-decode a host or zone after validating its escapes.
 fn decode_percent(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -135,7 +125,7 @@ pub fn go_url_parse(raw: &str) -> Result<GoUrl, ()> {
         if !scheme.is_empty() {
             // Opaque URL: no authority, but Go still validates fragment escapes (#322).
             if let Some(f) = fragment {
-                if !escapes_ok(f, false) {
+                if !escapes_ok(f, EscapeMode::Generic) {
                     return Err(());
                 }
             }
@@ -155,7 +145,7 @@ pub fn go_url_parse(raw: &str) -> Result<GoUrl, ()> {
             Some(i) => {
                 let info = &authority[..i];
                 let valid = info.chars().all(|c| {
-                    c.is_alphanumeric()
+                    c.is_ascii_alphanumeric()
                         || matches!(
                             c,
                             '-' | '.'
@@ -177,7 +167,7 @@ pub fn go_url_parse(raw: &str) -> Result<GoUrl, ()> {
                                 | '@'
                         )
                 });
-                if !valid || !escapes_ok(info, false) {
+                if !valid || !escapes_ok(info, EscapeMode::Generic) {
                     return Err(());
                 }
                 &authority[i + 1..]
@@ -189,11 +179,11 @@ pub fn go_url_parse(raw: &str) -> Result<GoUrl, ()> {
     } else {
         rest
     };
-    if !escapes_ok(path, false) {
+    if !escapes_ok(path, EscapeMode::Generic) {
         return Err(());
     }
     if let Some(f) = fragment {
-        if !escapes_ok(f, false) {
+        if !escapes_ok(f, EscapeMode::Generic) {
             return Err(());
         }
     }
@@ -207,9 +197,9 @@ fn parse_host(host: &str) -> Result<String, ()> {
             return Err(());
         }
         if let Some(zone) = host[..close].find("%25") {
-            if !escapes_ok(&host[..zone], true)
-                || !escapes_ok(&host[zone..close], false)
-                || !escapes_ok(&host[close..], true)
+            if !escapes_ok(&host[..zone], EscapeMode::Host)
+                || !escapes_ok(&host[zone..close], EscapeMode::Zone)
+                || !escapes_ok(&host[close..], EscapeMode::Host)
             {
                 return Err(());
             }
@@ -225,7 +215,7 @@ fn parse_host(host: &str) -> Result<String, ()> {
             return Err(());
         }
     }
-    if !escapes_ok(host, true) {
+    if !escapes_ok(host, EscapeMode::Host) {
         return Err(());
     }
     Ok(decode_percent(host))
@@ -261,13 +251,16 @@ pub fn parse_url_host(raw: &str) -> Result<String, ()> {
 /// (`%2F` included) and keeps other bytes. `None` where Go's request parsing fails
 /// (a malformed escape answers 400 before any handler).
 pub fn request_path(raw: &str) -> Option<Vec<u8>> {
-    if !escapes_ok(raw, false) {
+    if !escapes_ok(raw, EscapeMode::Generic) {
         return None;
     }
     let b = raw.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        if b[i].is_ascii_control() {
+            return None;
+        }
         if b[i] == b'%' {
             out.push(u8::from_str_radix(&raw[i + 1..i + 3], 16).ok()?);
             i += 3;
@@ -471,6 +464,38 @@ mod handler_path_tests {
     }
     fn s(p: &str) -> Option<Vec<u8>> {
         Some(p.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn request_paths_reject_raw_controls_but_decode_escaped_bytes() {
+        for byte in (0u8..=31).chain([127]) {
+            let control = char::from(byte);
+            assert_eq!(h(&format!("/api/a{control}b")), None, "{byte}");
+            assert_eq!(
+                h(&format!("/api/a%{byte:02X}b")),
+                s(&format!("/a{control}b"))
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_zone_escapes_follow_host_character_rules() {
+        use super::go_url_parse;
+
+        let valid = go_url_parse("https://[2001:db8::1%25eth%20%31]:443/").map(|url| url.host);
+        assert_eq!(valid.as_deref(), Ok("[2001:db8::1%eth 1]:443"));
+        for zone in ["eth 1", "eth%2F1", "eth%001", "eth%3F1", "eth%zz"] {
+            let raw = format!("https://[2001:db8::1%25{zone}]/");
+            assert!(go_url_parse(&raw).is_err(), "{zone}");
+        }
+    }
+
+    #[test]
+    fn userinfo_requires_percent_encoding_for_non_ascii_characters() {
+        use super::go_url_parse;
+
+        assert!(go_url_parse("https://caf\u{e9}@example.test/").is_err());
+        assert!(go_url_parse("https://caf%C3%A9@example.test/").is_ok());
     }
 
     #[test]

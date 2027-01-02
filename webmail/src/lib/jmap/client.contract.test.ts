@@ -76,18 +76,28 @@ describe('JMAP helper method contracts', () => {
 	let fetchMock: ReturnType<typeof vi.fn>;
 
 	beforeEach(() => {
+		jmap.resetJmapAuthContext();
 		fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const url = String(input);
 			if (url.includes('/.well-known/jmap')) {
 				return {
 					ok: true,
 					status: 200,
-					json: async () => ({ apiUrl: '/jmap', accounts: { a1: {} }, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, sessionState: 's' }),
+					json: async () => ({ apiUrl: '/jmap', accounts: { a1: { isPersonal: true } }, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, sessionState: 's' }),
 				};
 			}
 			const body = JSON.parse(String(init?.body ?? '{}'));
 			const method = body.methodCalls?.[0]?.[0] ?? 'Unknown/method';
 			const payload = method === 'ContactCard/findDuplicates' ? []
+				: method === 'Calendar/get' ? { accountId: 'a1', list: [{ id: 'cal1', name: 'Calendar' }] }
+				: method === 'CalendarEvent/query' ? { accountId: 'a1', ids: [] }
+				: method === 'ContactCard/galSearch' ? { accountId: 'a1', list: [] }
+				: method === 'CalendarEvent/get' ? { accountId: 'a1', list: [{ id: 'ev1', calendarId: 'cal1', start: '2026-01-10T10:00:00Z' }] }
+				: method.endsWith('/getShared') ? { accountId: '97', ownerEmail: 'owner@example.test', list: [] }
+				: method === 'AddressBook/get' ? { accountId: 'a1', list: [{ id: 'ab1', name: 'Personal' }] }
+				: method === 'ContactCard/query' ? { accountId: 'a1', state: 's1', position: 5, total: 5, ids: [] }
+				: method === 'ContactCard/get' ? { accountId: 'a1', list: [{ id: 'ct1', displayName: 'Ada' }] }
+				: method === 'ContactCard/set' ? { accountId: 'a1', destroyed: ['ct2'] }
 				: method === 'ContactCard/merge' ? { merged: 41 }
 				: method === 'TaskAssigned/setStatus' ? { id: 't1', status: 'done' }
 				: method === 'TaskComment/set' ? { id: '1' }
@@ -111,6 +121,7 @@ describe('JMAP helper method contracts', () => {
 	afterEach(() => vi.unstubAllGlobals());
 
 	it.each(contracts)('%s emits %s', async (name, args, expectedMethod) => {
+		if (name === 'contactSet') await jmap.loadSession();
 		const invoke = jmap[name] as unknown as (...values: unknown[]) => Promise<unknown>;
 		await invoke(...args);
 		const request = fetchMock.mock.calls.find(([, init]) => {
@@ -120,6 +131,23 @@ describe('JMAP helper method contracts', () => {
 		expect(request, `${String(name)} did not emit ${expectedMethod}`).toBeTruthy();
 		const body = JSON.parse(String((request![1] as RequestInit).body));
 		expect(body.using).toEqual(expect.arrayContaining(jmap.usingFor([expectedMethod])));
+	});
+
+	it('accepts only a creation receipt for this call and personal account, and never redispatches after teardown', async () => {
+		await jmap.loadSession();
+		const create = () => jmap.contactSet({ k1: { addressbookId: '13', displayName: 'Sam' } }, null, null);
+		const ack = { accountId: 'a1', created: { k1: { id: '20' } } };
+		for (const reply of [
+			['AddressBook/set', ack, '0'], ['ContactCard/set', ack, '1'],
+			['ContactCard/set', { ...ack, accountId: 'a2' }, '0']
+		]) {
+			fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [reply] }));
+			await expect(create()).rejects.toThrow();
+		}
+		jmap.resetJmapAuthContext();
+		fetchMock.mockClear();
+		await expect(create()).rejects.toThrow();
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it('removes only the requested contact after an exact numeric or string deletion receipt', async () => {
@@ -204,6 +232,7 @@ describe('JMAP helper method contracts', () => {
 	});
 
 	it('keeps contact and group read failures distinct from empty queries and records', async () => {
+		await jmap.loadSession();
 		for (const read of [
 			() => jmap.contactQuery({}, undefined, 0, 100),
 			() => jmap.contactGet(['41']),

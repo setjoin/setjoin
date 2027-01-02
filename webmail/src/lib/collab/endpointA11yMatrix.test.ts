@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { describe, expect, it } from 'vitest';
 import { endpointA11yMatrix as matrix, reviewSyntheticEndpoint } from './endpointA11yMatrix';
 
@@ -16,10 +17,10 @@ describe('G25 synthetic endpoint matrix', () => {
 			const rows = matrix.rows.filter((row) => row.expected.language === language);
 			const web = rows.filter((row) => row.endpoint === 'web');
 			const desktop = rows.filter((row) => row.endpoint === 'desktop');
-			expect([...new Set(web.map((row) => row.action))]).toEqual([
+			expect([...new SvelteSet(web.map((row) => row.action))]).toEqual([
 				'join', 'mute', 'captions', 'share', 'leave',
 			]);
-			expect(new Set(web.map((row) => row.condition)).size).toBe(web.length);
+			expect(new SvelteSet(web.map((row) => row.condition)).size).toBe(web.length);
 			expect(desktop).toEqual(web.map((row) => ({ ...row, endpoint: 'desktop' })));
 		}
 	});

@@ -5,6 +5,8 @@ use super::{
     parse_formula, parse_number_text, CellAddr, EagerFunction, EvalContext, Expr, RangeOrigin,
     RefShape, Value, ERR_DIV0, ERR_NA, ERR_NUM, ERR_REF, ERR_VALUE,
 };
+use crate::table::wrap_auto_filter_inner;
+use crate::xml::MAIN_NS;
 use std::cmp::Ordering;
 
 fn number(n: f64) -> Value {
@@ -506,32 +508,6 @@ pub(crate) fn filter_arguments(name: &str, args: &[Expr]) -> std::ops::Range<usi
     }
 }
 
-fn hidden(tag: &str) -> bool {
-    if !tag.contains("hidden") {
-        return false;
-    }
-    let compact: String = tag.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    [
-        "hidden=\"1\"",
-        "hidden='1'",
-        "hidden=\"true\"",
-        "hidden='true'",
-    ]
-    .iter()
-    .any(|s| compact.contains(s))
-}
-
-fn filter_xml(inner: &str, table: &crate::TableDef) -> String {
-    let mut xml = String::from("<root");
-    for (prefix, uri) in &table.root_namespaces {
-        xml.push_str(&format!(" {prefix}=\"{}\"", crate::xml::escape_attr(uri)));
-    }
-    xml.push('>');
-    xml.push_str(inner);
-    xml.push_str("</root>");
-    xml
-}
-
 fn filter_columns<'a, 'input>(
     doc: &'a roxmltree::Document<'input>,
     start: CellAddr,
@@ -540,7 +516,7 @@ fn filter_columns<'a, 'input>(
     doc.root_element()
         .children()
         .filter(|node| {
-            node.tag_name().name() == "filterColumn" && node.children().any(|c| c.is_element())
+            node.has_tag_name((MAIN_NS, "filterColumn")) && node.children().any(|c| c.is_element())
         })
         .map(|col| {
             let offset = col
@@ -582,7 +558,7 @@ pub(crate) fn filter_inputs(
         }
         charge(inner.len() + table.name.len())?;
         tables.insert(table.name.to_lowercase());
-        let xml = filter_xml(inner, table);
+        let (xml, _) = wrap_auto_filter_inner(inner, &table.root_namespaces);
         charge(xml.len())?;
         let Ok(doc) = crate::xml::parse_xml(&xml, "table filter") else {
             continue;
@@ -593,7 +569,7 @@ pub(crate) fn filter_inputs(
         for (column, _) in columns {
             for (&r, row) in source.rows.range(lo..=hi) {
                 charge(row.open.len())?;
-                if hidden(&row.open) {
+                if row.hidden {
                     inputs.push(CellAddr::new(r, column)?);
                 }
             }
@@ -621,7 +597,7 @@ fn filtered(sheet: usize, row: u32, ctx: &mut EvalContext<'_>) -> Result<bool, V
         if !ctx.charge_text(inner) {
             return Err(Value::error(ERR_VALUE));
         }
-        let xml = filter_xml(inner, table);
+        let (xml, _) = wrap_auto_filter_inner(inner, &table.root_namespaces);
         if !ctx.charge_text(&xml) {
             return Err(Value::error(ERR_VALUE));
         }
@@ -634,9 +610,9 @@ fn filtered(sheet: usize, row: u32, ctx: &mut EvalContext<'_>) -> Result<bool, V
                 return Err(Value::error(ERR_VALUE));
             }
             for group in col.children().filter(|n| n.is_element()) {
-                let custom = match group.tag_name().name() {
-                    "customFilters" => true,
-                    "filters" => false,
+                let custom = match (group.tag_name().namespace(), group.tag_name().name()) {
+                    (Some(MAIN_NS), "customFilters") => true,
+                    (Some(MAIN_NS), "filters") => false,
                     _ => return Err(Value::error(ERR_VALUE)),
                 };
                 let all = custom && matches!(group.attribute("and"), Some("1" | "true"));
@@ -644,6 +620,10 @@ fn filtered(sheet: usize, row: u32, ctx: &mut EvalContext<'_>) -> Result<bool, V
                     || (matches!(group.attribute("blank"), Some("1" | "true"))
                         && matches!(value, Value::Empty));
                 for rule in group.children().filter(|n| n.is_element()) {
+                    let rule_name = if custom { "customFilter" } else { "filter" };
+                    if !rule.has_tag_name((MAIN_NS, rule_name)) {
+                        return Err(Value::error(ERR_VALUE));
+                    }
                     let text = rule
                         .attribute("val")
                         .ok_or_else(|| Value::error(ERR_VALUE))?;
@@ -723,7 +703,7 @@ impl Options {
             if !ctx.charge_text(&row.open) {
                 return Err(Value::error(ERR_VALUE));
             }
-            if hidden(&row.open)
+            if row.hidden
                 && (matches!(self.rows, RowPolicy::SkipHidden) || filtered(sheet, addr.row(), ctx)?)
             {
                 return Ok(false);

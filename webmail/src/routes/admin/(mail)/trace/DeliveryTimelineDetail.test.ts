@@ -1,7 +1,8 @@
 import { afterEach, describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import DeliveryTimelineDetail from './DeliveryTimelineDetail.svelte';
-import type { TraceTimeline } from '$lib/admin/client';
+import type { QueueState, TraceTimeline } from '$lib/admin/client';
 import type { Recipient } from '$lib/types/delivery';
 import { setLocale } from '$lib/i18n';
 
@@ -34,6 +35,17 @@ function makeTimeline(overrides: Partial<TraceTimeline> = {}): TraceTimeline {
 		queue: null,
 		multiRecipient: false,
 		...overrides,
+	};
+}
+
+function makeQueue(status: string): QueueState {
+	return {
+		status,
+		attemptCount: 1,
+		nextAttemptAt: new Date(2026, 5, 21, 11, 12, 13).toISOString(),
+		lastError: null,
+		rcptAddrs: ['same@dest.test'],
+		queuedAt: '2026-06-21T10:00:00Z',
 	};
 }
 
@@ -133,6 +145,19 @@ describe('DeliveryTimelineDetail', () => {
 		expect(screen.getByText(/3 attempt/i)).toBeTruthy(); // attemptCount label
 	});
 
+	// smtp_outbound_claim uses next_attempt_at only for pending and deferred rows.
+	it.each(['pending', 'deferred'])('shows the local next attempt for a %s queue', (status) => {
+		render(DeliveryTimelineDetail, { timeline: makeTimeline({ events: [], queue: makeQueue(status) }) });
+		expect(screen.getByText(/Next attempt/)).toHaveTextContent('11:12:13');
+	});
+
+	it.each(['sending', 'delivered', 'bounced'])('does not advertise a retained queue time as a retry for %s', (status) => {
+		render(DeliveryTimelineDetail, { timeline: makeTimeline({ events: [], queue: makeQueue(status) }) });
+		expect(screen.getByText('Live queue')).toBeVisible();
+		expect(screen.queryByText(/Next attempt/)).toBeNull();
+		expect(screen.queryByText(/11:12:13/)).toBeNull();
+	});
+
 	it('does not render the queue block when queue is null', () => {
 		render(DeliveryTimelineDetail, { timeline: makeTimeline({ queue: null }) });
 		expect(screen.queryByText(/live queue/i)).toBeNull();
@@ -200,6 +225,57 @@ describe('DeliveryTimelineDetail', () => {
 			],
 		},
 	];
+
+	// mail-security/slices/trace.md preserves every unresolved position. History is
+	// grouped by address and can contain several copies from the same queue attempt.
+	it('keeps duplicate uncertain positions distinct without inferring delivery or retry from history', async () => {
+		const email = 'same@dest.test';
+		const queue = { ...makeQueue('uncertain'), rcptAddrs: [email, email], lastError: 'Manual reconciliation required.' };
+		const held: Recipient = {
+			email, status: 'uncertain', mxHost: null, deliveredAt: null, nextAttemptAt: null,
+			lastSmtpCode: null, lastSmtpText: null, attempts: [],
+		};
+		const previous: Recipient = {
+			...held, mxHost: 'mx.dest.test', lastSmtpCode: 250, lastSmtpText: 'accepted earlier',
+			attempts: [
+				{ n: 1, at: queue.queuedAt, mxHost: 'mx.dest.test', smtpCode: 450, smtpText: 'busy', outcome: 'deferred', tls: true },
+				{ n: 1, at: queue.queuedAt, mxHost: 'mx.dest.test', smtpCode: 250, smtpText: 'accepted earlier', outcome: 'accepted', tls: true },
+			],
+		};
+		render(DeliveryTimelineDetail, {
+			timeline: makeTimeline({ events: [], queue, multiRecipient: true, overallStatus: 'uncertain', recipients: [previous, held] }),
+		});
+
+		const summary = screen.getByRole('region', { name: 'Message-level status' });
+		expect(within(summary).getAllByText('Unconfirmed')).toHaveLength(2);
+		expect(summary).toHaveTextContent('Manual reconciliation required.');
+		expect(summary).not.toHaveTextContent(/Next attempt|11:12:13/);
+		const buttons = screen.getAllByRole('button');
+		expect(buttons).toHaveLength(2);
+		for (const [i, button] of buttons.entries()) {
+			expect(button).toHaveAccessibleName(`Recipient ${i + 1} of 2, ${email}, Unconfirmed, Held`);
+			expect(within(button).getByText('Unconfirmed')).toBeVisible();
+			expect(within(button).getByText('Held')).toBeVisible();
+			expect(button).toHaveAttribute('aria-expanded', 'false');
+			expect(button).not.toHaveTextContent(/delivered|retrying|queued|accepted earlier/i);
+		}
+
+		await fireEvent.click(buttons[0]);
+		expect(screen.getAllByText('attempt 1')).toHaveLength(2);
+		expect(screen.getByText('450 busy')).toBeVisible();
+		expect(screen.getByText('250 accepted earlier')).toBeVisible();
+		await fireEvent.click(buttons[1]);
+		expect(buttons[0]).toHaveAttribute('aria-expanded', 'false');
+		expect(buttons[1]).toHaveAttribute('aria-expanded', 'true');
+		expect(screen.queryByText('250 accepted earlier')).toBeNull();
+		expect(screen.getByText('No details returned.')).toBeVisible();
+
+		setLocale('zh');
+		await tick();
+		expect(buttons[1]).toHaveAccessibleName(/收件人 2\/2.*未确认.*已扣留/);
+		expect(buttons[1]).toHaveAttribute('aria-expanded', 'true');
+		expect(screen.getByText('未返回详情。')).toBeVisible();
+	});
 
 	it('renders OutboundTimeline (per-recipient) when recipients are present', () => {
 		render(DeliveryTimelineDetail, {

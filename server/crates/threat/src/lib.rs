@@ -55,6 +55,17 @@ pub use suppressed::note_suppressed_refusal;
 use setjoin_pg::{Type, WorkerPool};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+const MAX_FEED_BYTES: usize = 8 << 20;
+
+fn append_feed_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Error> {
+    if chunk.len() > MAX_FEED_BYTES.saturating_sub(bytes.len()) {
+        return Err("decoded threat feed too large".into());
+    }
+    bytes.try_reserve(chunk.len())?;
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
 pub struct RuntimeTasks {
     pool: WorkerPool,
 }
@@ -67,7 +78,7 @@ impl RuntimeTasks {
     /// Validate the complete download before replacing the live snapshot.
     pub async fn feed_tick(&self, endpoint: &str) -> Result<(), Error> {
         setjoin_tls::install_default_provider();
-        let response = reqwest::Client::builder()
+        let mut response = reqwest::Client::builder()
             .user_agent("Setjoin-Threat-Feed/1.0")
             .timeout(std::time::Duration::from_secs(30))
             .build()?
@@ -78,7 +89,10 @@ impl RuntimeTasks {
         if response.status() != reqwest::StatusCode::OK {
             return Err(format!("incomplete threat feed: {}", response.status()).into());
         }
-        let bytes = response.bytes().await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            append_feed_chunk(&mut bytes, &chunk)?;
+        }
         let text = std::str::from_utf8(&bytes)?;
         let mut cidrs = Vec::new();
         for line in text.lines() {
@@ -258,7 +272,19 @@ fn is_valid_cidr(cidr: &str) -> bool {
 
 #[cfg(test)]
 mod cidr_tests {
-    use super::is_valid_cidr;
+    use super::{append_feed_chunk, is_valid_cidr, MAX_FEED_BYTES};
+
+    #[test]
+    fn decoded_feed_limit_is_cumulative_and_rejects_whole_chunks() {
+        let mut bytes = Vec::with_capacity(MAX_FEED_BYTES);
+        bytes.resize(MAX_FEED_BYTES - 1, b'\n');
+        assert!(append_feed_chunk(&mut bytes, b";\n").is_err());
+        assert_eq!(bytes.len(), MAX_FEED_BYTES - 1);
+        assert!(append_feed_chunk(&mut bytes, b"\n").is_ok());
+        assert_eq!(bytes.len(), MAX_FEED_BYTES);
+        assert!(append_feed_chunk(&mut bytes, b"\n").is_err());
+        assert_eq!(bytes.len(), MAX_FEED_BYTES);
+    }
 
     #[test]
     fn validates_ipv4_and_ipv6_cidrs_and_rejects_malformed() {

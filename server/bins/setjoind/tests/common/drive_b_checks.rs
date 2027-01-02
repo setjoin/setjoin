@@ -66,7 +66,7 @@ impl VersionRequest<'_> {
                 problem(503, "", "commit outcome unknown", "", "")
             }
             ("consume_export", "metadata_fault") => problem(404, "", "content not found", "", ""),
-            (_, "fault" | "audit_fault" | "partial_rows") => {
+            (_, "fault" | "audit_fault" | "partial_rows" | "scope_corrupt" | "scope_refused") => {
                 problem(500, path, "request failed", "", "")
             }
             (_, "invalid_utf8") => problem(400, "", "invalid URL encoding", "", ""),
@@ -271,7 +271,34 @@ impl VersionRequest<'_> {
                 _ => (200, self.read(e, &data)?),
             }
         };
-        if !self.case.starts_with("worm_") {
+        if self.case.starts_with("scope_") {
+            let src = format!("/mailblobs/drive/g/{SHA}");
+            let dest = format!("/mailblobs/drive/s{}/{SHA}", self.seed.space);
+            let get = |path: &str| json!({"method":"GET","path":path,"query":null,"range":null,"bodyBytes":0,"signatureValid":true});
+            let mut expected = vec![];
+            if self.attempt == 0 {
+                expected.push(get(&src));
+                if self.case != "scope_corrupt" {
+                    expected.push(get(&dest));
+                    expected.push(get(&src));
+                    expected.push(json!({"method":"PUT","path":dest,"query":null,"range":null,"bodyBytes":10,"signatureValid":true}));
+                }
+                if self.case == "scope_copy" {
+                    expected.push(get(&dest));
+                    let until = e.window.deadline(
+                        calls.last().ok_or("missing retention call")?,
+                        "until",
+                        30 * 86400,
+                    )?;
+                    expected.push(json!({"method":"PUT","path":dest,"query":"retention=","mode":"COMPLIANCE","until":until,"signatureValid":true}));
+                }
+            }
+            check::same(
+                "verified scope restore calls",
+                &json!(expected),
+                &json!(calls),
+            )?;
+        } else if !self.case.starts_with("worm_") {
             check::same("unexpected storage calls", &json!([]), &json!(calls))?;
         }
         let media = match status {

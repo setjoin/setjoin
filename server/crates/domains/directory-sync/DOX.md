@@ -129,6 +129,12 @@ Remaining limits: a body over 1 MiB is `413` only when the first JSON value is
 incomplete at the cap (`Connection: close`); duplicate JSON keys that differ only
 by case apply in sorted key order.
 
+`GET /scim/v2/Users` delta pages sort by `(updated_at, id)` (#2121). Each nonempty
+page returns a `Location` with a `syncToken` containing `sourceId`, `updatedAt` and
+`id`. The next page starts strictly after the last returned pair. For tied
+timestamps, use the highest user ID at that instant on the current page.
+Legacy tokens without `id` skip the entire timestamp.
+
 Run the SCIM cases with an isolated database and the lane database wrapper.
 
 ## LDAP runtime (#380)
@@ -205,11 +211,19 @@ manager GUID lookups in chunks of 100). `config`: shared `EnvConfig`, `enabled_f
 `AdRuntime`/`LdapRuntime` and `setjoin-auth`/`setjoind`). `SystemResolver` is hickory-resolver on
 `/etc/resolv.conf`; `NameServerResolver` asks one server (tests).
 
-All AD jobs use the identity source `legacy:ad` and the shared worker adapter in
-`directory_sync_workers/ldap_normalized.rs`. Only an absent checkpoint starts at zero
-implicitly. Stored checkpoints contain exactly one field `{"usn":"<n>"}` where `n`
-is the canonical nonnegative decimal spelling of an i64. Reject other shapes before
-fetching entries. Reject duplicate subjects before `identity_source_batch_begin`.
+The legacy AD worker uses `legacy:ad`. Catalog jobs use the configured source
+key. Both use `directory_sync_workers/ldap_normalized.rs`. A bound checkpoint stores `usn` as a
+canonical nonnegative decimal `i64` string and `invocationId` as a canonical
+nonzero GUID (#2121). Reject malformed checkpoints before fetching entries.
+
+The worker reads the NTDS Settings `invocationId` on the same LDAP connection
+it uses to page through users. Only a matching invocation can resume at the
+saved USN. An absent checkpoint, a legacy `{"usn":"<n>"}` or a different
+invocation starts a full read at zero. If the RootDSE lookup returns no entry,
+only an unbound read can proceed. Invalid controller metadata fails the read.
+Keep the original checkpoint until the last chunk.
+
+Reject duplicate subjects before `identity_source_batch_begin`.
 A paused or leased source reports a skip with duration. The worker pool
 (`DB_WORKER_DSN`) owns the source lease and submits changes through reducers.
 

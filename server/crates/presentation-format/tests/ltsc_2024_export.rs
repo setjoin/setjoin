@@ -62,11 +62,6 @@ fn notes_tree(text: &str) -> String {
 fn add_notes(deck: &mut Fixture) {
     deck.replace(APP_PART, "<Notes>0</Notes>", "<Notes>4</Notes>");
     deck.replace(
-        APP_PART,
-        "<HiddenSlides>1</HiddenSlides>",
-        "<HiddenSlides>0</HiddenSlides>",
-    );
-    deck.replace(
         PRESENTATION_PART,
         "</p:sldIdLst>",
         r#"</p:sldIdLst><p:notesMasterIdLst><p:notesMasterId r:id="rId9"/></p:notesMasterIdLst>"#,
@@ -126,9 +121,22 @@ fn add_notes(deck: &mut Fixture) {
 
 #[test]
 fn ltsc_2024_export() {
-    let mut doc = open(Fixture::without_sections().bytes())
-        .into_editable()
-        .unwrap();
+    let fixture = Fixture::without_sections();
+    let original = fixture.text(APP_PART);
+    assert_eq!(
+        original.matches("<HiddenSlides>1</HiddenSlides>").count(),
+        1
+    );
+    let mut doc = open(fixture.bytes()).into_editable().unwrap();
+    assert_eq!(
+        doc.snapshot()
+            .slides
+            .iter()
+            .filter(|slide| slide.hidden)
+            .map(|slide| slide.id)
+            .collect::<Vec<_>>(),
+        [SlideId(257)]
+    );
     doc.set_slide_hidden(SlideId(257), false).unwrap();
     let effects = [
         TransitionEffect::Fade { thru_blk: false },
@@ -159,7 +167,19 @@ fn ltsc_2024_export() {
         file.read_to_end(&mut data).unwrap();
         deck.set(&file.name().unwrap(), data);
     }
+    // Unhiding the slide must update the saved extended properties before
+    // the native notes fixture touches them. Only the notes count changes next.
+    let shown = original.replace(
+        "<HiddenSlides>1</HiddenSlides>",
+        "<HiddenSlides>0</HiddenSlides>",
+    );
+    assert_eq!(deck.text(APP_PART), shown);
+    assert!(show.slides().iter().all(|slide| !slide.hidden));
     add_notes(&mut deck);
+    assert_eq!(
+        deck.text(APP_PART),
+        shown.replace("<Notes>0</Notes>", "<Notes>4</Notes>")
+    );
     let bytes = deck.bytes();
     preflight_pptx(&bytes).unwrap();
     let playback = DeckPlayback::from_pptx(&bytes).unwrap();

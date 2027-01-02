@@ -57,9 +57,9 @@ pub struct Evidence {
     pub key: OperationKey,
     pub digest: Digest,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Staged {
-    Receipt(Journal),
+    Receipt(Box<Journal>),
     Reconcile,
     EvidenceRetained,
 }
@@ -156,7 +156,7 @@ fn finish(c: Completion) -> Outcome {
     match c.observation {
         CommitObservation::Committed => match c.staged {
             Ok(Staged::Receipt(j)) => {
-                out.receipt = Some(j);
+                out.receipt = Some(*j);
                 out.staging = staging_disposition(RecordingState::Ready, true, false);
             }
             Ok(Staged::Reconcile | Staged::EvidenceRetained) => out.reconcile = true,
@@ -208,20 +208,31 @@ fn execute<S: RecordingStore>(
                 return Err(Error::Conflict);
             }
             tx.commit_fence(q, action)?;
-            return Ok(Staged::Receipt(j));
+            return Ok(Staged::Receipt(Box::new(j)));
         }
         if action == Action::Lookup {
             tx.commit_fence(q, action)?;
             return Ok(Staged::Reconcile);
         }
         let facts = tx.facts()?;
-        let verified = tx.verify_content(q)?;
+        let ready = facts.state == RecordingState::Ready;
+        let verified = if ready {
+            // Only reconcile the exact prior acceptance. Staging may already be gone.
+            facts
+                .accepted
+                .filter(|p| *p == q.publish.publication)
+                .ok_or(Error::Conflict)?
+                .content
+        } else {
+            tx.verify_content(q)?
+        };
         match q.publish.plan(facts, current, verified)? {
             PublicationDecision::AlreadyAccepted(_) => {
                 // Never synthesize a lost original receipt or reattach a reference.
                 tx.commit_fence(q, action)?;
                 Ok(Staged::Reconcile)
             }
+            PublicationDecision::AtomicPublish(_) if ready => Err(Error::Conflict),
             PublicationDecision::AtomicPublish(publication) => {
                 let state = tx.reference(publication)?;
                 let reference = state.plan(q.reference_revision, ReferenceIntent::Attach)?;
@@ -237,7 +248,7 @@ fn execute<S: RecordingStore>(
                 };
                 tx.stage_publication(j, reference)?;
                 tx.commit_fence(q, action)?;
-                Ok(Staged::Receipt(j))
+                Ok(Staged::Receipt(Box::new(j)))
             }
         }
     }))

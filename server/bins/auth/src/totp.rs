@@ -2,17 +2,17 @@
 use super::*;
 use setjoin_identity::{session::Session, totp};
 impl AuthServer {
-    pub(super) fn totp_session(&self, req: &Request<Body>) -> Result<Session, Response<Body>> {
+    pub(super) fn totp_session(&self, req: &Request<Body>) -> AuthResult<Session> {
         let deny = |status, detail| {
             let mut r = Self::failure(status, detail, "");
             if status == 401 {
                 set_header(
                     r.headers_mut(),
                     "www-authenticate",
-                    &("Bearer realm=\"authserver\""),
+                    "Bearer realm=\"authserver\"",
                 );
             }
-            r
+            Box::new(r)
         };
         let token =
             Self::presented_access_token(req.headers()).ok_or_else(|| deny(401, "Unauthorized"))?;
@@ -20,13 +20,15 @@ impl AuthServer {
             .map_err(|e| match e {
                 dpop::AccessError::Unauthorized => deny(401, "Unauthorized"),
                 dpop::AccessError::WrongType => deny(403, "Invalid token type"),
-                dpop::AccessError::TokenBinding => Self::dpop_admission_denied(req.uri().path()),
+                dpop::AccessError::TokenBinding => {
+                    Box::new(Self::dpop_admission_denied(req.uri().path()))
+                }
             })
     }
     pub(super) async fn totp_remove(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
@@ -125,7 +127,7 @@ impl AuthServer {
     pub(super) async fn totp_begin(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let ip = self.client_ip(&req).to_string();
@@ -218,11 +220,11 @@ impl AuthServer {
     pub(super) async fn totp_setup(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.totp_setup_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -230,7 +232,7 @@ impl AuthServer {
     async fn totp_setup_admitted(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let ip = self.client_ip(&req).to_string();
@@ -308,11 +310,11 @@ impl AuthServer {
     pub(super) async fn totp_confirm(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.totp_confirm_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -320,7 +322,7 @@ impl AuthServer {
     async fn totp_confirm_admitted(&self, req: Request<Body>) -> Response<Body> {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let path = req.uri().path().to_owned();
         let ip = self.client_ip(&req).to_string();
@@ -485,11 +487,11 @@ impl AuthServer {
     pub(super) async fn totp_bootstrap_setup(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.totp_bootstrap_setup_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -557,11 +559,7 @@ impl AuthServer {
     /// Go evaluateCompletionConditionalAccess → populateGuestCAScope (auth.go:2603,
     /// 2499-2517): every factor completion resolves guest scope before domain
     /// scope. An error, no row or a NULL is Go's 503 (a Scan failure).
-    pub(super) async fn completion_guest_scope(
-        &self,
-        user: i64,
-        path: &str,
-    ) -> Result<bool, Response<Body>> {
+    pub(super) async fn completion_guest_scope(&self, user: i64, path: &str) -> AuthResult<bool> {
         let rows = self
             .auth_db
             .protocol_query_contract(
@@ -572,17 +570,17 @@ impl AuthServer {
         match rows {
             Ok(rows) => match rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()) {
                 Some(guest) => Ok(guest),
-                None => Err(Self::failure(
+                None => Err(Box::new(Self::failure(
                     503,
                     "conditional access context unavailable",
                     path,
-                )),
+                ))),
             },
-            _ => Err(Self::failure(
+            _ => Err(Box::new(Self::failure(
                 503,
                 "conditional access context unavailable",
                 path,
-            )),
+            ))),
         }
     }
     pub(super) fn totp_secure(&self, req: &Request<Body>) -> bool {
@@ -621,7 +619,7 @@ impl AuthServer {
         agent: &str,
         ca_enabled: bool,
         dt_enabled: bool,
-    ) -> Result<MfaTokens, Response<Body>> {
+    ) -> AuthResult<MfaTokens> {
         let is_guest = self.completion_guest_scope(user.user(), path).await?;
         let device_binding = self
             .resolve_device(
@@ -682,7 +680,7 @@ impl AuthServer {
         dt_enabled: bool,
         ip: &str,
         agent: &str,
-    ) -> Result<MfaTokens, Response<Body>> {
+    ) -> AuthResult<MfaTokens> {
         let scope = user
             .scope(&self.auth_db)
             .await
@@ -691,18 +689,18 @@ impl AuthServer {
             Ok((true, false)) => false,
             Ok((true, true)) if guest_mint == GuestMint::Allow => true,
             Ok((true, true)) => {
-                return Err(Self::failure(503, "conditional access context unavailable", path))
+                return Err(Box::new(Self::failure(503, "conditional access context unavailable", path)))
             }
-            Ok((false, _)) => return Err(finish_response(Response::builder().status(409).header("content-type","application/problem+json").header("cache-control","no-store"), body(problem::Problem::new(409,"Sign-in is temporarily fenced while identity transition security effects converge.").kind("https://setjoin.com/errors/conflict").instance(path).body()))),
+            Ok((false, _)) => return Err(Box::new(finish_response(Response::builder().status(409).header("content-type","application/problem+json").header("cache-control","no-store"), body(problem::Problem::new(409,"Sign-in is temporarily fenced while identity transition security effects converge.").kind("https://setjoin.com/errors/conflict").instance(path).body())))),
             Err(login::AdmissionFailure::AccountType(_)) => {
-                return Err(Self::failure(500, "account type resolution failed", path))
+                return Err(Box::new(Self::failure(500, "account type resolution failed", path)))
             }
             Err(_) => {
-                return Err(Self::failure(
+                return Err(Box::new(Self::failure(
                     500,
                     "identity transition admission resolution failed",
                     path,
-                ))
+                )))
             }
         };
         let family = family.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -801,11 +799,11 @@ impl AuthServer {
         };
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.totp_verify_admitted(req, ca_enabled, dt_enabled)).await;
         self.threat_tail(admitted, reply).await
@@ -847,7 +845,7 @@ impl AuthServer {
         };
         let dpop_jkt = match self.resolve_dpop_cnf(input.get("dpop_jwk"), &path).await {
             Ok(jkt) => jkt,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let code = input.get("code").and_then(Value::as_str).unwrap_or("");
         // #454 (Q4): read the risk claim before the factor is consumed; a failed read refuses
@@ -904,7 +902,7 @@ impl AuthServer {
         .await
         {
             Ok(t) => t,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         match totp::mint(
             &self.auth_db,
@@ -967,11 +965,11 @@ impl AuthServer {
         };
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply =
             boxed(|| self.totp_bootstrap_confirm_admitted(req, ca_enabled, dt_enabled)).await;
@@ -1031,7 +1029,7 @@ impl AuthServer {
         }
         let dpop_jkt = match self.resolve_dpop_cnf(input.get("dpop_jwk"), &path).await {
             Ok(jkt) => jkt,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let signed = !pending.text("credential_fence").is_empty()
             || pending
@@ -1125,7 +1123,7 @@ impl AuthServer {
                         Err(r) => {
                             *failure
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*r);
                             return Err(json!({"status":"completion_reply"}));
                         }
                     };
@@ -1268,11 +1266,11 @@ impl AuthServer {
         };
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.backup_verify_admitted(req, ca_enabled, dt_enabled)).await;
         self.threat_tail(admitted, reply).await
@@ -1321,7 +1319,7 @@ impl AuthServer {
         };
         let dpop_jkt = match self.resolve_dpop_cnf(input.get("dpop_jwk"), &path).await {
             Ok(jkt) => jkt,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         // #454 (Q4): read the risk claim before the factor is consumed; a failed read refuses
         // here, so no factor is spent and no token is signed or stored.
@@ -1395,7 +1393,7 @@ impl AuthServer {
         .await
         {
             Ok(t) => t,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         match totp::mint(
             &self.auth_db,

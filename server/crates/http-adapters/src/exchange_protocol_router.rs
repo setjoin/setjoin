@@ -14,8 +14,13 @@ use setjoin_authz::{auth_authority::AuthFuture, principals::MailboxPrincipal};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_contracts::ids::{parse_nonzero_uuid, Generation};
 use setjoin_http_wire::{
-    autodiscover::Settings, autodiscover_conformance::is_v2_path, eas_sync::DeviceState,
-    ews_soap::Operation, input::read_body, mapi_http, mapi_nspi, response::empty_response,
+    autodiscover::{PublishedProtocols, Settings},
+    autodiscover_conformance::is_v2_path,
+    eas_sync::DeviceState,
+    ews_soap::Operation,
+    input::read_body,
+    mapi_http, mapi_nspi,
+    response::empty_response,
     wbxml::Node,
 };
 use setjoin_identity::exchange_auth_profile::{
@@ -23,7 +28,7 @@ use setjoin_identity::exchange_auth_profile::{
     VerifiedSession,
 };
 
-use crate::autodiscover_handler::AutodiscoverHandler;
+use crate::autodiscover_handler::{restrict_discovery, AutodiscoverHandler};
 use crate::drive_git_handler::{
     lfs_content_type, DriveGitHandler, GitRef, LfsBatch, RepositoryAccess, MAX_BODY_BYTES,
 };
@@ -204,6 +209,21 @@ pub trait ProtocolHost {
         Box::pin(ready(Err(mapi_http::Error::UnsupportedRequestType)))
     }
 
+    /// Retained Execute hosts supply a transport and typed backend operations.
+    /// Byte-only hosts have no authority to retire other incoming handles.
+    fn mapi_execute_binding(&self) -> Option<(AuthorityKey, mapi::MapiBinding<'_>)> {
+        None
+    }
+
+    fn execute_mapi<'a>(
+        &'a self,
+        _principal: &'a MailboxPrincipal,
+        _scope: mapi::Scope<'a>,
+        _operation: mapi::Operation<'a>,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        Box::pin(ready(Err(mapi::DispatchError::Forbidden)))
+    }
+
     /// NSPI uses the transport's directory binding and live address book policy.
     fn nspi(&self) -> Option<(AuthorityKey, mapi::MapiBinding<'_>)> {
         None
@@ -278,6 +298,19 @@ impl ExchangeProtocolRouter {
 
     pub fn matches(&self, path: &str) -> bool {
         self.endpoint(path).is_some()
+    }
+
+    /// Bound the URLs a full-request backend may publish after this router
+    /// admits Autodiscover. A mailbox policy may narrow this selection further.
+    pub fn restrict_discovery<B>(&self, request: &mut Request<B>) {
+        restrict_discovery(
+            request,
+            PublishedProtocols {
+                ews: self.flags.ews,
+                oab: self.flags.oab,
+                mapi_http: self.flags.mapi_http,
+            },
+        );
     }
 
     fn endpoint<'a>(&self, path: &'a str) -> Option<Endpoint<'a>> {
@@ -425,6 +458,30 @@ impl ExchangeProtocolRouter {
                         })
                         .await;
                 }
+                if protocol == ExchangeProtocol::MapiHttp
+                    && request
+                        .headers()
+                        .get("x-requesttype")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|kind| kind.trim_ascii() == "Execute")
+                {
+                    if let Some((current, binding)) = host.mapi_execute_binding() {
+                        if key.check_current(current).is_err()
+                            || binding.scope.context.tenant_id() != tenant
+                        {
+                            return deny(StatusCode::UNAUTHORIZED);
+                        }
+                        return MapiHttpHandler { enabled: true }
+                            .handle_execute(
+                                request,
+                                principal,
+                                current,
+                                binding,
+                                async |p, scope, op| host.execute_mapi(p, scope, op).await,
+                            )
+                            .await;
+                    }
+                }
                 mailbox = Some(principal);
             }
         }
@@ -433,6 +490,7 @@ impl ExchangeProtocolRouter {
                 let Some(settings) = host.autodiscover() else {
                     return reject(StatusCode::NOT_FOUND);
                 };
+                self.restrict_discovery(&mut request);
                 AutodiscoverHandler { enabled: true }
                     .handle(request, mailbox, &settings)
                     .await
@@ -1283,7 +1341,7 @@ mod tests {
 
     #[tokio::test]
     async fn oab_passes_one_exact_filename_and_the_live_policy() {
-        let bytes: Vec<_> = [3_u32, 1, 32, 16, 0, 16, 16, 0, 32, 7, 1, 4]
+        let bytes: Vec<_> = [3_u32, 1, 32, 16, 0, 16, 16, 0x332b_b191, 32, 7, 1, 4]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();

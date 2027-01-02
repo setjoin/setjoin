@@ -1,7 +1,10 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import SavedView from './SavedView.svelte';
+import { clearToasts, toasts } from '$lib/components/ui';
 import { chatStore } from '$lib/chat/store.svelte';
+import { reset as endLogin } from '$lib/stores/auth';
 import type { ChatMessage, Conversation } from '$lib/chat/api';
 
 const listSaves = vi.fn();
@@ -59,6 +62,7 @@ function conv(over: Partial<Conversation> = {}): Conversation {
 const noop = vi.fn();
 
 afterEach(() => {
+	clearToasts();
 	vi.clearAllMocks();
 	chatStore.conversations = [];
 });
@@ -68,6 +72,59 @@ beforeEach(() => {
 });
 
 describe('SavedView', () => {
+	it('withholds quarantined and deleted message bodies from previews', async () => {
+		listSaves.mockResolvedValueOnce([
+			msg({ authorId: null, federatedSenderAddr: 'pat@bravo.test', spamQuarantined: true, body: 'hidden spam' }),
+			msg({ messageId: 2, deletedAt: '2026-07-13T00:00:00Z', body: 'hidden text' }),
+		]);
+		render(SavedView, { onJump: noop });
+		expect(await screen.findByText('Possible spam — from bravo.test')).toBeTruthy();
+		expect(screen.getByText('Message deleted')).toBeTruthy();
+		expect(screen.queryByText(/hidden spam|hidden text/)).toBeNull();
+	});
+
+	it('rejects a saved page with an invalid jump target and allows a clean retry', async () => {
+		listSaves.mockResolvedValueOnce([msg(), msg({ messageId: 2, seq: 0 })]).mockResolvedValueOnce([msg()]);
+		render(SavedView, { onJump: noop });
+		expect(await screen.findByText("Couldn't load saved messages")).toBeTruthy();
+		expect(screen.queryByLabelText('Remove from saved')).toBeNull();
+		await fireEvent.click(screen.getByText('Retry'));
+		expect(await screen.findByText('remember this')).toBeTruthy();
+	});
+
+	it('keeps a confirmed removal when an earlier removal fails', async () => {
+		const first = Promise.withResolvers<{ saved: boolean }>();
+		listSaves.mockResolvedValueOnce([msg({ body: 'keep' }), msg({ messageId: 2, body: 'remove' })]);
+		toggleSave.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ saved: false });
+		render(SavedView, { onJump: noop });
+		const [one, two] = await screen.findAllByLabelText('Remove from saved');
+		await fireEvent.click(one);
+		expect(one).toBeDisabled();
+		await fireEvent.click(one);
+		await fireEvent.click(two);
+		await waitFor(() => expect(screen.queryByText('remove')).toBeNull());
+		first.reject(new Error('network'));
+		await waitFor(() => expect(toasts.at(-1)?.variant).toBe('danger'));
+		expect(toggleSave.mock.calls).toEqual([[1], [2]]);
+		expect(screen.getByText('keep')).toBeTruthy();
+		expect(screen.getByLabelText('Remove from saved')).toBeEnabled();
+		expect(screen.queryByText('remove')).toBeNull();
+	});
+
+	it('does not toast a late removal failure after logout', async () => {
+		const request = Promise.withResolvers<{ saved: boolean }>();
+		listSaves.mockResolvedValueOnce([msg()]);
+		toggleSave.mockReturnValueOnce(request.promise);
+		const view = render(SavedView, { onJump: noop });
+		await fireEvent.click(await screen.findByLabelText('Remove from saved'));
+		expect(toggleSave).toHaveBeenCalledExactlyOnceWith(1);
+		await view.unmount();
+		endLogin();
+		request.reject(new Error('network'));
+		await tick();
+		expect(toasts).toHaveLength(0);
+	});
+
 	it('loads and renders saved messages with their channel name', async () => {
 		chatStore.conversations = [conv()];
 		listSaves.mockResolvedValue([msg({ channelId: 5, body: 'remember this' })]);

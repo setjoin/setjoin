@@ -14,9 +14,10 @@
 //! Device tokens are decrypted in SQL (`push_decrypt_token`) under the session
 //! `app.encryption_key`, so the worker database must carry the audit keys.
 //! Provider transports and capability-URL scrubbing live in `setjoin-push`.
-use crate::{blob_store::ObjectStore, guest_mail};
+use crate::{blob_store::ObjectStore, guest_mail, supervisor::legacy::drain_pending};
 use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
 use std::{future::Future, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 pub const NAME: &str = "push-intent-drain";
 pub const INTERVAL: Duration = Duration::from_secs(3);
@@ -27,6 +28,47 @@ const CHAT_REAP_SECS: f64 = 7.0 * 24.0 * 3600.0;
 const UNREGISTERED: &str = "push: device token no longer registered";
 const PUSH_INTENTS: &str = "push_intents";
 const CHAT_INTENTS: &str = "chat_push_intents";
+const REVOKE_DEVICES: &str = "UPDATE push_devices SET revoked_at = now()
+    WHERE id = ANY($1::bigint[]) AND user_id = $2 AND revoked_at IS NULL";
+const DONE: &str = "status='done', next_attempt_at=now(), last_error=NULL";
+const FAILED: &str = "status='failed', last_error=$4, next_attempt_at=now()";
+const RETRY: &str =
+    "status='pending', next_attempt_at=now()+make_interval(secs => $4), last_error=$5";
+
+struct IntentClaim {
+    table: &'static str,
+    id: i64,
+    attempts: i32,
+    scope: i64,
+}
+
+impl IntentClaim {
+    fn update(&self, changes: &'static str) -> (String, Vec<Param<'_>>) {
+        let table = self.table;
+        let scope = if table == PUSH_INTENTS {
+            "mailbox_id"
+        } else {
+            "channel_id"
+        };
+        let sql = format!(
+            "UPDATE {table} SET {changes} \
+             WHERE id=$1 AND attempts=$2 AND {scope}=$3 AND status='pending'"
+        );
+        let params: Vec<Param<'_>> = vec![
+            (&self.id, Type::INT8),
+            (&self.attempts, Type::INT4),
+            (&self.scope, Type::INT8),
+        ];
+        (sql, params)
+    }
+}
+
+fn check_settlement(changed: u64) -> Result<(), String> {
+    if changed != 1 {
+        return Err("push intent claim lost".to_owned());
+    }
+    Ok(())
+}
 
 /// Guest digests need an object store and a sender address at startup.
 pub struct GuestDigest {
@@ -134,31 +176,28 @@ impl PushIntentDrain {
 
     /// One tick.
     pub async fn tick(&self) {
+        self.tick_until(&CancellationToken::new()).await;
+    }
+
+    pub(crate) async fn tick_until(&self, shutdown: &CancellationToken) {
         let mut failed = false;
-        loop {
-            match self.process_one().await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    warn("pushjobs: process failed");
-                    failed = true;
-                    break;
-                }
-            }
+        if drain_pending(shutdown, || self.process_one())
+            .await
+            .is_err()
+        {
+            warn("pushjobs: process failed");
+            failed = true;
         }
         // Chat drains after mail within one tick.
-        loop {
-            match self.process_one_chat().await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    warn("pushjobs(chat): process failed");
-                    failed = true;
-                    break;
-                }
-            }
+        if drain_pending(shutdown, || self.process_one_chat())
+            .await
+            .is_err()
+        {
+            warn("pushjobs(chat): process failed");
+            failed = true;
         }
-        if !failed
+        if !shutdown.is_cancelled()
+            && !failed
             && self
                 .exec_rw(
                     "DELETE FROM chat_push_intents WHERE status IN ('done','failed') AND created_at < now() - make_interval(secs => $1)",
@@ -169,17 +208,14 @@ impl PushIntentDrain {
         {
             warn("pushjobs(chat): reap failed");
         }
-        loop {
-            match self.drain_guest_digests().await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    warn("pushjobs(guest-digest): drain failed");
-                    return;
-                }
-            }
+        if drain_pending(shutdown, || self.drain_guest_digests(shutdown))
+            .await
+            .is_err()
+        {
+            warn("pushjobs(guest-digest): drain failed");
+            return;
         }
-        if self.digest.is_some() {
+        if !shutdown.is_cancelled() && self.digest.is_some() {
             if self
                 .exec_rw(
                     "DELETE FROM guest_notification_intents WHERE sent_at IS NOT NULL AND created_at < now()-interval '7 days'",
@@ -232,40 +268,22 @@ impl PushIntentDrain {
             .next())
     }
 
-    async fn mark_done(&self, table: &'static str, id: i64) -> Result<(), String> {
-        self.exec_rw(
-            &format!("UPDATE {table} SET status='done', next_attempt_at=now(), last_error=NULL WHERE id=$1"),
-            &[(&id, Type::INT8)],
-        )
-        .await
-        .map(|_| ())
+    async fn mark_done(&self, claim: &IntentClaim) -> Result<(), String> {
+        let (sql, params) = claim.update(DONE);
+        self.exec_rw(&sql, &params).await.and_then(check_settlement)
     }
 
     /// Capped exponential backoff `min(1 min * 2^attempts, 1 h)`; failed once
     /// attempts are exhausted. `attempts` was already incremented by the claim.
-    async fn retry_or_fail(
-        &self,
-        table: &'static str,
-        id: i64,
-        attempts: i32,
-        message: &str,
-    ) -> Result<(), String> {
-        if attempts >= MAX_ATTEMPTS {
-            return self
-                .exec_rw(
-                    &format!("UPDATE {table} SET status='failed', last_error=$2, next_attempt_at=now() WHERE id=$1"),
-                    &[(&id, Type::INT8), (&message, Type::TEXT)],
-                )
-                .await
-                .map(|_| ());
+    async fn retry_or_fail(&self, claim: &IntentClaim, message: &str) -> Result<(), String> {
+        let failed = claim.attempts >= MAX_ATTEMPTS;
+        let (sql, mut params) = claim.update(if failed { FAILED } else { RETRY });
+        let backoff = (60u64 << claim.attempts.clamp(1, 6)).min(3600) as f64;
+        if !failed {
+            params.push((&backoff, Type::FLOAT8));
         }
-        let backoff = (60u64 << attempts.clamp(1, 6)).min(3600) as f64;
-        self.exec_rw(
-            &format!("UPDATE {table} SET status='pending', next_attempt_at=now()+make_interval(secs => $2), last_error=$3 WHERE id=$1"),
-            &[(&id, Type::INT8), (&backoff, Type::FLOAT8), (&message, Type::TEXT)],
-        )
-        .await
-        .map(|_| ())
+        params.push((&message, Type::TEXT));
+        self.exec_rw(&sql, &params).await.and_then(check_settlement)
     }
 
     /// Unrevoked devices of one user, token
@@ -386,7 +404,12 @@ impl PushIntentDrain {
         let mailbox: i64 = row.get(1);
         let message: i64 = row.get(2);
         let received: String = row.get(3);
-        let attempts: i32 = row.get(4);
+        let claim = IntentClaim {
+            table: PUSH_INTENTS,
+            id,
+            attempts: row.get(4),
+            scope: mailbox,
+        };
 
         // Policy gate: a FALSE verdict is terminal-done, never a retry.
         let verdict = self
@@ -402,13 +425,13 @@ impl PushIntentDrain {
         let notify = match verdict {
             Ok(rows) => rows.first().map(|r| r.get::<_, bool>(0)).unwrap_or(false),
             Err(error) => {
-                self.retry_or_fail(PUSH_INTENTS, id, attempts, &format!("gate: {error}"))
+                self.retry_or_fail(&claim, &format!("gate: {error}"))
                     .await?;
                 return Ok(true);
             }
         };
         if !notify {
-            self.mark_done(PUSH_INTENTS, id).await?;
+            self.mark_done(&claim).await?;
             return Ok(true);
         }
 
@@ -416,11 +439,11 @@ impl PushIntentDrain {
             Ok(Some(built)) => built,
             Ok(None) => {
                 // Message/mailbox vanished: nothing to send.
-                self.mark_done(PUSH_INTENTS, id).await?;
+                self.mark_done(&claim).await?;
                 return Ok(true);
             }
             Err(error) => {
-                self.retry_or_fail(PUSH_INTENTS, id, attempts, &format!("payload: {error}"))
+                self.retry_or_fail(&claim, &format!("payload: {error}"))
                     .await?;
                 return Ok(true);
             }
@@ -428,13 +451,13 @@ impl PushIntentDrain {
         let devices = match self.resolve_devices(user).await {
             Ok(devices) => devices,
             Err(error) => {
-                self.retry_or_fail(PUSH_INTENTS, id, attempts, &format!("devices: {error}"))
+                self.retry_or_fail(&claim, &format!("devices: {error}"))
                     .await?;
                 return Ok(true);
             }
         };
         if devices.is_empty() {
-            self.mark_done(PUSH_INTENTS, id).await?;
+            self.mark_done(&claim).await?;
             return Ok(true);
         }
 
@@ -442,11 +465,15 @@ impl PushIntentDrain {
         for device in &outcome.prune {
             match self
                 .exec_rw(
-                    "UPDATE push_devices SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
-                    &[(device, Type::INT8)],
+                    REVOKE_DEVICES,
+                    &[
+                        (&std::slice::from_ref(device), Type::INT8_ARRAY),
+                        (&user, Type::INT8),
+                    ],
                 )
                 .await
             {
+                Ok(0) => {}
                 Ok(_) => eprintln!("pushjobs: pruned unregistered device (device_id={device})"),
                 Err(_) => warn("pushjobs: prune failed"),
             }
@@ -457,10 +484,9 @@ impl PushIntentDrain {
         // One delivery (or an all-pruned/all-unmatched outcome) is terminal;
         // only all-failed-with-retryable-errors retries.
         if outcome.any_success || !outcome.retryable {
-            self.mark_done(PUSH_INTENTS, id).await?;
+            self.mark_done(&claim).await?;
         } else {
-            self.retry_or_fail(PUSH_INTENTS, id, attempts, &outcome.last_err)
-                .await?;
+            self.retry_or_fail(&claim, &outcome.last_err).await?;
         }
         Ok(true)
     }
@@ -528,18 +554,23 @@ impl PushIntentDrain {
         let channel: i64 = row.get(1);
         let message: i64 = row.get(2);
         let sender: i64 = row.get(3);
-        let attempts: i32 = row.get(4);
+        let claim = IntentClaim {
+            table: CHAT_INTENTS,
+            id,
+            attempts: row.get(4),
+            scope: channel,
+        };
 
         let loaded = match self.load_chat_message(message, channel).await {
             Ok(loaded) => loaded,
             Err(error) => {
-                self.retry_or_fail(CHAT_INTENTS, id, attempts, &format!("load: {error}"))
+                self.retry_or_fail(&claim, &format!("load: {error}"))
                     .await?;
                 return Ok(true);
             }
         };
         let Some(mut meta) = loaded else {
-            self.mark_done(CHAT_INTENTS, id).await?;
+            self.mark_done(&claim).await?;
             return Ok(true);
         };
 
@@ -553,7 +584,7 @@ impl PushIntentDrain {
         let newer_pending = match newer {
             Ok(rows) => rows.first().map(|r| r.get::<_, bool>(0)).unwrap_or(false),
             Err(error) => {
-                self.retry_or_fail(CHAT_INTENTS, id, attempts, &format!("coalesce: {error}"))
+                self.retry_or_fail(&claim, &format!("coalesce: {error}"))
                     .await?;
                 return Ok(true);
             }
@@ -561,14 +592,14 @@ impl PushIntentDrain {
         // An older intent is dropped when a newer one is pending for the
         // channel, unless the message was a broadcast or personally mentioned.
         if newer_pending && !meta.broadcast && meta.mentioned.is_empty() {
-            self.mark_done(CHAT_INTENTS, id).await?;
+            self.mark_done(&claim).await?;
             return Ok(true);
         }
 
         let roster = match self.load_chat_roster(channel).await {
             Ok(roster) => roster,
             Err(error) => {
-                self.retry_or_fail(CHAT_INTENTS, id, attempts, &format!("roster: {error}"))
+                self.retry_or_fail(&claim, &format!("roster: {error}"))
                     .await?;
                 return Ok(true);
             }
@@ -607,8 +638,8 @@ impl PushIntentDrain {
                 // One batched revoke per fanout.
                 if self
                     .exec_rw(
-                        "UPDATE push_devices SET revoked_at = now()\n\t\t\t\t WHERE id = ANY($1::bigint[]) AND revoked_at IS NULL",
-                        &[(&outcome.prune, Type::INT8_ARRAY)],
+                        REVOKE_DEVICES,
+                        &[(&outcome.prune, Type::INT8_ARRAY), (user, Type::INT8)],
                     )
                     .await
                     .is_err()
@@ -620,7 +651,7 @@ impl PushIntentDrain {
                 warn("pushjobs(chat): send failed");
             }
         }
-        self.mark_done(CHAT_INTENTS, id).await?;
+        self.mark_done(&claim).await?;
         Ok(true)
     }
 
@@ -696,7 +727,7 @@ impl PushIntentDrain {
     /// At most one guest batch; `true` means a batch was sent or terminalized
     /// and another pass may help (active/throttled/locked guests are no
     /// progress, so they cannot spin the drain loop).
-    async fn drain_guest_digests(&self) -> Result<bool, String> {
+    async fn drain_guest_digests(&self, shutdown: &CancellationToken) -> Result<bool, String> {
         let Some(digest) = &self.digest else {
             return Ok(false);
         };
@@ -709,6 +740,9 @@ impl PushIntentDrain {
             .await
             .map_err(|e| format!("guest-digest: list pending guests: {e}"))?;
         for guest in guests {
+            if shutdown.is_cancelled() {
+                return Ok(false);
+            }
             let guest: i64 = guest.get(0);
             if self.process_guest_digest(digest, guest, window).await? {
                 return Ok(true);
@@ -1117,17 +1151,6 @@ fn parse_chat_ref(reference: &str) -> Option<(i64, i64)> {
     Some((positive_id(channel)?, positive_id(message)?))
 }
 
-fn single_address(value: &str) -> bool {
-    if value.contains(['\r', '\n']) {
-        return false;
-    }
-    match mailparse::addrparse(value) {
-        Ok(list) if list.len() == 1 => matches!(&list[0], mailparse::MailAddr::Single(info)
-            if info.addr == value && info.display_name.is_none()),
-        _ => false,
-    }
-}
-
 fn message_nanos() -> Option<u64> {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now()
@@ -1164,7 +1187,7 @@ fn build_system_mime(
             .replace('\r', "\n")
             .replace('\n', " ")
     };
-    if !single_address(from_addr) || !single_address(to_addr) {
+    if !guest_mail::single_address(from_addr) || !guest_mail::single_address(to_addr) {
         return Err("invalid address".into());
     }
     if !matches!(prefix, "invite/" | "digest/") {
@@ -1172,16 +1195,7 @@ fn build_system_mime(
     }
     let from_name = normalize(from_name);
     let subject = normalize(subject);
-    let from = if from_name.is_empty() {
-        format!("<{from_addr}>")
-    } else if from_name.is_ascii() {
-        format!(
-            "\"{}\" <{from_addr}>",
-            from_name.replace('\\', "\\\\").replace('"', "\\\"")
-        )
-    } else {
-        format!("{} <{from_addr}>", guest_mail::qencode(&from_name))
-    };
+    let from = guest_mail::sender(&from_name, from_addr);
     let domain = from_addr
         .split_once('@')
         .map(|(_, d)| d)
@@ -1242,6 +1256,76 @@ async fn send_system_mail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn push_settlement_requires_current_attempt_and_device_owner() {
+        let Some(pool) = crate::settlement_fixture::pool("push_settlement").await else {
+            return;
+        };
+        let mut tx = pool.begin_read_write().await.unwrap();
+        for sql in [
+            "CREATE TEMP TABLE push_devices ON COMMIT DROP AS
+             SELECT id::bigint, user_id::bigint, NULL::timestamptz AS revoked_at
+             FROM (VALUES (1,10), (2,20)) v(id,user_id)",
+            "CREATE TEMP TABLE push_intents ON COMMIT DROP AS
+             SELECT 1::bigint AS id, 5 AS attempts, 7::bigint AS mailbox_id,
+                    'pending'::text AS status, now() AS next_attempt_at, NULL::text AS last_error",
+            "CREATE TEMP TABLE chat_push_intents ON COMMIT DROP AS
+             SELECT id, attempts, mailbox_id AS channel_id, status, next_attempt_at, last_error
+             FROM pg_temp.push_intents",
+        ] {
+            tx.execute(sql, &[]).await.unwrap();
+        }
+        crate::settlement_fixture::assert_temp_tables(
+            &mut tx,
+            &["push_devices", PUSH_INTENTS, CHAT_INTENTS],
+        )
+        .await;
+        for (user, ids, expected) in [
+            (10_i64, vec![2_i64], 0),
+            (10, vec![1, 2], 1),
+            (10, vec![1], 0),
+            (20, vec![2], 1),
+        ] {
+            let changed = tx
+                .execute(
+                    REVOKE_DEVICES,
+                    &[(&ids, Type::INT8_ARRAY), (&user, Type::INT8)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(changed, expected);
+        }
+        for table in [PUSH_INTENTS, CHAT_INTENTS] {
+            for (changes, attempt, scope, expected) in [
+                (DONE, 5, 8_i64, 0),
+                (DONE, 4, 7, 0),
+                (FAILED, 4, 7, 0),
+                (RETRY, 4, 7, 0),
+                (DONE, 5, 7, 1),
+                (RETRY, 5, 7, 0),
+                (FAILED, 5, 7, 0),
+            ] {
+                let claim = IntentClaim {
+                    table,
+                    id: 1,
+                    attempts: attempt,
+                    scope,
+                };
+                let (sql, mut params) = claim.update(changes);
+                if changes == RETRY {
+                    params.push((&60.0_f64, Type::FLOAT8));
+                }
+                if changes != DONE {
+                    params.push((&"failed", Type::TEXT));
+                }
+                let changed = tx.execute(&sql, &params).await.unwrap();
+                assert_eq!(changed, expected, "{table} {changes} attempt {attempt}");
+                assert_eq!(check_settlement(changed).is_ok(), expected == 1);
+            }
+        }
+        tx.rollback().await.unwrap();
+    }
 
     #[tokio::test]
     async fn push_drain_fails_closed_on_unreachable_pool() {

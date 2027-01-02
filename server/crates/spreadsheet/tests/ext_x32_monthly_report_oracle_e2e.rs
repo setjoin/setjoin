@@ -127,6 +127,18 @@ fn full_incremental_and_reopened_reports_agree_before_and_after_a_unit_edit() ->
     book.set_cell_value(0, a1("C2"), Number(4.0))?;
     assert_eq!(book.recalculate()?, full);
     assert_eq!(check_results(&book, &edited)?, raw);
+
+    // Inspect both saved caches before a fresh calculation can repair them.
+    for edited_book in [&reopened, &book] {
+        let mut saved = Workbook::from_bytes(&edited_book.to_bytes()?)?;
+        assert_eq!(saved.effective_value(0, a1("C2")), Some(&Number(4.0)));
+        assert_eq!(check_results(&saved, &edited)?, raw);
+        assert_eq!(
+            saved.recalculate_incremental()?.recalculated,
+            full.total_formulas
+        );
+        assert_eq!(check_results(&saved, &edited)?, raw);
+    }
     Ok(())
 }
 

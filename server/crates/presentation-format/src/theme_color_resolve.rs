@@ -118,17 +118,19 @@ fn byte(value: f64) -> u8 {
 struct Hsl {
     hue: [f64; 3],
     saturation: f64,
+    // Keep fractional byte units so half-byte ties survive HSL subtraction.
     lightness: f64,
 }
 
 impl Hsl {
     fn from_srgb(rgb: [f64; 3]) -> Self {
+        let rgb = rgb.map(|c| c * 255.0);
         let [r, g, b] = rgb;
         let min = r.min(g).min(b);
         let max = r.max(g).max(b);
         let lightness = (min + max) / 2.0;
         let chroma = max - min;
-        let max_chroma = 2.0 * lightness.min(1.0 - lightness);
+        let max_chroma = 2.0 * lightness.min(255.0 - lightness);
         if chroma == 0.0 || max_chroma == 0.0 {
             return Self {
                 hue: [0.0; 3],
@@ -144,8 +146,9 @@ impl Hsl {
     }
 
     fn to_srgb(&self) -> [f64; 3] {
-        let chroma = 2.0 * self.lightness.min(1.0 - self.lightness) * self.saturation;
-        self.hue.map(|h| unit(self.lightness + (h - 0.5) * chroma))
+        let chroma = 2.0 * self.lightness.min(255.0 - self.lightness) * self.saturation;
+        self.hue
+            .map(|h| unit((self.lightness + (h - 0.5) * chroma) / 255.0))
     }
 
     fn mix_linear(&mut self, keep: f64, target: f64) {
@@ -169,8 +172,13 @@ pub fn apply_transforms(base: RgbColor, transforms: &[ColorTransform]) -> Resolv
     let percent = |value: i32| f64::from(value) / 100_000.0;
     for &transform in transforms {
         match transform {
-            ColorTransform::LumMod(v) => color.lightness = unit(color.lightness * percent(v)),
-            ColorTransform::LumOff(v) => color.lightness = unit(color.lightness + percent(v)),
+            ColorTransform::LumMod(v) => {
+                color.lightness = (color.lightness * f64::from(v) / 100_000.0).clamp(0.0, 255.0);
+            }
+            ColorTransform::LumOff(v) => {
+                let offset = 255.0 * f64::from(v) / 100_000.0;
+                color.lightness = (color.lightness + offset).clamp(0.0, 255.0);
+            }
             ColorTransform::SatMod(v) => color.saturation = unit(color.saturation * percent(v)),
             ColorTransform::Alpha(v) => alpha = unit(percent(v)),
             ColorTransform::Tint(v) => color.mix_linear(percent(v), 1.0),
@@ -288,6 +296,15 @@ mod tests {
     }
 
     #[test]
+    fn missing_scheme_slots_stay_unresolved_even_with_a_white_tint() {
+        let scheme = ColorScheme::from_array([RED; 12]);
+        let map = ColorMap::from([("bg1", "accent7"), ("accent1", "missing")]);
+        for name in ["accent7", "bg1", "accent1", "phClr", ""] {
+            assert_eq!(resolve_theme_color(&scheme, &map, name, &[Tint(0)]), None);
+        }
+    }
+
+    #[test]
     fn decodes_drawingml_transform_names_exactly() {
         for (name, transform) in [
             ("lumMod", LumMod(42)),
@@ -333,6 +350,80 @@ mod tests {
             apply_transforms(RgbColor::WHITE, &[LumOff(i32::MAX), LumMod(50_000)]).to_rgb(),
             RgbColor::new(128, 128, 128)
         );
+    }
+
+    #[test]
+    fn lightness_half_bytes_round_up_on_both_sides_of_red() {
+        for (offset, [r, g, b]) in [
+            (44_999, [255, 229, 229]),
+            (45_000, [255, 230, 230]),
+            (-45_000, [26, 0, 0]),
+            (-45_001, [25, 0, 0]),
+        ] {
+            assert_eq!(
+                apply_transforms(RED, &[LumOff(offset)]),
+                ResolvedColor::new(r, g, b, 255)
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_lightness_steps_just_below_a_tie_round_down() {
+        // Each pair reduces the distance to 50% by a factor of 50,000.
+        let mut ops = vec![LumOff(48_000)];
+        for _ in 0..3 {
+            ops.extend([LumMod(2), LumOff(49_999)]);
+        }
+        assert_eq!(
+            apply_transforms(RgbColor::BLACK, &ops),
+            ResolvedColor::new(127, 127, 127, 255)
+        );
+    }
+
+    #[test]
+    fn signed_hsl_extremes_clamp_before_the_next_operation() {
+        // Moving back from either lightness limit must recover the red hue.
+        for low in [LumMod(i32::MIN), LumOff(i32::MIN)] {
+            assert_eq!(
+                apply_transforms(RED, &[low, LumOff(20_000)]),
+                ResolvedColor::new(102, 0, 0, 255)
+            );
+        }
+        for high in [LumMod(i32::MAX), LumOff(i32::MAX)] {
+            assert_eq!(
+                apply_transforms(RED, &[high, LumOff(-20_000)]),
+                ResolvedColor::new(255, 153, 153, 255)
+            );
+        }
+
+        // Lightness is 120/255 and saturation starts at 50%.
+        let blue = RgbColor::new(60, 120, 180);
+        for (ops, [r, g, b]) in [
+            ([SatMod(i32::MIN), SatMod(-100_000)], [120, 120, 120]),
+            ([SatMod(i32::MAX), SatMod(50_000)], [60, 120, 180]),
+            ([SatMod(150_000), LumMod(150_000)], [124, 180, 236]),
+        ] {
+            assert_eq!(
+                apply_transforms(blue, &ops),
+                ResolvedColor::new(r, g, b, 255),
+                "{ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tint_and_shade_clamp_the_retained_fraction_before_mixing() {
+        let base = RgbColor::new(30, 120, 210);
+        for (op, expected) in [
+            (Tint(i32::MIN), RgbColor::WHITE),
+            (Shade(i32::MIN), RgbColor::BLACK),
+            (Tint(100_001), base),
+            (Shade(100_001), base),
+            (Tint(i32::MAX), base),
+            (Shade(i32::MAX), base),
+        ] {
+            assert_eq!(apply_transforms(base, &[op]).to_rgb(), expected, "{op:?}");
+        }
     }
 
     #[test]

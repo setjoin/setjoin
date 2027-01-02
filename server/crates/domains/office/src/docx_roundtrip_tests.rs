@@ -2,6 +2,7 @@ use super::{
     Binding, CopyPlan, Destination, Error, FileId, PreparedCopy, Source, MAX_REPLACEMENT_BYTES,
     MAX_RUNS,
 };
+use crate::docx_fixture::{package, BODY, MIME};
 use crate::{docx_handoff::DocxError, offline::Owner, Launch};
 use serde_json::json;
 use setjoin_contracts::ids::{ActorId, Digest, MailboxId, NodeId, SpaceId, VersionId};
@@ -9,10 +10,6 @@ use setjoin_mime::office::AdmissionReason;
 use setjoin_office_docx::{Document, EditError};
 use sha2::{Digest as _, Sha256};
 use std::io::{Cursor, Read};
-
-#[path = "../tests/support/mod.rs"]
-mod support;
-use support::{package, BODY, MIME};
 
 const CONTRACT: &str = r#"<w:p><w:r><w:t>合同 Contract</w:t></w:r></w:p>
 <w:p><w:pPr><w:pStyle w:val="Clause"/></w:pPr>

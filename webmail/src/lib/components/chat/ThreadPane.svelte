@@ -15,6 +15,9 @@
 	// open appears without a second fetch. The seed only supplies which ids
 	// belong to this thread and their fallback content before the channel
 	// array catches up.
+	import { onDestroy } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
+	import { authGeneration } from '$lib/stores/auth';
 	import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
@@ -55,23 +58,41 @@
 
 	let seedRows = $state<StoreMessage[]>([]);
 	let loading = $state(true);
-	let lastParentId: number | null = null;
+	let prevKey: { scope: string; generation: number } | undefined;
+	onDestroy(() => { prevKey = undefined; });
 
-	$effect(() => {
+	function belongsToThread(row: chatApi.ChatMessage): boolean {
+		return row.channelId === channelId &&
+			(row.messageId === parentId ? row.parentMessageId === null : row.parentMessageId === parentId);
+	}
+
+	$effect.pre(() => {
 		const pid = parentId;
-		if (lastParentId === pid) return;
-		lastParentId = pid;
+		const cid = channelId;
+		const key = { scope: `${cid}:${pid}`, generation: $authGeneration };
+		const sameThread = prevKey?.scope === key.scope;
+		if (sameThread && prevKey?.generation === key.generation) return;
+		prevKey = key;
+		seedRows = [];
+		if (sameThread) {
+			// Retire the previous login's selection without requesting it again.
+			loading = false;
+			return;
+		}
 		loading = true;
 		chatApi
 			.threadMessages(pid)
 			.then((rows) => {
-				seedRows = rows.map((m) => ({ ...m, status: 'sent' as const }));
+				if (prevKey !== key) return;
+				seedRows = rows
+					.filter(belongsToThread)
+					.map((m) => ({ ...m, status: 'sent' as const }));
 			})
 			.catch(() => {
-				seedRows = [];
+				if (prevKey === key) seedRows = [];
 			})
 			.finally(() => {
-				loading = false;
+				if (prevKey === key) loading = false;
 			});
 	});
 
@@ -84,10 +105,13 @@
 
 	let rows = $derived.by(() => {
 		const channelRows = chatStore.messagesByChannel[channelId] ?? [];
-		const live = channelRows.filter((r) => r.messageId === parentId || r.parentMessageId === parentId);
-		const byId = new Map<number, StoreMessage>();
+		const live = channelRows.filter(belongsToThread);
+		const byId = new SvelteMap<number, StoreMessage>();
 		for (const r of seedRows) byId.set(r.messageId, r);
-		for (const r of live) byId.set(r.messageId, r); // live push data supersedes the seed
+		for (const r of live) {
+			const seed = byId.get(r.messageId);
+			if (!seed || r.seq >= seed.seq) byId.set(r.messageId, r);
+		}
 		return [...byId.values()].sort((a, b) => a.seq - b.seq);
 	});
 
@@ -119,7 +143,7 @@
 							{channelId}
 							showHeader={!sameGroup(rows[i - 1], m)}
 							authorName={authorName(m.authorId, m.federatedSenderAddr)}
-							isMine={m.authorId === selfUserId}
+							isMine={selfUserId != null && m.authorId === selfUserId}
 							{canModerate}
 							{roster}
 							{isFederatedRoom}

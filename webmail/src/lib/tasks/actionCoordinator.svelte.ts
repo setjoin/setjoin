@@ -1,3 +1,4 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { Task } from '$lib/types/jmap';
 import type { TasksView } from '$lib/stores/taskLists';
 
@@ -75,13 +76,18 @@ function copyRestorableFields(task: Task): Partial<Task> {
 	};
 }
 
+type ActionInput = string | (() => Promise<Partial<Task>>) | RestoreCopyRecipe | undefined;
+
 export class TasksActionCoordinator {
-	#busyKeys = $state(new Set<string>());
+	#busyKeys = new SvelteSet<string>();
 	// A restore recipe authorizes one attempt, including an attempt whose
 	// response is lost. In-flight callers still share the same promise.
 	#attemptedCopies = new WeakSet<RestoreCopyRecipe>();
-	#inFlight = new Map<string, Promise<unknown>>();
-	#resourceOwners = new Map<string, string>();
+	#inFlight = new SvelteMap<string, {
+		promise: Promise<unknown>;
+		isCurrent: (() => boolean) | undefined;
+		input: ActionInput;
+	}>();
 
 	constructor(private readonly adapter: TasksActionAdapter) {}
 
@@ -94,38 +100,46 @@ export class TasksActionCoordinator {
 	}
 
 	create(target: ActionTarget, data: Partial<Task>, isCurrent?: () => boolean): Promise<ConfirmedCreation> {
-		return this.#run(target, 'new', 'create', async () => {
-			const id = await this.adapter.create(target, data);
-			const refresh = this.#refreshError(target, isCurrent);
+		return this.#run(target, 'new', 'create', isCurrent, JSON.stringify(data), async (origin) => {
+			const id = await this.adapter.create(origin, data);
+			const refresh = this.#refreshError(origin, isCurrent);
 			if (!id) {
 				// Keep ambiguous creates locked through the one reconciliation attempt.
 				await refresh;
 				throw new TasksActionNotConfirmedError('create');
 			}
-			return { target: cloneTarget(target), value: id, refresh };
+			return { target: origin, value: id, refresh };
 		});
 	}
 
 	update(
 		target: ActionTarget,
 		taskId: string,
-		patch: Partial<Task>,
+		patch: Partial<Task> | (() => Promise<Partial<Task>>),
 		action: Extract<TaskAction, 'update' | 'move' | 'reorder'> = 'update',
 		isCurrent?: () => boolean,
 	): Promise<ActionCompletion<void>> {
-		return this.#run(target, taskId, action, async () => {
-			await this.adapter.update(target, taskId, patch);
-			const refreshError = await this.#refreshError(target, isCurrent);
-			return { target: cloneTarget(target), value: undefined, refreshError };
+		const input = typeof patch === 'function' ? patch : JSON.stringify(patch);
+		return this.#run(target, taskId, action, isCurrent, input, async (origin) => {
+			// A filtered drop needs the full manual order. Hold the same task
+			// through that read and recheck its lifetime before starting the write.
+			let resolved = patch;
+			if (typeof resolved === 'function') {
+				resolved = await resolved();
+				if (isCurrent && !isCurrent()) throw new DOMException('Task view retired', 'AbortError');
+			}
+			await this.adapter.update(origin, taskId, resolved);
+			const refreshError = await this.#refreshError(origin, isCurrent);
+			return { target: origin, value: undefined, refreshError };
 		});
 	}
 
 	remove(target: ActionTarget, task: Task, isCurrent?: () => boolean): Promise<ActionCompletion<RestoreCopyRecipe>> {
 		const recipe = this.restoreRecipe(target, task);
-		return this.#run(target, task.id, 'delete', async () => {
-			await this.adapter.remove(target, task.id);
-			const refreshError = await this.#refreshError(target, isCurrent);
-			return { target: cloneTarget(target), value: recipe, refreshError };
+		return this.#run(target, task.id, 'delete', isCurrent, undefined, async (origin) => {
+			await this.adapter.remove(origin, task.id);
+			const refreshError = await this.#refreshError(origin, isCurrent);
+			return { target: origin, value: recipe, refreshError };
 		});
 	}
 
@@ -138,16 +152,17 @@ export class TasksActionCoordinator {
 	}
 
 	restoreCopy(recipe: RestoreCopyRecipe, isCurrent?: () => boolean): Promise<ActionCompletion<string>> {
-		return this.#run(recipe.target, recipe.originalTaskId, 'restore-copy', async () => {
+		const { originalTaskId } = recipe;
+		return this.#run(recipe.target, originalTaskId, 'restore-copy', isCurrent, recipe, async (origin) => {
 			if (this.#attemptedCopies.has(recipe)) throw new TasksActionConflictError();
 			this.#attemptedCopies.add(recipe);
-			const id = await this.adapter.create(recipe.target, {
+			const id = await this.adapter.create(origin, {
 				...recipe.fields,
 				categories: recipe.fields.categories ? [...recipe.fields.categories] : undefined,
 			});
-			const refreshError = await this.#refreshError(recipe.target, isCurrent);
-			if (!id || id === recipe.originalTaskId) throw new TasksActionNotConfirmedError('restore-copy');
-			return { target: cloneTarget(recipe.target), value: id, refreshError };
+			const refreshError = await this.#refreshError(origin, isCurrent);
+			if (!id || id === originalTaskId) throw new TasksActionNotConfirmedError('restore-copy');
+			return { target: origin, value: id, refreshError };
 		});
 	}
 
@@ -165,27 +180,29 @@ export class TasksActionCoordinator {
 		target: ActionTarget,
 		taskId: string,
 		action: TaskAction,
-		operation: () => Promise<T>,
+		isCurrent: (() => boolean) | undefined,
+		input: ActionInput,
+		operation: (origin: ActionTarget) => Promise<T>,
 	): Promise<T> {
+		if (isCurrent && !isCurrent()) return Promise.reject(new DOMException('Task view retired', 'AbortError'));
 		const actionKey = this.#actionKey(target, taskId, action);
 		const existing = this.#inFlight.get(actionKey);
-		if (existing) return existing as Promise<T>;
+		// Only a duplicate of the same live request can inherit its receipt.
+		if (existing && existing.input === input && (!existing.isCurrent || existing.isCurrent())) {
+			return existing.promise as Promise<T>;
+		}
 
 		const resourceKey = this.#resourceKey(target, taskId);
-		if (this.#resourceOwners.has(resourceKey)) {
+		if (this.#busyKeys.has(resourceKey)) {
 			return Promise.reject(new TasksActionConflictError());
 		}
 
-		this.#resourceOwners.set(resourceKey, actionKey);
-		this.#busyKeys = new Set(this.#busyKeys).add(resourceKey);
-		const promise = operation().finally(() => {
+		this.#busyKeys.add(resourceKey);
+		const promise = operation(cloneTarget(target)).finally(() => {
 			this.#inFlight.delete(actionKey);
-			this.#resourceOwners.delete(resourceKey);
-			const nextBusy = new Set(this.#busyKeys);
-			nextBusy.delete(resourceKey);
-			this.#busyKeys = nextBusy;
+			this.#busyKeys.delete(resourceKey);
 		});
-		this.#inFlight.set(actionKey, promise);
+		this.#inFlight.set(actionKey, { promise, isCurrent, input });
 		return promise;
 	}
 

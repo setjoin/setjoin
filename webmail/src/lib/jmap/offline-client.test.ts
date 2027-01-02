@@ -63,6 +63,7 @@ vi.mock('$lib/offline/personalSession', async () => {
 	const personalLease = writable<PersonalLease | null>(lease);
 	return {
 		personalLease, mailLoginGeneration, mailAuthorityRevision,
+		mailLoginSignal: () => new AbortController().signal,
 		isDisplayOnlySession: vi.fn((_session: JmapSession | null) => false),
 		captureMailLogin() {
 			const generation = get(mailLoginGeneration);
@@ -637,6 +638,40 @@ describe('personal offline mutations', () => {
 		vi.mocked(online.loadSession).mockResolvedValue(discovery());
 	});
 
+	it('pins restored personal reply writes without changing their queued owner or delegated destination', async () => {
+		const options = { personalAccountId: owner.mailboxId };
+		const create = { draft: { subject: 'Saved reply', inReplyTo: '47' } };
+		const send = { send: { emailId: '81' } };
+		const other = { personalAccountId: '82' };
+		await expect(offline.emailSet(create, null, null, null, other)).rejects.toThrow('unavailable');
+		await expect(offline.emailSubmissionSet(send, null, other)).rejects.toThrow('unavailable');
+		await expect(offline.emailSet(create, null, null, target, options)).rejects.toThrow('unavailable');
+		await expect(offline.emailSubmissionSet(send, null, { personalAccountId: '01' })).rejects.toThrow('unavailable');
+		expect(db._actionQueue).toHaveLength(0);
+		await expect(offline.emailSet(create, null, null, null, options)).resolves.toMatchObject({ kind: 'queued' });
+		await expect(offline.emailSubmissionSet(send, null, options)).resolves.toMatchObject({ kind: 'queued' });
+		expect(db._actionQueue.map(row => JSON.parse(row.payload))).toEqual([
+			expect.objectContaining({ acct: null, msg: create.draft, _sjOwner: expect.objectContaining({ v: 1, mailboxId: '71' }) }),
+			expect.objectContaining({ acct: null, sub: send.send, _sjOwner: expect.objectContaining({ v: 1, mailboxId: '71' }) }),
+		]);
+	});
+
+	it('sends a pinned personal reply to its explicit online mailbox through both stages', async () => {
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		vi.mocked(online.emailSet).mockResolvedValueOnce({ accountId: '71', created: { draft: { id: '81' } } });
+		vi.mocked(online.emailSubmissionSet).mockResolvedValueOnce({ accountId: '71', created: { send: { id: '82' } } });
+		const options = { personalAccountId: '71' };
+		const create = { draft: { inReplyTo: '47' } };
+		const send = { send: { emailId: '81' } };
+		await expect(offline.emailSet(create, null, null, null, options)).resolves.toMatchObject({ kind: 'online' });
+		await expect(offline.emailSubmissionSet(send, null, options)).resolves.toMatchObject({ kind: 'online' });
+		expect(online.emailSet).toHaveBeenCalledWith(create, null, null, '71', expect.any(Function));
+		expect(online.emailSubmissionSet).toHaveBeenCalledWith(send, '71', expect.any(Function));
+		await expect(offline.emailSubmissionSet(send, target, options)).rejects.toThrow('unavailable');
+		expect(online.emailSubmissionSet).toHaveBeenCalledTimes(1);
+		expect(db._actionQueue).toHaveLength(0);
+	});
+
 	it('refuses a native personal gesture without a verified registration and never downgrades a lost admission', async () => {
 		admission.set(null);
 		await expect(offline.emailSet(null, { one: {} }, null)).rejects.toThrow();
@@ -649,6 +684,133 @@ describe('personal offline mutations', () => {
 		});
 		await expect(offline.emailSet(null, { one: {} }, null)).rejects.toThrow();
 		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
+	async function cachedArchive() {
+		const { getStore } = await import('$lib/offline/store');
+		const { rememberInbox } = await import('$lib/offline/readpath');
+		const { offline: state } = await import('$lib/offline/state.svelte');
+		const { InboxStore } = await import('$lib/stores/inboxStore.svelte');
+		const { EmailActionStore } = await import('$lib/stores/emailActionStore.svelte');
+		await rememberInbox(owner, [{ id: '11', name: 'Inbox', role: 'inbox' }]);
+		await getStore()!.upsertMessage({
+			id: '42', threadId: '42', receivedAt: 10, flags: [], hasAttachment: false,
+			cacheState: 'meta', syncedAt: 0, subject: 'Local copy', preview: '',
+			from: 'a@x', to: 'b@y', cc: '', bcc: '', tagIds: ['11', '13'],
+		});
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		state.setWorkOffline(true);
+		const inbox = new InboxStore();
+		const actions = new EmailActionStore(inbox);
+		await inbox.loadEmails();
+		const email = inbox.emails[0];
+		inbox.selectedEmail = email;
+		expect(email.id).toBe('42');
+		expect(email.mailboxIds).toEqual({});
+		const archive = () => actions.dispatch({ type: 'archive', email });
+		const close = () => { inbox.teardown(); state.setWorkOffline(false); };
+		return { inbox, email, archive, close };
+	}
+
+	// #756, Webmail DOX, Personal queue receipts. Simulate a renderer module
+	// reload while keeping the same in-memory SQLite database.
+	async function replayCachedArchive(receiptId: string) {
+		const local = await cachedArchive();
+		let pending: StoredOp;
+		try {
+			await expect(local.archive()).resolves.toEqual({ pending: true });
+			expect(local.inbox.selectedEmail).toBe(local.email);
+			expect(online.loadSession).not.toHaveBeenCalled();
+			expect(online.emailSet).not.toHaveBeenCalled();
+			expect(db._actionQueue).toHaveLength(1);
+			pending = db._actionQueue[0];
+			expect(pending).toMatchObject({ type: 'emailSetUpdate', status: 'pending', attempts: 0, last_error: '' });
+			expect(JSON.parse(pending.payload)).toEqual({
+				id: '42', patch: { 'mailboxIds/11': null }, acct: null,
+				_sjOwner: { v: 1, origin: owner.origin, userId: owner.userId, mailboxId: owner.mailboxId },
+			});
+		} finally {
+			vi.mocked(network.isOnline).mockReturnValue(false);
+			local.close();
+		}
+
+		// resetModules retains the mocked stores and their subscribers. Retire
+		// any waiting drain before publishing the replacement lease.
+		admission.set(null);
+		(lifecycle.mailLoginGeneration as Writable<number>).update(n => n + 1);
+		vi.resetModules();
+		const link = vi.mocked((await import('$lib/offline/network')).isOnline);
+		link.mockReturnValue(false);
+		const resumed = await import('./offline-client');
+		const session = await import('$lib/offline/personalSession');
+		const wire = await import('./client');
+		const queue = (await import('$lib/offline/store')).getStore()!.personalQueue!;
+		const settle = vi.spyOn(queue, 'settle');
+		let atDispatch: StoredOp[] | undefined;
+		let currentAtDispatch: boolean | undefined;
+		vi.mocked(wire.loadSession).mockResolvedValue(discovery());
+		vi.mocked(wire.emailSet).mockImplementation(async (_create, _update, _destroy, _account, current) => {
+			atDispatch = db._actionQueue;
+			currentAtDispatch = current?.();
+			return { accountId: '71', updated: { [receiptId]: null } };
+		});
+		const successor = { ...owner };
+		(session.personalLease as Writable<PersonalLease | null>).set(successor);
+		expect(wire.loadSession).not.toHaveBeenCalled();
+		expect(wire.emailSet).not.toHaveBeenCalled();
+		expect(db._actionQueue).toEqual([pending]);
+
+		link.mockReturnValue(true);
+		await resumed.replayPendingActions();
+		const claimed = [{ ...pending, status: 'awaiting_receipt' }];
+		expect(wire.loadSession).toHaveBeenCalledExactlyOnceWith({ fresh: true, stillCurrent: expect.any(Function) });
+		expect(currentAtDispatch).toBe(true);
+		expect(atDispatch).toEqual(claimed);
+		expect(wire.emailSet).toHaveBeenCalledTimes(1);
+		const afterReply = db._actionQueue;
+		expect(db._issues).toEqual([]);
+		await resumed.replayPendingActions();
+		expect(wire.emailSet).toHaveBeenCalledTimes(1);
+		expect(wire.emailSet).toHaveBeenCalledWith(null, { '42': { 'mailboxIds/11': null } }, null, '71', expect.any(Function));
+		expect(db._issues).toEqual([]);
+		return { pending, claimed, afterReply, settle, successor };
+	}
+
+	it('queues only the cached Inbox removal and replays it exactly once after a restart', async () => {
+		const { pending, afterReply, settle, successor } = await replayCachedArchive('42');
+		expect(settle).toHaveBeenCalledExactlyOnceWith(successor, expect.objectContaining({
+			id: pending.id, type: pending.type, personal: true,
+		}), 'ack');
+		await expect(settle.mock.results[0].value).resolves.toBe('committed');
+		expect(afterReply).toEqual([]);
+		expect(db._actionQueue).toEqual([]);
+	});
+
+	it('keeps the cached Inbox removal claimed without resending after a receipt for another message', async () => {
+		const { claimed, afterReply, settle } = await replayCachedArchive('43');
+		expect(settle).not.toHaveBeenCalled();
+		expect(afterReply).toEqual(claimed);
+		expect(db._actionQueue).toEqual(claimed);
+	});
+
+	it.each(['lease', 'workspace', 'logout', 'quota'])('does not claim a cached Archive after %s failure', async failure => {
+		const local = await cachedArchive();
+		try {
+			if (failure === 'lease') admission.set({ ...owner });
+			if (failure === 'workspace') local.inbox.accountOverride = target;
+			if (failure === 'logout') vi.mocked(lifecycle.verifyPersonalLease).mockImplementationOnce(async () => {
+				(lifecycle.mailLoginGeneration as Writable<number>).update(n => n + 1);
+				return true;
+			});
+			if (failure === 'quota') db.transactionBatch.mockRejectedValueOnce(new Error('full'));
+			if (failure === 'lease' || failure === 'workspace') await expect(local.archive()).resolves.toBeNull();
+			else await expect(local.archive()).rejects.toThrow();
+			expect(db._actionQueue).toEqual([]);
+			expect(online.loadSession).not.toHaveBeenCalled();
+			expect(online.emailSet).not.toHaveBeenCalled();
+		} finally {
+			local.close();
+		}
 	});
 
 	it('distinguishes an uncommitted browser action, guarded online-only writes and a retained draft', async () => {
@@ -1110,9 +1272,13 @@ describe('personal offline mutations', () => {
 		expect(db._actionQueue).toEqual([]);
 	});
 
-	it.each(['target', 'account', 'email', 'idempotency key', 'logout'])(
-		'does not dispatch a delegated submission after a post-claim change to %s', async change => {
-			await offline.emailSubmissionSet({ send: { emailId: '671' } }, target);
+	it.each([
+		...['target', 'account', 'email', 'idempotency key', 'logout'].map(change => ({ account: target, change })),
+		{ account: null, change: 'email' },
+		{ account: null, change: 'idempotency key' },
+	])(
+		'does not dispatch a submission for $account after a post-claim change to $change', async ({ account, change }) => {
+			await offline.emailSubmissionSet({ send: { emailId: '671' } }, account);
 			const original = db._actionQueue[0];
 			const queue = (await import('$lib/offline/store')).getStore()!.personalQueue!;
 			const claim = queue.claim.bind(queue);
@@ -1251,6 +1417,9 @@ describe('personal offline mutations', () => {
 		{ id: 's', emailId: 'another-draft' },
 		{ id: 's', emailId: 'draft', heldForApproval: 'yes' },
 		{ id: '  ', emailId: 'draft' },
+		{ id: 'bad id', emailId: 'draft' },
+		{ id: '#send', emailId: 'draft' },
+		{ id: 's'.repeat(256), emailId: 'draft' },
 	])('preserves a submission with a contradictory receipt, case %#', async receipt => {
 		await offline.emailSubmissionSet({ send: { emailId: 'draft' } });
 		vi.mocked(network.isOnline).mockReturnValue(true);
@@ -1674,7 +1843,7 @@ describe('personal offline mutations', () => {
 		await offline.emailSet({ a: { subject: 'one' }, b: { subject: 'two' } }, null, null);
 		vi.mocked(network.isOnline).mockReturnValue(true);
 		vi.mocked(online.emailSet)
-			.mockResolvedValueOnce({ accountId: '71', created: { a: { id: '100' } } })
+			.mockResolvedValueOnce({ accountId: '71', created: { a: { id: 'A-_'.repeat(85) } } })
 			.mockResolvedValueOnce({ accountId: '71', created: { b: { id: '' } } });
 		await offline.replayPendingActions();
 		expect(db._actionQueue).toHaveLength(1);

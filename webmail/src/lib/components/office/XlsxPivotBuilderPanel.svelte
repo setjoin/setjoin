@@ -62,7 +62,8 @@
 	let pending = $state.raw<PendingRequest | null>(null);
 	let list = $state<HTMLDivElement>();
 
-	const fields = $derived(source?.fields.map((name) => name.trim()) ?? []);
+	const fields = $derived(source && Array.isArray(source.fields)
+		? Array.from(source.fields, name => typeof name === 'string' ? name.trim() : '') : []);
 	const original = $derived.by((): Placement[] => {
 		if (!initialLayout) return [];
 		const placements: Placement[] = [];
@@ -75,7 +76,8 @@
 		return placements;
 	});
 	const sourceError = $derived.by(() => {
-		if (!source?.name.trim() || source.valid === false) return 'Select a valid worksheet range or table.';
+		if (typeof source?.name !== 'string' || !source.name.trim() ||
+			(source.valid !== undefined && source.valid !== true)) return 'Select a valid worksheet range or table.';
 		const { rowCount } = source;
 		if (!fields.length || (rowCount !== undefined && (!Number.isSafeInteger(rowCount) || rowCount < 1))) {
 			return 'Select a source with headers and data rows.';
@@ -90,6 +92,9 @@
 		}
 		if (original.some(({ field }) => !fields.includes(field))) {
 			return 'Source headers changed. Rebind the pivot table to its source.';
+		}
+		if (original.some(({ aggregation }) => !aggregations.includes(aggregation))) {
+			return 'This pivot table uses an unsupported aggregation.';
 		}
 		if (original.some(({ field }, index) => original.findIndex((item) => item.field === field) !== index)) {
 			return 'This builder supports one placement per field.';

@@ -5,8 +5,8 @@
 //! persisted, single-mailbox operation. `WriteFence` is the run-level
 //! signature and journal engine, with no tenant or holder context.
 
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
+use setjoin_config_secret::artifact_signing::{PublicKey, SigningAlgorithm, SigningKey};
 use setjoin_contracts::ids::ActorId;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,14 +88,28 @@ pub struct CutoverCheckpoint {
     pub max_writes: u32,
 }
 
-/// Resolve both owners and their Ed25519 keys independently of the receipt.
-#[derive(Clone, Copy, Debug)]
+/// Resolve both owners and their keys independently of the receipt.
+#[derive(Clone, Debug)]
 pub struct Approver {
     pub actor: ActorId,
-    pub public_key: [u8; 32],
+    pub public_key: PublicKey,
 }
 
-#[derive(Clone, Copy, Debug)]
+impl Approver {
+    pub fn ed25519(actor: ActorId, key: &[u8]) -> Result<Self, FenceError> {
+        Ok(Self {
+            actor,
+            public_key: PublicKey::new(SigningAlgorithm::Ed25519, key)
+                .map_err(|_| FenceError::InvalidSignature)?,
+        })
+    }
+
+    pub fn key_sha256(&self) -> Sha256Digest {
+        Sha256::digest(self.public_key.as_bytes()).into()
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct CutoverOwners {
     pub customer_acceptance: Approver,
     pub product_release: Approver,
@@ -109,12 +123,39 @@ impl CutoverCheckpoint {
         Ok(())
     }
 
-    /// Both owners sign these exact 32 bytes, with identities in role order.
-    pub fn signing_digest(&self, owners: &CutoverOwners) -> Result<Sha256Digest, FenceError> {
-        let customer = owners.customer_acceptance;
-        let release = owners.product_release;
+    /// Sign one role for a tagged receipt, without access to the other private key.
+    pub fn sign_approval(
+        &self,
+        owners: &CutoverOwners,
+        signer: &SigningKey,
+    ) -> Result<Vec<u8>, FenceError> {
+        let key = signer.public_key();
+        if key != owners.customer_acceptance.public_key && key != owners.product_release.public_key
+        {
+            return Err(FenceError::InvalidSignature);
+        }
+        let digest = self.signing_digest(owners, Some(signer.algorithm()))?;
+        signer
+            .sign(&digest)
+            .map_err(|_| FenceError::InvalidSignature)
+    }
+
+    /// Both owners independently sign these 32 bytes. None is the historical Ed25519 wire format.
+    pub fn signing_digest(
+        &self,
+        owners: &CutoverOwners,
+        signing_algorithm: Option<SigningAlgorithm>,
+    ) -> Result<Sha256Digest, FenceError> {
+        let customer = &owners.customer_acceptance;
+        let release = &owners.product_release;
         if customer.actor == release.actor || customer.public_key == release.public_key {
             return Err(FenceError::DuplicateApprover);
+        }
+        let algorithm = signing_algorithm.unwrap_or(SigningAlgorithm::Ed25519);
+        if customer.public_key.algorithm() != algorithm
+            || release.public_key.algorithm() != algorithm
+        {
+            return Err(FenceError::InvalidSignature);
         }
         if self.run_id <= 0
             || self.authority_epoch == 0
@@ -123,16 +164,36 @@ impl CutoverCheckpoint {
         {
             return Err(FenceError::InvalidCheckpoint);
         }
+        let Some(signing_algorithm) = signing_algorithm else {
+            return digest(
+                b"setjoin.exchange.cutover/v1\0",
+                &(self, customer.actor.get(), release.actor.get()),
+            );
+        };
+        #[derive(Serialize)]
+        struct Subject<'a> {
+            signing_algorithm: SigningAlgorithm,
+            checkpoint: &'a CutoverCheckpoint,
+            customer: (i64, Sha256Digest),
+            release: (i64, Sha256Digest),
+        }
         digest(
-            b"setjoin.exchange.cutover/v1\0",
-            &(self, customer.actor.get(), release.actor.get()),
+            b"setjoin.exchange.cutover/v2\0",
+            &Subject {
+                signing_algorithm,
+                checkpoint: self,
+                customer: (customer.actor.get(), customer.key_sha256()),
+                release: (release.actor.get(), release.key_sha256()),
+            },
         )
     }
 }
 
+#[derive(Clone)]
 pub struct CutoverReceipt {
-    pub customer_signature: [u8; 64],
-    pub release_signature: [u8; 64],
+    pub signing_algorithm: Option<SigningAlgorithm>,
+    pub customer_signature: Vec<u8>,
+    pub release_signature: Vec<u8>,
 }
 
 impl CutoverReceipt {
@@ -141,16 +202,23 @@ impl CutoverReceipt {
         checkpoint: &CutoverCheckpoint,
         owners: &CutoverOwners,
     ) -> Result<Sha256Digest, FenceError> {
-        let subject = checkpoint.signing_digest(owners)?;
+        let subject = checkpoint.signing_digest(owners, self.signing_algorithm)?;
         for (owner, signature) in [
-            (owners.customer_acceptance, &self.customer_signature),
-            (owners.product_release, &self.release_signature),
+            (&owners.customer_acceptance, &self.customer_signature),
+            (&owners.product_release, &self.release_signature),
         ] {
-            UnparsedPublicKey::new(&ED25519, owner.public_key)
+            owner
+                .public_key
                 .verify(&subject, signature)
                 .map_err(|_| FenceError::InvalidSignature)?;
         }
-        Ok(subject)
+        if self.signing_algorithm.is_none() {
+            return Ok(subject);
+        }
+        digest(
+            b"setjoin.exchange.cutover-receipt/v2\0",
+            &(subject, &self.customer_signature, &self.release_signature),
+        )
     }
 }
 
@@ -223,6 +291,7 @@ pub struct InverseStep {
 
 struct TargetWriteJournal {
     checkpoint: CutoverCheckpoint,
+    activated_at: u64,
     anchor: JournalHead,
     records: Vec<JournalRecord>,
     operations: BTreeSet<[u8; 16]>,
@@ -295,6 +364,10 @@ impl WriteFence {
         if self.authority_epoch.checked_add(1) != Some(checkpoint.authority_epoch) {
             return Err(FenceError::EpochMismatch);
         }
+        // Rolling authority back to the source consumes one more epoch.
+        if checkpoint.authority_epoch == u64::MAX {
+            return Err(FenceError::EpochOverflow);
+        }
         let sha256 = receipt.verify(&checkpoint, owners)?;
         checkpoint.check_rollback_window(now)?;
         let anchor = JournalHead {
@@ -304,6 +377,7 @@ impl WriteFence {
         self.authority_epoch = checkpoint.authority_epoch;
         self.journal = Some(TargetWriteJournal {
             checkpoint,
+            activated_at: now,
             anchor,
             records: Vec::new(),
             operations: BTreeSet::new(),
@@ -400,6 +474,9 @@ impl WriteFence {
         }
         let checkpoint = &journal.checkpoint;
         checkpoint.check_rollback_window(now)?;
+        if now < journal.activated_at {
+            return Err(FenceError::OutsideRollbackWindow);
+        }
         if !source_reconciled {
             return Err(FenceError::SourceUnreconciled);
         }
@@ -523,6 +600,28 @@ pub struct SignedCutover<'a> {
     pub receipt: &'a CutoverReceipt,
     /// Digest of the verified evidence before binding the frozen mailbox.
     pub evidence_sha256: Sha256Digest,
+}
+
+impl SignedCutover<'_> {
+    /// Canonical bytea shared by the EWS publisher, recovery and SMTP.
+    /// Store fingerprints only. The two role bindings come from outside this record.
+    pub fn envelope(&self) -> Result<Vec<u8>, FenceError> {
+        let owner = |a: &Approver, signature: &[u8]| {
+            serde_json::json!({
+                "actor": a.actor.get(), "key_sha256": a.key_sha256(), "signature": signature
+            })
+        };
+        let mut envelope = serde_json::json!({
+            "checkpoint": self.checkpoint,
+            "evidence_sha256": self.evidence_sha256,
+            "customer": owner(&self.owners.customer_acceptance, &self.receipt.customer_signature),
+            "release": owner(&self.owners.product_release, &self.receipt.release_signature)
+        });
+        if let Some(algorithm) = self.receipt.signing_algorithm {
+            envelope["signing_algorithm"] = serde_json::json!(algorithm);
+        }
+        serde_json::to_vec(&envelope).map_err(|_| FenceError::Encoding)
+    }
 }
 
 /// Exchange -> both frozen -> Setjoin -> both frozen -> Exchange (terminal).
@@ -833,10 +932,8 @@ mod tests {
         let owner = |id: u8| {
             let key = Ed25519KeyPair::from_seed_unchecked(&[id; 32]).unwrap();
             (
-                Approver {
-                    actor: ActorId::new(id.into()).unwrap(),
-                    public_key: key.public_key().as_ref().try_into().unwrap(),
-                },
+                Approver::ed25519(ActorId::new(id.into()).unwrap(), key.public_key().as_ref())
+                    .unwrap(),
                 key,
             )
         };
@@ -846,14 +943,65 @@ mod tests {
             customer_acceptance,
             product_release,
         };
-        let digest = checkpoint.signing_digest(&owners).unwrap();
+        let digest = checkpoint.signing_digest(&owners, None).unwrap();
         (
             owners,
             CutoverReceipt {
-                customer_signature: customer.sign(&digest).as_ref().try_into().unwrap(),
-                release_signature: release.sign(&digest).as_ref().try_into().unwrap(),
+                signing_algorithm: None,
+                customer_signature: customer.sign(&digest).as_ref().to_vec(),
+                release_signature: release.sign(&digest).as_ref().to_vec(),
             },
         )
+    }
+
+    #[test]
+    fn historical_ed25519_digest_and_anchor_are_byte_exact() {
+        // v1 compact checkpoint, sole SMTP Create class, customer 1 and release 2.
+        // SHA-256 taken independently over the pre-migration bytes.
+        let expected = [
+            0, 144, 47, 44, 117, 39, 135, 18, 152, 159, 150, 170, 88, 133, 36, 250, 146, 141, 44,
+            84, 202, 118, 37, 24, 76, 218, 83, 170, 48, 165, 115, 18,
+        ];
+        let mut cp = checkpoint();
+        cp.reversible_writes = [(Smtp, Create)].into();
+        let (owners, mut receipt) = sign(&cp);
+        assert_eq!(cp.signing_digest(&owners, None), Ok(expected));
+        assert_eq!(receipt.verify(&cp, &owners), Ok(expected));
+        let legacy = SignedCutover {
+            checkpoint: &cp,
+            owners: &owners,
+            receipt: &receipt,
+            evidence_sha256: [9; 32],
+        }
+        .envelope()
+        .unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert!(decoded.get("signing_algorithm").is_none());
+        let mut gate = WriteFence::new(42, 7).unwrap();
+        receipt.signing_algorithm = Some(SigningAlgorithm::Ed25519);
+        assert_eq!(
+            gate.cutover(cp.clone(), &owners, &receipt, 100),
+            Err(InvalidSignature)
+        );
+        assert_eq!(gate.authority_epoch(), 7);
+        let customer = SigningKey::from_ed25519_seed(&[1; 32]).unwrap();
+        let release = SigningKey::from_ed25519_seed(&[2; 32]).unwrap();
+        receipt.customer_signature = cp.sign_approval(&owners, &customer).unwrap();
+        receipt.release_signature = cp.sign_approval(&owners, &release).unwrap();
+        assert!(receipt.verify(&cp, &owners).is_ok());
+        let other = SigningKey::from_ed25519_seed(&[3; 32]).unwrap();
+        assert_eq!(cp.sign_approval(&owners, &other), Err(InvalidSignature));
+        receipt.signing_algorithm = None;
+        assert_eq!(
+            gate.cutover(cp.clone(), &owners, &receipt, 100),
+            Err(InvalidSignature)
+        );
+        assert_eq!(gate.authority_epoch(), 7);
+        let (_, legacy) = sign(&cp);
+        assert_eq!(
+            gate.cutover(cp, &owners, &legacy, 100).unwrap().sha256,
+            expected
+        );
     }
 
     fn active(checkpoint: CutoverCheckpoint) -> WriteFence {
@@ -1111,10 +1259,7 @@ mod tests {
             Err(JournalMismatch)
         ));
         assert!(MailboxFence::restore(active, live, None, fence.records()).is_err());
-        let mut receipt = CutoverReceipt {
-            customer_signature: signed.receipt.customer_signature,
-            release_signature: signed.receipt.release_signature,
-        };
+        let mut receipt = signed.receipt.clone();
         receipt.release_signature[0] ^= 1;
         let bad = SignedCutover {
             receipt: &receipt,
@@ -1194,13 +1339,19 @@ mod tests {
         let (owners, _) = sign(&cp);
         let mut invalid = cp.clone();
         invalid.evidence_sha256 = [0; 32];
-        assert_eq!(invalid.signing_digest(&owners), Err(InvalidCheckpoint));
+        assert_eq!(
+            invalid.signing_digest(&owners, None),
+            Err(InvalidCheckpoint)
+        );
         for rollback_until in [99, 100] {
             let invalid = CutoverCheckpoint {
                 rollback_until,
                 ..cp.clone()
             };
-            assert_eq!(invalid.signing_digest(&owners), Err(InvalidCheckpoint));
+            assert_eq!(
+                invalid.signing_digest(&owners, None),
+                Err(InvalidCheckpoint)
+            );
         }
     }
 
@@ -1208,11 +1359,11 @@ mod tests {
     fn distinct_people_and_distinct_trusted_keys_are_required() {
         let cp = checkpoint();
         let (owners, receipt) = sign(&cp);
-        let mut same_actor = owners;
+        let mut same_actor = owners.clone();
         same_actor.product_release.actor = owners.customer_acceptance.actor;
         assert_eq!(receipt.verify(&cp, &same_actor), Err(DuplicateApprover));
-        let mut same_key = owners;
-        same_key.product_release.public_key = owners.customer_acceptance.public_key;
+        let mut same_key = owners.clone();
+        same_key.product_release.public_key = owners.customer_acceptance.public_key.clone();
         assert_eq!(receipt.verify(&cp, &same_key), Err(DuplicateApprover));
         let mut reassigned = owners;
         reassigned.customer_acceptance.actor = ActorId::new(3).unwrap();
@@ -1253,7 +1404,7 @@ mod tests {
             Err(InvalidSignature)
         );
         receipt.customer_signature[0] ^= 1;
-        receipt.release_signature = receipt.customer_signature;
+        receipt.release_signature = receipt.customer_signature.clone();
         assert_eq!(
             fence.cutover(cp, &owners, &receipt, 100),
             Err(InvalidSignature)
@@ -1288,6 +1439,25 @@ mod tests {
         fence.append(create(1, Jmap)).unwrap();
         assert_eq!(transfer(&mut fence, 101), Err(AlreadyCutOver));
         assert_eq!(fence.records().len(), 1);
+    }
+
+    #[test]
+    fn exhausted_rollback_epoch_keeps_the_source_authoritative() {
+        let cp = CutoverCheckpoint {
+            authority_epoch: u64::MAX,
+            ..checkpoint()
+        };
+        let (owners, receipt) = sign(&cp);
+        let mut fence = WriteFence::new(cp.run_id, u64::MAX - 1).unwrap();
+        assert_eq!(
+            fence.cutover(cp, &owners, &receipt, 100),
+            Err(EpochOverflow)
+        );
+        assert_eq!(fence.authority_epoch(), u64::MAX - 1);
+        assert_eq!(
+            fence.check_write(u64::MAX - 1, Smtp, Create),
+            Err(SourceAuthoritative)
+        );
     }
 
     #[test]
@@ -1447,6 +1617,22 @@ mod tests {
             assert_eq!((step.mailbox_id, step.object_id), (7, first.object_id));
         }
         assert_eq!(fence.records().len(), 3);
+    }
+
+    #[test]
+    fn rollback_cannot_predate_the_actual_cutover() -> Result<(), FenceError> {
+        let cp = checkpoint();
+        let (owners, receipt) = sign(&cp);
+        let mut fence = WriteFence::new(42, 7)?;
+        fence.cutover(cp, &owners, &receipt, 150)?;
+        fence.append(create(1, Smtp))?;
+        let head = fence.freeze(8)?;
+        assert_eq!(
+            fence.rollback_plan(head, 149, true, 1),
+            Err(OutsideRollbackWindow)
+        );
+        assert_eq!(fence.rollback_plan(head, 150, true, 1)?.len(), 1);
+        Ok(())
     }
 
     #[test]

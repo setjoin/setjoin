@@ -10,7 +10,7 @@ field while signing. Every object key has its own authenticated sidecar.
 ## Server worker
 
 `worker::Engine` runs under setjoind when BACKUP_PROVIDER/BACKUP_BUCKET are
-configured and the private hex Ed25519 seed is valid. Startup requires
+configured and the private signing key is valid. Startup requires
 `DB_DIRECT_DSN` for backup_run LISTEN, `DB_DSN` for requests and
 `DB_WORKER_DSN` for global inventory and bookkeeping.
 `RUST_BACKUP_ENGINE_ENABLED=false` disables backups. Invalid signing keys
@@ -20,8 +20,9 @@ session workers retain their independent ownership.
 Startup reclaims stranded running rows and drains pending runs. Each notification
 CAS-claims pending -> running. Every live blob is read and SHA-256 verified before
 skip and after copy. Copies stream primary -> backup without a local spool. The
-config export preserves the encrypted flag and raw JSONB text. Manifests use the v1
-ordered JSON and Ed25519 format. backup-manifest.json is the last commit point.
+config export preserves the encrypted flag and raw JSONB text. The worker signs
+the index and checks the serialized size before it writes any metadata.
+`backup-manifest.json` is the last commit point.
 Terminal bookkeeping uses independent autocommit statements, including
 its stranded-running behavior on terminal-write failure. Cancellation joins the
 listener and drops in-flight I/O; restart reclaims interrupted work.
@@ -30,6 +31,34 @@ GFS retains newest runs per distinct calendar day, ISO week and month. Invalid
 stamps are kept. Pruning removes incremental/config objects before the immutable
 index, and deletes the row only after all object removals succeed. Blobs and latest
 pointers are never retention targets.
+
+### Manifest signing and key rotation
+
+`BACKUP_SIGNING_KEY_FILE` must be a private regular file. Use mode 0600 and
+avoid symlinks. Supply a 64-digit hex Ed25519 seed or an unencrypted PKCS#8 DER
+key for Ed25519 or ML-DSA-65. The file limit is 8192 bytes. Ed25519 keeps
+the untagged v1 wire format. ML-DSA-65 writes v2. Both versions sign Go-escaped
+ordered JSON with `signature` omitted. Version 2 includes `signing_algorithm`
+before `signing_key_id` and accepts only `ed25519` or `ml-dsa-65`.
+
+Set `BACKUP_TRUSTED_PUBLIC_KEY` independently for restore. Encode the raw public
+key in unpadded standard base64. Ed25519 uses 32 bytes and ML-DSA-65 uses 1952.
+The verifier checks the algorithm, public key, SHA-256 key ID and signature
+against this pin. Only `BACKUP_ALLOW_UNSIGNED_LEGACY=true` permits an unsigned,
+untagged v0 restore. The worker never uses this exception for incremental backups.
+
+Install compatible readers before you rotate the signer. Keep each historical
+pin with your recovery records. Set `BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY` to the
+old public key in the same encoding, then restart the worker with the new private
+key. On verified blob reuse the worker accepts a previous index signed by the
+current key or that explicit pin. A missing index permits layout inference.
+An invalid index fails the run. Remove the previous pin and restart after the
+new index commits. Stop v2 writers before rolling back and keep a compatible
+reader for every v2 index.
+
+`src/worker/signing_tests.rs` checks the v1 bytes against AWS-LC, rotation,
+partial publication, and key reload. `tests/backup_restore_integrity_e2e.rs`
+checks independent signatures, malformed tags, and restore refusal before writes.
 
 ## Process tests
 

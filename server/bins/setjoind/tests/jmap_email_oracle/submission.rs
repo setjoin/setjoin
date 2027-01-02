@@ -39,7 +39,7 @@ impl Step<'_> {
             "submission-cancel-foreign-message" => problem("notFound", 500, "notFound"),
             "submission-get-db-error"
             | "submission-query-position-overflow"
-            | "submission-set-db-nul" => failed(),
+            | "submission-set-database-fault" => failed(),
             "submission-get" | "submission-get-malformed" | "submission-get-missing-id" => {
                 let (list, missing) = match case {
                     "submission-get-malformed" => (json!([]), json!(["abc", "-1"])),
@@ -81,7 +81,12 @@ impl Step<'_> {
             _ if method == "EmailSubmission/set" => {
                 if let Some((cut, operation)) = unknown {
                     if *cut == CommitCut::AfterCommit {
-                        self.schedule(e, f.inbox_only)?;
+                        let scheduled = if case == "submission-identity-mixed" {
+                            f.two_labels
+                        } else {
+                            f.inbox_only
+                        };
+                        self.schedule(e, scheduled)?;
                     }
                     return Ok(problem(
                         "serverFail",
@@ -112,7 +117,16 @@ impl Step<'_> {
                 result["notCreated"]["s"] =
                     json!({"type":"notFound","description":"emailId not found"})
             }
-            "submission-set-db-error" => result["notCreated"]["s"] = bad,
+            // RFC 8621 §7.5 rejects the individual invalid identity. The
+            // dedicated SQL failure case above still checks method failure.
+            "submission-set-db-error" | "submission-set-db-nul" => result["notCreated"]["s"] = bad,
+            "submission-identity-mixed" => {
+                result["created"]["plain"] = self.schedule(e, f.two_labels)?;
+                result["notCreated"]["nul"] = bad;
+                result["notCreated"]["mismatch"] = json!({
+                    "type":"invalidProperties","description":"Invalid submission identity"
+                });
+            }
             "submission-attachment-invalid-id" => {
                 result["notCreated"]["attached"] = json!({"type":"invalidArguments","description":"invalid input syntax for type bigint: \"abc\""})
             }
@@ -186,6 +200,7 @@ impl Step<'_> {
             "action_kind":"send","fire_at":SEND_AT,"status":"pending","attempts":0,
             "created_at":stamp,"updated_at":stamp,"payload":{"message_id":id,"received_at":msg["received_at"],
             "undo":false,"version":17,"authority":identity,"actor_user_id":f.user,"submission_mailbox_id":m,
+            "jmap_identity_id":format!("i{}",f.user),
             "is_encrypted":false,"policy":policy,"source_fingerprint":source,"wire_fingerprint":wire,
             "submit_only":false,"approved":false,"staged_charge":0,
             "to_addrs":msg["to_addrs"],"cc_addrs":[],"bcc_addrs":[],

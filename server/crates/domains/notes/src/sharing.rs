@@ -328,6 +328,7 @@ impl Upload {
         let (kind, metadata) = match &target {
             UploadTarget::Section { title, content } => {
                 validate_content(content)?;
+                derive_search_text(content)?;
                 (
                     "page_create_attached",
                     json!({"title":normalize_title(title)?,"content":content}).to_string(),

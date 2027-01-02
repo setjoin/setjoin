@@ -43,6 +43,7 @@ import {
 import { loadList, searchList } from '$lib/offline/readpath';
 import { offline } from '$lib/offline/state.svelte';
 import { parseSearch } from '$lib/stores/searchQuery';
+import { isUserTag } from '$lib/stores/tagHelpers';
 import {
 	computeCounts,
 	computeListFilter,
@@ -70,6 +71,12 @@ export interface InboxThreadItem extends InboxThread {
 const INBOX_PUSH_TYPES = ['Email', 'Mailbox'] as const;
 /** One bounded Email/changes page is enough to answer "did anything change". */
 const RESYNC_MAX_CHANGES = 64;
+
+function sharedReadDenied(error: unknown): boolean {
+	return isJmapMethodError(error, 'accountNotFound') || isJmapMethodError(error, 'forbidden') ||
+		isJmapMethodError(error, 'urn:ietf:params:jmap:error:accountNotFound') ||
+		isJmapMethodError(error, 'urn:ietf:params:jmap:error:forbidden');
+}
 
 /** Email/query sort whitelist — must match jmap_email.sql's ORDER BY CASE
  *  (receivedAt/sentAt/size/subject/from; asc/desc + pinned-first applied server-side). */
@@ -102,14 +109,32 @@ export class InboxStore {
 	mailboxes = $state<Mailbox[]>([]);
 	primaryFolders = $state.raw<Mailbox[] | null>(null);
 	emails = $state<Email[]>([]);
+	// Cache membership belongs to a particular local row and lease. Never
+	// present it to whole-map edits as the complete set of mailboxIds.
+	#cachedInboxIds = new WeakMap<Email, () => string | null>();
+
+	cachedInboxId(email: Email): string | null {
+		if (this.accountOverride !== null || this.view !== 'inbox' || this.tagFilter ||
+			(this.online && !offline.effectiveOffline) || !this.emails.includes(email)) return null;
+		return this.#cachedInboxIds.get(email)?.() ?? null;
+	}
+
 	threads = $state<Map<string, InboxThread>>(new Map());
 	#selectedEmail = $state<Email | null>(null);
+	// A missing Reply-To is meaningful only on a confirmed full read. A
+	// fallback thread can contain the very same partial row as the list.
+	#replyProjection?: Email;
+	get replyProjection() { return this.#replyProjection; }
 	get selectedEmail(): Email | null {
 		return this.#selectedEmail;
 	}
 	set selectedEmail(email: Email | null) {
-		// Read and follow-up actions replace the object without starting a new read.
-		if (this.#selectedEmail?.id !== email?.id) this.#threadGen++;
+		// Replacing a list row with full detail for the same ID keeps the current thread read.
+		if (this.#selectedEmail?.id !== email?.id) {
+			this.#detailGen++;
+			this.#threadGen++;
+			this.#replyProjection = undefined;
+		}
 		this.#selectedEmail = email;
 	}
 	/**
@@ -139,14 +164,30 @@ export class InboxStore {
 		}
 	}
 
-	async loadSelectedEmail(email: Email, current: () => boolean) {
+	async loadSelectedEmail(email: Email, current: () => boolean, primaryId?: string) {
+		const signal = this.workspaceSignal;
+		const accountId = this.accountOverride ?? primaryId;
+		const selected = () => !signal.aborted && !this.accessRevoked && current() && this.selectedEmail?.id === email.id;
+		if (!selected()) return;
+		const ticket = ++this.#detailGen;
+		const stillCurrent = () => ticket === this.#detailGen && selected();
 		const flags = this.beginFlagRead();
+		this.#replyProjection = undefined;
 		try {
-			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, this.workspaceSignal, this.accountOverride);
-			if (full && current()) {
-				flags.apply(full);
-				this.selectedEmail = withKnownSensitivity(full, email);
-			}
+			const rows = await emailGet([email.id], FULL_EMAIL_PROPS, signal,
+				accountId ? { accountId, errorPolicy: 'throw', stillCurrent } : this.accountOverride);
+			const full = rows[0];
+			if (!stillCurrent() || rows.length !== 1 || full?.id !== email.id ||
+				(email.threadId && email.threadId !== full.threadId)) return;
+			flags.apply(full);
+			// Only a newer thread read can have published since this detail read began.
+			const latest = this.replyProjection ?? full;
+			this.selectedEmail = withKnownSensitivity(latest, this.selectedEmail ?? email);
+			if (accountId) this.#replyProjection = latest;
+		} catch (error) {
+			if (!stillCurrent()) return;
+			if (this.accountOverride && sharedReadDenied(error)) this.revokeSharedMailbox(this.accountOverride);
+			throw error;
 		} finally {
 			flags.close();
 		}
@@ -154,7 +195,11 @@ export class InboxStore {
 
 	view = $state<ViewId>('inbox');
 	tagFilter = $state<string | null>(null);
-	rawSearch = $state('');
+	/** Only the unfiltered Scheduled destination lists submissions. A tag lists mail. */
+	isScheduled = $derived(this.view === 'scheduled' && !this.tagFilter);
+	#rawSearch = $state('');
+	get rawSearch() { return this.#rawSearch; }
+	set rawSearch(query: string) { this.#rawSearch = this.isScheduled ? '' : query; }
 	/** The query whose result is on screen. Editing the input alone does not run it. */
 	appliedSearch = $state('');
 	/** Flat vs threaded list mode — driven by the topbar Tabs (user intent). */
@@ -170,7 +215,7 @@ export class InboxStore {
 	mutedTagId = $state<string | null>(null);
 	/** Focused/Other inbox-split tab (V078). Only meaningful on the plain Inbox view. */
 	focusTab = $state<'focused' | 'other'>('focused');
-	mutating = $state<Set<string>>(new Set());
+	mutating = $state.raw<Set<string>>(new SvelteSet<string>());
 	/** Maps emailId → sendAt (ISO) for the Scheduled view. Populated by loadEmails. */
 	scheduledMap = $state<Record<string, string>>({});
 	/** Newsletter bundles from Email/bundles (B5). */
@@ -213,9 +258,9 @@ export class InboxStore {
 	accessRevoked = $state(false);
 	/** A failed read and an empty, confirmed page have different UI states. */
 	listIssue = $state<'offline' | 'failed' | 'folders' | 'more' | null>(null);
-	#criteria = $derived(JSON.stringify([
-		this.accountOverride, this.view, this.tagFilter, this.rawSearch, this.focusTab, this.sortProperty, this.sortAsc,
-	]));
+	#criteria = $derived(JSON.stringify(this.isScheduled
+		? [this.accountOverride, this.view]
+		: [this.accountOverride, this.view, this.tagFilter, this.rawSearch, this.focusTab, this.sortProperty, this.sortAsc]));
 	#loadedCriteria = $state<string | null>(null);
 	listConfirmed = $derived(this.#loadedCriteria === this.#criteria);
 
@@ -232,7 +277,7 @@ export class InboxStore {
 	otherUnread = $derived(this.mailboxes.find((m) => m.name === 'Other')?.unreadEmails ?? 0);
 
 	selectedRole = $derived(
-		this.mailboxes.find((m) => m.id === this.tagFilter)?.role ??
+		this.mailboxes.find((m) => m.id === this.tagFilter && !isUserTag(m))?.role ??
 			resolveViewMailbox(this.view, this.mailboxes)?.role ??
 			null,
 	);
@@ -295,8 +340,10 @@ export class InboxStore {
 	};
 
 	#loadGen = 0;
+	#detailGen = 0;
 	#threadGen = 0;
 	#foldersGen = 0;
+	#bundlesGen = 0;
 	#pageAccount: string | null = null;
 	#pageState: string | undefined;
 	#pageTotal: number | undefined;
@@ -308,6 +355,7 @@ export class InboxStore {
 		// The screen no longer shows the previously applied query once its rows
 		// are cleared (reset load, mailbox switch, or All Mail scope withdrawal).
 		this.appliedSearch = '';
+		this.scheduledMap = {};
 		this.#emailState = null;
 		this.#mailboxState = null;
 		this.#pageAccount = null;
@@ -341,7 +389,6 @@ export class InboxStore {
 		this.mailboxes = [];
 		this.primaryFolders = null;
 		this.mutedTagId = null;
-		this.scheduledMap = {};
 		this.bundles = [];
 	}
 
@@ -407,9 +454,17 @@ export class InboxStore {
 		syncExec?: { signal?: AbortSignal; fence?: { assertCommitAllowed(): void } },
 	): Promise<void> {
 		syncExec?.fence?.assertCommitAllowed();
+		// A cancelled wakeup must not supersede the read that owns the loading flags.
+		if (syncExec?.signal?.aborted) return;
 		const account = this.accountOverride;
 		const allMail = this.view === 'all';
-		if (this.workspaceSignal.aborted || this.accessRevoked || this.listIssue === 'folders' || (allMail && account)) return;
+		if (this.workspaceSignal.aborted || this.accessRevoked || ((allMail || this.isScheduled) && account)) return;
+		if (this.isScheduled) {
+			// EmailSubmission/query does not apply the message search or sort.
+			this.rawSearch = '';
+			this.appliedSearch = '';
+		}
+		if (this.listIssue === 'folders') return;
 		const connected = () => this.online && !offline.effectiveOffline && !offline.needsUnlock;
 		const primary = allMail ? onlineMailPrimary(get(jmapSession)) : null;
 		if (allMail) {
@@ -418,8 +473,9 @@ export class InboxStore {
 				return;
 			}
 			if (!reset && (this.loading || this.loadingMore)) return;
-			if (!this.listConfirmed || this.#pageAccount !== primary) reset = true;
+			if (this.#pageAccount !== primary) reset = true;
 		}
+		if (!this.listConfirmed) reset = true;
 		const login = captureMailLogin();
 		const criteria = this.#criteria;
 		const gen = ++this.#loadGen;
@@ -432,13 +488,7 @@ export class InboxStore {
 		const current = () => ownsLoad() && !signal.aborted && !this.accessRevoked && criteria === this.#criteria &&
 			(!allMail || (connected() && primary === onlineMailPrimary(get(jmapSession))));
 		const onExternalAbort = () => controller.abort();
-		if (syncExec?.signal) {
-			if (syncExec.signal.aborted) {
-				controller.abort();
-				return;
-			}
-			syncExec.signal.addEventListener('abort', onExternalAbort, { once: true });
-		}
+		syncExec?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 		this.error = '';
 		this.listIssue = null;
 		if (reset) {
@@ -465,7 +515,7 @@ export class InboxStore {
 				this.#refreshPrimary = false;
 			}
 			// Scheduled view: load via EmailSubmission APIs (B2)
-			if (this.view === 'scheduled' && !this.tagFilter) {
+			if (this.isScheduled) {
 				this.#emailState = null;
 				this.#mailboxState = null;
 				const subResult = await emailSubmissionQuery(
@@ -476,26 +526,48 @@ export class InboxStore {
 				);
 				if (!current()) return;
 				const subIds = subResult.ids;
+				if (!Array.isArray(subIds) || subIds.some(id => typeof id !== 'string' || !id.trim()) ||
+					new SvelteSet(subIds).size !== subIds.length) throw new Error('Invalid scheduled query');
 				if (subIds.length > 0) {
 					const submissions = await emailSubmissionGet(subIds, signal);
 					if (!current()) return;
-					const emailIds = submissions.map((s) => s.emailId);
-					const fetched = await emailGet(emailIds, undefined, signal);
-					if (!current()) return;
-					syncExec?.fence?.assertCommitAllowed();
-					fetched.forEach(flags.apply);
-					this.emails = reset ? fetched : [...this.emails, ...fetched];
+					if (!Array.isArray(submissions) || submissions.length !== subIds.length) {
+						throw new Error('Invalid scheduled submissions');
+					}
+					const bySubmission = new SvelteMap<string, string>();
 					const next = { ...this.scheduledMap };
 					for (const sub of submissions) {
+						if (!sub || typeof sub !== 'object' || Array.isArray(sub) || !('id' in sub) ||
+							typeof sub.id !== 'string' || typeof sub.emailId !== 'string' || !sub.emailId.trim() ||
+							(sub.sendAt != null && typeof sub.sendAt !== 'string')) throw new Error('Invalid scheduled submissions');
+						bySubmission.set(sub.id, sub.emailId);
 						if (sub.sendAt) next[sub.emailId] = sub.sendAt;
 					}
+					const ids = subIds.map(id => {
+						const emailId = bySubmission.get(id);
+						if (!emailId || this.#pageIds.has(emailId)) throw new Error('Invalid scheduled submissions');
+						return emailId;
+					});
+					const remaining = new SvelteSet(ids);
+					if (remaining.size !== ids.length) throw new Error('Invalid scheduled submissions');
+					const rows = await emailGet(ids, undefined, signal);
+					if (!current()) return;
+					if (!Array.isArray(rows) || rows.length !== ids.length ||
+						rows.some(row => !row || typeof row !== 'object' || !remaining.delete(row.id))) {
+						throw new Error('Invalid scheduled messages');
+					}
+					const fetched = inQueryOrder(ids, rows);
+					syncExec?.fence?.assertCommitAllowed();
+					for (const id of ids) this.#pageIds.add(id);
+					fetched.forEach(flags.apply);
+					this.emails = reset ? fetched : [...this.emails, ...fetched];
 					this.scheduledMap = next;
 				} else if (reset) {
 					this.emails = [];
 				}
 				this.currentPosition = (subResult.position ?? this.currentPosition) + subIds.length;
 				this.totalEmails = subResult.total ?? 0;
-				this.hasMore = this.currentPosition < this.totalEmails;
+				this.hasMore = subIds.length > 0 && this.currentPosition < this.totalEmails;
 			} else if ((!this.online || offline.effectiveOffline) && !this.tagFilter && this.view === 'inbox' && !this.accountOverride) {
 				// Only the unfiltered personal Inbox has local membership data.
 				this.#emailState = null;
@@ -512,6 +584,9 @@ export class InboxStore {
 				if (!current()) return;
 				syncExec?.fence?.assertCommitAllowed();
 				this.emails = reset ? fetched : [...this.emails, ...fetched];
+				// The list and reading pane use Svelte's proxies, not the raw rows.
+				const first = this.emails.length - rows.length;
+				rows.forEach((row, i) => this.#cachedInboxIds.set(this.emails[first + i], row.currentInboxId));
 				this.currentPosition = (reset ? 0 : this.currentPosition) + fetched.length;
 				this.totalEmails = this.currentPosition; // unknown offline; disable "load more"
 				this.hasMore = false;
@@ -564,7 +639,8 @@ export class InboxStore {
 					fetched = inQueryOrder(ids, got.list);
 					if (searchFilter.text && fetched.length) {
 						try {
-							const snippets = await searchSnippetGet(filter, ids, options, signal);
+							const snippets = await searchSnippetGet(filter, ids, account
+								? { accountId: account, errorPolicy: 'throw', stillCurrent: current } : options, signal);
 							if (!current()) return;
 							const byId = new SvelteMap(snippets.map(s => [s.emailId, s] as const));
 							fetched = fetched.map(email => {
@@ -573,9 +649,10 @@ export class InboxStore {
 									? { ...email, searchSubject: snippet.subject, searchPreview: snippet.preview }
 									: email;
 							});
-						} catch {
+						} catch (error) {
 							// Highlights are optional. A superseded page is not.
 							if (!current()) return;
+							if (account && sharedReadDenied(error)) throw error;
 						}
 					}
 				}
@@ -653,8 +730,9 @@ export class InboxStore {
 	 * Guards against a race (a newer open supersedes this one) and falls back to the
 	 * single message on any fetch error so the pane never breaks.
 	 */
-	async loadThread(email: Email): Promise<void> {
+	async loadThread(email: Email, primaryId?: string): Promise<void> {
 		const ticket = ++this.#threadGen;
+		const detail = this.#detailGen;
 		const threadId = email.threadId || email.id;
 		const account = this.accountOverride;
 		const login = captureMailLogin();
@@ -667,14 +745,21 @@ export class InboxStore {
 		try {
 			const [thread] = await threadGet([threadId], account, signal);
 			if (!stillCurrent()) return;
-			if (thread?.id !== threadId || !thread.emailIds?.includes(email.id)) {
+			if (thread?.id !== threadId || !Array.isArray(thread.emailIds) || !thread.emailIds.includes(email.id) ||
+				thread.emailIds.some(id => typeof id !== 'string' || !id.trim())) {
 				this.threadEmails = [this.selectedEmail ?? email];
 				return;
 			}
-			const msgs = await emailGet(thread.emailIds, FULL_EMAIL_PROPS, signal, account);
+			const remaining = new SvelteSet(thread.emailIds);
+			if (remaining.size !== thread.emailIds.length) {
+				this.threadEmails = [this.selectedEmail ?? email];
+				return;
+			}
+			const accountId = account ?? primaryId;
+			const msgs = await emailGet(thread.emailIds, FULL_EMAIL_PROPS, signal,
+				accountId ? { accountId, errorPolicy: 'throw', stillCurrent } : account);
 			if (!stillCurrent()) return;
 			// Consume each requested ID once so duplicate cards cannot share a key.
-			const remaining = new SvelteSet(thread.emailIds);
 			if (!msgs.some(msg => msg.id === email.id) ||
 				msgs.some(msg => !remaining.delete(msg.id) || (msg.threadId || msg.id) !== threadId)) {
 				const fallback = this.selectedEmail ?? email;
@@ -683,11 +768,17 @@ export class InboxStore {
 				return;
 			}
 			msgs.forEach(flags.apply);
+			if (accountId && detail === this.#detailGen) this.#replyProjection = msgs.find(msg => msg.id === email.id);
+			const newerDetail = detail !== this.#detailGen ? this.replyProjection : undefined;
 			this.threadEmails = msgs
-				.slice()
+				.map(msg => newerDetail && msg.id === email.id ? newerDetail : msg)
 				.sort((a, b) => new Date(a.receivedAt ?? 0).getTime() - new Date(b.receivedAt ?? 0).getTime());
-		} catch {
+		} catch (error) {
 			if (!stillCurrent()) return;
+			if (account && sharedReadDenied(error)) {
+				this.revokeSharedMailbox(account);
+				return;
+			}
 			const fallback = this.selectedEmail ?? email;
 			flags.apply(fallback);
 			this.threadEmails = [fallback];
@@ -698,18 +789,20 @@ export class InboxStore {
 
 	/** Load the newsletter bundles (B5) when bundling is enabled for the user. */
 	async loadBundles(bundlingEnabled: boolean): Promise<void> {
+		const ticket = ++this.#bundlesGen;
 		const signal = this.workspaceSignal;
 		if (signal.aborted || this.accountOverride || !bundlingEnabled) {
 			this.bundles = [];
 			return;
 		}
+		const current = () => !signal.aborted && ticket === this.#bundlesGen;
 		try {
 			await loadSession({ signal });
-			if (signal.aborted) return;
+			if (!current()) return;
 			const result = await emailBundles(50, 0, signal);
-			if (!signal.aborted) this.bundles = result.bundles;
+			if (current()) this.bundles = result.bundles;
 		} catch {
-			if (!signal.aborted) this.bundles = [];
+			if (current()) this.bundles = [];
 		}
 	}
 
@@ -747,7 +840,7 @@ export class InboxStore {
 	}
 
 	selectView(v: ViewId): void {
-		if (this.accountOverride && v === 'all') return;
+		if (this.accountOverride && (v === 'all' || v === 'scheduled')) return;
 		this.view = v;
 		this.tagFilter = null;
 		this.selectedEmail = null;
@@ -802,6 +895,7 @@ export class InboxStore {
 	}
 
 	async saveSearch(name: string, query = this.rawSearch, current: () => boolean = () => true): Promise<void> {
+		if (this.isScheduled) return;
 		const live = this.personalSearchScope(current);
 		if (!live()) return;
 		const created = await savedSearchSet(name, query, live);
@@ -824,6 +918,7 @@ export class InboxStore {
 	/** Change the list sort property/direction, persist it, and re-query. The property
 	 *  is bounded by the Select's options + the reducer's ORDER BY whitelist (ELSE default). */
 	setSort(property: string, ascending: boolean): void {
+		if (this.isScheduled) return;
 		this.sortProperty = property;
 		this.sortAsc = ascending;
 		if (typeof localStorage !== 'undefined') {
@@ -849,8 +944,10 @@ export class InboxStore {
 	async #pushReload(
 		syncExec?: { signal?: AbortSignal; fence?: { assertCommitAllowed(): void } },
 	): Promise<void> {
+		const expected = this.#loadGen + 1;
 		await this.loadEmails(true, syncExec);
 		syncExec?.fence?.assertCommitAllowed();
+		if (syncExec?.signal?.aborted || this.#loadGen !== expected || !this.listConfirmed) return;
 		this.onAfterPushReload?.();
 	}
 

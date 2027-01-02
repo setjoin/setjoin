@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, waitFor, fireEvent } from '@testing-library/svelte';
+import { get } from 'svelte/store';
+import { authGeneration } from '$lib/stores/auth';
 import { clearToasts } from '$lib/components/ui';
 import type { OfflineCaps } from '$lib/offline/caps';
 import Page from './+page.svelte';
@@ -157,12 +159,30 @@ describe('storage settings page', () => {
 		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('180d', expect.any(Function)));
 	});
 
-	it('hides the Offline section entirely on a plain browser', async () => {
+	it('fits the offline window to the free space remaining after sync', async () => {
 		const facade = await import('$lib/offline/storeFacade');
-		(facade.isOfflineAvailable as ReturnType<typeof vi.fn>).mockReturnValue(false);
-		const { queryByRole } = render(Page);
-		// No slider → no Offline section. (Cloud card may still render.)
-		await waitFor(() => expect(queryByRole('slider')).toBeNull());
+		const offline = await import('$lib/api/offline');
+		const { findByText, getByRole } = render(Page, ALLOWED);
+		const sync = await findByText(/sync now/i);
+		vi.mocked(facade.getFreeSpaceBytes).mockResolvedValueOnce(25_000_000);
+		await fireEvent.click(sync);
+		const fit = getByRole('button', { name: /fit/i });
+		await waitFor(() => expect(fit).toBeEnabled());
+		await fireEvent.click(fit);
+		await waitFor(() => expect(offline.saveOfflineWindow).toHaveBeenCalledWith('90d', expect.any(Function)));
+	});
+
+	it('loads the cloud quota independently of unavailable offline services in a browser', async () => {
+		const facade = await import('$lib/offline/storeFacade');
+		const offline = await import('$lib/api/offline');
+		vi.mocked(facade.isOfflineAvailable).mockReturnValue(false);
+		vi.mocked(offline.getOfflineSizeEstimate).mockRejectedValue(new Error('unavailable'));
+		vi.mocked(offline.getOfflineWindow).mockRejectedValue(new Error('unavailable'));
+		const { findByRole, queryByRole } = render(Page);
+		expect(await findByRole('progressbar')).toHaveAttribute('aria-valuenow', '25000000000');
+		expect(queryByRole('slider')).toBeNull();
+		expect(offline.getOfflineSizeEstimate).not.toHaveBeenCalled();
+		expect(offline.getOfflineWindow).not.toHaveBeenCalled();
 	});
 
 	it('LOADING: shows a status spinner and disables the slider until data lands', async () => {
@@ -215,6 +235,54 @@ describe('storage settings page', () => {
 		await fireEvent.click(getByRole('dialog').querySelector('.sj-btn--danger') as HTMLElement);
 		await waitFor(() => expect(facade.clearOfflineCache).toHaveBeenCalledOnce());
 		await waitFor(() => expect(queryByRole('dialog')).toBeNull());
+	});
+
+	it('retries only the read when cache size is unavailable after a successful clear', async () => {
+		const facade = await import('$lib/offline/storeFacade');
+		const { findByText, getByRole, queryByRole } = render(Page, ALLOWED);
+		await fireEvent.click(await findByText(/clear cache/i));
+		vi.mocked(facade.getCacheSizeBytes).mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(0);
+		await fireEvent.click(getByRole('dialog').querySelector('.sj-btn--danger') as HTMLElement);
+		const retry = await findByText(/retry/i);
+		expect(queryByRole('dialog')).toBeNull();
+		await fireEvent.click(retry);
+		expect(await findByText(/nothing cached yet/i)).toBeVisible();
+		expect(facade.clearOfflineCache).toHaveBeenCalledOnce();
+	});
+
+	it('discards a clear confirmation when permission is revoked and restored', async () => {
+		const facade = await import('$lib/offline/storeFacade');
+		const { findByText, getByRole, queryByRole, rerender } = render(Page, ALLOWED);
+		await fireEvent.click(await findByText(/clear cache/i));
+		expect(getByRole('dialog')).toBeVisible();
+		await rerender({ __offlineCaps: caps({ allowed: false, approvalState: 'denied' }) });
+		expect(getByRole('slider')).toBeDisabled();
+		expect(queryByRole('dialog')).toBeNull();
+		await rerender(ALLOWED);
+		expect(getByRole('slider')).toBeEnabled();
+		expect(queryByRole('dialog')).toBeNull();
+		expect(facade.clearOfflineCache).not.toHaveBeenCalled();
+	});
+
+	it('ignores a pending sync result after a session change', async () => {
+		const facade = await import('$lib/offline/storeFacade');
+		const pending = Promise.withResolvers<void>();
+		vi.mocked(facade.syncNow).mockReturnValueOnce(pending.promise);
+		const generation = get(authGeneration);
+		const { findByText, unmount } = render(Page, ALLOWED);
+		try {
+			await fireEvent.click(await findByText(/sync now/i));
+			expect(facade.syncNow).toHaveBeenCalledOnce();
+			vi.mocked(facade.getCacheSizeBytes).mockResolvedValue(0);
+			authGeneration.set(generation + 1);
+			expect(await findByText(/nothing cached yet/i)).toBeVisible();
+			pending.resolve();
+			await pending.promise;
+			expect(facade.getCacheSizeBytes).toHaveBeenCalledTimes(2);
+		} finally {
+			unmount();
+			authGeneration.set(generation);
+		}
 	});
 
 	it('INERT: caps.allowed falsy disables the slider + actions with an explainer', async () => {

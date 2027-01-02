@@ -193,7 +193,10 @@
 					<Badge variant={traceEventVariant(q.status)} dot label={traceEventLabel(q.status)} />
 				<span class='dtd-queue-attempts'>{q.attemptCount} {q.attemptCount === 1 ? t('admin.trace_review.attempt') : t('admin.trace_review.attempts')}</span>
 			</div>
-			<p class='dtd-queue-next'>{t('admin.trace_review.next_attempt')}: {#if q.nextAttemptAt}<span class='dtd-mono'>{fmtDate(q.nextAttemptAt)}</span>{:else}<span>{t('admin.trace_review.not_reported')}</span>{/if}</p>
+			<!-- The queue retains nextAttemptAt even after settlement or an uncertain hold. -->
+			{#if q.status === 'pending' || q.status === 'deferred'}
+				<p class='dtd-queue-next'>{t('admin.trace_review.next_attempt')}: {#if q.nextAttemptAt}<span class='dtd-mono'>{fmtDate(q.nextAttemptAt)}</span>{:else}<span>{t('admin.trace_review.not_reported')}</span>{/if}</p>
+			{/if}
 			{#if q.lastError}
 				<p class='dtd-queue-err'>{t('admin.trace_review.last_error')}: <span class='dtd-break'>{q.lastError}</span></p>
 			{:else}

@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { tree as fetchTree, type DriveNode } from '$lib/drive/api';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -12,13 +13,10 @@
 	} = $props();
 
 	let rootFolders = $state<DriveNode[]>([]);
-	// ponytail: a plain Map keyed by folder id — one fetch per expand, cached
-	// for the space's lifetime (no invalidation on rename/move here; the tree
-	// re-fetches wholesale on space switch, which is the common case P1 needs).
-	let childrenCache = $state<Map<number, DriveNode[]>>(new Map());
-	let expanded = $state<Set<number>>(new Set());
+	const childrenCache = new SvelteMap<number, DriveNode[]>();
+	const expanded = new SvelteSet<number>();
+	const pending = new SvelteSet<number>();
 	let treeRequestSeq = 0;
-	let expandRequestSeq = 0;
 	let mounted = true;
 
 	async function loadRoot(targetSpaceId: number) {
@@ -37,44 +35,37 @@
 		const targetSpaceId = spaceId;
 		mounted = true;
 		treeRequestSeq += 1;
-		expandRequestSeq += 1;
 		rootFolders = [];
-		expanded = new Set();
-		childrenCache = new Map();
+		expanded.clear();
+		pending.clear();
+		childrenCache.clear();
 		void loadRoot(targetSpaceId);
 		return () => {
 			mounted = false;
 			treeRequestSeq += 1;
-			expandRequestSeq += 1;
 		};
 	});
 
 	async function toggle(node: DriveNode) {
 		if (expanded.has(node.id)) {
 			expanded.delete(node.id);
-			expanded = new Set(expanded);
 			return;
 		}
+		// A response fills the cache only. The user can collapse while it loads.
+		expanded.add(node.id);
+		if (childrenCache.has(node.id) || pending.has(node.id)) return;
 		const targetSpaceId = spaceId;
 		const rootGen = treeRequestSeq;
-		const expandGen = ++expandRequestSeq;
-		if (!childrenCache.has(node.id)) {
-			try {
-				const nodes = await fetchTree(targetSpaceId, { parent: node.id });
-				if (rootGen !== treeRequestSeq || spaceId !== targetSpaceId) return;
-				childrenCache.set(
-					node.id,
-					nodes.filter((n) => n.kind === 'folder'),
-				);
-				childrenCache = new Map(childrenCache);
-			} catch {
-				if (rootGen !== treeRequestSeq || spaceId !== targetSpaceId || expandGen !== expandRequestSeq) return;
-				return;
-			}
+		pending.add(node.id);
+		try {
+			const nodes = await fetchTree(targetSpaceId, { parent: node.id });
+			if (rootGen !== treeRequestSeq || spaceId !== targetSpaceId) return;
+			childrenCache.set(node.id, nodes.filter((n) => n.kind === 'folder'));
+		} catch {
+			if (rootGen === treeRequestSeq) expanded.delete(node.id);
+		} finally {
+			if (rootGen === treeRequestSeq) pending.delete(node.id);
 		}
-		if (rootGen !== treeRequestSeq || spaceId !== targetSpaceId) return;
-		expanded.add(node.id);
-		expanded = new Set(expanded);
 	}
 
 	// ponytail: tabindex=0 on every row (simple Tab-reachable rows) rather than
@@ -86,7 +77,7 @@
 			if (!expanded.has(node.id)) void toggle(node);
 		} else if (e.key === 'ArrowLeft') {
 			if (expanded.has(node.id)) void toggle(node);
-		} else if (e.key === 'Enter') {
+		} else if (e.key === 'Enter' && e.target === e.currentTarget) {
 			onSelect(node.id);
 		}
 	}
@@ -100,7 +91,7 @@
 		aria-level={1}
 		aria-selected={selectedFolderId === null}
 		tabindex="0"
-		onkeydown={(e) => e.key === 'Enter' && onSelect(null)}
+		onkeydown={(e) => e.key === 'Enter' && e.target === e.currentTarget && onSelect(null)}
 	>
 		<span class="chevron-placeholder"></span>
 		<button class="tree-label" onclick={() => onSelect(null)}>
@@ -108,7 +99,8 @@
 			<span>{t('drive.tree.root')}</span>
 		</button>
 	</div>
-	{#snippet treenode(node: DriveNode, depth: number)}
+	{#snippet treenode(node: DriveNode, path: number[])}
+		{@const depth = path.length}
 		{@const isExpanded = expanded.has(node.id)}
 		{@const kids = childrenCache.get(node.id) ?? []}
 		<div
@@ -118,6 +110,7 @@
 			aria-level={depth + 1}
 			aria-selected={selectedFolderId === node.id}
 			aria-expanded={isExpanded}
+			aria-busy={pending.has(node.id)}
 			tabindex="0"
 			style="padding-left: {depth * 1.2}rem"
 			onkeydown={(e) => handleKeydown(e, node)}
@@ -137,13 +130,15 @@
 		{#if isExpanded}
 			<div role="group">
 				{#each kids as child (child.id)}
-					{@render treenode(child, depth + 1)}
+					{#if !path.includes(child.id)}
+						{@render treenode(child, [...path, child.id])}
+					{/if}
 				{/each}
 			</div>
 		{/if}
 	{/snippet}
 	{#each rootFolders as node (node.id)}
-		{@render treenode(node, 1)}
+		{@render treenode(node, [node.id])}
 	{/each}
 </div>
 

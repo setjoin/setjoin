@@ -10,6 +10,72 @@ use setjoin_contracts::command::CommitObservation;
 use std::time::Duration;
 use tokio_postgres::types::{private::BytesMut, IsNull, ToSql, Type};
 
+pub(crate) async fn assert_erp_result_rollback<T: std::fmt::Debug + PartialEq>(
+    version: u8,
+    valid: (&'static str, T),
+    call: impl AsyncFn(
+        &mut crate::UserTx<crate::ReadWrite>,
+        setjoin_contracts::erp_contracts::CompanyTxScope,
+        &'static str,
+    ) -> Result<T, crate::StatementFailure>,
+) {
+    use setjoin_contracts::{
+        command::CommandEnvelope,
+        erp_contracts::CompanyTxScope,
+        ids::{Digest, Generation, OperationId},
+    };
+    use std::{io::Write, time::Instant};
+
+    let Some(dsn) = std::env::var("DB_APP_DSN").ok().filter(|s| !s.is_empty()) else {
+        assert_ne!(
+            std::env::var("REQUIRE_DB").as_deref(),
+            Ok("1"),
+            "missing DB_APP_DSN"
+        );
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "SETJOIN-PG-DB-SKIP (reason=no-app-dsn) test=erp_v0{version}_result_rollback"
+        );
+        return;
+    };
+    let app = crate::AppPool::from_dsn(&dsn, 1).unwrap();
+    let scope = CompanyTxScope::new(1, 2, 3).unwrap();
+    let user = crate::mint::user(setjoin_pg_mint::AUTHORITY, scope.actor, Generation(1));
+    for (case, sql) in [
+        (1, "SELECT $1 WHERE $2 < 0"),
+        (2, "SELECT $1 UNION ALL SELECT $2"),
+        (3, "SELECT $1 = $2"),
+        (4, "SELECT NULLIF($1, $1) WHERE $2 > 0"),
+        (5, "SELECT $1, $2"),
+    ] {
+        let mut id = [version; 16];
+        id[0] = case;
+        let envelope = CommandEnvelope {
+            operation: OperationId(id),
+            authority: user.authority(),
+            binding: crate::accepted_contract(),
+            payload_digest: Digest([version; 32]),
+            command: (),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut caught = None;
+        let outcome = app
+            .run_user_write(&envelope, &user, deadline, async |tx| {
+                assert_eq!(call(tx, scope, valid.0).await.unwrap(), valid.1);
+                let error = call(tx, scope, sql).await.unwrap_err();
+                assert!(error.sqlstate.is_none());
+                assert_eq!(tx.query("SELECT 1", &[]).await.unwrap_err(), error);
+                caught = Some(error);
+                Ok::<_, crate::StatementFailure>(())
+            })
+            .await;
+        let crate::CommandOutcome::RolledBack(crate::Rejection::Statement(error)) = outcome else {
+            panic!("caught ERP result error did not roll back: {outcome:?}");
+        };
+        assert_eq!(Some(error), caught);
+    }
+}
+
 #[test]
 fn startup_options_preserve_dsn_settings_and_pin_utc_last() {
     let config = crate::pool::connection_config("host=localhost").expect("valid DSN");
@@ -590,6 +656,18 @@ fn begin_sql_with_idle_timeout_appends_local_guc() {
 }
 
 #[test]
+fn unrepresentable_pool_limits_fail_at_configuration() {
+    let dsn = "host=localhost";
+    let timeouts = crate::Timeouts {
+        statement: Duration::MAX,
+        ..crate::Timeouts::default()
+    };
+    assert!(crate::AppPool::from_dsn_with(dsn, 1, timeouts).is_err());
+    assert!(crate::AppPool::from_dsn(dsn, usize::MAX).is_err());
+    assert!(crate::AppPool::from_dsn(dsn, 1).is_ok());
+}
+
+#[test]
 fn try_app_pool_shares_effect_semaphore_budget() {
     use std::sync::Arc;
     let pool_a = crate::AppPool::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 2)
@@ -602,6 +680,11 @@ fn try_app_pool_shares_effect_semaphore_budget() {
     let before = pool_b.effect_sem().available_permits();
     let _permit = pool_a.effect_sem().try_acquire().expect("permit available");
     assert_eq!(pool_b.effect_sem().available_permits(), before - 1);
+    let capped = pool_b.with_effect_concurrency(usize::MAX);
+    assert_eq!(
+        capped.effect_sem().available_permits(),
+        tokio::sync::Semaphore::MAX_PERMITS
+    );
 }
 
 #[tokio::test]

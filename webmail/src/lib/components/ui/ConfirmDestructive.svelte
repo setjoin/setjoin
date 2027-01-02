@@ -48,23 +48,30 @@
 
 	let typed = $state('');
 
-	// Every re-open starts from a blank input — a typed word from a previous
-	// (cancelled, or different-target) confirm must never carry over.
-	$effect(() => {
-		if (open) typed = '';
+	// Every re-open or target change starts from a blank input — a typed word
+	// from a previous confirm must never carry over, while unrelated prop
+	// refreshes (such as toggling `busy`) preserve what the user typed.
+	let prevKey: string | undefined;
+	$effect.pre(() => {
+		const key = open ? JSON.stringify([title, message, confirmWord, confirmLabel]) : undefined;
+		if (key !== prevKey) {
+			prevKey = key;
+			typed = '';
+		}
 	});
 
-	let matches = $derived(typed.length > 0 && typed === confirmWord);
+	let canConfirm = $derived(!busy && typed.length > 0 && typed === confirmWord);
 
 	function handleInputKeydown(e: KeyboardEvent) {
-		if (e.key === 'Enter' && matches && !busy) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
+		if (e.key === 'Enter' && canConfirm) {
 			e.preventDefault();
 			onConfirm();
 		}
 	}
 </script>
 
-<Dialog {open} {title} onClose={onCancel}>
+<Dialog {open} {title} focusableBody={busy} onClose={busy ? undefined : onCancel}>
 	{#snippet children()}
 		<p class="cd-message">{message}</p>
 		<Input
@@ -83,8 +90,8 @@
 		<Button
 			variant="danger"
 			onclick={onConfirm}
-			disabled={busy || !matches}
-			aria-disabled={matches ? 'false' : 'true'}
+			disabled={!canConfirm}
+			aria-disabled={!canConfirm}
 		>
 			{#if busy}<Spinner size={16} />{/if}
 			{confirmLabel}

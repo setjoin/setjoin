@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import QuotationCalculator from './QuotationCalculator.svelte';
@@ -224,6 +224,19 @@ describe('QuotationCalculator', () => {
 		expect(screen.queryByText(/Valid through/)).toBeNull();
 	});
 
+	it('rejects a malformed revision before serializing the draft scope', async () => {
+		const { rerender } = render(QuotationCalculator, { ...props, onRequestApproval: vi.fn() });
+		await type('Discount (%)', '25');
+		expect(button('Request approval')).toBeEnabled();
+		await rerender({ quote: { ...quote, revision: 2n as unknown as number } });
+		expect(status()).toHaveTextContent('Please check the quotation');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByRole('combobox')).toBeNull();
+		expect(screen.queryByText(/CNY/)).toBeNull();
+		await rerender({ quote });
+		expectFreshDraft();
+	});
+
 	it('updates one live region across quantity tiers, validation failures and price lists', async () => {
 		render(QuotationCalculator, props);
 		const live = status();
@@ -339,6 +352,86 @@ describe('QuotationCalculator', () => {
 		await tick();
 		expect(status()).toHaveTextContent('Please request a discount review');
 		expect(button('Request approval')).toBeEnabled();
+	});
+
+	it('keeps duplicate protection per request when edits return to earlier terms', async () => {
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		const onRequestApproval = vi.fn<() => Promise<void>>()
+			.mockReturnValueOnce(pending).mockResolvedValue(undefined);
+		render(QuotationCalculator, { ...props, onRequestApproval });
+		await type('Discount (%)', '25');
+		await fireEvent.click(button('Request approval'));
+		await type('Quantity', '2');
+		await fireEvent.click(button('Request approval'));
+		expect(status()).toHaveTextContent('Please check the request in Approvals');
+
+		await type('Quantity', '1');
+		expect(status()).toHaveTextContent('Opening Approvals');
+		expect(button('Request approval')).toBeDisabled();
+		await fireEvent.click(button('Request approval'));
+		expect(onRequestApproval).toHaveBeenCalledTimes(2);
+		finish();
+		await pending;
+		await tick();
+		expect(status()).toHaveTextContent('Please check the request in Approvals');
+
+		await type('Quantity', '');
+		await type('Quantity', '2');
+		expect(status()).toHaveTextContent('Please check the request in Approvals');
+		expect(button('Request approval')).toBeDisabled();
+	});
+
+	it('allows retry after native cancellation while different terms were visible', async () => {
+		const onRequestApproval = vi.fn<(request: DiscountRequest) => void>();
+		const { rerender } = render(QuotationCalculator, { ...props, onRequestApproval });
+		await type('Discount (%)', '25');
+		await fireEvent.click(button('Request approval'));
+		const [request] = onRequestApproval.mock.calls[0];
+		await type('Quantity', '2');
+		await fireEvent.click(button('Request approval'));
+		const approval = {
+			id: 42, termsKey: request.termsKey, status: 'pending', requesterUserId: access.actorUserId,
+			approverKind: 'user', approverRef: 21
+		} as const;
+		await rerender({ approval });
+		await rerender({ approval: { ...approval, status: 'cancelled' } });
+		expect(button('Request approval')).toBeDisabled();
+		await type('Quantity', '1');
+		expect(button('Request approval')).toBeEnabled();
+		await fireEvent.click(button('Request approval'));
+		expect(onRequestApproval).toHaveBeenCalledTimes(3);
+		expect(onRequestApproval.mock.calls[2][0].termsKey).toBe(request.termsKey);
+	});
+
+	it('ignores a revoked attempt settling during a new attempt for the same terms and allows retry', async () => {
+		let finish!: () => void;
+		let fail!: () => void;
+		const first = new Promise<void>(resolve => { finish = resolve; });
+		const second = new Promise<void>((_, reject) => { fail = () => reject(new Error('failed')); });
+		const onRequestApproval = vi.fn<() => Promise<void>>()
+			.mockReturnValueOnce(first).mockReturnValueOnce(second).mockResolvedValue(undefined);
+		const { rerender } = render(QuotationCalculator, { ...props, onRequestApproval });
+		await type('Discount (%)', '25');
+		await fireEvent.click(button('Request approval'));
+		await rerender({ access: { ...access, revoked: true } });
+		expectUnavailable();
+		await rerender({ access });
+		await type('Discount (%)', '25');
+		await fireEvent.click(button('Request approval'));
+		expect(onRequestApproval).toHaveBeenCalledTimes(2);
+
+		finish();
+		await first;
+		await tick();
+		expect(status()).toHaveTextContent('Opening Approvals');
+		expect(button('Request approval')).toBeDisabled();
+		fail();
+		await waitFor(() => expect(status()).toHaveTextContent('could not be confirmed'));
+		expect(button('Request approval')).toBeEnabled();
+		await fireEvent.click(button('Request approval'));
+		expect(onRequestApproval).toHaveBeenCalledTimes(3);
+		expect(status()).toHaveTextContent('Please check the request in Approvals');
 	});
 
 	it('switches EN, ZH and DE in place with a UTC day, exact amounts and formal guidance', async () => {

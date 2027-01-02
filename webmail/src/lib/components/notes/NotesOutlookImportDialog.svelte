@@ -8,7 +8,7 @@
 		| 'pendingCount' | 'importedCount' | 'duplicateCount' | 'conflictCount' | 'invalidCount'
 		| 'resolvedCount' | 'skippedCount'>;
 	type Item = Pick<Schema['Notes.ImportItem'], 'itemId' | 'ordinal' | 'revision' | 'state'
-		| 'pageRevision' | 'diffSummary' | 'rawPayload'>;
+		| 'pageRevision' | 'diffSummary' | 'rawPayload' | 'reason'>;
 	type Resolution = Schema['Notes.ImportResolution']['resolution'];
 	type Decision = { expectedRevision: number } & (
 		| { resolution: 'apply_update'; expectedPageRevision: number }
@@ -18,6 +18,7 @@
 	export type OutlookImportRequest = { batchId: string; idempotencyKey: string } & (
 		| { kind: 'run'; body: Schema['Notes.ImportRun'] }
 		| { kind: 'cancel'; body: Schema['Notes.ImportCancel'] }
+		| { kind: 'correct'; itemId: string; body: Schema['Notes.ImportCorrection'] }
 		| { kind: 'resolve'; itemId: string; body: Decision }
 	);
 
@@ -27,36 +28,93 @@
 </script>
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, Dialog, Select } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { noteText } from '$lib/notes/types';
+	import ImportCorrection from './outlook-import/ImportCorrection.svelte';
+	import { copy } from './outlook-import/copy';
+	import { validBatchMetadata } from './outlook-import/outlookImport';
 
 	interface Props {
 		/** Supply the batch and its items together, refreshed after each accepted write. */
 		batch: Batch;
 		items: readonly Item[];
-		onSubmit: (request: OutlookImportRequest) => void | Promise<void>;
+		onSubmit: (request: OutlookImportRequest) => void | Promise<void | 'invalid'>;
 		onClose: () => void;
 	}
 
 	let { batch, items, onSubmit, onClose }: Props = $props();
 	let selectedId = $state('');
+	let invalidId = $state('');
 	let confirming = $state(false);
 	let request = $state.raw<OutlookImportRequest>();
-	let phase = $state<'idle' | 'sending' | 'failed' | 'sent'>('idle');
-	const locked = $derived(phase !== 'idle');
-	const active = $derived(['staged', 'running', 'paused'].includes(batch.status));
+	let phase = $state<'idle' | 'sending' | 'failed' | 'sent' | 'rejected'>('idle');
+	const locked = $derived(phase !== 'idle' && phase !== 'rejected');
+	const validBatch = $derived(validBatchMetadata(batch));
+	const active = $derived(validBatch && ['staged', 'running', 'paused'].includes(batch.status));
 	const canRun = $derived(active && batch.pendingCount > 0 && validRevision(batch.revision));
-	const conflicts = $derived(active && batch.conflictCount > 0
+	const readableItems = $derived(active && Array.isArray(items) && items.length <= batch.totalItems
+		&& items.every(item => typeof item?.state === 'string' && typeof item.ordinal === 'number'));
+	const conflicts = $derived(readableItems && batch.conflictCount > 0
 		? items.filter(item => item.state === 'conflict_diff') : []);
-	const current = $derived(conflicts.find(item => item.itemId === selectedId) ?? conflicts[0]);
+	const invalid = $derived(readableItems && batch.invalidCount > 0
+		? items.filter(item => item.state === 'missing_identity' || item.state === 'invalid_record')
+			.sort((a, b) => a.ordinal - b.ordinal) : []);
+	const identitiesValid = $derived.by(() => {
+		if (!readableItems) return false;
+		const ids = new SvelteSet<string>();
+		for (const item of items) {
+			const itemId = item?.itemId;
+			if (typeof itemId !== 'string' || !itemId || itemId.trim() !== itemId || ids.has(itemId)) return false;
+			ids.add(itemId);
+		}
+		const ordinals = new SvelteSet<number>();
+		for (const { ordinal } of [...conflicts, ...invalid]) {
+			if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > batch.totalItems || ordinals.has(ordinal)) return false;
+			ordinals.add(ordinal);
+		}
+		return true;
+	});
+	const current = $derived(identitiesValid && conflicts.length <= batch.conflictCount
+		? conflicts.find(item => item.itemId === selectedId) ?? conflicts[0] : undefined);
+	const target = $derived(identitiesValid && invalid.length === batch.invalidCount
+		? invalid.find(item => item.itemId === invalidId) ?? invalid[0] : undefined);
+	const reason = $derived.by(() => {
+		if (target?.state === 'missing_identity') return copy[$locale].missing_identity;
+		if (target?.reason === 'invalid_timestamp') return copy[$locale].invalid_timestamp;
+		if (target?.reason === 'mail_ref_forbidden') return copy[$locale].mail_ref_forbidden;
+		return copy[$locale].invalid_record;
+	});
+	const correctionKey = $derived(JSON.stringify([batch.batchId, batch.revision, target?.itemId, target?.revision]));
 
-	// A refreshed batch or reviewed item supersedes even an unsettled request.
-	const reviewKey = $derived(JSON.stringify([batch.batchId, batch.revision, batch.status,
-		current?.itemId, current?.revision, current?.pageRevision]));
+	// Only a change to the submitted batch or item can retire its retry key.
+	const batchKey = $derived(JSON.stringify([batch.batchId, batch.revision, batch.status]));
+	const ambiguousRequest = $derived.by(() => {
+		if (!active) return true;
+		if (request?.kind === 'correct') return !target || target.itemId !== request.itemId || !validRevision(target.revision);
+		if (request?.kind !== 'resolve') return false;
+		if (!current || current.itemId !== request.itemId || !validRevision(current.revision)) return true;
+		return request.body.resolution === 'apply_update' && current.revision === request.body.expectedRevision
+			&& !validRevision(current.pageRevision);
+	});
+	let submittedKey = $state('');
+	function reviewKey(next: OutlookImportRequest) {
+		if (next.kind === 'correct') return JSON.stringify([batchKey, correctionKey]);
+		if (next.kind === 'resolve') return JSON.stringify([batchKey, current?.itemId, current?.revision,
+			next.body.resolution === 'apply_update' ? current?.pageRevision : null]);
+		return batchKey;
+	}
+
+	let prevKey = '';
 	$effect.pre(() => {
-		void reviewKey;
-		confirming = false;
+		if (locked && !validBatch) return;
+		const batchChanged = prevKey !== batchKey;
+		if (batchChanged) {
+			prevKey = batchKey;
+			confirming = false;
+		}
+		if (!request || (!batchChanged && locked && ambiguousRequest) || submittedKey === reviewKey(request)) return;
 		request = undefined;
 		phase = 'idle';
 	});
@@ -66,6 +124,7 @@
 	}
 
 	const status = $derived.by(() => {
+		if (!validBatch) return t('notes.unavailable');
 		switch (batch.status) {
 			case 'staged': return msg('Pending', '等待导入', 'Ausstehend');
 			case 'running': return msg('Running', '导入中', 'Läuft');
@@ -116,13 +175,14 @@
 	});
 
 	async function send(next: OutlookImportRequest) {
-		if (locked && !(phase === 'failed' && next === request)) return;
+		if (locked && !(phase === 'failed' && next === request && !ambiguousRequest)) return;
 		confirming = false;
+		submittedKey = reviewKey(next);
 		request = next;
 		phase = 'sending';
 		try {
-			await onSubmit(next);
-			if (request === next) phase = 'sent';
+			const result = await onSubmit(next);
+			if (request === next) phase = result === 'invalid' ? 'rejected' : 'sent';
 		} catch {
 			if (request === next) phase = 'failed';
 		}
@@ -132,6 +192,13 @@
 		if (locked || !active || !validRevision(batch.revision) || (kind === 'run' ? !canRun : !confirming)) return;
 		void send({ kind, batchId: batch.batchId, idempotencyKey: crypto.randomUUID(),
 			body: { expectedRevision: batch.revision } });
+	}
+
+	function correct(record: Schema['Notes.ImportRecord']) {
+		if (locked || !target || !validRevision(target.revision) || !validRevision(batch.revision)) return;
+		invalidId = target.itemId;
+		void send({ kind: 'correct', batchId: batch.batchId, itemId: target.itemId,
+			idempotencyKey: crypto.randomUUID(), body: { expectedRevision: target.revision, record } });
 	}
 
 	function resolve(resolution: Resolution) {
@@ -144,6 +211,7 @@
 		} else {
 			body = { resolution, expectedRevision };
 		}
+		selectedId = current.itemId;
 		void send({ kind: 'resolve', batchId: batch.batchId, itemId: current.itemId,
 			idempotencyKey: crypto.randomUUID(), body });
 	}
@@ -154,20 +222,41 @@
 	{#snippet children()}
 		<div class="review">
 			<div role="status" aria-live="polite">
-				<strong class="status" data-status={batch.status}>{status}</strong>
+				<strong class="status" data-status={validBatch ? batch.status : undefined}>{status}</strong>
 				{#if phase === 'sending'}
 					{msg('Sending request…', '正在提交…', 'Anfrage wird gesendet…')}
 				{:else if phase === 'sent'}
 					{msg('Request accepted.', '请求已受理。', 'Anfrage angenommen.')}
 				{/if}
 			</div>
-			<dl>
-				{#each counts as [name, count] (name)}
-					<div><dt>{name}</dt><dd>{count}</dd></div>
-				{/each}
-			</dl>
+			{#if validBatch}
+				<dl>
+					{#each counts as [name, count] (name)}
+						<div><dt>{name}</dt><dd>{count}</dd></div>
+					{/each}
+				</dl>
+			{/if}
 			{#if active && batch.invalidCount > 0}
 				<p>{msg('Correct invalid notes before running the import again.', '请更正无效便笺后重新导入。', 'Korrigieren Sie ungültige Notizen vor dem nächsten Importlauf.')}</p>
+				{#if target}
+					<section>
+						<Select label={msg('Review invalid note', '查看无效便笺', 'Ungültige Notiz prüfen')} disabled={locked}
+							value={target.itemId} onchange={event => { invalidId = event.currentTarget.value; }}
+							options={invalid.map(item => ({ value: item.itemId, label: label(item) }))} />
+						<p>{reason}</p>
+						{#key correctionKey}
+							<ImportCorrection rawPayload={request?.kind === 'correct' && submittedKey === reviewKey(request)
+								? request.body.record : target.rawPayload} onCorrect={correct}
+								disabled={locked || !validRevision(target.revision) || !validRevision(batch.revision)} />
+						{/key}
+						{#if phase === 'rejected' && request?.kind === 'correct'}
+							<p role="alert">{msg('Correction rejected. Check the fields and note size.',
+								'更正未通过，请检查各字段和便笺大小。', 'Korrektur abgelehnt. Prüfen Sie Felder und Größe der Notiz.')}</p>
+						{/if}
+					</section>
+				{:else}
+					<p>{copy[$locale].incomplete}</p>
+				{/if}
 			{/if}
 			{#if current}
 				{@const disabled = locked || !validRevision(current.revision)}
@@ -211,6 +300,10 @@
 			{/if}
 		</div>
 		{#if phase === 'failed'}<p role="alert">{t('notes.unknown')}</p>{/if}
+		{#if phase === 'rejected' && request?.kind !== 'correct'}
+			<p role="alert">{msg('Request rejected. Review the import and try again.',
+				'请求被拒绝。请检查导入内容后重试。', 'Anfrage abgelehnt. Prüfen Sie den Import und versuchen Sie es erneut.')}</p>
+		{/if}
 	{/snippet}
 	{#snippet footer()}
 		<div class="actions">
@@ -221,7 +314,7 @@
 			{/if}
 			<Button variant="secondary" disabled={phase === 'sending'} onclick={onClose}>{t('common.close')}</Button>
 			{#if phase === 'failed'}
-				<Button onclick={() => request && void send(request)}>{t('common.retry')}</Button>
+				<Button disabled={ambiguousRequest} onclick={() => request && void send(request)}>{t('common.retry')}</Button>
 			{:else if canRun}
 				<Button disabled={locked} onclick={() => submitBatch('run')}>
 					{batch.status === 'running' ? msg('Continue import', '继续导入', 'Import fortsetzen')
@@ -232,7 +325,7 @@
 	{/snippet}
 </Dialog>
 
-{#if confirming}
+{#if confirming && active}
 	<Dialog open title={msg('Cancel import?', '取消导入？', 'Import abbrechen?')} onClose={() => { confirming = false; }}>
 		{#snippet children()}
 			{msg('All remaining notes in this batch will be discarded. Imported notes will stay.',
@@ -307,7 +400,7 @@
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		.actions :global(.sj-btn), section :global(select) {
+		.actions :global(.sj-btn), section :global(.sj-btn), section :global(select), section :global(.sj-input) {
 			min-height: var(--touch-target-min);
 		}
 		.actions :global(.sj-btn) {

@@ -16,6 +16,7 @@ const bo = {
 	upn: 'bo@west.test', email: 'bo@example.test', subjectFingerprint: 'b'.repeat(128)
 } as const;
 const directory = { complete: true, people: [alex, bo] } as const;
+const textFalse = 'false' as unknown as boolean;
 const first: Conflict = {
 	section: 'conflicts', id: 'c1', sourceKey: 'east', candidateId: alex.userId,
 	upn: alex.upn, email: alex.email, explanation: 'Review Alex', evidenceDigest: 'a'.repeat(64),
@@ -83,6 +84,16 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		expect(receiveIdentity(retry, retry, second).status).toBe('ready');
 	});
 
+	it('rejects incomplete purposes and decisions before accepting identity details', () => {
+		const request = selectIdentity('people', alex.userId);
+		expect(receiveIdentity(request, request, { ...alex, purposes: new Array<string>(1) }).status)
+			.toBe('unavailable');
+		const allowedDecisions = [...first.allowedDecisions];
+		allowedDecisions.length += 1;
+		const review = investigate({ ...first, allowedDecisions });
+		expect(assessDisposition(review, 'reject', true, directory)).toBe('unconfirmed');
+	});
+
 	it('preserves the failed decision through an unavailable recheck and checks allowed actions anew', () => {
 		const review = investigate(first);
 		const failed = decisionFailed(review, review, 'generation changed');
@@ -107,6 +118,14 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		const review = investigate(first);
 		const approval = { review, personId: alex.userId, approved: true };
 		expect(assessDisposition(review, 'link', true, directory, approval)).toBe('reviewed');
+		expect(assessDisposition(review, 'link', textFalse, directory, approval)).toBe('read-only');
+		expect(assessDisposition(review, 'link', true, { ...directory, complete: textFalse }, approval))
+			.toBe('incomplete-directory');
+		const people = [alex];
+		people.length = 2;
+		expect(assessDisposition(review, 'link', true, { complete: true, people }, approval))
+			.toBe('incomplete-directory');
+		expect(transitionInput(people, alex.userId, 'Move Alex')).toBeNull();
 		for (const invalid of [
 			undefined, { ...approval, approved: false }, { ...approval, personId: bo.userId },
 			{ ...approval, review: investigate(second) }, { ...approval, review: investigate(first) }
@@ -168,6 +187,19 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		expect(bulkReview('local', changes).rows.map(row => row.proposed)).toEqual(['A', 'B']);
 		expect(Object.isFrozen(result.rows)).toBe(true);
 		expect(result.rows.every(row => Object.isFrozen(row))).toBe(true);
+		changes.length += 1;
+		expect(bulkReview('directory', changes)).toMatchObject({ affected: null, rows: [] });
+	});
+
+	it('requires valid instants for the whole audit read before filtering or exporting', () => {
+		const valid = { id: 'e1', action: 'link', userId: alex.userId, occurredAt: '2024-02-29T08:00:00.123456+02:00' };
+		expect(auditScope([valid], '', '', '', '').exportIds).toEqual(['e1']);
+		for (const occurredAt of ['2024-02-30T08:00:00Z', '2024-02-29T08:00:00']) {
+			const events = [valid, { ...valid, id: 'e2', userId: bo.userId, occurredAt }];
+			expect(auditScope(events, '', '', '', alex.userId)).toMatchObject({
+				needsQuery: true, loaded: null, rows: [], exportIds: []
+			});
+		}
 	});
 
 	it('exports only local matches within the applied query and never infers a result from an action', () => {
@@ -186,6 +218,10 @@ describe('W20 T43 selection, evidence and disposition', () => {
 		expect(clear.rows[1]).toMatchObject({ action: 'defer', result: 'recorded' });
 		expect(Object.isFrozen(clear.exportIds)).toBe(true);
 		expect(clear.rows.every(row => Object.isFrozen(row))).toBe(true);
+		events.length += 1;
+		expect(auditScope(events, 'east', 'east', '', '')).toMatchObject({
+			needsQuery: true, loaded: null, rows: [], exportIds: []
+		});
 	});
 });
 
@@ -204,6 +240,8 @@ describe('W20 T43/T44 lists and source review', () => {
 			expect(identityList(section, '', 2, true, true).status).toBe('rows');
 		}
 		expect(identityList('sources', '', 0, true, false)).toMatchObject({ canAdd: false, showSetup: false });
+		expect(identityList('sources', '', 0, true, textFalse)).toMatchObject({ canAdd: false, showSetup: false });
+		expect(identityList('sources', '', 0, textFalse, true).status).toBe('incomplete');
 	});
 
 	it('treats invalid loaded counts as incomplete and accepts the largest safe count', () => {
@@ -237,11 +275,19 @@ describe('W20 T43/T44 lists and source review', () => {
 		}
 		expect(sourcePlanReview(restored, { ...plan, request: restored }, reason, true).canSave).toBe(true);
 		expect(sourcePlanReview(editor, plan, reason, false).canSave).toBe(false);
+		expect(sourcePlanReview(editor, plan, reason, textFalse).canSave).toBe(false);
 		expect(sourcePlanReview(editor, plan, ' ', true).canSave).toBe(false);
 		for (const wrong of [null, { ...plan, sourceKey: 'west' }]) {
 			expect(sourcePlanReview(editor, wrong, reason, true).canSave).toBe(false);
 		}
 		expect(Object.isFrozen(editor)).toBe(true);
+	});
+
+	it('rejects an ambiguous plan mode even with a current generation', () => {
+		for (const currentGeneration of ['', plan.currentGeneration]) {
+			expect(sourcePlanReview(editor, { ...plan, create: textFalse, currentGeneration }, 'Update', true))
+				.toEqual({ current: false, canSave: false, generation: null });
+		}
 	});
 
 	it('normalizes blank generations to null and only allows creation without a generation', () => {
@@ -284,6 +330,7 @@ describe('W20 T43/T44 lists and source review', () => {
 		expect(retirementConfirmed(source, null, 'retire', 'obsolete', true)).toBe(false);
 		expect(retirementConfirmed(source, { ...review, recovery: '' }, 'retire', 'obsolete', true)).toBe(false);
 		expect(retirementConfirmed(source, review, 'retire', 'obsolete', false)).toBe(false);
+		expect(retirementConfirmed(source, review, 'retire', 'obsolete', textFalse)).toBe(false);
 		expect(source.state).toBe('paused');
 	});
 });
@@ -317,6 +364,9 @@ describe('W20 T44 transition preview and browser handoff', () => {
 		expect(transitionInput([bo], alex.userId, 'Move Alex')).toBeNull();
 		expect(transitionInput([alex, alex], alex.userId, 'Move Alex')).toBeNull();
 		expect(transitionInput([alex], alex.userId, '  ')).toBeNull();
+		const local = { ...alex, sourceKey: 'local' };
+		expect(transitionInput([local], local.userId, 'Move Alex')).toBeNull();
+		expect(transitionInput([alex], alex.userId, 'Move Alex', { sourceKey: 'east', linkId: 'l1' })).toBeNull();
 		const move = transitionInput([alex], alex.userId, 'Move Alex', { sourceKey: 'west', linkId: 'l2' });
 		expect(move).toMatchObject({ from: 'east', to: 'west', targetLinkId: 'l2' });
 		if (!move) throw new Error('Expected a source target');
@@ -343,6 +393,13 @@ describe('W20 T44 transition preview and browser handoff', () => {
 	});
 
 	it('requires a valid UTC timestamp for both preview and handoff expiry', () => {
+		const expiresAt = '2024-06-15T10:00:00.000000001Z';
+		const current = { ...preview, previewExpiresAt: expiresAt };
+		expect(transitionReview(request, current, { ...handoff, preview: current, expiresAt }, true, now))
+			.toBe('reviewed');
+		for (const clock of [now + 0.5, Number.MIN_SAFE_INTEGER - 1]) {
+			expect(transitionReview(request, preview, handoff, true, clock)).toBe('preview-required');
+		}
 		for (const expiresAt of [
 			'2024-06-16', '2024-06-16T11:00:00', '2024-06-16T11:00:00+00:00',
 			'2024-06-16 11:00:00Z', '2024-06-16T11:00Z', '2024-06-16T24:00:00Z',
@@ -361,6 +418,7 @@ describe('W20 T44 transition preview and browser handoff', () => {
 	it('requires completed, fresh verification and a matching live recheck after return', () => {
 		expect(transitionReview(request, preview, handoff, true, now)).toBe('reviewed');
 		expect(transitionReview(request, preview, handoff, false, now)).toBe('read-only');
+		expect(transitionReview(request, preview, handoff, textFalse, now)).toBe('read-only');
 		expect(transitionReview(request, preview, 'blocked', true, now)).toBe('open-verification-manually');
 		expect(transitionReview(request, preview, 'pending', true, now)).toBe('verification-required');
 		for (const change of [

@@ -105,6 +105,13 @@ pub(crate) struct BoundPrincipal {
     pub(crate) mailbox: Option<MailboxPrincipal>,
 }
 
+type Batch = (
+    Vec<LdapMsg>,
+    tokio::sync::OwnedSemaphorePermit,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+    cancel::Registration,
+);
+
 /// Disabled is an explicit unwired configuration; listeners refuse to serve it.
 #[derive(Clone, Default)]
 pub enum ThreatPolicy {
@@ -231,6 +238,7 @@ impl Server {
     }
     pub fn with_tls(mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Self {
         self.tls = Some(tls);
+        self.starttls = false;
         self
     }
     /// Production implicit LDAPS configuration backed by [`setjoin_tls::ReloadingPem`]
@@ -262,14 +270,16 @@ impl Server {
         } else {
             Some(Arc::new(tokio::sync::Semaphore::new(cap)))
         };
+        let shutdown = stop.wait_for(|&requested| requested);
+        tokio::pin!(shutdown);
         loop {
             while sessions.try_join_next().is_some() {}
             let permit = tokio::select! {biased;
-                _=stop.changed()=>break,
+                _=&mut shutdown=>break,
                 p=async {match &slots{Some(slots)=>slots.clone().acquire_owned().await.ok(),None=>None}}=>p,
             };
             let (socket, peer) =
-                tokio::select! {biased;_=stop.changed()=>break,accept=listener.accept()=>accept?};
+                tokio::select! {biased;_=&mut shutdown=>break,accept=listener.accept()=>accept?};
             let server = self.clone();
             sessions.spawn(async move {
                 let _permit = permit;
@@ -294,23 +304,14 @@ impl Server {
         sessions.shutdown().await;
         Ok(())
     }
-    fn normalize(&self, email: &str) -> String {
-        if let Some((attribute, local)) =
-            email.split(',').next().and_then(|rdn| rdn.split_once('='))
-        {
-            if attribute.eq_ignore_ascii_case("cn") {
-                return format!("{local}@{}", self.domain);
-            }
-        }
-        email.to_owned()
-    }
     async fn authenticate(
         &self,
         email: &str,
         password: String,
         peer: &str,
     ) -> Result<BoundPrincipal, LdapResultCode> {
-        let email = self.normalize(email);
+        let email = directory::bind_address(email, &self.domain)
+            .ok_or(LdapResultCode::InvalidCredentials)?;
         let outcome = self.authenticate_inner(&email, password, peer).await;
         if let Some(tx_factory) = self.tx_factory.as_ref() {
             let app = tx_factory.app_pool();
@@ -374,7 +375,7 @@ impl Server {
                 .await;
             if let Some((user, _)) = result {
                 meta.user_id = user;
-                if gate.evaluate_post_auth(&mut meta).await.0 == ThreatAction::Reject {
+                if gate.evaluate_post_auth(&mut meta).await.0 != ThreatAction::Allow {
                     return Err((Some(user), LdapResultCode::InvalidCredentials));
                 }
             }
@@ -442,11 +443,6 @@ impl Server {
         peer: &str,
     ) -> io::Result<()> {
         use futures_util::{stream::FuturesUnordered, FutureExt};
-        type Batch = (
-            Vec<LdapMsg>,
-            tokio::sync::OwnedSemaphorePermit,
-            Option<tokio::sync::OwnedSemaphorePermit>,
-        );
         let framed = Framed::new(
             socket,
             wire::Codec(LdapCodec::new(Some((1 << 20) + 6), Some(40))),
@@ -454,8 +450,11 @@ impl Server {
         let (mut sink, mut stream) = framed.split();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Batch>(16);
         let writer = async {
-            while let Some((responses, _connection, _global)) = rx.recv().await {
+            while let Some((responses, _connection, _global, registration)) = rx.recv().await {
                 for response in responses {
+                    if registration.abandoned() {
+                        break;
+                    }
                     tokio::time::timeout(std::time::Duration::from_secs(30), sink.send(response))
                         .await
                         .map_err(|_| {
@@ -498,12 +497,17 @@ impl Server {
                             *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
                             binding = true;
                             bind_started_at = std::time::SystemTime::now();
-                            pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());
-                        } else if matches!(message.op,LdapOp::AbandonRequest(_)){drop(permit);}else{pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());}
+                        }
+                        let registered = registry.register(&message)?;
+                        pending.push(self.admitted(message,secure,&bound,permit,registered,peer).boxed());
                     }
                     message=stream.next(),if held.is_none()=>{
                         let Some(message)=message else{return Ok(())};let message=message?;
                         if matches!(message.op,LdapOp::UnbindRequest){return Ok(())}
+                        if let LdapOp::AbandonRequest(target) = message.op {
+                            registry.abandon(message.msgid, target);
+                            continue;
+                        }
                         if matches!(message.op,LdapOp::BindRequest(_)) {
                             // Invalidate even if global admission returns Busy.
                             *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -516,11 +520,9 @@ impl Server {
                         }
                         match slots.clone().try_acquire_owned(){
                             Ok(permit)=>{
-                                if matches!(message.op,LdapOp::AbandonRequest(_)) {
-                                    // Abandon has no response; release its admission
-                                    // immediately (owner-approved security fix).
-                                    drop(permit);
-                                }else{pending.push(self.admitted(message,secure,&bound,permit,&registry,peer).boxed());}
+                                // A pipelined Abandon can arrive before the first poll.
+                                let registered = registry.register(&message)?;
+                                pending.push(self.admitted(message,secure,&bound,permit,registered,peer).boxed());
                             }
                             Err(_)=>held=Some(message),
                         }
@@ -545,7 +547,7 @@ impl Server {
                                 }
                             }
                         }
-                        if let Some(batch) = responses {
+                        if let Some(batch) = responses.flatten() {
                             tx.send(batch).await.map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed"))?;
                         }
                     }
@@ -560,30 +562,33 @@ impl Server {
         secure: bool,
         bound: &std::sync::RwLock<Option<BoundPrincipal>>,
         connection: tokio::sync::OwnedSemaphorePermit,
-        registry: &Arc<cancel::Registry>,
+        (registration, mut cancelled): cancel::Pending,
         peer: &str,
-    ) -> (
-        Vec<LdapMsg>,
-        tokio::sync::OwnedSemaphorePermit,
-        Option<tokio::sync::OwnedSemaphorePermit>,
-    ) {
-        let (_registration, mut cancelled) = registry.register(&message);
-        match self.inflight.clone().try_acquire_owned() {
+    ) -> Option<Batch> {
+        Some(match self.inflight.clone().try_acquire_owned() {
             Ok(global) => {
                 let id = message.msgid;
-                let cancelled_op = if matches!(message.op, LdapOp::CompareRequest(_)) {
-                    LdapOp::CompareResult(result(LdapResultCode::NoSuchAttribute))
-                } else {
-                    LdapOp::SearchResultDone(result(LdapResultCode::OperationsError))
-                };
+                let compare = matches!(message.op, LdapOp::CompareRequest(_));
                 let responses = tokio::select! {
-                    response=self.operation(message,secure,bound,registry,peer)=>response,
-                    _=cancelled.changed()=>vec![LdapMsg{msgid:id,op:cancelled_op,ctrl:vec![]}],
+                    biased;
+                    Ok(()) = cancelled.changed() => {
+                        if registration.abandoned() {
+                            return None;
+                        }
+                        let res = result(LdapResultCode::Canceled);
+                        let op = if compare {
+                            LdapOp::CompareResult(res)
+                        } else {
+                            LdapOp::SearchResultDone(res)
+                        };
+                        vec![LdapMsg { msgid: id, op, ctrl: vec![] }]
+                    }
+                    response=self.operation(message,secure,bound,&registration.registry,peer)=>response,
                 };
-                (responses, connection, Some(global))
+                (responses, connection, Some(global), registration)
             }
-            Err(_) => (vec![busy(message)], connection, None),
-        }
+            Err(_) => (vec![busy(message)], connection, None, registration),
+        })
     }
     async fn operation(
         &self,
@@ -600,20 +605,24 @@ impl Server {
                 // A Bind starts a fresh authentication exchange. Retaining the
                 // previous user on failure would retain their directory access.
                 *bound.write().unwrap_or_else(|e| e.into_inner()) = None;
-                let password = match request.cred {
-                    LdapBindCred::Simple(p) => p,
-                    _ => String::new(),
-                };
-                let code = if request.dn.is_empty() && password.is_empty() || !secure {
-                    LdapResultCode::InappropriateAuthentication
-                } else {
-                    match self.authenticate(&request.dn, password, peer).await {
-                        Ok(bp) => {
-                            *bound.write().unwrap_or_else(|e| e.into_inner()) = Some(bp);
-                            LdapResultCode::Success
-                        }
-                        Err(code) => code,
+                let code = match request.cred {
+                    _ if !secure => LdapResultCode::InappropriateAuthentication,
+                    _ if request.version != 3 => LdapResultCode::ProtocolError,
+                    // RFC 4513 anonymous and unauthenticated Simple Binds
+                    // cannot establish a directory principal.
+                    LdapBindCred::Simple(p) if request.dn.is_empty() || p.is_empty() => {
+                        LdapResultCode::InappropriateAuthentication
                     }
+                    LdapBindCred::Simple(password) => {
+                        match self.authenticate(&request.dn, password, peer).await {
+                            Ok(bp) => {
+                                *bound.write().unwrap_or_else(|e| e.into_inner()) = Some(bp);
+                                LdapResultCode::Success
+                            }
+                            Err(code) => code,
+                        }
+                    }
+                    _ => LdapResultCode::AuthMethodNotSupported,
                 };
                 LdapOp::BindResponse(LdapBindResponse {
                     res: result(code),
@@ -723,5 +732,49 @@ fn busy(message: LdapMsg) -> LdapMsg {
         msgid: message.msgid,
         op: error_response(message.op, res),
         ctrl: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tls_bind_rejects_invalid_exchanges_before_verification() {
+        use LdapResultCode::{AuthMethodNotSupported, InappropriateAuthentication, ProtocolError};
+        let server = Server::default();
+        let bound = std::sync::RwLock::new(None);
+        let registry = Arc::new(cancel::Registry::default());
+        let name = "reader@example.test";
+        let simple = |value: &str| LdapBindCred::Simple(value.into());
+        for (version, dn, cred, expected) in [
+            (3, "", simple(""), InappropriateAuthentication),
+            (3, "", simple("x"), InappropriateAuthentication),
+            (3, name, simple(""), InappropriateAuthentication),
+            (3, name, LdapBindCred::Unsupported, AuthMethodNotSupported),
+            (2, name, simple("x"), ProtocolError),
+        ] {
+            let request = LdapMsg {
+                msgid: 1,
+                op: LdapOp::BindRequest(LdapBindRequest {
+                    version,
+                    dn: dn.into(),
+                    cred,
+                }),
+                ctrl: vec![],
+            };
+            let replies = server.operation(request, true, &bound, &registry, "").await;
+            assert_eq!(
+                replies,
+                [LdapMsg {
+                    msgid: 1,
+                    op: LdapOp::BindResponse(LdapBindResponse {
+                        res: result(expected),
+                        saslcreds: None,
+                    }),
+                    ctrl: vec![],
+                }]
+            );
+        }
     }
 }

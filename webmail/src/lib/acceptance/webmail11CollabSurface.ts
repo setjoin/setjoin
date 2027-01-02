@@ -1,4 +1,6 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { Task } from '../types/jmap';
+import { canIncrement, hasMissingEntry } from './evidenceBounds';
 
 /** #901. Synthetic observations only. No session, transport or storage access. */
 export const webmail11CollabSurface = Object.freeze({
@@ -55,9 +57,12 @@ export function projectTasks(
 	const { list, status, search } = filter;
 	const view = list === 'assigned' ? 'table' : filter.view;
 	if (list.startsWith('shared:') && !validId(list.slice(7))) return null;
-	const source = snapshot.read === 'ready' ? snapshot.rows.filter(row => row.list === list) : [];
+	const complete = snapshot.read === 'ready' && !hasMissingEntry(snapshot.rows);
+	const source = complete ? snapshot.rows.filter(row => row.list === list) : [];
+	const read = snapshot.read === 'ready' && (!complete || source.some(row => !validId(row.id))
+		|| new SvelteSet(source.map(row => row.id)).size !== source.length) ? 'failed' : snapshot.read;
 	const query = search.trim().toLowerCase();
-	const rows = source.filter(row => (status === 'all' || row.status === status)
+	const rows = (read === 'ready' ? source : []).filter(row => (status === 'all' || row.status === status)
 		&& row.title.toLowerCase().includes(query)).map(row => {
 		const actions: TaskAction[] = list === 'assigned' ? [] : ['details'];
 		if (view === 'board' && row.status === 'needs-action') actions.push('start');
@@ -78,7 +83,7 @@ export function projectTasks(
 	const empty = source.length || query || status !== 'all' ? 'no-results' : 'first-task';
 	return Object.freeze({
 		list, view, status, search, title: text('title'), form: text('form'), statusLabel: text(status),
-		message: snapshot.read !== 'ready' ? text(snapshot.read) : rows.length ? null : text(empty),
+		message: read !== 'ready' ? text(read) : rows.length ? null : text(empty),
 		clear: Object.freeze({ list, view, status: 'all', search: '' } as const),
 		rows: Object.freeze(rows),
 		columns: Object.freeze(view === 'table' ? ['title', 'status', 'priority', 'actions'] : []),
@@ -105,7 +110,7 @@ export function activateTask(
 export function confirmTaskDelete(
 	current: CollabScope, review: NonNullable<ReturnType<typeof activateTask>>, confirm: boolean,
 ) {
-	return confirm && review.list !== 'assigned'
+	return confirm === true && review.list !== 'assigned'
 		&& review.action === 'review-delete' && review.owner === owner(current)
 		? Object.freeze({ owner: review.owner, id: review.id, list: review.list, action: 'delete' }) : null;
 }
@@ -121,12 +126,13 @@ export function taskReceipt(
 	if (owner(current) !== removal.owner || owner(receipt.scope) !== removal.owner
 		|| receipt.list !== removal.list || receipt.deletedId !== removal.id) return null;
 	if (receipt.kind === 'delete') return text('deleted');
-	return validId(receipt.copyId) && receipt.copyId !== removal.id ? text('restored-copy') : null;
+	return receipt.kind === 'restore' && validId(receipt.copyId) && receipt.copyId !== removal.id ? text('restored-copy') : null;
 }
 
 export function taskSuggestion(
 	choices: readonly string[], active: string | null, key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Escape',
 ) {
+	if (hasMissingEntry(choices)) return Object.freeze({ expanded: false, active: null, selected: null });
 	const index = active === null ? -1 : choices.indexOf(active);
 	const expanded = choices.length > 0 && (key === 'ArrowDown' || key === 'ArrowUp');
 	const next = key === 'ArrowDown' ? index + 1 : (index < 0 ? 0 : index) + choices.length - 1;
@@ -183,11 +189,12 @@ function requestKey({ queue, id, revision }: Approval) {
 }
 
 function reconcile(rows: readonly ApprovalRow[], requests: readonly Approval[] | null) {
-	if (!requests) return null;
+	if (!requests || hasMissingEntry(requests)) return null;
 	const next: ApprovalRow[] = [];
 	for (const request of requests) {
 		const { id, revision, queue, label } = request;
-		if (!validId(id) || !validId(revision) || !label.trim()
+		if (!validId(id) || !validId(revision) || typeof label !== 'string' || !label.trim()
+			|| (queue !== 'pendingForMe' && queue !== 'myRequests')
 			|| next.some(row => row.queue === queue && row.id === id)) return null;
 		const old = rows.find(row => requestKey(row) === requestKey(request));
 		if (old) {
@@ -219,9 +226,12 @@ export function approvalStep(
 		owner: key, version: 0, poll: null, rows: Object.freeze([]), queue: 'pendingForMe',
 		selected: null, focus: 'tab', listChanged: false, pendingCount: 0,
 	});
-	const version = state.version + 1;
+	const advance = canIncrement(state.version);
+	if (!advance && (event.type === 'poll' || event.type === 'submit')) return state;
+	const version = advance ? state.version + 1 : state.version;
 	if (event.type === 'poll') return Object.freeze({ ...state, version, poll: version });
 	if (event.type === 'queue' || event.type === 'back') {
+		if (event.type === 'queue' && event.queue !== 'pendingForMe' && event.queue !== 'myRequests') return state;
 		return Object.freeze({
 			...state, queue: event.type === 'queue' ? event.queue : state.queue,
 			selected: null, focus: 'tab', listChanged: false,
@@ -234,7 +244,7 @@ export function approvalStep(
 
 	let rows: readonly ApprovalRow[];
 	if (event.type === 'loaded') {
-		if (event.token !== state.poll) return state;
+		if (state.poll === null || event.token !== state.poll) return state;
 		const loaded = reconcile(state.rows, event.requests);
 		if (!loaded) return Object.freeze({ ...state, poll: null });
 		rows = loaded;
@@ -254,10 +264,12 @@ export function approvalStep(
 		} else {
 			if (!('target' in event) || event.target !== state.selected || row.pending || row.checkRequired) return state;
 			if (event.type === 'write') {
+				if (typeof event.comment !== 'string') return state;
 				return Object.freeze({ ...state, rows: Object.freeze(state.rows.map(r =>
 					r === row ? Object.freeze({ ...row, comment: event.comment }) : r)) });
 			}
-			if ((event.decision === 'cancel') !== (row.queue === 'myRequests')
+			if (event.type !== 'submit' || typeof event.decision !== 'string' || !Object.hasOwn(expected, event.decision)
+				|| (event.decision === 'cancel') !== (row.queue === 'myRequests')
 				|| (event.decision === 'deny' && !row.comment.trim())) return state;
 			update = Object.freeze({
 				...row, pending: Object.freeze({ decision: event.decision, token: version }), outcome: null,
@@ -307,6 +319,7 @@ function address(raw: string) {
 function candidates(current: ChatAccess, directory: Directory) {
 	const key = owner(current);
 	if (!key || current.member !== true || current.directory !== true || key !== owner(directory.scope)) return [];
+	if (hasMissingEntry(directory.people) || directory.people.some(person => hasMissingEntry(person.aliases))) return [];
 	return directory.people.flatMap(person => {
 		const { id, name, primary, aliases, upn } = person;
 		const email = address(primary);
@@ -333,29 +346,36 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 	const key = owner(current);
 	if (!key || key !== owner(directory.scope) || key !== owner(draft.scope) || current.member !== true) return null;
 	const { action } = draft;
+	if (action === 'add' ? !Array.isArray(draft.existing) : 'existing' in draft) return null;
 	const issues: Issue[] = [];
 	const targets: Participant[] = [];
-	const inputs = 'entries' in draft ? [...draft.entries] : [draft.value];
+	let inputs: string[];
 	let destination = '';
-	if ('value' in draft) {
+	if (action === 'external' || action === 'create') {
+		if ('entries' in draft || typeof draft.value !== 'string') return null;
 		if (action === 'external' && current.external !== true) return null;
+		inputs = [draft.value];
 		destination = action === 'external' ? address(draft.value) : draft.value.trim();
 		if (!destination) issues.push('invalid');
-	} else {
-		if (current.directory !== true) return null;
+	} else if (action === 'local' || action === 'add') {
+		if ('value' in draft || current.directory !== true || !Array.isArray(draft.entries) ||
+			hasMissingEntry(draft.entries)) return null;
+		inputs = [...draft.entries];
 		const people = candidates(current, directory);
+		const ambiguous = (match: (typeof people)[number]) => people.some(person =>
+			person !== match && (person.target.id === match.target.id || person.addresses.includes(match.target.email)));
 		const existing: readonly number[] = draft.action === 'add' ? draft.existing : [];
 		if (action === 'add' && !existing.length) issues.push('unavailable');
 		for (const id of existing) {
 			const matches = people.filter(person => person.target.id === id);
-			if (matches.length !== 1 || targets.some(person => person.id === id)) issues.push('unavailable');
+			if (matches.length !== 1 || ambiguous(matches[0]) || targets.some(person => person.id === id)) issues.push('unavailable');
 			else targets.push(matches[0].target);
 		}
 		if (!inputs.length) issues.push('invalid');
 		for (const input of inputs) {
 			const email = address(input);
 			const matches = people.filter(person => person.addresses.includes(email));
-			if (matches.length !== 1) {
+			if (matches.length !== 1 || ambiguous(matches[0])) {
 				issues.push('unavailable');
 				continue;
 			}
@@ -364,7 +384,7 @@ export function reviewChat(current: ChatAccess, directory: Directory, draft: Cha
 			else if (targets.some(person => person.id === target.id)) issues.push('duplicate');
 			else targets.push(target);
 		}
-	}
+	} else return null;
 	return Object.freeze({
 		owner: key, action, inputs: Object.freeze(inputs), destination,
 		targets: Object.freeze(issues.length ? [] : targets), issues: Object.freeze(issues),
@@ -417,7 +437,9 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 		owner: key, version: 0, review: null, sending: null, check: null, alert: null, createdId: null,
 		browse: 'closed', query: null, channels: Object.freeze([]), joins: Object.freeze([]),
 	});
-	const version = state.version + 1;
+	const advance = canIncrement(state.version);
+	if (!advance && (event.type === 'send' || event.type === 'browse' || event.type === 'join')) return state;
+	const version = advance ? state.version + 1 : state.version;
 	switch (event.type) {
 		case 'edit':
 			return state.sending === null ? Object.freeze({
@@ -429,7 +451,7 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 				|| state.alert === 'check-result') return state;
 			return Object.freeze({ ...state, version, sending: version, alert: null });
 		case 'sent': {
-			if (state.sending !== event.token || !state.review) return state;
+			if (state.sending === null || state.sending !== event.token || !state.review) return state;
 			const success = event.status === (state.review.action === 'create' ? 201 : 200)
 				&& event.channelId !== undefined && positive(event.channelId);
 			if (success) return Object.freeze({
@@ -438,12 +460,13 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 			const alert = event.status === 403 ? 'forbidden' : refused(event.status) ? 'failed' : 'check-result';
 			if (alert === 'check-result') {
 				// Only a confirmed read started after this receipt can release the send lock.
-				return Object.freeze({ ...state, version, sending: null, alert, check: version });
+				return Object.freeze({ ...state, version, sending: null, alert, check: advance ? version : null });
 			}
 			return Object.freeze({ ...state, sending: null, alert });
 		}
 		case 'reconciled':
-			return state.check === event.token ? Object.freeze({ ...state, check: null, alert: null }) : state;
+			if (state.check === null || state.check !== event.token) return state;
+			return Object.freeze({ ...state, check: null, alert: null });
 		case 'close':
 		case 'browse':
 			return Object.freeze({
@@ -451,15 +474,15 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 				browse: event.type === 'close' ? 'closed' : 'loading', channels: Object.freeze([]),
 			});
 		case 'loaded': {
-			if (state.query !== event.token) return state;
-			const channels = event.channels?.map(({ id, name }) => Object.freeze({ id, name }));
-			if (!channels || channels.some((c, i) => !positive(c.id) || !c.name.trim()
+			if (state.query === null || state.query !== event.token) return state;
+			const channels = event.channels;
+			if (!channels || hasMissingEntry(channels) || channels.some((c, i) => !positive(c.id) || !c.name.trim()
 				|| channels.findIndex(other => other.id === c.id) !== i)) {
 				return Object.freeze({ ...state, query: null, browse: 'failed' });
 			}
 			return Object.freeze({
 				...state, query: null, browse: channels.length ? 'results' : 'empty',
-				channels: Object.freeze(channels),
+				channels: Object.freeze(channels.map(({ id, name }) => Object.freeze({ id, name }))),
 			});
 		}
 		case 'join': {

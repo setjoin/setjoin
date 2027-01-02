@@ -101,7 +101,7 @@ pub(crate) fn read_archive(bytes: &[u8]) -> Result<Entries, ReadOnlyReason> {
             continue;
         }
         validate_entry_name(&name)?;
-        if !names.insert(name.clone()) {
+        if !names.insert(name.to_ascii_lowercase()) {
             return Err(archive_reason(format!("duplicate ZIP entry name {name}")));
         }
         let declared_size = raw.size();

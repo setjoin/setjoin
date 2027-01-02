@@ -12,6 +12,7 @@ setjoin-tls = { path = "../../tls", default-features = false }
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-mime = { path = "../../mime" }
 setjoin-pg = { path = "../../pg" }
 base64 = "=0.22.1"
 sha2 = "=0.10.9"

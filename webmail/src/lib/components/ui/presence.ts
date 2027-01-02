@@ -56,7 +56,8 @@ export function resolveLocalPresence(input: {
 	federated?: boolean;
 	external?: boolean;
 }): LocalPresence | undefined {
-	if (input.federated === true || input.external === true) {
+	const { federated = false, external = false } = input;
+	if (federated !== false || external !== false) {
 		return undefined;
 	}
 	const candidate = input.presence;

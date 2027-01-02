@@ -16,6 +16,16 @@ pub struct TlsaRecord {
     pub matching: u8,
     pub association: Vec<u8>,
 }
+impl TlsaRecord {
+    fn policy_line(&self) -> String {
+        let mut line = format!("{} {} {}", self.usage, self.selector, self.matching);
+        if !self.association.is_empty() {
+            line.push(' ');
+            line.push_str(&crate::smime::hex_lower(&self.association));
+        }
+        line
+    }
+}
 pub trait TlsaLookup: Send + Sync {
     fn lookup<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<TlsaAnswer, String>>;
 }
@@ -36,6 +46,8 @@ impl Default for Features {
         }
     }
 }
+type AuthenticatedTlsa = (Arc<super::dane::Policy>, Vec<String>);
+
 pub struct TransportSecurity {
     tlsa: Arc<dyn TlsaLookup>,
     features: RwLock<Features>,
@@ -150,6 +162,8 @@ impl TransportSecurity {
         host: &str,
         uri: &str,
         error: Option<&str>,
+        tlsa: Option<Vec<String>>,
+        mta: Option<&super::mtasts::Policy>,
     ) {
         if !self
             .features
@@ -160,7 +174,7 @@ impl TransportSecurity {
             return;
         }
         if let Some(r) = &self.reporter {
-            r.record(domain, host, uri, error).await;
+            r.record(domain, host, uri, error, tlsa, mta).await;
         }
     }
     pub(super) fn dane_enabled(&self) -> bool {
@@ -201,13 +215,18 @@ impl TransportSecurity {
     pub(super) async fn dane_policy(
         &self,
         host: &str,
-    ) -> Result<Option<Arc<super::dane::Policy>>, String> {
+    ) -> Result<Option<AuthenticatedTlsa>, String> {
         if !self.dane_enabled() {
             return Ok(None);
         }
         let answer = self.answer(host).await?;
-        Ok((answer.authenticated && !answer.records.is_empty())
-            .then(|| Arc::new(super::dane::Policy::new(answer.records))))
+        Ok(
+            (answer.authenticated && !answer.records.is_empty()).then(|| {
+                // Keep the published set before the verifier filters unusable records.
+                let lines = answer.records.iter().map(TlsaRecord::policy_line).collect();
+                (Arc::new(super::dane::Policy::new(answer.records)), lines)
+            }),
+        )
     }
 }
 fn unavailable(host: &str) -> String {

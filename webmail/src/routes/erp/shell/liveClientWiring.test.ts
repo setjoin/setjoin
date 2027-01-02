@@ -165,10 +165,112 @@ describe('/erp/shell live access', () => {
 		expect(screen.queryByRole('navigation')).toBeNull();
 	});
 
+	it('keeps one role check and the open module across unrelated host refreshes', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		let granted = true;
+		const liveClient = proxy({ ...client(), stillCurrent: () => granted });
+		const pending = Promise.withResolvers<string[]>();
+		liveClient.companyTxEnter.mockReturnValueOnce(pending.promise);
+		const data = { enabled: true, liveClient, snapshot: proxy(company('21', 'North')) };
+		const { container, rerender } = render(Page, { props: { data } });
+		await rerender({ data: { ...data } });
+		expect(liveClient.companyTxEnter).toHaveBeenCalledOnce();
+		pending.resolve(['sales']);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Sales' }));
+		await rerender({ data: { ...data } });
+		expect(container).toHaveTextContent('Quotations');
+		expect(liveClient.companyTxEnter).toHaveBeenCalledOnce();
+		granted = false;
+		await rerender({ data: { ...data } });
+		expect(screen.getByRole('status')).toHaveAttribute('data-state', 'stale');
+		expect(container).not.toHaveTextContent(/North|Quotations/);
+		expect(liveClient.companyTxEnter).toHaveBeenCalledOnce();
+	});
+
+	it('withholds live entry for a company ID outside signed i64', async () => {
+		const liveClient = client();
+		const snapshot = company('9223372036854775808', 'North');
+		render(Page, { props: { data: { enabled: true, liveClient, snapshot } } });
+		expect(await screen.findByText(/Please check your session/)).toBeVisible();
+		expect(liveClient.companyTxEnter).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ key: 'accountant', label: 'accountant', buttons: ['Accounting', 'Financial reports'] },
+		{ key: 'sales', label: 'sales', buttons: ['CRM', 'Sales'] },
+		{ key: 'purchasing', label: 'buyer', buttons: ['Purchasing'] },
+		{ key: 'inventory', label: 'warehouse', buttons: ['Inventory'] },
+		{ key: 'hr', label: 'hr', buttons: ['Human resources', 'Expenses'] },
+		{ key: 'group_consolidation_readonly', label: 'group-consolidation', buttons: ['Consolidation'] }
+	])('matches V030 $key only to the current company preview', async ({ key, label, buttons }) => {
+		const liveClient = client();
+		liveClient.companyTxEnter.mockResolvedValue([key]);
+		const bindings = [
+			{ ...north.bindings[0], role: label },
+			// Keep the second snapshot valid so it also goes through CompanyTx.
+			{ ...south.bindings[0], role: 'employee' }
+		];
+		const data = { enabled: true, liveClient, snapshot: { ...north, bindings } };
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(await screen.findByText('North')).toBeVisible();
+		expect(screen.getAllByRole('button').map(button => button.textContent?.trim())).toEqual(buttons);
+		if (key === 'group_consolidation_readonly') {
+			await fireEvent.click(screen.getByRole('button', { name: 'Consolidation' }));
+			expect(screen.getByRole('status')).toHaveTextContent('Read-only group financial statements.');
+			expect(container.querySelector('form, input, select, textarea, [contenteditable]')).toBeNull();
+		}
+
+		await rerender({ data: { ...data, snapshot: { ...south, bindings } } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(screen.queryByRole('navigation')).toBeNull();
+		expect(container).not.toHaveTextContent(/North|South|group financial statements/);
+		expect(liveClient.companyTxEnter.mock.calls).toEqual([
+			[{ tenantId, companyId: north.session.companyId }],
+			[{ tenantId, companyId: south.session.companyId }]
+		]);
+	});
+
+	it.each([
+		{ kind: 'unmapped keys', roles: ['viewer', 'approver', 'company_admin'] },
+		{ kind: 'preview labels', roles: ['buyer', 'warehouse', 'group-consolidation', 'cfo', 'production', 'employee'] },
+		{ kind: 'inexact keys', roles: ['Sales', 'inventory ', 'group_consolidation'] }
+	])('grants no live previews for $kind', async ({ roles }) => {
+		const liveClient = client();
+		liveClient.companyTxEnter.mockResolvedValue(roles);
+		const labels = ['buyer', 'warehouse', 'group-consolidation', 'cfo', 'production', 'employee', 'hr'];
+		const bindings = labels.map(role => ({ ...north.bindings[0], role }));
+		const snapshot = { ...north, bindings: [...north.bindings, ...bindings] };
+		const data = { enabled: true, liveClient, snapshot };
+		render(Page, { props: { data } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(screen.queryByRole('navigation')).toBeNull();
+		expect(screen.queryByText('North')).toBeNull();
+	});
+
+	it('requires own role keys even when the response supplies a membership check', async () => {
+		const liveClient = client();
+		const includes = vi.fn(() => true);
+		const read = vi.fn(() => 'sales');
+		const roles = Object.assign(['viewer'], { includes });
+		const accessor = Object.defineProperty(['viewer'], '0', { get: read });
+		liveClient.companyTxEnter.mockResolvedValueOnce(roles).mockResolvedValueOnce(accessor);
+		liveClient.currentCompanyRoles.mockResolvedValueOnce(accessor);
+		const { container, rerender } = render(Page, { props: { data: { enabled: true, liveClient, snapshot: north } } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(screen.queryByRole('navigation')).toBeNull();
+		await rerender({ data: { enabled: true, liveClient, snapshot: south } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(container).not.toHaveTextContent(/North|South/);
+		await rerender({ data: { enabled: true, liveClient } });
+		expect(await screen.findByText(/No ERP modules/)).toBeVisible();
+		expect(includes).not.toHaveBeenCalled();
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('hides the snapshot on failure, redacts details and retries with exact company IDs', async () => {
 		const liveClient = client();
 		liveClient.companyTxEnter.mockRejectedValueOnce(new Error('private detail'))
-			.mockResolvedValueOnce(['sales', 'buyer']);
+			.mockResolvedValueOnce(['sales', 'purchasing']);
 		const data = { enabled: true, liveClient, snapshot: north };
 		const { container } = render(Page, { props: { data } });
 		expect(await screen.findByRole('alert')).toHaveTextContent('Request failed');
@@ -286,7 +388,9 @@ describe('/erp/shell live access', () => {
 		expect(request).toHaveBeenCalledOnce();
 	});
 
-	it.each([new DOMException('Expired', 'AbortError'), new V030RequestError({ status: 403 })])(
+	it.each([
+		new DOMException('Expired', 'AbortError'), new V030RequestError({ status: 403 }), { status: 401 }, { status: 403 }
+	])(
 		'treats %s as stale without offering a retry', async error => {
 			const liveClient = client();
 			liveClient.companyTxEnter.mockRejectedValueOnce(error);

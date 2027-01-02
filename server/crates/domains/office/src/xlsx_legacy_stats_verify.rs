@@ -214,8 +214,8 @@ fn successor(
                     },
                 }
             }
-            match values.as_slice() {
-                &[x, _, tails] => {
+            match *values.as_slice() {
+                [x, _, tails] => {
                     *target = match tails.trunc() {
                         1.0 if x >= 0.0 => "T.DIST.RT",
                         2.0 if x >= 0.0 => "T.DIST.2T",
@@ -223,7 +223,7 @@ fn successor(
                     };
                     args.pop();
                 }
-                &[x, step] => {
+                [x, step] => {
                     if x == 0.0 || (step == 0.0 && name == "CEILING") {
                         return Ok(CellValue::Number(0.0));
                     }

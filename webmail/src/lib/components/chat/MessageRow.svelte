@@ -1,12 +1,21 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	// Design F1 grouping rule, exported so MessageList (its sole caller) computes
-	// showHeader without duplicating the 5-minute constant.
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
+	// The timeline and thread can both render the same root.
+	const pendingMutations = new SvelteSet<string>();
+	const pendingReactions = new SvelteSet<string>();
+	const pendingPins = new SvelteSet<string>();
+	const pendingSaves = new SvelteMap<string, symbol>();
+	const bookmarks = new SvelteMap<string, { views: number; saved: boolean }>();
+
+	// A null author ID is shared by remote senders and system markers.
 	export const GROUP_WINDOW_MS = 5 * 60 * 1000;
 	export function sameGroup(prev: { authorId: number | null; createdAt: string } | undefined, cur: { authorId: number | null; createdAt: string }): boolean {
-		if (!prev || prev.authorId !== cur.authorId) return false;
-		return new Date(cur.createdAt).getTime() - new Date(prev.createdAt).getTime() <= GROUP_WINDOW_MS;
+		if (!prev || cur.authorId == null || prev.authorId !== cur.authorId) return false;
+		const elapsed = Date.parse(cur.createdAt) - Date.parse(prev.createdAt);
+		return elapsed >= 0 && elapsed <= GROUP_WINDOW_MS;
 	}
 
 	// ponytail: one small fixed emoji set (M1 has no picker) — reused by the
@@ -29,10 +38,13 @@
 	// (react/reply/pin/save/translate/edit/delete, read receipts).
 	import { chatStore, chatErrorMessage, chatErrorReason, type StoreMessage } from '$lib/chat/store.svelte';
 	import { renderChatMarkdown } from '$lib/chat/markdown';
+	import { authGeneration } from '$lib/stores/auth';
+	import { untrack } from 'svelte';
+	import { get } from 'svelte/store';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
-	import { Avatar, Badge, Dialog, Button, showToast, type LocalPresence } from '$lib/components/ui';
+	import { Avatar, Badge, Dialog, Button, Spinner, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatRelativeTime, formatDateTime, localeCode, locale } from '$lib/i18n';
 	import MessageBodyPoll from './MessageBodyPoll.svelte';
@@ -75,9 +87,12 @@
 		onOpenThread?: (messageId: number) => void;
 	} = $props();
 
+	const rowKey = $derived(`${$authGeneration}:${channelId}:${message.messageId}`);
 	let editing = $state(false);
+	const mutationPending = $derived(pendingMutations.has(rowKey));
 	let draft = $state('');
 	let reactPopoverOpen = $state(false);
+	const reactionPending = $derived(pendingReactions.has(rowKey));
 	let moreOpen = $state(false);
 	let rootEl = $state<HTMLDivElement | undefined>();
 
@@ -100,62 +115,114 @@
 	// — admin-gating would make pin dead-on-arrival where users pin most.
 	// chatStore.conversations already carries `kind` (T5 envelope); no new
 	// prop needed to know it. ────────────────────────────────────────────
-	let convKind = $derived(chatStore.conversations.find((c) => c.channelId === channelId)?.kind ?? 'channel');
+	const conversation = $derived(chatStore.conversations.find((c) => c.channelId === channelId));
+	let convKind = $derived(conversation?.kind ?? 'channel');
+	const canRetry = $derived(isFailed && !!message.clientId && !conversation?.federatedRoomRemoved &&
+		!(convKind === 'channel' && conversation?.postPermission === 'admins' && !canModerate) &&
+		!(message.pendingAttachmentPayload?.length && (isFederatedRoom || !chatStore.attachmentsEnabled)));
 	let canPin = $derived(isLive && (convKind === 'channel' ? canModerate : true));
 	let canSave = $derived(isLive);
-	let canTranslate = $derived(isLive);
+	let canTranslate = $derived.by(() => isLive && !isPoll && !isCall && (!isQuarantined || quarantineRevealed));
 	let hasOverflow = $derived(canPin || canSave || canTranslate || canEdit || canDelete);
-	let saved = $state(false);
+	const saveOwner = Symbol();
+	const confirmedSave = $derived(bookmarks.get(rowKey)?.saved ?? false);
+	const saved = $derived(pendingSaves.get(rowKey) === saveOwner ? !confirmedSave : confirmedSave);
+	const pinPending = $derived(pendingPins.has(rowKey));
+	const savePending = $derived(pendingSaves.has(rowKey));
+
+	$effect(() => {
+		const key = rowKey;
+		untrack(() => {
+			const bookmark = bookmarks.get(key);
+			if (bookmark) bookmark.views++;
+			else bookmarks.set(key, { views: 1, saved: false });
+		});
+		return () => {
+			const bookmark = bookmarks.get(key);
+			if (bookmark && --bookmark.views === 0) bookmarks.delete(key);
+		};
+	});
 
 	async function doTogglePin(): Promise<void> {
+		if (pinPending || !canPin) return;
 		moreOpen = false;
-		const rows = chatStore.messagesByChannel[channelId];
+		const cid = channelId;
+		const generation = $authGeneration;
+		const rows = chatStore.messagesByChannel[cid];
 		if (!rows) return;
-		const idx = rows.findIndex((r) => r.messageId === message.messageId);
+		const key = rowKey;
+		pendingPins.add(key);
+		const id = message.messageId;
+		const idx = rows.findIndex((r) => r.channelId === cid && r.messageId === id);
+		const seq = rows[idx]?.seq;
 		const before = idx >= 0 ? rows[idx].pinned : undefined;
 		if (idx >= 0) rows[idx] = { ...rows[idx], pinned: !before };
+		function settle(pinned: StoreMessage['pinned']) {
+			const current = chatStore.messagesByChannel[cid];
+			if (!current || idx < 0 || generation !== get(authGeneration)) return;
+			const index = current.findIndex((r) => r.channelId === cid && r.messageId === id && r.seq === seq && r.pinned === !before);
+			if (index >= 0) current[index] = { ...current[index], pinned };
+		}
 		try {
-			const { pinned } = await chatApi.togglePin(message.messageId);
-			const cur = rows.findIndex((r) => r.messageId === message.messageId);
-			if (cur >= 0) rows[cur] = { ...rows[cur], pinned };
+			const { pinned } = await chatApi.togglePin(id);
+			settle(pinned);
 		} catch (err) {
-			const cur = rows.findIndex((r) => r.messageId === message.messageId);
-			if (cur >= 0) rows[cur] = { ...rows[cur], pinned: before };
+			settle(before);
 			// [UX #7/#14, pipeline review] doTogglePin used to re-throw into this
 			// bare onclick handler — an unhandled promise rejection with no user
 			// feedback. Toast instead, matching the standard chat error idiom.
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pendingPins.delete(key);
 		}
 	}
 
 	async function doToggleSave(): Promise<void> {
+		if (savePending || !canSave) return;
 		moreOpen = false;
-		const before = saved;
-		saved = !before;
+		const key = rowKey;
+		pendingSaves.set(key, saveOwner);
 		try {
 			const res = await chatApi.toggleSave(message.messageId);
-			saved = res.saved;
-		} catch {
-			saved = before;
+			const bookmark = bookmarks.get(key);
+			if (bookmark) bookmarks.set(key, { ...bookmark, saved: res.saved });
+		} catch (err) {
+			if (bookmarks.has(key)) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pendingSaves.delete(key);
 		}
 	}
 
 	// ── translate (reuse /assist) — A3 QoL Task 15 ──────────────────────
-	let showingTranslation = $state(false);
 	let translated = $state<string | null>(null);
+	const translationKey = $derived(JSON.stringify([channelId, message.messageId, message.body, isDeleted, $locale]));
+	let prevTranslationKey: string | undefined;
+	let translationRevision = 0;
+	$effect.pre(() => {
+		const key = translationKey;
+		if (prevTranslationKey !== undefined && key !== prevTranslationKey) {
+			translated = null;
+			translationRevision++;
+		}
+		prevTranslationKey = key;
+	});
+	$effect(() => () => { translationRevision++; });
 	async function doTranslate(): Promise<void> {
 		moreOpen = false;
+		const revision = ++translationRevision;
 		try {
-			translated = await chatStore.translateMessage(message.messageId, $locale);
-			showingTranslation = true;
+			const result = await chatStore.translateMessage(message.messageId, $locale);
+			if (revision === translationRevision) translated = result;
 		} catch (err) {
+			if (revision !== translationRevision) return;
 			// [UX #7/#14, pipeline review] was silent — the original body just
 			// kept showing with no signal the click did anything at all.
 			showToast(chatErrorMessage(err), { variant: 'danger' });
 		}
 	}
 	function showOriginal(): void {
-		showingTranslation = false;
+		translationRevision++;
+		translated = null;
 	}
 
 	// ── read receipts (DES-010, watermark projection) — A3 QoL Task 15 ──
@@ -189,27 +256,27 @@
 	let isDelivered = $derived(isMine && message.deliveredAt != null);
 	let channelReaderCount = $state<number | null>(null);
 	$effect(() => {
-		if (!isLatestMine || convKind !== 'channel') {
-			channelReaderCount = null;
-			return;
-		}
+		channelReaderCount = null;
+		if (!isLatestMine || convKind !== 'channel') return;
+		let current = true;
 		const cid = channelId;
 		const seq = message.seq;
 		const self = chatStore.selfUserId;
 		chatApi
 			.getChannelReaders(cid)
 			.then((readers) => {
+				if (!current) return;
 				channelReaderCount = readers.filter((r) => r.lastReadSeq >= seq && r.userId !== self).length;
 			})
 			.catch(() => {
-				channelReaderCount = null;
+				if (current) channelReaderCount = null;
 			});
+		return () => { current = false; };
 	});
 
 	// isCall selects the MessageBodyCall genre in the dispatch chain below;
 	// MessageAttachments re-derives isVoice from `message.msgType` itself
-	// (it renders unconditionally and self-gates — nothing left in MessageRow
-	// needs to know whether a given row is a voice message).
+	// when the row can display attachments.
 	let isCall = $derived(message.msgType === 'call');
 
 	// ── federated-DM sender badge (Pillar C1 Task 3, ExternalSenderBanner
@@ -280,10 +347,11 @@
 		to: string;
 	}
 	let gapMarker = $derived.by((): FederationGapBody | null => {
-		if (message.msgType !== 'system') return null;
+		if (message.msgType !== 'system' || isDeleted || isQuarantined) return null;
 		try {
 			const parsed = JSON.parse(message.body) as Partial<FederationGapBody>;
-			if (parsed.kind === 'federation_gap' && typeof parsed.from === 'string' && typeof parsed.to === 'string') {
+			if (parsed.kind === 'federation_gap' && typeof parsed.from === 'string' && typeof parsed.to === 'string' &&
+				Date.parse(parsed.from) <= Date.parse(parsed.to)) {
 				return parsed as FederationGapBody;
 			}
 		} catch {
@@ -353,22 +421,30 @@
 	let unfurlCollapsed = $state(false);
 
 	function startEdit(): void {
+		if (!canEdit || mutationPending) return;
 		draft = message.body;
 		editing = true;
 	}
 
 	async function saveEdit(): Promise<void> {
-		const body = draft.trim();
+		if (!editing || !canEdit || mutationPending) return;
+		const submitted = draft;
+		const body = submitted.trim();
 		if (!body) return;
+		const generation = $authGeneration;
+		const key = rowKey;
+		pendingMutations.add(key);
 		// A4a Task 13: the store re-throws (chatStore.editMessage has no
 		// try/catch of its own) — a gxp channel's BZ193 used to leave the edit
 		// box just sitting there with no signal at all. The box now STAYS OPEN
 		// on failure (editing is only ever set false on the success path).
 		try {
 			await chatStore.editMessage(channelId, message.messageId, body);
-			editing = false;
+			if (key === rowKey && draft === submitted) editing = false;
 		} catch (err) {
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pendingMutations.delete(key);
 		}
 	}
 
@@ -377,10 +453,16 @@
 	}
 
 	async function doDelete(): Promise<void> {
+		if (!canDelete || mutationPending) return;
+		const generation = $authGeneration;
+		const key = rowKey;
+		pendingMutations.add(key);
 		try {
 			await chatStore.deleteMessage(channelId, message.messageId);
 		} catch (err) {
-			showToast(chatErrorMessage(err), { variant: 'danger' });
+			if (generation === get(authGeneration)) showToast(chatErrorMessage(err), { variant: 'danger' });
+		} finally {
+			pendingMutations.delete(key);
 		}
 	}
 
@@ -392,7 +474,12 @@
 	// confirm dialog ever existed there, and this task does not add one
 	// outside the federated-room context).
 	let showDeleteConfirm = $state(false);
+	$effect.pre(() => {
+		if (!canDelete || !isFederatedRoom) showDeleteConfirm = false;
+		if (!canEdit) editing = false;
+	});
 	function requestDelete(): void {
+		if (!canDelete || mutationPending) return;
 		if (isFederatedRoom) {
 			showDeleteConfirm = true;
 		} else {
@@ -405,12 +492,26 @@
 	}
 
 	async function react(emoji: string): Promise<void> {
+		// A rollback restores every reaction on this row, so other emoji must wait too.
+		if (!canReact || reactionPending) return;
+		const key = rowKey;
+		pendingReactions.add(key);
 		reactPopoverOpen = false;
-		await chatStore.toggleReaction(channelId, message.messageId, emoji);
+		try {
+			await chatStore.toggleReaction(channelId, message.messageId, emoji);
+		} catch (err) {
+			if (!rootEl?.isConnected) return;
+			// A lost toggle receipt can mean the change was already applied.
+			const guidance = t('chat.row.reactionUnconfirmed');
+			const reason = err instanceof chatApi.ChatError ? chatErrorReason(err.code) : undefined;
+			showToast(reason ? `${guidance} ${reason}` : guidance, { variant: 'danger' });
+		} finally {
+			pendingReactions.delete(key);
+		}
 	}
 
 	function retry(): void {
-		if (message.clientId) chatStore.retry(message.clientId);
+		if (canRetry && message.clientId) chatStore.retry(message.clientId);
 	}
 
 	function discard(): void {
@@ -427,11 +528,13 @@
 	// absolute locale clock time beyond 24h — day grouping is MessageList's
 	// date-divider job, not this row's.
 	function formatTime(iso: string): string {
-		const diffSec = (Date.now() - new Date(iso).getTime()) / 1000;
+		const time = Date.parse(iso);
+		if (!Number.isFinite(time)) return '';
+		const diffSec = (Date.now() - time) / 1000;
 		if (diffSec < 60) return t('chat.time.justNow');
 		if (diffSec < 3600) return formatRelativeTime(-Math.round(diffSec / 60), 'minute');
 		if (diffSec < 86400) return formatRelativeTime(-Math.round(diffSec / 3600), 'hour');
-		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
+		return new Intl.DateTimeFormat(localeCode(), { hour: '2-digit', minute: '2-digit' }).format(time);
 	}
 
 	$effect(() => {
@@ -459,8 +562,7 @@
 	// Attachment resolution (node-meta -> content-blob) + the voice/image/
 	// file/lightbox rendering all live in MessageAttachments.svelte now (see
 	// $lib/components/chat/MessageAttachments.svelte) — MessageRow just
-	// mounts it unconditionally below; it self-gates on `message.attachments`/
-	// `message.msgType` and renders nothing for a plain text row.
+	// mounts it for visible content and skips deleted or hidden attachments.
 </script>
 
 {#if message.msgType === 'system'}
@@ -512,7 +614,9 @@
 		</span>
 	{/if}
 
-	{#if isQuarantined && !quarantineRevealed}
+	{#if isDeleted}
+		<p class="ml__body mrow__deleted">{t('chat.row.deleted')}</p>
+	{:else if isQuarantined && !quarantineRevealed}
 		<div class="mrow__quarantine" data-testid="quarantine-banner">
 			<Icon name="AlertTriangle" size={14} />
 			<span class="mrow__quarantine-text">{t('chat.row.quarantineWarning', { domain: federatedDomain })}</span>
@@ -525,8 +629,6 @@
 				{t('chat.row.quarantineReveal')}
 			</button>
 		</div>
-	{:else if isDeleted}
-		<p class="ml__body mrow__deleted">{t('chat.row.deleted')}</p>
 	{:else if editing}
 		<div class="mrow__edit">
 			{#if isFederatedRoom}
@@ -534,7 +636,7 @@
 			{/if}
 			<textarea class="mrow__edit-input" bind:value={draft} rows="2"></textarea>
 			<div class="mrow__edit-actions">
-				<button type="button" class="mrow__btn" onclick={saveEdit}>{t('common.save')}</button>
+				<button type="button" class="mrow__btn" disabled={mutationPending} onclick={saveEdit}>{t('common.save')}</button>
 				<button type="button" class="mrow__btn" onclick={cancelEdit}>{t('common.cancel')}</button>
 			</div>
 		</div>
@@ -551,7 +653,7 @@
 		{/if}
 		<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 		<p class="ml__body">{@html renderChatMarkdown(message.body)}{#if message.editedAt}<span class="mrow__edited"> {t('chat.row.edited')}</span>{/if}</p>
-		{#if showingTranslation && translated != null}
+		{#if translated != null}
 			<div class="mrow__translation">
 				<p class="mrow__translation-text">{translated}</p>
 				<button type="button" class="mrow__btn" onclick={showOriginal}>{t('chat.row.showOriginal')}</button>
@@ -583,17 +685,19 @@
 		{/if}
 	{/if}
 
-	{#if !isQuarantined || quarantineRevealed}
+	{#if !isDeleted && (!isQuarantined || quarantineRevealed)}
 		<MessageAttachments {message} />
 	{/if}
 
-	{#if message.reactions.length > 0}
+	{#if canReact && message.reactions.length > 0}
 		<div class="mrow__reactions">
 			{#each message.reactions as r (r.emoji)}
 				<button
 					type="button"
 					class="mrow__pill"
 					class:mine={r.mine}
+					aria-pressed={r.mine}
+					disabled={reactionPending}
 					onclick={() => react(r.emoji)}
 				>
 					{r.emoji} {r.count}
@@ -636,7 +740,7 @@
 			{#if failedReason}
 				<span class="mrow__failed-reason">{failedReason}</span>
 			{/if}
-			<button type="button" class="mrow__btn" aria-label={t('common.retry')} onclick={retry}>
+			<button type="button" class="mrow__btn" aria-label={t('common.retry')} disabled={!canRetry} onclick={retry}>
 				<Icon name="RotateCcw" size={14} />
 				{t('common.retry')}
 			</button>
@@ -653,14 +757,20 @@
 						type="button"
 						class="mrow__action"
 						aria-label={t('chat.row.react')}
+						aria-busy={reactionPending}
+						disabled={reactionPending}
 						onclick={() => (reactPopoverOpen = !reactPopoverOpen)}
 					>
-						<Icon name="Smile" size={14} />
+						{#if reactionPending}
+							<Spinner size={16} label={t('common.loading')} />
+						{:else}
+							<Icon name="Smile" size={14} />
+						{/if}
 					</button>
 					{#if reactPopoverOpen}
 						<div class="mrow__react-popover" role="menu">
 							{#each COMMON_EMOJI as emoji (emoji)}
-								<button type="button" class="mrow__emoji-btn" role="menuitem" onclick={() => react(emoji)}>{emoji}</button>
+								<button type="button" class="mrow__emoji-btn" role="menuitem" disabled={reactionPending} onclick={() => react(emoji)}>{emoji}</button>
 							{/each}
 						</div>
 					{/if}
@@ -689,12 +799,12 @@
 					{#if moreOpen}
 						<div class="mrow__more-menu" role="menu">
 							{#if canPin}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={doTogglePin}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={pinPending} onclick={doTogglePin}>
 									{message.pinned ? t('chat.row.unpin') : t('chat.row.pin')}
 								</button>
 							{/if}
 							{#if canSave}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={doToggleSave}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={savePending} onclick={doToggleSave}>
 									{saved ? t('chat.row.unsave') : t('chat.row.save')}
 								</button>
 							{/if}
@@ -704,12 +814,12 @@
 								</button>
 							{/if}
 							{#if canEdit}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={() => { startEdit(); moreOpen = false; }}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { if (mutationPending) return; startEdit(); moreOpen = false; }}>
 									{t('common.edit')}
 								</button>
 							{/if}
 							{#if canDelete}
-								<button type="button" class="mrow__more-item" role="menuitem" onclick={() => { moreOpen = false; requestDelete(); }}>
+								<button type="button" class="mrow__more-item" role="menuitem" disabled={mutationPending} onclick={() => { if (mutationPending) return; moreOpen = false; requestDelete(); }}>
 									{t('common.delete')}
 								</button>
 							{/if}
@@ -879,6 +989,11 @@
 	.mrow__action:hover,
 	.mrow__btn:hover {
 		background: var(--surface-hover);
+	}
+	.mrow__pill:disabled,
+	.mrow__action:disabled,
+	.mrow__emoji-btn:disabled {
+		cursor: wait;
 	}
 	.mrow__react-wrap {
 		position: relative;

@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { user, checkAuth, authIdentity, authGeneration } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
@@ -52,9 +52,11 @@
 
 	// ── Profile state ──
 	let displayName = $state('');
-	let profileSaving = $state(false);
+	let profileSave = $state<{ request: AbortController; name: string } | null>(null);
 	let profileError = $state('');
-	const savedDisplayName = $derived($user?.displayName || ($user?.email?.split('@')[0] ?? ''));
+	let savedDisplayName = $state('');
+	let profileOwner: string | null = null;
+	onDestroy(() => profileSave?.request.abort());
 
 	// ── Appearance & language state ──
 	let theme = $state('light');
@@ -145,7 +147,6 @@
 		if (methods.length === 0 && passkeyState === 'ready' && totpEnabled === false) methods.push('password');
 		return methods;
 	});
-	const canAddPasskey = $derived(passkeyState === 'ready' && !addingPasskey && reauthMethods.length > 0 && !reauthOpen);
 
 	// MFA de-enrollment step-up form: password + code (TOTP or recovery) and a
 	// typed confirmation before the server will remove the factor.
@@ -156,6 +157,9 @@
 	const totpRemoveReady = $derived(
 		totpRemovePassword.length > 0 && totpRemoveCode.trim().length > 0 && totpRemoveConfirm === 'REMOVE'
 	);
+	const mfaIdle = $derived(!addingPasskey && !totpLoading && !totpSetup.secret && !reauthOpen && !totpRemoveOpen);
+	const canEnroll = $derived(mfaIdle && reauthMethods.length > 0);
+	const canAddPasskey = $derived(passkeyState === 'ready' && canEnroll);
 
 	let userEmail = $derived($user?.email ?? '');
 
@@ -169,7 +173,8 @@
 		return e5Active ? e5ui.settings.view() : null;
 	});
 	const unsavedGuard = useUnsavedGuard(
-		() => Boolean(e5SettingsView?.dirty) || displayName !== savedDisplayName
+		() => Boolean(e5SettingsView?.dirty) || displayName !== savedDisplayName ||
+			(profileSave !== null && displayName !== profileSave.name)
 	);
 	const e5SaveConfigured = $derived(e5ui.settingsSaver !== null);
 	// Crossed-settings explanation (CAS-E5-CROSSED-NETWORK-ATTACHMENT): composed
@@ -261,7 +266,8 @@
 		return ATTACHMENT_PREFETCH_VALUES.map((value) => ({ value, label: t(`offline.e5.settings.att.${value}`) }));
 	}
 	async function e5SavePrefs(): Promise<void> {
-		if (!e5SaveConfigured) return;
+		if (!e5SaveConfigured || optInBusy || e5SettingsView?.pending) return;
+		offlineLive = '';
 		const ok = await e5ui.submitSettings();
 		if (ok) {
 			// Single-announcer contract: this page's ONE polite live region
@@ -283,8 +289,17 @@
 			snoozeMorning = localStorage.getItem('sj-snooze-morning') || '8:00';
 			keyboardShortcuts = localStorage.getItem('sj-keyboard-shortcuts') !== 'false';
 
-			// Prefer the saved display name from the server; fall back to the email local-part.
-			displayName = $user?.displayName || ($user?.email?.split('@')[0] ?? '');
+			const name = $user?.displayName || ($user?.email?.split('@')[0] ?? '');
+			if (profileOwner !== accountIdentity) {
+				untrack(() => profileSave?.request.abort());
+				profileSave = null;
+				profileError = '';
+				profileOwner = accountIdentity;
+				displayName = name;
+			} else if (untrack(() => !profileSave && displayName === savedDisplayName)) {
+				displayName = name;
+			}
+			savedDisplayName = name;
 		}
 		// Sync TOTP status from auth store (server-enforced state)
 		totpEnabled = typeof $user?.totp_enabled === 'boolean' ? $user.totp_enabled : null;
@@ -332,25 +347,31 @@
 
 	// ── Profile ──
 	async function saveProfile() {
-		profileSaving = true;
+		if (profileSave) return;
+		const request = new AbortController();
+		profileSave = { request, name: displayName };
 		profileError = '';
 		try {
 			await httpRequest('/api/user/profile', {
 				method: 'POST',
+				signal: request.signal,
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ display_name: displayName }),
+				body: JSON.stringify({ display_name: profileSave.name }),
 				onError: async (res) => {
 					const d = (await res.json().catch(() => ({}))) as { error?: string };
 					return d.error || 'Failed to save profile';
 				}
 			});
+			if (request.signal.aborted) return;
 			await checkAuth(); // refresh $user so the new display name shows immediately
+			if (request.signal.aborted) return;
 			showToast(t('settings.profile_saved'));
 		} catch (err) {
+			if (request.signal.aborted) return;
 			profileError = parseError(err).message;
 			logger.error('settings: profile save failed', err);
 		} finally {
-			profileSaving = false;
+			if (profileSave?.request === request) profileSave = null;
 		}
 	}
 
@@ -396,10 +417,10 @@
 			await loadPasskeys();
 		} catch (err) {
 			if (gen !== mfaGeneration) return;
+			heldReauthToken = '';
 			if (err instanceof ReauthRequiredError) {
 				// The re-auth proof is missing, stale, or already consumed:
 				// open the shared handoff for a fresh webauthn.register proof.
-				heldReauthToken = '';
 				reauthOperation = 'webauthn.register';
 				reauthOpen = true;
 				return;
@@ -417,25 +438,22 @@
 	}
 
 	async function handleReauthProof(proof: { method: ReauthProofMethod; token: string }) {
-		const gen = mfaGeneration;
+		if (!reauthOpen || !reauthOperation) return;
 		heldReauthToken = proof.token;
 		const operation = reauthOperation;
 		reauthOpen = false;
 		reauthOperation = null;
-		if (gen !== mfaGeneration) return;
 		// Retry the gated action with the fresh proof through the same
 		// handlers, so a stale-proof loop reopens the handoff honestly (§4.3).
 		if (operation === 'webauthn.register') {
 			await beginPasskeyEnrollment();
 		} else if (operation === 'totp.enroll' || operation === 'totp.replace') {
 			await runSetupWithProof();
-		} else {
-			await runConfirmWithProof();
 		}
 	}
 
 	async function handleSetupTOTP() {
-		if (totpEnabled !== false || totpLoading || reauthOpen || !reauthMethods.length) return;
+		if (totpEnabled !== false || !canEnroll) return;
 		// Setup is only offered while no authenticator is enabled on this page,
 		// so the gated arm is a first enrollment (§1.3 totp.enroll).
 		heldReauthToken = '';
@@ -460,6 +478,7 @@
 				reauthOpen = true;
 				return;
 			}
+			heldReauthToken = '';
 			totpError = 'settings.authenticator.setup_failed';
 		} finally {
 			if (gen === mfaGeneration) totpLoading = false;
@@ -491,8 +510,9 @@
 		} catch (e) {
 			if (gen !== mfaGeneration) return;
 			if (e instanceof ReauthRequiredError) {
-				// The proof is missing, stale, or was consumed: reopen the
-				// handoff for a fresh one — the typed code is kept and retried.
+				// A fresh grant starts a new enrollment. Discard the old binding and code.
+				totpSetup = { secret: '', provisioningUri: '' };
+				totpConfirmCode = '';
 				heldReauthToken = '';
 				reauthOperation = 'totp.enroll';
 				reauthOpen = true;
@@ -513,7 +533,7 @@
 	}
 
 	function handleRemoveTOTP() {
-		if (totpEnabled !== true || totpLoading || totpRemoveOpen) return;
+		if (totpEnabled !== true || !mfaIdle) return;
 		resetRemoval();
 		totpRemoveOpen = true;
 	}
@@ -542,7 +562,7 @@
 	}
 
 	async function changeOptIn(checked: boolean, requestApproval = false) {
-		if (optInBusy) return;
+		if (optInBusy || e5SettingsView?.pending) return;
 		const session = $jmapSession;
 		const epoch = $authGeneration;
 		const account = accountIdentity;
@@ -553,10 +573,11 @@
 		if (!session?.effectiveCapabilities || !account || !device) return;
 		optInBusy = true;
 		optInError = '';
+		offlineLive = '';
 		try {
-			if (await readOwnDeviceId() !== device || !current()) return;
+			if (await readOwnDeviceId() !== device || !current()) throw new Error('Device changed');
 			const reply = await offlineOptIn(checked);
-			if (!current() || await readOwnDeviceId() !== device || !current()) return;
+			if (!current() || await readOwnDeviceId() !== device || !current()) throw new Error('Device changed');
 			const next = parsePreviewProjection(reply.effectiveCapabilities?.offline);
 			if (!next || !session?.effectiveCapabilities || next.optIn !== checked) throw new Error('Invalid device response');
 			jmapSession.set({ ...session, effectiveCapabilities: {
@@ -574,17 +595,20 @@
 		}
 	}
 
+	let prevKey: string | null = null;
+	onDestroy(() => { windowPref = undefined; });
 	$effect(() => {
-		void $authGeneration;
-		if (!bridgePresent || !offlineCaps?.allowed || !offlineOptedIn) {
+		const key = bridgePresent && offlineCaps?.allowed && offlineOptedIn
+			? JSON.stringify([accountIdentity, $authGeneration, policyDays]) : null;
+		if (key === prevKey) return;
+		prevKey = key;
+		if (key === null) {
 			windowPref = undefined;
 			return;
 		}
-		let active = true;
-		const pref = new WindowPreference(() => active && !e5Active && !!offlineCaps?.allowed);
+		const pref: WindowPreference = new WindowPreference(() => windowPref === pref && !e5Active && !!offlineCaps?.allowed);
 		windowPref = pref;
 		void pref.load().catch(() => { /* loadFailed provides inline retry */ });
-		return () => { active = false; };
 	});
 
 	const enrolledDate = $derived($user?.totp_enabled_at);
@@ -604,8 +628,8 @@
 					<Input label={t('settings.display_name')} bind:value={displayName} />
 					<Input label={t('login.email')} value={userEmail} mono disabled hint={t('settings.email_disabled_hint')} />
 					<div class="sj-span-all">
-						<Button variant="secondary" size="sm" onclick={saveProfile} disabled={profileSaving}>
-							{profileSaving ? 'Saving…' : t('settings.save_profile')}
+						<Button variant="secondary" size="sm" onclick={saveProfile} disabled={!!profileSave}>
+							{profileSave ? 'Saving…' : t('settings.save_profile')}
 						</Button>
 						{#if profileError}
 							<p class="sj-settings-error" role="alert">{profileError}</p>
@@ -763,11 +787,11 @@
 					{t('settings.authenticator.review')}
 				</Button>
 				{#if totpEnabled === false && !totpSetup.secret}
-					<Button variant="secondary" size="sm" onclick={handleSetupTOTP} disabled={totpLoading || reauthOpen || !reauthMethods.length}>
+					<Button variant="secondary" size="sm" onclick={handleSetupTOTP} disabled={!canEnroll}>
 						{totpLoading ? t('mfa.enroll_setting_up') : t('settings.authenticator.setup')}
 					</Button>
 				{:else if totpEnabled}
-					<Button variant="secondary" size="sm" onclick={handleRemoveTOTP} disabled={totpLoading || totpRemoveOpen}>
+					<Button variant="secondary" size="sm" onclick={handleRemoveTOTP} disabled={!mfaIdle}>
 						{t('settings.authenticator.disable')}
 					</Button>
 				{/if}
@@ -873,7 +897,7 @@
 							<Switch
 								label={t('settings.offline.opt_in_label')}
 								bind:checked={offlineOptedIn}
-								disabled={optInBusy || !boundDevice || !syncProjection}
+								disabled={optInBusy || e5SettingsView?.pending || !boundDevice || !syncProjection}
 								onchange={(e) => changeOptIn(e.currentTarget.checked)}
 							/>
 							{#if !boundDevice || !syncProjection}
@@ -952,7 +976,7 @@
 									variant="secondary"
 									size="sm"
 									data-testid="e5-save-prefs"
-									disabled={e5SettingsView.pending || !e5SaveConfigured || !e5SettingsView.dirty}
+									disabled={optInBusy || e5SettingsView.pending || !e5SaveConfigured || !e5SettingsView.dirty}
 									onclick={e5SavePrefs}
 								>
 									{e5SettingsView.pending ? t('offline.e5.settings.pending') : t('offline.e5.settings.save')}
@@ -989,9 +1013,12 @@
 							variant="primary"
 							size="sm"
 							aria-label={t('settings.offline.request_approval')}
-							disabled={optInBusy || !boundDevice || !syncProjection}
+							disabled={optInBusy || e5SettingsView?.pending || !boundDevice || !syncProjection}
 							onclick={() => changeOptIn(true, true)}
 						>{t('settings.offline.request_approval')}</Button>
+						{#if optInError}
+							<p role="alert" class="sj-offline-card__opt-in-error">{optInError}</p>
+						{/if}
 					</div>
 				{:else if offlineCaps.approvalState === 'denied'}
 					<!-- DENIED: matter-of-fact, neutral — NOT alarming -->

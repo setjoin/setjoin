@@ -20,6 +20,8 @@ describe('W16 T32 personal migration', () => {
 		});
 		const reply = { ...scope, step: 'test', outcome: 'confirmed' } as const;
 		expect(sourceStatus(scope, false, reply).testPassed).toBe(true);
+		const revision = Number.MAX_SAFE_INTEGER + 1;
+		expect(sourceStatus({ ...scope, revision }, false, { ...reply, revision }).testPassed).toBe(false);
 		for (const change of [{ revision: 4 }, { revision: 5 }, { request: 3 }]) {
 			expect(sourceStatus({ ...scope, ...change }, false, reply).testPassed).toBe(false);
 		}
@@ -59,6 +61,20 @@ describe('W16 T32 personal migration', () => {
 				.toMatchObject({ next: 'check-status', actions: [], createOnRestore: false });
 			expect(personalMigration({ ...input, latest: { ...lastVerified, id: '74' } }).next).toBe('review-result');
 			expect(personalMigration({ lastVerified, latest: lastVerified }).next).toBe('review-result');
+		}
+	});
+
+	it('never reopens a terminal job when a late running receipt arrives', () => {
+		for (const status of ['completed', 'failed', 'cancelled'] as const) {
+			const lastVerified = { ...latest, status };
+			for (const created of [undefined, 'unconfirmed'] as const) {
+				expect(personalMigration({ lastVerified, latest, created })).toMatchObject({
+					jobId: latest.id, phase: status, stale: true, next: 'check-status', actions: []
+				});
+			}
+			expect(personalMigration({ lastVerified, latest: { ...latest, id: '74' } })).toMatchObject({
+				jobId: '74', stale: false, next: 'track', actions: ['pause', 'cancel']
+			});
 		}
 	});
 
@@ -113,17 +129,28 @@ describe('W16 T52 assessment scope', () => {
 	} as const;
 
 	it('clears historical evidence and decisions across projects, runs, generations and late replies', () => {
+		const generation = Number.MAX_SAFE_INTEGER + 1;
+		const selected = { ...run, generation };
+		expect(assessmentStatus({ ...input, selected, read: selected, review: { ...review, generation } }))
+			.toMatchObject({ evidenceRunId: null, confirmation: null });
 		for (const change of [{ projectId: 6 }, { runId: 20 }, { generation: 3 }, { request: 5 }]) {
 			const selected = { ...run, ...change };
-			expect(assessmentStatus({ ...input, selected })).toMatchObject({ evidenceRunId: null, confirmation: null });
+			expect(assessmentStatus({ ...input, selected })).toMatchObject({
+				status: 'loading', evidenceRunId: null, confirmation: null
+			});
 			expect(assessmentStatus({ ...input, selected, read: selected })).toMatchObject({
-				evidenceRunId: selected.runId, confirmation: null
+				status: 'ready', evidenceRunId: selected.runId, confirmation: null
 			});
 		}
 		for (const read of ['loading', 'empty', 'failed'] as const) {
 			expect(assessmentStatus({ ...input, read })).toMatchObject({ status: read, evidenceRunId: null, confirmation: null });
 		}
+		for (const read of ['ready', 'unexpected', null]) {
+			expect(assessmentStatus({ ...input, read: read as unknown as typeof run }))
+				.toMatchObject({ status: 'failed', evidenceRunId: null, confirmation: null });
+		}
 		expect(assessmentStatus({ ...input, allowed: false }).confirmation).toBeNull();
+		expect(assessmentStatus({ ...input, allowed: 'false' as unknown as boolean }).confirmation).toBeNull();
 		expect(assessmentStatus({ ...input, review: undefined }).confirmation).toBeNull();
 	});
 
@@ -141,7 +168,10 @@ describe('W16 T52 assessment scope', () => {
 			locale: 'de', documentLanguage: 'zh', publish: false, digestSource: digest.from,
 			confirmation: { projectId: 5, runId: 21, impact: 'delete-artifact' }
 		});
-		for (const value of ['', 'a'.repeat(63), 'A'.repeat(64), 'g'.repeat(64)]) {
+		const unverified = { ...digest, from: 'unknown' } as unknown as typeof digest;
+		expect(assessmentStatus({ ...input, review: { ...deletion, digest: unverified } }))
+			.toMatchObject({ invalidDigest: true, digestSource: null, confirmation: null });
+		for (const value of ['', 'a'.repeat(63), 'A'.repeat(64), 'g'.repeat(64), [digest.value] as unknown as string]) {
 			expect(assessmentStatus({ ...input, review: { ...deletion, digest: { ...digest, value } } }))
 				.toMatchObject({ invalidDigest: true, confirmation: null });
 		}
@@ -161,7 +191,13 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			const input = { ...dialog, choice: operation };
 			expect(mailboxTransfer({ ...input, selected: null }).canSubmit).toBe(false);
 			expect(mailboxTransfer({ ...input, allowed: false }).target).toBeNull();
+			expect(mailboxTransfer({ ...input, allowed: 'false' as unknown as boolean }).target).toBeNull();
 			expect(mailboxTransfer({ ...input, rows: [{ ...second, userId: 9 }] }).canSubmit).toBe(false);
+			const selected = { ...second, userId: Number.MAX_SAFE_INTEGER + 1 };
+			expect(mailboxTransfer({ ...input, selected, rows: [selected] }).canSubmit).toBe(false);
+			const rows = [second];
+			rows.length = 2;
+			expect(mailboxTransfer({ ...input, rows }).canSubmit).toBe(false);
 			expect(mailboxTransfer({ ...input, rows: [second, first] })).toMatchObject({
 				canSubmit: true, target: { id: 2, email: 'alex.second@example.test', userId: 4 }
 			});
@@ -196,6 +232,26 @@ describe('W16 T53 mailbox transfers and folders', () => {
 		expect(mailboxTransfer({ ...dialog, reply: { ...reply, imported: 0 } }).outcome).toBe('failed');
 		expect(mailboxTransfer({ ...dialog, reply: { ...reply, failed: [] } }).failed).toBe(0);
 		expect(mailboxTransfer({ ...dialog, reply: { ...reply, imported: -1 } }).outcome).toBe('unconfirmed');
+		const failed = new Array<typeof reply.failed[number]>(1);
+		expect(mailboxTransfer({ ...dialog, reply: { ...reply, failed } }))
+			.toMatchObject({ outcome: 'unconfirmed', failed: null, canSubmit: false });
+	});
+
+	it('withholds malformed import failures without projecting raw data into the receipt', () => {
+		const reply = { ...upload, outcome: 'confirmed', imported: 2 } as const;
+		for (const failure of [
+			{ index: -1, error: secret }, { index: 0.5, error: secret },
+			{ index: Number.MAX_SAFE_INTEGER + 1, error: secret },
+			{ index: secret as unknown as number, error: secret }, { error: null as unknown as string }
+		]) {
+			const result = mailboxTransfer({ ...dialog, reply: { ...reply, failed: [failure] } });
+			expect(result).toMatchObject({
+				outcome: 'unconfirmed', imported: null, failed: null, failures: null, file: choice.file, canSubmit: false
+			});
+			expect(JSON.stringify(result)).not.toContain(secret);
+		}
+		expect(mailboxTransfer({ ...dialog, reply: { ...reply, failed: [{ error: secret }] } }))
+			.toMatchObject({ outcome: 'partial', failures: [{ index: null, reason: 'import-failed' }] });
 	});
 
 	it('checks whole-mailbox export samples without inferring completeness from a download', () => {
@@ -205,6 +261,12 @@ describe('W16 T53 mailbox transfers and folders', () => {
 			exportFormat: 'eml', exportScope: 'whole-mailbox', sampleOwnership: 'unknown', completeExportVerified: false
 		});
 		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: [2, 2] } }).sampleOwnership).toBe('matched');
+		const scalar = '2' as unknown as readonly number[];
+		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: scalar } }).sampleOwnership).toBe('unknown');
+		const incomplete = [2];
+		incomplete.length = 2;
+		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: incomplete } }))
+			.toMatchObject({ sampleOwnership: 'unknown', completeExportVerified: false });
 		expect(mailboxTransfer({ ...input, reply: { ...reply, sampleMailboxIds: [2, 1] } }))
 			.toMatchObject({ sampleOwnership: 'mismatch', outcome: 'wrong-mailbox' });
 		expect(mailboxTransfer({ ...input, reply: { ...reply, outcome: 'rejected' } }))
@@ -218,6 +280,16 @@ describe('W16 T53 mailbox transfers and folders', () => {
 		expect(folderStatus(captured, { ...reply, mailboxId: 1 }, review))
 			.toMatchObject({ folders: [], deleteReview: null });
 		expect(folderStatus(captured, { ...captured, folders: null }, review))
+			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
+		const conflicting = [folder, { ...folder, path: 'Archive' }];
+		const incomplete = [folder];
+		incomplete.length = 2;
+		expect(folderStatus(captured, { ...reply, folders: incomplete }, review))
+			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
+		expect(folderStatus(captured, { ...reply, folders: conflicting }, review))
+			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
+		const path = '   ';
+		expect(folderStatus(captured, { ...reply, folders: [{ ...folder, path }] }, { ...review, path }))
 			.toMatchObject({ status: 'failed', folders: [], retryMailboxId: 2, deleteReview: null });
 		expect(folderStatus(captured, reply, review).deleteReview).toMatchObject({
 			folder: { path: folder.path }, descendants: 'removed', messages: 'retained'
@@ -243,6 +315,14 @@ describe('W16 T54 source configuration and batch start', () => {
 		expect(jobsStatus(2, null, none)).toMatchObject({ status: 'stale', showSetup: false, retry: true });
 		expect(jobsStatus(2, read, read)).toMatchObject({ status: 'stale', rows: jobs, updatedAt: read.at });
 		expect(jobsStatus(1, { ...read, rows: [jobs[0], jobs[0]] }).status).toBe('unread');
+		const rows = [jobs[0]];
+		rows.length = 2;
+		expect(jobsStatus(1, { ...read, rows })).toMatchObject({ status: 'unread', retry: true, rows: [] });
+		expect(jobsStatus(2, null, { ...read, rows }).status).toBe('unread');
+		for (const at of ['2024-02-30T12:00:00Z', '2024-06-15T12:00:00']) {
+			expect(jobsStatus(1, { ...read, at }).status).toBe('unread');
+			expect(jobsStatus(2, null, { ...read, at }).status).toBe('unread');
+		}
 	});
 
 	it('requires positive safe sequences for both the request and the stale snapshot', () => {
@@ -276,15 +356,19 @@ describe('W16 T54 source configuration and batch start', () => {
 	it('counts accepted IDs only and blocks replay of in-flight, partial, ambiguous and stale starts', () => {
 		const current = { ...scope, expected: 2 };
 		const reply = { ...scope, outcome: 'confirmed', status: 'pending', ids: ['73', 74] } as const;
+		expect(batchStart({ ...current, expected: Number.MAX_SAFE_INTEGER + 1 }, reply))
+			.toMatchObject({ status: 'unconfirmed', accepted: null });
 		expect(batchStart(current, reply)).toMatchObject({
 			status: 'accepted', accepted: ['73', '74'], count: 2, retainTargets: false
 		});
 		expect(batchStart(current, { ...reply, ids: [73] })).toMatchObject({
 			status: 'partial', count: 1, retainTargets: true, checkJobs: true, canResubmit: false
 		});
-		for (const ids of [[], [73, '73'], [0], [secret], [73, 74, 75]]) {
+		const incomplete = [73];
+		incomplete.length = 2;
+		for (const ids of [[], incomplete, [73, '73'], [0], [secret], [73, 74, 75]]) {
 			expect(batchStart(current, { ...reply, ids })).toMatchObject({
-				status: 'unconfirmed', count: null, accepted: null, checkJobs: true, canResubmit: false
+				status: 'unconfirmed', count: null, accepted: null, retainTargets: true, checkJobs: true, canResubmit: false
 			});
 		}
 		expect(batchStart(current, { ...reply, outcome: 'pending' }).canResubmit).toBe(false);
@@ -322,6 +406,12 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		}
 	});
 
+	it('refuses to append CSV pairs when the existing target list has a gap', () => {
+		const targets = [...existing];
+		targets.length += 1;
+		expect(migrationCsv(csv, context, targets, context)).toEqual({ ok: false, error: 'incomplete_targets' });
+	});
+
 	it('requires passwords only for applicable sources and rejects malformed files without echoing input', () => {
 		const text = 'source_email,target_email\na@example.test,b@example.test';
 		for (const source of ['imap', 'ews'] as const) {
@@ -342,13 +432,45 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		expect(cancellationStatus(batch, 'dismissed', list, true).canConfirm).toBe(false);
 		expect(cancellationStatus(batch, 'pending', list, true).canConfirm).toBe(false);
 		expect(cancellationStatus(batch, 'confirming', list, false).canConfirm).toBe(false);
+		const malformed = 'false' as unknown as boolean;
+		expect(cancelReview(list, 42, 'all', malformed).count).toBe(0);
+		expect(cancellationStatus(batch, 'confirming', list, malformed).canConfirm).toBe(false);
 		expect(cancelReview(jobsStatus(2, null, read), 43, 'all', true).count).toBe(0);
+	});
+
+	it('blocks cancellation with an incomplete selection or prior confirmation list', () => {
+		const ids = [1];
+		ids.length = 2;
+		for (const review of [cancelReview(list, 42, ids, true), cancelReview(list, 42, 'all', true, ids)]) {
+			expect(review.targets).toEqual([]);
+			expect(cancellationStatus(review, 'confirming', list, true).canConfirm).toBe(false);
+		}
+	});
+
+	it('does not reselect confirmed jobs or submit a subset when cancellation IDs are malformed', () => {
+		for (const ids of ['1' as unknown as number[], ['1'] as unknown as number[], [1, 0]]) {
+			expect(cancelReview(list, 42, 'all', true, ids).targets).toEqual([]);
+			expect(cancelReview(list, 42, ids, true).targets).toEqual([]);
+		}
+	});
+
+	it('keeps unknown cancellation outcomes pending for reconciliation', () => {
+		const reply = { batchId: 42, id: 1, status: 'unknown' as unknown as 'unconfirmed' };
+		const result = cancellationStatus(batch, 'finished', list, true, [reply]);
+		expect(result.items[0]).toEqual({ id: 1, status: 'unconfirmed' });
+		expect(result.remaining).toEqual([1, 2, 3]);
+		const fresh = jobsStatus(2, { ...read, sequence: 2 });
+		expect(cancellationStatus(batch, 'finished', fresh, true, [reply]).retry).toEqual([1, 2, 3]);
 	});
 
 	it('keeps conflicting cancellation replies unconfirmed in either order within one batch and job', () => {
 		const confirmed = { batchId: 42, id: 1, status: 'confirmed' } as const;
 		const rejected = { ...confirmed, status: 'rejected' } as const;
 		const duplicate = { ...confirmed, id: 2 } as const;
+		const incomplete = [confirmed];
+		incomplete.length = 2;
+		expect(cancellationStatus(batch, 'finished', list, true, incomplete))
+			.toMatchObject({ confirmed: [1], remaining: [2, 3] });
 		for (const replies of [[confirmed, rejected], [rejected, confirmed], [confirmed, rejected, confirmed]] as const) {
 			const result = cancellationStatus(batch, 'finished', list, true, [
 				...replies, duplicate, duplicate, { ...rejected, batchId: 41, id: 2 }

@@ -13,6 +13,20 @@ use tokio_util::sync::CancellationToken;
 
 struct GatewayStorageObjectStore(Arc<S3Store>);
 
+fn list_continuation(
+    previous: Option<&str>,
+    truncated: bool,
+    next: Option<String>,
+) -> Result<Option<String>, String> {
+    if !truncated {
+        return Ok(None);
+    }
+    let token = next
+        .filter(|token| !token.trim().is_empty() && Some(token.as_str()) != previous)
+        .ok_or("invalid storage listing continuation")?;
+    Ok(Some(token))
+}
+
 impl StorageObjectStore for GatewayStorageObjectStore {
     fn bucket_name(&self) -> String {
         self.0.bucket_name()
@@ -80,15 +94,25 @@ impl StorageObjectStore for GatewayStorageObjectStore {
         Box::pin(async move {
             let bucket = self.0.bucket().await?;
             let (page, code) = bucket
-                .list_page(String::new(), None, continuation_token, None, Some(1000))
+                .list_page(
+                    String::new(),
+                    None,
+                    continuation_token.clone(),
+                    None,
+                    Some(1000),
+                )
                 .await
                 .map_err(|e| e.to_string())?;
+            let next = list_continuation(
+                continuation_token.as_deref(),
+                page.is_truncated,
+                page.next_continuation_token,
+            )?;
             let items = page
                 .contents
                 .into_iter()
                 .map(|obj| (obj.key, obj.size as i64))
                 .collect();
-            let next = page.next_continuation_token.filter(|_| page.is_truncated);
             Ok(ObjectPage {
                 contents: items,
                 next_token: next,
@@ -550,6 +574,22 @@ mod tests {
     use hyper::{service::service_fn, Response};
     use hyper_util::rt::TokioIo;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn truncated_listings_require_an_advancing_token() {
+        for next in [None, Some(""), Some(" "), Some("current")] {
+            assert!(list_continuation(Some("current"), true, next.map(str::to_owned)).is_err());
+        }
+        assert!(list_continuation(None, true, None).is_err());
+        assert_eq!(
+            list_continuation(Some("current"), true, Some("next+/=".into())),
+            Ok(Some("next+/=".into()))
+        );
+        assert_eq!(
+            list_continuation(Some("current"), false, Some("current".into())),
+            Ok(None)
+        );
+    }
 
     #[tokio::test]
     async fn copy_blob_backfills_both_bare_and_prefixed_source_layouts() {

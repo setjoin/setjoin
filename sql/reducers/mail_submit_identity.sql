@@ -11,8 +11,12 @@ DECLARE
   v_shared text;
   v_behalf boolean;
   v_grant public.mailbox_delegates%ROWTYPE;
+  v_identity jsonb;
+  v_reserved boolean := p_lock AND NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
 BEGIN
-  IF p_lock THEN
+  -- SMTP already holds the complete ordered set. Never extend it by
+  -- selecting a newly elected primary or a replacement delegate here.
+  IF p_lock AND NOT v_reserved THEN
     PERFORM 1 FROM public.users WHERE id=p_user_id FOR SHARE;
     PERFORM 1 FROM public.mailboxes WHERE id=p_mailbox_id
       OR (user_id=p_user_id AND is_primary) ORDER BY id FOR UPDATE;
@@ -69,13 +73,26 @@ BEGIN
       RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
     END IF;
   END IF;
-  RETURN jsonb_build_object('actor_user_id',p_user_id,'submission_mailbox_id',p_mailbox_id,
+  v_identity := jsonb_build_object('actor_user_id',p_user_id,'submission_mailbox_id',p_mailbox_id,
     'personal_mailbox_id',v_personal,'mode',v_mode,'permission',v_grant.permission,
     'grant_instance',v_grant.grant_instance,'authorized_from',v_selector,'envelope_from',v_selector,
     'wire_from',CASE WHEN v_mode='send_on_behalf' THEN v_box.email ELSE v_shared END,
     'wire_from_name',CASE WHEN v_mode='owner' THEN v_actor.display_name
                           ELSE COALESCE(NULLIF(btrim(v_box.display_name),''),v_box.email) END,
     'sender_addr',CASE WHEN v_mode='send_on_behalf' THEN v_actor.email END);
+  IF v_reserved THEN
+    IF v_identity IS DISTINCT FROM
+       NULLIF(current_setting('app.smtp_submission_reservation',true),'')::jsonb->'authority' THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission identity changed';
+    END IF;
+    PERFORM public.smtp_submission_assert_target(v_box.domain_id,p_mailbox_id);
+    IF v_personal IS NOT NULL AND v_personal<>p_mailbox_id THEN
+      PERFORM public.smtp_submission_assert_target(
+        (SELECT domain_id FROM public.mailboxes WHERE id=v_personal AND user_id=p_user_id AND is_primary),
+        v_personal);
+    END IF;
+  END IF;
+  RETURN v_identity;
 END;
 $$;
 

@@ -97,7 +97,8 @@ BEGIN
   IF p_admin THEN
     -- A locked grant can expire while waiting. Check the entire active set
     -- again so a newly active restriction also vetoes the original grant.
-    SELECT bool_or(a.id = ANY(v_assignments)), bool_or(coalesce(a.domain_override, g.domain_scope) IS NOT NULL)
+    SELECT bool_or(a.id = ANY(v_assignments) AND 'mam.write' = ANY(g.permissions) AND a.scope_type IS NULL),
+           bool_or(coalesce(a.domain_override, g.domain_scope) IS NOT NULL)
       INTO v_authorized, v_restricted
       FROM public.admin_role_assignments a JOIN public.admin_role_groups g ON g.id = a.role_group_id
       WHERE a.user_id = v_actor
@@ -377,12 +378,59 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
-  IF (NEW.tenant_id,NEW.mailbox_id,NEW.user_id,NEW.device_id) IS DISTINCT FROM
-     (OLD.tenant_id,OLD.mailbox_id,OLD.user_id,OLD.device_id) THEN
+  -- A policy-only update must pass these checks even when no wipe field
+  -- changes. In particular, a V035 row has no recoverable wire binding.
+  IF (NEW.tenant_id,NEW.mailbox_id,NEW.user_id,NEW.device_id,NEW.company_id,
+      NEW.wire_device_id,NEW.enrollment_generation,NEW.revocation_generation) IS DISTINCT FROM
+     (OLD.tenant_id,OLD.mailbox_id,OLD.user_id,OLD.device_id,OLD.company_id,
+      OLD.wire_device_id,OLD.enrollment_generation,OLD.revocation_generation) THEN
     RAISE EXCEPTION 'Immutable EAS binding' USING ERRCODE='23514';
   END IF;
-  IF NEW.grant_generation < OLD.grant_generation THEN
+  IF NEW.grant_generation < OLD.grant_generation OR NEW.policy_key < OLD.policy_key
+     OR (OLD.has_been_active AND NOT NEW.has_been_active)
+     OR (OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS DISTINCT FROM OLD.revoked_at) THEN
     RAISE EXCEPTION 'Stale EAS grant' USING ERRCODE='23514';
+  END IF;
+  IF NEW.policy_version IS DISTINCT FROM OLD.policy_version THEN
+    IF OLD.policy_version IS NULL OR NEW.policy_version IS NULL OR NEW.policy_version <= OLD.policy_version
+       OR NEW.policy_status <> 'unprovisioned' OR OLD.revoked_at IS NOT NULL
+       OR NEW.policy_key <> OLD.policy_key OR NEW.has_been_active <> OLD.has_been_active
+       OR NEW.grant_generation - OLD.grant_generation <> 1 THEN
+      RAISE EXCEPTION 'Invalid EAS policy replacement' USING ERRCODE='23514';
+    END IF;
+    -- Recheck the administrative fence and the original owner after all
+    -- waits. Ordinary wipe authority deliberately allows disabled targets.
+    IF nullif(current_setting('app.current_device_id',true),'') IS NOT NULL
+       OR nullif(current_setting('app.current_impersonator_id',true),'') IS NOT NULL
+       OR nullif(current_setting('app.current_agent_grant_id',true),'') IS NOT NULL
+       OR public.ex13_lock_mailbox(OLD.mailbox_id,OLD.device_id,true) IS DISTINCT FROM OLD.user_id
+       OR NOT EXISTS (
+         SELECT 1 FROM public.mailboxes m
+         JOIN public.users u ON u.id=m.user_id AND u.domain_id=m.domain_id AND u.enabled
+         JOIN public.mailbox_lifecycle l ON l.mailbox_id=m.id AND l.binding_state='bound'
+           AND l.bound_user_id=u.id AND l.access_state='active'
+         JOIN public.devices d ON d.user_id=u.id AND d.id=OLD.device_id
+         WHERE m.id=OLD.mailbox_id AND m.domain_id=OLD.tenant_id AND m.user_id=OLD.user_id
+           AND m.enabled AND d.revoked_at IS NULL AND NOT d.wipe_requested
+           AND d.enroll_state IN ('approved','enrolled')
+       ) THEN
+      RAISE EXCEPTION 'Policy replacement denied' USING ERRCODE='42501';
+    END IF;
+  ELSIF NEW.policy_status IS DISTINCT FROM OLD.policy_status AND NEW.policy_status <> 'revoked' THEN
+    IF OLD.revoked_at IS NOT NULL OR NEW.grant_generation - OLD.grant_generation <> 1
+       OR NOT (
+         (OLD.policy_status = 'offered' AND NEW.policy_status = 'blocked'
+           AND NEW.policy_key = OLD.policy_key AND NEW.has_been_active = OLD.has_been_active)
+         OR (OLD.policy_status = 'offered' AND NEW.policy_status = 'active'
+           AND NEW.policy_key = OLD.policy_key + 1 AND NEW.has_been_active)
+         OR (OLD.policy_status IN ('active','unprovisioned') AND NEW.policy_status = 'offered'
+           AND NEW.policy_key = OLD.policy_key + 1 + OLD.policy_key % 2
+           AND NEW.has_been_active = OLD.has_been_active)
+       ) THEN
+      RAISE EXCEPTION 'Invalid EAS policy transition' USING ERRCODE='23514';
+    END IF;
+  ELSIF NEW.policy_key <> OLD.policy_key OR NEW.has_been_active <> OLD.has_been_active THEN
+    RAISE EXCEPTION 'Immutable EAS issuance history' USING ERRCODE='23514';
   END IF;
   IF (NEW.wipe_state,NEW.wipe_requested_by,NEW.wipe_requested_at,NEW.wipe_delivered_at,
       NEW.wipe_delivery_generation,NEW.wipe_acked_at,NEW.wipe_executed_at) IS NOT DISTINCT FROM
@@ -390,7 +438,7 @@ BEGIN
       OLD.wipe_delivery_generation,OLD.wipe_acked_at,OLD.wipe_executed_at) THEN
     RETURN NEW;
   END IF;
-  IF NEW.grant_generation IS DISTINCT FROM OLD.grant_generation + 1 THEN
+  IF NEW.grant_generation - OLD.grant_generation IS DISTINCT FROM 1 THEN
     RAISE EXCEPTION 'Invalid wipe generation' USING ERRCODE='23514';
   END IF;
   IF OLD.wipe_state = 'none' AND NEW.wipe_state = 'pending' AND NEW.wipe_delivered_at IS NULL THEN
@@ -441,28 +489,33 @@ $$;
 -- generation independently of the wire request. Only a positive correlated ACK
 -- maps to ack_wipe. On failure leave pending or redeliver at a fresh generation.
 -- Wipe transitions are independent of PolicyKey, even for revoked enrollments.
-CREATE OR REPLACE FUNCTION public.eas_partnership_apply(
-  p_mailbox_id bigint, p_device_id bigint, p_operation text,
-  p_grant_generation bigint, p_policy_key bigint DEFAULT NULL
-) RETURNS public.eas_device_partnerships LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+CREATE OR REPLACE FUNCTION public.eas_partnership_transition(
+  p_mailbox_id bigint, p_device_id bigint, p_operation text, p_grant_generation bigint,
+  p_policy_key bigint, p_company_id bigint, p_wire_device_id text,
+  p_enrollment_generation numeric, p_revocation_generation numeric, p_policy_version numeric
+) RETURNS public.eas_device_partnerships LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_actor bigint := nullif(current_setting('app.current_user_id',true),'')::bigint;
   v_tenant bigint := nullif(current_setting('app.current_tenant_id',true),'')::bigint;
   v_owner bigint;
   v_row public.eas_device_partnerships%ROWTYPE;
+  v_bound boolean := p_company_id IS NOT NULL;
   v_now timestamptz;
 BEGIN
   IF p_device_id IS NULL OR p_operation IS NULL OR p_operation NOT IN
-     ('offer','ack_policy','sync','request_wipe','deliver_wipe','ack_wipe','execute_wipe') THEN
+     ('offer','ack_policy','sync','block_policy','replace_policy',
+      'request_wipe','deliver_wipe','ack_wipe','execute_wipe') THEN
     RAISE EXCEPTION 'Invalid EAS operation' USING ERRCODE='BZ040', HINT='{"type":"invalidArguments"}';
   END IF;
   IF nullif(current_setting('app.current_impersonator_id',true),'') IS NOT NULL
-     OR nullif(current_setting('app.current_agent_grant_id',true),'') IS NOT NULL THEN
+     OR nullif(current_setting('app.current_agent_grant_id',true),'') IS NOT NULL
+     OR (p_operation IN ('block_policy','replace_policy') AND NOT v_bound)
+     OR (p_operation = 'replace_policy' AND nullif(current_setting('app.current_device_id',true),'') IS NOT NULL) THEN
     RAISE EXCEPTION 'Exchange access denied' USING ERRCODE='42501';
   END IF;
   v_owner := public.ex13_lock_mailbox(p_mailbox_id,p_device_id,
-                                      p_operation IN ('request_wipe','execute_wipe'),
+                                      p_operation IN ('request_wipe','execute_wipe','replace_policy'),
                                       p_operation IN ('deliver_wipe','ack_wipe'));
   SELECT e.* INTO v_row FROM public.eas_device_partnerships e
     WHERE e.tenant_id = v_tenant AND e.mailbox_id = p_mailbox_id
@@ -473,14 +526,30 @@ BEGIN
        OR p_policy_key IS DISTINCT FROM 0 THEN
       RAISE EXCEPTION 'Invalid initial EAS grant' USING ERRCODE='42501';
     END IF;
-    INSERT INTO public.eas_device_partnerships (tenant_id,mailbox_id,user_id,device_id)
-      VALUES (v_tenant,p_mailbox_id,v_owner,p_device_id) RETURNING * INTO v_row;
+    INSERT INTO public.eas_device_partnerships (tenant_id,mailbox_id,user_id,device_id,
+      company_id,wire_device_id,enrollment_generation,revocation_generation,policy_version)
+      VALUES (v_tenant,p_mailbox_id,v_owner,p_device_id,
+        p_company_id,p_wire_device_id,p_enrollment_generation,p_revocation_generation,p_policy_version)
+      RETURNING * INTO v_row;
   ELSE
     IF v_row.grant_generation IS DISTINCT FROM p_grant_generation THEN
       RAISE EXCEPTION 'Stale EAS grant' USING ERRCODE='42501';
     END IF;
-    IF p_operation IN ('offer','ack_policy','sync') THEN
-      IF v_row.wipe_state <> 'none' OR v_row.revoked_at IS NOT NULL THEN
+    -- Privileged wipe request and confirmation may still use the V035
+    -- entry point. A device cannot drop or reconstruct a missing binding.
+    IF (v_bound OR p_operation NOT IN ('request_wipe','execute_wipe')) AND (
+       (v_row.company_id,v_row.wire_device_id,v_row.enrollment_generation,v_row.revocation_generation)
+         IS DISTINCT FROM (p_company_id,p_wire_device_id COLLATE "C",p_enrollment_generation,p_revocation_generation)
+       OR (p_operation <> 'replace_policy' AND v_row.policy_version IS DISTINCT FROM p_policy_version)
+    ) THEN
+      RAISE EXCEPTION 'Stale EAS binding' USING ERRCODE='42501';
+    END IF;
+    IF p_operation <> 'sync' AND v_row.grant_generation = 9223372036854775807 THEN
+      RAISE EXCEPTION 'EAS grant exhausted' USING ERRCODE='42501';
+    END IF;
+    IF p_operation IN ('offer','ack_policy','sync','block_policy','replace_policy') THEN
+      IF v_row.wipe_state <> 'none' OR v_row.revoked_at IS NOT NULL
+         OR (v_row.policy_status = 'blocked' AND p_operation <> 'replace_policy') THEN
         RAISE EXCEPTION 'Device blocked' USING ERRCODE='42501';
       END IF;
       IF v_row.policy_key IS DISTINCT FROM p_policy_key THEN
@@ -490,12 +559,23 @@ BEGIN
         v_row.last_sync_at := v_now;
       ELSIF p_operation = 'offer' AND v_row.policy_status = 'offered' THEN
         RETURN v_row;
-      ELSIF (p_operation = 'offer' AND v_row.policy_key <= 4294967293)
-         OR (p_operation = 'ack_policy' AND v_row.policy_status = 'offered'
-             AND v_row.policy_key < 4294967295) THEN
+      ELSIF p_operation = 'replace_policy' AND p_policy_version > v_row.policy_version THEN
+        v_row.policy_version := p_policy_version;
+        v_row.policy_status := 'unprovisioned';
+      ELSIF p_operation = 'block_policy' AND v_row.policy_status = 'offered' THEN
+        v_row.policy_status := 'blocked';
+      ELSIF p_operation = 'offer' AND v_row.policy_status IN ('active','unprovisioned')
+            AND v_row.grant_generation <= 9223372036854775805
+            AND v_row.policy_key + v_row.policy_key % 2 <= 4294967293 THEN
+        -- Never reuse the unused even partner of a superseded odd offer.
+        -- Admit a new offer only when both it and its final key will fit.
+        v_row.policy_key := v_row.policy_key + 1 + v_row.policy_key % 2;
+        v_row.policy_status := 'offered';
+      ELSIF p_operation = 'ack_policy' AND v_row.policy_status = 'offered'
+            AND v_row.policy_key < 4294967295 THEN
         v_row.policy_key := v_row.policy_key + 1;
-        v_row.policy_key_generation := v_row.policy_key_generation + 1;
-        v_row.policy_status := CASE WHEN p_operation = 'offer' THEN 'offered' ELSE 'active' END;
+        v_row.policy_status := 'active';
+        v_row.has_been_active := true;
       ELSE
         RAISE EXCEPTION 'Invalid policy transition' USING ERRCODE='42501';
       END IF;
@@ -522,8 +602,9 @@ BEGIN
     END IF;
 
     UPDATE public.eas_device_partnerships e SET
-      policy_key = v_row.policy_key, policy_key_generation = v_row.policy_key_generation,
-      policy_status = v_row.policy_status, wipe_state = v_row.wipe_state,
+      policy_key = v_row.policy_key, policy_key_generation = v_row.policy_key,
+      policy_status = v_row.policy_status, policy_version = v_row.policy_version,
+      has_been_active = v_row.has_been_active, wipe_state = v_row.wipe_state,
       wipe_requested_at = v_row.wipe_requested_at, wipe_requested_by = v_row.wipe_requested_by,
       wipe_delivered_at = v_row.wipe_delivered_at, wipe_delivery_generation = v_row.wipe_delivery_generation,
       wipe_acked_at = v_row.wipe_acked_at, wipe_executed_at = v_row.wipe_executed_at,
@@ -535,9 +616,47 @@ BEGIN
   END IF;
   INSERT INTO public.mailbox_audit_log(mailbox_id, actor_user_id, action, details)
     VALUES (p_mailbox_id, v_actor, 'eas_' || p_operation,
-      jsonb_build_object('device',p_device_id,'generation',v_row.grant_generation,'wipe',v_row.wipe_state));
+      jsonb_build_object('device',p_device_id,'generation',v_row.grant_generation,'wipe',v_row.wipe_state,
+                         'policyStatus',v_row.policy_status,'policyVersion',v_row.policy_version));
   PERFORM public.app_notify('eas:' || p_mailbox_id, '{"event":"partnership_changed"}');
   RETURN v_row;
+END;
+$$;
+
+-- Keep the V035 signature, including the optional key for wipe commands.
+CREATE OR REPLACE FUNCTION public.eas_partnership_apply(
+  p_mailbox_id bigint, p_device_id bigint, p_operation text,
+  p_grant_generation bigint, p_policy_key bigint DEFAULT NULL
+) RETURNS public.eas_device_partnerships LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+BEGIN
+  RETURN public.eas_partnership_transition(p_mailbox_id,p_device_id,p_operation,
+    p_grant_generation,p_policy_key,NULL,NULL,NULL,NULL,NULL);
+END;
+$$;
+
+-- The host supplies trusted enrollment evidence independently of wire input.
+-- Replacement uses the current key floor and a strictly newer policy version.
+CREATE OR REPLACE FUNCTION public.eas_partnership_apply_bound(
+  p_mailbox_id bigint, p_device_id bigint, p_operation text, p_grant_generation bigint,
+  p_policy_key bigint, p_company_id bigint, p_wire_device_id text,
+  p_enrollment_generation numeric, p_revocation_generation numeric, p_policy_version numeric
+) RETURNS public.eas_device_partnerships LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp SET timezone = 'UTC' AS $$
+BEGIN
+  IF (p_company_id > 0 AND octet_length(p_wire_device_id) BETWEEN 1 AND 32
+      AND p_wire_device_id COLLATE "C" ~ '^[A-Za-z0-9]+$'
+      AND p_enrollment_generation BETWEEN 1 AND 18446744073709551615
+      AND p_enrollment_generation = trunc(p_enrollment_generation)
+      AND p_revocation_generation BETWEEN 1 AND 18446744073709551615
+      AND p_revocation_generation = trunc(p_revocation_generation)
+      AND p_policy_version BETWEEN 1 AND 18446744073709551615
+      AND p_policy_version = trunc(p_policy_version)) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Invalid EAS binding' USING ERRCODE='42501';
+  END IF;
+  RETURN public.eas_partnership_transition(p_mailbox_id,p_device_id,p_operation,
+    p_grant_generation,p_policy_key,p_company_id,p_wire_device_id,
+    trunc(p_enrollment_generation),trunc(p_revocation_generation),trunc(p_policy_version));
 END;
 $$;
 
@@ -551,6 +670,11 @@ ALTER FUNCTION public.mapi_ics_advance_v2(bigint,text,numeric,uuid,bigint,bigint
 ALTER FUNCTION public.mapi_ics_advance(bigint,text,uuid,bigint,bigint,bigint,bigint,integer,boolean,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.mapi_ics_record_conflict(bigint,uuid,bigint,text,text,bytea,bytea,bytea) OWNER TO setjoin_worker;
 ALTER FUNCTION public.eas_partnership_apply(bigint,bigint,text,bigint,bigint) OWNER TO setjoin_worker;
+ALTER FUNCTION public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric) OWNER TO setjoin_worker;
+ALTER FUNCTION public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.eas_partnership_transition(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric) FROM PUBLIC, setjoin_app;
+REVOKE ALL ON FUNCTION public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.eas_partnership_apply_bound(bigint,bigint,text,bigint,bigint,bigint,text,numeric,numeric,numeric) TO setjoin_app;
 REVOKE ALL ON FUNCTION public.eas_mailbox_owner_guard() FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.ex13_lock_mailbox(bigint,bigint,boolean,boolean) FROM PUBLIC, setjoin_app;
 REVOKE ALL ON FUNCTION public.ex13_lock_ics_mailbox(bigint,boolean),

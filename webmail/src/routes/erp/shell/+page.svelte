@@ -4,9 +4,10 @@
 	import { V030RequestError, type V030Session, type v030CompanyTx } from '$lib/api/erp/v030CompanyTx';
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import ErpShellGate from '$lib/components/erp/shell-gate/ErpShellGate.svelte';
-	import { validateErpShell, type ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
+	import { validateErpShell, type ErpRole, type ErpShellSnapshot } from '$lib/components/erp/shell-gate/shellGate';
 	import { Button } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
+	import { isAccessDenied, ownData, routeEnabled, validLiveScope } from '../ownData';
 
 	// Forward the originating V030 session's signal and abort it on revocation.
 	// The reducer methods alone cannot withdraw an already displayed preview.
@@ -18,6 +19,20 @@
 		| { status: 'loading' | 'error' | 'stale' | 'denied' }
 		| { status: 'ready'; snapshot?: ErpShellSnapshot };
 
+	// V030 membership keys map one way to host preview labels. Keep in sync
+	// with erp_exchange_http_gate.rs. A null label grants no navigation.
+	const v030Roles: readonly [string, ErpRole | null][] = [
+		['viewer', null],
+		['accountant', 'accountant'],
+		['sales', 'sales'],
+		['purchasing', 'buyer'],
+		['inventory', 'warehouse'],
+		['hr', 'hr'],
+		['approver', null],
+		['company_admin', null],
+		['group_consolidation_readonly', 'group-consolidation']
+	];
+
 	interface Props {
 		data?: {
 			enabled?: unknown;
@@ -25,11 +40,6 @@
 			snapshot?: ErpShellSnapshot | null;
 			liveClient?: LiveClient;
 		};
-	}
-
-	function ownData<T extends object, K extends keyof T>(source: T, key: K): T[K] | undefined {
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && Object.hasOwn(desc, 'value') ? desc.value : undefined;
 	}
 
 	// Copy only the fields used by the gate so a later role check cannot invoke a getter.
@@ -45,7 +55,7 @@
 	}
 
 	function ownSnapshot(snapshot: ErpShellSnapshot): ErpShellSnapshot | null {
-		if (ownData(snapshot, 'enabled') !== true) return null;
+		if (!routeEnabled(snapshot)) return null;
 		const scope = ['tenantId', 'companyId', 'subjectId'] as const;
 		const session = ownFields(ownData(snapshot, 'session'), ...scope, 'companyName', 'guest');
 		const asOf = ownData(snapshot, 'asOf');
@@ -63,13 +73,16 @@
 
 	let { data }: Props = $props();
 	const input = $derived.by(() => {
-		if (!data || ownData(data, 'enabled') !== true) return null;
+		if (!data || !routeEnabled(data)) return null;
 		const client = ownData(data, 'liveClient');
 		const snapshot = ownData(data, 'snapshot');
 		// An inherited field or accessor must not select a different preview mode.
 		if (('liveClient' in data && !client) || ('snapshot' in data && snapshot === undefined)) return null;
-		return { client, snapshot: snapshot == null ? snapshot : ownSnapshot(snapshot) };
+		return { client, snapshot };
 	});
+	const liveClient = $derived(input?.client);
+	const source = $derived(input?.snapshot);
+	const preview = $derived(source == null ? source : ownSnapshot(source));
 	let live = $state.raw<LiveState>({ status: 'loading' });
 	let retry = $state(0);
 	const noPreview = {
@@ -77,6 +90,17 @@
 		zh: '已加载公司角色。预览需要公司信息。',
 		de: 'Firmenrollen geladen. Für die Vorschau sind Firmendaten erforderlich.'
 	};
+
+	function roleKeys(value: unknown): string[] {
+		if (!Array.isArray(value)) return [];
+		const keys: string[] = [];
+		for (let i = 0; i < value.length; i++) {
+			const key: unknown = ownData(value, i);
+			if (typeof key !== 'string') return [];
+			keys.push(key);
+		}
+		return keys;
+	}
 
 	async function load(client: LiveClient, snapshot?: ErpShellSnapshot | null): Promise<LiveState> {
 		if (snapshot === null || (snapshot && validateErpShell(snapshot).state !== 'ready')) {
@@ -86,35 +110,59 @@
 			if (!snapshot) {
 				const currentCompanyRoles = ownData(client, 'currentCompanyRoles');
 				if (typeof currentCompanyRoles !== 'function') return { status: 'stale' };
-				const roles = await currentCompanyRoles({});
-				return roles?.length ? { status: 'ready' } : { status: 'denied' };
+				const roles = roleKeys(await currentCompanyRoles({}));
+				return roles.length ? { status: 'ready' } : { status: 'denied' };
 			}
 			// Entry checks the exact IDs against the bound session. Live roles
 			// can only narrow the host's grants for the current subject.
 			const companyTxEnter = ownData(client, 'companyTxEnter');
 			if (typeof companyTxEnter !== 'function') return { status: 'stale' };
 			const { tenantId, companyId } = snapshot.session;
-			const roles = await companyTxEnter({ tenantId, companyId });
-			const bindings = snapshot.bindings.filter(binding => roles.includes(binding.role));
+			if (!validLiveScope(tenantId, companyId)) return { status: 'stale' };
+			const roles = roleKeys(await companyTxEnter({ tenantId, companyId }));
+			if (!roles.length) return { status: 'denied' };
+			const bindings = snapshot.bindings.filter(binding =>
+				v030Roles.some(([key, label]) => label !== null && label === binding.role && roles.includes(key))
+			);
 			return { status: 'ready', snapshot: { ...snapshot, bindings } };
 		} catch (error) {
 			const stale = (error instanceof DOMException && error.name === 'AbortError')
-				|| (error instanceof V030RequestError && [401, 403].includes(error.problem.status));
+				|| isAccessDenied(error instanceof V030RequestError ? error.problem : error);
 			return { status: stale ? 'stale' : 'error' };
 		}
 	}
 
-	$effect.pre(() => {
-		live = { status: 'loading' };
-		if (!input?.client) return;
-		const { client, snapshot } = input;
+	function grantCurrent(signal: AbortSignal, check: LiveClient['stillCurrent']) {
+		try {
+			return (!check || check() === true) && !signal.aborted;
+		} catch {
+			return false;
+		}
+	}
+
+	// Recheck the grant on host refresh without restarting an unchanged role lookup.
+	const activeSignal = $derived.by(() => {
+		const client = input?.client;
+		if (!client) return null;
 		const signal = ownData(client, 'signal');
 		const stillCurrent = ownData(client, 'stillCurrent');
 		if (!(signal instanceof AbortSignal) || signal.aborted
-			|| ('stillCurrent' in client && typeof stillCurrent !== 'function')) {
+			|| ('stillCurrent' in client && typeof stillCurrent !== 'function')) return null;
+		void preview;
+		void retry;
+		return grantCurrent(signal, stillCurrent) ? signal : null;
+	});
+
+	$effect.pre(() => {
+		live = { status: 'loading' };
+		const client = liveClient;
+		if (!client) return;
+		const signal = activeSignal;
+		if (!signal) {
 			live = { status: 'stale' };
 			return;
 		}
+		const stillCurrent = ownData(client, 'stillCurrent');
 		void retry;
 
 		// Each run owns its own guard, including a switch back to the same company.
@@ -123,21 +171,11 @@
 			active = false;
 			live = { status: 'stale' };
 		}
-		const current = () => {
-			if (!active) return false;
-			try {
-				if ((!stillCurrent || stillCurrent() === true) && !signal.aborted) return true;
-			} catch {
-				// An unavailable grant check cannot confirm access.
-			}
-			expire();
-			return false;
-		};
-
-		if (!current()) return;
 		signal.addEventListener('abort', expire, { once: true });
-		void load(client, snapshot).then(result => {
-			if (current()) live = result;
+		void load(client, preview).then(result => {
+			if (!active) return;
+			if (grantCurrent(signal, stillCurrent)) live = result;
+			else expire();
 		});
 		return () => {
 			active = false;
@@ -148,7 +186,7 @@
 
 {#if input}
 	{#if !input.client}
-		<ErpShellGate snapshot={input.snapshot} />
+		<ErpShellGate snapshot={preview} />
 	{:else if live.status === 'ready' && live.snapshot}
 		<ErpShellGate snapshot={live.snapshot} />
 	{:else if live.status === 'error'}

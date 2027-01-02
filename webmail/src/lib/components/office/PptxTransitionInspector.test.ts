@@ -54,7 +54,7 @@ describe('PptxTransitionInspector', () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 7, value: fade, onSave });
 		tab('Subtle').focus();
-		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey', 'isComposing']) {
 			expect(await fireEvent.keyDown(tab('Subtle'), { key: 'ArrowLeft', [modifier]: true })).toBe(true);
 			expect(tab('Subtle')).toHaveFocus();
 			expect(tab('Subtle')).toHaveAttribute('aria-selected', 'true');
@@ -151,7 +151,7 @@ describe('PptxTransitionInspector', () => {
 	it('blocks empty or out-of-range duration and accepts both endpoints', async () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 1, value: fade, onSave });
-		for (const value of ['', '0', '0.09', '10.01', '1.2345']) {
+		for (const value of ['', '0', '0.09', '10.01', '1.2345', '1.00000000000000001', '1e0']) {
 			await input(duration(), value);
 			expect(duration()).toHaveAttribute('aria-invalid', 'true');
 			expect(duration()).toHaveAccessibleDescription(/0.1 to 10.0 seconds/);
@@ -176,7 +176,7 @@ describe('PptxTransitionInspector', () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 4, value: { ...fade, advanceAfterMs: 0 }, onSave });
 		expect(delay()).toHaveValue(0);
-		for (const value of ['', '-1', '-0.0001', '86400.001']) {
+		for (const value of ['', '-1', '-0.0001', '86400.001', '86400.000000000001']) {
 			await input(delay(), value);
 			expect(delay()).toHaveAttribute('aria-invalid', 'true');
 			expect(delay()).toHaveAccessibleDescription(/86,400 seconds/);
@@ -247,6 +247,22 @@ describe('PptxTransitionInspector', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
+	it('withholds transition edits for invalid slide IDs and recovers on a valid slide', async () => {
+		const onSave = vi.fn();
+		const { rerender } = render(PptxTransitionInspector, { slideId: 3, value: fade, onSave });
+		await fireEvent.click(button('Apply to all'));
+		for (const slideId of [NaN, Infinity, 1.5, 0, '', ' intro ']) {
+			await rerender({ slideId });
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Apply to all' })).toBeNull();
+		}
+		expect(onSave).not.toHaveBeenCalled();
+		await rerender({ slideId: 'intro' });
+		await fireEvent.click(button('Save'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith({ slideId: 'intro', scope: 'slide', transition: fade });
+	});
+
 	it('keeps unknown transitions intact and requires a valid sound selection', async () => {
 		const onSave = vi.fn();
 		const { rerender } = render(PptxTransitionInspector, { slideId: 3, value: 'unknown', onSave });
@@ -257,6 +273,37 @@ describe('PptxTransitionInspector', () => {
 		expect(button('Save')).toBeDisabled();
 		await select('Sound', 'none');
 		expect(button('Save')).toBeEnabled();
+	});
+
+	it.each([
+		{ effect: ['fade'] }, { variant: ['smooth'] }, { durationMs: '1200' }, { advanceAfterMs: undefined },
+		{ sound: 'play:rId8' }, { sound: { relId: ['rId8'] } }, { sound: null }
+	])('preserves malformed transition fields instead of coercing them into a draft %o', change => {
+		render(PptxTransitionInspector, {
+			slideId: 3, value: { ...fade, ...change } as unknown as PptxTransition,
+			sounds: [{ relId: 'rId8', name: 'Chime' }], onSave: vi.fn()
+		});
+		expect(screen.getByRole('status')).toHaveTextContent('will be preserved');
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Apply to all' })).toBeNull();
+	});
+
+	it('requires a unique nonblank relationship for an embedded sound', async () => {
+		const onSave = vi.fn();
+		const sound = { relId: 'rId8', name: 'Chime' };
+		const { rerender } = render(PptxTransitionInspector, {
+			slideId: 3, value: { ...fade, sound: { relId: sound.relId } }, onSave,
+			sounds: [sound, { ...sound, name: 'Bell' }, { relId: '', name: 'Blank' }]
+		});
+		expect(screen.getByRole('status')).toHaveTextContent('sound is unavailable');
+		expect(button('Save')).toBeDisabled();
+		expect(button('Apply to all')).toBeDisabled();
+		expect(screen.queryByRole('option', { name: 'Blank' })).toBeNull();
+		await rerender({ sounds: [sound] });
+		await fireEvent.click(button('Save'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith({
+			slideId: 3, scope: 'slide', transition: { ...fade, sound: { relId: sound.relId } }
+		});
 	});
 
 	it('blocks duplicate saves, reports failure without exposing details and isolates late results', async () => {

@@ -4,6 +4,8 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct HttpClient {
     agent: ureq::Agent,
@@ -73,8 +75,11 @@ impl HttpClient {
             .to_ascii_lowercase();
         let mut body_bytes = Vec::new();
         resp.into_reader()
-            .take(8 * 1024 * 1024)
+            .take(MAX_RESPONSE_BYTES + 1)
             .read_to_end(&mut body_bytes)?;
+        if body_bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(CliError::ResponseTooLarge);
+        }
 
         Ok(HttpResponse {
             status,

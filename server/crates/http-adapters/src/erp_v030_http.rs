@@ -487,11 +487,7 @@ fn respond(
         Ok(body) => json_response(body, StatusCode::OK, scheme, request_id),
         Err(error) => {
             let mut response = render_problem(&error.problem(), None, scheme, request_id);
-            if error == Failure::Method {
-                response
-                    .headers_mut()
-                    .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-            }
+            crate::erp_company_context_adapter::problem_headers(&mut response);
             response
         }
     }
@@ -644,6 +640,27 @@ mod tests {
                 Err(Failure::Admission(Denial::Disabled))
             );
         }
+        assert!(!req.body().is_end_stream());
+    }
+
+    #[tokio::test]
+    async fn invalid_session_challenges_before_decoding() {
+        let mut req = request("malformed");
+        let contract = CompanyTxEnterRequest::CONTRACT;
+        let missing = Session::Company {
+            authenticated: None,
+            live: None,
+            now_utc_ms: 100,
+        };
+        let error = prepare(&ON, &mut req, contract, missing, authority())
+            .await
+            .unwrap_err();
+        let response = respond(Err(error), &context(), REQUEST_ID);
+        assert_eq!(
+            response.headers()[header::WWW_AUTHENTICATE],
+            "Negotiate, Bearer realm=\"mailserver\""
+        );
+        assert_problem(response, 401, "unauthorized", "", None, json!({})).await;
         assert!(!req.body().is_end_stream());
     }
 

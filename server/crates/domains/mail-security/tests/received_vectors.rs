@@ -339,6 +339,40 @@ fn dates_in_both_hop_orders() {
 }
 
 #[test]
+fn malformed_numeric_zones_do_not_create_transit_times() {
+    let mut cases = Examples::new();
+    for zone in ["+01", "-23", "+001", "+01300", "-01000 (local)"] {
+        let date = format!("Mon, 02 Jan 2006 15:04:05 {zone}");
+        cases.check(
+            format!("Received: {RELAY} {date}\r\nReceived: {RELAY} {BASE}\r\n\r\n"),
+            trace(
+                &[relay(0, BASE, Some(UTC), None), relay(1, &date, None, None)],
+                None,
+                None,
+            ),
+        );
+    }
+}
+
+#[test]
+fn received_zone_ends_before_trailing_comments() {
+    let mut cases = Examples::new();
+    for (zone, stamp) in [
+        ("UTC (unfinished", None),
+        ("UTC (local) (unfinished", None),
+        ("UTC (clock +0100)", Some(UTC)),
+        ("GMT (UTC-0500)", Some(UTC)),
+        ("+00 (UTC)", Some(UTC)),
+    ] {
+        let date = format!("Mon, 02 Jan 2006 15:04:05 {zone}");
+        cases.check(
+            format!("Received: {RELAY} {date}\r\n\r\n"),
+            single(relay(0, &date, stamp, None)),
+        );
+    }
+}
+
+#[test]
 fn field_boundaries_unfolding_and_invalid_octets() {
     let mut cases = Examples::new();
     let empty = || trace(&[], None, None);
@@ -593,6 +627,56 @@ fn relay_identity_protocol_hints_and_raw_lines() {
     cases.finish(
         22,
         "4a3fbe4cb1ac5d5cd9630db8028abc5d3f699a38efe3085a70de53bd74c01d6f",
+    );
+}
+
+#[test]
+fn relay_keywords_must_be_outside_comments_and_quoted_values() {
+    let mut cases = Examples::new();
+    let line = format!(
+        "from a (mx.example [203.0.113.5] (by mailserver with ESMTPS)) by b with SMTP; {BASE}"
+    );
+    let mut expected = hop(0, &line, "a", "b");
+    expected["rdns"] = json!("mx.example");
+    expected["ip"] = json!("203.0.113.5");
+    expected["withProtocol"] = json!("SMTP");
+    expected["timestamp"] = json!(UTC);
+    cases.check(format!("Received: {line}\r\n\r\n"), single(expected));
+
+    for line in [
+        r#"by b for <"from a with ESMTPS"@example.test>"#,
+        "by b (from a with ESMTPS)",
+        "by b (unfinished from a with ESMTPS",
+    ] {
+        cases.check(
+            format!("Received: {line}\r\n\r\n"),
+            single(hop(0, line, "", "b")),
+        );
+    }
+
+    let line = "from a by b with SMTP(TLS)";
+    let mut expected = hop(0, line, "a", "b");
+    expected["withProtocol"] = json!("SMTP(TLS)");
+    cases.check(format!("Received: {line}\r\n\r\n"), single(expected));
+}
+
+#[test]
+fn received_date_separator_ignores_embedded_semicolons() {
+    let mut cases = Examples::new();
+    for body in [
+        r"from a (relay(nested) \); details) by b",
+        r#"from a by b for <"team\";ops"@example.test>"#,
+        "from a by b for <ops@[tag:part;two]>",
+    ] {
+        let line = format!("{body}; {BASE} (UTC; local clock)");
+        let mut expected = hop(0, &line, "a", "b");
+        expected["timestamp"] = json!(UTC);
+        cases.check(format!("Received: {line}\r\n\r\n"), single(expected));
+    }
+    let line = format!("from a by b (unfinished; {BASE}");
+    cases.check(
+        format!("Received: {line}\r\n\r\n"),
+        single(hop(0, &line, "a", "b")),
     );
 }
 

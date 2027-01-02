@@ -15,7 +15,7 @@ macro_rules! email_list_sql {
             ", m.id ",
             $direction,
             " LIMIT $6 OFFSET $5) \
-             FROM (SELECT jmap_email_state::int8 AS state FROM mailboxes WHERE id = $1) s"
+             FROM (SELECT public.jmap_email_read_state($1) AS state) s"
         )
     };
     (@where) => {
@@ -309,6 +309,17 @@ pub const EMAIL_SNOOZE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const EMAIL_SET_SNOOZE: SqlContract = SqlContract {
+    id: "jmap.email_set_snooze",
+    domain: "jmap",
+    sql: "SELECT public.jmap_email_set_snooze($1, $2, $3::text::timestamptz)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const EMAIL_SET_OWNED_BLOBS: SqlContract = SqlContract {
     id: "jmap.email_set_owned_blobs",
     domain: "jmap",
@@ -326,8 +337,9 @@ pub const EMAIL_SET_OWNED_BLOBS: SqlContract = SqlContract {
 
 // ---- http_blob.rs ----
 
-pub const HTTP_BLOB_ACCOUNT_READ: SqlContract = SqlContract {
-    id: "jmap.http_blob_account_read",
+// Uploads are charged to the actor. This grant cannot authorize a download.
+pub const HTTP_BLOB_UPLOAD_ALLOWED: SqlContract = SqlContract {
+    id: "jmap.http_blob_upload_allowed",
     domain: "jmap",
     sql: "SELECT EXISTS(SELECT 1 FROM mailbox_delegates md \
           JOIN users actor ON actor.id=md.user_id AND actor.enabled \
@@ -824,30 +836,8 @@ pub const SESSION_PERMISSIONS: SqlContract = SqlContract {
 
 // ---- set_seen.rs ----
 
-pub const SET_SEEN: SqlContract = SqlContract {
-    id: "jmap.set_seen",
-    domain: "jmap",
-    sql: "WITH audit AS ( \
-            INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details) \
-            VALUES ($1, $2, 'email_set', NULL, jsonb_build_object('operation', $3::text)) RETURNING 1) \
-          SELECT (r->>'oldState')::bigint, (r->>'newState')::bigint, \
-            r->'updated' ? ($4::bigint::text), \
-            r->'notUpdated'->($4::bigint::text)->>'type', \
-            (r->'notUpdated'->($4::bigint::text))::text \
-          FROM jmap_email_set_update($1, jsonb_build_object($4::bigint::text, \
-            jsonb_build_object('keywords', jsonb_build_object('$seen', $5::text::jsonb)))) AS r, audit",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT],
-    columns: &[
-        ColumnSpec::unnamed(Type::INT8),
-        ColumnSpec::unnamed(Type::INT8),
-        ColumnSpec::unnamed(Type::BOOL),
-        ColumnSpec::unnamed(Type::TEXT),
-        ColumnSpec::unnamed(Type::TEXT),
-    ],
-    scope: SqlScope::MailboxReadWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
+// The sealed capability binds its own fixed contract, including every parameter.
+pub use setjoin_authz::principals::SET_SEEN;
 
 pub const SET_SEEN_LOOKUP_LOCK: SqlContract = SqlContract {
     id: "jmap.set_seen_lookup_lock",
@@ -865,7 +855,7 @@ pub const SET_SEEN_LOOKUP: SqlContract = SqlContract {
     domain: "jmap",
     sql: "SELECT EXISTS (SELECT 1 FROM mailbox_audit_log \
           WHERE mailbox_id = $1 AND actor_user_id = $2 AND action = 'email_set' \
-          AND details->>'operation' = $3)",
+          AND details->>'operation' = $3) FROM public.jmap_email_read_state($1)",
     params: &[Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::MailboxReadOnly,
@@ -2562,8 +2552,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     EMAIL_SET_DESTROY_PHASE,
     EMAIL_SET_AUDIT,
     EMAIL_SNOOZE,
+    EMAIL_SET_SNOOZE,
     EMAIL_SET_OWNED_BLOBS,
-    HTTP_BLOB_ACCOUNT_READ,
+    HTTP_BLOB_UPLOAD_ALLOWED,
     HTTP_BLOB_ACCOUNT_UPLOAD,
     HTTP_BLOB_METADATA,
     HTTP_BLOB_DOWNLOAD_ALLOWED,

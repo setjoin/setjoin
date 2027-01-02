@@ -121,6 +121,47 @@ describe('SyncCoordinator core', () => {
 		coord.dispose();
 	});
 
+	it('drops queued work and pending wakeup data when the session resets', async () => {
+		const coord = new SyncCoordinator({ maxGlobalConcurrency: 1 });
+		const scope = { kind: 'mailbox' as const, id: 'primary' };
+		const pending = Promise.withResolvers<StepOutcome>();
+		const delta = vi.fn<SyncScopeAdapter['runDeltaStep']>().mockResolvedValue({ kind: 'complete' });
+		coord.register({ scope, consumerId: 'first', runDeltaStep: () => pending.promise });
+		coord.register({ scope, consumerId: 'second', runDeltaStep: delta });
+		coord.trigger(scope, { consumerId: 'first' });
+		coord.trigger(scope, { consumerId: 'second', userInitiated: true,
+			wakeup: { scopeKind: 'mailbox', scopeId: 'primary', seq: 90, changed: { Email: 'old' } } });
+		coord.resetSession();
+		pending.resolve({ kind: 'complete', appliedSeq: 90 });
+		await coord.flush();
+		expect(delta).not.toHaveBeenCalled();
+		expect(coord.getState('first', scope)?.lastAppliedSeq).toBe(0);
+		coord.trigger(scope, { consumerId: 'second' });
+		await coord.flush();
+		expect(delta).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+			trigger: 'manual', userInitiated: false, wakeup: undefined,
+		}));
+		expect(coord.getState('second', scope)?.lastAppliedSeq).toBe(0);
+		coord.dispose();
+	});
+
+	it('does not requeue a deadline retry after a synchronous session reset', async () => {
+		const coord = new SyncCoordinator({ random: () => 1 });
+		const scope = { kind: 'mailbox' as const, id: 'primary' };
+		const pending = Promise.withResolvers<StepOutcome>();
+		const delta = vi.fn(() => pending.promise);
+		coord.register({ scope, consumerId: 'reader', runDeltaStep: delta });
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 90 });
+		vi.advanceTimersByTime(5_000);
+		coord.resetSession();
+		pending.resolve({ kind: 'complete', appliedSeq: 90 });
+		await coord.flush();
+		await vi.advanceTimersByTimeAsync(1_500);
+		expect(delta).toHaveBeenCalledOnce();
+		expect(coord.getState('reader', scope)).toMatchObject({ lastAppliedSeq: 0, backoffAttempt: 0 });
+		coord.dispose();
+	});
+
 	it('aborts a stalled page at five seconds and retries the highest pending wakeup', async () => {
 		const coordinator = new SyncCoordinator({ random: () => 1 });
 		const scope = { kind: 'mailbox' as const, id: '7' };
@@ -373,6 +414,71 @@ describe('SyncCoordinator core', () => {
 		await coord.flush();
 		expect(ran).toContain('bg-complete');
 		coord.dispose();
+	});
+
+	it.each(['cannotCalculateChanges', 'tombstoneFloorExceeded'] as const)('queues a lower Chat wakeup during replacement after %s', async kind => {
+		const coord = new SyncCoordinator();
+		const scope = { kind: 'channel' as const, id: '50' };
+		const wake = (seq: number) => coord.handleWakeup({ scopeKind: scope.kind, scopeId: scope.id, seq });
+		const delta = vi.fn<SyncScopeAdapter['runDeltaStep']>()
+			.mockResolvedValueOnce({ kind: 'complete', appliedSeq: 90 })
+			.mockResolvedValueOnce({ kind })
+			.mockResolvedValueOnce({ kind: 'complete', appliedSeq: 4 });
+		const replace = async (): Promise<StepOutcome> => {
+			wake(4);
+			return { kind: 'complete', appliedSeq: 3 };
+		};
+		try {
+			coord.register({
+				consumerId: 'reader', scope, runDeltaStep: delta,
+				...(kind === 'cannotCalculateChanges' ? { runFullResyncStep: replace } : { reconcileScopeMembership: replace }),
+			});
+			wake(90);
+			await coord.flush();
+			wake(91);
+			await coord.flush();
+			expect(delta.mock.calls.map(([ctx]) => ctx.wakeup?.seq)).toEqual([90, 91, 4]);
+			expect(coord.getState('reader', scope)?.lastAppliedSeq).toBe(4);
+		} finally {
+			coord.dispose();
+		}
+	});
+
+	it('keeps Chat at the confirmed replay cursor when a wakeup is ahead of the response', async () => {
+		const coord = new SyncCoordinator();
+		const scope = { kind: 'channel' as const, id: '50' };
+		const delta = vi.fn<SyncScopeAdapter['runDeltaStep']>()
+			.mockResolvedValueOnce({ kind: 'complete', appliedSeq: 3 })
+			.mockResolvedValueOnce({ kind: 'complete', appliedSeq: 4 });
+		coord.register({ consumerId: 'reader', scope, runDeltaStep: delta });
+		coord.handleWakeup({ scopeKind: 'channel', scopeId: '50', seq: 90 });
+		await coord.flush();
+		expect(coord.getState('reader', scope)?.lastAppliedSeq).toBe(3);
+		coord.handleWakeup({ scopeKind: 'channel', scopeId: '50', seq: 4 });
+		await coord.flush();
+		expect(delta).toHaveBeenCalledTimes(2);
+		expect(coord.getState('reader', scope)?.lastAppliedSeq).toBe(4);
+		coord.dispose();
+	});
+
+	it.each(['mailbox', 'space'] as const)('keeps the %s wakeup watermark across a full resync', async kind => {
+		const coord = new SyncCoordinator();
+		const scope = { kind, id: '50' };
+		const delta = vi.fn(async (): Promise<StepOutcome> => ({ kind: 'cannotCalculateChanges' }));
+		try {
+			coord.register({
+				consumerId: 'reader', scope, runDeltaStep: delta,
+				runFullResyncStep: async () => ({ kind: 'complete', appliedSeq: 3 }),
+			});
+			coord.handleWakeup({ scopeKind: kind, scopeId: scope.id, seq: 99 });
+			await coord.flush();
+			expect(coord.getState('reader', scope)?.lastAppliedSeq).toBe(99);
+			coord.handleWakeup({ scopeKind: kind, scopeId: scope.id, seq: 4 });
+			await coord.flush();
+			expect(delta).toHaveBeenCalledOnce();
+		} finally {
+			coord.dispose();
+		}
 	});
 
 	it('enforces circuit breaker (max 1 delta→fullResync per cycle), jittered backoff, and tombstoneFloorExceeded reconciliation', async () => {
@@ -695,6 +801,55 @@ describe('SyncCoordinator core', () => {
 		await vi.advanceTimersByTimeAsync(60);
 		await coord.flush();
 		expect(seenDataTypes[1]).toBeUndefined();
+		coord.dispose();
+	});
+
+	it('drains earlier revocations before a wipe and releases later revocations afterwards', async () => {
+		const coord = new SyncCoordinator();
+		const order: string[] = [];
+		const scope = { kind: 'space' as const, id: '33' };
+		const pending = Promise.withResolvers<StepOutcome>();
+		coord.register({
+			scope, consumerId: 'drive', runDeltaStep: () => pending.promise,
+			purgeScopeCache(event) { order.push(event.subtreeAnchorId!); },
+		});
+		const revoke = (subtreeAnchorId: string) =>
+			coord.handleScopeRevoked({ scopeKind: scope.kind, scopeId: scope.id, subtreeAnchorId });
+		coord.trigger(scope);
+		const before = revoke('1');
+		const wipe = coord.runWithWipeFence('offline.wipe', async () => { order.push('wipe'); });
+		const after = revoke('2');
+		pending.resolve({ kind: 'complete' });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(order).toEqual(['1', 'wipe', '2']);
+		await Promise.all([before, wipe, after]);
+		coord.dispose();
+	});
+
+	it('releases a concurrency slot when a consumer waiting for purge is unregistered', async () => {
+		const coord = new SyncCoordinator({ maxGlobalConcurrency: 1 });
+		const scope = { kind: 'space' as const, id: '33' };
+		const gate = Promise.withResolvers<void>();
+		const stale = vi.fn<SyncScopeAdapter['runDeltaStep']>().mockResolvedValue({ kind: 'complete' });
+		const fresh = vi.fn<SyncScopeAdapter['runDeltaStep']>().mockResolvedValue({ kind: 'complete' });
+		const state = vi.fn();
+		const off = coord.register({ scope, consumerId: 'old', runDeltaStep: stale,
+			purgeScopeCache: () => gate.promise, onStateChange: state });
+		const purge = coord.handleScopeRevoked({ scopeKind: 'space', scopeId: '33', subtreeAnchorId: '1' });
+		coord.trigger(scope);
+		const other = { kind: 'space' as const, id: '34' };
+		coord.register({ scope: other, consumerId: 'other', runDeltaStep: fresh });
+		coord.trigger(other);
+		expect(fresh).not.toHaveBeenCalled();
+		off();
+		state.mockClear();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fresh).toHaveBeenCalledOnce();
+		gate.resolve();
+		await purge;
+		await coord.flush();
+		expect(stale).not.toHaveBeenCalled();
+		expect(state).not.toHaveBeenCalled();
 		coord.dispose();
 	});
 

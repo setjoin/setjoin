@@ -32,6 +32,22 @@ describe('employee directory', () => {
 		expect(summarizeDirectory([{ ...employee, id: ' ' }])).toBeNull();
 	});
 
+	it('excludes self-reports from manager totals without hiding a broken reporting line', () => {
+		const self = { ...employee, managerId: employee.id };
+		const alone = summarizeDirectory([self]);
+		if (!alone) throw new Error('Expected a directory');
+		expect(alone.managerCount).toBe(0);
+		expect(alone.reports.has(self.id)).toBe(false);
+		expect(reportingLine(alone, self.id)).toBeNull();
+
+		const member = { ...employee, id: 'member', managerId: self.id };
+		const team = summarizeDirectory([member, self]);
+		if (!team) throw new Error('Expected a directory');
+		expect(team.managerCount).toBe(1);
+		expect(team.reports.get(self.id)).toEqual([member]);
+		expect(reportingLine(team, member.id)).toBeNull();
+	});
+
 	it.each([
 		{ employees: [employee] },
 		{ employees: [{ ...employee, managerId: employee.id }] },

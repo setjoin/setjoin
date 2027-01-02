@@ -2,11 +2,43 @@
 use super::super::caldav::xml as caldav_xml;
 use super::super::contacts_vcard;
 use super::CardDavGalPort;
-use super::{contact_props, read_body, reply, xml, MOUNT};
+use super::{contact_props, query, read_body, reply, xml, MOUNT};
 use crate::http::{Body, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::MailboxId;
+
+pub(super) fn report_kind(root: &xml::Input) -> Result<&str, u16> {
+    let namespace = match root.name.as_str() {
+        "sync-collection" => "DAV:",
+        "addressbook-multiget" | "addressbook-query" => xml::CARD,
+        _ => return Err(501),
+    };
+    if root.ns != namespace {
+        return Err(400);
+    }
+    Ok(&root.name)
+}
+
+fn report_book(parts: &[String], kind: &str) -> Option<i64> {
+    match parts {
+        [] if matches!(kind, "addressbook-query" | "addressbook-multiget") => Some(0),
+        [id] => id.parse::<i64>().ok().filter(|id| *id > 0),
+        _ => None,
+    }
+}
+
+pub(super) fn sync_token(root: &xml::Input) -> Option<&str> {
+    let mut tokens = root
+        .children
+        .iter()
+        .filter(|n| n.name == "sync-token" && n.ns == "DAV:");
+    match (tokens.next(), tokens.next()) {
+        (None, _) => Some(""),
+        (Some(token), None) if token.children.is_empty() => Some(token.text.trim()),
+        _ => None,
+    }
+}
 
 fn valid_token(value: &str) -> Option<String> {
     let value = value.trim();
@@ -64,50 +96,27 @@ pub(super) async fn handle(
         Ok(b) => b,
         Err(status) => return MOUNT.body_error(status, r, c, id),
     };
-    if MOUNT.path(r).1.first().is_some_and(|p| p == "gal") {
+    let (_, parts) = MOUNT.path(r);
+    if matches!(parts.as_slice(), [part] if part == "gal") {
         return super::gal::report(tx, gal, user, &bytes, c, id).await;
     }
-    let body = String::from_utf8_lossy(&bytes);
-    let kind = if body.contains("sync-collection") {
-        "sync-collection"
-    } else if body.contains("addressbook-multiget") {
-        "addressbook-multiget"
-    } else if body.contains("addressbook-query") {
-        "addressbook-query"
-    } else {
-        return reply(501, String::new(), None, c.scheme, id);
-    };
-    let namespace = if kind == "sync-collection" {
-        "DAV:"
-    } else {
-        xml::CARD
-    };
-    let Some(root) = xml::parse(&bytes)
-        .ok()
-        .filter(|r| r.name == kind && r.ns == namespace)
-    else {
+    let Ok(root) = query::report_tree(&bytes) else {
         return reply(400, String::new(), None, c.scheme, id);
     };
-    let (_, parts) = MOUNT.path(r);
-    let book = parts
-        .first()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
+    let kind = match report_kind(&root) {
+        Ok(kind) => kind,
+        Err(status) => return reply(status, String::new(), None, c.scheme, id),
+    };
+    let Some(book) = report_book(&parts, kind) else {
+        return reply(404, String::new(), None, c.scheme, id);
+    };
     if kind == "sync-collection" {
-        if parts.first().is_none_or(|s| s.parse::<i64>().is_err()) {
-            return reply(404, String::new(), None, c.scheme, id);
-        }
         let book = match crate::carddav::book(tx, user, book).await {
             Ok(Some(book)) => book,
             Ok(None) => return reply(404, String::new(), None, c.scheme, id),
             Err(_) => return reply(500, String::new(), None, c.scheme, id),
         };
-        let token = root
-            .children
-            .iter()
-            .find(|p| p.name == "sync-token" && p.ns == "DAV:")
-            .map_or("", |p| p.text.as_str());
-        let Some(since) = valid_token(token) else {
+        let Some(since) = sync_token(&root).and_then(valid_token) else {
             return invalid_token(c, id);
         };
         let Ok(book_mb_id) = MailboxId::new(book.mailbox) else {
@@ -149,8 +158,8 @@ pub(super) async fn handle(
     let contacts = if multi {
         let mut keys = std::collections::HashSet::new();
         let mut uids = vec![];
-        for href in root.children.iter().filter(|p| p.name == "href") {
-            let Some((href_book, uid)) = parse_contact_href(&href.text) else {
+        for href in root.dav_hrefs() {
+            let Some((href_book, uid)) = parse_contact_href(href) else {
                 continue;
             };
             if book > 0 && href_book != book {
@@ -182,20 +191,29 @@ pub(super) async fn handle(
                 Err(_) => return reply(500, String::new(), None, c.scheme, id),
             }
         }
-        let text = root
-            .child("filter")
-            .and_then(|f| {
-                f.children
-                    .iter()
-                    .find(|n| n.name == "prop-filter" && n.ns == xml::CARD)
-            })
-            .and_then(|f| {
-                f.children
-                    .iter()
-                    .find(|n| n.name == "text-match" && n.ns == xml::CARD)
-            })
-            .map_or("", |n| n.text.as_str());
-        let Ok(contacts) = crate::carddav::search_contacts(tx, user, book, text).await else {
+        let search = match query::compile(&root) {
+            Ok(search) => search,
+            Err(query::Error::Invalid) => return reply(400, String::new(), None, c.scheme, id),
+            Err(error) => {
+                let precondition = if error == query::Error::Collation {
+                    "supported-collation"
+                } else {
+                    "supported-filter"
+                };
+                return reply(
+                    403,
+                    format!(
+                        "{}<D:error xmlns:D=\"DAV:\" xmlns:C=\"{}\"><C:{precondition}/></D:error>",
+                        caldav_xml::HEADER,
+                        xml::CARD
+                    ),
+                    Some("application/xml; charset=utf-8"),
+                    c.scheme,
+                    id,
+                );
+            }
+        };
+        let Ok(contacts) = crate::carddav::search_contacts(tx, user, book, &search).await else {
             return reply(500, String::new(), None, c.scheme, id);
         };
         contacts
@@ -223,7 +241,57 @@ pub(super) async fn handle(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_contact_href;
+    use super::{parse_contact_href, query, report_book, report_kind, sync_token};
+
+    #[test]
+    fn reports_never_widen_invalid_targets_to_the_home_or_parent_book() {
+        for kind in [
+            "addressbook-query",
+            "addressbook-multiget",
+            "sync-collection",
+        ] {
+            assert_eq!(report_book(&["42".into()], kind), Some(42));
+            for id in ["bad", "0", "-1", "9223372036854775808"] {
+                assert_eq!(report_book(&[id.into()], kind), None, "{kind} {id}");
+            }
+            for id in ["42", "gal"] {
+                assert_eq!(report_book(&[id.into(), "u1.vcf".into()], kind), None);
+            }
+        }
+        assert_eq!(report_book(&[], "addressbook-query"), Some(0));
+        assert_eq!(report_book(&[], "addressbook-multiget"), Some(0));
+        assert_eq!(report_book(&[], "sync-collection"), None);
+    }
+
+    #[test]
+    fn report_names_in_directory_search_text_do_not_change_dispatch() {
+        let root = query::report_tree(
+            br#"<addressbook-query xmlns="urn:ietf:params:xml:ns:carddav">
+                <filter><prop-filter name="FN">
+                    <text-match>sync-collection addressbook-multiget</text-match>
+                </prop-filter></filter>
+            </addressbook-query>"#,
+        )
+        .unwrap();
+        assert_eq!(report_kind(&root), Ok("addressbook-query"));
+    }
+
+    #[test]
+    fn personal_and_gal_sync_allow_omission_but_reject_ambiguous_tokens() {
+        for (fields, expected) in [
+            ("", Some("")),
+            ("<sync-token/>", Some("")),
+            ("<sync-token>42</sync-token>", Some("42")),
+            ("<sync-token>42-3</sync-token>", Some("42-3")),
+            ("<sync-token/><sync-token>42</sync-token>", None),
+            ("<sync-token>4<other/>2</sync-token>", None),
+        ] {
+            let doc = format!(r#"<sync-collection xmlns="DAV:">{fields}</sync-collection>"#);
+            let root = query::report_tree(doc.as_bytes()).unwrap();
+            assert_eq!(report_kind(&root), Ok("sync-collection"));
+            assert_eq!(sync_token(&root), expected, "{fields}");
+        }
+    }
 
     #[test]
     fn parses_mounted_and_unmounted_contact_hrefs() {

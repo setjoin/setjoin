@@ -33,6 +33,50 @@ canonical filename and raw SQL digest to `schema_migration_evidence` in the DDL
 transaction. Signed initial installation records V001 evidence with the baseline.
 Even a current target requires grant repair and verification. Provisioning checks
 exactly the owner, app and worker roles.
+The cluster pass grants `setjoin_owner` SET on the Drive protection and
+three SMTP parameters needed for function DDL. Before a V035 upgrade,
+follow the [existing-cluster procedure](../../../docs/guides/UPGRADE.md#function-settings-before-v036).
+The owner pass cannot grant cluster privileges and reports missing SMTP
+settings with SQLSTATE `42501`.
+
+The transient schema CREATE grant for ARCH-018 repair ends before the
+database-local pass. That pass brackets each new transfer, including the
+antiphish materialized view, and reapplies the [V036 matrix](../../../sql/DOX.md#mail-integrity-and-upgrade-v036)
+after the broad grants. The owner pass checks for unexpected grantees,
+grant options and PUBLIC execution before those grants. A failed repair
+rolls back the whole pass. Source inspection permits repair of ordinary
+app and worker grants. Both source and target inspection check the IMAP
+APPEND header column against the installed ledger. V035 requires absence.
+V036 requires nullable text without a default or uniqueness on the parent
+and all its partitions. V037 also requires the paired
+[IMAP date fields](../../../sql/DOX.md#imap-internal-dates-v037) and
+their constraint throughout the partition tree. V036 and V037 each require
+their matching COPY body. Both inspection modes read catalogs only.
+Target verification compares all direct EXECUTE
+grants, including each worker definer's explicit `setjoin_owner` grant.
+For [EAS](../../../sql/DOX.md#provision-and-remote-wipe), check the immutable
+wipe evidence, application read policy, trigger bindings and new enrollment
+constraints. Both application writers use worker definers. Only the worker
+can invoke their shared transition directly. Provisioning rejects stale
+enrollment, retention and recovery bodies and never reconstructs historical
+keys. The Email/recover and VANISHED invokers retain both callers. Check
+their installed bodies and argument defaults together.
+For [ERP allocation](../../../sql/erp.DOX.md#v036-allocation-and-migration),
+verify the partial unique invoice index, the full FK index, the independent
+external-reference constraint and both migration triggers. Provisioning
+also checks the SMTP owner and delegated wrappers, routing plan and
+extended send overload against the embedded definitions.
+The Drive check verifies forced RLS and both trigger bindings, including
+the exact policy columns and condition. Keep app execution for the existing
+refcount trigger and deny it for the policy trigger. Verification also
+checks definer ownership, search path, UTC and the function-local
+SMTP dispatch, vacation and moderation replay settings. Both queue ID
+defaults must use the same permanent, non-cycling sequence owned by the
+cold queue. The next value must exceed the highest ID in either heap.
+The checkpoint table must retain worker-only grants, forced RLS, zero
+policies and a restrictive FK. Extra table or column grantees and disabled,
+conditional, column-limited or misdirected queue guards block admission.
+
 Run `cargo test --locked -p setjoin-pg --features operator --test suite_misc rls_preflight`
 with a disposable `TEST_DB_DSN` and a matching direct `TEST_OWNER_DSN`.
 Without the latter the test serializes temporary access to a dormant,
@@ -94,6 +138,20 @@ PgBouncer tracks `TimeZone` across transactions by default.
     operations use the pooled unnamed protocol. A migration job holds its
     session advisory lock on a dedicated worker backend. `workers::DirectListener`
     takes the separate direct DSN for LISTEN.
+
+After [SMTP submission reservation](../protocols/smtp/DOX.md#v036-submission-reservation-and-ews-evidence),
+`WorkerTx::set_smtp_submission_verified` hands the restored run versions to
+one dispatch on that same worker transaction. It requires a fresh reservation
+and refuses read-only transactions or a second pending proof. The fixed setting
+uses transaction-local scope. Caller SQL cannot set it. The
+[single-connection tests](tests/db_scope.rs) check both commit and rollback.
+
+[Inbound SMTP routing](../protocols/smtp/src/delivery.rs) calls
+`WorkerTx::disable_smtp_route_jit` only when direct lookup needs expansion.
+The method refuses read-only transactions. It sets `jit` to `off` for the
+rest of the worker write transaction, including later checks and delivery
+reducers. Repeated calls leave JIT off. Commit and rollback restore the
+session setting. Caller SQL still cannot use `SET` or `set_config`.
 
 ## Disaster recovery (#355)
 
@@ -205,6 +263,15 @@ before caller SQL, and cannot be set by caller statements. Mailbox scope and
 credentials retain their existing contracts. The populated approval-list HTTP
 oracle and Office `put_file_acl_mode` exercise this through the constrained app
 credential with distinct actor and mailbox IDs.
+
+For ActiveSync, [authz](../authz/DOX.md) alone can call
+`MailboxTx<ReadWrite>::bind_eas_device` with its mint witness. On the
+`setjoin_app` transaction the fixed statement checks enabled primary ownership,
+tenant, device row and signed fingerprint under RLS. It sets
+`app.current_device_id` from that row once, transaction-locally. Missing
+matches and an existing setting refuse the binding. Caller SQL still cannot
+set GUCs. Verify commit and rollback on a single connection with
+`setjoind` suite_misc filter `ex13_12_13_eas_sync_push_pg_e2e::owner_provision`.
 
 ## Business error projection (#269)
 
@@ -452,6 +519,8 @@ and exact parameter arity locally before executing via unnamed
 `setjoin_pg::mint` (`mint` feature) is enabled only on `setjoin-authz` (plus
 `setjoin-pg` `[dev-dependencies]`, `#677`); `WorkerPool` and `WorkerTx`
 (`worker-pool` feature) are restricted to the composition roots and named worker crates.
+The worker feature enables the contracts JSON parser directly so the SMTP
+cutover version check also builds when testing the PostgreSQL crate alone.
 Cargo unifies features across dependencies. The unpublished `setjoin-pg-mint`
 witness is available only to authz and pg, so a normal caller cannot supply
 the witness even when its dependency graph enables `mint`. `scripts/guards/check-rust-family-isolation.py`

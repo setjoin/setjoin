@@ -86,6 +86,9 @@ describe('W14 T26 — effective device preferences', () => {
 		expect(settingsNavigation([], true, {
 			...help, webhooks: { allowed: true, destinationAction: 'password' }
 		}).webhooks).toBe('hidden');
+		expect(settingsNavigation([], true, {
+			...help, webhooks: { allowed: 'false' as unknown as boolean, destinationAction: 'webhooks' }
+		}).webhooks).toBe('hidden');
 		const full = settingsNavigation([
 			'signatures', 'automatic-replies', 'approval-delegation', 'booking', 'storage',
 			'migration', 'notifications', 'about'
@@ -155,6 +158,19 @@ describe('W14 T29 and T33 — reviewed versions and mailbox isolation', () => {
 		expect(Object.isFrozen(found.directory?.rows)).toBe(true);
 		expect(Object.isFrozen(bea)).toBe(false);
 		expect(finishSearch(retry, retry, [{ ...bea, id: '0' }]).directory?.status).toBe('failed');
+		for (const field of ['name', 'email']) {
+			expect(finishSearch(retry, retry, [{ ...bea, [field]: null }]).directory?.status).toBe('failed');
+		}
+		expect(finishSearch(retry, retry, new Array<typeof bea>(1)).directory?.status).toBe('failed');
+	});
+
+	it('withholds delegate choices when one ID identifies different people', () => {
+		const request = search(loaded(delegation), 'Example');
+		const bea = { id: '23', name: 'Bea Example', email: 'bea@example.test' };
+		for (const id of [bea.id, 23 as unknown as string]) {
+			expect(finishSearch(request, request, [bea, { ...delegate, id }]).directory)
+				.toMatchObject({ status: 'failed', rows: [] });
+		}
 	});
 
 	it('requires valid local minutes and a positive delegation interval', () => {
@@ -181,6 +197,28 @@ describe('W14 T29 and T33 — reviewed versions and mailbox isolation', () => {
 		const forever = edit(invalid, { ...reply, duration: 'indefinite' });
 		expect(review(forever)).toMatchObject({ duration: 'indefinite', start: '', end: '' });
 		expect(submit(forever).pending?.submitted).toEqual(review(forever));
+	});
+
+	it('requires separate internal and external replies before submission', () => {
+		for (const change of [
+			{ internal: ' ' }, { external: ' ' }, { internal: 'Away\r\nToday', external: ' Away\nToday ' },
+			{ duration: undefined as unknown as AutoReply['duration'] },
+			{ audience: 'unknown' as AutoReply['audience'] }
+		]) {
+			const form = edit(loaded(reply), { ...reply, ...change });
+			expect(review(form)).toBeNull();
+			expect(submit(form)).toBe(form);
+		}
+	});
+
+	it('clears external delivery in the reviewed and submitted copy when switched off', () => {
+		for (const change of [{ enabled: false }, { audience: 'none' }] as const) {
+			const form = edit(loaded(reply), { ...reply, ...change, duration: 'indefinite' });
+			const expected = { ...reply, ...change, duration: 'indefinite', start: '', end: '', audience: 'none', external: '' };
+			expect(review(form)).toEqual(expected);
+			expect(submit(form).pending?.submitted).toEqual(expected);
+			expect(form.draft).toMatchObject({ external: reply.external });
+		}
 	});
 
 	it('skips saves when review clears the only changes to inactive dates', () => {
@@ -267,6 +305,8 @@ describe('W14 T33 — independent device, account and privacy state', () => {
 		const edited = changeReceipt(loaded(prefs), 'never');
 		const list = loadTrusted(edited.mailboxId);
 		expect(finishTrusted(list, list, 'failed')).toMatchObject({ status: 'failed', focusAfterRetry: 'retry' });
+		expect(finishTrusted(list, list, new Array<string>(1)))
+			.toMatchObject({ status: 'failed', focusAfterRetry: 'retry', senders: [] });
 		const retry = loadTrusted(edited.mailboxId);
 		expect(finishTrusted(retry, list, ['stale@example.test'])).toBe(retry);
 		expect(finishTrusted(retry, retry, ['sender@example.test']))
@@ -311,13 +351,19 @@ describe('W14 T33 — independent device, account and privacy state', () => {
 
 	it('checks full localized weekday names, keyboard state, focus and contrast in both themes', () => {
 		const weekdays = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag']
-			.map((name, i) => ({ name, pressed: i === 0 || i === 2, keyboard: true }));
+			.map((name, i) => ({ name, pressed: i === 1 || i === 6, keyboard: true }));
 		const view: AccessObservation = {
 			focusVisible: true, forcedColorsOutline: true, focusRestored: true, statusAnnounced: true,
 			fullIdentityAt320: true, appearanceAndDensityTitle: true, lightContrast: 4.5, darkContrast: 7,
 			groupLabel: 'Wochentage', weekdays, soundLocale: 'de', mailLocale: 'de'
 		};
 		expect(accessFindings(view, 'de', prefs.dndDays)).toEqual([]);
+		const sunday = weekdays.map(day => ({ ...day, pressed: day.name === 'Sonntag' }));
+		expect(accessFindings({ ...view, weekdays: sunday }, 'de', 1)).toEqual([]);
+		expect(accessFindings({ ...view, weekdays: sunday }, 'de', 2)).toEqual(['weekdays']);
+		const incomplete = weekdays.slice(0, 6);
+		incomplete.length = 7;
+		expect(accessFindings({ ...view, weekdays: incomplete }, 'de', prefs.dndDays)).toEqual(['weekdays']);
 		expect(accessFindings(view, 'zh', prefs.dndDays)).toEqual(['weekdays', 'option-language']);
 		expect(accessFindings(view, 'de', 127)).toEqual(['weekdays']);
 		expect(accessFindings({ ...view, weekdays: weekdays.map(day => ({ ...day, keyboard: false })) }, 'de', 5))

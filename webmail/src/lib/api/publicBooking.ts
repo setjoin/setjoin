@@ -3,6 +3,7 @@
 // every call here passes loginRedirect: null (there is no login to redirect
 // to on this surface, and there never should be a 401 from it).
 
+import { SvelteDate } from 'svelte/reactivity';
 import { httpRequest, problemFromResponse } from '$lib/http';
 
 export interface PublicBookingQuestion {
@@ -38,6 +39,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function slugSegment(slug: string): string {
+	// The URL parser resolves dot segments even after encodeURIComponent.
+	if (!slug || slug === '.' || slug === '..') throw new BookingNotFoundError();
+	return encodeURIComponent(slug);
+}
+
 async function bookingRequest(path: string, body?: BookRequest | { token: string }): Promise<unknown> {
 	const response = await httpRequest(`/api/public/booking/${path}`, {
 		loginRedirect: null,
@@ -62,7 +69,7 @@ async function bookingRequest(path: string, body?: BookRequest | { token: string
 }
 
 export async function getBookingPage(slug: string): Promise<PublicBookingMeta> {
-	const data = await bookingRequest(encodeURIComponent(slug));
+	const data = await bookingRequest(slugSegment(slug));
 	if (!isRecord(data) || data.slug !== slug.toLowerCase() || typeof data.title !== 'string' ||
 		typeof data.ownerName !== 'string' || typeof data.durationMinutes !== 'number' ||
 		typeof data.timezone !== 'string' || !data.timezone ||
@@ -76,12 +83,24 @@ export async function getBookingPage(slug: string): Promise<PublicBookingMeta> {
 	};
 }
 
+function slotInstant(value: unknown): number {
+	// Date.parse alone interprets missing offsets locally and rolls invalid dates forward.
+	if (typeof value !== 'string' ||
+		!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) {
+		return NaN;
+	}
+	const instant = Date.parse(value);
+	if (!Number.isFinite(instant)) return NaN;
+	const day = value.slice(0, 10);
+	return new SvelteDate(day + 'T00:00:00Z').toISOString().slice(0, 10) === day ? instant : NaN;
+}
+
 export async function getBookingSlots(slug: string, from: string, to: string): Promise<BookingSlot[]> {
 	const data = await bookingRequest(
-		`${encodeURIComponent(slug)}/slots?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`
+		`${slugSegment(slug)}/slots?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`
 	);
 	if (!Array.isArray(data) || !data.every((s: unknown) =>
-		isRecord(s) && typeof s.start === 'string' && typeof s.end === 'string' && Date.parse(s.end) > Date.parse(s.start)
+		isRecord(s) && slotInstant(s.end) > slotInstant(s.start)
 	)) throw invalidResponse();
 	return data;
 }
@@ -95,7 +114,7 @@ export interface BookRequest {
 }
 
 export async function submitBooking(slug: string, req: BookRequest): Promise<void> {
-	const data = await bookingRequest(`${encodeURIComponent(slug)}/book`, req);
+	const data = await bookingRequest(`${slugSegment(slug)}/book`, req);
 	if (!isRecord(data) || data.ok !== true || data.verificationSent !== true) throw invalidResponse();
 }
 

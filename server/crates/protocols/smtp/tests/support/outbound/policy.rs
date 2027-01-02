@@ -197,7 +197,17 @@ pub(super) fn report(name: &str, host: &str, reason: &str, count: usize) -> Opti
         "report-first-rua-wins" => "mailto:first@example.test",
         _ => "https://reports.example.test",
     };
-    Some(
-        json!({"domain":"dest.test","host":host,"ip":"","result":result,"failure":reason,"uri":uri,"count":count,"today":true}),
-    )
+    let (kind, lines) = if name == "report-dane-mismatch" {
+        (
+            "tlsa",
+            vec!["3 0 1 8810ad581e59f2bc3928b261707a71308f7e139eb04820366dc4d5c18d980225"],
+        )
+    } else {
+        ("no-policy-found", vec![])
+    };
+    Some(json!({
+        "domain":"dest.test","host":host.trim_end_matches('.'),"ip":"","result":result,
+        "failure":reason,"uri":uri,"count":count,"today":true,"type":kind,
+        "evidence":{"policy_string":lines,"mx_host":[]}
+    }))
 }

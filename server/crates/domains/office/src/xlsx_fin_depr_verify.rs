@@ -22,10 +22,15 @@ pub fn verify(expected: Number, observed: f64, precision: Precision) -> Result<b
     finite(observed)?;
     Ok(match precision {
         Precision::Cents => {
-            // Distinct values a cent or more apart cannot round to the same cent.
+            use crate::xlsx_math_bounds_verify::{MathError, MathFunction};
+            let cents = |n| {
+                MathFunction::Round
+                    .evaluate(&[n, 2.0])
+                    .map_err(MathError::as_str)
+            };
+            // Leave headroom at the one-cent boundary and compare rounded amounts.
             expected == observed
-                || ((expected - observed).abs() < 0.01
-                    && (expected * 100.0).round() == (observed * 100.0).round())
+                || ((expected - observed).abs() < 0.02 && cents(expected)? == cents(observed)?)
         }
         Precision::Full => (expected - observed).abs() <= 1e-10_f64.max(expected.abs() * 1e-12),
     })
@@ -384,6 +389,35 @@ mod tests {
         assert_eq!(dollarde(f64::INFINITY, 16.0), Err(NUM));
         assert_eq!(dollarfr(f64::NAN, 16.0), Err(NUM));
         assert_eq!(sln(f64::MAX, 0.0, 0.5), Err(NUM));
+    }
+
+    #[test]
+    fn cents_round_decimal_ties_away_from_zero_on_both_sides() {
+        use Precision::Cents;
+        for sign in [-1.0, 1.0] {
+            let tie = sign * 1.005;
+            let below = sign * 1.005_f64.next_down();
+            assert_eq!(verify(Ok(tie), sign * 1.01, Cents), Ok(true));
+            assert_eq!(verify(Ok(sign), tie, Cents), Ok(false));
+            assert_eq!(verify(Ok(below), sign, Cents), Ok(true));
+            assert_eq!(verify(Ok(tie), below, Cents), Ok(false));
+        }
+    }
+
+    #[test]
+    fn cents_compare_both_edges_of_the_same_rounding_interval() {
+        use Precision::Cents;
+        for sign in [-1.0, 1.0] {
+            let lower = sign * 0.005;
+            let upper = sign * 0.015_f64.next_down();
+            assert_eq!(verify(Ok(lower), upper, Cents), Ok(true));
+            assert_eq!(verify(Ok(upper), lower, Cents), Ok(true));
+            assert_eq!(verify(Ok(lower), sign * 0.015, Cents), Ok(false));
+            assert_eq!(
+                verify(Ok(lower), sign * 0.015_f64.next_up(), Cents),
+                Ok(false)
+            );
+        }
     }
 
     #[test]

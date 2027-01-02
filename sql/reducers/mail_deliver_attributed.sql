@@ -1,6 +1,7 @@
 -- Evidence is local to this call, including nested groups and duplicate
 -- destinations. Only the rule evaluator can supply a discard rule ID.
-CREATE OR REPLACE FUNCTION public.mail_deliver_attributed_v2(
+-- The transport supplies the reverse path separately from From and Sender.
+CREATE OR REPLACE FUNCTION public.mail_deliver_attributed_v3(
   p_held_group       BIGINT,
   p_expected_member  BIGINT,
   p_raw_ref         TEXT,
@@ -44,7 +45,8 @@ CREATE OR REPLACE FUNCTION public.mail_deliver_attributed_v2(
   p_source_message_id   BIGINT,
   p_source_received_at  TIMESTAMPTZ,
   p_source_mailbox_id bigint,
-  p_sender_addr text
+  p_sender_addr text,
+  p_reverse_path text
 ) RETURNS jsonb SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_mailbox         RECORD;
@@ -57,13 +59,8 @@ DECLARE
   v_imap_uid        BIGINT;
   v_spam_threshold  REAL := 5.0;
   v_member          RECORD;
-  v_vacation        RECORD;
+  v_vacation        jsonb;
   v_domain          TEXT;
-  v_is_local        BOOL;
-  v_sender_is_internal BOOL;
-  v_send_reply      BOOL;
-  v_reply_text      TEXT;
-  v_reply_html      TEXT;
   v_is_muted        BOOL := FALSE;
   v_muted_tag_id    BIGINT;
   v_is_first_time   BOOL := TRUE;
@@ -71,6 +68,8 @@ DECLARE
   v_member_copy     jsonb;
   v_leaves          jsonb[] := '{}';
   v_discard_rule_id bigint;
+  v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_transfer jsonb;
 BEGIN
   IF current_user <> 'setjoin_worker' AND NOT public.rls_caller_is_privileged() THEN
     RAISE insufficient_privilege USING MESSAGE='Delivery worker required';
@@ -106,6 +105,21 @@ BEGIN
       USING ERRCODE = 'BZ007', HINT = jsonb_build_object('type', 'no_mailbox', 'rcpt', p_rcpt_addr)::TEXT;
   END IF;
 
+  -- Check group roots as well as leaves, before recursion or a row lock.
+  -- A changed binding is a transaction retry, never a skippable BZ007.
+  IF v_smtp THEN
+    PERFORM public.smtp_submission_assert_target(v_mailbox.domain_id,v_mailbox.id);
+    IF NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+        current_setting('app.smtp_submission_reservation')::jsonb->'routes') r
+       WHERE (r->>'mailbox_id')::bigint=v_mailbox.id
+         AND lower(r->>'addr')=lower(p_rcpt_addr) AND r->>'sender'=lower(p_from_addr)
+         AND (r->>'member')::bigint IS NOT DISTINCT FROM p_expected_member
+    ) THEN
+      RAISE serialization_failure USING MESSAGE='SMTP delivery route changed';
+    END IF;
+  END IF;
+
   -- Cycle guard: abort if recursion depth exceeds 10 (max nested groups).
   IF p_depth IS NULL OR p_depth NOT BETWEEN 0 AND 10 THEN
     RAISE EXCEPTION 'delivery_loop: distribution group nesting exceeded max depth';
@@ -130,7 +144,7 @@ BEGIN
       -- unexpected errors must roll back the entire group delivery.
       BEGIN
         -- Deliver individually to each member's primary email
-        v_member_copy := public.mail_deliver_attributed_v2(
+        v_member_copy := public.mail_deliver_attributed_v3(
           p_held_group, v_member.id,
           p_raw_ref, p_message_id, p_from_addr, p_from_name,
           (SELECT email FROM mailboxes WHERE id = v_member.id),
@@ -151,7 +165,8 @@ BEGIN
           -- distribution-group send with attachments doesn't regress the same way.
           p_source_message_id => p_source_message_id,
           p_source_received_at => p_source_received_at,
-          p_source_mailbox_id => p_source_mailbox_id, p_sender_addr => p_sender_addr
+          p_source_mailbox_id => p_source_mailbox_id, p_sender_addr => p_sender_addr,
+          p_reverse_path => p_reverse_path
         );
         IF v_member_copy->>'outcome' = 'expanded' THEN
           v_leaves := v_leaves || ARRAY(SELECT jsonb_array_elements(v_member_copy->'leaves'));
@@ -165,6 +180,21 @@ BEGIN
     END LOOP;
     RETURN jsonb_build_object('outcome','expanded', 'group_id',v_group_id,
                               'envelope_to',p_rcpt_addr, 'leaves',v_leaves);
+  END IF;
+
+  -- A later moderation decision has no live SMTP verifier. Never mutate a
+  -- protected member or nested vacation destination without its journal.
+  -- The approval row is already locked, so this reservation must not wait.
+  IF p_held_group IS NOT NULL OR current_setting('app.smtp_moderation_replay',true)='true' THEN
+    IF NOT pg_try_advisory_xact_lock(hashtextextended(
+         'ews-cutover:'||v_mailbox.domain_id||':'||v_mailbox.id,0)) THEN
+      RAISE lock_not_available USING MESSAGE='Moderation cutover reservation busy';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.migration_jobs j
+                WHERE j.target_mailbox_id=v_mailbox.id AND j.progress ? 'ewsFenceV2')
+       OR EXISTS (SELECT 1 FROM public.ews_cutover_heads h WHERE h.mailbox_id=v_mailbox.id) THEN
+      RAISE serialization_failure USING MESSAGE='Moderation release requires EWS verification';
+    END IF;
   END IF;
 
   -- Canonical lock order: mailboxes FOR UPDATE before check_quota()/tags/messages/journal.
@@ -376,8 +406,19 @@ BEGIN
 
   -- 8. Rules (test-isolation GUC only; feature.rules_engine retired in V311)
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
+    -- Each local leaf gets its own locator before a rule can discard it.
+    IF v_smtp AND NULLIF(current_setting('app.smtp_vacation_creates',true),'') IS NULL THEN
+      v_transfer := NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb;
+    END IF;
+    IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+      PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+        'rule_target',jsonb_build_array(v_mailbox.id,v_message_id,v_received_at)))::text,true);
+    END IF;
     v_discard_rule_id := public.apply_rules_result(
       v_message_id, v_received_at, v_mailbox.id, 'server', FALSE, NULL, NULL, NULL);
+    IF v_transfer->'requires_binarymime'='true'::jsonb THEN
+      PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+    END IF;
   END IF;
 
   -- 10. Skip retention tagging for discarded mail. Journal the envelope
@@ -393,100 +434,20 @@ BEGIN
     );
   END IF;
 
-  -- 11. Vacation auto-reply (test-isolation GUC only; feature.vacation retired in V311)
-  IF current_setting('app.skip_vacation', true) IS DISTINCT FROM 'true' THEN
-    SELECT * INTO v_vacation FROM vacation_settings
-    WHERE mailbox_id = v_mailbox.id
-      AND enabled = TRUE
-      AND (start_date IS NULL OR start_date <= CURRENT_DATE)
-      AND (end_date IS NULL OR end_date >= CURRENT_DATE);
-
-    -- RFC 3834: never auto-reply to spam, mailing-list traffic, or a null/empty
-    -- return-path. Auto-replying to spam (almost always a forged third party) is
-    -- backscatter that gets the server blacklisted; list mail must not be answered;
-    -- an empty Return-Path means a bounce/null sender. v_folder_id = v_spam_tag_id
-    -- catches the spam-foldered case; the p_spam_score check also catches a high-spam
-    -- message that stayed in Inbox because spam_folder_enabled is off.
-    IF v_vacation.mailbox_id IS NOT NULL
-       AND v_folder_id IS DISTINCT FROM v_spam_tag_id
-       AND NOT (p_spam_score IS NOT NULL AND p_spam_score >= v_spam_threshold)
-       AND p_list_id IS NULL
-       AND p_from_addr IS NOT NULL AND p_from_addr <> '' THEN
-    -- Rate limit: one reply per sender per day
-    IF NOT EXISTS (
-      SELECT 1 FROM vacation_replies
-      WHERE sender_email = lower(p_from_addr)
-        AND mailbox_id = v_mailbox.id
-        AND replied_at > now() - interval '1 day'
-    ) THEN
-      -- Sender locality (independent of the legacy only_contacts gate): a sender is
-      -- internal when their address is a local mailbox or on a local domain.
-      v_domain := split_part(lower(p_from_addr), '@', 2);
-      SELECT EXISTS(SELECT 1 FROM mailboxes WHERE email = lower(p_from_addr))
-          OR EXISTS(SELECT 1 FROM domains WHERE lower(name) = v_domain AND is_local)
-        INTO v_sender_is_internal;
-
-      -- Decide whether to reply at all.
-      v_send_reply := TRUE;
-
-      -- Legacy only_contacts gate: when set, never reply to non-local senders.
-      IF v_vacation.only_contacts AND NOT v_sender_is_internal THEN
-        v_send_reply := FALSE;
-      END IF;
-
-      -- A5 external-audience gate (only applies to EXTERNAL senders):
-      --   'none'     → never auto-reply to external senders
-      --   'contacts' → reply only when the sender is in the OWNER's address book
-      --   'all'      → reply to every external sender
-      IF v_send_reply AND NOT v_sender_is_internal THEN
-        IF v_vacation.external_audience = 'none' THEN
-          v_send_reply := FALSE;
-        ELSIF v_vacation.external_audience = 'contacts' THEN
-          v_send_reply := EXISTS (
-            SELECT 1
-            FROM contacts c
-            JOIN addressbooks ab ON ab.id = c.addressbook_id
-            WHERE ab.mailbox_id = v_mailbox.id
-              AND EXISTS (
-                SELECT 1 FROM jsonb_array_elements(c.emails) e
-                WHERE lower(e->>'address') = lower(p_from_addr)
-              )
-          );
-        END IF;
-        -- 'all' leaves v_send_reply = TRUE.
-      END IF;
-
-      IF v_send_reply THEN
-        -- Body selection: external sender uses the external body when present;
-        -- internal senders (and a blank external body) fall back to the internal body.
-        IF v_sender_is_internal OR v_vacation.body_external IS NULL THEN
-          v_reply_text := COALESCE(v_vacation.body_text, '');
-          v_reply_html := COALESCE(v_vacation.body_html, v_vacation.body_text);
-        ELSE
-          v_reply_text := COALESCE(v_vacation.body_external, '');
-          v_reply_html := COALESCE(v_vacation.body_external_html, v_vacation.body_external);
-        END IF;
-
-        PERFORM send(
-          NULL, v_mailbox.id, 'internal://vacation-reply',
-          '<vacation-' || v_mailbox.id || '-' || extract(epoch from now())::bigint || '@mailserver>',
-          v_mailbox.email,
-          jsonb_build_array(jsonb_build_object('email', lower(p_from_addr))),
-          '[]'::jsonb, '[]'::jsonb,
-          coalesce(v_vacation.subject, 'Out of office'),
-          p_message_id, '',
-          v_reply_text,
-          v_reply_html,
-          0, FALSE, NULL
-        );
-
-        INSERT INTO vacation_replies (sender_email, mailbox_id, vacation_start, replied_at)
-        VALUES (lower(p_from_addr), v_mailbox.id, COALESCE(v_vacation.start_date, CURRENT_DATE), now())
-        ON CONFLICT (sender_email, mailbox_id, vacation_start) DO UPDATE SET replied_at = now();
-      END IF;
-    END IF;
+  -- 11. Only the transport can supply an eligible return address. Also
+  -- suppress rule-discarded or spam-filed mail and high scores on accounts
+  -- with the Spam folder disabled.
+  IF current_setting('app.skip_vacation', true) IS DISTINCT FROM 'true'
+     AND NULLIF(p_reverse_path, '') IS NOT NULL AND p_list_id IS NULL
+     AND v_discard_rule_id IS NULL AND v_folder_id IS DISTINCT FROM v_spam_tag_id
+     AND (p_spam_score IS NULL OR p_spam_score < v_spam_threshold)
+     AND NOT EXISTS (
+       SELECT 1 FROM public.message_tags mt JOIN public.tags t ON t.id=mt.tag_id
+       WHERE t.mailbox_id=v_mailbox.id AND t.name IN ('Spam','Quarantined')
+         AND mt.message_id=v_message_id AND mt.received_at=v_received_at
+     ) THEN
+    v_vacation := public.mail_vacation_reply(v_mailbox.id,p_reverse_path,p_message_id);
   END IF;
-  END IF; -- app.skip_vacation
 
   -- 12. Trace
   PERFORM trace(p_message_id, 'received', p_from_addr, p_rcpt_addr,
@@ -503,6 +464,11 @@ BEGIN
     RAISE serialization_failure USING MESSAGE='Delivery result and message presence disagree';
   END IF;
   IF v_discard_rule_id IS NULL THEN
+    IF v_smtp THEN
+      PERFORM set_config('app.smtp_submission_creates',
+        (current_setting('app.smtp_submission_creates')::jsonb || jsonb_build_object(
+          'mailbox_id',v_mailbox.id,'message_id',v_message_id,'received_at',v_received_at))::text,true);
+    END IF;
     PERFORM notify_state_change(v_mailbox.id, v_folder_id, v_message_id, 'created');
 
     -- 14. Push intent (QoL #9): enqueue for the mail-push worker when the feature is
@@ -525,15 +491,78 @@ BEGIN
     'message_id', CASE WHEN v_discard_rule_id IS NULL THEN v_message_id END,
     'received_at', CASE WHEN v_discard_rule_id IS NULL THEN v_received_at END,
     'discard', CASE WHEN v_discard_rule_id IS NOT NULL THEN jsonb_build_object(
-      'rule_id', v_discard_rule_id, 'message_id', v_message_id, 'received_at', v_received_at) END);
+      'rule_id', v_discard_rule_id, 'message_id', v_message_id, 'received_at', v_received_at) END)
+    || CASE WHEN v_vacation IS NULL THEN '{}'::jsonb
+            ELSE jsonb_build_object('vacation',v_vacation) END;
 END;
 $$ LANGUAGE plpgsql;
 
+ALTER FUNCTION public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text) FROM PUBLIC, setjoin_app, setjoin_owner;
+GRANT EXECUTE ON FUNCTION public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text,text) TO setjoin_worker;
+
+-- Legacy callers, including local system notices, carry no reverse path.
+-- A visible From or Sender header never authorizes an automatic reply.
+CREATE OR REPLACE FUNCTION public.mail_deliver_attributed_v2(
+  p_held_group       BIGINT,
+  p_expected_member  BIGINT,
+  p_raw_ref         TEXT,
+  p_message_id      TEXT,
+  p_from_addr       TEXT,
+  p_from_name       TEXT,
+  p_rcpt_addr       TEXT,
+  p_to_addrs        JSONB,
+  p_cc_addrs        JSONB,
+  p_bcc_addrs       JSONB,
+  p_subject         TEXT,
+  p_in_reply_to     TEXT,
+  p_references_hdr  TEXT,
+  p_body_text       TEXT,
+  p_body_html       TEXT,
+  p_size_bytes      BIGINT,
+  p_has_attachments BOOL,
+  p_sent_at         TIMESTAMPTZ,
+  p_spf_result      TEXT,
+  p_dkim_result     TEXT,
+  p_dmarc_result    TEXT,
+  p_spam_score      REAL,
+  p_spam_headers    JSONB,
+  p_vote_response   TEXT,
+  p_crypto_type     TEXT,
+  p_is_external       BOOL,
+  p_sender_display_name TEXT,
+  p_is_name_spoof     BOOL,
+  p_depth           INT,
+  p_list_id         TEXT,
+  p_smime_status        TEXT,
+  p_smime_signer_email  TEXT,
+  p_smime_signer_cn     TEXT,
+  p_smime_issuer_cn     TEXT,
+  p_is_encrypted        BOOLEAN, -- SP1: TRUE = encrypted-at-rest (raw_ref is ciphertext); null the body cols
+  p_source_message_id   BIGINT,
+  p_source_received_at  TIMESTAMPTZ,
+  p_source_mailbox_id bigint,
+  p_sender_addr text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+BEGIN
+  RETURN public.mail_deliver_attributed_v3(
+    p_held_group, p_expected_member, p_raw_ref, p_message_id,
+    p_from_addr, p_from_name, p_rcpt_addr, p_to_addrs,
+    p_cc_addrs, p_bcc_addrs, p_subject, p_in_reply_to,
+    p_references_hdr, p_body_text, p_body_html, p_size_bytes,
+    p_has_attachments, p_sent_at, p_spf_result, p_dkim_result,
+    p_dmarc_result, p_spam_score, p_spam_headers, p_vote_response,
+    p_crypto_type, p_is_external, p_sender_display_name, p_is_name_spoof,
+    p_depth, p_list_id, p_smime_status, p_smime_signer_email,
+    p_smime_signer_cn, p_smime_issuer_cn, p_is_encrypted, p_source_message_id,
+    p_source_received_at, p_source_mailbox_id, p_sender_addr, NULL);
+END;
+$$;
 ALTER FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text) FROM PUBLIC, setjoin_app, setjoin_owner;
 GRANT EXECUTE ON FUNCTION public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text) TO setjoin_worker;
 
--- Keep scalar callers (including held replay) on the same delivery path.
+-- Keep legacy scalar callers on the same delivery path.
 -- Held replay requires a surviving copy. Other callers can correlate a destroyed delta by ID.
 CREATE OR REPLACE FUNCTION public.mail_deliver_attributed(
   p_held_group       BIGINT,

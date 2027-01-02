@@ -196,23 +196,19 @@ impl<'a> Evaluator<'a> {
     }
 
     fn matches(&mut self, rules: &'a [Member]) -> Result<bool, ExpansionError> {
-        let Some(identity) = self.sender.identity else {
-            return Ok(false);
-        };
+        // A match cannot hide a later unresolved group or an exceeded budget.
+        let mut matched = false;
         for rule in rules {
             self.charge(1)?;
-            let matched = match rule {
+            matched |= match rule {
                 Member::Mailbox(address) => {
                     self.require_mailbox(address)?;
-                    address == identity
+                    self.sender.identity == Some(address)
                 }
                 Member::Group(group) => self.walk(group, Mode::Membership)?.contains_sender,
             };
-            if matched {
-                return Ok(true);
-            }
         }
-        Ok(false)
+        Ok(matched)
     }
 
     fn admit(
@@ -244,10 +240,9 @@ impl<'a> Evaluator<'a> {
         for moderator in moderators {
             self.require_mailbox(moderator)?;
         }
-        if sender.authenticated
-            && (sender.identity.is_some_and(|id| moderators.contains(id))
-                || self.matches(&policy.bypass_moderation_from_senders_or_members)?)
-        {
+        let bypass = self.matches(&policy.bypass_moderation_from_senders_or_members)?;
+        let moderator = sender.identity.is_some_and(|id| moderators.contains(id));
+        if sender.authenticated && (moderator || bypass) {
             return Ok(true);
         }
         if moderators.is_empty() {
@@ -473,6 +468,45 @@ mod tests {
             );
             assert!(plan.recipients.is_empty());
         }
+    }
+
+    #[test]
+    fn sender_matches_cannot_mask_dangling_policy_groups() {
+        let limits = ExpansionLimits::default();
+        for rules in [
+            vec![mailbox("alice"), nested("missing")],
+            vec![nested("missing"), mailbox("alice")],
+        ] {
+            let mut root = group(vec![mailbox("recipient")]);
+            root.policy.accept_messages_only_from_senders_or_members = rules;
+            assert_eq!(
+                run(&[("root", root)], limits),
+                Err(ExpansionError::UnknownGroup(addr("missing")))
+            );
+        }
+        let mut root = moderated();
+        root.policy.moderated_by.insert(addr("alice"));
+        root.policy.bypass_moderation_from_senders_or_members = vec![nested("missing")];
+        assert_eq!(
+            run(&[("root", root)], limits),
+            Err(ExpansionError::UnknownGroup(addr("missing")))
+        );
+    }
+
+    #[test]
+    fn unresolved_sender_does_not_skip_reject_group_validation() {
+        let mut root = group(vec![mailbox("recipient")]);
+        root.policy.require_sender_authentication_enabled = false;
+        root.policy.reject_messages_from_senders_or_members = vec![nested("missing")];
+        let groups = BTreeMap::from([(addr("root"), root)]);
+        let sender = Sender {
+            authenticated: false,
+            identity: None,
+        };
+        assert_eq!(
+            evaluate(&groups, &addr("root"), sender, ExpansionLimits::default()),
+            Err(ExpansionError::UnknownGroup(addr("missing")))
+        );
     }
 
     #[test]

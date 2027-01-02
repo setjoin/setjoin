@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use crate::hls_segment_manifest::SegmentManifest;
-use crate::playback_token_guard::{PlaybackGrant, PlaybackPolicy, MAX_TTL};
+use crate::playback_token_guard::{PlaybackPolicy, MAX_TTL};
 use crate::transcript_retention_plan::LegalHold;
 use crate::watermark_burn_policy::Scope;
 use setjoin_contracts::ids::Digest;
@@ -181,24 +181,27 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         if now_secs < self.last_now_secs
             || scope.tenant_id != self.tenant_id
             || scope != binding.scope
+            || current.playlist.recording() != scope.recording
             || current.hold != LegalHold::Clear
-            || now_secs >= current.grant_expires_at_secs
-            || request.exp_s > current.grant_expires_at_secs
-            || request.name.len() != "seg-00000000000000000000.m4s".len()
+            || current.grant_expires_at_secs <= 0
         {
             return Err(Denied);
         }
         // Check consent, epochs, cutoff and clock overflow before any lookup.
-        let horizon = PlaybackGrant::issue(current.policy, now_secs, MAX_TTL)
-            .map_err(|_| Denied)?
-            .expires_at_secs();
-        if request.exp_s > horizon || current.playlist.legal_hold_pinned() {
+        current.policy.check(now_secs).map_err(|_| Denied)?;
+        if current.playlist.legal_hold_pinned() {
             return Err(Denied);
         }
         // A trusted clock observation survives expiry denials and pruning.
         // Otherwise a clock rollback could resurrect an expired signature.
         self.last_now_secs = now_secs;
-        if request.exp_s <= now_secs {
+        let horizon = now_secs.checked_add(MAX_TTL).ok_or(Denied)?;
+        if now_secs >= current.grant_expires_at_secs
+            || request.exp_s > current.grant_expires_at_secs
+            || request.exp_s <= now_secs
+            || request.exp_s > horizon
+            || request.name.len() != "seg-00000000000000000000.m4s".len()
+        {
             return Err(Denied);
         }
 
@@ -249,8 +252,8 @@ impl<M: SegmentMac> HlsSegmentHmacGuard<M> {
         now_secs: i64,
         signature_hex: &str,
     ) -> Result<(), Denied> {
-        let tag = Digest::from_hex(signature_hex).map_err(|_| Denied)?;
         let input = self.checked_input(request, current, now_secs)?;
+        let tag = Digest::from_hex(signature_hex).map_err(|_| Denied)?;
         self.mac.verify_slice(&input, &tag.0)?;
         if self.used.contains(&input) {
             return Err(Denied);
@@ -337,9 +340,12 @@ mod tests {
     }
 
     fn manifest(hold: LegalHold, byte: u8) -> SegmentManifest {
-        let scope = request().scope;
+        manifest_for(request().scope.recording, hold, byte)
+    }
+
+    fn manifest_for(recording: RecordingId, hold: LegalHold, byte: u8) -> SegmentManifest {
         let authority = AuthorityKey {
-            actor: scope.viewer,
+            actor: request().scope.viewer,
             scope: ResourceScope::Meeting(MeetingId::new(9).unwrap()),
             generation: Generation(1),
         };
@@ -349,7 +355,7 @@ mod tests {
             duration_us: 10,
             sha256: format!("{byte:02x}").repeat(32),
         });
-        build_segment_manifest(scope.recording, authority, &segments, |recording| {
+        build_segment_manifest(recording, authority, &segments, |recording| {
             Some(ManifestFence {
                 recording,
                 authority,
@@ -423,14 +429,31 @@ mod tests {
     }
 
     #[test]
+    fn matching_fragment_bytes_from_another_recording_are_refused() {
+        let other = manifest_for(RecordingId::new(9).unwrap(), LegalHold::Clear, 0xab);
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        assert!(guard.sign(request(), access(&other), 100).is_err());
+        assert_eq!(
+            guard.verify(request(), access(&other), 100, TAG),
+            Err(Denied)
+        );
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        assert_eq!(guard.verify(request(), access(&playlist), 100, TAG), Ok(()));
+    }
+
+    #[test]
     fn binds_every_field_even_when_the_changed_scope_is_authorized() {
         let playlist = manifest(LegalHold::Clear, 0xab);
+        let other_recording = manifest_for(RecordingId::new(9).unwrap(), LegalHold::Clear, 0xab);
         for field in 0..10 {
             let mut req = request();
             let mut live = access(&playlist);
             match field {
                 0 => req.scope.tenant_id = 2,
-                1 => req.scope.recording = RecordingId::new(9).unwrap(),
+                1 => {
+                    req.scope.recording = other_recording.recording();
+                    live.playlist = &other_recording;
+                }
                 2 => req.scope.viewer = ActorId::new(9).unwrap(),
                 3 => {
                     req.segment_idx = 8;
@@ -495,12 +518,98 @@ mod tests {
     }
 
     #[test]
+    fn ttl_overflow_cannot_reopen_an_expired_url_on_clock_rollback() -> Result<(), Denied> {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: i64::MAX,
+            ..access(&playlist)
+        };
+        let overflow = i64::MAX - MAX_TTL + 1;
+        for signing in [false, true] {
+            let mut guard = Guard::new(1, &KEY)?;
+            let tag = guard.sign(request(), live, 199)?.expose_hex()?;
+            if signing {
+                assert!(guard.sign(request(), live, overflow).is_err());
+            } else {
+                assert_eq!(guard.verify(request(), live, overflow, &tag), Err(Denied));
+            }
+            assert_eq!(guard.verify(request(), live, 199, &tag), Err(Denied));
+            assert!(guard.used.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_segment_fields_at_expiry_cannot_reopen_a_url_on_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = access(&playlist);
+        for (name, tag) in [(NAME, ""), ("", TAG)] {
+            let mut guard = Guard::new(1, &KEY).unwrap();
+            let malformed = SegmentRequest { name, ..request() };
+            assert!(guard.sign(request(), live, 199).is_ok());
+            assert_eq!(guard.verify(malformed, live, 200, tag), Err(Denied));
+            assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+            assert!(guard.used.is_empty());
+        }
+    }
+
+    #[test]
+    fn overlong_ttl_at_expiry_cannot_reopen_a_url_on_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: 1_000,
+            ..access(&playlist)
+        };
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        let overlong = SegmentRequest {
+            exp_s: 200 + MAX_TTL + 1,
+            ..request()
+        };
+        assert!(guard.sign(request(), live, 199).is_ok());
+        assert_eq!(guard.verify(overlong, live, 200, TAG), Err(Denied));
+        assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+        assert!(guard.used.is_empty());
+    }
+
+    #[test]
+    fn expiry_beyond_grant_cannot_reopen_a_url_on_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: 250,
+            ..access(&playlist)
+        };
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        let beyond_grant = SegmentRequest {
+            exp_s: live.grant_expires_at_secs + 1,
+            ..request()
+        };
+        assert!(guard.sign(request(), live, 199).is_ok());
+        assert_eq!(guard.verify(beyond_grant, live, 200, TAG), Err(Denied));
+        assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+        assert!(guard.used.is_empty());
+    }
+
+    #[test]
+    fn simultaneous_grant_and_url_expiry_survives_clock_rollback() {
+        let playlist = manifest(LegalHold::Clear, 0xab);
+        let live = SegmentAccess {
+            grant_expires_at_secs: request().exp_s,
+            ..access(&playlist)
+        };
+        let mut guard = Guard::new(1, &KEY).unwrap();
+        assert!(guard.sign(request(), live, 199).is_ok());
+        assert_eq!(guard.verify(request(), live, 200, TAG), Err(Denied));
+        assert_eq!(guard.verify(request(), live, 199, TAG), Err(Denied));
+        assert!(guard.used.is_empty());
+    }
+
+    #[test]
     fn checks_live_viewer_and_hold_before_signing_and_consuming() {
         let playlist = manifest(LegalHold::Clear, 0xab);
         let pinned = manifest(LegalHold::Active, 0xab);
-        let mut guard = Guard::new(1, &KEY).unwrap();
-        let tag = guard.sign(request(), access(&playlist), 100).unwrap();
         for case in 0..10 {
+            let mut guard = Guard::new(1, &KEY).unwrap();
+            let tag = guard.sign(request(), access(&playlist), 100).unwrap();
             let mut live = access(&playlist);
             match case {
                 0 => live.hold = LegalHold::Active,
@@ -520,7 +629,7 @@ mod tests {
                 Err(Denied)
             );
             assert!(guard.used.is_empty());
-            assert_eq!(guard.last_now_secs, 100);
+            assert_eq!(guard.last_now_secs, if case == 7 { 101 } else { 100 });
         }
     }
 

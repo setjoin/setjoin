@@ -4,6 +4,7 @@
 	import { SvelteDate } from 'svelte/reactivity';
 	import { t, locale, localeCode } from '$lib/i18n';
 	import type { AvailabilityInterval, AvailabilityResult, AvailabilitySlot, AvailabilityWindow } from '$lib/types/jmap';
+	import { MAX_PEOPLE, MAX_WINDOW, MINUTE, span as availabilitySpan } from './freebusy-grid/grid';
 
 	let {
 		result,
@@ -27,8 +28,27 @@
 		void $locale;
 		return localeCode();
 	});
-	const hasUnknown = $derived(result.windows.some((window) => window.people.some((person) => person.state === 'unknown')));
-	const knownWithoutSlots = $derived(result.slots.length === 0 && !hasUnknown);
+	const windows = $derived(Array.isArray(result.windows) && result.windows.length <= 7 && result.windows.every(window => {
+		const range = availabilitySpan(window);
+		return range && range.end - range.start <= MAX_WINDOW;
+	}) ? result.windows.map((window) => ({ ...window, people: orderedPeople(window) })) : []);
+	const hasUnknown = $derived(!Number.isSafeInteger(result.durationMinutes) || result.durationMinutes < 1 ||
+		!windows.length || !Array.isArray(result.slots) || windows.some((window) =>
+		!window.people.length || window.people.length !== windows[0].people.length ||
+		window.people.some((person) => person.state === 'unknown')
+	) || result.slots.some((slot) => {
+		const time = availabilitySpan(slot);
+		if (!time || !Number.isInteger(slot.windowIndex) || slot.conflictCount !== 0 ||
+			!Number.isFinite(slot.score) || !Number.isSafeInteger(slot.contiguousFreeMinutes) ||
+			slot.contiguousFreeMinutes < result.durationMinutes ||
+			time.end - time.start !== BigInt(result.durationMinutes) * MINUTE) return true;
+		const window = windows[slot.windowIndex];
+		return !window || compareInstants(window.start, slot.start) > 0 || compareInstants(slot.end, window.end) > 0 ||
+			windows.some(checked => checked.people.some(person => person.state === 'known' && person.busy.some(span =>
+				compareInstants(span.start, slot.end) < 0 && compareInstants(slot.start, span.end) < 0
+			)));
+	}));
+	const knownWithoutSlots = $derived(!hasUnknown && result.slots.length === 0);
 
 	function zonedParts(date: Date): { year: string; month: string; day: string; hour: string; minute: string } {
 		const parts = new Intl.DateTimeFormat('en-US', {
@@ -44,18 +64,19 @@
 		return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute') };
 	}
 
-	function localKey(date: Date): string {
-		const parts = zonedParts(date);
-		return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+	function wallTime(time: number): number {
+		const parts = zonedParts(new SvelteDate(time));
+		return Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute);
 	}
 
 	function isAmbiguous(iso: string): boolean {
 		const time = Date.parse(iso);
 		if (!Number.isFinite(time)) return false;
-		const key = localKey(new SvelteDate(time));
-		return [30, 60, 90].some((minutes) => {
-			const delta = minutes * 60000;
-			return localKey(new SvelteDate(time - delta)) === key || localKey(new SvelteDate(time + delta)) === key;
+		const local = wallTime(time);
+		// Try the offsets on both sides of a transition, including non-hour rollbacks.
+		return [-86_400_000, 86_400_000].some(delta => {
+			const other = time + delta + (local - wallTime(time + delta));
+			return other !== time && wallTime(other) === local;
 		});
 	}
 
@@ -71,29 +92,52 @@
 		}
 	}
 
+	function fraction(iso: string): string {
+		return (/\.(\d+)/.exec(iso)?.[1] ?? '').replace(/0+$/, '');
+	}
+
+	// Date.parse drops fractional digits beyond milliseconds.
+	function compareInstants(a: string, b: string): number {
+		const delta = Date.parse(a) - Date.parse(b);
+		if (delta !== 0) return delta;
+		const left = fraction(a);
+		const right = fraction(b);
+		return left === right ? 0 : left < right ? -1 : 1;
+	}
+
 	function formatClock(iso: string): string {
+		const instant = new SvelteDate(iso);
+		const digits = fraction(iso);
 		const time = new Intl.DateTimeFormat(dateLocale, {
 			timeZone: zone,
 			hour: '2-digit',
 			minute: '2-digit',
+			second: instant.getUTCSeconds() || digits ? '2-digit' : undefined,
+			fractionalSecondDigits: digits ? 3 : undefined,
 			hourCycle: 'h23'
-		}).format(new SvelteDate(iso));
+		}).formatToParts(instant).map(part => part.type === 'fractionalSecond' ? digits : part.value).join('');
 		if (!isAmbiguous(iso)) return time;
 		const offset = offsetLabel(iso);
 		return offset ? `${time} (${offset})` : time;
 	}
 
+	const dayFormatter = $derived(new Intl.DateTimeFormat(dateLocale, {
+		timeZone: zone,
+		weekday: 'short',
+		month: 'short',
+		day: 'numeric'
+	}));
+
 	function formatDay(iso: string): string {
-		return new Intl.DateTimeFormat(dateLocale, {
-			timeZone: zone,
-			weekday: 'short',
-			month: 'short',
-			day: 'numeric'
-		}).format(new SvelteDate(iso));
+		return dayFormatter.format(new SvelteDate(iso));
 	}
 
-	function formatRange(start: string, end: string): string {
-		return `${formatClock(start)} – ${formatClock(end)}`;
+	function formatRange(start: string, end: string, windowStart = start): string {
+		const from = formatDay(start);
+		const to = formatDay(end);
+		const startDate = start !== windowStart && from !== formatDay(windowStart) ? from + ' ' : '';
+		const endDate = from !== to ? to + ' ' : '';
+		return `${startDate}${formatClock(start)} – ${endDate}${formatClock(end)}`;
 	}
 
 	function formatCheckedAt(value: number): string {
@@ -108,24 +152,40 @@
 
 	function freeGaps(window: AvailabilityWindow, busy: AvailabilityInterval[]): AvailabilityInterval[] {
 		const gaps: AvailabilityInterval[] = [];
-		let cursor = Date.parse(window.start);
-		const end = Date.parse(window.end);
+		let cursor = window.start;
 		for (const span of busy) {
-			const start = Date.parse(span.start);
-			const spanEnd = Date.parse(span.end);
-			if (start > cursor) gaps.push({ start: new SvelteDate(cursor).toISOString(), end: new SvelteDate(start).toISOString() });
-			if (spanEnd > cursor) cursor = spanEnd;
+			if (compareInstants(span.start, cursor) > 0) gaps.push({ start: cursor, end: span.start });
+			if (compareInstants(span.end, cursor) > 0) cursor = span.end;
 		}
-		if (cursor < end) gaps.push({ start: new SvelteDate(cursor).toISOString(), end: new SvelteDate(end).toISOString() });
+		if (compareInstants(cursor, window.end) < 0) gaps.push({ start: cursor, end: window.end });
 		return gaps;
 	}
 
-	function orderedPeople(window: AvailabilityWindow) {
-		return [...window.people].sort((a, b) => a.index - b.index);
+	// Status, conflicts and gaps must all describe the same checked window.
+	function orderedPeople(window: AvailabilityWindow): AvailabilityWindow['people'] {
+		if (!Array.isArray(window.people) || window.people.length > MAX_PEOPLE || window.people.length < labels.length ||
+			window.people.some(person => !person)) return [];
+		const people = window.people.map((person) => {
+			if (person.state !== 'known' || !Array.isArray(person.busy)) {
+				return { index: person.index, state: 'unknown' as const };
+			}
+			const busy: AvailabilityInterval[] = [];
+			for (const span of person.busy) {
+				if (!availabilitySpan(span)) return { index: person.index, state: 'unknown' as const };
+				if (compareInstants(span.end, window.start) <= 0 || compareInstants(span.start, window.end) >= 0) continue;
+				busy.push({
+					start: compareInstants(span.start, window.start) < 0 ? window.start : span.start,
+					end: compareInstants(span.end, window.end) > 0 ? window.end : span.end
+				});
+			}
+			busy.sort((a, b) => compareInstants(a.start, b.start));
+			return { ...person, busy };
+		}).sort((a, b) => a.index - b.index);
+		return people.some((person, index) => person.index !== index) ? [] : people;
 	}
 
 	function busyRows(window: AvailabilityWindow): { index: number; span: AvailabilityInterval }[] {
-		return orderedPeople(window).flatMap((person) =>
+		return window.people.flatMap((person) =>
 			person.state === 'known' ? person.busy.map((span) => ({ index: person.index, span })) : []
 		);
 	}
@@ -148,22 +208,22 @@
 		<p class="roster-hint" role="status">{t('calendar.roster.withheld')}</p>
 	{/if}
 	<div class="roster-windows">
-		{#each result.windows as window, windowIndex (`${window.start}-${window.end}-${windowIndex}`)}
+		{#each windows as window, windowIndex (`${window.start}-${window.end}-${windowIndex}`)}
 			<section class="roster-window" aria-label={`${formatDay(window.start)} ${formatRange(window.start, window.end)}`}>
 				<h4>{formatDay(window.start)} · {formatRange(window.start, window.end)}</h4>
 				<ul class="roster-people" aria-label={t('calendar.roster.people')}>
-					{#each orderedPeople(window) as person (`${windowIndex}-${person.index}`)}
+					{#each window.people as person (`${windowIndex}-${person.index}`)}
 						{@const gaps = person.state === 'known' ? freeGaps(window, person.busy) : []}
 						<li class="roster-person" class:unknown={person.state === 'unknown'}>
 							<span class="roster-person-name">{personLabel(person.index)}</span>
 							<span class="roster-person-state">{stateLabel(person)}</span>
 							{#if person.state === 'known'}
 								{#if person.busy.length > 0}
-									<span class="roster-person-detail">{t('calendar.roster.busy_spans', { spans: person.busy.map((span) => formatRange(span.start, span.end)).join(', ') })}</span>
+									<span class="roster-person-detail">{t('calendar.roster.busy_spans', { spans: person.busy.map((span) => formatRange(span.start, span.end, window.start)).join(', ') })}</span>
 								{/if}
 								<span class="roster-person-detail">
 									{#if gaps.length > 0}
-										{t('calendar.roster.free_gaps', { spans: gaps.map((gap) => formatRange(gap.start, gap.end)).join(', ') })}
+										{t('calendar.roster.free_gaps', { spans: gaps.map((gap) => formatRange(gap.start, gap.end, window.start)).join(', ') })}
 									{:else}
 										{t('calendar.roster.no_free_gaps')}
 									{/if}
@@ -176,14 +236,14 @@
 					<h5>{t('calendar.roster.conflicts')}</h5>
 					{#if busyRows(window).length > 0}
 						<ul class="roster-conflict-list">
-							{#each busyRows(window) as row (`${windowIndex}-${row.index}-${row.span.start}-${row.span.end}`)}
+							{#each busyRows(window) as row, index (`${windowIndex}-${row.index}-${row.span.start}-${row.span.end}-${index}`)}
 								<li class="roster-conflict-row">
 									<span>{personLabel(row.index)}</span>
-									<span>{formatRange(row.span.start, row.span.end)}</span>
+									<span>{formatRange(row.span.start, row.span.end, window.start)}</span>
 								</li>
 							{/each}
 						</ul>
-					{:else if !window.people.some((person) => person.state === 'unknown')}
+					{:else if window.people.length && !window.people.some((person) => person.state === 'unknown')}
 						<p class="roster-hint">{t('calendar.roster.no_conflicts')}</p>
 					{/if}
 				</div>
@@ -193,7 +253,7 @@
 	{#if knownWithoutSlots}
 		<p class="roster-hint" role="status">{t('calendar.roster.no_match')}</p>
 	{/if}
-	{#if result.slots.length > 0}
+	{#if !hasUnknown && result.slots.length > 0}
 		<div class="roster-slots">
 			<h3>{t('calendar.roster.recommended', { n: String(result.slots.length) })}</h3>
 			{#each result.slots as slot, index (`${slot.windowIndex}-${slot.start}-${slot.end}-${index}`)}

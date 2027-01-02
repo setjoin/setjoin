@@ -57,6 +57,30 @@ describe('document sequence preview', () => {
 		expect(sequence.lastNumber).toBe(0);
 	});
 
+	it('rejects a failed preview even if it retains the last successful number', () => {
+		const first = previewDocument('north', party, sequence);
+		if (!first.ok) throw new Error(first.error);
+		const retained = { ...first };
+		Object.assign(retained, previewDocument('north', { ...party, name: '' }, sequence, first));
+		expect(retained).toMatchObject({ ok: false, error: 'missingName', documentId: 'INV-1' });
+		expect(previewDocument('north', party, sequence, retained))
+			.toEqual({ ok: false, error: 'stale' });
+		expect(previewDocument('north', party, sequence, first))
+			.toMatchObject({ ok: true, documentId: 'INV-2' });
+	});
+
+	it('rejects a rolled-back preview counter that would repeat the previous document ID', () => {
+		const first = previewDocument('north', party, sequence);
+		if (!first.ok) throw new Error(first.error);
+		const second = previewDocument('north', party, sequence, first);
+		if (!second.ok) throw new Error(second.error);
+		expect(second.documentId).toBe('INV-2');
+		expect(previewDocument('north', party, sequence, { ...second, number: first.number }))
+			.toEqual({ ok: false, error: 'stale' });
+		expect(previewDocument('north', party, sequence, second))
+			.toMatchObject({ ok: true, documentId: 'INV-3' });
+	});
+
 	it('follows a newer counter and rejects a rollback or a different series', () => {
 		const first = previewDocument('north', party, sequence);
 		if (!first.ok) throw new Error(first.error);
@@ -67,6 +91,14 @@ describe('document sequence preview', () => {
 		expect(previewDocument('north', party, sequence, step)).toEqual({ ok: false, error: 'stale' });
 		expect(previewDocument('north', party, { ...latest, series: 'PO' }, step))
 			.toEqual({ ok: false, error: 'stale' });
+	});
+
+	it.each([NaN, -Infinity, -1, 1.5])('rejects an invalid highest issued counter %s', (highestIssued) => {
+		const current = { ...sequence, lastNumber: 2 };
+		expect(previewDocument('north', party, current, null, highestIssued))
+			.toEqual({ ok: false, error: 'stale' });
+		expect(previewDocument('north', party, current, null, 2))
+			.toMatchObject({ ok: true, documentId: 'INV-3' });
 	});
 
 	it('checks all three company references before returning a document number', () => {

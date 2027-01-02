@@ -1,6 +1,7 @@
 //! V033 operations and CN governance on an authenticated application transaction.
 #![forbid(unsafe_code)]
 
+use crate::erp_v031_accounting::PostingDate;
 use crate::{
     AppPool, CommandOutcome, Param, ReadWrite, Row, StatementFailure, Type, UserTx, VerifiedUser,
 };
@@ -51,13 +52,26 @@ impl OpsCnTx<'_> {
         params.push((&self.tenant_id, Type::INT8));
         params.push((&self.company_id, Type::INT8));
         params.extend_from_slice(args);
-        let [row]: [Row; 1] = self
-            .tx
-            .query(sql, &params)
-            .await?
-            .try_into()
-            .map_err(|_| StatementFailure::refused("expected one ERP reducer result"))?;
-        Ok(row)
+        let mut rows = self.tx.query(sql, &params).await?;
+        match rows.pop() {
+            Some(row) if rows.is_empty() && row.len() == 1 => Ok(row),
+            _ => Err(StatementFailure::refused("expected one ERP reducer result")),
+        }
+        .inspect_err(|error| self.tx.record_statement_failure(error))
+    }
+
+    async fn void(
+        &mut self,
+        sql: &'static str,
+        args: &[Param<'_>],
+    ) -> Result<(), StatementFailure> {
+        let row = self.call(sql, args).await?;
+        if row.columns()[0].type_() != &Type::VOID {
+            let error = StatementFailure::refused("expected void ERP result");
+            self.tx.record_statement_failure(&error);
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn id(&mut self, sql: &'static str, args: &[Param<'_>]) -> Result<i64, StatementFailure> {
@@ -65,6 +79,7 @@ impl OpsCnTx<'_> {
             .await?
             .try_get(0)
             .map_err(|e| StatementFailure::from_db(&e))
+            .inspect_err(|error| self.tx.record_statement_failure(error))
     }
 
     pub async fn erp_bom_edge_add(
@@ -73,7 +88,7 @@ impl OpsCnTx<'_> {
         component_product_id: i64,
         qty_milli: i64,
     ) -> Result<(), StatementFailure> {
-        self.call(
+        self.void(
             "SELECT public.erp_bom_edge_add($1, $2, $3, $4, $5)",
             &[
                 (&parent_product_id, Type::INT8),
@@ -81,8 +96,7 @@ impl OpsCnTx<'_> {
                 (&qty_milli, Type::INT8),
             ],
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn erp_expense_claim_submit(
@@ -106,12 +120,11 @@ impl OpsCnTx<'_> {
         &mut self,
         claim_id: i64,
     ) -> Result<(), StatementFailure> {
-        self.call(
+        self.void(
             "SELECT public.erp_expense_claim_approve($1, $2, $3)",
             &[(&claim_id, Type::INT8)],
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Supply the work date in ISO calendar form (YYYY-MM-DD).
@@ -124,10 +137,10 @@ impl OpsCnTx<'_> {
         note_ref_id: Option<&str>,
     ) -> Result<i64, StatementFailure> {
         self.id(
-            "SELECT public.erp_timesheet_log($1, $2, $3, $4::text::date, $5, $6, $7)",
+            "SELECT public.erp_timesheet_log($1, $2, $3, $4, $5, $6, $7)",
             &[
                 (&employee_user_id, Type::INT8),
-                (&work_date, Type::TEXT),
+                (&PostingDate(work_date), Type::DATE),
                 (&minutes, Type::INT4),
                 (&billable, Type::BOOL),
                 (&note_ref_id, Type::TEXT),
@@ -141,12 +154,11 @@ impl OpsCnTx<'_> {
         pack_code: &str,
         pack_version: &str,
     ) -> Result<(), StatementFailure> {
-        self.call(
+        self.void(
             "SELECT public.erp_jurisdiction_pack_activate($1, $2, $3, $4)",
             &[(&pack_code, Type::TEXT), (&pack_version, Type::TEXT)],
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Supply the statement date in ISO calendar form (YYYY-MM-DD).
@@ -160,10 +172,10 @@ impl OpsCnTx<'_> {
         reconciled_invoice_id: Option<i64>,
     ) -> Result<i64, StatementFailure> {
         self.id(
-            "SELECT public.erp_bank_statement_import($1, $2, $3, $4::text::date, $5, $6, $7, $8)",
+            "SELECT public.erp_bank_statement_import($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
                 (&external_ref, Type::TEXT),
-                (&statement_date, Type::TEXT),
+                (&PostingDate(statement_date), Type::DATE),
                 (&amount_minor, Type::INT8),
                 (&currency_code, Type::TEXT),
                 (&format_kind, Type::TEXT),
@@ -178,12 +190,11 @@ impl OpsCnTx<'_> {
         sub_id: i64,
         state: &str,
     ) -> Result<(), StatementFailure> {
-        self.call(
+        self.void(
             "SELECT public.erp_subscription_transition($1, $2, $3, $4)",
             &[(&sub_id, Type::INT8), (&state, Type::TEXT)],
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn erp_cn_einvoice_issue(
@@ -223,4 +234,35 @@ impl OpsCnTx<'_> {
         )
         .await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn caught_ops_cn_result_error_rolls_back() {
+    crate::tests::assert_erp_result_rollback(33, ("SELECT $1 + $2", 3), async |tx, scope, sql| {
+        OpsCnTx {
+            tx,
+            tenant_id: scope.tenant_id.get(),
+            company_id: scope.company_id.get(),
+        }
+        .id(sql, &[])
+        .await
+    })
+    .await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn caught_ops_cn_void_result_error_rolls_back() {
+    let valid = ("SELECT pg_catalog.pg_sleep(0) WHERE $1 < $2", ());
+    crate::tests::assert_erp_result_rollback(33, valid, async |tx, scope, sql| {
+        OpsCnTx {
+            tx,
+            tenant_id: scope.tenant_id.get(),
+            company_id: scope.company_id.get(),
+        }
+        .void(sql, &[])
+        .await
+    })
+    .await;
 }

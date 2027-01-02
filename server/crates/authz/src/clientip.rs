@@ -55,7 +55,7 @@ impl TrustedProxies {
                 Some(b) => b
                     .parse::<u8>()
                     .ok()
-                    .filter(|b| *b <= max)
+                    .filter(|width| *width <= max && b.bytes().all(|c| c.is_ascii_digit()))
                     .ok_or_else(|| format!("invalid trusted proxy prefix {item:?}"))?,
                 None => max,
             };
@@ -147,8 +147,12 @@ fn rightmost_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(entry);
-    let entry = entry.split('%').next()?;
-    entry.parse::<IpAddr>().ok().map(canonical)
+    let ip = match entry.split_once('%') {
+        Some((addr, zone)) if !zone.trim().is_empty() => IpAddr::V6(addr.parse().ok()?),
+        Some(_) => return None,
+        None => entry.parse().ok()?,
+    };
+    Some(canonical(ip))
 }
 
 /// Removes client-supplied identity headers and sets the gateway's own.
@@ -232,6 +236,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_forwarded_zones_fall_back_to_peer() {
+        let peer = ip("192.0.2.1");
+        let trusted = TrustedProxies::parse("192.0.2.1").unwrap();
+        for last in ["203.0.113.9%eth0", "2001:db8::7%", "[2001:db8::7%]"] {
+            let h = headers(&[
+                ("x-forwarded-for", "198.51.100.4"),
+                ("x-forwarded-for", last),
+            ]);
+            assert_eq!(resolve(peer, &h, &trusted).client_ip, peer, "{last}");
+        }
+    }
+
+    #[test]
     fn bracketed_and_zoned_ipv6_entries_are_normalised() {
         let trusted = TrustedProxies::parse("::1").unwrap();
         let h = headers(&[("x-forwarded-for", "[fe80::1%25eth0]")]);
@@ -255,6 +272,15 @@ mod tests {
         let trusted = TrustedProxies::parse("127.0.0.1").unwrap();
         assert!(trusted.contains(ip("::ffff:127.0.0.1")));
         assert!(!trusted.contains(ip("127.0.0.2")));
+    }
+
+    #[test]
+    fn proxy_prefix_lengths_require_unsigned_decimal_digits() {
+        for (address, width) in [("192.0.2.1", 32), ("2001:db8::1", 128)] {
+            assert!(TrustedProxies::parse(&format!("{address}/{width}")).is_ok());
+            assert!(TrustedProxies::parse(&format!("{address}/+{width}")).is_err());
+            assert!(TrustedProxies::parse(&format!("{address}/+0")).is_err());
+        }
     }
 
     #[test]

@@ -74,6 +74,21 @@ describe('DocxCommentThreadPanel', () => {
 		expect(replies.map(item => item.id)).toEqual([8, 7, 9, 10, 11]);
 	});
 
+	it('counts the root toward the 32-level reply limit independently of indentation', async () => {
+		const chain = Array.from({ length: 32 }, (_, i) => ({
+			...reply, id: i + 1, parentId: i, author: `Level ${i + 2}`
+		}));
+		const { rerender, onReview } = setup([{ ...thread, replies: chain.slice(0, 31) }]);
+		expect(button('Reply to Level 31')).toBeEnabled();
+		expect(button('Reply to Level 32')).toBeDisabled();
+		await fireEvent.click(button('Reply to Level 32'));
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await rerender({ threads: [{ ...thread, replies: chain }] });
+		expect(status()).toHaveTextContent('Comments unavailable.');
+		expect(screen.queryByRole('article')).toBeNull();
+		expect(onReview).not.toHaveBeenCalled();
+	});
+
 	it('isolates plain text and strips bidi controls from names, content and accessible labels', () => {
 		const controls = '\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069';
 		const { container } = setup([{
@@ -101,6 +116,16 @@ describe('DocxCommentThreadPanel', () => {
 		expect(status()).toHaveTextContent('Comments unavailable.');
 		expect(screen.queryByRole('textbox')).toBeNull();
 		expect(screen.queryByText(thread.body)).toBeNull();
+	});
+
+	it('rechecks calendar validity when the host replaces a comment timestamp', async () => {
+		const { rerender } = setup([resolved]);
+		expect(screen.getByText('2026-10-05 09:12 UTC')).toHaveAttribute('datetime', timestampUtc);
+		await rerender({ threads: [{ ...resolved, timestampUtc: '2100-02-29T09:12:00Z' }] });
+		expect(status()).toHaveTextContent('Comments unavailable.');
+		expect(screen.queryByText(resolved.body)).toBeNull();
+		await rerender({ threads: [{ ...resolved, timestampUtc: '2000-02-29T09:12:00Z' }] });
+		expect(screen.getByText('2000-02-29 09:12 UTC')).toHaveAttribute('datetime', '2000-02-29T09:12:00Z');
 	});
 
 	it('preserves a valid leap day with fractional seconds', () => {

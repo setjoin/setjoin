@@ -29,7 +29,7 @@ pub const MAX_POLICIES: usize = 64;
 /// Across the entire report, including policies for different domains.
 pub const MAX_FAILURE_DETAILS: usize = 1024;
 const MAX_POLICY_LINES: usize = 128;
-const MAX_TEXT_BYTES: usize = 2048;
+pub(crate) const MAX_TEXT_BYTES: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParseError {
@@ -127,7 +127,7 @@ fn parse_rua(value: &str) -> Result<DnsSummary, ParseError> {
     Ok(summary)
 }
 
-fn valid_domain(host: &str) -> bool {
+pub(crate) fn valid_domain(host: &str) -> bool {
     host.len() <= 253
         && host.contains('.')
         && host.split('.').all(|label| {
@@ -307,7 +307,7 @@ struct Failure {
     failure_reason_code: Option<String>,
 }
 
-fn valid_text(value: &str) -> bool {
+pub(crate) fn valid_text(value: &str) -> bool {
     value.len() <= MAX_TEXT_BYTES
         && !value.trim().is_empty()
         && !value.chars().any(|c| {
@@ -332,41 +332,53 @@ impl Policy {
     fn validate(self) -> Result<(), ParseError> {
         let lines = self.policy_string?;
         let hosts = self.mx_host?;
-        if !valid_domain(&self.policy_domain)
-            || !lines.iter().all(|line| valid_text(line))
-            || !hosts
-                .iter()
-                .all(|mx| valid_domain(mx.strip_prefix("*.").unwrap_or(mx)))
-        {
-            return Err(ParseError::InvalidReport);
-        }
-        match self.policy_type.as_str() {
-            "no-policy-found" if lines.is_empty() && hosts.is_empty() => Ok(()),
-            "sts" | "tlsa" if !lines.is_empty() => Ok(()),
-            _ => Err(ParseError::InvalidReport),
+        if valid_domain(&self.policy_domain) && valid_policy(&self.policy_type, &lines, &hosts) {
+            Ok(())
+        } else {
+            Err(ParseError::InvalidReport)
         }
     }
 }
 
+pub(crate) fn valid_policy(kind: &str, lines: &[String], hosts: &[String]) -> bool {
+    match kind {
+        "no-policy-found" => lines.is_empty() && hosts.is_empty(),
+        "sts" | "tlsa" => {
+            (1..=MAX_POLICY_LINES).contains(&lines.len())
+                && hosts.len() <= MAX_POLICY_LINES
+                && lines.iter().all(|line| valid_text(line))
+                && hosts
+                    .iter()
+                    .all(|mx| valid_domain(mx.strip_prefix("*.").unwrap_or(mx)))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn valid_failure_type(result: &str) -> bool {
+    matches!(
+        result,
+        "starttls-not-supported"
+            | "certificate-host-mismatch"
+            | "certificate-expired"
+            | "certificate-not-trusted"
+            | "validation-failure"
+            | "tlsa-invalid"
+            | "dnssec-invalid"
+            | "dane-required"
+            | "sts-policy-fetch-error"
+            | "sts-policy-invalid"
+            | "sts-webpki-invalid"
+    )
+}
+
 impl Failure {
     fn valid(&self) -> bool {
-        matches!(
-            self.result_type.as_str(),
-            "starttls-not-supported"
-                | "certificate-host-mismatch"
-                | "certificate-expired"
-                | "certificate-not-trusted"
-                | "validation-failure"
-                | "tlsa-invalid"
-                | "dnssec-invalid"
-                | "dane-required"
-                | "sts-policy-fetch-error"
-                | "sts-policy-invalid"
-                | "sts-webpki-invalid"
-        ) && self
-            .sending_mta_ip
-            .as_ref()
-            .is_none_or(|ip| ip.parse::<IpAddr>().is_ok())
+        valid_failure_type(&self.result_type)
+            && self
+                .sending_mta_ip
+                .as_ref()
+                .is_none_or(|ip| ip.parse::<IpAddr>().is_ok())
             && self
                 .receiving_ip
                 .as_ref()

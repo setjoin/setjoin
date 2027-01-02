@@ -236,6 +236,43 @@ fn chapter_restarts_and_label_indexes_follow_the_table_not_its_ordinal() {
 }
 
 #[test]
+fn caption_layout_preserves_inherited_visibility_after_reopen() -> Result<(), FlowError> {
+    let styles = support::styles_xml().replace(
+        "</w:styles>",
+        "<w:style w:type='paragraph' w:styleId='Caption'><w:basedOn w:val='Hidden'/></w:style>\
+         <w:style w:type='paragraph' w:styleId='Hidden'><w:rPr><w:vanish/></w:rPr></w:style>\
+         </w:styles>",
+    );
+    let bytes = support::package_with_parts(TABLE, &[("word/styles.xml", styles.as_bytes())]);
+    let mut doc = CaptionDocument::open(&bytes)?;
+    doc.insert_caption(0, "Table", "Hidden label", None)?;
+    let mut reopened = CaptionDocument::open(&doc.save()?)?;
+    for current in [&mut doc, &mut reopened] {
+        assert!(current.xml().contains("Hidden label"));
+        let Block::Paragraph(caption) = &current.blocks()[1] else {
+            return Err(FlowError::Invalid("missing caption paragraph"));
+        };
+        assert!(caption.text.runs.is_empty());
+        let layout = current.paginate(
+            &section(1),
+            &FontMetricsTable::synthetic(),
+            &LayoutConfig::default(),
+        )?;
+        let lines: Vec<_> = layout
+            .pages
+            .iter()
+            .flat_map(|page| &page.fragments)
+            .filter_map(|fragment| match fragment {
+                Fragment::Text { block: 1, line } => Some(line.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, [""]);
+    }
+    Ok(())
+}
+
+#[test]
 fn page_fields_reflow_with_display_numbers_and_invalidate_on_edit() {
     let bytes = package(&format!("<w:p/>{}{TABLE}<w:sectPr/>", BODY.repeat(10)));
     let mut d = CaptionDocument::open(&bytes).unwrap();
@@ -270,8 +307,9 @@ fn page_fields_reflow_with_display_numbers_and_invalidate_on_edit() {
     assert!(reopened
         .paginate(&section(u32::MAX), &metrics, &cfg)
         .is_err());
-    assert!(reopened.paginate(&section(0), &metrics, &cfg).is_err());
     assert_eq!(reopened.xml(), d.xml());
+    reopened.paginate(&section(0), &metrics, &cfg).unwrap();
+    assert_eq!(reopened.resolve(id, PageNumber).unwrap(), index.to_string());
     reopened.move_object(id, 0).unwrap();
     assert_eq!(reopened.resolve(id, PageNumber), Err(MissingLayout(id)));
     assert!(reopened.xml().contains("[MissingLayout]"));
@@ -280,6 +318,46 @@ fn page_fields_reflow_with_display_numbers_and_invalidate_on_edit() {
         .unwrap();
     assert_eq!(reopened.resolve(id, PageNumber).unwrap(), "1");
     assert_eq!(reopened.references()[0].block, 2);
+}
+
+#[test]
+fn zero_pageref_round_trips_as_a_cache_until_an_edit_requires_layout() {
+    let input = package(&format!("<w:p/>{TABLE}<w:sectPr/>"));
+    let mut doc = CaptionDocument::open(&input).unwrap();
+    let id = doc.insert_caption(1, "Table", "Rates", None).unwrap();
+    doc.insert_reference(0, id, PageNumber).unwrap();
+    let metrics = FontMetricsTable::synthetic();
+    let cfg = LayoutConfig::default();
+    let cover = Section::a4().with_page_numbering(PageNumbering::start_at(0));
+    doc.paginate(&cover, &metrics, &cfg).unwrap();
+    assert_eq!(doc.resolve(id, PageNumber).unwrap(), "0");
+    assert_eq!(doc.index("Table")[0].page, Some(0));
+    let copy = doc.save().unwrap();
+    let xml = support::document_text(&copy);
+    let cached = format!(
+        r#"<w:fldSimple w:instr="PAGEREF {} \h"><w:r><w:t xml:space="preserve">0</w:t></w:r></w:fldSimple>"#,
+        id.bookmark(PageNumber)
+    );
+    assert!(xml.contains(&cached));
+    let mut reopened = CaptionDocument::open(&copy).unwrap();
+    assert_eq!(reopened.xml(), xml);
+    assert_eq!(reopened.save().unwrap(), copy);
+    assert_eq!(reopened.index("Table")[0].page, None);
+    assert_eq!(reopened.resolve(id, PageNumber), Err(MissingLayout(id)));
+
+    reopened.move_object(id, 0).unwrap();
+    assert!(!reopened.xml().contains(&cached));
+    assert!(reopened.xml().contains("[MissingLayout]"));
+    let moved = reopened.save().unwrap();
+    let mut refreshed = CaptionDocument::open(&moved).unwrap();
+    assert_eq!(refreshed.save().unwrap(), moved);
+    assert_eq!(refreshed.resolve(id, PageNumber), Err(MissingLayout(id)));
+    refreshed.paginate(&cover, &metrics, &cfg).unwrap();
+    assert_eq!(refreshed.resolve(id, PageNumber).unwrap(), "0");
+    assert!(refreshed.xml().contains(&cached));
+    refreshed.paginate(&Section::a4(), &metrics, &cfg).unwrap();
+    assert_eq!(refreshed.resolve(id, PageNumber).unwrap(), "1");
+    assert!(!refreshed.xml().contains(&cached));
 }
 
 #[test]

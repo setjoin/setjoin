@@ -135,6 +135,42 @@ describe('parseRrule', () => {
 });
 
 describe('validateRrule', () => {
+	it.each([
+		'FREQ=DAILY;COUNT=0',
+		'FREQ=DAILY;COUNT=-3',
+		'FREQ=DAILY;COUNT=5days',
+		'FREQ=DAILY;COUNT=2147483648',
+		'FREQ=DAILY;INTERVAL=',
+		'FREQ=DAILY;INTERVAL=0',
+		'FREQ=DAILY;INTERVAL=1.5',
+		'FREQ=DAILY;COUNT=1;count=2',
+		'FREQ=DAILY;INTERVAL=2;interval=3',
+		'FREQ=DAILY;UNTIL=20280229;COUNT=2',
+		'FREQ=DAILY;UNTIL=20260229T000000Z',
+		'FREQ=DAILY;UNTIL=20260431',
+		'FREQ=DAILY;UNTIL=20261231T240000Z',
+		'FREQ=DAILY;UNTIL=20261231T000000Zextra',
+		'FREQ=WEEKLY;BYDAY=MO,,WE',
+		'FREQ=WEEKLY;BYDAY=XX',
+		'BYDAY=-1FR;FREQ=WEEKLY',
+		'FREQ=MONTHLY;BYDAY=0TU',
+		'FREQ=DAILY;COUNT',
+		'FREQ=DAILY;;COUNT=2'
+	])('rejects %s without silently changing the recurrence', (rule) => {
+		expect(validateRrule(rule)).toEqual(expect.any(String));
+		expect(parseRrule(rule)).toBeNull();
+		expect(parseEditableRrule(rule)).toBeNull();
+	});
+
+	it('preserves the integer limit, leap dates and case-insensitive weekdays', () => {
+		expect(parseRrule('FREQ=DAILY;COUNT=2147483647')?.end)
+			.toEqual({ type: 'count', count: 2147483647 });
+		expect(parseRrule('freq=weekly;byday=mo,fr;until=20280229t000000z')).toEqual({
+			freq: 'WEEKLY', interval: 1, byDay: ['MO', 'FR'],
+			end: { type: 'until', until: '2028-02-29' }
+		});
+	});
+
 	it('returns null for null, empty, and supported rules (including RRULE: prefix)', () => {
 		expect(validateRrule(null)).toBeNull();
 		expect(validateRrule(undefined)).toBeNull();

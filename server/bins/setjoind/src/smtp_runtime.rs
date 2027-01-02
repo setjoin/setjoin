@@ -17,15 +17,35 @@
 use crate::blob_store::{ObjectStore, S3Store};
 use futures_util::future::BoxFuture;
 use setjoin_smtp::{
-    mail_auth::{Features, MailAuth, SystemDns},
+    mail_auth::{Dns, Features, MailAuth, SystemDns},
     runtime_guard_chain::{Admission, Data, Denial, SmtpRuntimeGuardChain},
     smtp_pipelining_sync_ban_guard as pipeline,
     submission::Flags,
-    RawBlobs, Server, Submission,
+    EwsApproverKeys, RawBlobs, Server, Submission,
 };
 use setjoin_threat::{registry::ProtocolSessionRegistry, Gate, ThreatGate};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
+
+/// Host bindings shared by every activated SMTP listener.
+#[derive(Default)]
+pub struct ListenerServices {
+    pub shared_tx: Option<setjoin_authz::principals::TxFactory>,
+    /// Resolve each locked target independently of receipt and request data.
+    pub ews_approver_keys: Option<Arc<dyn EwsApproverKeys>>,
+    pub(crate) blobs: Option<Arc<dyn RawBlobs>>,
+    pub(crate) dns: Option<Arc<dyn Dns>>,
+}
+
+#[cfg(any(test, feature = "route-tests"))]
+impl ListenerServices {
+    /// Exercise real sockets and transactions without external DNS or S3.
+    pub fn with_test_io(mut self, blobs: Arc<dyn RawBlobs>, dns: Arc<dyn Dns>) -> Self {
+        self.blobs = Some(blobs);
+        self.dns = Some(dns);
+        self
+    }
+}
 
 pub struct SmtpRuntime {
     inbound: Vec<(Arc<Server>, TcpListener)>,
@@ -135,13 +155,12 @@ fn parse_duration_text(raw: &str) -> Option<std::time::Duration> {
                 whole.parse().ok()?
             };
             let mut frac_ns: u128 = 0;
-            let mut scale = unit_ns;
-            for b in frac.bytes() {
+            // Carry fractional digits from the right before rounding down to nanoseconds.
+            for b in frac.bytes().rev() {
                 if !b.is_ascii_digit() {
                     return None;
                 }
-                scale /= 10;
-                frac_ns = frac_ns.checked_add(u128::from(b - b'0') * scale)?;
+                frac_ns = (u128::from(b - b'0') * unit_ns + frac_ns) / 10;
             }
             w.checked_mul(unit_ns)?.checked_add(frac_ns)?
         } else {
@@ -177,15 +196,16 @@ fn inbound_config(
         {
             return Ok(std::time::Duration::ZERO);
         }
-        Ok(parse_duration_text(&value)
-            .unwrap_or_else(|| parse_duration_text(default).expect("constant duration")))
+        parse_duration_text(&value)
+            .or_else(|| parse_duration_text(default))
+            .ok_or_else(|| format!("{key}: invalid duration"))
     };
     // SMTP only signs with the already-derived link-protect key; the master JWT_SECRET
     // is never read here and is not rendered into smtp.env.
     let links = crate::link_protect::TokenKeys::from_derived_env(get)?;
     let fail = get("SANDBOX_FAIL_MODE")
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "open".into());
+        .unwrap_or_else(|| "closed".into());
     if !matches!(fail.as_str(), "open" | "closed") {
         return Err("SANDBOX_FAIL_MODE must be open or closed".into());
     }
@@ -311,6 +331,32 @@ pub fn start_with_trust_cache_and_tx(
     cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
     shared_tx: Option<setjoin_authz::principals::TxFactory>,
 ) -> Result<Option<SmtpRuntime>, String> {
+    start_with_services(
+        inbound,
+        implicit,
+        submission,
+        get,
+        gate,
+        webhooks,
+        cache,
+        ListenerServices {
+            shared_tx,
+            ..Default::default()
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_services(
+    inbound: Option<TcpListener>,
+    implicit: Option<TcpListener>,
+    submission: Option<TcpListener>,
+    get: &dyn Fn(&str) -> Option<String>,
+    gate: Option<Arc<Gate>>,
+    webhooks: Option<crate::webhook::Dispatcher>,
+    cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
+    services: ListenerServices,
+) -> Result<Option<SmtpRuntime>, String> {
     if inbound.is_none() && implicit.is_none() && submission.is_none() {
         return Ok(None);
     }
@@ -353,16 +399,22 @@ pub fn start_with_trust_cache_and_tx(
     let submission_max: usize = number(get, "SMTP_SUBMISSION_MAX_CONNS", 200)?;
     let per_user: i64 = number(get, "SMTP_PER_USER_MAX_CONNS", 5)?;
     let enforce = boolean(get, "SMTP_INBOUND_TLS_ENFORCE")?;
-    let blobs = Arc::new(MessageBlobs(S3Store::from_env()?));
+    let blobs: Arc<dyn RawBlobs> = match services.blobs {
+        Some(blobs) => blobs,
+        None => Arc::new(MessageBlobs(S3Store::from_env()?)),
+    };
     let registry = Arc::new(ProtocolSessionRegistry::default());
     let revocations = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
         db.admin_pool(),
     ));
     revocations.attach_protocol(registry.clone());
-    let dns = Arc::new(SystemDns::new()?);
+    let dns: Arc<dyn Dns> = match services.dns {
+        Some(dns) => dns,
+        None => Arc::new(SystemDns::new()?),
+    };
     let pipeline = inbound_config(get, cache)?;
     let inbound_server = || -> Server {
-        Server::new()
+        let server = Server::new()
             .with_database(db.clone())
             .with_recipient_proxy_routing(recipient_proxy_key)
             .with_spam_store(Arc::new(
@@ -377,7 +429,11 @@ pub fn start_with_trust_cache_and_tx(
             )))
             .with_blob_store(blobs.clone())
             .with_max_connections(inbound_max)
-            .with_tls_enforce(enforce)
+            .with_tls_enforce(enforce);
+        match &services.ews_approver_keys {
+            Some(keys) => server.with_ews_approver_keys(keys.clone()),
+            None => server,
+        }
     };
     let mut inbound_listeners = Vec::new();
     if let Some(socket) = inbound {
@@ -409,7 +465,7 @@ pub fn start_with_trust_cache_and_tx(
                 "submission listener {addr} is beyond loopback and has no TLS certificate pair"
             ));
         }
-        let tx_factory = match shared_tx {
+        let tx_factory = match services.shared_tx {
             Some(tx) => tx,
             None => {
                 let mut app_pool = setjoin_pg::AppPool::from_dsn(&dsn, 8)
@@ -450,6 +506,9 @@ pub fn start_with_trust_cache_and_tx(
             .with_max_connections(submission_max)
             .with_per_user_max(per_user)
             .with_session_registry(registry.clone());
+        if let Some(keys) = services.ews_approver_keys {
+            server = server.with_ews_approver_keys(keys);
+        }
         if let Some((cert, key)) = pair.clone() {
             server = server.with_starttls_files(cert, key)?;
         }
@@ -997,6 +1056,41 @@ mod tests {
         refreshes.recv().await.unwrap();
         stop.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn fractional_durations_preserve_whole_nanoseconds_across_digits() {
+        for (text, nanos) in [
+            ("0.00000000005m", 3),
+            ("0.000000000005h", 18),
+            ("1s0.00000000009m", 1_000_000_005),
+            ("0.9999999999s", 999_999_999),
+        ] {
+            assert_eq!(parse_duration_text(text), Some(Duration::from_nanos(nanos)));
+        }
+    }
+
+    #[test]
+    fn sandbox_defaults_closed_unless_explicitly_open() {
+        let defaults = setjoin_boot::HostConfig::parse_ordered("", &[]).unwrap();
+        assert_eq!(defaults.string("sandbox.fail_mode"), "closed");
+
+        for (mode, closed) in [
+            (None, true),
+            (Some(""), true),
+            (Some("closed"), true),
+            (Some("open"), false),
+        ] {
+            let mut settings = vec![
+                ("SANDBOX_ENABLED", "true"),
+                ("SANDBOX_CAPE_URL", "https://sandbox.example.test"),
+            ];
+            if let Some(value) = mode {
+                settings.push(("SANDBOX_FAIL_MODE", value));
+            }
+            let config = inbound_config(&env(&settings), Arc::new(Default::default())).unwrap();
+            assert_eq!(config.sandbox.unwrap().fail_closed, closed, "{mode:?}");
+        }
     }
 
     #[test]

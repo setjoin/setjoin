@@ -1,11 +1,29 @@
 -- EX13-05 (#1553). V017 dispatch stays worker-only even for authorized delegates.
 BEGIN;
-SELECT plan(70);
+SELECT plan(87);
 INSERT INTO domains(name,is_local) VALUES ('ex13-other.test',true) RETURNING id AS other_domain \gset
 INSERT INTO users(username,email,display_name,domain_id)
 VALUES ('ex13-other','other@ex13-other.test','Other',:other_domain) RETURNING id AS outsider \gset
 INSERT INTO mailboxes(user_id,email,display_name,domain_id,is_primary)
-VALUES (:outsider,'other@ex13-other.test','Other',:other_domain,true);
+VALUES (:outsider,'other@ex13-other.test','Other',:other_domain,true)
+RETURNING id AS other_mailbox \gset
+
+CREATE FUNCTION pg_temp.copy_settings(p_target bigint)
+RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_array(m.delegated_sent_policy,m.message_copy_for_sent_as_enabled,
+    m.message_copy_for_send_on_behalf_enabled,public.mail_sent_policy(m,'send_as'),
+    public.mail_sent_policy(m,'send_on_behalf'))
+  FROM public.mailboxes m WHERE m.id=p_target
+$$;
+
+CREATE FUNCTION pg_temp.copy_context_ok(p_primary bigint,p_actor bigint)
+RETURNS boolean LANGUAGE sql STABLE AS $$
+  SELECT m.is_primary AND public.mail_sent_policy(m,'owner')='shared_only'
+    AND pg_temp.copy_settings(m.id)='["both",false,false,"delegate_only","delegate_only"]'::jsonb
+    AND current_setting('app.current_user_id',true)=p_actor::text
+    AND COALESCE(current_setting('app.mail_policy_actor',true),'')=''
+  FROM public.mailboxes m WHERE m.id=p_primary AND m.user_id=p_actor
+$$;
 
 -- Exercise the production policy trigger with an authorized sharing administrator.
 CREATE FUNCTION pg_temp.copy_flags(p_admin bigint,p_target bigint,p_as boolean,p_behalf boolean)
@@ -90,6 +108,16 @@ $$;
 \ir _a03_shared.sql
 SELECT ok((SELECT message_copy_for_sent_as_enabled IS FALSE AND message_copy_for_send_on_behalf_enabled IS FALSE
   FROM public.mailboxes WHERE id=:s),'both target copy flags default to false');
+-- V035 and the mailboxes DOX describe the stored defaults. This fixture has
+-- already granted both modes on an unbound row. It does not exercise the
+-- new shared mailbox provisioning requirement in #1548 Q2 and #1553.
+SELECT ok((SELECT m.user_id IS NULL AND NOT m.is_primary AND
+    (SELECT count(*)=2 FROM public.mailbox_delegates md WHERE md.mailbox_id=m.id
+      AND md.user_id=:actor AND md.permission IN ('send_as','send_on_behalf'))
+  FROM public.mailboxes m WHERE m.id=:s),'unbound target has both explicit sending grants');
+SELECT is(pg_temp.copy_settings(:s),'["both",false,false,"delegate_only","delegate_only"]'::jsonb,
+  'both grants leave the omitted flags off and both delegated modes private');
+SELECT ok(pg_temp.copy_context_ok(:d,:actor),'bound primary keeps owner Sent with both copy flags off');
 SELECT throws_ok($q$SELECT public.mail_sent_policy(NULL::public.mailboxes,'send_as')$q$,
   'BZ003',NULL,'a missing target has no Sent destination');
 SELECT throws_ok($q$SELECT public.mail_sent_policy(jsonb_populate_record(NULL::public.mailboxes,
@@ -116,6 +144,41 @@ SET LOCAL app.mail_policy_actor = '';
 SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_sent_as_enabled=true WHERE id=%s',:s),
   '42501','administrator policy command required','worker UPDATE requires the policy actor even for a manager');
 SELECT set_config('app.current_user_id',:actor::text,true);
+
+SELECT throws_ok(format($q$SELECT public.mail_delegation_policy_set(%s,%s,
+  '{"messageCopyForSentAsEnabled":"true"}','EX13 invalid flag')$q$,:reviewer,:s),
+  'BZ301',NULL,'a string cannot stand in for a boolean flag');
+SELECT throws_ok(format($q$SELECT public.mail_delegation_policy_set(%s,%s,
+  '{"messageCopyForSentAsEnabled":true}','EX13 other domain')$q$,:reviewer,:other_mailbox),
+  'BZ114',NULL,'the sharing manager cannot set flags outside the assigned domain');
+SELECT ok(pg_temp.copy_context_ok(:d,:actor)
+  AND pg_temp.copy_settings(:s)='["both",false,false,"delegate_only","delegate_only"]'::jsonb,
+  'denied patches leave the target, primary and actor settings unchanged');
+SELECT is(pg_temp.copy_settings(:other_mailbox),'["both",false,false,"delegate_only","delegate_only"]'::jsonb,
+  'the other domain retains both defaults after the denied patch');
+
+-- Change one setting at a time. Each omitted flag must retain both a true
+-- and a false value across the four patches.
+SELECT public.mail_delegation_policy_set(:reviewer,:s,
+  '{"messageCopyForSentAsEnabled":true}','EX13 enable Send As');
+SELECT is(pg_temp.copy_settings(:s),'["both",true,false,"both","delegate_only"]'::jsonb,
+  'enabling Send As leaves Send on Behalf off');
+SELECT ok(pg_temp.copy_context_ok(:d,:actor),'Send As enable preserves the primary and restores the actor');
+SELECT public.mail_delegation_policy_set(:reviewer,:s,
+  '{"messageCopyForSendOnBehalfEnabled":true}','EX13 enable Send on Behalf');
+SELECT is(pg_temp.copy_settings(:s),'["both",true,true,"both","both"]'::jsonb,
+  'enabling Send on Behalf leaves Send As on');
+SELECT ok(pg_temp.copy_context_ok(:d,:actor),'behalf enable preserves the primary and restores the actor');
+SELECT public.mail_delegation_policy_set(:reviewer,:s,
+  '{"messageCopyForSentAsEnabled":false}','EX13 disable Send As');
+SELECT is(pg_temp.copy_settings(:s),'["both",false,true,"delegate_only","both"]'::jsonb,
+  'disabling Send As leaves Send on Behalf on');
+SELECT ok(pg_temp.copy_context_ok(:d,:actor),'Send As disable preserves the primary and restores the actor');
+SELECT public.mail_delegation_policy_set(:reviewer,:s,
+  '{"messageCopyForSendOnBehalfEnabled":false}','EX13 disable Send on Behalf');
+SELECT is(pg_temp.copy_settings(:s),'["both",false,false,"delegate_only","delegate_only"]'::jsonb,
+  'disabling Send on Behalf leaves Send As off');
+SELECT ok(pg_temp.copy_context_ok(:d,:actor),'behalf disable preserves the primary and restores the actor');
 
 INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type)
 VALUES(repeat('e5',32),'ex13-attachment',1,'text/plain');
@@ -152,6 +215,11 @@ SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_sent_as_en
   '42501',NULL,'FullAccess cannot change Send As placement');
 SELECT throws_ok(format('UPDATE public.mailboxes SET message_copy_for_send_on_behalf_enabled=true WHERE id=%s',:s),
   '42501',NULL,'FullAccess cannot change behalf placement');
+SELECT throws_ok(format($q$SELECT public.mail_delegation_policy_set(%s,%s,
+  '{"messageCopyForSentAsEnabled":true}','EX13 app denial')$q$,:actor,:s),
+  '42501',NULL,'the application cannot invoke the worker policy setter');
+SELECT is(pg_temp.copy_settings(:s),'["both",false,false,"delegate_only","delegate_only"]'::jsonb,
+  'denied app writes preserve both flags and placements');
 SELECT throws_ok(format($q$INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
   VALUES (%s,%s,'send_as',%s)$q$,:s,:actor,:actor),'42501',NULL,'no self-grant');
 SELECT set_config('app.current_mailbox_id',:r::text,true);

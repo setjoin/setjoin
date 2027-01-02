@@ -7,15 +7,15 @@
 // flip-fuses.mjs writes, so flip + verify share one source of truth.
 //
 // Usage: node scripts/verify-fuses.mjs <path-to-packaged-electron-binary>
-//   mac:   release/mac-arm64/SetJoin.app/Contents/MacOS/SetJoin
+//   mac:   release/mac-arm64/SetJoin.app
 //   win:   release/win-unpacked/SetJoin.exe
 //   linux: release/linux-unpacked/setjoin
 import { getCurrentFuseWire, FuseV1Options, FuseState } from '@electron/fuses';
 import { FUSE_CONFIG } from '../dist/security/fuses.js';
 
 const binary = process.argv[2];
-if (!binary) {
-	console.error('verify-fuses: missing packaged-binary path argument');
+if (!binary || process.argv.length !== 3) {
+	console.error('verify-fuses: expected exactly one packaged-binary path argument');
 	process.exit(2);
 }
 

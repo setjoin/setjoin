@@ -21,11 +21,12 @@
 </script>
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Dialog, ListSkeleton, Select, Table } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 
 	let {
-		batches, loading = false, error = null, readOnly = false, revoked = false, onAction, onReload
+		batches: inputBatches, loading = false, error = null, readOnly = false, revoked = false, onAction, onReload
 	}: {
 		batches: readonly MigrationBatch[];
 		loading?: boolean;
@@ -63,14 +64,41 @@
 	let risk = $state<Risk>('All batches');
 	let status = $state('');
 	const tabs = $state<HTMLButtonElement[]>([]);
-	let review = $state.raw<BatchCommand & Pick<MigrationBatch, 'name' | 'status' | 'silentNotifications'> | null>(null);
+	type Review = BatchCommand & Pick<MigrationBatch, 'name' | 'status' | 'silentNotifications'> & {
+		handler: NonNullable<typeof onAction>;
+		warnings: readonly string[];
+	};
+	let review = $state.raw<Review | null>(null);
 	let acknowledged = $state(false);
 	let invalid = $state(false);
 	let acknowledgement = $state<HTMLInputElement>();
-	let activeRequest = $state.raw<BatchCommand | null>(null);
-	const busy = $derived(activeRequest !== null);
+	const pending = new SvelteSet<Review>();
+	const busy = $derived(review !== null && pending.has(review));
 	let failed = $state(false);
-	let notice = $state('');
+	let notice = $state.raw<{ message: string; target?: Review } | null>(null);
+
+	function validFindings(findings: unknown) {
+		if (!Array.isArray(findings)) return false;
+		for (const finding of findings) {
+			if (typeof finding !== 'string' || !finding.trim()) return false;
+		}
+		return true;
+	}
+
+	function validBatch(batch: MigrationBatch) {
+		return batch && typeof batch.batchId === 'string' && typeof batch.revision === 'string' &&
+			typeof batch.name === 'string' && typeof batch.silentNotifications === 'boolean' &&
+			typeof batch.status === 'string' && Object.hasOwn(statuses, batch.status) &&
+			(batch.preflight === null ||
+				(validFindings(batch.preflight?.blockers) && validFindings(batch.preflight?.warnings)));
+	}
+
+	const malformed = $derived.by(() => {
+		if (!Array.isArray(inputBatches)) return true;
+		for (const batch of inputBatches) if (!validBatch(batch)) return true;
+		return false;
+	});
+	const batches = $derived(malformed ? [] : inputBatches);
 
 	// Count each batch once at its highest severity. Missing evidence never counts as ready.
 	function severity(batch: MigrationBatch): Risk {
@@ -86,10 +114,18 @@
 	const visible = $derived(batches.filter(batch =>
 		(!status || status === batch.status) && (risk === 'All batches' || severity(batch) === risk)
 	));
-	const canManage = $derived(!revoked && !readOnly && !loading && !error && !!onAction);
+	// Filters must not hide a conflicting record for the same command target.
+	const duplicateIds = $derived(new SvelteSet(batches.map(batch => batch.batchId)).size !== batches.length);
+	const canManage = $derived(!revoked && !readOnly && !loading && error === null && !malformed && !duplicateIds && !!onAction);
 
 	function allowed(batch: MigrationBatch) {
 		return canManage && severity(batch) !== 'Blockers' && !!batch.revision.trim() && !!batch.batchId.trim();
+	}
+
+	function canBegin(batch: MigrationBatch) {
+		return allowed(batch) && !busy && ![...pending].some(request =>
+			request.batchId === batch.batchId && request.revision === batch.revision
+		);
 	}
 
 	function moveTab(event: KeyboardEvent, index: number) {
@@ -114,26 +150,41 @@
 
 	function begin(batch: MigrationBatch) {
 		const action = statuses[batch.status].action;
-		if (!action || !allowed(batch) || busy || review) return;
-		notice = '';
+		if (!action || !onAction || !batch.preflight || !canBegin(batch) || review) return;
+		notice = null;
 		invalid = false;
 		failed = false;
 		acknowledged = false;
 		const { batchId, revision, name, status, silentNotifications } = batch;
-		review = { batchId, revision, name, status, silentNotifications, action };
+		review = {
+			batchId, revision, name, status, silentNotifications, action,
+			handler: onAction, warnings: [...batch.preflight.warnings]
+		};
+	}
+
+	function matches(batch: MigrationBatch, target: Review) {
+		return onAction === target.handler && batch.batchId === target.batchId && batch.revision === target.revision &&
+			batch.status === target.status && batch.name === target.name &&
+			batch.silentNotifications === target.silentNotifications && batch.preflight?.blockers.length === 0 &&
+			batch.preflight.warnings.length === target.warnings.length &&
+			batch.preflight.warnings.every((warning, index) => warning === target.warnings[index]);
 	}
 
 	const current = $derived(review && visible.find(batch => batch.batchId === review?.batchId));
-	const valid = $derived(review && current && allowed(current) &&
-		current.revision === review.revision && current.status === review.status &&
-		current.name === review.name && current.silentNotifications === review.silentNotifications);
+	const valid = $derived(review && current && allowed(current) && matches(current, review));
 
+	let prevKey: object | null = null;
 	$effect(() => {
-		if (!canManage) notice = '';
-		if (review && !valid) {
-			activeRequest = null;
+		const target = notice?.target;
+		const staleNotice = !canManage || (target && !batches.some(batch => matches(batch, target))) ? notice : null;
+		const staleReview = review && !valid ? review : null;
+		const key = staleReview ?? staleNotice;
+		if (key === prevKey) return;
+		prevKey = key;
+		if (staleNotice) notice = null;
+		if (staleReview) {
 			review = null;
-			if (canManage) notice = 'Batch changed. Review the latest details before trying again.';
+			if (canManage) notice = { message: 'Batch changed. Review the latest details before trying again.' };
 		}
 	});
 
@@ -146,17 +197,20 @@
 		}
 		const request = review;
 		const { batchId, revision, action } = request;
-		activeRequest = request;
+		pending.add(request);
 		failed = false;
 		try {
 			await onAction({ batchId, revision, action });
-			if (activeRequest !== request || !valid) return;
-			notice = `${actions[action].label} requested for ${request.name}.`;
+			if (review !== request || !valid) return;
+			notice = { message: `${actions[action].label} requested for ${request.name}.`, target: request };
 			review = null;
 		} catch {
-			if (activeRequest === request) failed = true;
+			if (review === request) {
+				acknowledged = false;
+				failed = true;
+			}
 		} finally {
-			if (activeRequest === request) activeRequest = null;
+			pending.delete(request);
 		}
 	}
 </script>
@@ -167,8 +221,12 @@
 		<p role="alert">Access to migration batches has been revoked.</p>
 	{:else if loading}
 		<ListSkeleton variant="table" label="Loading migration batches" />
-	{:else if error}
-		<p role="alert" lang={$locale}>{error}</p>
+	{:else if error !== null || malformed || duplicateIds}
+		{@const message = error?.trim()}
+		{@const fallback = duplicateIds ? 'Duplicate batch IDs. Reload the batch list.' : 'Cannot load batches. Reload the batch list.'}
+		<p role="alert" lang={message ? $locale : 'en'}>
+			{message || fallback}
+		</p>
 		{#if onReload}<Button variant="secondary" onclick={onReload}>Reload batches</Button>{/if}
 	{:else if !batches.length}
 		<p role="status" aria-live="polite">No migration batches yet.</p>
@@ -233,7 +291,7 @@
 						{:else if meta.action}
 							<Button
 								size="sm" variant="secondary" aria-label="{actions[meta.action].label} {batch.name}"
-								aria-haspopup="dialog" disabled={!allowed(batch) || busy} onclick={() => begin(batch)}
+								aria-haspopup="dialog" disabled={!canBegin(batch)} onclick={() => begin(batch)}
 							>{actions[meta.action].label}</Button>
 						{:else}
 							—
@@ -243,7 +301,7 @@
 			{/if}
 		</div>
 	{/if}
-	<p role="status" aria-live="polite">{notice}</p>
+	<p role="status" aria-live="polite">{notice?.message ?? ''}</p>
 </section>
 
 {#if review && valid}

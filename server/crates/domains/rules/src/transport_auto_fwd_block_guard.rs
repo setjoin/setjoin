@@ -509,6 +509,7 @@ impl Request<'_> {
 // Fixed vetoes. Rules cannot rename, replace or opt out of these checks.
 const LOOP_MARKERS: &[&str] = &[
     "X-Loop",
+    crate::transport_redirect_loop_hdr_guard::HEADER,
     "X-Setjoin-Loop",
     "X-Setjoin-Rule-Loop",
     "X-Setjoin-Forward-Loop",
@@ -1245,6 +1246,7 @@ mod tests {
             &[("Auto-Submitted", "no; auto-generated")],
             &[("Auto-Submitted", "no"), ("AUTO-SUBMITTED", "no")],
             &[("x-ms-exchange-forwardingloop", "")],
+            &[("x-Setjoin-Loop-Hop", "opaque")],
             &[("X-Setjoin-Transport-Rule-Loop", "1")],
         ] {
             let request = Request {

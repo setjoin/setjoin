@@ -68,9 +68,20 @@ pub async fn login_history(
             &[&uid, &limit, &offset, &jti, &outcome],
         )
         .await?;
-    let mut total = 0_i64;
+    let first = rows.first().ok_or_else(invalid)?;
+    let total = first.try_get::<_, i64>(12).map_err(|_| invalid())?;
+    // An empty page produces exactly one count row with a null event ID.
+    let events: &[Row] = if total <= offset {
+        let id = first.try_get::<_, Option<i64>>(0).map_err(|_| invalid())?;
+        if total < 0 || rows.len() != 1 || id.is_some() {
+            return Err(invalid());
+        }
+        &[]
+    } else {
+        &rows
+    };
     let mut items = vec![];
-    for r in &rows {
+    for r in events {
         let one = || -> Option<(String, i64)> {
             let reason = r.try_get::<_, String>(10).ok()?;
             Some((
@@ -97,7 +108,9 @@ pub async fn login_history(
             ))
         };
         let (text, count) = one().ok_or_else(invalid)?;
-        total = count;
+        if count != total {
+            return Err(invalid());
+        }
         items.push(text);
     }
     let row = factory

@@ -88,6 +88,48 @@ fn same_title_distinct_sources_and_interrupted_retry() -> Result<(), Error> {
 }
 
 #[test]
+fn terminal_cr_survives_correction_and_matches_only_a_real_break() -> Result<(), Error> {
+    let access = access();
+    let mut ledger = Ledger::new(access.scope)?;
+    let line = |text: &str| {
+        let mut row = record("A", "1");
+        row["content"]["content"][0]["content"][0]["text"] = json!(text);
+        row
+    };
+    let raw = package(&[line("End\r"), line("End\n"), line("End"), json!({})]);
+    let mut batch = ledger.stage(&access, PrivateOriginal, &raw)?;
+    batch.correct(&access, 4, line("End\r").to_string().as_bytes())?;
+    let plan = batch.plan(&access)?;
+    let [Pending(first), WaitingFor(1), WaitingFor(1), WaitingFor(1)] = plan.as_slice() else {
+        return Err(Error::NotPending);
+    };
+    assert_eq!(
+        first.page.content["content"],
+        json!([
+            {"type":"paragraph","content":[{"type":"text","text":"End"}]},
+            {"type":"paragraph","content":[]}
+        ])
+    );
+    batch.record_committed(&access, 1)?;
+    assert_eq!(
+        batch.plan(&access)?,
+        [
+            Imported,
+            Duplicate,
+            Conflict(Diff {
+                title: false,
+                content: true,
+                categories: false,
+                color: false,
+                modified: Some(Ordering::Equal),
+            }),
+            Duplicate,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn normalized_replay_and_field_diffs_never_overwrite_the_receipt() -> Result<(), Error> {
     let access = access();
     let mut ledger = Ledger::new(access.scope)?;
@@ -138,6 +180,147 @@ fn normalized_replay_and_field_diffs_never_overwrite_the_receipt() -> Result<(),
     assert_eq!(batch.record_committed(&access, 3), Err(Error::NotPending));
     assert_eq!(batch.correct(&access, 3, b"{}"), Err(Error::NotCorrectable));
     assert_eq!(batch.plan(&access)?, expected);
+    Ok(())
+}
+
+#[test]
+fn tabbed_list_rows_keep_direct_text_on_stage_correction_and_replay() -> Result<(), Error> {
+    let access = access();
+    let mut ledger = Ledger::new(access.scope)?;
+    // Canonical v1 permits direct runs beside a paragraph. The nested text
+    // values are at import depth 15, with no room for a paragraph wrapper.
+    let rows = |separator: &str| {
+        let task = json!({"type":"taskItem","attrs":{"checked":true},"content":[
+            {"type":"text","text":format!("茶{separator}")},
+            {"type":"text","text":"2"},
+            {"type":"paragraph","content":[]},
+            {"type":"text","text":"Total"}
+        ]});
+        let mut note = record("A", "1");
+        note["content"]["content"] = json!([{"type":"orderedList","attrs":{"start":3},"content":[
+            {"type":"listItem","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"Order"}]},
+                {"type":"paragraph","content":[
+                    {"type":"text","text":"品名    ","marks":[{"type":"bold"}]},
+                    {"type":"text","text":"数量","marks":[{"type":"italic"}]}
+                ]},
+                {"type":"taskList","content":[task,task]}
+            ]}
+        ]}]);
+        note
+    };
+    let source = rows("\t");
+    let expanded = rows("    ");
+    let mut table = record("A", "1");
+    table["content"]["content"] = json!([{"type":"table","content":[
+        {"type":"tableRow","content":[{"type":"tableCell","content":[
+            {"type":"paragraph","content":[{"type":"text","text":"茶\t2\r\n茶\t2"}]}
+        ]}]}
+    ]}]);
+    let raw = package(&[source.clone(), table]);
+    let mut batch = ledger.stage(&access, PrivateOriginal, &raw)?;
+    let planned = batch.plan(&access)?;
+    let [Pending(note), Correct(Failure::InvalidRecord)] = planned.as_slice() else {
+        return Err(Error::NotPending);
+    };
+    assert_eq!(note.page.content, expanded["content"]);
+    assert_eq!(
+        canonical::search_text(&note.page.content).as_deref(),
+        Ok("Order 品名 数量 茶 2 Total 茶 2 Total")
+    );
+    batch.record_committed(&access, 1)?;
+    batch.correct(&access, 2, source.to_string().as_bytes())?;
+    assert_eq!(batch.plan(&access)?, [Imported, Duplicate]);
+
+    let retry = ledger.stage(&access, PrivateOriginal, &package(&[expanded]))?;
+    assert_eq!(retry.plan(&access)?, [Duplicate]);
+    Ok(())
+}
+
+#[test]
+fn tabbed_rows_match_historical_pages_and_keep_search_boundaries() -> Result<(), Error> {
+    let access = access();
+    let mut ledger = Ledger::new(access.scope)?;
+    let mut historical = record("A", "1");
+    // Frozen pre-upgrade output. A fresh batch must match this committed
+    // page even though its input contains direct, tab-separated text.
+    let wrapped = json!({"type":"paragraph","content":[
+        {"type":"text","text":"Tea    ","marks":[{"type":"bold"}]},
+        {"type":"text","text":"2","marks":[{"type":"italic"}]}
+    ]});
+    let total = json!({"type":"paragraph","content":[{"type":"text","text":"Total"}]});
+    let blank = json!({"type":"paragraph","content":[]});
+    historical["content"]["content"] = json!([{"type":"bulletList","content":[
+        {"type":"listItem","content":[wrapped,total]},
+        {"type":"listItem","content":[blank,wrapped]}
+    ]}]);
+    let prior = package(std::slice::from_ref(&historical));
+    let mut imported = ledger.stage(&access, PrivateOriginal, &prior)?;
+    imported.record_committed(&access, 1)?;
+
+    let source = |account, id| {
+        let mut note = record(account, id);
+        let name = json!({"type":"text","text":"Tea\t","marks":[{"type":"bold"}]});
+        let quantity = json!({"type":"text","text":"2","marks":[{"type":"italic"}]});
+        note["content"]["content"] = json!([{"type":"bulletList","content":[
+            {"type":"listItem","content":[name,quantity,total]},
+            {"type":"listItem","content":[blank,name,quantity]}
+        ]}]);
+        note
+    };
+    let raw = package(&[source("A", "1"), source("A", "2"), json!({})]);
+    let mut batch = ledger.stage(&access, PrivateOriginal, &raw)?;
+    batch.correct(&access, 3, source("B", "1").to_string().as_bytes())?;
+    let planned = batch.plan(&access)?;
+    let [Duplicate, Pending(staged), Pending(corrected)] = planned.as_slice() else {
+        return Err(Error::NotPending);
+    };
+    for note in [staged, corrected] {
+        assert_eq!(note.page.content, historical["content"]);
+        assert_eq!(
+            canonical::search_text(&note.page.content).as_deref(),
+            Ok("Tea 2 Total Tea 2")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_breaks_keep_blank_lines_and_never_join_across_a_list() -> Result<(), Error> {
+    let access = access();
+    let mut ledger = Ledger::new(access.scope)?;
+    let nested = |children: Value| {
+        let task = json!({"type":"taskItem","content":children});
+        let mut note = record("A", "1");
+        note["content"]["content"] = json!([{"type":"bulletList","content":[
+            {"type":"listItem","content":[
+                {"type":"paragraph","content":[]},
+                {"type":"taskList","content":[task]}
+            ]}
+        ]}]);
+        note
+    };
+    let blank = json!({"type":"paragraph","content":[]});
+    let breaks = nested(json!([blank, {"type":"text","text":"\r\n"}]));
+    let terminal_cr = nested(json!([blank, {"type":"text","text":"\r"}]));
+    // A list with no items contributes no break to the search projection.
+    let ambiguous = nested(json!([
+        blank, {"type":"text","text":"Tea\t2"},
+        {"type":"bulletList","content":[]}, {"type":"text","text":"Total"}
+    ]));
+    let raw = package(&[breaks, ambiguous, terminal_cr]);
+    let mut batch = ledger.stage(&access, PrivateOriginal, &raw)?;
+    let planned = batch.plan(&access)?;
+    let [Pending(note), Correct(Failure::InvalidRecord), WaitingFor(1)] = planned.as_slice() else {
+        return Err(Error::NotPending);
+    };
+    let expected = nested(json!([blank, blank, blank]));
+    assert_eq!(note.page.content, expected["content"]);
+    batch.record_committed(&access, 1)?;
+    assert_eq!(
+        batch.plan(&access)?,
+        [Imported, Correct(Failure::InvalidRecord), Duplicate]
+    );
     Ok(())
 }
 
@@ -319,6 +502,38 @@ fn malformed_envelopes_fail_closed_and_bad_records_stay_isolated() -> Result<(),
         .iter()
         .skip(1)
         .all(|d| *d == Correct(Failure::InvalidRecord)));
+    Ok(())
+}
+
+#[test]
+fn correction_counts_the_staged_envelope_and_separators() -> Result<(), Error> {
+    let access = access();
+    let mut ledger = Ledger::new(access.scope)?;
+    let replacement = |text: &str| {
+        let mut row = record("A", "1");
+        row["content"]["content"][0]["content"][0]["text"] = json!(text);
+        row
+    };
+    let mut items = vec![json!("x".repeat(MAX_RECORD_BYTES - 2)); 7];
+    items.push(json!(""));
+    items.push(replacement("    "));
+    let padding = IMPORT_BODY_LIMIT - package(&items).len();
+    items[7] = json!("x".repeat(padding));
+    assert_eq!(package(&items).len(), IMPORT_BODY_LIMIT);
+
+    items[8] = json!({});
+    let mut batch = ledger.stage(&access, PrivateOriginal, &package(&items))?;
+    assert_eq!(
+        batch.correct(&access, 9, replacement("\t!").to_string().as_bytes()),
+        Err(Error::InvalidPackage)
+    );
+    assert_eq!(
+        batch.plan(&access)?.last(),
+        Some(&Correct(Failure::MissingIdentity))
+    );
+    batch.correct(&access, 9, replacement("\t").to_string().as_bytes())?;
+    assert_eq!(batch.bytes, IMPORT_BODY_LIMIT);
+    assert!(matches!(batch.plan(&access)?.last(), Some(Pending(_))));
     Ok(())
 }
 

@@ -1,0 +1,141 @@
+-- Mailbox/set must reach a real root inside the selected mailbox. In
+-- particular an existing cycle must not exhaust the statement timeout.
+BEGIN;
+SET LOCAL statement_timeout = '10s';
+SELECT plan(24);
+SELECT mk_account('tree-actor') AS personal, mk_shared_mailbox('tree-shared') AS mb,
+       mk_account('tree-admin') AS admin \gset
+SELECT user_id AS actor FROM mailboxes WHERE id = :personal \gset
+INSERT INTO mailbox_delegates(mailbox_id, user_id, permission, granted_by)
+SELECT :mb, :actor, 'full_access', user_id FROM mailboxes WHERE id = :admin;
+INSERT INTO domains(name, is_local) VALUES ('tree-other.test', TRUE) RETURNING id AS other_domain \gset
+INSERT INTO mailboxes(domain_id, email, display_name, is_primary)
+VALUES (:other_domain, 'tree@tree-other.test', 'Other', FALSE) RETURNING id AS other \gset
+INSERT INTO tags(mailbox_id, name) VALUES (:other, 'Other root') RETURNING id AS foreign_root \gset
+INSERT INTO tags(mailbox_id, name) VALUES (:personal, 'Personal') RETURNING id AS personal_root \gset
+-- The historical parent FK covers id only. Seed both a cross-mailbox
+-- ancestor and a disconnected cycle without disabling any constraints.
+INSERT INTO tags(mailbox_id, name, parent_id)
+VALUES (:mb, 'Stray', :foreign_root) RETURNING id AS stray \gset
+INSERT INTO tags(mailbox_id, name) VALUES (:mb, 'Loop A') RETURNING id AS loop_a \gset
+INSERT INTO tags(mailbox_id, name, parent_id) VALUES (:mb, 'Loop B', :loop_a) RETURNING id AS loop_b \gset
+UPDATE tags SET parent_id = :loop_b WHERE mailbox_id = :mb AND id = :loop_a;
+INSERT INTO tags(mailbox_id, name) VALUES (:mb, 'Branch') RETURNING id AS branch \gset
+INSERT INTO tags(mailbox_id, name, parent_id) VALUES (:mb, 'Twig', :branch) RETURNING id AS twig \gset
+INSERT INTO tags(mailbox_id, name, parent_id)
+SELECT :mb, 'Sibling ' || n, :branch FROM generate_series(1, 1024) n;
+INSERT INTO tags(mailbox_id, name) VALUES (:mb, 'First') RETURNING id AS first_id \gset
+INSERT INTO tags(mailbox_id, name) VALUES (:mb, 'Second') RETURNING id AS second_id \gset
+WITH path AS MATERIALIZED (
+  SELECT n, nextval('tags_id_seq') AS id FROM generate_series(1, 63) n
+)
+INSERT INTO tags(id, mailbox_id, name, parent_id)
+SELECT id, :mb, 'Level ' || n, lag(id) OVER (ORDER BY n) FROM path;
+SELECT id AS root FROM tags WHERE mailbox_id = :mb AND name = 'Level 1' \gset
+SELECT id AS d62 FROM tags WHERE mailbox_id = :mb AND name = 'Level 62' \gset
+SELECT id AS d63 FROM tags WHERE mailbox_id = :mb AND name = 'Level 63' \gset
+SELECT jmap_mailbox_state AS initial FROM mailboxes WHERE id = :mb \gset
+SELECT count(*) AS audits FROM mailbox_audit_log WHERE mailbox_id = :mb \gset
+SELECT coalesce(max(id), 0) AS checkpoint FROM notify_intents WHERE channel = 'tag:' || :mb \gset
+
+-- Even an unrestricted fixture reader must enforce mailbox predicates.
+SELECT is(jmap_mailbox_set_create(:mb, jsonb_build_object('bad',
+  jsonb_build_object('name','Bad ancestry','parentId',:'stray'))) #>> '{notCreated,bad,type}',
+  'invalidProperties', 'a scoped immediate parent cannot hide a foreign ancestor');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'actor', TRUE), set_config('app.current_mailbox_id', :'mb', TRUE);
+SELECT is(jmap_mailbox_get(:mb, ARRAY[:branch]::bigint[]) #>> '{list,0,myRights,mayCreateChild}',
+  'true', 'the full-access delegate may manage the selected shared mailbox');
+SELECT throws_ok(format('SELECT jmap_mailbox_set_create(%s, %L)', :other, '{"x":{"name":"Borrowed"}}'),
+  'BZ006', NULL, 'the same delegate cannot lock another tenant mailbox');
+
+SELECT jmap_mailbox_set_batch(:mb, jsonb_build_object('leaf',
+  jsonb_build_object('name','Level 64','parentId',:'d63'))) AS made \gset
+SELECT (:'made'::jsonb #>> '{created,leaf,id}')::bigint AS d64 \gset
+SELECT is((SELECT parent_id FROM tags WHERE mailbox_id = :mb AND id = :d64), :d63::bigint,
+  'a new leaf can reach the inclusive 64-level limit');
+SELECT is(jmap_mailbox_set_update(:mb, jsonb_build_object(:'branch',
+  jsonb_build_object('parentId',:'d63'))) -> 'notUpdated' -> :'branch' ->> 'type',
+  'invalidProperties', 'moving a branch also charges its deepest descendant');
+SELECT is(jmap_mailbox_set_update(:mb, jsonb_build_object(:'branch',
+  jsonb_build_object('parentId',:'d62'))) -> 'updated', jsonb_build_array(:branch::bigint),
+  'a branch ending at depth 64 can be moved');
+SELECT is(jmap_mailbox_set_update(:mb, jsonb_build_object(:'branch',
+  jsonb_build_object('sortOrder',15))) -> 'updated', jsonb_build_array(:branch::bigint),
+  'a metadata patch can omit parentId');
+SELECT ok((SELECT parent_id = :d62 AND sort_order = 15 FROM tags WHERE mailbox_id = :mb AND id = :branch)
+  AND (SELECT parent_id = :branch FROM tags WHERE mailbox_id = :mb AND id = :twig)
+  AND (SELECT count(*) = 1025 FROM tags WHERE mailbox_id = :mb AND parent_id = :branch),
+  'the move preserves the subtree and the metadata patch preserves the edge');
+
+-- Both phases must reject the same invalid ancestry. A rejected move also
+-- carries a rename to catch partial application of a failed patch.
+WITH bad(label, parent) AS (
+  VALUES ('missing', '-9223372036854775807'), ('different tenant', :'foreign_root'),
+         ('delegate personal tag', :'personal_root'), ('hidden ancestor', :'stray'),
+         ('existing cycle', :'loop_a'), ('depth 65', :'d64')
+), attempts AS MATERIALIZED (
+  SELECT label, jmap_mailbox_set_batch(:mb,
+    jsonb_build_object('x', jsonb_build_object('name','Rejected ' || label, 'parentId',parent)),
+    jsonb_build_object(:'twig', jsonb_build_object('name','Moved ' || label, 'parentId',parent))
+  ) AS reply FROM bad
+)
+SELECT ok(reply @> '{"created":{},"notCreated":{"x":{"type":"invalidProperties","properties":["parentId"]}},"updated":[]}'
+  AND reply -> 'notUpdated' -> :'twig' @> '{"type":"invalidProperties","properties":["parentId"]}'
+  AND reply ->> 'oldState' = reply ->> 'newState', 'create and update reject ' || label)
+FROM attempts;
+SELECT is(jmap_mailbox_set_update(:mb, jsonb_build_object(:'branch',
+  jsonb_build_object('parentId',:'branch'))) -> 'notUpdated' -> :'branch' ->> 'type',
+  'invalidProperties', 'a tag cannot parent itself');
+SELECT is(jmap_mailbox_set_update(:mb, jsonb_build_object(:'root',
+  jsonb_build_object('parentId',:'d63'))) -> 'notUpdated' -> :'root' ->> 'type',
+  'invalidProperties', 'a deep descendant cannot become the parent of its ancestor');
+SELECT jmap_mailbox_set_batch(:mb, '{"bad":{"name":"Malformed","parentId":"not-an-id"}}',
+  jsonb_build_object(:'branch', '{"parentId":"9223372036854775808"}'::jsonb)) AS malformed \gset
+SELECT ok(:'malformed'::jsonb #>> '{notCreated,bad,type}' = 'invalidArguments'
+  AND :'malformed'::jsonb -> 'notUpdated' -> :'branch' ->> 'type' = 'invalidArguments',
+  'malformed and overflowing parent IDs keep the existing item error');
+SELECT ok((SELECT name = 'Twig' AND parent_id = :branch FROM tags WHERE mailbox_id = :mb AND id = :twig)
+  AND NOT EXISTS (SELECT FROM tags WHERE mailbox_id = :mb AND name LIKE 'Rejected %')
+  AND (SELECT jmap_mailbox_state = :initial + 3 FROM mailboxes WHERE id = :mb),
+  'rejected items leave names, edges and the mailbox token unchanged');
+
+SELECT jmap_mailbox_set_batch(:mb, NULL, jsonb_build_object(
+  :'loop_a', '{"parentId":null}'::jsonb,
+  :'branch', jsonb_build_object('parentId',:'twig'))) AS repaired \gset
+SELECT ok(:'repaired'::jsonb -> 'updated' = jsonb_build_array(:loop_a::bigint)
+  AND :'repaired'::jsonb -> 'notUpdated' -> :'branch' ->> 'type' = 'invalidProperties'
+  AND (SELECT parent_id IS NULL FROM tags WHERE mailbox_id = :mb AND id = :loop_a)
+  AND (SELECT parent_id = :loop_a FROM tags WHERE mailbox_id = :mb AND id = :loop_b),
+  'explicit null repairs a cycle while a sibling move is independently rejected');
+
+-- A second item in the same statement must also see the first item's write.
+SELECT jmap_mailbox_set_batch(:mb, NULL, jsonb_build_object(
+  :'second_id', jsonb_build_object('parentId',:'first_id'),
+  :'first_id', jsonb_build_object('parentId',:'second_id'))) AS pair \gset
+SELECT ok(:'pair'::jsonb -> 'updated' = jsonb_build_array(:first_id::bigint)
+  AND :'pair'::jsonb -> 'notUpdated' -> :'second_id' ->> 'type' = 'invalidProperties'
+  AND (SELECT parent_id = :second_id FROM tags WHERE mailbox_id = :mb AND id = :first_id)
+  AND (SELECT parent_id IS NULL FROM tags WHERE mailbox_id = :mb AND id = :second_id),
+  'opposite moves within one batch are revalidated in tag order');
+SELECT is(jmap_mailbox_set_update(:mb, jsonb_build_object(:'second_id',
+  jsonb_build_object('parentId',:'first_id'))) -> 'notUpdated' -> :'second_id' ->> 'type',
+  'invalidProperties', 'replaying the rejected move cannot close a cycle');
+RESET ROLE;
+SELECT ok((SELECT parent_id IS NULL FROM tags WHERE mailbox_id = :other AND id = :foreign_root)
+  AND NOT EXISTS (SELECT FROM tags WHERE mailbox_id = :other AND name = 'Borrowed')
+  AND (SELECT parent_id IS NULL FROM tags WHERE mailbox_id = :personal AND id = :personal_root),
+  'the delegate personal mailbox and foreign tenant stay intact');
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id = :mb), :audits::bigint,
+  'Mailbox/set does not add mailbox audit records');
+SELECT is((SELECT jsonb_agg(payload::jsonb ORDER BY id) FROM notify_intents
+           WHERE channel = 'tag:' || :mb AND id > :checkpoint),
+  jsonb_build_array(
+    jsonb_build_object('event','mailbox_created','state',:initial + 1),
+    jsonb_build_object('event','mailbox_updated','state',:initial + 2),
+    jsonb_build_object('event','mailbox_updated','state',:initial + 3),
+    jsonb_build_object('event','mailbox_updated','state',:initial + 4),
+    jsonb_build_object('event','mailbox_updated','state',:initial + 5)),
+  'only successful phases publish, including one notification for the mixed patch');
+SELECT * FROM finish();
+ROLLBACK;

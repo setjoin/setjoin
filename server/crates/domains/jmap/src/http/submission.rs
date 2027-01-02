@@ -20,6 +20,7 @@ pub(crate) enum Arguments {
     Get {
         ids: Option<Vec<i64>>,
         bad: Vec<String>,
+        properties: Option<Vec<String>>,
     },
     Cancel(Result<i64, &'static str>),
     Set(Result<Option<String>, String>),
@@ -104,15 +105,21 @@ pub(crate) fn classify_call(
             let mut bad = Vec::new();
             let ids = input.ids.map(|raw| {
                 let mut valid = Vec::with_capacity(raw.len());
+                let mut malformed = std::collections::HashSet::new();
                 for id in raw {
                     match parse_id(&id) {
                         Some(id) => valid.push(id),
-                        None => bad.push(id),
+                        None if malformed.insert(id.clone()) => bad.push(id),
+                        None => {}
                     }
                 }
                 valid
             });
-            Arguments::Get { ids, bad }
+            Arguments::Get {
+                ids,
+                bad,
+                properties: input.properties,
+            }
         }
         "EmailSubmission/query" => match i32::try_from(input.position) {
             Ok(position) => Arguments::Query {
@@ -209,13 +216,28 @@ pub(crate) fn classify_call(
     })
 }
 
+// RFC 8620 §5.1 requires id even when the client requests no other fields.
+fn get_result(raw: &str, bad: &[String], properties: Option<&[String]>) -> Option<String> {
+    let raw = super::get::add_not_found(raw, bad)?;
+    let Some(properties) = properties else {
+        return Some(raw);
+    };
+    let mut result: Value = setjoin_contracts::json::parse_json(raw.as_bytes()).ok()?;
+    for item in result.get_mut("list")?.as_array_mut()? {
+        let fields = item.as_object_mut()?;
+        fields.get("id")?.as_str()?;
+        fields.retain(|name, _| name == "id" || properties.contains(name));
+    }
+    Some(result.to_string())
+}
+
 /// Render a claimed call for batch/single dispatch (`(name, payload_json)`).
 /// Once claimed, a database failure is a native JMAP error; an ambiguous
 /// commit carries its operation ID and is never replayed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn response_call(
     tx_factory: &setjoin_authz::principals::TxFactory,
-    read_cap: &setjoin_authz::principals::ReadCapability,
+    owner: Option<&setjoin_authz::principals::OwnerCapability>,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     auth: &crate::ports::JmapScope,
     worker: &crate::ports::Worker,
@@ -234,13 +256,19 @@ pub(crate) async fn response_call(
                 reply::jmap_error_json(error.kind, error.status, &error.detail),
             )
         }
-        Arguments::Get { ids, bad } => crate::submission::get(tx_factory, read_cap, ids.as_deref())
+        Arguments::Get {
+            ids,
+            bad,
+            properties,
+        } => crate::submission::get(tx_factory, &submit_cap.metadata_read(), ids.as_deref())
             .await
             .and_then(|raw| {
-                super::get::add_not_found(&raw, &bad).ok_or_else(|| setjoin_pg::StatementFailure {
-                    hint: None,
-                    sqlstate: None,
-                    message: "invalid EmailSubmission/get JSON".into(),
+                get_result(&raw, &bad, properties.as_deref()).ok_or_else(|| {
+                    setjoin_pg::StatementFailure {
+                        hint: None,
+                        sqlstate: None,
+                        message: "invalid EmailSubmission/get JSON".into(),
+                    }
                 })
             }),
         Arguments::Query {
@@ -248,7 +276,15 @@ pub(crate) async fn response_call(
             position,
             limit,
         } => {
-            crate::submission::query(tx_factory, read_cap, filter.as_deref(), position, limit).await
+            crate::submission::query(
+                tx_factory,
+                submit_cap,
+                owner,
+                filter.as_deref(),
+                position,
+                limit,
+            )
+            .await
         }
         Arguments::Set(Err(detail)) => {
             return (
@@ -514,6 +550,48 @@ mod tests {
     }
 
     #[test]
+    fn submission_projection_deduplicates_missing_ids_and_always_includes_id() {
+        let call = |properties: Value| {
+            let args = serde_json::json!({
+                "accountId":"7", "ids":["31","bad","bad"], "properties":properties
+            });
+            classify_call("EmailSubmission/get", &args.to_string(), "c").unwrap()
+        };
+        let raw = r#"{"list":[{"id":"31","identityId":"a9","emailId":"31"}],"notFound":[]}"#;
+        for (props, expected) in [
+            (serde_json::json!([]), serde_json::json!({"id":"31"})),
+            (
+                serde_json::json!(["identityId"]),
+                serde_json::json!({"id":"31","identityId":"a9"}),
+            ),
+            (
+                Value::Null,
+                serde_json::json!({"id":"31","identityId":"a9","emailId":"31"}),
+            ),
+        ] {
+            let Arguments::Get {
+                bad, properties, ..
+            } = call(props).args
+            else {
+                panic!("expected get")
+            };
+            let body = get_result(raw, &bad, properties.as_deref()).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap(),
+                serde_json::json!({"list":[expected],"notFound":["bad"]})
+            );
+        }
+        for props in [
+            serde_json::json!(["IdentityId"]),
+            serde_json::json!([null]),
+            serde_json::json!("identityId"),
+        ] {
+            assert_eq!(call(props).early_error().unwrap().kind, "invalidArguments");
+        }
+        assert!(get_result(r#"{"list":[{}]}"#, &[], Some(&[])).is_none());
+    }
+
+    #[test]
     fn submission_envelope_claims_only_one_supported_submission_call() {
         let get = serde_json::json!(["EmailSubmission/get",{"accountId":"25","ids":["123","bad"]},"submission-read"]);
         let envelope = |using: &str, calls: Vec<Value>| {
@@ -525,7 +603,7 @@ mod tests {
         let one = classify(&envelope(CAPABILITY, vec![get.clone()])).expect("one submission call");
         assert_eq!(one.raw_account_id, "25");
         assert_eq!(one.client_id, "submission-read");
-        let Arguments::Get { ids, bad } = one.args else {
+        let Arguments::Get { ids, bad, .. } = one.args else {
             panic!("expected get")
         };
         assert_eq!(ids, Some(vec![123]));

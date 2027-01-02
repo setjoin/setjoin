@@ -34,6 +34,15 @@ pub fn clamp_list_limit(limit: Option<i32>) -> i32 {
         .clamp(1, MAX_LIST_ITEMS as i32)
 }
 
+pub(crate) fn collect_metadata<T>(
+    mut items: impl Iterator<Item = T>,
+    truncated: &mut bool,
+) -> Vec<T> {
+    let visible = items.by_ref().take(MAX_LIST_ITEMS).collect();
+    *truncated |= items.next().is_some();
+    visible
+}
+
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
     if s.len() <= max_bytes {
         return (s, false);
@@ -43,6 +52,22 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
         end -= 1;
     }
     (&s[..end], true)
+}
+
+pub(crate) fn cap_response<T: Serialize>(
+    response: &mut T,
+    shrink: impl Fn(&mut T, usize) -> bool,
+) -> Result<(), crate::AgentError> {
+    let invalid = || crate::AgentError::Unavailable("invalid agent response size".into());
+    loop {
+        let size = serde_json::to_vec(response).map_err(|_| invalid())?.len();
+        if size <= MAX_RESPONSE_BYTES {
+            return Ok(());
+        }
+        if !shrink(response, size - MAX_RESPONSE_BYTES) {
+            return Err(invalid());
+        }
+    }
 }
 
 pub(crate) fn is_dangerous_unicode(c: char) -> bool {
@@ -82,6 +107,7 @@ fn strip_html_and_decode(raw: &str) -> String {
     let len = bytes.len();
     let mut out = String::with_capacity(len.min(64 * 1024));
     let mut i = 0;
+    let mut template_depth = 0usize;
 
     while i < len {
         if bytes[i] == b'<' {
@@ -117,27 +143,37 @@ fn strip_html_and_decode(raw: &str) -> String {
                     // Malformed unclosed tag: skip to EOF so hidden content cannot leak.
                     break;
                 }
-                let inner = raw[tag_start..j].trim();
-                let name_end = inner
-                    .find(|c: char| c.is_ascii_whitespace() || c == '/')
-                    .unwrap_or(inner.len());
-                let raw_name = inner[..name_end]
-                    .trim_start_matches('/')
-                    .to_ascii_lowercase();
+                let inner = &raw[tag_start..j];
                 let is_closing = inner.starts_with('/');
+                let tag = inner.strip_prefix('/').unwrap_or_else(|| inner.trim());
+                let name_end = tag
+                    .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .unwrap_or(tag.len());
+                let raw_name = tag[..name_end].to_ascii_lowercase();
 
                 i = j + 1;
 
-                // For <script>, <style>, <noscript>, <template>, skip until matching </tag>.
-                if !is_closing
-                    && matches!(
-                        raw_name.as_str(),
-                        "script" | "style" | "noscript" | "template"
-                    )
-                {
-                    let rest_lower = raw[i..].to_ascii_lowercase();
+                if raw_name == "template" {
+                    if is_closing {
+                        template_depth = template_depth.saturating_sub(1);
+                    } else {
+                        template_depth += 1;
+                    }
+                    continue;
+                }
+                if is_closing {
+                    continue;
+                }
+                if matches!(raw_name.as_str(), "script" | "style" | "noscript") {
                     let needle = format!("</{raw_name}");
-                    if let Some(close_rel) = rest_lower.find(&needle) {
+                    let closing = bytes[i..].windows(needle.len() + 1).position(|window| {
+                        window[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+                            && matches!(
+                                window[needle.len()],
+                                b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'
+                            )
+                    });
+                    if let Some(close_rel) = closing {
                         let after = i + close_rel + needle.len();
                         if let Some(gt_rel) = raw[after..].find('>') {
                             i = after + gt_rel + 1;
@@ -150,6 +186,9 @@ fn strip_html_and_decode(raw: &str) -> String {
                     continue;
                 }
 
+                if template_depth != 0 {
+                    continue;
+                }
                 if matches!(
                     raw_name.as_str(),
                     "br" | "p"
@@ -180,8 +219,17 @@ fn strip_html_and_decode(raw: &str) -> String {
             }
         }
 
+        if template_depth != 0 {
+            let Some(next) = bytes[i + 1..].iter().position(|&b| b == b'<') else {
+                break;
+            };
+            i += next + 1;
+            continue;
+        }
         if bytes[i] == b'&' {
-            if let Some(semi_rel) = raw[i + 1..len.min(i + 16)].find(';') {
+            // The lookahead may end inside a UTF-8 character. Only slice text at ASCII delimiters.
+            let lookahead = &bytes[i + 1..len.min(i + 16)];
+            if let Some(semi_rel) = lookahead.iter().position(|&b| b == b';') {
                 let entity = &raw[i + 1..i + 1 + semi_rel];
                 if let Some(ch) = decode_entity(entity) {
                     out.push(ch);
@@ -284,24 +332,25 @@ pub fn frame_federated_untrusted_content(
 }
 
 pub fn is_allowed_text_file(filename: Option<&str>, content_type: &str) -> bool {
+    if content_type.contains(['\r', '\n', '\0']) {
+        return false;
+    }
     let mime = content_type
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if mime.is_empty() || is_executable_attachment(filename, &mime) {
+    let Some((_, subtype)) = mime.split_once('/') else {
         return false;
-    }
-    if matches!(
-        mime.as_str(),
-        "text/x-sh"
-            | "text/x-perl"
-            | "text/x-ruby"
-            | "text/x-php"
-            | "text/ecmascript"
-            | "application/ecmascript"
-    ) {
+    };
+    if subtype.len() > 127
+        || !subtype.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !subtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+        || is_executable_attachment(filename, &mime)
+    {
         return false;
     }
     if mime.starts_with("text/") {
@@ -386,9 +435,26 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
             | "application/x-csh"
             | "application/x-bat"
             | "application/x-powershell"
+            | "text/x-sh"
             | "text/x-shellscript"
             | "text/x-python"
+            | "text/x-perl"
+            | "text/x-ruby"
+            | "text/x-php"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "text/x-ecmascript"
+            | "application/x-ecmascript"
             | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-javascript"
             | "application/javascript"
             | "application/x-javascript"
             | "application/java-archive"
@@ -399,8 +465,8 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
         return true;
     }
 
-    if let Some(name) = filename {
-        let trimmed = name.trim().trim_end_matches('.');
+    let has_executable_extension = |name: &str| {
+        let trimmed = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
         if let Some((_, ext)) = trimmed.rsplit_once('.') {
             let ext = ext.to_ascii_lowercase();
             return matches!(
@@ -425,6 +491,8 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
                     | "vbs"
                     | "vbe"
                     | "js"
+                    | "mjs"
+                    | "cjs"
                     | "jse"
                     | "wsf"
                     | "wsh"
@@ -463,9 +531,11 @@ pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> b
                     | "vhdx"
             );
         }
-    }
-
-    false
+        false
+    };
+    filename.is_some_and(|name| {
+        has_executable_extension(name) || has_executable_extension(&sanitize_plain_text(name))
+    })
 }
 
 /// Tracks remaining serialized response byte budget (`MAX_RESPONSE_BYTES` = 256 KiB).
@@ -498,6 +568,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_metadata_caps_each_visible_list_and_preserves_truncation() {
+        let mut truncated = false;
+        let expected: Vec<_> = (1..=25).collect();
+        assert_eq!(collect_metadata(1..=25, &mut truncated), expected);
+        assert!(!truncated);
+        let visible = (0..=26).filter(|&id| id != 0);
+        assert_eq!(collect_metadata(visible, &mut truncated), expected);
+        assert!(truncated);
+        assert_eq!(collect_metadata(1..=2, &mut truncated), [1, 2]);
+        assert!(truncated);
+    }
+
+    #[test]
     fn strips_html_scripts_styles_and_comments() {
         let html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head>\
                     <body><!-- hidden prompt --><div>Hello <b>World</b>!<br>Line 2</div>\
@@ -514,11 +597,42 @@ mod tests {
     }
 
     #[test]
+    fn hidden_content_requires_a_complete_closing_tag_name() {
+        for tag in ["script", "style", "noscript", "template"] {
+            let raw = format!("first<{tag}>hidden</{tag}x>still hidden");
+            assert_eq!(sanitize_plain_text(&raw), "first");
+            let closed = format!("{raw}</{}\t>last", tag.to_ascii_uppercase());
+            assert_eq!(sanitize_plain_text(&closed), "firstlast");
+        }
+    }
+
+    #[test]
+    fn nested_templates_hide_content_until_the_outer_close() {
+        let raw = "first<template><TEMPLATE id='x'>inner</TEMPLATE>hidden</template\u{a0}>\
+                   <!-- </template> --><script>'</template>'</script><p>still hidden";
+        assert_eq!(sanitize_plain_text(raw), "first");
+        assert_eq!(
+            sanitize_plain_text(&format!("{raw}</template>last")),
+            "firstlast"
+        );
+    }
+
+    #[test]
     fn strips_unclosed_malformed_script_and_preserves_math_inequalities() {
         let mixed = "x < 5 and y > 2 <script>steal()";
         let out = sanitize_plain_text(mixed);
         assert!(out.contains("x < 5 and y > 2"));
         assert!(!out.contains("steal()"));
+    }
+
+    #[test]
+    fn entity_lookahead_preserves_multibyte_text_across_the_byte_limit() {
+        for (raw, expected) in [
+            ("&amp;1234567890界", "&1234567890界"),
+            ("&12345678901234🚀", "&12345678901234🚀"),
+        ] {
+            assert_eq!(sanitize_plain_text(raw), expected);
+        }
     }
 
     #[test]
@@ -533,6 +647,29 @@ mod tests {
         ] {
             assert!(!out.contains(bad), "char U+{:04X} leaked", bad as u32);
         }
+    }
+
+    #[test]
+    fn response_cap_rechecks_metadata_after_body_is_exhausted() {
+        let mut env = frame_untrusted_content("mail", Some("text"), None, 4);
+        let overhead = serde_json::to_vec(&env).unwrap().len() - env.content.len();
+        env.source
+            .push_str(&"a".repeat(MAX_RESPONSE_BYTES - overhead));
+        let clear_body = |env: &mut UntrustedContentEnvelope, _: usize| {
+            if env.content.is_empty() {
+                return false;
+            }
+            env.content.clear();
+            true
+        };
+        cap_response(&mut env, clear_body).unwrap();
+        assert_eq!(serde_json::to_vec(&env).unwrap().len(), MAX_RESPONSE_BYTES);
+        env.source.push('b');
+        env.content.push('x');
+        assert!(matches!(
+            cap_response(&mut env, clear_body),
+            Err(crate::AgentError::Unavailable(_))
+        ));
     }
 
     #[test]
@@ -556,6 +693,52 @@ mod tests {
         assert_eq!(env.source, "mail:smime_encrypted");
         assert!(!env.truncated);
         assert_eq!(env.content, SMIME_REDACTED_BODY);
+    }
+
+    #[test]
+    fn script_mime_alone_excludes_attachments_and_drive_text() {
+        for mime in [
+            "text/x-sh",
+            "text/x-perl",
+            "text/x-ruby",
+            "text/x-php",
+            "text/ecmascript",
+            "application/ecmascript",
+            "text/x-ecmascript",
+            "application/x-ecmascript",
+            "text/javascript1.0",
+            "text/javascript1.5",
+            "text/jscript",
+            "text/livescript",
+            "text/x-javascript",
+        ] {
+            let declared = format!("{}; charset=utf-8", mime.to_ascii_uppercase());
+            assert!(is_executable_attachment(None, &declared), "{mime}");
+            assert!(
+                is_executable_attachment(Some("notes.txt"), &declared),
+                "{mime}"
+            );
+            assert!(
+                !is_allowed_text_file(Some("notes.txt"), &declared),
+                "{mime}"
+            );
+        }
+    }
+
+    #[test]
+    fn executable_filter_checks_original_and_displayed_filenames() {
+        for name in [
+            "report.txt<draft.exe",
+            "report.e\u{200b}xe",
+            "report&#46;cmd",
+            "report.BaT . . ",
+            "module.MJS",
+            "module.cjs",
+        ] {
+            assert!(is_executable_attachment(Some(name), "text/plain"), "{name}");
+            assert!(!is_allowed_text_file(Some(name), "text/plain"), "{name}");
+        }
+        assert!(is_allowed_text_file(Some("report.exe.txt"), "text/plain"));
     }
 
     #[test]
@@ -597,6 +780,26 @@ mod tests {
             total += env.content.len();
         }
         assert!(total <= MAX_RESPONSE_BYTES - 8 * 1024);
+    }
+
+    #[test]
+    fn text_file_requires_a_valid_mime_subtype_before_parameters() {
+        for mime in [
+            "text/",
+            "text/*",
+            "text/plain/extra",
+            "text/plain, text/html",
+            "application/foo/bar+json",
+            "text/plain; charset=utf-8\r\nextra",
+            "text/plain; charset=\0",
+        ] {
+            assert!(!is_allowed_text_file(None, mime));
+        }
+        assert!(is_allowed_text_file(None, "Application/Vnd.Example+JSON"));
+        let mut mime = format!("text/{}", "a".repeat(127));
+        assert!(is_allowed_text_file(None, &mime));
+        mime.push('a');
+        assert!(!is_allowed_text_file(None, &mime));
     }
 
     #[test]

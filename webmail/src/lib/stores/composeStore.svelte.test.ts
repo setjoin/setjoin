@@ -1,12 +1,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { SvelteDate } from 'svelte/reactivity';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { Mailbox } from '$lib/types/jmap';
+import type { JmapMethodResponse, Mailbox } from '$lib/types/jmap';
 import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerError, type EditorHandle } from './composeStore.svelte';
-import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet } from '$lib/jmap/client';
-import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
+import { MailWriteIssue } from './mailWrite';
+import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet, mailboxGet } from '$lib/jmap/client';
+import { emailSet, emailSubmissionSet, mailWriteOnline } from '$lib/jmap/offline-client';
+import { offline } from '$lib/offline/state.svelte';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
-import { mailDraftOpen, mailDraftReplace } from '$lib/mail/mailDraft';
+import { mailDraftLease, mailDraftOpen, mailDraftReplace } from '$lib/mail/mailDraft';
 import { contactGroups, expandGroup } from '$lib/stores/contactGroups';
 import { recordSend, removeRecipient, suggestRecipients } from '$lib/utils/contactRanking';
 
@@ -31,15 +34,18 @@ vi.mock('$lib/jmap/client', async (original) => ({
 	loadSession: vi.fn(async () => ({})),
 	sha256Hex: vi.fn(async () => 'sha-default'),
 	putBlob: vi.fn(async () => undefined),
-	emailGet: vi.fn(async () => [])
+	emailGet: vi.fn(async () => []),
+	mailboxGet: vi.fn(async () => [])
 }));
 
 vi.mock('$lib/mail/mailDraft', () => ({
+	mailDraftLease: vi.fn(),
 	mailDraftOpen: vi.fn(),
 	mailDraftReplace: vi.fn(),
 }));
 
 vi.mock('$lib/jmap/offline-client', () => ({
+	mailWriteOnline: vi.fn(() => true),
 	emailSet: vi.fn(),
 	emailSubmissionSet: vi.fn(),
 }));
@@ -60,6 +66,14 @@ const MAILBOXES: Mailbox[] = [
 	{ id: 'mb-drafts', name: 'Drafts', role: 'drafts' },
 	{ id: 'mb-sent', name: 'Sent', role: 'sent' },
 ];
+
+function sharedSession(messageId = '100', contentRevision = '1', leaseEpoch = '1') {
+	return {
+		accountId: '42', id: 'session', messageId, contentRevision, leaseEpoch, leaseHolderUserId: '19',
+		receivedAt: '2030-01-01T00:00:00Z', leaseExpiresAt: new Date(Date.now() + 120_000).toISOString(),
+		finalSenderAddress: 'team@example.test',
+	};
+}
 
 /** Minimal editor stand-in — the store reads body content through this seam. */
 function editor(html: string, text: string): EditorHandle {
@@ -97,6 +111,20 @@ describe('ComposeStore mailbox lookups', () => {
 		})));
 		expect(c.getDraftsId()).toBe((shared ?? 'own') + '-drafts');
 		expect(c.getSentId()).toBe((shared ?? 'own') + '-sent');
+	});
+
+	it('excludes user labels from Drafts and Sent even when the system folder is missing', () => {
+		const c = new ComposeStore();
+		const labels: Mailbox[] = [
+			{ ...MAILBOXES[0], id: 'label-drafts', tagType: 'user' },
+			{ ...MAILBOXES[1], id: 'label-sent', myRights: { mayRename: true } }
+		];
+		c.mailboxes = labels;
+		expect(c.getDraftsId()).toBeNull();
+		expect(c.getSentId()).toBeNull();
+		c.mailboxes = [...labels, ...MAILBOXES];
+		expect(c.getDraftsId()).toBe('mb-drafts');
+		expect(c.getSentId()).toBe('mb-sent');
 	});
 
 	it('refuses foreign or ambiguous system folders instead of choosing the first role', () => {
@@ -553,6 +581,62 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		await c.fetchMailTips();
 		expect(c.mailtipsWarnings).toEqual([]);
 	});
+
+	it.each(['success', 'failure'])('ignores late MailTips %s for superseded recipients', async outcome => {
+		const first = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn()
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(Response.json({ warnings: [{ type: 'current' }] })));
+		const c = new ComposeStore();
+		c.to = 'old@example.test';
+		const pending = c.fetchMailTips();
+		c.to = 'new@example.test';
+		await c.fetchMailTips();
+		expect(c.mailtipsWarnings).toEqual([{ type: 'current' }]);
+		if (outcome === 'success') first.resolve(Response.json({ warnings: [{ type: 'old' }] }));
+		else first.reject(new Error('offline'));
+		await pending;
+		expect(c.mailtipsWarnings).toEqual([{ type: 'current' }]);
+	});
+
+	it('does not run queued MailTips or DLP checks under a replacement mailbox', async () => {
+		vi.useFakeTimers();
+		const fetchMock = vi.fn().mockResolvedValue(Response.json({ warnings: [] }));
+		vi.stubGlobal('fetch', fetchMock);
+		const c = new ComposeStore();
+		c.to = 'old@example.test';
+		c.subject = 'previous mailbox';
+		c.debounceMailTips();
+		c.debounceDlpCheck();
+		c.switchSenderMailbox('new');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(fetchMock).not.toHaveBeenCalled();
+		c.teardown();
+	});
+
+	it.each(['reset', 'debounce', 'empty'])('retires pending MailTips on %s before another request', async action => {
+		vi.useFakeTimers();
+		const first = Promise.withResolvers<Response>();
+		const fetchMock = vi.fn().mockReturnValueOnce(first.promise);
+		vi.stubGlobal('fetch', fetchMock);
+		const c = new ComposeStore();
+		c.to = 'old@example.test';
+		const pending = c.fetchMailTips();
+		if (action === 'reset') c.resetOwnedState();
+		else if (action === 'debounce') {
+			c.to = 'new@example.test';
+			c.debounceMailTips();
+		} else {
+			c.to = '';
+			c.mailtipsWarnings = [{ type: 'old' }];
+			await c.fetchMailTips();
+		}
+		first.resolve(Response.json({ warnings: [{ type: 'late' }] }));
+		await pending;
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(c.mailtipsWarnings).toEqual([]);
+		c.teardown();
+	});
 });
 
 describe('ComposeStore.mentionRecipient (@-mention in the body)', () => {
@@ -599,7 +683,7 @@ describe('ComposeStore.buildSubmission (slice 2b)', () => {
 		c.switchSenderMailbox('shared');
 		expect(c.encryptionMode).toBe(mode);
 	});
-	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send + tag-on-send + S/MIME intents', ({ onTestFinished }) => {
+	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send and S/MIME intents without patching the source draft', ({ onTestFinished }) => {
 		const c = new ComposeStore();
 		c.fromEmail = 'me@corp.test';
 		c.to = 'a@x.test, b@y.test';
@@ -625,12 +709,14 @@ describe('ComposeStore.buildSubmission (slice 2b)', () => {
 		expect(sub.envelope).toBeUndefined();
 		expect(sub.onSendUndoWindowSeconds).toBe(42);
 		expect(sub.sendAt).toBe(new Date('2024-06-15T09:00').toISOString());
-		expect(sub.onSuccessUpdateEmail).toEqual({ '#E9': { 'keywords/$tag1': true, 'keywords/$tag2': true } });
+		expect(sub.onSuccessUpdateEmail).toBeUndefined();
 		expect(sub.signSMIME).toBe(true);
 		expect(sub.encryptSMIME).toBe(true);
 	});
 
-	it('omits sendAt for scheduleMode=now, and the tag/S-MIME/envelope fields when unset; buildMsg falls back to userEmail', () => {
+	it('schedules ordinary personal mail for the actual Undo window', ({ onTestFinished }) => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
 		const c = new ComposeStore();
 		c.to = 'a@x.test';
 		c.scheduledAt = '2024-06-15T09:00'; // ignored because scheduleMode is 'now'
@@ -638,7 +724,7 @@ describe('ComposeStore.buildSubmission (slice 2b)', () => {
 		expect(msg.from).toEqual([{ email: 'fallback@corp.test' }]);
 		const sub = c.buildSubmission('E1', 'fallback@corp.test', 'now', 30);
 		expect(sub.envelope).toBeUndefined();
-		expect(sub.sendAt).toBeUndefined();
+		expect(sub.sendAt).toBe(new Date(Date.now() + 30_000).toISOString());
 		expect(sub.onSuccessUpdateEmail).toBeUndefined();
 		expect(sub.signSMIME).toBeUndefined();
 		expect(sub.encryptSMIME).toBeUndefined();
@@ -1270,6 +1356,7 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 
 describe('ComposeStore.createAndSubmit orchestration', () => {
 	beforeEach(() => {
+		vi.mocked(mailWriteOnline).mockReset().mockReturnValue(true);
 		vi.mocked(loadSession).mockReset().mockResolvedValue({} as never);
 		vi.mocked(emailSet).mockReset();
 		vi.mocked(emailGet).mockReset();
@@ -1277,6 +1364,369 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		vi.mocked(mailDraftReplace).mockReset();
 		vi.mocked(emailSubmissionSet).mockReset();
 		vi.mocked(recordSend).mockReset();
+	});
+
+	// #767. A primary refresh may change the default while the editor and
+	// login are still live. Keep the original saved draft until confirmed.
+	function restoredReply() {
+		const c = new ComposeStore();
+		c.primaryId = '71';
+		c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: '71' }));
+		c.editingDraftId = '81';
+		c.subject = 'Edited reply';
+		c.bodyText = 'Keep this text';
+		c.inReplyTo = '52';
+		c.replyAccountId = '71';
+		c.replyTo = 'replies@example.test';
+		c.to = 'recipient@example.test';
+		return c;
+	}
+
+	function personalDiscovery(primary: string): Awaited<ReturnType<typeof loadSession>> {
+		const name = 'owner@example.test';
+		return {
+			apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: 'fixture', username: name,
+			capabilities: {}, primaryAccounts: { 'urn:ietf:params:jmap:mail': primary },
+			accounts: { [primary]: { name, isPersonal: true, accountCapabilities: {} } },
+		};
+	}
+
+	it.each(['owner', '71'])('sends ordinary personal mail without a transport probe and pins only a numeric primary (%s)', async primary => {
+		const c = new ComposeStore();
+		c.primaryId = primary;
+		c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: primary }));
+		c.to = 'recipient@example.test';
+		c.editingDraftId = '81';
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery(primary));
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: primary, created: { 'email-1': { id: '82' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: primary, destroyed: ['81'] } });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: primary, created: { 'sub-1': { id: '83' } } },
+		});
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).resolves.toEqual({ emailId: '82', held: false });
+		expect(mailWriteOnline).not.toHaveBeenCalled();
+		const pin = primary === '71' ? { personalAccountId: '71' } : {};
+		const options = { current: expect.any(Function), ...pin };
+		expect(emailSet).toHaveBeenNthCalledWith(1, expect.any(Object), null, null, null, options);
+		expect(emailSubmissionSet).toHaveBeenCalledWith(expect.any(Object), null, options);
+		expect(emailSet).toHaveBeenNthCalledWith(2, null, null, ['81'], primary === '71' ? primary : null, guarded);
+		c.teardown();
+	});
+
+	it.each(['preparing', 'uploading', 'failed'] as const)('keeps the original draft while an attachment is %s', async status => {
+		const c = restoredReply();
+		c.attachments = [{ name: 'report.pdf', type: 'application/pdf', size: 12, blobId: '', status }];
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		await expect(c.saveDraft(null)).resolves.toBe('skipped');
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'busy' });
+		expect(c.draftSaved).toBe(false);
+		expect(c.editingDraftId).toBe('81');
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		c.teardown();
+	});
+
+	it('refuses to replace or send an ordinary draft after the primary changes', async () => {
+		const c = restoredReply();
+		c.inReplyTo = '';
+		c.replyAccountId = null;
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('72'));
+		await expect(c.saveDraft(null)).resolves.toBe('failed');
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		c.teardown();
+	});
+
+	it.each(['ordinary', 'reply', 'shared'])('stops a %s draft save when connectivity changes during discovery', async kind => {
+		const c = restoredReply();
+		if (kind === 'ordinary') {
+			c.inReplyTo = '';
+			c.replyAccountId = null;
+		} else if (kind === 'shared') {
+			c.switchSenderMailbox('42');
+			c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: '42' }));
+			c.fromEmail = 'team@example.test';
+			c.sharedDraftSession = sharedSession('81');
+		}
+		const previous = offline.workOffline;
+		vi.mocked(loadSession).mockImplementationOnce(async () => {
+			if (kind === 'ordinary') offline.setWorkOffline(true);
+			else vi.mocked(mailWriteOnline).mockReturnValue(false);
+			return personalDiscovery('71');
+		});
+		try {
+			await expect(c.saveDraft(null)).resolves.toBe('failed');
+			expect(loadSession).toHaveBeenCalledOnce();
+			if (kind === 'ordinary') expect(mailWriteOnline).not.toHaveBeenCalled();
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(mailDraftReplace).not.toHaveBeenCalled();
+			expect(c.editingDraftId).toBe('81');
+			expect(c.draftSaveError).toBe(true);
+			expect(c.sharedDraftConflict).toBe(false);
+		} finally {
+			offline.setWorkOffline(previous);
+			c.teardown();
+		}
+	});
+
+	it.each([false, true])('fails offline saves before discovery and keeps Send queue-only (reply: %s)', async reply => {
+		const c = restoredReply();
+		if (!reply) {
+			c.inReplyTo = '';
+			c.replyAccountId = null;
+		}
+		const previous = offline.workOffline;
+		offline.setWorkOffline(true);
+		vi.mocked(mailWriteOnline).mockReturnValue(false);
+		try {
+			await expect(c.saveDraft(null)).resolves.toBe('failed');
+			expect(c.draftSaveError).toBe(true);
+			expect(c.draftSaving).toBe(false);
+			expect(emailSet).not.toHaveBeenCalled();
+			vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'queued', operation: 'create', offline: true });
+			await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'draft' });
+			expect(loadSession).not.toHaveBeenCalled();
+			expect(emailSet).toHaveBeenCalledWith(expect.any(Object), null, null, null,
+				{ current: expect.any(Function), personalAccountId: '71' });
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+			expect(c.editingDraftId).toBe('81');
+		} finally {
+			offline.setWorkOffline(previous);
+			c.teardown();
+		}
+	});
+
+	it.each(['', 'owner', '01', '9223372036854775808'])('never queues personal mail under an invalid primary (%s)', async id => {
+		const c = restoredReply();
+		c.primaryId = id;
+		c.replyAccountId = id;
+		c.mailboxes = MAILBOXES.map(folder => ({ ...folder, accountId: id }));
+		const previous = offline.workOffline;
+		offline.setWorkOffline(true);
+		vi.mocked(mailWriteOnline).mockReturnValue(false);
+		try {
+			const send = () => c.createAndSubmit(null, 'owner@example.test', 'now', 5);
+			await expect(send()).rejects.toMatchObject({ reason: 'stale' });
+			c.replyAccountId = null;
+			c.inReplyTo = '';
+			await expect(send()).rejects.toMatchObject({ reason: 'stale' });
+			expect(loadSession).not.toHaveBeenCalled();
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+		} finally {
+			offline.setWorkOffline(previous);
+			c.teardown();
+		}
+	});
+
+	it('never stages or cleans up after a live discovery 503 even with the right cached primary', async () => {
+		const actual = await vi.importActual<typeof import('$lib/jmap/client')>('$lib/jmap/client');
+		const discovery = personalDiscovery('71');
+		const transport = vi.fn()
+			.mockResolvedValueOnce({ ok: true, status: 200, json: async () => discovery })
+			.mockResolvedValue({ ok: false, status: 503 });
+		const c = restoredReply();
+		vi.stubGlobal('fetch', transport);
+		actual.resetJmapAuthContext();
+		try {
+			expect(await actual.loadSession()).toEqual(discovery);
+			// A normal refresh on this same transport can still return the cache.
+			expect(await actual.loadSession()).toEqual(discovery);
+			vi.mocked(loadSession).mockImplementation(actual.loadSession);
+			await expect(c.saveDraft(null)).resolves.toBe('failed');
+			await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toThrow('Session load failed');
+			expect(transport).toHaveBeenCalledTimes(4);
+			expect(emailSet).not.toHaveBeenCalled();
+			expect(emailSubmissionSet).not.toHaveBeenCalled();
+			expect(c.editingDraftId).toBe('81');
+			expect(c.inReplyTo).toBe('52');
+			expect(c.bodyText).toBe('Keep this text');
+			expect(c.pendingDelivery).toBeNull();
+		} finally {
+			c.teardown();
+			actual.resetJmapAuthContext();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('allows only the pinned personal queue while offline and invalidates the write on reconnect', async () => {
+		const c = restoredReply();
+		vi.mocked(mailWriteOnline).mockReturnValue(false);
+		vi.mocked(emailSet).mockImplementationOnce(async (_create, _update, _destroy, account, options) => {
+			expect(account).toBeNull();
+			expect(options?.personalAccountId).toBe('71');
+			expect(options?.current?.()).toBe(true);
+			return { kind: 'queued', operation: 'create', offline: true };
+		});
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'draft' });
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		c.teardown();
+
+		const reconnected = restoredReply();
+		vi.mocked(emailSet).mockImplementationOnce(async (_create, _update, _destroy, _account, options) => {
+			vi.mocked(mailWriteOnline).mockReturnValue(true);
+			expect(options?.current?.()).toBe(false);
+			throw new MailWriteIssue('stale');
+		});
+		await expect(reconnected.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(reconnected.editingDraftId).toBe('81');
+		reconnected.teardown();
+	});
+
+	it.each(['changed', 'missing', 'nonpersonal'] as const)('refuses a %s primary at Save and Send and retries only in the original mailbox', async reason => {
+		const c = restoredReply();
+		const discovery = personalDiscovery(reason === 'changed' ? '72' : '71');
+		if (reason === 'missing') discovery.primaryAccounts = {};
+		if (reason === 'nonpersonal') discovery.accounts['71'].isPersonal = false;
+		vi.mocked(loadSession).mockResolvedValue(discovery);
+		await expect(c.saveDraft(null)).resolves.toBe('failed');
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'stale' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		expect(c.editingDraftId).toBe('81');
+		expect(c.bodyText).toBe('Keep this text');
+		expect(c.inReplyTo).toBe('52');
+
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'draft-1': { id: '82' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', destroyed: ['81'] } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', created: { 'email-1': { id: '83' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: '71', destroyed: ['82'] } });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: '71', created: { 'sub-1': { id: '84' } } },
+		});
+		const expected = expect.objectContaining({
+			inReplyTo: '52', replyTo: [{ email: 'replies@example.test' }],
+			bodyValues: expect.objectContaining({ text: { value: 'Keep this text', partId: 'text' } }),
+		});
+		await expect(c.saveDraft(null)).resolves.toBe('saved');
+		expect(c.editingDraftId).toBe('82');
+		expect(emailSet).toHaveBeenNthCalledWith(1, { 'draft-1': expected }, null, null, null,
+			{ ...guarded, personalAccountId: '71' });
+		expect(emailSet).toHaveBeenNthCalledWith(2, null, null, ['81'], '71', guarded);
+		await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).resolves.toMatchObject({ emailId: '83' });
+		const options = { current: expect.any(Function), personalAccountId: '71' };
+		expect(emailSet).toHaveBeenNthCalledWith(3, { 'email-1': expected }, null, null, null, options);
+		expect(emailSubmissionSet).toHaveBeenCalledWith({ 'sub-1': expect.objectContaining({ emailId: '83' }) }, null, options);
+		expect(emailSet).toHaveBeenNthCalledWith(4, null, null, ['82'], '71', guarded);
+		c.resetOwnedState();
+		expect(c.replyAccountId).toBeNull();
+		c.teardown();
+	});
+
+	it.each(['save', 'stage', 'submit'] as const)('retains the original draft on an unconfirmed %s receipt', async phase => {
+		const c = restoredReply();
+		vi.mocked(loadSession).mockResolvedValue(personalDiscovery('71'));
+		if (phase === 'save') {
+			vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'draft-1': { id: '82' } } } });
+			await expect(c.saveDraft(null)).resolves.toBe('unknown');
+		} else {
+			vi.mocked(emailSet).mockResolvedValueOnce({
+				kind: 'online', response: { accountId: phase === 'stage' ? '72' : '71', created: { 'email-1': { id: '82' } } },
+			});
+			if (phase === 'submit') vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+				kind: 'online', response: { accountId: '72', created: { 'sub-1': { id: '83' } } },
+			});
+			await expect(c.createAndSubmit(null, 'owner@example.test', 'now', 5)).rejects.toMatchObject({ reason: 'unknown' });
+		}
+		expect(emailSet).toHaveBeenCalledTimes(1);
+		expect(emailSubmissionSet).toHaveBeenCalledTimes(phase === 'submit' ? 1 : 0);
+		expect(c.editingDraftId).toBe('81');
+		expect(c.inReplyTo).toBe('52');
+		expect(c.pendingDelivery).toBe('unknown');
+		c.teardown();
+	});
+
+	it('clears the parent on a mailbox switch and rejects unsupported submit-only replies', async () => {
+		const c = new ComposeStore();
+		c.inReplyTo = 'original';
+		c.replyAccountId = '71';
+		expect(c.buildMsg(null).inReplyTo).toBe('original');
+		c.switchSenderMailbox('42');
+		expect(c.replyAccountId).toBeNull();
+		expect(c.buildMsg(null).inReplyTo).toBeUndefined();
+		c.inReplyTo = 'shared-parent';
+		c.fromEmail = 'team@example.test';
+		await expect(c.createAndSubmit(null, '', 'now', 30, () => true, undefined, {
+			mode: 'send_as', submitOnly: true,
+		})).rejects.toMatchObject({ reason: 'rejected' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
+	it.each(['matching', 'wrong target', 'expired', 'missing deadline'])('checks a %s pending Undo receipt', async (kind) => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'email-1': { id: 'stage' } } } });
+		vi.mocked(emailSubmissionSet).mockImplementationOnce(async create => {
+			const { sendAt } = create['sub-1'] as { sendAt: string };
+			const receipt = {
+				id: kind === 'wrong target' ? 'other' : 'stage', emailId: 'stage', undoStatus: 'pending',
+				sendAt: kind === 'missing deadline' ? undefined : kind === 'expired' ? '2001-01-01T00:00:00Z' : sendAt,
+			};
+			return { kind: 'online', response: { created: { 'sub-1': receipt } } };
+		});
+		const result = c.createAndSubmit(null, 'me@example.test', 'now', 5);
+		if (kind === 'matching') {
+			await expect(result).resolves.toMatchObject({ emailId: 'stage', undoUntil: expect.any(Number) });
+		} else {
+			await expect(result).rejects.toMatchObject({ reason: 'unknown' });
+			expect(c.pendingDelivery).toBe('unknown');
+		}
+	});
+
+	it.each([
+		{ id: 'tag', name: 'Project' },
+		{ id: 'tag', name: 'Archive', role: 'archive' },
+	])('files $name on the accepted Sent id and retries only filing after an unconfirmed patch', async label => {
+		const c = new ComposeStore();
+		c.primaryId = 'owner';
+		c.mailboxes = [...MAILBOXES, label].map(folder => ({
+			...folder, accountId: 'owner',
+			myRights: { mayAddItems: true, mayRemoveItems: true, mayRename: folder.id === label.id }
+		}));
+		vi.mocked(loadSession).mockResolvedValue({
+			primaryAccounts: { 'urn:ietf:params:jmap:mail': 'owner' }, accounts: { owner: { isPersonal: true } },
+		} as never);
+		vi.mocked(mailboxGet).mockResolvedValue(c.mailboxes);
+		expect(await c.sentCopy.refresh()).toBe(true);
+		c.sendTags = ['tag'];
+		await expect(c.createAndSubmit(null, '', 'custom', 30)).rejects.toThrow();
+		expect(emailSet).not.toHaveBeenCalled();
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', created: { 'email-1': { id: 'stage' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { other: null } } })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { sent: null } } });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: 'owner', created: { 'sub-1': { id: 'sent' } } },
+		});
+		const result = await c.createAndSubmit(null, 'me@example.test', 'now', 30);
+		if (!('copy' in result) || !result.copy) throw new Error('Missing filing receipt');
+		expect(vi.mocked(emailSubmissionSet).mock.calls[0][0]['sub-1']).toEqual({ emailId: 'stage', onSendUndoWindowSeconds: 0 });
+		c.resetOwnedState();
+		await result.copy.file(() => true);
+		expect(result.copy.failed).toBe(true);
+		// A retry must recheck the accepted label before patching the Sent copy.
+		vi.mocked(mailboxGet).mockResolvedValueOnce(c.mailboxes.filter(folder => folder.id !== 'tag'));
+		await result.copy.file(() => true);
+		expect(result.copy.failed).toBe(true);
+		expect(result.copy.filed).toBe(false);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		await result.copy.file(() => true);
+		expect(result.copy.filed).toBe(true);
+		expect(emailSubmissionSet).toHaveBeenCalledTimes(1);
+		for (const attempt of [2, 3]) {
+			expect(emailSet).toHaveBeenNthCalledWith(attempt, null, { sent: { 'mailboxIds/tag': true } }, null, 'owner', guarded);
+		}
 	});
 
 	describe.each(['to', 'bcc'] as const)('unresolved group in %s', (field) => {
@@ -1294,6 +1744,7 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 
 		async function expectBlocked(c: ComposeStore) {
 			expect(c[field]).toContain(query);
+			await expect(c.saveDraft(null)).resolves.toBe('skipped');
 			await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).rejects.toMatchObject({ reason: 'busy' });
 			expect(emailSet).not.toHaveBeenCalled();
 			expect(mailDraftReplace).not.toHaveBeenCalled();
@@ -1346,6 +1797,22 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 			expect(c.expandingGroup).toBe(false);
 			c.teardown();
 		});
+	});
+
+	it('skips draft replacement when a group is picked during discovery', async () => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.editingDraftId = 'original';
+		c.to = 'team@example.test';
+		c.onGalInput('to', c.to);
+		const saving = c.saveDraft(null);
+		vi.mocked(expandGroup).mockResolvedValueOnce([]);
+		await c.pickGroup({ id: 'g', name: c.to, memberCount: 1 });
+		await expect(saving).resolves.toBe('skipped');
+		expect(c.editingDraftId).toBe('original');
+		expect(c.draftSaving).toBe(false);
+		expect(emailSet).not.toHaveBeenCalled();
+		c.teardown();
 	});
 
 	it('blocks submission of an address-shaped group query until members replace it', async () => {
@@ -1492,6 +1959,29 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		expect(recordSend).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ destroyed: ['stage', 'other'] },
+		{ destroyed: ['stage', 'stage'] },
+		{ destroyed: 'stage-suffix' },
+		{ destroyed: ['stage'], updated: { other: null } },
+		{ destroyed: ['stage'], notDestroyed: { stage: null } },
+		{ destroyed: ['stage'], notUpdated: [] },
+		{ destroyed: ['stage'], type: 'forbidden' },
+	])('stops before permanent deletion on an ambiguous staged destroy, case %#', async response => {
+		const c = new ComposeStore();
+		c.to = 'a@x.test';
+		c.mailboxes = MAILBOXES;
+		vi.mocked(emailSet)
+			.mockResolvedValueOnce({ kind: 'online', response: { created: { 'email-1': { id: 'stage' } } } })
+			.mockResolvedValueOnce({ kind: 'online', response: response as JmapMethodResponse });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { notCreated: { 'sub-1': { type: 'overQuota', description: '' } } },
+		});
+		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 5)).rejects.toBeInstanceOf(SubmissionMarkerError);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(emailSet).toHaveBeenLastCalledWith(null, null, ['stage'], null, guarded);
+	});
+
 	it('rechecks the same login after the first staged destroy', async () => {
 		const c = new ComposeStore();
 		c.to = 'a@x.test';
@@ -1586,8 +2076,8 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		c.sharedAccountId = '42';
 		c.sharedDraftsEnabled = true;
 		c.to = 'a@x.test';
-		c.sharedDraftSession = { id: 'session', messageId: '100', receivedAt: '2030-01-01T00:00:00Z', contentRevision: '1', leaseEpoch: '2', leaseExpiresAt: '2030-01-01T00:02:00Z' };
-		vi.mocked(mailDraftReplace).mockResolvedValueOnce({ id: 'session', messageId: '101', receivedAt: '2030-01-01T00:01:00Z', contentRevision: '2', leaseEpoch: '2', leaseExpiresAt: '2030-01-01T00:03:00Z' });
+		c.sharedDraftSession = sharedSession('100', '1', '2');
+		vi.mocked(mailDraftReplace).mockResolvedValueOnce(sharedSession('101', '2', '2'));
 		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'sub-1': { id: 'submission' } } } } as never);
 		await expect(c.createAndSubmit(null, 'me@x.test', 'now', 30)).resolves.toEqual({ emailId: '101', held: false });
 		expect(emailSet).not.toHaveBeenCalled();
@@ -1601,6 +2091,9 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 	beforeEach(() => {
 		vi.mocked(loadSession).mockReset().mockResolvedValue({} as never);
 		vi.mocked(emailSet).mockReset();
+		vi.mocked(mailDraftReplace).mockReset();
+		vi.mocked(mailDraftLease).mockReset();
+		vi.mocked(mailDraftOpen).mockReset();
 	});
 
 	afterEach(() => {
@@ -1613,6 +2106,18 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		await c.saveDraft(null);
 		expect(c.draftSaving).toBe(false);
 		expect(c.draftSaved).toBe(false);
+	});
+
+	it.each(['cc', 'bcc'] as const)('saves a draft containing only a %s recipient', async field => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c[field] = 'target@example.test';
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'draft-1': { id: 'new' } } } } as never);
+		await expect(c.saveDraft(null, 'me@example.test')).resolves.toBe('saved');
+		expect(emailSet).toHaveBeenCalledWith({
+			'draft-1': expect.objectContaining({ to: [], [field]: [{ email: 'target@example.test' }] })
+		}, null, null, null, guarded);
+		c.teardown();
 	});
 
 	it('skips a concurrent save and a non-empty draft without a drafts mailbox', async () => {
@@ -1692,6 +2197,102 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		c.teardown();
 	});
 
+	it.each([
+		{ accountId: 'other' }, { messageId: 'other' }, { id: '' }, { leaseHolderUserId: '20' },
+		{ leaseEpoch: '0' }, { finalSenderAddress: 'other@example.test' }, { receivedAt: '2000-01-01T00:00:00Z' },
+		{ leaseExpiresAt: '2000-01-01T00:00:00Z' },
+	])('refuses an invalid original lease, case %#', async mismatch => {
+		const c = new ComposeStore();
+		c.sharedAccountId = '42';
+		c.fromEmail = 'team@example.test';
+		c.provisionalDraftId = '100';
+		const lease = sharedSession();
+		const response = { ...lease, ...mismatch };
+		vi.mocked(mailDraftOpen).mockResolvedValueOnce(response);
+		await expect(c.openSharedDraft('100', lease.receivedAt, c.fromEmail, () => true, 19))
+			.rejects.toMatchObject({ reason: 'rejected' });
+		expect(c.editingDraftId).toBeNull();
+		expect(c.sharedDraftSession).toBeNull();
+		expect(emailSet).not.toHaveBeenCalled();
+	});
+
+	it.each(['personal', 'shared'])('blocks writes for a provisional %s draft', async mode => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.subject = 'partial';
+		c.provisionalDraftId = 'original';
+		if (mode === 'shared') c.sharedAccountId = '42';
+		await expect(c.saveDraft(null)).resolves.toBe('skipped');
+		await expect(c.createAndSubmit(null, '', 'now', 30)).rejects.toMatchObject({ reason: 'busy' });
+		expect(emailSet).not.toHaveBeenCalled();
+	});
+
+	it('adopts a committed replacement while keeping newer text dirty for the next save', async () => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.sharedAccountId = '42';
+		c.sharedDraftsEnabled = true;
+		c.sharedDraftSession = sharedSession();
+		c.editingDraftId = '100';
+		c.fromEmail = 'team@example.test';
+		c.subject = 'first';
+		const replacing = Promise.withResolvers<ReturnType<typeof sharedSession>>();
+		vi.mocked(mailDraftReplace).mockReturnValueOnce(replacing.promise).mockResolvedValueOnce(sharedSession('102', '3'));
+		const saving = c.saveDraft(null);
+		await vi.waitFor(() => expect(mailDraftReplace).toHaveBeenCalledOnce());
+		c.subject = 'second';
+		c.noteEdit();
+		replacing.resolve(sharedSession('101', '2'));
+		await expect(saving).resolves.toBe('skipped');
+		expect(c.editingDraftId).toBe('101');
+		expect(c.draftSaved).toBe(false);
+		expect(c.sharedDraftReadOnly).toBe(false);
+		await expect(c.saveDraft(null)).resolves.toBe('saved');
+		expect(mailDraftReplace).toHaveBeenLastCalledWith(expect.objectContaining({
+			session: expect.objectContaining({ messageId: '101', contentRevision: '2' }),
+			draft: expect.objectContaining({ subject: 'second' }),
+		}));
+		expect(emailSet).not.toHaveBeenCalled();
+		c.teardown();
+	});
+
+	it.each(['failure', 'shorter expiry'])('ignores a late %s after a newer renewal of the same lease', async outcome => {
+		const c = new ComposeStore();
+		c.sharedAccountId = '42';
+		c.sharedDraftSession = sharedSession();
+		const older = Promise.withResolvers<ReturnType<typeof sharedSession>>();
+		const expiry = new SvelteDate(Date.now() + 300_000).toISOString();
+		vi.mocked(mailDraftLease).mockReturnValueOnce(older.promise)
+			.mockResolvedValueOnce({ ...sharedSession(), leaseExpiresAt: expiry });
+		const pending = c.renewSharedDraft(() => true);
+		await c.renewSharedDraft(() => true);
+		if (outcome === 'failure') older.reject(new Error('late'));
+		else older.resolve({ ...sharedSession(), leaseExpiresAt: new SvelteDate(Date.now() + 180_000).toISOString() });
+		await pending;
+		expect(c.sharedDraftSession.leaseExpiresAt).toBe(expiry);
+		expect(c.sharedDraftReadOnly).toBe(false);
+		expect(c.sharedDraftConflict).toBe(false);
+	});
+
+	it('ignores a renewal from an older lease epoch and rejects reacquiring a different revision', async () => {
+		const c = new ComposeStore();
+		c.sharedAccountId = '42';
+		c.sharedDraftSession = sharedSession();
+		c.fromEmail = 'team@example.test';
+		const renewing = Promise.withResolvers<ReturnType<typeof sharedSession>>();
+		vi.mocked(mailDraftLease).mockReturnValueOnce(renewing.promise);
+		const done = c.renewSharedDraft(() => true);
+		c.sharedDraftSession = sharedSession('100', '1', '2');
+		renewing.reject(new Error('stale'));
+		await done;
+		expect(c.sharedDraftReadOnly).toBe(false);
+		expect(c.sharedDraftSession.leaseEpoch).toBe('2');
+		vi.mocked(mailDraftOpen).mockResolvedValueOnce(sharedSession('100', '2', '3'));
+		await expect(c.openSharedDraft('100', c.sharedDraftSession.receivedAt, c.fromEmail, () => true))
+			.rejects.toMatchObject({ reason: 'rejected' });
+		expect(c.sharedDraftSession.contentRevision).toBe('1');
+	});
+
 	it('opens one stable shared session and atomically retargets later saves', async () => {
 		const c = new ComposeStore();
 		c.mailboxes = [{ id: 'shared-drafts', name: 'Drafts', role: 'drafts', myRights: { maySubmit: true } }];
@@ -1701,11 +2302,11 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		c.subject = 'Shared';
 		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'draft-1': { id: '100' } } } } as never);
 		vi.mocked(emailGet).mockResolvedValueOnce([{ id: '100', mailboxIds: {}, receivedAt: '2030-01-01T00:00:00Z' }]);
-		vi.mocked(mailDraftOpen).mockResolvedValueOnce({ id: 'session', messageId: '100', receivedAt: '2030-01-01T00:00:00Z', contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z' });
+		vi.mocked(mailDraftOpen).mockResolvedValueOnce(sharedSession());
 		await c.saveDraft(null, 'me@example.test');
 		expect(mailDraftOpen).toHaveBeenCalledWith(expect.objectContaining({ accountId: '42', messageId: '100', finalSenderAddress: 'team@example.test' }));
 
-		vi.mocked(mailDraftReplace).mockResolvedValueOnce({ id: 'session', messageId: '101', receivedAt: '2030-01-01T00:01:00Z', contentRevision: '2', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:03:00Z' });
+		vi.mocked(mailDraftReplace).mockResolvedValueOnce(sharedSession('101', '2'));
 		await c.saveDraft(null, 'me@example.test');
 		expect(mailDraftReplace).toHaveBeenCalled();
 		expect(emailSet).toHaveBeenCalledTimes(1);
@@ -1812,6 +2413,26 @@ describe('ComposeStore upload lifecycle (WAVE-5 #3)', () => {
 		expect(c.uploading).toBe(false); // Send un-gated
 		await done;
 		expect(c.batchTotal).toBe(0);
+	});
+
+	it('counts a cancelled upload only once when the remaining file starts', async () => {
+		const c = new ComposeStore();
+		const hash = Promise.withResolvers<string>();
+		vi.mocked(sha256Hex).mockReturnValueOnce(hash.promise);
+		const seen: number[][] = [];
+		vi.mocked(putBlob).mockImplementation(async () => {
+			seen.push([c.batchDone, c.batchTotal]);
+		});
+		const done = c.handleFiles(fileList(file('cancel.txt'), file('keep.txt')));
+		const id = c.attachments[0].uploadId!;
+		c.cancelUpload(id);
+		c.cancelUpload(id);
+		expect(c.batchTotal).toBe(1);
+		hash.resolve('sha-cancel');
+		await done;
+		expect(seen).toEqual([[0, 1]]);
+		expect(c.attachments).toMatchObject([{ name: 'keep.txt', status: 'done' }]);
+		expect([c.batchDone, c.batchTotal]).toEqual([0, 0]);
 	});
 
 	it('dedupe fast-path: an already-staged blob skips the PUT and jumps to 100', async () => {
@@ -2038,6 +2659,22 @@ describe('ComposeStore.fetchDlpCheck / debounceDlpCheck', () => {
 		c.dlpTip = { violated: true, action: 'warn' };
 		await expect(c.fetchDlpCheck()).resolves.toBeUndefined();
 		expect(c.dlpTip).toEqual({ violated: true, action: 'warn' });
+	});
+
+	it('ignores an older clean verdict during the debounce for an edited draft', async () => {
+		vi.useFakeTimers();
+		const reply = Promise.withResolvers<Response>();
+		vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(reply.promise));
+		const c = new ComposeStore();
+		c.subject = 'first';
+		c.dlpTip = { violated: true, action: 'warn' };
+		const pending = c.fetchDlpCheck();
+		c.subject = 'second';
+		c.debounceDlpCheck();
+		reply.resolve(Response.json({ violated: false }));
+		await pending;
+		expect(c.dlpTip).toEqual({ violated: true, action: 'warn' });
+		c.teardown();
 	});
 
 	it('debounceDlpCheck coalesces rapid calls into exactly one fetch after 1s', () => {

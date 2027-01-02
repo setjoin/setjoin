@@ -169,6 +169,66 @@ fn edits_validate_targets_and_are_atomic() {
 }
 
 #[test]
+fn split_build_keeps_cloned_trigger_and_target_after_ungrouping() {
+    let mut registry = ObjectRegistry::new(FIRST);
+    let mut add_shape = |name: &str| {
+        let shape = ShapeObject::new(
+            registry.mint_meta(name).unwrap(),
+            ShapeGeometry::Rectangle,
+            Bounds::new(0, 0, 100, 100).unwrap(),
+            ShapeFill::None,
+            name,
+        );
+        registry.insert_object(SlideObject::Shape(shape)).unwrap()
+    };
+    let button = add_shape("Button");
+    let label = add_shape("Label");
+    let group = registry.group_objects(&[button, label]).unwrap();
+    let copy = setjoin_presentation_format::duplicate_slide_objects(&mut registry, &[group])
+        .unwrap()
+        .id_map;
+    let copied_button = copy[&button];
+    let copied_label = copy[&label];
+    let mut timeline = AnimationTimeline::new(vec![
+        step(label.0, Effect::Appear, OnShapeClick(button), 0),
+        step(copied_label.0, Effect::Fade, WithPrevious, 5),
+        step(copied_label.0, Effect::Spin, AfterPrevious, 7),
+        step(button.0, Effect::Pulse, OnClick, 0),
+    ])
+    .unwrap();
+    registry.ungroup_object(copy[&group]).unwrap();
+    let mut head = timeline.steps()[1].clone();
+    head.start = OnShapeClick(copied_button);
+    timeline.replace(1, head).unwrap();
+
+    let reopened = TimingXml::parse(&timeline.to_xml()).unwrap().timeline;
+    assert_eq!(reopened, timeline);
+    reopened.validate_objects(&registry).unwrap();
+    let mut player = AnimationPlayer::new(vec![(FIRST, reopened)]);
+    assert!(player.fire_trigger(button));
+    player.tick(500);
+    assert_eq!(player.starts().len(), 1);
+    assert!(player.awaiting_entrance(copied_label));
+    assert!(player.fire_trigger(copied_button));
+    player.tick(212);
+    assert!(player.advance_click());
+    let starts: Vec<_> = player
+        .starts()
+        .iter()
+        .map(|event| (event.target, event.started_ms))
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            (label, 0),
+            (copied_label, 505),
+            (copied_label, 712),
+            (button, 712)
+        ]
+    );
+}
+
+#[test]
 fn normalized_path_interpolation_and_strict_grammar() {
     let p = MotionPath::parse("M 0 0 L1,0 L1 1 Z E").unwrap();
     assert_eq!(p.sample(0.5), MotionPoint { x: 1., y: 0.5 });

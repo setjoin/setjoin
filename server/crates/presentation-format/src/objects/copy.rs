@@ -3,7 +3,8 @@
 //! Every copied object receives a fresh target `ObjectId` that is unused on
 //! the target slide and disjoint from every id on the source slide. Group
 //! hierarchy, alt text, decorative flag, relative z-order and relative reading
-//! order are preserved. Connector anchors pointing at copied objects are
+//! order are preserved. A new root inherits the transforms of omitted
+//! ancestor groups. Connector anchors pointing at copied objects are
 //! remapped to the freshly minted target ids; anchors pointing outside the
 //! selection are detached to absolute free points at their original geometry
 //! with structured diagnostics, so copied relationships never leak across
@@ -12,7 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    resolve_anchor_point, validate_slide_objects, ConnectorAnchor, ConnectorSide, DetachReason,
+    anchor_in_frame, build_parent_map, promote_child, refresh_group_bounds, target_parents,
+    validate_slide_objects, ConnectorAnchor, ConnectorSide, DetachReason, GroupTransform,
     ObjectError, ObjectId, ObjectRegistry, Point, SlideId, SlideObject,
 };
 
@@ -64,18 +66,48 @@ fn allocate_fresh_id(
 fn collect_descendants(
     source: &ObjectRegistry,
     id: ObjectId,
-    copied: &mut BTreeSet<ObjectId>,
+    copied: &mut ObjectRegistry,
 ) -> Result<(), ObjectError> {
-    if !copied.insert(id) {
+    if copied.contains(id) {
         return Ok(());
     }
     let object = source.objects.get(&id).ok_or(ObjectError::UnknownObject {
         slide: source.slide,
         object: id,
     })?;
+    copied.objects.insert(id, object.clone());
     if let SlideObject::Group(group) = object {
         for child in &group.children {
             collect_descendants(source, *child, copied)?;
+        }
+    }
+    Ok(())
+}
+
+// Keep the original IDs and bindings through promotion. Only existing free
+// endpoints move with the selection. Detached endpoints are resolved later
+// in slide coordinates and must never inherit the connector's transforms.
+fn promote_roots(
+    source: &ObjectRegistry,
+    copied: &mut ObjectRegistry,
+    selection: &[ObjectId],
+    parents: &BTreeMap<ObjectId, ObjectId>,
+) -> Result<(), ObjectError> {
+    for &id in selection {
+        if parents
+            .get(&id)
+            .is_some_and(|parent| copied.contains(*parent))
+        {
+            continue;
+        }
+        copied.roots.insert(id);
+        for ancestor in target_parents(parents, id, None) {
+            let Some(SlideObject::Group(group)) = source.get(ancestor) else {
+                return Err(ObjectError::NotAGroup(ancestor));
+            };
+            if group.transform != GroupTransform::default() {
+                promote_child(copied, id, group)?;
+            }
         }
     }
     Ok(())
@@ -93,20 +125,16 @@ fn copy_impl(
         return Err(ObjectError::EmptySelection);
     }
     let mut seen_selection = BTreeSet::new();
-    let mut copied_sources = BTreeSet::new();
+    let mut copied_sources = ObjectRegistry::new(source.slide);
     for &id in selection {
         if !seen_selection.insert(id) {
             return Err(ObjectError::DuplicateSelection(id));
         }
-        if !source.objects.contains_key(&id) {
-            return Err(ObjectError::UnknownObject {
-                slide: source.slide,
-                object: id,
-            });
-        }
         collect_descendants(source, id, &mut copied_sources)?;
     }
-    let mut ordered_sources: Vec<ObjectId> = copied_sources.iter().copied().collect();
+    let parents = build_parent_map(&source.objects);
+    promote_roots(source, &mut copied_sources, selection, &parents)?;
+    let mut ordered_sources: Vec<ObjectId> = copied_sources.objects.keys().copied().collect();
     ordered_sources.sort_by_key(|id| {
         (
             source
@@ -144,26 +172,17 @@ fn copy_impl(
         let rank = u32::try_from(rank).map_err(|_| ObjectError::OrderSpaceExhausted)?;
         reading_rank.insert(*id, rank);
     }
-    let parents = {
-        let mut map: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
-        for (group_id, object) in &source.objects {
-            if let SlideObject::Group(group) = object {
-                for child in &group.children {
-                    map.entry(*child).or_insert(*group_id);
-                }
-            }
-        }
-        map
-    };
     let mut diagnostics = Vec::new();
+    let mut copied_roots = Vec::new();
     for &source_id in &ordered_sources {
-        let source_object = source
-            .objects
-            .get(&source_id)
-            .ok_or(ObjectError::UnknownObject {
-                slide: source.slide,
-                object: source_id,
-            })?;
+        let mut copied =
+            copied_sources
+                .objects
+                .remove(&source_id)
+                .ok_or(ObjectError::UnknownObject {
+                    slide: source.slide,
+                    object: source_id,
+                })?;
         let fresh_id = *id_map.get(&source_id).ok_or(ObjectError::UnknownObject {
             slide: target_work.slide,
             object: source_id,
@@ -182,7 +201,6 @@ fn copy_impl(
                     .ok_or(ObjectError::OrderSpaceExhausted)?,
             )
             .ok_or(ObjectError::OrderSpaceExhausted)?;
-        let mut copied = source_object.clone();
         copied.meta_mut().id = fresh_id;
         copied.meta_mut().z_order = z_order;
         copied.meta_mut().reading_order = reading_order;
@@ -219,8 +237,13 @@ fn copy_impl(
                                     site_index,
                                 }
                             } else {
-                                let point =
-                                    resolve_anchor_point(&source.objects, source_id, anchor)?;
+                                let point = anchor_in_frame(
+                                    &source.objects,
+                                    &parents,
+                                    source_id,
+                                    anchor,
+                                    None,
+                                )?;
                                 diagnostics.push(CopyDetachDiagnostic {
                                     copied_connector: fresh_id,
                                     source_connector: source_id,
@@ -241,33 +264,14 @@ fn copy_impl(
             }
             _ => {}
         }
+        if copied_sources.roots.contains(&source_id) {
+            target_work.roots.insert(fresh_id);
+            copied_roots.push(fresh_id);
+        }
         target_work.objects.insert(fresh_id, copied);
     }
-    for &source_id in &ordered_sources {
-        let fresh_id = *id_map.get(&source_id).ok_or(ObjectError::UnknownObject {
-            slide: target_work.slide,
-            object: source_id,
-        })?;
-        let is_target_root = match parents.get(&source_id) {
-            None => true,
-            Some(parent) => !copied_sources.contains(parent),
-        };
-        if is_target_root {
-            target_work.roots.insert(fresh_id);
-        }
-    }
+    refresh_group_bounds(&mut target_work)?;
     validate_slide_objects(&target_work)?;
-    let mut copied_roots: Vec<ObjectId> = ordered_sources
-        .iter()
-        .filter_map(|source_id| {
-            let fresh_id = id_map.get(source_id).copied()?;
-            if target_work.roots.contains(&fresh_id) {
-                Some(fresh_id)
-            } else {
-                None
-            }
-        })
-        .collect();
     copied_roots.sort_by_key(|id| {
         (
             target_work

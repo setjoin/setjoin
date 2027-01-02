@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import AdminAuditPanel from './AdminAuditPanel.svelte';
 
 const mocks = vi.hoisted(() => ({
@@ -64,6 +65,81 @@ describe('AdminAuditPanel', () => {
 		await vi.waitFor(() => expect(mocks.queryAudit).toHaveBeenCalledWith(expect.objectContaining({ beforeId: 11 })));
 	});
 
+	it('paginates the applied query until the edited filters are submitted', async () => {
+		render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		const more = await screen.findByRole('button', { name: 'Load more' });
+		const action = screen.getByLabelText(/action/i);
+		await fireEvent.change(action, { target: { value: 'node.download' } });
+		const pending = Promise.withResolvers<{ items: typeof rows; hasMore: boolean }>();
+		mocks.queryAudit.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(more);
+		expect(more).toBeDisabled();
+		expect(mocks.queryAudit).toHaveBeenLastCalledWith(expect.objectContaining({
+			spaceId: 7, action: null, beforeId: 11,
+		}));
+		pending.resolve({ items: [], hasMore: false });
+		await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull());
+		await fireEvent.click(screen.getByRole('button', { name: /action/i }));
+		expect(mocks.queryAudit).toHaveBeenLastCalledWith(expect.objectContaining({
+			spaceId: 7, action: 'node.download', beforeId: null,
+		}));
+	});
+
+	it('requires a catalog action and positive whole numbers before creating an alarm', async () => {
+		const catalog = Promise.withResolvers<string[]>();
+		mocks.getAuditActions.mockReturnValueOnce(catalog.promise);
+		render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await fireEvent.click(screen.getByRole('button', { name: 'New alarm rule' }));
+		const dialog = within(screen.getByRole('dialog'));
+		const submit = dialog.getByRole('button', { name: 'New alarm rule' });
+		expect(submit).toBeDisabled();
+		catalog.resolve(['node.read']);
+		await vi.waitFor(() => expect(submit).toBeEnabled());
+		const fields = dialog.getAllByRole('spinbutton');
+		expect(fields).toHaveLength(2);
+		for (const field of fields) {
+			for (const value of ['', '0', '-1', '1.5']) {
+				await fireEvent.input(field, { target: { value } });
+				expect(submit).toBeDisabled();
+			}
+			await fireEvent.input(field, { target: { value: '2' } });
+			expect(submit).toBeEnabled();
+		}
+		await fireEvent.click(submit);
+		expect(mocks.createAuditAlarm.mock.calls).toEqual([[
+			{ spaceId: 7, actionPattern: 'node.read', threshold: 2, windowMinutes: 2 },
+		]]);
+	});
+
+	it('locks a pending rule switch and restores the confirmed value on rejection', async () => {
+		const pending = Promise.withResolvers<void>();
+		mocks.updateAuditAlarm.mockReturnValueOnce(pending.promise);
+		render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		const toggle = await screen.findByRole('switch', { name: 'Enabled' });
+		await fireEvent.click(toggle);
+		expect(toggle).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Delete rule' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'New alarm rule' })).toBeDisabled();
+		expect(toggle).not.toBeChecked();
+		pending.reject(new Error('Rejected'));
+		expect(await screen.findByRole('alert')).toBeVisible();
+		expect(toggle).toBeEnabled();
+		expect(toggle).toBeChecked();
+		expect(mocks.updateAuditAlarm.mock.calls).toEqual([[3, { enabled: false }]]);
+	});
+
+	it.each(['New alarm rule', 'Delete rule'])('retires the %s dialog on access loss', async (name) => {
+		const view = render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await fireEvent.click(await screen.findByRole('button', { name }));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		await view.rerender({ spaceId: 7, canManage: false });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await view.rerender({ spaceId: 7, canManage: true });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(mocks.createAuditAlarm).not.toHaveBeenCalled();
+		expect(mocks.deleteAuditAlarm).not.toHaveBeenCalled();
+	});
+
 	it('creates, toggles, and deletes an alarm only for a manager', async () => {
 		render(AdminAuditPanel, { spaceId: 7, canManage: true });
 		await vi.waitFor(() => expect(screen.getByText('node.*')).toBeTruthy());
@@ -112,9 +188,12 @@ describe('AdminAuditPanel', () => {
 		});
 		const view = render(AdminAuditPanel, { spaceId: 7, canManage: true });
 		await vi.waitFor(() => expect(mocks.alarmHandler).toBeTypeOf('function'));
+		mocks.alarmHandler?.({ spaceId: 7, pattern: 'node.read', hits: 8 });
+		await vi.waitFor(() => expect(view.container.querySelector('.sr-only[role="status"]')).toHaveTextContent('node.read'));
 		await view.rerender({ spaceId: 8, canManage: true });
 		audit2.resolve({ items: [{ ...rows[0], id: 22, userEmail: 'space8@example.test' }], hasMore: false });
 		await vi.waitFor(() => expect(screen.getByText(/space8@example\.test/)).toBeTruthy());
+		expect(screen.getByRole('status')).not.toHaveTextContent('node.read');
 		audit1.resolve({ items: [{ ...rows[0], id: 21, userEmail: 'stale7@example.test' }], hasMore: false });
 		await new Promise((r) => setTimeout(r, 10));
 		expect(screen.queryByText(/stale7@example\.test/)).toBeNull();
@@ -131,6 +210,44 @@ describe('AdminAuditPanel', () => {
 		expect(screen.getByRole('dialog')).toBeTruthy();
 		await view.rerender({ spaceId: 8, canManage: true });
 		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('locks the rule against repeat deletion and toggles until deletion settles', async () => {
+		const pending = Promise.withResolvers<void>();
+		mocks.deleteAuditAlarm.mockReturnValueOnce(pending.promise);
+		render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		const remove = await screen.findByRole('button', { name: 'Delete rule' });
+		await fireEvent.click(remove);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete rule' }));
+		expect(remove).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'New alarm rule' })).toBeDisabled();
+		expect(screen.getByRole('switch', { name: 'Enabled' })).toBeDisabled();
+		await fireEvent.click(remove);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(mocks.deleteAuditAlarm).toHaveBeenCalledOnce();
+		pending.reject(new Error('Rejected'));
+		expect(await screen.findByRole('alert')).toBeVisible();
+		expect(remove).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'New alarm rule' })).toBeEnabled();
+		expect(screen.getByRole('switch', { name: 'Enabled' })).toBeEnabled();
+	});
+
+	it('drops a late delete warning after leaving and returning to the same space', async () => {
+		const refresh = Promise.withResolvers<typeof alarm[]>();
+		mocks.deleteAuditAlarm.mockRejectedValueOnce(Object.assign(new Error('bad gateway'), { status: 502 }));
+		const view = render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		mocks.listAuditAlarms.mockReturnValueOnce(refresh.promise);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete rule' }));
+		await vi.waitFor(() => expect(mocks.listAuditAlarms).toHaveBeenCalledTimes(2));
+		await view.rerender({ spaceId: 8, canManage: true });
+		await view.rerender({ spaceId: 7, canManage: true });
+		expect(await screen.findByText('node.*')).toBeVisible();
+		refresh.resolve([]);
+		await refresh.promise;
+		await tick();
+		expect(screen.getByText('node.*')).toBeVisible();
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('re-reads alarms on unknown-outcome deleteAlarm error', async () => {

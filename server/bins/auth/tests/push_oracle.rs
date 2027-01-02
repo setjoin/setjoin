@@ -1,18 +1,22 @@
 //! Push, recovery and possession contracts through independently mounted HTTP
 //! listeners, with two committed principals and per-request state checks.
 use crate::{commit, common, revoke};
-use common::{factors, listener::{auth_server,gateway}, http::{timestamp,digest,fresh_id}};
-use factors::{problem,audit};
+use common::{
+    factors,
+    http::{digest, fresh_id, timestamp},
+    listener::{auth_server, gateway},
+};
+use factors::{audit, problem};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, check, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use std::sync::Arc;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Err = Box<dyn std::error::Error + Send + Sync>;
 
 use tokio_postgres::Client;
-type Expected=(u16,Value,Value);
+type Expected = (u16, Value, Value);
 
 #[path = "push_oracle/action.rs"]
 mod action;
@@ -46,7 +50,7 @@ async fn request(
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    common::http::receive(resp,method).await
+    common::http::receive(resp, method).await
 }
 
 const VAPID: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
@@ -56,32 +60,46 @@ fn device_key_hex() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn config(db:&Db)->Result<Config,Err>{
-    let keys:Value=serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json"))?;
-    let mut cfg=Config::for_secret(keys["secret"].as_str().unwrap().into());
-    cfg.dsn=db.app_dsn().to_owned();
-    cfg.worker_dsn=Some(db.worker_dsn().to_owned());
-    cfg.signing_alg="ES256".into();
-    cfg.db_encryption_key="2".repeat(64);
-    cfg.vapid_private_key=VAPID.into();
+fn config(db: &Db) -> Result<Config, Err> {
+    let keys: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/identity-login/keys.json"
+    ))?;
+    let mut cfg = Config::for_secret(keys["secret"].as_str().unwrap().into());
+    cfg.dsn = db.app_dsn().to_owned();
+    cfg.worker_dsn = Some(db.worker_dsn().to_owned());
+    cfg.signing_alg = "ES256".into();
+    cfg.db_encryption_key = "2".repeat(64);
+    cfg.vapid_private_key = VAPID.into();
     Ok(cfg)
 }
 
-fn wire(status:u16,body:Value)->Expected{
-    (status,json!({"content-type":"application/json","cache-control":"no-store"}),body)
+fn wire(status: u16, body: Value) -> Expected {
+    (
+        status,
+        json!({"content-type":"application/json","cache-control":"no-store"}),
+        body,
+    )
 }
 
-async fn get(route:&str,kind:&str)->Result<(),Err>{
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};
-    let _serial=SERIAL.lock().await;
-    let db=Db::for_case("IDMFA3").expect("assigned DB required");
-    let c=db.connect().await?;
+async fn get(route: &str, kind: &str) -> Result<(), Err> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("IDMFA3").expect("assigned DB required");
+    let c = db.connect().await?;
     common::signing_key(&c).await;
-    let mut cfg=config(&db)?;
-    if kind=="absent-key"{cfg.vapid_private_key.clear()}
-    let exec=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?;
-    let server=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
-    let gw=gateway(server.addr,route.ends_with("-subtree")).await;
+    let mut cfg = config(&db)?;
+    if kind == "absent-key" {
+        cfg.vapid_private_key.clear()
+    }
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
+    let server = auth_server(Arc::new(
+        AuthServer::load(exec, cfg)
+            .await?
+            .with_threat_gate(db.worker_dsn())
+            .await?,
+    ))
+    .await;
+    let gw = gateway(server.addr, route.ends_with("-subtree")).await;
     let result=async{
     let path = match route {
         "vapid" => "/auth/push/vapid-key",
@@ -150,88 +168,117 @@ async fn get(route:&str,kind:&str)->Result<(),Err>{
     result
 }
 
-#[derive(Copy,Clone,Eq,PartialEq)]
-enum Action{
-    Password,Totp,Generate,Backup,Register,Verify,Status,Approve,SendPush,Login,
-    RecoveryBegin,RecoveryVerify,ManagementBegin,ManagementFinish,
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Action {
+    Password,
+    Totp,
+    Generate,
+    Backup,
+    Register,
+    Verify,
+    Status,
+    Approve,
+    SendPush,
+    Login,
+    RecoveryBegin,
+    RecoveryVerify,
+    ManagementBegin,
+    ManagementFinish,
 }
 
 use Action::*;
 
-impl Action{
-    fn path(self)->&'static str{
-        match self {
-            Password=>"/auth/mfa/reauth",
-            Totp=>"/auth/mfa/possession/totp",
-            Generate=>"/auth/backup-codes/generate",
-            Backup=>"/auth/backup-codes/verify",
-            Register=>"/auth/device/register",
-            Verify=>"/auth/push/verify",
-            Status=>"/auth/push/status",
-            Approve=>"/auth/mfa/approve",
-            SendPush=>"/auth/mfa/push/send",
-            Login=>"/auth/login",
-            RecoveryBegin=>"/auth/forgot-password/begin",
-            RecoveryVerify=>"/auth/forgot-password/verify",
-            ManagementBegin=>"/auth/mfa/possession/webauthn/begin",
-            ManagementFinish=>"/auth/mfa/possession/webauthn/finish",
-        }
-    }
-
-    async fn run(self,kind:&str)->Result<(),Err>{
-        let _serial=SERIAL.lock().await;
-        // A new pair of fixtures for each registration proves the operation
-        // actually runs on each listener, including retries and commit cuts.
-        self.at(kind,false).await?;
-        if matches!(self,Register|Login){self.at(kind,true).await?}
-        Ok(())
-    }
-
-    async fn at(self,kind:&str,public:bool)->Result<(),Err>{
-    let db = Db::for_case("IDMFA3").unwrap();
-    let c = db.connect().await?;
+async fn lock_http_fixture(c: &Client) -> Result<(), Err> {
     c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('identity-http-fixtures',0))",
+        "SELECT pg_advisory_lock(hashtextextended('identity-http-fixtures',0)),
+                pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
         &[],
     )
     .await?;
-    common::signing_key(&c).await;
-    let receipts = common::receipt_ids(&c).await;
-    let a = fixture::account(&c, "idmfa3-actor").await?;
-    let b = fixture::account(&c, "idmfa3-foreign").await?;
-    let rate = c
-        .query_opt(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.rate_limit'",
-            &[],
-        )
-        .await?
-        .map(|r| r.get::<_, bool>(0));
-    c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
-    for (uid, password) in [(a.user, "Password1!"), (b.user, "Foreign1!")] {
-        c.execute(
-            "UPDATE users SET password_hash=$2,factor_generation=2 WHERE id=$1",
-            &[&uid, &bcrypt::hash(password, 4)?],
-        )
-        .await?;
-        c.execute("INSERT INTO mfa_reauth_step_ups(token_hash,user_id,session_jti,operation,proof_method,bound_factor_generation,token_scope,expires_at) VALUES(encode(digest(($1::bigint)::text,'sha256'),'hex'),$1,'prior','totp.enroll','password',2,'session',now()+interval '5 minutes')",&[&uid]).await?;
+    // The gateway peer is shared even when each account is fresh. The gate
+    // checks its lockout independently of feature.rate_limit.
+    c.execute(
+        "DELETE FROM auth_lockouts WHERE lockout_key=$1",
+        &[&format!("ip:{}", std::net::Ipv4Addr::LOCALHOST)],
+    )
+    .await?;
+    Ok(())
+}
+
+impl Action {
+    fn path(self) -> &'static str {
+        match self {
+            Password => "/auth/mfa/reauth",
+            Totp => "/auth/mfa/possession/totp",
+            Generate => "/auth/backup-codes/generate",
+            Backup => "/auth/backup-codes/verify",
+            Register => "/auth/device/register",
+            Verify => "/auth/push/verify",
+            Status => "/auth/push/status",
+            Approve => "/auth/mfa/approve",
+            SendPush => "/auth/mfa/push/send",
+            Login => "/auth/login",
+            RecoveryBegin => "/auth/forgot-password/begin",
+            RecoveryVerify => "/auth/forgot-password/verify",
+            ManagementBegin => "/auth/mfa/possession/webauthn/begin",
+            ManagementFinish => "/auth/mfa/possession/webauthn/finish",
+        }
     }
-    let actor_email: String = c
-        .query_one("SELECT email FROM users WHERE id=$1", &[&a.user])
-        .await?
-        .get(0);
-    let foreign_email: String = c
-        .query_one("SELECT email FROM users WHERE id=$1", &[&b.user])
-        .await?
-        .get(0);
 
-    let recovery=matches!(self,RecoveryBegin|RecoveryVerify);
-    let threat_flags=if recovery{
-    let threat_flags=c.query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.threat_feed','feature.geo_block','feature.spray_detect','feature.captcha','feature.tarpit')",&[]).await?;
-    c.execute("UPDATE feature_toggles SET enabled=false WHERE key IN ('feature.threat_feed','feature.geo_block','feature.spray_detect','feature.captcha','feature.tarpit')",&[]).await?;
+    async fn run(self, kind: &str) -> Result<(), Err> {
+        let _serial = SERIAL.lock().await;
+        // A new pair of fixtures for each registration proves the operation
+        // actually runs on each listener, including retries and commit cuts.
+        self.at(kind, false).await?;
+        if matches!(self, Register | Login) {
+            self.at(kind, true).await?
+        }
+        Ok(())
+    }
 
-        threat_flags
-    }else{vec![]};
-    let result=async{
+    async fn at(self, kind: &str, public: bool) -> Result<(), Err> {
+        let db = Db::for_case("IDMFA3").unwrap();
+        let c = db.connect().await?;
+        lock_http_fixture(&c).await?;
+        common::signing_key(&c).await;
+        let receipts = common::receipt_ids(&c).await;
+        let a = fixture::account(&c, "idmfa3-actor").await?;
+        let b = fixture::account(&c, "idmfa3-foreign").await?;
+        let rate = c
+            .query_opt(
+                "SELECT enabled FROM feature_toggles WHERE key='feature.rate_limit'",
+                &[],
+            )
+            .await?
+            .map(|r| r.get::<_, bool>(0));
+        c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
+        for (uid, password) in [(a.user, "Password1!"), (b.user, "Foreign1!")] {
+            c.execute(
+                "UPDATE users SET password_hash=$2,factor_generation=2 WHERE id=$1",
+                &[&uid, &bcrypt::hash(password, 4)?],
+            )
+            .await?;
+            c.execute("INSERT INTO mfa_reauth_step_ups(token_hash,user_id,session_jti,operation,proof_method,bound_factor_generation,token_scope,expires_at) VALUES(encode(digest(($1::bigint)::text,'sha256'),'hex'),$1,'prior','totp.enroll','password',2,'session',now()+interval '5 minutes')",&[&uid]).await?;
+        }
+        let actor_email: String = c
+            .query_one("SELECT email FROM users WHERE id=$1", &[&a.user])
+            .await?
+            .get(0);
+        let foreign_email: String = c
+            .query_one("SELECT email FROM users WHERE id=$1", &[&b.user])
+            .await?
+            .get(0);
+
+        let recovery = matches!(self, RecoveryBegin | RecoveryVerify);
+        let threat_flags = if recovery {
+            let threat_flags=c.query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.threat_feed','feature.geo_block','feature.spray_detect','feature.captcha','feature.tarpit')",&[]).await?;
+            c.execute("UPDATE feature_toggles SET enabled=false WHERE key IN ('feature.threat_feed','feature.geo_block','feature.spray_detect','feature.captcha','feature.tarpit')",&[]).await?;
+
+            threat_flags
+        } else {
+            vec![]
+        };
+        let result=async{
         if !matches!(self,Password|Totp){
     for (uid, code) in [(a.user, "fixture-backup"), (b.user, "foreign-backup")] {
         c.execute(
@@ -268,82 +315,116 @@ impl Action{
         trial.prepare().await?;
         trial.exercise(&db,public).await
     }.await;
-    if kind=="fault-budget"{
-        c.batch_execute("DROP TRIGGER IF EXISTS idmfa3_budget_fault ON auth_lockouts;DROP FUNCTION IF EXISTS idmfa3_budget_fault()").await?;
+        if kind == "fault-budget" {
+            c.batch_execute("DROP TRIGGER IF EXISTS idmfa3_budget_fault ON auth_lockouts;DROP FUNCTION IF EXISTS idmfa3_budget_fault()").await?;
+        }
+        if let Some(table) = management::fault_table(kind) {
+            c.batch_execute(&format!("DROP TRIGGER IF EXISTS idmfa3_possession_fault ON {table};DROP FUNCTION IF EXISTS idmfa3_possession_fault()")).await?;
+        }
+        for uid in [a.user, b.user] {
+            c.batch_execute(&format!("BEGIN;SET LOCAL session_replication_role=replica;DELETE FROM admin_audit_log WHERE user_id={uid};COMMIT")).await?;
+            for table in [
+                "mfa_reauth_step_ups",
+                "push_mfa_challenges",
+                "push_devices",
+                "auth_event_log",
+                "login_events",
+                "sessions",
+                "oauth_tokens",
+                "webauthn_ceremonies",
+                "passkey_credentials",
+                "totp_counter_claims",
+            ] {
+                c.execute(&format!("DELETE FROM {table} WHERE user_id=$1"), &[&uid])
+                    .await?;
+            }
+        }
+        let peer = std::net::Ipv4Addr::LOCALHOST;
+        c.execute(
+            "DELETE FROM auth_lockouts WHERE lockout_key=ANY($1::text[])",
+            &[&vec![
+                format!("ip:{peer}"),
+                format!("user:{actor_email}"),
+                format!("user:{foreign_email}"),
+                format!("ip_user:{peer}:{actor_email}"),
+                format!("ip_user:{peer}:{foreign_email}"),
+                format!("recovery_user:{}", a.user),
+                format!("recovery_user:{}", b.user),
+                format!("push_user:{}", a.user),
+                format!("push_user:{}", b.user),
+            ]],
+        )
+        .await?;
+        c.execute(
+            "DELETE FROM auth_event_log WHERE email=ANY($1::text[])",
+            &[&vec![actor_email, foreign_email]],
+        )
+        .await?;
+        common::assert_receipts_unchanged(&c, &receipts).await;
+        fixture::remove(&c, &a).await?;
+        fixture::remove(&c, &b).await?;
+        if let Some(rate) = rate {
+            c.execute(
+                "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.rate_limit'",
+                &[&rate],
+            )
+            .await?;
+        } else {
+            c.execute(
+                "DELETE FROM feature_toggles WHERE key='feature.rate_limit'",
+                &[],
+            )
+            .await?;
+        }
+        for row in threat_flags {
+            let key: String = row.get(0);
+            let enabled: bool = row.get(1);
+            c.execute(
+                "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
+                &[&key, &enabled],
+            )
+            .await?;
+        }
+        result
     }
-    if let Some(table)=management::fault_table(kind){
-        c.batch_execute(&format!("DROP TRIGGER IF EXISTS idmfa3_possession_fault ON {table};DROP FUNCTION IF EXISTS idmfa3_possession_fault()")).await?;
-    }
-    for uid in [a.user,b.user]{
-        c.batch_execute(&format!("BEGIN;SET LOCAL session_replication_role=replica;DELETE FROM admin_audit_log WHERE user_id={uid};COMMIT")).await?;
-        for table in ["mfa_reauth_step_ups","push_mfa_challenges","push_devices","auth_event_log","login_events","sessions","oauth_tokens","webauthn_ceremonies","passkey_credentials","totp_counter_claims"]{
-            c.execute(&format!("DELETE FROM {table} WHERE user_id=$1"),&[&uid]).await?;
+}
+
+struct Trial<'a> {
+    c: &'a Client,
+    a: &'a fixture::Account,
+    b: &'a fixture::Account,
+    actor_email: &'a str,
+    foreign_email: &'a str,
+    action: Action,
+    kind: &'a str,
+    user: i64,
+    now: i64,
+    token: String,
+    payload: String,
+    headers: Vec<(&'static str, String)>,
+}
+
+impl Trial<'_> {
+    fn account(&self) -> factors::SignIn<'_> {
+        factors::SignIn {
+            user: self.a.user,
+            email: self.actor_email,
+            agent: "IDMFA3 oracle",
+            started: self.now,
         }
     }
-    c.execute(
-        "DELETE FROM auth_event_log WHERE email=ANY($1::text[])",
-        &[&vec![actor_email, foreign_email]],
-    )
-    .await?;
-    c.execute(
-        "DELETE FROM auth_lockouts WHERE lockout_key=ANY($1::text[])",
-        &[&vec![
-            format!("recovery_user:{}", a.user),
-            format!("recovery_user:{}", b.user),
-            format!("push_user:{}", a.user),
-            format!("push_user:{}", b.user),
-        ]],
-    )
-    .await?;
-    common::assert_receipts_unchanged(&c, &receipts).await;
-    fixture::remove(&c, &a).await?;
-    fixture::remove(&c, &b).await?;
-    if let Some(rate) = rate {
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.rate_limit'",
-            &[&rate],
-        )
-        .await?;
-    } else {
-        c.execute(
-            "DELETE FROM feature_toggles WHERE key='feature.rate_limit'",
-            &[],
-        )
-        .await?;
+    fn cut(&self) -> &str {
+        self.kind.strip_prefix("push-").unwrap_or(self.kind)
     }
-    for row in threat_flags {
-        let key: String = row.get(0);
-        let enabled: bool = row.get(1);
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-            &[&key, &enabled],
-        )
-        .await?;
+    fn committed_only(&self) -> bool {
+        self.cut() == "commit-after"
     }
-    result
 
-    }
-}
-
-struct Trial<'a>{
-    c:&'a Client,a:&'a fixture::Account,b:&'a fixture::Account,
-    actor_email:&'a str,foreign_email:&'a str,
-    action:Action,kind:&'a str,user:i64,now:i64,
-    token:String,payload:String,headers:Vec<(&'static str,String)>,
-}
-
-impl Trial<'_>{
-    fn account(&self)->factors::SignIn<'_>{
-        factors::SignIn{user:self.a.user,email:self.actor_email,agent:"IDMFA3 oracle",started:self.now}
-    }
-    fn cut(&self)->&str{self.kind.strip_prefix("push-").unwrap_or(self.kind)}
-    fn committed_only(&self)->bool{self.cut()=="commit-after"}
-
-    async fn prepare(&mut self)->Result<(),Err>{
-        match self.action{
-            RecoveryBegin|RecoveryVerify=>self.prepare_recovery().await,
-            ManagementBegin|ManagementFinish=>self.prepare_management().await,
-            _=>self.prepare_action().await
+    async fn prepare(&mut self) -> Result<(), Err> {
+        match self.action {
+            RecoveryBegin | RecoveryVerify => self.prepare_recovery().await,
+            ManagementBegin | ManagementFinish => self.prepare_management().await,
+            _ => self.prepare_action().await,
         }
     }
 
@@ -352,96 +433,167 @@ impl Trial<'_>{
             Password => ("rust_identity_possession_issue(", "Re-authentication"),
             Totp => ("rust_identity_possession_totp_issue(", "TOTP possession"),
             Generate => ("rust_identity_backup_generate(", "Recovery-code"),
-            Backup => ("UPDATE users SET totp_backup_codes_enc=array_remove", "Backup-code verification"),
-            Register => ("rust_identity_native_register(", "Native device registration"),
-            Status => ("UPDATE push_mfa_challenges SET session_id=NULL", "Push harvest"),
+            Backup => (
+                "UPDATE users SET totp_backup_codes_enc=array_remove",
+                "Backup-code verification",
+            ),
+            Register => (
+                "rust_identity_native_register(",
+                "Native device registration",
+            ),
+            Status => (
+                "UPDATE push_mfa_challenges SET session_id=NULL",
+                "Push harvest",
+            ),
             Approve => ("rust_identity_push_approval_finish(", "Push approval"),
             SendPush => ("INSERT INTO push_mfa_challenges(", "Push challenge"),
-            RecoveryVerify if self.kind.starts_with("push-") => ("rust_identity_recovery_push_finish(", ""),
+            RecoveryVerify if self.kind.starts_with("push-") => {
+                ("rust_identity_recovery_push_finish(", "")
+            }
             RecoveryVerify => ("rust_identity_totp_cycle(", ""),
-            ManagementBegin => ("rust_identity_possession_webauthn_begin(", "Management ceremony"),
-            ManagementFinish => ("rust_identity_possession_webauthn_finish(", "Management proof"),
+            ManagementBegin => (
+                "rust_identity_possession_webauthn_begin(",
+                "Management ceremony",
+            ),
+            ManagementFinish => (
+                "rust_identity_possession_webauthn_finish(",
+                "Management proof",
+            ),
             RecoveryBegin | Login | Verify => unreachable!(),
         }
     }
 
-    async fn setup(&self,db:&Db,cfg:&mut Config)->Result<(setjoin_pg::AppPool,Option<FaultWire>),Err>{
-        let pool=|dsn:&str,size|setjoin_pg::AppPool::from_dsn(dsn,size).map_err(|e|e.0);
-        if !self.cut().starts_with("commit-"){return Ok((pool(db.app_dsn(),4)?,None))}
-        let cut=if self.cut()=="commit-before"{commit::CommitCut::BeforeCommit}else{commit::CommitCut::AfterCommit};
-        let (command,_)=self.command();
-        if self.action==SendPush || self.kind.starts_with("push-commit-"){
-            let(dsn,task)=commit::multiplex_commit_cut_proxy(db.worker_dsn(),cut,command).await;
-            cfg.worker_dsn=Some(dsn);
-            Ok((pool(db.app_dsn(),4)?,Some(FaultWire(task))))
-        }else{
-            let(dsn,task)=commit::commit_cut_proxy(db.app_dsn(),cut,command).await;
-            Ok((pool(&dsn,1)?,Some(FaultWire(task))))
+    async fn setup(
+        &self,
+        db: &Db,
+        cfg: &mut Config,
+    ) -> Result<(setjoin_pg::AppPool, Option<FaultWire>), Err> {
+        let pool = |dsn: &str, size| setjoin_pg::AppPool::from_dsn(dsn, size).map_err(|e| e.0);
+        if !self.cut().starts_with("commit-") {
+            return Ok((pool(db.app_dsn(), 4)?, None));
+        }
+        let cut = if self.cut() == "commit-before" {
+            commit::CommitCut::BeforeCommit
+        } else {
+            commit::CommitCut::AfterCommit
+        };
+        let (command, _) = self.command();
+        if self.action == SendPush || self.kind.starts_with("push-commit-") {
+            let (dsn, task) =
+                commit::multiplex_commit_cut_proxy(db.worker_dsn(), cut, command).await;
+            cfg.worker_dsn = Some(dsn);
+            Ok((pool(db.app_dsn(), 4)?, Some(FaultWire(task))))
+        } else {
+            let (dsn, task) = commit::commit_cut_proxy(db.app_dsn(), cut, command).await;
+            Ok((pool(&dsn, 1)?, Some(FaultWire(task))))
         }
     }
 
-    async fn exercise(&self,db:&Db,public:bool)->Result<(),Err>{
-        let mut cfg=config(db)?;
-        let (exec,mut wire)=self.setup(db,&mut cfg).await?;
-        let server=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
+    async fn exercise(&self, db: &Db, public: bool) -> Result<(), Err> {
+        let mut cfg = config(db)?;
+        let (exec, mut wire) = self.setup(db, &mut cfg).await?;
+        let server = auth_server(Arc::new(
+            AuthServer::load(exec, cfg)
+                .await?
+                .with_threat_gate(db.worker_dsn())
+                .await?,
+        ))
+        .await;
         // The management CSRF case first exercises the auth handler, then the
         // public gateway's own refusal and its full API header profile.
-        let gw=if !public && self.kind=="csrf"{
-            common::listener::routed_gateway(server.addr,true,setjoind::RouteTable::default()).await
-        }else{gateway(server.addr,public).await};
-        let result=async{
-            let path=self.action.path();
-            let headers=self.headers.iter().map(|(k,v)|(*k,v.as_str())).collect::<Vec<_>>();
-            let mut listener=db.listen("session_revoke").await?;
-            let since:String=self.c.query_one("SELECT clock_timestamp()::text",&[]).await?.get(0);
-            let mut before=self.snapshot(self.c,&since).await?;
-            let count=match self.kind{
-                "ip-limit"=>11,
-                "repeat"|"lockout"|"push-lockout"|"push-replay"|"budget-refused"|"near-lock"|"csrf"=>2,
-                _=>1
+        let gw = if !public && self.kind == "csrf" {
+            common::listener::routed_gateway(server.addr, true, setjoind::RouteTable::default())
+                .await
+        } else {
+            gateway(server.addr, public).await
+        };
+        let result = async {
+            let path = self.action.path();
+            let headers = self
+                .headers
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>();
+            let mut listener = db.listen("session_revoke").await?;
+            let since: String = self
+                .c
+                .query_one("SELECT clock_timestamp()::text", &[])
+                .await?
+                .get(0);
+            let mut before = self.snapshot(self.c, &since).await?;
+            let count = match self.kind {
+                "ip-limit" => 11,
+                "repeat" | "lockout" | "push-lockout" | "push-replay" | "budget-refused"
+                | "near-lock" | "csrf" => 2,
+                _ => 1,
             };
-            for step in 0..count{
-                let payload=match (self.kind,step){
-                    ("push-lockout",1)=>{
-                        let mut v:Value=serde_json::from_str(&self.payload)?;
-                        v["answer"]=json!("42");
+            for step in 0..count {
+                let payload = match (self.kind, step) {
+                    ("push-lockout", 1) => {
+                        let mut v: Value = serde_json::from_str(&self.payload)?;
+                        v["answer"] = json!("42");
                         v.to_string()
                     }
-                    ("near-lock",1)=>management::valid_assertion()?,
-                    _=>self.payload.clone()
+                    ("near-lock", 1) => management::valid_assertion()?,
+                    _ => self.payload.clone(),
                 };
-                let addr=if step==0 && self.kind=="csrf"{server.addr}else{gw.addr};
-                let started=std::time::Instant::now();
-                let reply=request(addr,"POST",path,payload,&headers).await?;
-                if self.action==RecoveryBegin && self.kind!="invalid-input" && started.elapsed()<std::time::Duration::from_millis(90){
+                let addr = if step == 0 && self.kind == "csrf" {
+                    server.addr
+                } else {
+                    gw.addr
+                };
+                let started = std::time::Instant::now();
+                let reply = request(addr, "POST", path, payload, &headers).await?;
+                if self.action == RecoveryBegin
+                    && self.kind != "invalid-input"
+                    && started.elapsed() < std::time::Duration::from_millis(90)
+                {
                     return Err("recovery begin returned before the response floor".into());
                 }
                 let after = if let Some(mut fault) = wire.take() {
-                    let cut = tokio::time::timeout(std::time::Duration::from_secs(10), &mut fault.0).await???;
-                    assert_eq!(cut, if self.committed_only() { commit::CommitCut::AfterCommit } else { commit::CommitCut::BeforeCommit });
+                    let cut =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), &mut fault.0)
+                            .await???;
+                    assert_eq!(
+                        cut,
+                        if self.committed_only() {
+                            commit::CommitCut::AfterCommit
+                        } else {
+                            commit::CommitCut::BeforeCommit
+                        }
+                    );
                     self.snapshot(&db.connect().await?, &since).await?
                 } else {
                     self.snapshot(self.c, &since).await?
                 };
-                let mut wanted=before;
-                let expected=match self.action{
-                    RecoveryBegin|RecoveryVerify=>self.recovery(step,&reply.2,&mut wanted,&after)?,
-                    _ if self.cut()=="commit-before"=>self.indeterminate(),
-                    ManagementBegin|ManagementFinish=>self.management(step,&reply.2,&mut wanted,&after)?,
-                    _=>self.outcome(step,&reply.2,&mut wanted,&after).await?
+                let mut wanted = before;
+                let expected = match self.action {
+                    RecoveryBegin | RecoveryVerify => {
+                        self.recovery(step, &reply.2, &mut wanted, &after)?
+                    }
+                    _ if self.cut() == "commit-before" => self.indeterminate(),
+                    ManagementBegin | ManagementFinish => {
+                        self.management(step, &reply.2, &mut wanted, &after)?
+                    }
+                    _ => self.outcome(step, &reply.2, &mut wanted, &after).await?,
                 };
                 if self.cut().starts_with("commit-") {
                     fault_probe(db, self.c, self.a, self.b).await?;
                 }
-                factors::verify(path,reply,expected)?;
-                check::same("account, proof, audit and receipts",&wanted,&after)?;
-                assert!(listener.drain(self.c).await?.is_empty(),"unexpected revocation");
-                before=after;
+                factors::verify(path, reply, expected)?;
+                check::same("account, proof, audit and receipts", &wanted, &after)?;
+                assert!(
+                    listener.drain(self.c).await?.is_empty(),
+                    "unexpected revocation"
+                );
+                before = after;
             }
-            let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;
+            let (_, _, metrics) =
+                request(gw.addr, "GET", "/_gateway/metrics", String::new(), &[]).await?;
             assert!(setjoin_conformance::active_metrics(&metrics));
-            Ok::<(),Err>(())
-        }.await;
+            Ok::<(), Err>(())
+        }
+        .await;
         gw.close().await;
         server.close().await;
         result
@@ -459,7 +611,7 @@ async fn fault_probe(
     c: &tokio_postgres::Client,
     a: &fixture::Account,
     b: &fixture::Account,
-) -> Result<(),Err>{
+) -> Result<(), Err> {
     let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -763,51 +915,35 @@ async fn recovery_verify_push_lockout() {
 }
 #[tokio::test]
 async fn possession_webauthn_begin_success() {
-    ManagementBegin.run("success")
-        .await
-        .unwrap();
+    ManagementBegin.run("success").await.unwrap();
 }
 #[tokio::test]
 async fn possession_webauthn_begin_cross_tenant() {
-    ManagementBegin.run("cross-tenant")
-        .await
-        .unwrap();
+    ManagementBegin.run("cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn possession_webauthn_begin_invalid_input() {
-    ManagementBegin.run("invalid-input")
-        .await
-        .unwrap();
+    ManagementBegin.run("invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn possession_webauthn_begin_repeat() {
-    ManagementBegin.run("repeat")
-        .await
-        .unwrap();
+    ManagementBegin.run("repeat").await.unwrap();
 }
 #[tokio::test]
 async fn possession_webauthn_finish_success() {
-    ManagementFinish.run("success")
-        .await
-        .unwrap();
+    ManagementFinish.run("success").await.unwrap();
 }
 #[tokio::test]
 async fn possession_webauthn_finish_cross_tenant() {
-    ManagementFinish.run("cross-tenant")
-        .await
-        .unwrap();
+    ManagementFinish.run("cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn possession_webauthn_finish_invalid_input() {
-    ManagementFinish.run("invalid-input")
-        .await
-        .unwrap();
+    ManagementFinish.run("invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn possession_webauthn_finish_repeat() {
-    ManagementFinish.run("repeat")
-        .await
-        .unwrap();
+    ManagementFinish.run("repeat").await.unwrap();
 }
 #[tokio::test]
 async fn push_subtree_success() {
@@ -983,21 +1119,15 @@ async fn recovery_edge_verify_push_spent() {
 }
 #[tokio::test]
 async fn possession_edge_begin_pending() {
-    ManagementBegin.run("pending")
-        .await
-        .unwrap();
+    ManagementBegin.run("pending").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_begin_access_wins() {
-    ManagementBegin.run("access-wins")
-        .await
-        .unwrap();
+    ManagementBegin.run("access-wins").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_begin_cookie() {
-    ManagementBegin.run("cookie")
-        .await
-        .unwrap();
+    ManagementBegin.run("cookie").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_begin_csrf() {
@@ -1005,99 +1135,67 @@ async fn possession_edge_begin_csrf() {
 }
 #[tokio::test]
 async fn possession_edge_begin_media() {
-    ManagementBegin.run("media")
-        .await
-        .unwrap();
+    ManagementBegin.run("media").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_begin_locked() {
-    ManagementBegin.run("locked")
-        .await
-        .unwrap();
+    ManagementBegin.run("locked").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_begin_fault_ceremony() {
-    ManagementBegin.run("fault-ceremony")
-        .await
-        .unwrap();
+    ManagementBegin.run("fault-ceremony").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_pending() {
-    ManagementFinish.run("pending")
-        .await
-        .unwrap();
+    ManagementFinish.run("pending").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_access_wins() {
-    ManagementFinish.run("access-wins")
-        .await
-        .unwrap();
+    ManagementFinish.run("access-wins").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_cookie() {
-    ManagementFinish.run("cookie")
-        .await
-        .unwrap();
+    ManagementFinish.run("cookie").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_operation() {
-    ManagementFinish.run("operation")
-        .await
-        .unwrap();
+    ManagementFinish.run("operation").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_locked() {
-    ManagementFinish.run("locked")
-        .await
-        .unwrap();
+    ManagementFinish.run("locked").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_near_lock() {
-    ManagementFinish.run("near-lock")
-        .await
-        .unwrap();
+    ManagementFinish.run("near-lock").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_non_uv() {
-    ManagementFinish.run("non-uv")
-        .await
-        .unwrap();
+    ManagementFinish.run("non-uv").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_malformed_assertion() {
-    ManagementFinish.run("malformed-assertion")
-        .await
-        .unwrap();
+    ManagementFinish.run("malformed-assertion").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_expired_ceremony() {
-    ManagementFinish.run("expired-ceremony")
-        .await
-        .unwrap();
+    ManagementFinish.run("expired-ceremony").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_wrong_jti() {
-    ManagementFinish.run("wrong-jti")
-        .await
-        .unwrap();
+    ManagementFinish.run("wrong-jti").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_wrong_scope() {
-    ManagementFinish.run("wrong-scope")
-        .await
-        .unwrap();
+    ManagementFinish.run("wrong-scope").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_target_revoked() {
-    ManagementFinish.run("target-revoked")
-        .await
-        .unwrap();
+    ManagementFinish.run("target-revoked").await.unwrap();
 }
 #[tokio::test]
 async fn possession_edge_finish_fault_grant() {
-    ManagementFinish.run("fault-grant")
-        .await
-        .unwrap();
+    ManagementFinish.run("fault-grant").await.unwrap();
 }
 #[tokio::test]
 async fn commit_recovery_totp() {
@@ -1113,26 +1211,44 @@ async fn commit_recovery_push() {
 }
 
 #[tokio::test]
-async fn push_login_rejects_an_explicit_owner(){
+async fn push_login_rejects_an_explicit_owner() {
     Login.run("unknown-owner").await.unwrap();
 }
 
-
-async fn check_bound_proof(c:&Client,user:i64,raw:&str,method:&str,operation:&str)->Result<(),Err>{
-    let body:Value=serde_json::from_str(raw)?;
-    let token=body["reauth_token"].as_str().filter(|t|t.len()==64 && t.bytes().all(|b|b.is_ascii_hexdigit())).ok_or("missing grant")?;
-    check::same("grant reply",&json!({"expires_in":300,"reauth_token":token}),&body)?;
+async fn check_bound_proof(
+    c: &Client,
+    user: i64,
+    raw: &str,
+    method: &str,
+    operation: &str,
+) -> Result<(), Err> {
+    let body: Value = serde_json::from_str(raw)?;
+    let token = body["reauth_token"]
+        .as_str()
+        .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("missing grant")?;
+    check::same(
+        "grant reply",
+        &json!({"expires_in":300,"reauth_token":token}),
+        &body,
+    )?;
     c.query_one("SELECT 1 FROM mfa_reauth_step_ups WHERE user_id=$1 AND token_hash=$2 AND session_jti='idmfa3-dpop-actor'
         AND token_scope='session' AND proof_method=$3 AND operation=$4 AND expires_at=created_at+interval '5 minutes'",
         &[&user,&digest(token),&method,&operation]).await?;
     Ok(())
 }
 
-async fn check_bound_ceremony(c:&Client,user:i64,raw:&str,pending:bool)->Result<(),Err>{
-    let body:Value=serde_json::from_str(raw)?;
-    let options=&body["publicKey"];
-    let challenge=options["challenge"].as_str().ok_or("pending challenge missing")?;
-    let (scope,operation)=if pending{("mfa_pending","bootstrap.totp.enroll")}else{("session","recovery.regenerate")};
+async fn check_bound_ceremony(c: &Client, user: i64, raw: &str, pending: bool) -> Result<(), Err> {
+    let body: Value = serde_json::from_str(raw)?;
+    let options = &body["publicKey"];
+    let challenge = options["challenge"]
+        .as_str()
+        .ok_or("pending challenge missing")?;
+    let (scope, operation) = if pending {
+        ("mfa_pending", "bootstrap.totp.enroll")
+    } else {
+        ("session", "recovery.regenerate")
+    };
     c.query_one("SELECT 1 FROM webauthn_ceremonies WHERE user_id=$1 AND challenge_hash=$2 AND session_jti='idmfa3-dpop-actor'
         AND kind='management_assertion' AND token_scope=$3 AND operation=$4 AND expires_at=created_at+interval '5 minutes'",
         &[&user,&digest(challenge),&scope,&operation]).await?;
@@ -1146,12 +1262,7 @@ async fn dpop_push_bound_routes_and_possession_fallthrough() {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDMFA3-dpop-poss").expect("assigned DB required");
     let c = db.connect().await.unwrap();
-    c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('identity-http-fixtures',0))",
-        &[],
-    )
-    .await
-    .unwrap();
+    lock_http_fixture(&c).await.unwrap();
     common::signing_key(&c).await;
     let receipts = common::receipt_ids(&c).await;
     let a = fixture::account(&c, "idmfa3-dpop-actor").await.unwrap();
@@ -1523,12 +1634,7 @@ async fn dpop_backup_verify_and_push_status_issuance() {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDMFA3-dpop-issue").expect("assigned DB required");
     let c = db.connect().await.unwrap();
-    c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('identity-http-fixtures',0))",
-        &[],
-    )
-    .await
-    .unwrap();
+    lock_http_fixture(&c).await.unwrap();
     common::signing_key(&c).await;
     let receipts = common::receipt_ids(&c).await;
     let a = fixture::account(&c, "idmfa3-dpop-issue").await.unwrap();

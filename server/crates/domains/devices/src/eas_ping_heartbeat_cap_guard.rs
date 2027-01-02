@@ -154,6 +154,9 @@ impl Guard {
             return Err(*reason);
         }
         let device = access.device;
+        if device.state != Some(State::Allowed) || device.remote_wipe != RemoteWipe::None {
+            self.active.retain(|p| p.target.binding != binding);
+        }
         let reason = match device.state {
             _ if device.remote_wipe != RemoteWipe::None => Denial::WipeFenced,
             Some(State::WipeRequested(_) | State::WipeAcknowledged(_) | State::WipeExecuted(_)) => {
@@ -164,7 +167,6 @@ impl Guard {
             _ if self.sealed => return Err(Denial::Capacity),
             Some(State::Allowed | State::Blocked) | None => return Ok(()),
         };
-        self.active.retain(|p| p.target.binding != binding);
         if self.fences.len() >= MAX_FENCES || self.fences.try_reserve(1).is_err() {
             // Never reopen an unrecorded terminal binding on stale evidence.
             self.sealed = true;
@@ -185,7 +187,6 @@ impl Guard {
         }
         if device.state != Some(State::Allowed) {
             self.last_seen = now;
-            self.active.retain(|p| p.target.binding != device.binding);
             return Err(Denial::DeviceNotAllowed);
         }
         Ok(())
@@ -761,6 +762,69 @@ mod tests {
             denied.device.state = state;
             assert_eq!(g.refresh(t, denied, 0), Err(Denial::DeviceNotAllowed));
             assert_eq!(g.finish(poll, access(t), 0), Err(Denial::StalePoll));
+        }
+    }
+
+    #[test]
+    fn stale_callback_cannot_hide_access_loss_from_a_current_wait() {
+        let t = target(2, 3);
+        let peer = target(2, 4);
+        for state in [None, Some(State::Blocked)] {
+            let mut g = Guard::new(1).unwrap();
+            let old = Access {
+                generation: Generation(6),
+                ..access(t)
+            };
+            let stale = g.admit(t, old, POLICY, PING, 0).unwrap();
+            let current = start(&mut g, t, stale.deadline()).unwrap();
+            let other = start(&mut g, peer, stale.deadline()).unwrap();
+            let mut denied = access(t);
+            denied.device.state = state;
+            assert_eq!(g.finish(stale, denied, 121), Err(Denial::BindingMismatch));
+            assert_eq!(g.finish(current, access(t), 122), Err(Denial::StalePoll));
+            assert_eq!(
+                g.finish(other, access(peer), 122),
+                Ok(Completion::BeforeDeadline)
+            );
+            assert!(start(&mut g, t, 122).is_ok());
+        }
+    }
+
+    #[test]
+    fn mismatched_policy_cannot_preserve_a_blocked_wait() {
+        let mut g = Guard::new(1).unwrap();
+        let t = target(2, 3);
+        let poll = start(&mut g, t, 0).unwrap();
+        let mut denied = access(t);
+        denied.device.state = Some(State::Blocked);
+        let foreign = Policy {
+            tenant_id: 2,
+            ..POLICY
+        };
+        assert_eq!(
+            g.admit(t, denied, foreign, PING, 1).err(),
+            Some(Denial::BindingMismatch)
+        );
+        assert_eq!(g.finish(poll, access(t), 2), Err(Denial::StalePoll));
+    }
+
+    #[test]
+    fn clock_rollback_cancels_only_the_denied_enrollments_waits() {
+        for state in [None, Some(State::Blocked)] {
+            let mut g = Guard::new(1).unwrap();
+            let t = target(2, 3);
+            let peer = target(2, 4);
+            let poll = start(&mut g, t, 10).unwrap();
+            let other = start(&mut g, peer, 10).unwrap();
+            let mut denied = access(t);
+            denied.device.state = state;
+            assert_eq!(g.refresh(t, denied, 9), Err(Denial::InvalidClock));
+            assert_eq!(g.finish(poll, access(t), 10), Err(Denial::StalePoll));
+            assert_eq!(
+                g.finish(other, access(peer), 10),
+                Ok(Completion::BeforeDeadline)
+            );
+            assert!(start(&mut g, t, 10).is_ok());
         }
     }
 

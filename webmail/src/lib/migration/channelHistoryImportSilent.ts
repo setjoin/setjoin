@@ -93,7 +93,7 @@ function copyMessage(row: HistoricalMessage, channelId: number): HistoricalMessa
 	const edited = editedAt === null ? sent : timestamp(editedAt);
 	const deleted = deletedAt === null ? edited : timestamp(deletedAt);
 	if (!(sent <= edited && edited <= deleted) || !Array.isArray(attachmentIds)
-		|| !attachmentIds.every(positive) || (deletedAt === null && typeof body !== 'string')) {
+		|| ![...attachmentIds].every(positive) || (deletedAt === null && typeof body !== 'string')) {
 		return null;
 	}
 	// Allowlist historical data. Never replay sender, delivery or mention instructions.
@@ -119,8 +119,9 @@ export function channelHistoryImportSilent(
 		return blocked('isolation-required');
 	}
 	const { sourceId, teamId, channelId } = request;
-	if (!validChannel(request)
-		|| (previous && (previous.kind !== 'imported-history' || !sameChannel(previous, request)))) {
+	if (!validChannel(request) || !Array.isArray(request.messages)
+		|| (previous && (previous.kind !== 'imported-history' || !sameChannel(previous, request)
+			|| !Array.isArray(previous.messages)))) {
 		return blocked('invalid-source');
 	}
 

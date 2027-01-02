@@ -5,7 +5,7 @@ import { endMailLogin, rotateMailCredentials } from '$lib/offline/personalSessio
 vi.mock('$lib/jmap/client', async (original) => ({
 	...await original<typeof import('$lib/jmap/client')>(),
 	addressBookGet: vi.fn().mockResolvedValue([]),
-	contactQuery: vi.fn().mockResolvedValue({ ids: ['1'] }),
+	contactQuery: vi.fn().mockResolvedValue({ ids: [], accountId: '71', state: 'q1', position: 0, total: 0 }),
 	contactGet: vi.fn().mockResolvedValue([
 		{ id: '1', displayName: 'Ann A', emails: [{ type: 'work', address: 'a@x.test' }] },
 		{ id: '2', displayName: 'Ann', emails: [{ type: 'home', address: 'a@x.test' }] }
@@ -143,6 +143,76 @@ describe('contact changes', () => {
 	});
 });
 
+describe('personal address book paging', () => {
+	const rows = Array.from({ length: 103 }, (_, i) => ({
+		id: String(60001 + i), addressbookId: 'ab', displayName: 'Same name'
+	}));
+	const page = (position: number) => ({
+		accountId: '71', state: 'q1', position, total: rows.length,
+		ids: rows.slice(position, position + 100).map(row => row.id)
+	});
+	const previous = [{ id: 'old', addressbookId: 'ab' }];
+	beforeEach(() => {
+		reset();
+		vi.clearAllMocks();
+		contacts.set(previous);
+		vi.mocked(client.contactQuery).mockResolvedValueOnce(page(0));
+		vi.mocked(client.contactGet).mockResolvedValueOnce(rows.slice(0, 100).reverse());
+	});
+
+	it('uses bounded pages and publishes the complete query order only after the last get', async () => {
+		const last = Promise.withResolvers<typeof rows>();
+		vi.mocked(client.contactQuery).mockResolvedValueOnce(page(100));
+		vi.mocked(client.contactGet).mockReturnValueOnce(last.promise);
+		const controller = new AbortController();
+		const loading = loadContacts('ab', 'Same', controller.signal);
+		await vi.waitFor(() => expect(client.contactGet).toHaveBeenCalledTimes(2));
+		expect(get(contacts)).toEqual(previous);
+		const filter = { inAddressBook: 'ab', text: 'Same' };
+		expect(client.contactQuery).toHaveBeenNthCalledWith(1, filter, null, 0, 100, controller.signal, undefined);
+		expect(client.contactQuery).toHaveBeenNthCalledWith(2, filter, null, 100, 100, controller.signal, '71');
+		expect(client.contactGet).toHaveBeenLastCalledWith(page(100).ids, undefined, controller.signal,
+			expect.objectContaining({ accountId: '71', state: 'q1' }));
+		last.resolve(rows.slice(100).reverse());
+		await loading;
+		expect(get(contacts)).toEqual(rows);
+		expect(client.contactQuery).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ position: 0 }, { total: 102 }, { state: 'q2' }, { accountId: '72' },
+		{ ids: [] }, { ids: ['60001', '60102', '60103'] }, { ids: ['60101', '60102', '60102'] }
+	])('rejects an inconsistent next page %j without publishing incomplete results', async change => {
+		vi.mocked(client.contactQuery).mockResolvedValueOnce({ ...page(100), ...change });
+		await expect(loadContacts('ab')).rejects.toThrow();
+		expect(get(contacts)).toEqual(previous);
+		expect(client.contactGet).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects a card from another book on the final page', async () => {
+		vi.mocked(client.contactQuery).mockResolvedValueOnce(page(100));
+		vi.mocked(client.contactGet).mockResolvedValueOnce(rows.slice(100).map(row => ({ ...row, addressbookId: 'other' })));
+		await expect(loadContacts('ab')).rejects.toThrow();
+		expect(get(contacts)).toEqual(previous);
+	});
+
+	it.each(['abort', 'clear', 'logout', 'supersede'])('stops after a delayed second query on %s', async reason => {
+		const delayed = Promise.withResolvers<ReturnType<typeof page>>();
+		vi.mocked(client.contactQuery).mockReturnValueOnce(delayed.promise);
+		const controller = new AbortController();
+		const loading = loadContacts('ab', '', controller.signal);
+		await vi.waitFor(() => expect(client.contactQuery).toHaveBeenCalledTimes(2));
+		if (reason === 'abort') controller.abort();
+		if (reason === 'clear') await loadContacts(null);
+		if (reason === 'logout') endMailLogin();
+		if (reason === 'supersede') await loadContacts('another');
+		delayed.resolve(page(100));
+		await loading;
+		expect(client.contactGet).toHaveBeenCalledTimes(1);
+		expect(get(contacts)).toEqual(reason === 'abort' ? previous : []);
+	});
+});
+
 describe('contacts store — find & merge duplicates', () => {
 	beforeEach(() => {
 		reset();
@@ -158,6 +228,28 @@ describe('contacts store — find & merge duplicates', () => {
 		const byId = get(duplicateContacts);
 		expect(byId['1'].displayName).toBe('Ann A');
 		expect(byId['2'].displayName).toBe('Ann');
+	});
+
+	it('retires duplicate choices and older searches only after a confirmed contact edit', async () => {
+		await findDuplicates();
+		const previous = get(duplicates);
+		const change = { email: 'different@example.test' };
+		vi.mocked(client.contactSet).mockRejectedValueOnce(new Error('denied'));
+		await expect(updateContact('2', change)).rejects.toThrow('denied');
+		expect(get(duplicates)).toEqual(previous);
+		expect(get(duplicateContacts)['2'].displayName).toBe('Ann');
+
+		const delayed = Promise.withResolvers<Awaited<ReturnType<typeof client.contactFindDuplicates>>>();
+		vi.mocked(client.contactFindDuplicates).mockReturnValueOnce(delayed.promise);
+		const pending = findDuplicates();
+		const receipt: unknown = { updated: ['2'] };
+		vi.mocked(client.contactSet).mockResolvedValueOnce(receipt as Awaited<ReturnType<typeof client.contactSet>>);
+		await updateContact('2', change);
+		delayed.resolve(previous);
+		await pending;
+		expect(client.contactGet).toHaveBeenCalledOnce();
+		expect(get(duplicates)).toEqual([]);
+		expect(get(duplicateContacts)).toEqual({});
 	});
 
 	it('findDuplicates with no clusters clears the map without a contactGet', async () => {
@@ -269,6 +361,50 @@ describe('contacts store — find & merge duplicates', () => {
 		expect(client.contactFindDuplicates).not.toHaveBeenCalled();
 	});
 
+	it.each(['create', 'update', 'delete'])('keeps the selected book loading after a late %s in another book', async kind => {
+		const card = { id: '1', addressbookId: 'a' };
+		contacts.set([card]);
+		selectedAddressBookId.set('a');
+		const receipt = Promise.withResolvers<Awaited<ReturnType<typeof client.contactSet>>>();
+		vi.mocked(client.contactSet).mockReturnValueOnce(receipt.promise);
+		const writing = kind === 'create' ? createContact({ addressbookId: 'a' }) :
+			kind === 'update' ? updateContact('1', { displayName: 'Updated' }) : deleteContact('1');
+		selectedAddressBookId.set('b');
+		const query = Promise.withResolvers<Awaited<ReturnType<typeof client.contactQuery>>>();
+		const next = { id: '3', addressbookId: 'b' };
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		vi.mocked(client.contactGet).mockResolvedValueOnce([next]);
+		const loading = loadContacts('b');
+		receipt.resolve(kind === 'create' ? { created: { k1: { id: '2' } } } :
+			kind === 'update' ? { updated: { '1': null } } : { destroyed: ['1'] });
+		await writing;
+		query.resolve({ ids: ['3'], accountId: '71', state: 'q1', position: 0, total: 1 });
+		await loading;
+		expect(get(contacts)).toEqual([next]);
+	});
+
+	it('keeps a different address book loading when a merge in the previous book completes', async () => {
+		const pair = [{ id: '1', addressbookId: 'a' }, { id: '2', addressbookId: 'a' }];
+		contacts.set(pair);
+		duplicateContacts.set({ '1': pair[0], '2': pair[1] });
+		selectedAddressBookId.set('a');
+		const receipt = Promise.withResolvers<void>();
+		vi.mocked(client.contactMerge).mockReturnValueOnce(receipt.promise);
+		const merging = merge('1', '2');
+		selectedAddressBookId.set('b');
+		const query = Promise.withResolvers<Awaited<ReturnType<typeof client.contactQuery>>>();
+		const next = { id: '3', addressbookId: 'b' };
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		vi.mocked(client.contactGet).mockResolvedValueOnce([next]);
+		const loading = loadContacts('b');
+		receipt.resolve();
+		await merging;
+		query.resolve({ ids: ['3'], accountId: '71', state: 'q1', position: 0, total: 1 });
+		await loading;
+		expect(get(contacts)).toEqual([next]);
+		expect(client.contactQuery).toHaveBeenCalledOnce();
+	});
+
 	it('merge calls the client with keep/drop ids then refreshes list + re-detects', async () => {
 		selectedAddressBookId.set('ab-1');
 		await merge('1', '2');
@@ -279,6 +415,7 @@ describe('contacts store — find & merge duplicates', () => {
 			null,
 			0,
 			100,
+			undefined,
 			undefined
 		);
 		// …and re-run duplicate detection.
@@ -365,6 +502,22 @@ describe('contacts store — find & merge duplicates', () => {
 		await expect(loadAddressBooks()).rejects.toThrow('temporary ab error');
 		await loadAddressBooks();
 		expect(get(addressBooks).map((ab) => ab.id)).toEqual(['ab-recovered']);
+	});
+
+	it('keeps active address book and directory reads when cancelled requests arrive', async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const card = { id: '1', addressbookId: 'book', displayName: 'Current' };
+		vi.mocked(client.contactQuery).mockResolvedValueOnce({
+			ids: [card.id], accountId: '71', state: 'q1', position: 0, total: 1
+		});
+		vi.mocked(client.contactGet).mockResolvedValueOnce([card]);
+		vi.mocked(client.galSearch).mockResolvedValueOnce([card]);
+		const live = [loadContacts('book'), searchGAL('Current')];
+		await Promise.all([loadContacts(null, '', controller.signal), searchGAL('', controller.signal)]);
+		await Promise.all(live);
+		expect(get(contacts)).toEqual([card]);
+		expect(get(galResults)).toEqual([card]);
 	});
 
 	it('searchGAL drops out-of-order responses, clears on empty query or reset, and respects AbortSignal', async () => {

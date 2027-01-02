@@ -225,8 +225,12 @@ case!(gate_lockdown_revoked, "gate", "lockdown-revoked");
 
 case!(simulate_foreign, "simulate", "foreign");
 case!(simulate_denied, "simulate", "denied");
+case!(simulate_signin_foreign, "simulate", "signin-foreign");
+case!(simulate_signin_denied, "simulate", "signin-denied");
 case!(simulate_invalid, "simulate", "invalid");
 case!(simulate_from_signin, "simulate", "from-signin");
+case!(simulate_signin_override, "simulate", "signin-override");
+case!(simulate_signin_grants, "simulate", "signin-grants");
 case!(simulate_missing_signin, "simulate", "missing-signin");
 case!(simulate_folded, "simulate", "folded");
 

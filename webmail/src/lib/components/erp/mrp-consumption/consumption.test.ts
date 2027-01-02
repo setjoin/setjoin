@@ -30,6 +30,11 @@ describe('manufacturing order scope', () => {
 		}
 	});
 
+	it('requires a positive calendar year for the stock date', () => {
+		expect(canPreview(scope, { ...order, asOf: '0000-01-01' })).toBe(false);
+		expect(canPreview(scope, { ...order, asOf: '0001-01-01' })).toBe(true);
+	});
+
 	it('rejects invalid or closed snapshots and ambiguous stock or pricing', () => {
 		const cases: Partial<ManufacturingOrder>[] = [
 			{ orderId: ' ' }, { state: 'completed' }, { state: 'cancelled' },

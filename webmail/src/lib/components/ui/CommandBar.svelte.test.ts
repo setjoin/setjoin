@@ -4,8 +4,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet, tick } from 'svelte';
+import { hasActiveEscapeLayer, registerEscapeLayer } from '$lib/actions/focusTrap';
 import { setLocale } from '$lib/i18n';
 import CommandBar from './CommandBar.svelte';
+import Dialog from './Dialog.svelte';
 import type { CommandBarItem } from './commandBar';
 
 function makeItems(overrides: Partial<CommandBarItem>[] = []): CommandBarItem[] {
@@ -18,6 +20,13 @@ function makeItems(overrides: Partial<CommandBarItem>[] = []): CommandBarItem[] 
 		{ id: 'rule', label: 'Create rule', kind: 'button', variant: 'secondary', priority: 1, width: 96, onclick: vi.fn() }
 	];
 	return base.map((b, i) => ({ ...b, ...(overrides[i] ?? {}) }));
+}
+
+function dropdownCommand(kind: 'menu' | 'split'): CommandBarItem {
+	const options = [{ id: 'one', label: 'One' }, { id: 'two', label: 'Two' }];
+	return kind === 'menu'
+		? { id: 'menu', kind, label: 'Options', menuItems: options }
+		: { id: 'split', kind, label: 'Send', menuLabel: 'Options', splitItems: options };
 }
 
 describe('CommandBar', () => {
@@ -87,6 +96,200 @@ describe('CommandBar', () => {
 		// Home -> New
 		await fireEvent.keyDown(btnRule, { key: 'Home' });
 		expect(btnNew).toHaveFocus();
+	});
+
+	it('leaves modified navigation keys to browser and system shortcuts', async () => {
+		render(CommandBar, { label: 'Actions', items: makeItems(), maxVisibleWidth: 800 });
+		const first = screen.getByRole('button', { name: 'New' });
+		first.focus();
+		for (const init of [
+			{ key: 'ArrowLeft', altKey: true },
+			{ key: 'End', ctrlKey: true },
+			{ key: 'ArrowRight', metaKey: true }
+		]) {
+			expect(await fireEvent.keyDown(first, init)).toBe(true);
+			expect(first).toHaveFocus();
+			expect(first.tabIndex).toBe(0);
+		}
+	});
+
+	it('exposes the pressed state only for toggle icons', async () => {
+		const toggle = { id: 'star', kind: 'icon', label: 'Star', active: false } as const;
+		const action = { id: 'archive', kind: 'icon', label: 'Archive' } as const;
+		const { rerender } = render(CommandBar, { label: 'Actions', items: [toggle, action] });
+		const star = screen.getByRole('button', { name: 'Star' });
+		expect(star).toHaveAttribute('aria-pressed', 'false');
+		expect(screen.getByRole('button', { name: 'Archive' })).not.toHaveAttribute('aria-pressed');
+		await rerender({ items: [{ ...toggle, active: true }, action] });
+		expect(star).toHaveAttribute('aria-pressed', 'true');
+	});
+
+	it('leaves focus and navigation keys to controls inside an anchored popover', async () => {
+		const popover = createRawSnippet(() => ({
+			render: () => '<div><input aria-label="Find"><button type="button">Apply</button></div>'
+		}));
+		render(CommandBar, {
+			label: 'Actions',
+			items: [
+				{ id: 'archive', label: 'Archive' },
+				{ id: 'filter', kind: 'icon', label: 'Filter', popover, expanded: true }
+			]
+		});
+		const input = screen.getByRole('textbox', { name: 'Find' });
+		const apply = screen.getByRole('button', { name: 'Apply' });
+		for (const control of [input, apply]) {
+			control.focus();
+			for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End']) {
+				expect(await fireEvent.keyDown(control, { key })).toBe(true);
+				expect(control).toHaveFocus();
+			}
+			expect(screen.getByRole('button', { name: 'Archive' })).toHaveAttribute('tabindex', '0');
+		}
+	});
+
+	it('roves between both halves of a split button inside a dialog with one toolbar Tab stop', async () => {
+		const onClose = vi.fn();
+		render(Dialog, {
+			open: true,
+			title: 'Message',
+			onClose,
+			children: createRawSnippet(() => ({ render: () => '<div data-testid="actions"></div>' }))
+		});
+		render(CommandBar, {
+			target: screen.getByTestId('actions'),
+			props: {
+				label: 'Message actions',
+				items: [
+					{
+						id: 'reply', kind: 'split', label: 'Reply', menuLabel: 'Reply options',
+						splitItems: [{ id: 'all', label: 'Reply all' }]
+					},
+					{ id: 'archive', label: 'Archive' }
+				]
+			}
+		});
+		const toolbar = screen.getByRole('toolbar', { name: 'Message actions' });
+		const primary = screen.getByRole('button', { name: 'Reply' });
+		const trigger = screen.getByRole('button', { name: 'Reply options' });
+		const archive = screen.getByRole('button', { name: 'Archive' });
+		const tabStops = () => Array.from(toolbar.querySelectorAll('[tabindex="0"]'));
+		expect(tabStops()).toEqual([primary]);
+		primary.focus();
+		await fireEvent.keyDown(primary, { key: 'ArrowRight', isComposing: true });
+		expect(primary).toHaveFocus();
+		await fireEvent.keyDown(primary, { key: 'ArrowRight' });
+		expect(trigger).toHaveFocus();
+		expect(tabStops()).toEqual([trigger]);
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		await tick();
+		const item = screen.getByRole('menuitem', { name: 'Reply all' });
+		await fireEvent.keyDown(item, { key: 'ArrowRight' });
+		expect(item).toHaveFocus();
+		await fireEvent.keyDown(item, { key: 'Escape' });
+		expect(onClose).not.toHaveBeenCalled();
+		expect(trigger).toHaveFocus();
+		expect(tabStops()).toEqual([trigger]);
+		await fireEvent.keyDown(trigger, { key: 'ArrowRight' });
+		expect(archive).toHaveFocus();
+		expect(tabStops()).toEqual([archive]);
+		await fireEvent.keyDown(archive, { key: 'Tab' });
+		expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('roves from the directly focused %s item', async (kind) => {
+		render(CommandBar, { label: 'Actions', items: [dropdownCommand(kind)] });
+		await fireEvent.click(screen.getByRole('button', { name: 'Options' }));
+		await tick();
+		const [first, second] = screen.getAllByRole('menuitem');
+		expect(first).toHaveFocus();
+		second.focus();
+		await tick();
+		expect(second.tabIndex).toBe(0);
+		expect(first.tabIndex).toBe(-1);
+		await fireEvent.keyDown(second, { key: 'ArrowDown' });
+		expect(first).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('leaves modified %s navigation to system shortcuts', async (kind) => {
+		render(CommandBar, { label: 'Actions', items: [dropdownCommand(kind)] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		trigger.focus();
+		expect(await fireEvent.keyDown(trigger, { key: 'ArrowDown', metaKey: true })).toBe(true);
+		expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		await tick();
+		const first = screen.getByRole('menuitem', { name: 'One' });
+		expect(await fireEvent.keyDown(first, { key: 'End', ctrlKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(first, { key: 'Home', altKey: true })).toBe(true);
+		expect(first).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('respects composition and Escape ownership for %s items', async (kind) => {
+		render(CommandBar, { label: 'Actions', items: [dropdownCommand(kind)] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown', keyCode: 229 });
+		expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		await tick();
+		const menu = screen.getByRole('menu', { name: 'Options' });
+		const first = screen.getByRole('menuitem', { name: 'One' });
+		expect(first).toHaveFocus();
+		await fireEvent.keyDown(first, { key: 'ArrowDown', isComposing: true });
+		expect(first).toHaveFocus();
+		expect(await fireEvent.keyDown(first, { key: 'Escape', isComposing: true })).toBe(true);
+		expect(await fireEvent.keyDown(first, { key: 'Escape', keyCode: 229 })).toBe(true);
+		const canceled = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+		canceled.preventDefault();
+		await fireEvent(first, canceled);
+		expect(first).toHaveFocus();
+
+		const dismiss = vi.fn();
+		const unregister = registerEscapeLayer(dismiss);
+		try {
+			await fireEvent.keyDown(first, { key: 'Escape' });
+			expect(dismiss).toHaveBeenCalledTimes(1);
+			expect(menu).toBeInTheDocument();
+			expect(trigger).toHaveAttribute('aria-expanded', 'true');
+		} finally {
+			unregister();
+		}
+		await fireEvent.keyDown(first, { key: 'Escape' });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(trigger).toHaveFocus();
+	});
+
+	it.each(['menu', 'split'] as const)('releases the %s Escape layer when actions become unavailable', async (kind) => {
+		const command = dropdownCommand(kind);
+		const { rerender } = render(CommandBar, { label: 'Actions', items: [command] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		await fireEvent.click(trigger);
+		expect(trigger).toHaveAttribute('aria-expanded', 'true');
+		expect(hasActiveEscapeLayer()).toBe(true);
+
+		const unavailable = kind === 'menu' ? { disabled: true } : { splitItems: [] };
+		await rerender({ label: 'Actions', items: [{ ...command, ...unavailable }] });
+		expect(trigger).toBeDisabled();
+		expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(hasActiveEscapeLayer()).toBe(false);
+	});
+
+	it.each(['menu', 'split'] as const)('tracks %s focus by ID and closes when the active option disappears', async (kind) => {
+		const command = dropdownCommand(kind);
+		const { rerender } = render(CommandBar, { label: 'Actions', items: [command] });
+		const trigger = screen.getByRole('button', { name: 'Options' });
+		await fireEvent.keyDown(trigger, { key: 'ArrowUp' });
+		await tick();
+		const two = screen.getByRole('menuitem', { name: 'Two' });
+		expect(two).toHaveFocus();
+		const options = kind === 'menu' ? 'menuItems' : 'splitItems';
+		const reversed = [...command[options]!].reverse();
+		await rerender({ items: [{ ...command, [options]: reversed }] });
+		expect(two).toHaveAttribute('tabindex', '0');
+		await rerender({ items: [{ ...command, [options]: reversed.slice(1) }] });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(hasActiveEscapeLayer()).toBe(false);
+		expect(trigger).toHaveFocus();
 	});
 
 	it('enforces at most one primary button on the visible toolbar', () => {
@@ -185,6 +388,121 @@ describe('CommandBar', () => {
 		expect(firstEnabledMenuitem).toHaveFocus();
 		await fireEvent.keyDown(firstEnabledMenuitem, { key: 'ArrowRight' });
 		expect(firstEnabledMenuitem).toHaveFocus();
+	});
+
+	it('keeps a single Tab stop when a command ID matches the former overflow key', async () => {
+		render(CommandBar, {
+			label: 'Actions',
+			items: [{ id: '__sj_cmdbar_overflow__', label: 'Archive' }],
+			overflowItems: [{ id: 'print', label: 'Print' }]
+		});
+		const archive = screen.getByRole('button', { name: 'Archive' });
+		const more = screen.getByRole('button', { name: 'More actions' });
+		archive.focus();
+		expect(archive.tabIndex).toBe(0);
+		expect(more.tabIndex).toBe(-1);
+		await fireEvent.keyDown(archive, { key: 'ArrowRight' });
+		expect(more).toHaveFocus();
+		expect(archive.tabIndex).toBe(-1);
+		expect(more.tabIndex).toBe(0);
+		await fireEvent.keyDown(more, { key: 'ArrowLeft' });
+		expect(archive).toHaveFocus();
+	});
+
+	it('keeps separators out of the overflow menu and its width reservation', async () => {
+		const separator: CommandBarItem = { id: 'sep', label: 'Separator', kind: 'separator' };
+		const { rerender } = render(CommandBar, {
+			label: 'Actions', items: [{ id: 'a', label: 'Archive', width: 70 }],
+			maxVisibleWidth: 70, overflowItems: [separator]
+		});
+		expect(screen.getByRole('button', { name: 'Archive' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+		await rerender({ items: [], overflowItems: [separator, { id: 'print', label: 'Print' }] });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		await tick();
+		expect(screen.getAllByRole('menuitem')).toHaveLength(1);
+		expect(screen.getByRole('menuitem', { name: 'Print' })).toHaveFocus();
+	});
+
+	it('never turns an empty menu into a standalone action in overflow', async () => {
+		const onclick = vi.fn();
+		const menu: CommandBarItem = { id: 'menu', kind: 'menu', label: 'Options', onclick };
+		const print = { id: 'print', label: 'Print', width: 88, onclick: vi.fn() };
+		const { rerender } = render(CommandBar, {
+			label: 'Actions', items: [print, { ...menu, menuItems: [] }], maxVisibleWidth: 32
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		expect(screen.queryByRole('menuitem', { name: 'Options' })).toBeNull();
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Print' }));
+		expect(print.onclick).toHaveBeenCalledTimes(1);
+		expect(onclick).not.toHaveBeenCalled();
+
+		await rerender({ maxVisibleWidth: 88 });
+		expect(screen.getByRole('button', { name: 'Print' })).toHaveAttribute('tabindex', '0');
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+
+		await rerender({ items: [menu], maxVisibleWidth: 32 });
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+		await rerender({ items: [print], maxVisibleWidth: 88, overflowItems: [menu] });
+		expect(screen.getByRole('button', { name: 'Print' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'More actions' })).toBeNull();
+	});
+
+	it.each(['menu', 'split'] as const)('dispatches distinct top-level and nested %s actions with overlapping IDs', async (kind) => {
+		const onclick = vi.fn();
+		const select = vi.fn();
+		render(CommandBar, {
+			label: 'Actions', items: [],
+			overflowItems: [
+				{ id: kind + '::one', label: 'Standalone', onclick },
+				{ ...dropdownCommand(kind), onMenuSelect: select, onSplitSelect: select }
+			]
+		});
+		const more = screen.getByRole('button', { name: 'More actions' });
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'One' }));
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledWith('one');
+		expect(onclick).not.toHaveBeenCalled();
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Standalone' }));
+		expect(onclick).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps matching toolbar and overflow IDs distinct when the toolbar narrows', async () => {
+		const reply = vi.fn();
+		const replyAll = vi.fn();
+		const forward = vi.fn();
+		const forwardAsAttachment = vi.fn();
+		const { rerender } = render(CommandBar, {
+			label: 'Actions', maxVisibleWidth: 300,
+			items: [{
+				id: 'send', kind: 'split', label: 'Reply', onclick: reply,
+				splitItems: [{ id: 'extra', label: 'Reply all' }], onSplitSelect: replyAll
+			}],
+			overflowItems: [{
+				id: 'send', kind: 'split', label: 'Forward', onclick: forward,
+				splitItems: [{ id: 'extra', label: 'Forward as attachment' }], onSplitSelect: forwardAsAttachment
+			}]
+		});
+		expect(screen.getByRole('button', { name: 'Reply' })).toBeInTheDocument();
+		const more = screen.getByRole('button', { name: 'More actions' });
+		await fireEvent.click(more);
+		await tick();
+		const original = screen.getByRole('menuitem', { name: 'Forward' });
+		expect(original).toHaveFocus();
+		await rerender({ maxVisibleWidth: 32 });
+		expect(screen.getAllByRole('menuitem')).toHaveLength(4);
+		expect(original).toHaveFocus();
+		await fireEvent.click(original);
+		expect(forward).toHaveBeenCalledTimes(1);
+		expect(reply).not.toHaveBeenCalled();
+		await fireEvent.click(more);
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Forward as attachment' }));
+		expect(forwardAsAttachment).toHaveBeenCalledTimes(1);
+		expect(forwardAsAttachment).toHaveBeenCalledWith('extra');
+		expect(replyAll).not.toHaveBeenCalled();
 	});
 
 	it('supports explicit overflowItems fallback prop', async () => {

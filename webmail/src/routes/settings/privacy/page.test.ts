@@ -271,6 +271,18 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 		await waitFor(() => expect(toasts.some((toast) => toast.message === 'Saved')).toBe(true));
 	});
 
+	it('preserves agreed device-only notification settings when creating the global receipt policy', async () => {
+		const prefs = { ...globalPrefsRow, mail_notifications: 'off', dnd_start: '22:15:30' };
+		const calls = stubPolicyFetch({ status: 200, body: { status: 'ok' } }, false, false, {
+			preferences: ['first', 'second'].map(device_fingerprint => ({ ...prefs, device_fingerprint }))
+		});
+		render(PrivacyPage);
+		await changePolicy('never');
+		await waitFor(() => expect(putCall(calls).body).toEqual({
+			preferences: { ...prefs, read_receipt_policy: 'never' }
+		}));
+	});
+
 	it('rolls back the policy and surfaces the authored error when the save fails', async () => {
 		stubPolicyFetch({ status: 500, body: { error: 'quota exceeded' } });
 		render(PrivacyPage);
@@ -347,6 +359,12 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 		{ label: 'missing list', data: {} },
 		{ label: 'incomplete row', data: { preferences: [{ push_enabled: false }] } },
 		{ label: 'duplicate defaults', data: { preferences: [globalPrefsRow, globalPrefsRow] } },
+		{ label: 'invalid global weekday mask', data: { preferences: [{ ...globalPrefsRow, dnd_days: 128 }] } },
+		{ label: 'invalid global quiet hours', data: { preferences: [{ ...globalPrefsRow, dnd_end: '07:60' }] } },
+		{ label: 'conflicting device preferences', data: { preferences: [
+			{ ...globalPrefsRow, device_fingerprint: 'first', mail_notifications: 'off' },
+			{ ...globalPrefsRow, device_fingerprint: 'second', mail_notifications: 'all' }
+		] } },
 		{ label: 'unknown policy', data: { preferences: [{ ...globalPrefsRow, read_receipt_policy: 'sometimes' }] } },
 	])('never posts an unverified policy after a $label reply', async ({ data }) => {
 		const calls = stubPolicyFetch({ status: 200, body: { status: 'ok' } }, true, false, data);

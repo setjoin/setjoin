@@ -30,20 +30,25 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessReviewBulkDecideRequest {
     #[serde(rename = "itemIds")]
     pub item_ids: Vec<i64>,
     pub decision: AccessReviewWriteDecision,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessReviewBulkResult {
     pub applied: i32,
     pub skipped: i32,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessReviewCampaign {
     pub id: i64,
     pub name: String,
@@ -69,13 +74,17 @@ pub struct AccessReviewCampaign {
     )]
     pub closed_at: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessReviewCreateRequest {
     pub name: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AccessReviewDecision {
     #[serde(rename = "undecided")]
     Undecided,
@@ -84,14 +93,18 @@ pub enum AccessReviewDecision {
     #[serde(rename = "revoke")]
     Revoke,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessReviewDetail {
     pub campaign: AccessReviewCampaign,
     pub items: Vec<AccessReviewItem>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessReviewItem {
     pub id: i64,
     #[serde(rename = "userEmail")]
@@ -123,38 +136,48 @@ pub struct AccessReviewItem {
     )]
     pub applied_at: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessReviewItemDecideRequest {
     pub decision: AccessReviewWriteDecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AccessReviewStatus {
     #[serde(rename = "open")]
     Open,
     #[serde(rename = "closed")]
     Closed,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AccessReviewWriteDecision {
     #[serde(rename = "keep")]
     Keep,
     #[serde(rename = "revoke")]
     Revoke,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AddNoteAttachmentsRequest {
     pub metadata: BTreeMap<String, serde_json::Value>,
     pub files: Vec<serde_json::Value>,
 }
+}
 
+wire_object! {
 /// Metadata-only org-wide agent audit entry within admin reach.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdminAgentAuditEntry {
     pub id: i64,
     #[serde(rename = "occurredAt")]
@@ -188,9 +211,11 @@ pub struct AdminAgentAuditEntry {
     pub confirmation_id: Option<String>,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
+}
 
+wire_object! {
 /// Audit policy posture governing agent audit export reason prompts and retention.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentAuditPolicy {
     pub level: String,
     #[serde(rename = "reasonRequiredAreas")]
@@ -198,9 +223,11 @@ pub struct AdminAgentAuditPolicy {
     #[serde(rename = "agentAuditRetentionDays")]
     pub agent_audit_retention_days: i32,
 }
+}
 
+wire_object! {
 /// Paginated org-wide agent audit query response.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdminAgentAuditResponse {
     pub entries: Vec<AdminAgentAuditEntry>,
     pub total: i64,
@@ -209,27 +236,33 @@ pub struct AdminAgentAuditResponse {
     #[serde(rename = "auditPolicy")]
     pub audit_policy: AdminAgentAuditPolicy,
 }
+}
 
+wire_object! {
 /// Request to enable or disable feature.agent_access organization-wide.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminAgentFeatureSetRequest {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+}
 
+wire_object! {
 /// Result of toggling feature.agent_access organization-wide.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentFeatureSetResponse {
     #[serde(rename = "featureEnabled")]
     pub feature_enabled: bool,
     #[serde(rename = "cancelledPendingActions")]
     pub cancelled_pending_actions: i32,
 }
+}
 
+wire_object! {
 /// Admin inspection projection of a user AgentGrant within admin reach.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentGrantItem {
     pub id: String,
     #[serde(rename = "userId")]
@@ -270,17 +303,21 @@ pub struct AdminAgentGrantItem {
     )]
     pub revoked_reason: Option<String>,
 }
+}
 
+wire_object! {
 /// Optional justification for admin emergency revocation of a user AgentGrant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminAgentGrantRevokeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+}
 
+wire_object! {
 /// Result of admin emergency revocation of a user AgentGrant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentGrantRevokeResponse {
     pub revoked: bool,
     #[serde(rename = "grantId")]
@@ -290,18 +327,22 @@ pub struct AdminAgentGrantRevokeResponse {
     #[serde(rename = "cancelledPendingActions")]
     pub cancelled_pending_actions: i32,
 }
+}
 
+wire_object! {
 /// Paginated list of user AgentGrants within admin reach.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentGrantsResponse {
     pub grants: Vec<AdminAgentGrantItem>,
     pub total: i64,
     #[serde(rename = "hasMore")]
     pub has_more: bool,
 }
+}
 
+wire_object! {
 /// OAuth 2.1 client entry (admin allowlist or cached CIMD metadata).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentOAuthClient {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -333,15 +374,19 @@ pub struct AdminAgentOAuthClient {
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
+}
 
+wire_object! {
 /// Response containing the updated admin-allowlisted OAuth client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentOAuthClientResponse {
     pub client: AdminAgentOAuthClient,
 }
+}
 
+wire_object! {
 /// Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminAgentOAuthClientRevokeRequest {
     #[serde(rename = "clientId")]
@@ -355,9 +400,11 @@ pub struct AdminAgentOAuthClientRevokeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+}
 
+wire_object! {
 /// Response summarizing revoked grants and cancelled pending actions for an OAuth client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentOAuthClientRevokeResponse {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -366,9 +413,11 @@ pub struct AdminAgentOAuthClientRevokeResponse {
     #[serde(rename = "cancelledPendingActions")]
     pub cancelled_pending_actions: i32,
 }
+}
 
+wire_object! {
 /// Request to add or update an admin-allowlisted OAuth 2.1 client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminAgentOAuthClientUpsertRequest {
     #[serde(rename = "clientId")]
@@ -386,9 +435,11 @@ pub struct AdminAgentOAuthClientUpsertRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+}
 
+wire_object! {
 /// Org-wide Agent Access governance policy including CIMD, TTL caps, and audit retention (#727).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentOrgPolicy {
     #[serde(rename = "maxScopes")]
     pub max_scopes: Vec<String>,
@@ -418,9 +469,11 @@ pub struct AdminAgentOrgPolicy {
     )]
     pub updated_by: Option<i64>,
 }
+}
 
+wire_object! {
 /// Overview of organization Agent Access configuration, OAuth clients, and audit posture.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentOverviewResponse {
     #[serde(rename = "featureEnabled")]
     pub feature_enabled: bool,
@@ -429,9 +482,11 @@ pub struct AdminAgentOverviewResponse {
     #[serde(rename = "auditPolicy")]
     pub audit_policy: AdminAgentAuditPolicy,
 }
+}
 
+wire_object! {
 /// Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminAgentPolicySetRequest {
     #[serde(rename = "maxScopes")]
@@ -493,21 +548,27 @@ pub struct AdminAgentPolicySetRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+}
 
+wire_object! {
 /// Result of updating org-wide Agent Access policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminAgentPolicySetResponse {
     pub policy: AdminAgentOrgPolicy,
     #[serde(rename = "cancelledPendingActions")]
     pub cancelled_pending_actions: i32,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminCreatedIdResponse {
     pub id: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminDlpReplayInput {
     #[serde(rename = "regexPatterns")]
@@ -521,9 +582,11 @@ pub struct AdminDlpReplayInput {
     pub max_attachment_size: i64,
     pub action: DlpReplayAction,
 }
+}
 
+wire_object! {
 /// Counts grouped by first matching reason. No samples, text or filenames.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminDlpReplayResult {
     #[serde(rename = "totalScanned")]
@@ -536,8 +599,10 @@ pub struct AdminDlpReplayResult {
     pub hurt_breakdown: PolicyHurtBreakdown,
     pub reasons: Vec<DlpReplayReason>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminRole {
     pub id: i64,
     pub name: String,
@@ -566,8 +631,10 @@ pub struct AdminRole {
     )]
     pub sod_class: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminRoleAssignMemberRequest {
     #[serde(rename = "userId")]
     pub user_id: i64,
@@ -602,8 +669,10 @@ pub struct AdminRoleAssignMemberRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligible: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminRoleCreateRequest {
     pub name: String,
     pub description: String,
@@ -616,16 +685,20 @@ pub struct AdminRoleCreateRequest {
     )]
     pub domain_scope: Option<Option<i64>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AdminRoleScopeType {
     #[serde(rename = "ou")]
     Ou,
     #[serde(rename = "set")]
     Set,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminRoleUpdateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -641,8 +714,10 @@ pub struct AdminRoleUpdateRequest {
     )]
     pub domain_scope: Option<Option<i64>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdminRule {
     pub id: i64,
     pub name: String,
@@ -671,6 +746,7 @@ pub struct AdminRule {
     )]
     pub forwarding_keep_original: Option<bool>,
 }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -687,7 +763,8 @@ pub enum AdminRuleCreateResult {
     CreateRuleResponse(CreateRuleResponse),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdminRuleInput {
     pub name: String,
     #[serde(
@@ -733,8 +810,10 @@ pub struct AdminRuleInput {
     )]
     pub is_transport_rule: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminRuleMatch {
     #[serde(rename = "messageId")]
     pub message_id: i64,
@@ -744,8 +823,10 @@ pub struct AdminRuleMatch {
     pub from_addr: String,
     pub subject: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AdminRuleUpdateInput {
     #[serde(
         default,
@@ -806,8 +887,10 @@ pub struct AdminRuleUpdateInput {
     )]
     pub is_transport_rule: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminSwitch {
     pub key: String,
     pub category: SwitchCategory,
@@ -836,16 +919,20 @@ pub struct AdminSwitch {
     pub confirmation_required: bool,
     pub sidecars: Vec<SwitchSidecar>,
 }
+}
 
+wire_object! {
 /// Unsaved org-wide transport rule, evaluated without executing any actions.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminTransportReplayInput {
     pub conditions: RuleConditionProgram,
     pub actions: Vec<RuleAction>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdminTransportReplayResult {
     #[serde(rename = "totalScanned")]
     pub total_scanned: i32,
@@ -860,9 +947,11 @@ pub struct AdminTransportReplayResult {
     #[serde(rename = "hurtMatches")]
     pub hurt_matches: Vec<AdminRuleMatch>,
 }
+}
 
+wire_object! {
 /// Metadata-only Agent Access audit entry (zero message/file body content).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentAuditEntry {
     pub id: i64,
     #[serde(rename = "occurredAt")]
@@ -891,14 +980,18 @@ pub struct AgentAuditEntry {
     )]
     pub confirmation_id: Option<String>,
 }
+}
 
+wire_object! {
 /// List of recent metadata-only agent audit entries for the authenticated user.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentAuditListResponse {
     pub entries: Vec<AgentAuditEntry>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarAttendee {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub name: Option<String>,
@@ -911,8 +1004,10 @@ pub struct AgentCalendarAttendee {
     )]
     pub participation_status: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCalendarAttendeeInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -921,15 +1016,19 @@ pub struct AgentCalendarAttendeeInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarBusyInterval {
     pub start: String,
     pub end: String,
     pub status: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarEventResponse {
     pub id: String,
     #[serde(rename = "calendarId")]
@@ -972,8 +1071,10 @@ pub struct AgentCalendarEventResponse {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub body: Option<AgentUntrustedContent>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarEventSummary {
     pub id: String,
     #[serde(rename = "calendarId")]
@@ -999,8 +1100,10 @@ pub struct AgentCalendarEventSummary {
     pub is_read_only: bool,
     pub redacted: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarFreeBusyEntry {
     #[serde(rename = "targetType")]
     pub target_type: String,
@@ -1010,8 +1113,10 @@ pub struct AgentCalendarFreeBusyEntry {
     pub email: Option<String>,
     pub intervals: Vec<AgentCalendarBusyInterval>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCalendarFreeBusyRequest {
     pub start: String,
@@ -1027,16 +1132,20 @@ pub struct AgentCalendarFreeBusyRequest {
     #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
     pub mailbox_id: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarFreeBusyResponse {
     pub start: String,
     pub end: String,
     pub entries: Vec<AgentCalendarFreeBusyEntry>,
     pub truncated: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarListResponse {
     pub calendars: Vec<AgentCalendarSummary>,
     pub events: Vec<AgentCalendarEventSummary>,
@@ -1044,9 +1153,11 @@ pub struct AgentCalendarListResponse {
     pub has_more: bool,
     pub truncated: bool,
 }
+}
 
+wire_object! {
 /// Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCalendarMutateRequest {
     pub action: String,
@@ -1105,8 +1216,10 @@ pub struct AgentCalendarMutateRequest {
     )]
     pub ttl_seconds: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarMutateResponse {
     pub action: String,
     #[serde(rename = "eventId")]
@@ -1115,8 +1228,10 @@ pub struct AgentCalendarMutateResponse {
     pub calendar_id: String,
     pub state: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentCalendarSummary {
     pub id: String,
     pub name: String,
@@ -1130,8 +1245,10 @@ pub struct AgentCalendarSummary {
     #[serde(rename = "isReadOnly")]
     pub is_read_only: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentChatAttachmentMeta {
     pub id: String,
     #[serde(rename = "fileNodeId")]
@@ -1142,16 +1259,20 @@ pub struct AgentChatAttachmentMeta {
     #[serde(rename = "sizeBytes")]
     pub size_bytes: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentChatChannelListResponse {
     pub channels: Vec<AgentChatChannelSummary>,
     #[serde(rename = "hasMore")]
     pub has_more: bool,
     pub truncated: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentChatChannelSummary {
     pub id: String,
     pub kind: String,
@@ -1194,8 +1315,10 @@ pub struct AgentChatChannelSummary {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub provenance: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentChatMessageItem {
     pub id: String,
     #[serde(rename = "channelId")]
@@ -1243,8 +1366,10 @@ pub struct AgentChatMessageItem {
     pub attachments: Vec<AgentChatAttachmentMeta>,
     pub body: AgentUntrustedContent,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentChatMessagesResponse {
     #[serde(rename = "channelId")]
     pub channel_id: String,
@@ -1274,9 +1399,11 @@ pub struct AgentChatMessagesResponse {
     pub has_more: bool,
     pub truncated: bool,
 }
+}
 
+wire_object! {
 /// Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentChatPostMessageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1300,18 +1427,22 @@ pub struct AgentChatPostMessageRequest {
     )]
     pub ttl_seconds: Option<i32>,
 }
+}
 
+wire_object! {
 /// Human confirmation decision on a PendingAgentAction (approve or reject).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfirmDecisionRequest {
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+}
 
+wire_object! {
 /// Outcome of a human confirmation decision on a PendingAgentAction.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentConfirmDecisionResponse {
     #[serde(rename = "actionId")]
     pub action_id: String,
@@ -1329,9 +1460,11 @@ pub struct AgentConfirmDecisionResponse {
     )]
     pub error_detail: Option<String>,
 }
+}
 
+wire_object! {
 /// Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentConfirmationRequiredPayload {
     pub status: String,
     #[serde(rename = "actionId")]
@@ -1348,9 +1481,11 @@ pub struct AgentConfirmationRequiredPayload {
     #[serde(rename = "confirmUrl")]
     pub confirm_url: String,
 }
+}
 
+wire_object! {
 /// Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDriveDeleteRequest {
     #[serde(rename = "nodeId")]
@@ -1366,8 +1501,10 @@ pub struct AgentDriveDeleteRequest {
     )]
     pub ttl_seconds: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentDriveReadTextResponse {
     #[serde(rename = "nodeId")]
     pub node_id: String,
@@ -1384,8 +1521,10 @@ pub struct AgentDriveReadTextResponse {
     pub size_bytes: i64,
     pub body: AgentUntrustedContent,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentDriveSearchItem {
     pub id: String,
     #[serde(rename = "spaceId")]
@@ -1417,9 +1556,11 @@ pub struct AgentDriveSearchItem {
     #[serde(rename = "createdAt")]
     pub created_at: String,
 }
+}
 
+wire_object! {
 /// Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDriveSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1431,17 +1572,21 @@ pub struct AgentDriveSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentDriveSearchResponse {
     pub items: Vec<AgentDriveSearchItem>,
     #[serde(rename = "hasMore")]
     pub has_more: bool,
     pub truncated: bool,
 }
+}
 
+wire_object! {
 /// Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDriveShareRequest {
     #[serde(rename = "spaceId")]
@@ -1472,9 +1617,11 @@ pub struct AgentDriveShareRequest {
     )]
     pub ttl_seconds: Option<i32>,
 }
+}
 
+wire_object! {
 /// Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDriveWriteDraftRequest {
     #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
@@ -1501,8 +1648,10 @@ pub struct AgentDriveWriteDraftRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentDriveWriteDraftResponse {
     #[serde(rename = "nodeId")]
     pub node_id: String,
@@ -1521,9 +1670,11 @@ pub struct AgentDriveWriteDraftResponse {
     #[serde(rename = "contentType")]
     pub content_type: String,
 }
+}
 
+wire_object! {
 /// Summary of a personal or OAuth AgentGrant (token hash is never exposed).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentGrantSummary {
     pub id: String,
     pub name: String,
@@ -1556,30 +1707,38 @@ pub struct AgentGrantSummary {
     )]
     pub revoked_reason: Option<String>,
 }
+}
 
+wire_object! {
 /// List of owned AgentGrants plus active org policy bounds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentGrantsListResponse {
     pub grants: Vec<AgentGrantSummary>,
     pub policy: AgentPolicySummary,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailAddress {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub name: Option<String>,
     pub email: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentMailAddressInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub email: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailAttachmentMeta {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub filename: Option<String>,
@@ -1589,9 +1748,11 @@ pub struct AgentMailAttachmentMeta {
     #[serde(rename = "sizeBytes")]
     pub size_bytes: i64,
 }
+}
 
+wire_object! {
 /// Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentMailOrganizeRequest {
     #[serde(rename = "messageIds")]
@@ -1625,8 +1786,10 @@ pub struct AgentMailOrganizeRequest {
     )]
     pub snooze_until: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailOrganizeResponse {
     #[serde(rename = "mailboxId")]
     pub mailbox_id: i64,
@@ -1634,8 +1797,10 @@ pub struct AgentMailOrganizeResponse {
     pub updated_ids: Vec<String>,
     pub state: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailSearchItem {
     pub id: String,
     #[serde(rename = "threadId")]
@@ -1661,9 +1826,11 @@ pub struct AgentMailSearchItem {
     pub size_bytes: i64,
     pub tags: Vec<String>,
 }
+}
 
+wire_object! {
 /// Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentMailSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1697,8 +1864,10 @@ pub struct AgentMailSearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailSearchResponse {
     #[serde(rename = "mailboxId")]
     pub mailbox_id: i64,
@@ -1707,9 +1876,11 @@ pub struct AgentMailSearchResponse {
     pub has_more: bool,
     pub truncated: bool,
 }
+}
 
+wire_object! {
 /// Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentMailSendRequest {
     #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
@@ -1739,8 +1910,10 @@ pub struct AgentMailSendRequest {
     )]
     pub ttl_seconds: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailThreadMessage {
     pub id: String,
     #[serde(rename = "threadId")]
@@ -1764,8 +1937,10 @@ pub struct AgentMailThreadMessage {
     pub attachments: Vec<AgentMailAttachmentMeta>,
     pub body: AgentUntrustedContent,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailThreadResponse {
     #[serde(rename = "threadId")]
     pub thread_id: String,
@@ -1776,9 +1951,11 @@ pub struct AgentMailThreadResponse {
     pub has_more: bool,
     pub truncated: bool,
 }
+}
 
+wire_object! {
 /// Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentMailTrashRequest {
     #[serde(rename = "messageIds")]
@@ -1792,9 +1969,11 @@ pub struct AgentMailTrashRequest {
     )]
     pub ttl_seconds: Option<i32>,
 }
+}
 
+wire_object! {
 /// Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentMailUpsertDraftRequest {
     #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
@@ -1816,8 +1995,10 @@ pub struct AgentMailUpsertDraftRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMailUpsertDraftResponse {
     #[serde(rename = "draftId")]
     pub draft_id: String,
@@ -1829,9 +2010,11 @@ pub struct AgentMailUpsertDraftResponse {
     pub created: bool,
     pub state: String,
 }
+}
 
+wire_object! {
 /// Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentMeResponse {
     #[serde(rename = "userId")]
     pub user_id: i64,
@@ -1845,9 +2028,11 @@ pub struct AgentMeResponse {
     #[serde(rename = "allowDelegatedMailboxes")]
     pub allow_delegated_mailboxes: bool,
 }
+}
 
+wire_object! {
 /// Issued OAuth 2.1 authorization code response (JSON mode).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentOAuthAuthorizeIssuedResponse {
     pub code: String,
     #[serde(rename = "redirectUri")]
@@ -1858,9 +2043,11 @@ pub struct AgentOAuthAuthorizeIssuedResponse {
     pub state: Option<String>,
     pub scopes: Vec<String>,
 }
+}
 
+wire_object! {
 /// OAuth 2.1 authorization request consent preview returned on GET /api/v1/agent/oauth/authorize.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentOAuthAuthorizePreviewResponse {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -1875,9 +2062,11 @@ pub struct AgentOAuthAuthorizePreviewResponse {
     #[serde(rename = "codeChallengeMethod")]
     pub code_challenge_method: String,
 }
+}
 
+wire_object! {
 /// Request body to approve an OAuth 2.1 + PKCE authorization request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentOAuthAuthorizeRequest {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -1901,16 +2090,20 @@ pub struct AgentOAuthAuthorizeRequest {
     )]
     pub allow_delegated_mailboxes: Option<bool>,
 }
+}
 
+wire_object! {
 /// RFC 6749 OAuth error body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentOAuthErrorResponse {
     pub error: String,
     pub error_description: String,
 }
+}
 
+wire_object! {
 /// OAuth 2.1 authorization_code or refresh_token exchange request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentOAuthTokenRequest {
     pub grant_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1928,9 +2121,11 @@ pub struct AgentOAuthTokenRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
+}
 
-/// OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+/// OAuth 2.1 issues a 15-minute ES256 or ES384 access JWT and a rotating refresh token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentOAuthTokenResponse {
     pub access_token: String,
     pub token_type: String,
@@ -1938,9 +2133,11 @@ pub struct AgentOAuthTokenResponse {
     pub refresh_token: String,
     pub scope: String,
 }
+}
 
+wire_object! {
 /// PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentPendingActionResponse {
     #[serde(rename = "actionId")]
     pub action_id: String,
@@ -1987,17 +2184,21 @@ pub struct AgentPendingActionResponse {
     )]
     pub agent_access_enabled: Option<bool>,
 }
+}
 
+wire_object! {
 /// List of owned PendingAgentActions and live open pending count for the authenticated user.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentPendingActionsListResponse {
     pub actions: Vec<AgentPendingActionResponse>,
     #[serde(rename = "pendingCount")]
     pub pending_count: i32,
 }
+}
 
+wire_object! {
 /// Org-wide Agent Access policy bounds exposed to grant management.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentPolicySummary {
     #[serde(rename = "maxScopes")]
     pub max_scopes: Vec<String>,
@@ -2012,18 +2213,22 @@ pub struct AgentPolicySummary {
     #[serde(rename = "pendingActionMaxTtlSeconds")]
     pub pending_action_max_ttl_seconds: i32,
 }
+}
 
+wire_object! {
 /// Untrusted-content framing envelope wrapping sanitized plain-text body/description content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentUntrustedContent {
     pub untrusted_content: bool,
     pub source: String,
     pub truncated: bool,
     pub content: String,
 }
+}
 
+wire_string_enum! {
 /// Execution status of a retroactive rule sweep job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum ApplyJobStatus {
     #[serde(rename = "pending")]
     Pending,
@@ -2034,24 +2239,34 @@ pub enum ApplyJobStatus {
     #[serde(rename = "failed")]
     Failed,
 }
-
-/// Request body to enqueue a retroactive rule sweep (omitted or empty window defaults to 90d).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApplyRetroRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window: Option<RetroWindowInput>,
 }
 
+wire_object! {
+/// Request body to enqueue a retroactive rule sweep (omitted or empty window defaults to 90d).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyRetroRequest {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub window: Option<RetroWindowInput>,
+}
+}
+
+wire_object! {
 /// Accepted retroactive rule sweep handle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApplyRetroResult {
     #[serde(rename = "actionId")]
     pub action_id: String,
     pub status: String,
 }
+}
 
+wire_object! {
 /// Progress and outcome of a retroactive rule sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApplyStatus {
     pub status: ApplyJobStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2065,8 +2280,10 @@ pub struct ApplyStatus {
     )]
     pub total_estimate: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttachMailRefRequest {
     #[serde(rename = "mailboxId")]
     pub mailbox_id: i64,
@@ -2075,36 +2292,46 @@ pub struct AttachMailRefRequest {
     #[serde(rename = "receivedAt")]
     pub received_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuditVerifyResult {
     pub checked: i64,
     pub broken: Vec<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum AuthAccountType {
     #[serde(rename = "member")]
     Member,
     #[serde(rename = "guest")]
     Guest,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthAlias {
     pub email: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthDelegate {
     pub id: i64,
     pub email: String,
     pub permission: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthLoginForbiddenBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -2137,8 +2364,10 @@ pub struct AuthLoginForbiddenBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuthLoginRequest {
     pub email: String,
     pub password: String,
@@ -2149,8 +2378,10 @@ pub struct AuthLoginRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpop_jwk: Option<BTreeMap<String, serde_json::Value>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthMeResponse {
     pub user_id: i64,
     pub email: String,
@@ -2168,8 +2399,10 @@ pub struct AuthMeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_id: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthMfaChallengeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -2191,8 +2424,10 @@ pub struct AuthMfaChallengeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthRateLimitBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -2205,45 +2440,59 @@ pub struct AuthRateLimitBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthRefreshRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthSimpleErrorBody {
     pub error: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthTokenResponse {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_in: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BackupCodesGenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reauth_token: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BackupCodesGenerateResponse {
     pub backup_codes: Vec<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangePasswordRequest {
     #[serde(rename = "oldPassword")]
     pub old_password: String,
     #[serde(rename = "newPassword")]
     pub new_password: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChannelChange {
     pub seq: i64,
     pub op: ChannelChangeKind,
@@ -2255,8 +2504,10 @@ pub struct ChannelChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<BTreeMap<String, serde_json::Value>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum ChannelChangeKind {
     #[serde(rename = "created")]
     Created,
@@ -2271,8 +2522,10 @@ pub enum ChannelChangeKind {
     #[serde(rename = "resync")]
     Resync,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChannelChanges {
     #[serde(rename = "channelId")]
     pub channel_id: i64,
@@ -2286,13 +2539,17 @@ pub struct ChannelChanges {
     #[serde(rename = "tombstoneFloorExceeded")]
     pub tombstone_floor_exceeded: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChannelResync {
     pub r#type: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CopyPageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<NoteShareConfirmation>,
@@ -2312,9 +2569,11 @@ pub struct CopyPageRequest {
     )]
     pub title: Option<Option<String>>,
 }
+}
 
+wire_object! {
 /// Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAgentGrantRequest {
     pub name: String,
@@ -2339,28 +2598,36 @@ pub struct CreateAgentGrantRequest {
     )]
     pub reauth_token: Option<String>,
 }
+}
 
+wire_object! {
 /// Created AgentGrant response returning the raw sja_... secret token exactly once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CreateAgentGrantResponse {
     pub grant: AgentGrantSummary,
     pub token: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CreateAttachedPageRequest {
     pub metadata: BTreeMap<String, serde_json::Value>,
     pub files: Vec<serde_json::Value>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CreateNotebookRequest {
     #[serde(rename = "isShared", default, skip_serializing_if = "Option::is_none")]
     pub is_shared: Option<bool>,
     pub title: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CreatePageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -2388,8 +2655,10 @@ pub struct CreatePageRequest {
     )]
     pub after_page_id: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CreateQuickPageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -2404,15 +2673,19 @@ pub struct CreateQuickPageRequest {
     )]
     pub color: Option<Option<String>>,
 }
+}
 
+wire_object! {
 /// Identifier of a newly created rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CreateRuleResponse {
     pub id: i64,
 }
+}
 
+wire_object! {
 /// Shared cursor pagination envelope metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CursorPageMeta {
     #[serde(
         rename = "nextCursor",
@@ -2424,17 +2697,21 @@ pub struct CursorPageMeta {
     #[serde(rename = "hasMore")]
     pub has_more: bool,
 }
+}
 
+wire_object! {
 /// Shared cursor-based pagination query parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CursorPaginationQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DelegatePermission {
     #[serde(rename = "read")]
     Read,
@@ -2447,9 +2724,11 @@ pub enum DelegatePermission {
     #[serde(rename = "manage_calendar")]
     ManageCalendar,
 }
+}
 
+wire_object! {
 /// One append-only outbound SMTP delivery attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeliveryAttempt {
     pub n: i32,
     #[serde(deserialize_with = "deserialize_required_nullable")]
@@ -2469,9 +2748,11 @@ pub struct DeliveryAttempt {
     pub outcome: String,
     pub tls: bool,
 }
+}
 
+wire_object! {
 /// Latest per-recipient outbound delivery state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeliveryRecipient {
     pub email: String,
     pub status: RecipientStatus,
@@ -2499,8 +2780,10 @@ pub struct DeliveryRecipient {
     pub last_smtp_text: Option<String>,
     pub attempts: Vec<DeliveryAttempt>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DlpReasonKind {
     #[serde(rename = "regex")]
     Regex,
@@ -2511,8 +2794,10 @@ pub enum DlpReasonKind {
     #[serde(rename = "attachment_size")]
     AttachmentSize,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DlpReplayAction {
     #[serde(rename = "block")]
     Block,
@@ -2523,8 +2808,10 @@ pub enum DlpReplayAction {
     #[serde(rename = "notify_admin")]
     NotifyAdmin,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DlpReplayReason {
     #[serde(rename = "reasonKind")]
     pub reason_kind: DlpReasonKind,
@@ -2533,8 +2820,10 @@ pub struct DlpReplayReason {
     #[serde(rename = "hurtCount")]
     pub hurt_count: i32,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAccessRequestCreateRequest {
     #[serde(rename = "subjectKind")]
     pub subject_kind: DriveAclSubjectKind,
@@ -2558,16 +2847,20 @@ pub struct DriveAccessRequestCreateRequest {
     #[serde(rename = "idempotencyKey")]
     pub idempotency_key: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAccessRequestCreateResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
     pub status: String,
     pub replayed: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAccessRequestInput {
     #[serde(rename = "subjectKind")]
     pub subject_kind: DriveAclSubjectKind,
@@ -2589,8 +2882,10 @@ pub struct DriveAccessRequestInput {
     pub mfa_session_id: Option<String>,
     pub reason: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAccessSource {
     pub capability: DriveCapability,
     #[serde(rename = "sourceKind")]
@@ -2610,8 +2905,10 @@ pub struct DriveAccessSource {
     )]
     pub anchor_node_id: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveAccessSourceKind {
     #[serde(rename = "space_role")]
     SpaceRole,
@@ -2622,8 +2919,10 @@ pub enum DriveAccessSourceKind {
     #[serde(rename = "folder_admin")]
     FolderAdmin,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAclGrant {
     #[serde(rename = "grantId")]
     pub grant_id: String,
@@ -2675,16 +2974,20 @@ pub struct DriveAclGrant {
     #[serde(rename = "createdAt")]
     pub created_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveAclGrantScope {
     #[serde(rename = "self")]
     SelfValue,
     #[serde(rename = "subtree")]
     Subtree,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveAclMode {
     #[serde(rename = "legacy")]
     Legacy,
@@ -2693,8 +2996,10 @@ pub enum DriveAclMode {
     #[serde(rename = "acl")]
     Acl,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveAclPropagation {
     #[serde(rename = "self")]
     SelfValue,
@@ -2703,16 +3008,20 @@ pub enum DriveAclPropagation {
     #[serde(rename = "subtree")]
     Subtree,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveAclRelation {
     #[serde(rename = "direct")]
     Direct,
     #[serde(rename = "inherited")]
     Inherited,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveAclSource {
     #[serde(rename = "direct")]
     Direct,
@@ -2725,8 +3034,10 @@ pub enum DriveAclSource {
     #[serde(rename = "emergency")]
     Emergency,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAclSubject {
     pub kind: DriveAclSubjectKind,
     pub id: String,
@@ -2734,16 +3045,20 @@ pub struct DriveAclSubject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveAclSubjectKind {
     #[serde(rename = "user")]
     User,
     #[serde(rename = "group")]
     Group,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveActivityItem {
     pub id: i64,
     pub action: String,
@@ -2759,13 +3074,17 @@ pub struct DriveActivityItem {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub notes: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveActivityListResponse {
     pub items: Vec<DriveActivityItem>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAsOfItem {
     pub id: i64,
     #[serde(
@@ -2802,13 +3121,17 @@ pub struct DriveAsOfItem {
     #[serde(rename = "liveNow")]
     pub live_now: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAsOfResponse {
     pub items: Vec<DriveAsOfItem>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAuditAlarm {
     pub id: i64,
     #[serde(rename = "spaceId", deserialize_with = "deserialize_required_nullable")]
@@ -2827,15 +3150,19 @@ pub struct DriveAuditAlarm {
     #[serde(rename = "createdAt")]
     pub created_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAuditQueryResponse {
     pub items: Vec<DriveAuditRow>,
     #[serde(rename = "hasMore")]
     pub has_more: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveAuditRow {
     pub id: i64,
     #[serde(rename = "occurredAt")]
@@ -2867,8 +3194,10 @@ pub struct DriveAuditRow {
     )]
     pub notes: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveBranch {
     pub id: i64,
     pub name: String,
@@ -2896,8 +3225,10 @@ pub struct DriveBranch {
     #[serde(rename = "ffEligible")]
     pub ff_eligible: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveBranchStatus {
     #[serde(rename = "open")]
     Open,
@@ -2908,8 +3239,10 @@ pub enum DriveBranchStatus {
     #[serde(rename = "discarded")]
     Discarded,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveCapability {
     #[serde(rename = "traverse")]
     Traverse,
@@ -2936,16 +3269,20 @@ pub enum DriveCapability {
     #[serde(rename = "view_audit")]
     ViewAudit,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DriveChange {
     #[serde(rename = "nodeId")]
     pub node_id: serde_json::Value,
     pub op: String,
     pub seq: serde_json::Value,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DriveChangesResult {
     #[serde(
         rename = "cannotCalculateChanges",
@@ -2960,8 +3297,10 @@ pub struct DriveChangesResult {
     #[serde(rename = "hasMore", default, skip_serializing_if = "Option::is_none")]
     pub has_more: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveClassification {
     #[serde(rename = "regular")]
     Regular,
@@ -2970,8 +3309,10 @@ pub enum DriveClassification {
     #[serde(rename = "gxp")]
     Gxp,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveCreateAuditAlarmRequest {
     #[serde(
         rename = "spaceId",
@@ -2991,21 +3332,27 @@ pub struct DriveCreateAuditAlarmRequest {
     )]
     pub window_minutes: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveCreateBranchRequest {
     pub name: String,
     #[serde(rename = "fromVersionId")]
     pub from_version_id: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveCreateBranchResponse {
     #[serde(rename = "branchId")]
     pub branch_id: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveCreateNodeRequest {
     #[serde(rename = "spaceId")]
     pub space_id: i64,
@@ -3024,8 +3371,10 @@ pub struct DriveCreateNodeRequest {
     )]
     pub content_type: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DriveCreateSpaceRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3057,16 +3406,20 @@ pub struct DriveCreateSpaceRequest {
     )]
     pub export_policy: Option<BTreeMap<String, serde_json::Value>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveExportAction {
     #[serde(rename = "download")]
     Download,
     #[serde(rename = "print")]
     Print,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveFolderAdmin {
     #[serde(rename = "userId")]
     pub user_id: i64,
@@ -3077,8 +3430,10 @@ pub struct DriveFolderAdmin {
     #[serde(rename = "grantedAt")]
     pub granted_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveGrantCreateRequest {
     #[serde(rename = "subjectKind")]
     pub subject_kind: DriveAclSubjectKind,
@@ -3099,16 +3454,20 @@ pub struct DriveGrantCreateRequest {
     #[serde(rename = "idempotencyKey")]
     pub idempotency_key: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveGrantCreateResponse {
     #[serde(rename = "grantId")]
     pub grant_id: String,
     pub epoch: String,
     pub replayed: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveGrantInput {
     #[serde(rename = "subjectKind")]
     pub subject_kind: DriveAclSubjectKind,
@@ -3125,22 +3484,28 @@ pub struct DriveGrantInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveGrantMemberRequest {
     #[serde(rename = "userId")]
     pub user_id: i64,
     pub role: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveGrantMemberResponse {
     pub status: String,
     #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveGrantPreset {
     #[serde(rename = "viewer")]
     Viewer,
@@ -3153,23 +3518,29 @@ pub enum DriveGrantPreset {
     #[serde(rename = "custom")]
     Custom,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveGrantRevokeRequest {
     #[serde(rename = "expectedEpoch")]
     pub expected_epoch: String,
     pub reason: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveGrantRevokeResponse {
     #[serde(rename = "grantId")]
     pub grant_id: String,
     pub epoch: String,
     pub state: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveHistoryCoverage {
     pub mode: String,
     #[serde(
@@ -3181,8 +3552,10 @@ pub struct DriveHistoryCoverage {
     pub covered_sources: Vec<String>,
     pub omissions: Vec<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DriveHistoryItem {
     #[serde(rename = "occurredAt")]
     pub occurred_at: String,
@@ -3195,8 +3568,10 @@ pub struct DriveHistoryItem {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub details: Option<BTreeMap<String, serde_json::Value>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DriveHistoryResult {
     pub items: Vec<DriveHistoryItem>,
     #[serde(rename = "hasMore")]
@@ -3210,13 +3585,17 @@ pub struct DriveHistoryResult {
     #[serde(rename = "generatedAt")]
     pub generated_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveIdResponse {
     pub id: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveInheritancePreview {
     #[serde(rename = "nodeId")]
     pub node_id: String,
@@ -3237,26 +3616,34 @@ pub struct DriveInheritancePreview {
     #[serde(rename = "mayRemoveOfflineContent")]
     pub may_remove_offline_content: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveInheritancePreviewRequest {
     pub r#break: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveInheritanceSetRequest {
     pub r#break: bool,
     #[serde(rename = "expectedEpoch")]
     pub expected_epoch: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveInheritanceSetResponse {
     pub epoch: String,
     pub changed: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveLockFileRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<DriveLockMode>,
@@ -3287,16 +3674,20 @@ pub struct DriveLockFileRequest {
     )]
     pub ttl_minutes: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveLockMode {
     #[serde(rename = "soft")]
     Soft,
     #[serde(rename = "hard")]
     Hard,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveLockPresence {
     #[serde(rename = "holderId")]
     pub holder_id: i64,
@@ -3313,8 +3704,10 @@ pub struct DriveLockPresence {
     #[serde(rename = "expiresAt")]
     pub expires_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveLockRow {
     #[serde(rename = "nodeId")]
     pub node_id: i64,
@@ -3339,19 +3732,25 @@ pub struct DriveLockRow {
     )]
     pub device_label: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveLocksListResponse {
     pub locks: Vec<DriveLockRow>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveManifestChunk {
     pub sha256: String,
     pub size: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveMember {
     #[serde(rename = "userId")]
     pub user_id: i64,
@@ -3362,8 +3761,10 @@ pub struct DriveMember {
     #[serde(rename = "grantedAt")]
     pub granted_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveNode {
     pub id: i64,
     #[serde(
@@ -3413,8 +3814,10 @@ pub struct DriveNode {
     )]
     pub traverse_only: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveNodeAccess {
     #[serde(rename = "nodeId")]
     pub node_id: String,
@@ -3442,16 +3845,20 @@ pub struct DriveNodeAccess {
     pub sources: Vec<DriveAccessSource>,
     pub presets: Vec<DrivePreset>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveNodeKind {
     #[serde(rename = "folder")]
     Folder,
     #[serde(rename = "file")]
     File,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveNodeMeta {
     #[serde(rename = "nodeId")]
     pub node_id: i64,
@@ -3495,8 +3902,10 @@ pub struct DriveNodeMeta {
     #[serde(rename = "traverseOnly")]
     pub traverse_only: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveOfficeFileFamily {
     #[serde(rename = "word")]
     Word,
@@ -3505,24 +3914,30 @@ pub enum DriveOfficeFileFamily {
     #[serde(rename = "presentation")]
     Presentation,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveOfficePlatform {
     #[serde(rename = "web")]
     Web,
     #[serde(rename = "electron")]
     Electron,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DrivePatchBranchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DrivePatchNodeRequest {
     #[serde(rename = "newName", default, skip_serializing_if = "Option::is_none")]
     pub new_name: Option<String>,
@@ -3534,8 +3949,10 @@ pub struct DrivePatchNodeRequest {
     )]
     pub new_parent_id: Option<Option<i64>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DrivePreset {
     #[serde(rename = "viewer")]
     Viewer,
@@ -3546,8 +3963,10 @@ pub enum DrivePreset {
     #[serde(rename = "folder_manager")]
     FolderManager,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DrivePutVersionRequest {
     #[serde(rename = "contentSha256")]
     pub content_sha256: String,
@@ -3581,8 +4000,10 @@ pub struct DrivePutVersionRequest {
     )]
     pub branch_id: Option<Option<i64>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveQuickViewFilter {
     #[serde(rename = "shared")]
     Shared,
@@ -3591,8 +4012,10 @@ pub enum DriveQuickViewFilter {
     #[serde(rename = "requests")]
     Requests,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DriveQuickViewItem {
     pub kind: DriveQuickViewKind,
     #[serde(rename = "nodeId")]
@@ -3636,8 +4059,10 @@ pub struct DriveQuickViewItem {
     )]
     pub grant_id: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveQuickViewKind {
     #[serde(rename = "shared")]
     Shared,
@@ -3646,8 +4071,10 @@ pub enum DriveQuickViewKind {
     #[serde(rename = "request")]
     Request,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveResolveBranchRequest {
     pub verb: DriveResolveVerb,
     #[serde(
@@ -3658,8 +4085,10 @@ pub struct DriveResolveBranchRequest {
     )]
     pub new_name: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum DriveResolveVerb {
     #[serde(rename = "ff")]
     Ff,
@@ -3670,8 +4099,10 @@ pub enum DriveResolveVerb {
     #[serde(rename = "discard")]
     Discard,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveRestoreVersionRequest {
     #[serde(
         rename = "baseVersionId",
@@ -3696,8 +4127,10 @@ pub struct DriveRestoreVersionRequest {
     )]
     pub branch_id: Option<Option<i64>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveSearchItem {
     pub id: i64,
     #[serde(rename = "spaceId")]
@@ -3726,30 +4159,40 @@ pub struct DriveSearchItem {
     #[serde(rename = "createdAt")]
     pub created_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveSearchResponse {
     pub items: Vec<DriveSearchItem>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveSetDeleteProtectionRequest {
     #[serde(rename = "deleteProtected")]
     pub delete_protected: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveSetLabelRequest {
     pub label: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveSetWatchRequest {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub ops: Option<Vec<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveSpace {
     pub id: i64,
     pub name: String,
@@ -3791,8 +4234,10 @@ pub struct DriveSpace {
     )]
     pub worm_pending: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveTrashItem {
     pub id: i64,
     pub name: String,
@@ -3812,22 +4257,28 @@ pub struct DriveTrashItem {
     #[serde(rename = "sizeBytes")]
     pub size_bytes: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveTrashListResponse {
     pub items: Vec<DriveTrashItem>,
 }
+}
 
+wire_object! {
 /// One bounded, ACL-filtered folder listing at the space journal head.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveTreePage {
     pub nodes: Vec<DriveNode>,
     pub head: String,
     #[serde(rename = "hasMore")]
     pub has_more: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveVersion {
     pub id: i64,
     #[serde(
@@ -3901,8 +4352,10 @@ pub struct DriveVersion {
     #[serde(rename = "canSetDeleteProtection")]
     pub can_set_delete_protection: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveVersionProtection {
     #[serde(rename = "versionId")]
     pub version_id: i64,
@@ -3915,8 +4368,10 @@ pub struct DriveVersionProtection {
     #[serde(rename = "effectiveDeleteProtected")]
     pub effective_delete_protected: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DriveWatchRow {
     #[serde(rename = "nodeId")]
     pub node_id: i64,
@@ -3926,8 +4381,10 @@ pub struct DriveWatchRow {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub ops: Option<Vec<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EffectivePermSource {
     #[serde(rename = "roleGroupId")]
     pub role_group_id: i64,
@@ -3942,8 +4399,10 @@ pub struct EffectivePermSource {
     )]
     pub effective_scope: Option<Option<i64>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EffectivePerms {
     pub permissions: Vec<String>,
     #[serde(
@@ -3957,20 +4416,45 @@ pub struct EffectivePerms {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub consoles: Option<Vec<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+/// Implementation limits of the listener's built-in mailbox provider, independent of health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ExchangeProtocolImplementation {
+    #[serde(rename = "discovery-only")]
+    DiscoveryOnly,
+    #[serde(rename = "discovery-with-ews")]
+    DiscoveryWithEws,
+    #[serde(rename = "ews-subset")]
+    EwsSubset,
+    #[serde(rename = "qualification-only")]
+    QualificationOnly,
+    #[serde(rename = "mapi-no-support")]
+    MapiNoSupport,
+}
+}
+
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExchangeProtocolReport {
     pub surfaces: Vec<ExchangeProtocolStatus>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExchangeProtocolStatus {
     pub id: String,
     pub enabled: bool,
     pub health: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<ExchangeProtocolImplementation>,
+}
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExportRequestBody {
     #[serde(rename = "versionId")]
     pub version_id: i64,
@@ -3982,8 +4466,10 @@ pub struct ExportRequestBody {
     )]
     pub ttl_minutes: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExportRequestResult {
     pub status: String,
     #[serde(rename = "grantId", default, skip_serializing_if = "Option::is_none")]
@@ -3992,8 +4478,10 @@ pub struct ExportRequestResult {
     pub request_id: Option<i64>,
     pub token: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardingCreate {
     pub address: String,
@@ -4005,9 +4493,11 @@ pub struct ForwardingCreate {
     )]
     pub keep_original: Option<bool>,
 }
+}
 
+wire_object! {
 /// Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardingEdit {
     pub address: String,
@@ -4016,15 +4506,19 @@ pub struct ForwardingEdit {
     #[serde(rename = "observedActions")]
     pub observed_actions: Vec<serde_json::Value>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GrantDelegateRequest {
     #[serde(rename = "granteeEmail")]
     pub grantee_email: String,
     pub permission: DelegatePermission,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestAssignProfileRequest {
     #[serde(
         rename = "profileId",
@@ -4032,8 +4526,10 @@ pub struct GuestAssignProfileRequest {
     )]
     pub profile_id: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestChannelGrant {
     #[serde(rename = "channelId")]
     pub channel_id: i64,
@@ -4049,8 +4545,10 @@ pub struct GuestChannelGrant {
     )]
     pub history_floor_seq: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestDetail {
     pub id: i64,
     #[serde(rename = "displayName")]
@@ -4114,30 +4612,41 @@ pub struct GuestDetail {
     pub invite_history_has_more: bool,
     #[serde(rename = "channelGrants")]
     pub channel_grants: Vec<GuestChannelGrant>,
-    #[serde(rename = "appEntitlements")]
+    #[serde(
+        rename = "appEntitlements",
+        deserialize_with = "crate::wire::unique_rule_map"
+    )]
     pub app_entitlements: BTreeMap<String, bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestExtendRequest {
     #[serde(rename = "expiresAt")]
     pub expires_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestInviteAcceptRequest {
     pub token: String,
     pub disclosure_accepted: bool,
     pub new_password: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestInviteAcceptResponse {
     pub invited_email: String,
     pub message: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestInviteDeliveryUnconfirmedBody {
     pub code: String,
     pub retryable: bool,
@@ -4147,8 +4656,10 @@ pub struct GuestInviteDeliveryUnconfirmedBody {
     pub guest_user_id: i64,
     pub error: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestInviteDisclosureResponse {
     pub channels: Vec<String>,
     pub disclosure_text: String,
@@ -4157,8 +4668,10 @@ pub struct GuestInviteDisclosureResponse {
     pub invited_email: String,
     pub org_name: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestInviteHistoryEntry {
     #[serde(rename = "inviteId")]
     pub invite_id: String,
@@ -4178,8 +4691,10 @@ pub struct GuestInviteHistoryEntry {
     )]
     pub created_by_email: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestInviteInput {
     pub email: String,
     #[serde(rename = "displayName")]
@@ -4194,8 +4709,10 @@ pub struct GuestInviteInput {
     #[serde(rename = "expiresAt", default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestInviteMutationResult {
     #[serde(rename = "guestUserId")]
     pub guest_user_id: i64,
@@ -4210,8 +4727,10 @@ pub struct GuestInviteMutationResult {
     )]
     pub invited_email: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum GuestInviteState {
     #[serde(rename = "pending")]
     Pending,
@@ -4226,8 +4745,10 @@ pub enum GuestInviteState {
     #[serde(rename = "unknown")]
     Unknown,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestPendingInvite {
     #[serde(rename = "inviteId")]
     pub invite_id: String,
@@ -4241,8 +4762,10 @@ pub struct GuestPendingInvite {
     )]
     pub created_by_email: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestProfile {
     #[serde(rename = "hostDomainId")]
     pub host_domain_id: i64,
@@ -4275,8 +4798,10 @@ pub struct GuestProfile {
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum GuestProfileApp {
     #[serde(rename = "chat")]
     Chat,
@@ -4285,14 +4810,18 @@ pub enum GuestProfileApp {
     #[serde(rename = "meet")]
     Meet,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestProfileDomain {
     pub id: i64,
     pub name: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestProfileInput {
     #[serde(rename = "hostDomainId")]
     pub host_domain_id: i64,
@@ -4318,28 +4847,36 @@ pub struct GuestProfileInput {
     pub default_expiry_days: Option<i32>,
     pub apps: Vec<GuestProfileApp>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestReinviteInput {
     #[serde(rename = "expiresAt", default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestRevokeInviteRequest {
     #[serde(rename = "expectedInviteId")]
     pub expected_invite_id: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestSponsorOption {
     pub id: i64,
     pub email: String,
     #[serde(rename = "displayName")]
     pub display_name: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum GuestStatus {
     #[serde(rename = "invited")]
     Invited,
@@ -4350,8 +4887,10 @@ pub enum GuestStatus {
     #[serde(rename = "expired")]
     Expired,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestSummary {
     pub id: i64,
     #[serde(rename = "displayName")]
@@ -4397,14 +4936,18 @@ pub struct GuestSummary {
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestTransferRequest {
     #[serde(rename = "sponsorUserId")]
     pub sponsor_user_id: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuestTransferResult {
     #[serde(rename = "guestUserId")]
     pub guest_user_id: i64,
@@ -4415,15 +4958,19 @@ pub struct GuestTransferResult {
     #[serde(rename = "driveSpacesTransferred")]
     pub drive_spaces_transferred: i64,
 }
+}
 
+wire_object! {
 /// Public /health JSON verdict payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthStatus {
     pub status: HealthVerdict,
 }
+}
 
+wire_string_enum! {
 /// Redacted aggregate health verdict.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum HealthVerdict {
     #[serde(rename = "ok")]
     Ok,
@@ -4432,15 +4979,19 @@ pub enum HealthVerdict {
     #[serde(rename = "error")]
     Error,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImpersonateUserResponse {
     pub expires_in: i64,
     pub impersonating: bool,
     pub target_email: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportBatch {
     #[serde(rename = "batchId")]
     pub batch_id: String,
@@ -4483,8 +5034,10 @@ pub struct ImportBatch {
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportBatchList {
     pub items: Vec<ImportBatch>,
     #[serde(
@@ -4493,21 +5046,27 @@ pub struct ImportBatchList {
     )]
     pub next_cursor: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportCancel {
     #[serde(rename = "expectedRevision")]
     pub expected_revision: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImportCorrection {
     #[serde(rename = "expectedRevision")]
     pub expected_revision: i64,
     pub record: ImportRecord,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImportItem {
     #[serde(rename = "itemId")]
     pub item_id: String,
@@ -4531,8 +5090,10 @@ pub struct ImportItem {
     #[serde(rename = "rawPayload")]
     pub raw_payload: serde_json::Value,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImportItemList {
     pub items: Vec<ImportItem>,
     #[serde(
@@ -4541,8 +5102,10 @@ pub struct ImportItemList {
     )]
     pub next_cursor: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportOrigin {
     pub source: String,
     #[serde(
@@ -4563,9 +5126,11 @@ pub struct ImportOrigin {
     )]
     pub last_import_batch_id: Option<String>,
 }
+}
 
+wire_object! {
 /// Up to 2 MiB. A section target requires both IDs. Quick Notes takes neither.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImportPackage {
     #[serde(rename = "targetMode")]
     pub target_mode: String,
@@ -4583,9 +5148,11 @@ pub struct ImportPackage {
     pub target_section_id: Option<String>,
     pub items: Vec<ImportRecord>,
 }
+}
 
+wire_object! {
 /// Outlook source identity and canonical Notes v1 content. Missing identity and invalid records are quarantined. Mail references are forbidden.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImportRecord {
     #[serde(
         rename = "sourceAccountKey",
@@ -4626,8 +5193,10 @@ pub struct ImportRecord {
     )]
     pub color: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportResolution {
     #[serde(rename = "expectedRevision")]
     pub expected_revision: i64,
@@ -4639,8 +5208,10 @@ pub struct ImportResolution {
     )]
     pub expected_page_revision: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportResult {
     #[serde(rename = "batchId")]
     pub batch_id: String,
@@ -4658,17 +5229,21 @@ pub struct ImportResult {
     #[serde(rename = "pageId", default, skip_serializing_if = "Option::is_none")]
     pub page_id: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportRun {
     #[serde(rename = "expectedRevision")]
     pub expected_revision: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<i32>,
 }
+}
 
+wire_object! {
 /// Inbound message trace containing parsed Received header hops.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InboundDeliveryTrace {
     pub direction: InboundDirection,
     #[serde(rename = "hopCount")]
@@ -4691,22 +5266,28 @@ pub struct InboundDeliveryTrace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<RawMessageRef>,
 }
+}
 
+wire_string_enum! {
 /// Inbound direction discriminator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum InboundDirection {
     #[serde(rename = "inbound")]
     Inbound,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstantiatedRuleResponse {
     pub id: i64,
     pub name: String,
     pub category: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LockAcquireResult {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4725,14 +5306,17 @@ pub struct LockAcquireResult {
     )]
     pub branch_id: Option<Option<i64>>,
 }
+}
 
+wire_object! {
 /// User-scoped mailbox storage usage and quota totals in bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MailboxQuota {
     #[serde(rename = "usedBytes")]
     pub used_bytes: i64,
     #[serde(rename = "quotaBytes")]
     pub quota_bytes: i64,
+}
 }
 
 /// Discriminated inbound hop trace or outbound per-recipient delivery trace for an owned message.
@@ -4743,7 +5327,8 @@ pub enum MessageTrace {
     OutboundDeliveryTrace(OutboundDeliveryTrace),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum MfaReauthOperation {
     #[serde(rename = "totp.enroll")]
     TotpEnroll,
@@ -4764,8 +5349,10 @@ pub enum MfaReauthOperation {
     #[serde(rename = "agent.grant.widen")]
     AgentGrantWiden,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MfaReauthRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
@@ -4774,14 +5361,18 @@ pub struct MfaReauthRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ref: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MfaReauthResponse {
     pub reauth_token: String,
     pub expires_in: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MovePageRequest {
     #[serde(rename = "targetSectionId")]
     pub target_section_id: String,
@@ -4825,8 +5416,10 @@ pub struct MovePageRequest {
     )]
     pub expected_target_tree_version: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteAccess {
     pub role: NoteRole,
     #[serde(rename = "isShared")]
@@ -4840,8 +5433,10 @@ pub struct NoteAccess {
     #[serde(rename = "aclVersion")]
     pub acl_version: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteAttachment {
     pub id: String,
     pub filename: String,
@@ -4858,15 +5453,19 @@ pub struct NoteAttachment {
     pub can_remove: bool,
     pub generation: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteAttachmentList {
     pub attachments: Vec<NoteAttachment>,
     pub revision: i64,
     pub etag: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteAttribution {
     #[serde(
         rename = "createdBy",
@@ -4879,17 +5478,21 @@ pub struct NoteAttribution {
     )]
     pub updated_by: Option<NoteAuthor>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteAuthor {
     #[serde(rename = "displayName")]
     pub display_name: String,
     #[serde(rename = "isMe")]
     pub is_me: bool,
 }
+}
 
+wire_object! {
 /// Authorized live-resolved zero-copy mail reference or tombstone. Both states carry the note-side reference id so tombstones remain detachable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteMailRef {
     pub id: String,
     pub state: String,
@@ -4921,8 +5524,10 @@ pub struct NoteMailRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteMember {
     #[serde(rename = "userId")]
     pub user_id: String,
@@ -4935,17 +5540,21 @@ pub struct NoteMember {
     #[serde(rename = "canDownloadAttachments")]
     pub can_download_attachments: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteMemberList {
     pub members: Vec<NoteMember>,
     #[serde(rename = "aclVersion")]
     pub acl_version: String,
     pub etag: String,
 }
+}
 
+wire_object! {
 /// Reducer outcome payload for Notes mutations and conflict copies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteMutation {
     #[serde(
         rename = "aclVersion",
@@ -5060,9 +5669,11 @@ pub struct NoteMutation {
     #[serde(rename = "updatedAt", default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
+}
 
+wire_object! {
 /// One standard notebook accessible to the authenticated user.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteNotebook {
     pub role: NoteRole,
     #[serde(rename = "isShared")]
@@ -5081,15 +5692,19 @@ pub struct NoteNotebook {
     #[serde(rename = "sectionCount")]
     pub section_count: i64,
 }
+}
 
+wire_object! {
 /// Notes notebook list projection (`GET /api/notes/notebooks`). Quick notebooks are hidden.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteNotebookList {
     pub notebooks: Vec<NoteNotebook>,
 }
+}
 
+wire_object! {
 /// Full page projection including canonical v1 content.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NotePage {
     pub role: NoteRole,
     #[serde(rename = "isShared")]
@@ -5163,9 +5778,11 @@ pub struct NotePage {
     )]
     pub import_origin: Option<ImportOrigin>,
 }
+}
 
+wire_object! {
 /// Search hit summary. Contains no mail source data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotePageSummary {
     pub role: NoteRole,
     #[serde(rename = "isShared")]
@@ -5208,8 +5825,10 @@ pub struct NotePageSummary {
     #[serde(rename = "containerKind")]
     pub container_kind: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotePermissions {
     #[serde(rename = "canEdit")]
     pub can_edit: bool,
@@ -5220,9 +5839,11 @@ pub struct NotePermissions {
     #[serde(rename = "canAddAttachments")]
     pub can_add_attachments: bool,
 }
+}
 
+wire_object! {
 /// Quick-note card projection with live-resolved mail references.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NoteQuickItem {
     #[serde(rename = "pageId")]
     pub page_id: String,
@@ -5253,9 +5874,11 @@ pub struct NoteQuickItem {
     )]
     pub import_origin: Option<ImportOrigin>,
 }
+}
 
+wire_object! {
 /// Quick-notes list result page.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NoteQuickList {
     pub items: Vec<NoteQuickItem>,
     #[serde(
@@ -5265,8 +5888,10 @@ pub struct NoteQuickList {
     )]
     pub next_cursor: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum NoteRole {
     #[serde(rename = "owner")]
     Owner,
@@ -5275,9 +5900,11 @@ pub enum NoteRole {
     #[serde(rename = "viewer")]
     Viewer,
 }
+}
 
+wire_object! {
 /// Authorized same-source search result page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteSearchResult {
     pub items: Vec<NotePageSummary>,
     #[serde(
@@ -5287,8 +5914,10 @@ pub struct NoteSearchResult {
     )]
     pub next_cursor: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteShareConfirmation {
     pub confirmed: bool,
     #[serde(rename = "sourceRevision")]
@@ -5298,15 +5927,19 @@ pub struct NoteShareConfirmation {
     #[serde(rename = "attachmentIds")]
     pub attachment_ids: Vec<String>,
 }
+}
 
+wire_object! {
 /// Notebook/section/page tree projection. Sections carry pages in server order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NoteTree {
     pub notebook: BTreeMap<String, serde_json::Value>,
     pub sections: Vec<NoteTreeSection>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteTreePage {
     #[serde(
         rename = "createdBy",
@@ -5322,8 +5955,10 @@ pub struct NoteTreePage {
     pub title: String,
     pub revision: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoteTreeSection {
     pub id: String,
     pub title: String,
@@ -5331,8 +5966,10 @@ pub struct NoteTreeSection {
     pub tree_version: i64,
     pub pages: Vec<NoteTreePage>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OfficeChoice {
     #[serde(rename = "providerId")]
     pub provider_id: String,
@@ -5343,8 +5980,10 @@ pub struct OfficeChoice {
     #[serde(rename = "buildId", deserialize_with = "deserialize_required_nullable")]
     pub build_id: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OfficeChoicesResult {
     #[serde(rename = "fileFamily")]
     pub file_family: DriveOfficeFileFamily,
@@ -5353,8 +5992,10 @@ pub struct OfficeChoicesResult {
     pub local_open_allowed: bool,
     pub choices: Vec<OfficeChoice>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OfficeLaunchRequest {
     #[serde(rename = "baseVersionId")]
     pub base_version_id: i64,
@@ -5365,8 +6006,10 @@ pub struct OfficeLaunchRequest {
     #[serde(rename = "cohortKey")]
     pub cohort_key: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OfficeLaunchResult {
     #[serde(rename = "launchId")]
     pub launch_id: String,
@@ -5383,9 +6026,11 @@ pub struct OfficeLaunchResult {
     #[serde(rename = "editorUrl")]
     pub editor_url: String,
 }
+}
 
+wire_object! {
 /// Estimated message count and body bytes for one offline window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OfflineSizeBucket {
     pub window: OfflineWindow,
     #[serde(rename = "messageCount")]
@@ -5393,15 +6038,19 @@ pub struct OfflineSizeBucket {
     #[serde(rename = "bodyBytes")]
     pub body_bytes: i64,
 }
+}
 
+wire_object! {
 /// Server-computed offline storage size estimate across all windows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OfflineSizeEstimate {
     pub buckets: Vec<OfflineSizeBucket>,
 }
+}
 
+wire_string_enum! {
 /// Supported native offline mail cache time windows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum OfflineWindow {
     #[serde(rename = "7d")]
     V7d,
@@ -5416,40 +6065,52 @@ pub enum OfflineWindow {
     #[serde(rename = "all")]
     All,
 }
+}
 
+wire_object! {
 /// Shared offset-based pagination query parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OffsetPaginationQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OidcCompletionForm {
     pub id: String,
     pub csrf: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OidcProvider {
     pub name: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OidcProviderList {
     pub providers: Vec<OidcProvider>,
 }
+}
 
+wire_object! {
 /// Generic acknowledgement payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OkStatus {
     pub status: String,
 }
+}
 
+wire_object! {
 /// Outbound message trace containing per-recipient SMTP delivery state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OutboundDeliveryTrace {
     pub direction: OutboundDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5460,23 +6121,29 @@ pub struct OutboundDeliveryTrace {
     pub overall_status: String,
     pub recipients: Vec<DeliveryRecipient>,
 }
+}
 
+wire_string_enum! {
 /// Outbound direction discriminator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum OutboundDirection {
     #[serde(rename = "outbound")]
     Outbound,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum OutboundTlsGlobalMode {
     #[serde(rename = "opportunistic")]
     Opportunistic,
     #[serde(rename = "enforce")]
     Enforce,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OutboundTlsPolicy {
     pub enforce_domains: Vec<String>,
     pub skip_domains: Vec<String>,
@@ -5484,8 +6151,10 @@ pub struct OutboundTlsPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pqc_enabled: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PasskeyCredential {
     pub id: String,
     pub device_name: String,
@@ -5493,13 +6162,17 @@ pub struct PasskeyCredential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv_capable: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PasskeyCredentialsListResponse {
     pub credentials: Vec<PasskeyCredential>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PasswordPolicyResponse {
     #[serde(rename = "minLength")]
     pub min_length: i32,
@@ -5514,15 +6187,19 @@ pub struct PasswordPolicyResponse {
     #[serde(rename = "requireSpecial")]
     pub require_special: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PdfRedactedCopy {
     pub op: String,
     pub copy_sha256: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PdfRender {
     pub op: String,
@@ -5531,8 +6208,10 @@ pub struct PdfRender {
     pub width: u32,
     pub height: u32,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PermissionCatalogEntry {
     pub key: String,
     pub category: String,
@@ -5540,16 +6219,20 @@ pub struct PermissionCatalogEntry {
     #[serde(rename = "isSensitive")]
     pub is_sensitive: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicyHurtBreakdown {
     pub replied: i32,
     pub marked: i32,
     pub trusted: i32,
     pub rescued: i32,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicyReplayCounts {
     #[serde(rename = "totalScanned")]
     pub total_scanned: i32,
@@ -5560,16 +6243,20 @@ pub struct PolicyReplayCounts {
     #[serde(rename = "hurtBreakdown")]
     pub hurt_breakdown: PolicyHurtBreakdown,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PossessionTotpRequest {
     pub operation: MfaReauthOperation,
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ref: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PossessionWebAuthnBeginRequest {
     pub operation: MfaReauthOperation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5577,8 +6264,10 @@ pub struct PossessionWebAuthnBeginRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ref: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PossessionWebAuthnFinishRequest {
     pub id: String,
     #[serde(rename = "rawId")]
@@ -5591,8 +6280,10 @@ pub struct PossessionWebAuthnFinishRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ref: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PossessionWebAuthnFinishResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reauth_token: Option<String>,
@@ -5601,9 +6292,11 @@ pub struct PossessionWebAuthnFinishResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted: Option<bool>,
 }
+}
 
+wire_object! {
 /// RFC 9457 Problem Details payload returned by Setjoin HTTP edge handlers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProblemDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#type: Option<String>,
@@ -5625,8 +6318,10 @@ pub struct ProblemDetails {
     #[serde(rename = "holderId", default, skip_serializing_if = "Option::is_none")]
     pub holder_id: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProtectedRuleMatch {
     #[serde(rename = "messageId")]
     pub message_id: i64,
@@ -5637,8 +6332,10 @@ pub struct ProtectedRuleMatch {
     pub subject: String,
     pub reasons: Vec<RuleProtectionReason>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PstBatchOptions {
     #[serde(
@@ -5654,8 +6351,10 @@ pub struct PstBatchOptions {
     )]
     pub batch_size: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PstBatchReport {
     pub imported: u64,
     pub skipped_duplicate: u64,
@@ -5664,23 +6363,29 @@ pub struct PstBatchReport {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub preview: Option<PstPreview>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PstPreview {
     pub imports: u64,
     pub duplicates: u64,
     pub corrupt: u64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PushStatusRequest {
     pub nonce: String,
     pub mfa_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpop_jwk: Option<BTreeMap<String, serde_json::Value>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PushStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<bool>,
@@ -5691,8 +6396,10 @@ pub struct PushStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PutVersionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed: Option<bool>,
@@ -5712,8 +6419,10 @@ pub struct PutVersionResult {
     #[serde(rename = "wormPending")]
     pub worm_pending: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QuickPageFromMailRequest {
     #[serde(rename = "mailboxId")]
     pub mailbox_id: i64,
@@ -5734,30 +6443,37 @@ pub struct QuickPageFromMailRequest {
     )]
     pub color: Option<Option<String>>,
 }
+}
 
+wire_object! {
 /// Reference to the raw RFC 5322 message download.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RawMessageRef {
     pub url: String,
     #[serde(rename = "sizeBytes")]
     pub size_bytes: i64,
 }
+}
 
+wire_object! {
 /// Public /ready JSON payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadyStatus {
     pub status: ReadyVerdict,
+}
 }
 
 /// Exact readiness verdict literal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub enum ReadyVerdict {
     #[serde(rename = "ok")]
     Ok,
 }
 
+wire_string_enum! {
 /// Latest per-recipient outbound delivery status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RecipientStatus {
     #[serde(rename = "delivered")]
     Delivered,
@@ -5768,13 +6484,17 @@ pub enum RecipientStatus {
     #[serde(rename = "queued")]
     Queued,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RenameRequest {
     pub title: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolveBranchResult {
     pub verb: DriveResolveVerb,
     #[serde(
@@ -5788,8 +6508,10 @@ pub struct ResolveBranchResult {
     )]
     pub new_node_id: Option<i64>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedRuleTemplate {
     pub id: i64,
     pub name: String,
@@ -5798,9 +6520,11 @@ pub struct ResolvedRuleTemplate {
     pub actions: Vec<RuleAction>,
     pub parameters: Vec<RuleTemplateParameter>,
 }
+}
 
+wire_string_enum! {
 /// How far back a retroactive rule sweep reaches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RetroWindow {
     #[serde(rename = "90d")]
     V90d,
@@ -5809,9 +6533,11 @@ pub enum RetroWindow {
     #[serde(rename = "all")]
     All,
 }
+}
 
+wire_string_enum! {
 /// Accepted retroactive sweep window wire value; empty string defaults server-side to 90d.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RetroWindowInput {
     #[serde(rename = "90d")]
     V90d,
@@ -5822,22 +6548,28 @@ pub enum RetroWindowInput {
     #[serde(rename = "")]
     Empty,
 }
+}
 
+wire_object! {
 /// Agent grant revocation confirmation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RevokeAgentGrantResponse {
     pub revoked: bool,
     #[serde(rename = "grantId")]
     pub grant_id: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleDetail {
     pub role: AdminRole,
     pub members: Vec<RoleMember>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RoleMember {
     #[serde(rename = "userId")]
     pub user_id: i64,
@@ -5885,21 +6617,25 @@ pub struct RoleMember {
     #[serde(rename = "setName", default, skip_serializing_if = "Option::is_none")]
     pub set_name: Option<String>,
 }
+}
 
+wire_object! {
 /// A rule-engine action executed when conditions match.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleAction {
     pub r#type: String,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_non_null"
+        deserialize_with = "crate::wire::rule_params"
     )]
     pub params: Option<BTreeMap<String, String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleConditionGroup {
     #[serde(
@@ -5910,8 +6646,10 @@ pub struct RuleConditionGroup {
     pub operator: Option<RuleConditionOperator>,
     pub conditions: Vec<RuleConditionNode>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleConditionLeaf {
     pub field: String,
@@ -5923,6 +6661,7 @@ pub struct RuleConditionLeaf {
     )]
     pub value: Option<RuleConditionValue>,
 }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -5931,11 +6670,16 @@ pub enum RuleConditionNode {
     RuleConditionLeaf(RuleConditionLeaf),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RuleConditionOperator {
-    AND,
-    OR,
-    NOT,
+    #[serde(rename = "AND")]
+    And,
+    #[serde(rename = "OR")]
+    Or,
+    #[serde(rename = "NOT")]
+    Not,
+}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5952,11 +6696,12 @@ pub enum RuleConditionValue {
     String(String),
     Boolean(bool),
     Int64(i64),
-    Float64(f64),
+    Float64(#[serde(serialize_with = "crate::wire::finite_float")] f64),
 }
 
+wire_object! {
 /// Payload to create a personal mail rule.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleInput {
     pub name: String,
     #[serde(
@@ -5988,8 +6733,10 @@ pub struct RuleInput {
     )]
     pub stop_processing: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RuleProtectionReason {
     #[serde(rename = "replied")]
     Replied,
@@ -6000,16 +6747,20 @@ pub enum RuleProtectionReason {
     #[serde(rename = "rescued")]
     Rescued,
 }
+}
 
+wire_object! {
 /// Only the proposed personal program is required. The primary mailbox comes from the authenticated user.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleReplayInput {
     pub conditions: RuleConditionProgram,
     pub actions: Vec<RuleAction>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleReplayMatch {
     #[serde(rename = "messageId")]
     pub message_id: i64,
@@ -6019,8 +6770,10 @@ pub struct RuleReplayMatch {
     pub from_addr: String,
     pub subject: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleReplayResult {
     #[serde(rename = "totalScanned")]
@@ -6039,8 +6792,10 @@ pub struct RuleReplayResult {
     )]
     pub suggested_exception: Option<RuleConditionGroup>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleTemplate {
     pub id: i64,
     pub name: String,
@@ -6056,8 +6811,10 @@ pub struct RuleTemplate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleTemplateInput {
     pub name: String,
     #[serde(
@@ -6089,17 +6846,25 @@ pub struct RuleTemplateInput {
     )]
     pub sort_order: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleTemplateParameter {
     pub key: String,
     pub label: String,
     pub r#type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
     pub required: Option<bool>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleTemplateUpdateInput {
     #[serde(
         default,
@@ -6151,15 +6916,19 @@ pub struct RuleTemplateUpdateInput {
     )]
     pub sort_order: Option<i32>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleTemplateVisibility {
     #[serde(rename = "userId", deserialize_with = "deserialize_required_nullable")]
     pub user_id: Option<i64>,
     pub hidden: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleTemplateVisibilityInput {
     #[serde(
         rename = "userId",
@@ -6175,9 +6944,11 @@ pub struct RuleTemplateVisibilityInput {
     )]
     pub hidden: Option<bool>,
 }
+}
 
+wire_object! {
 /// Omitted fields retain their stored values.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleUpdateInput {
     #[serde(
         default,
@@ -6224,9 +6995,11 @@ pub struct RuleUpdateInput {
     )]
     pub stop_processing: Option<bool>,
 }
+}
 
+wire_string_enum! {
 /// Where a mail rule executes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum RunOn {
     #[serde(rename = "server")]
     Server,
@@ -6235,8 +7008,10 @@ pub enum RunOn {
     #[serde(rename = "both")]
     Both,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SavePageRequest {
     #[serde(rename = "baseRevision")]
     pub base_revision: i64,
@@ -6246,16 +7021,20 @@ pub struct SavePageRequest {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub color: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetMyDefaultRequest {
     pub audience: SharingAudience,
     #[serde(rename = "audienceRef")]
     pub audience_ref: i64,
     pub level: SharingLevel,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetNoteMemberRequest {
     #[serde(rename = "userId")]
     pub user_id: String,
@@ -6265,8 +7044,10 @@ pub struct SetNoteMemberRequest {
     #[serde(rename = "expectedAclVersion")]
     pub expected_acl_version: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SharingAudience {
     #[serde(rename = "everyone")]
     Everyone,
@@ -6275,8 +7056,10 @@ pub enum SharingAudience {
     #[serde(rename = "group")]
     Group,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SharingCalendarGrant {
     #[serde(rename = "calendarId")]
     pub calendar_id: i64,
@@ -6288,8 +7071,10 @@ pub struct SharingCalendarGrant {
     pub user_name: String,
     pub level: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SharingDefault {
     pub id: i64,
     #[serde(rename = "ownerScope")]
@@ -6299,13 +7084,17 @@ pub struct SharingDefault {
     pub audience_ref: i64,
     pub level: SharingLevel,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SharingDefaultIdResponse {
     pub id: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SharingDelegate {
     #[serde(rename = "userId")]
     pub user_id: i64,
@@ -6315,8 +7104,10 @@ pub struct SharingDelegate {
     #[serde(rename = "grantedAt")]
     pub granted_at: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SharingLevel {
     #[serde(rename = "none")]
     None,
@@ -6325,8 +7116,10 @@ pub enum SharingLevel {
     #[serde(rename = "read")]
     Read,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SharingOverview {
     pub delegates: Vec<SharingDelegate>,
     #[serde(rename = "calendarGrants")]
@@ -6338,8 +7131,10 @@ pub struct SharingOverview {
     #[serde(rename = "defaultsEnabled")]
     pub defaults_enabled: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SharingOwnerScope {
     #[serde(rename = "org")]
     Org,
@@ -6350,8 +7145,10 @@ pub enum SharingOwnerScope {
     #[serde(rename = "user")]
     User,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SidecarEntry {
     pub state: String,
     #[serde(deserialize_with = "deserialize_required_nullable")]
@@ -6365,16 +7162,20 @@ pub struct SidecarEntry {
     pub forbidden_dep_classes: Vec<String>,
     pub qualification_status: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SidecarState {
     pub state: String,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub digest: Option<String>,
     pub revision: u64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SidecarUpdate {
     pub state: String,
@@ -6386,38 +7187,50 @@ pub struct SidecarUpdate {
     )]
     pub digest: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SodModeConflictBody {
     pub error: String,
     pub violations: Vec<SodViolation>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SodModeSetRequest {
     pub enabled: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SodModeSetResponse {
     pub enabled: bool,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SodModeStatus {
     pub enabled: bool,
     pub violations: Vec<SodViolation>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SodViolation {
     #[serde(rename = "violationType")]
     pub violation_type: String,
     pub subject: String,
     pub detail: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SwitchCategory {
     #[serde(rename = "protocol")]
     Protocol,
@@ -6426,24 +7239,30 @@ pub enum SwitchCategory {
     #[serde(rename = "security_policy")]
     SecurityPolicy,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SwitchChangeMode {
     #[serde(rename = "live")]
     Live,
     #[serde(rename = "disconnect-live-clients")]
     DisconnectLiveClients,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SwitchDisableBehavior {
     #[serde(rename = "immediate")]
     Immediate,
     #[serde(rename = "stop-admission-drain-existing")]
     StopAdmissionDrainExisting,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SwitchReadiness {
     #[serde(rename = "ready")]
     Ready,
@@ -6452,14 +7271,18 @@ pub enum SwitchReadiness {
     #[serde(rename = "unknown")]
     Unknown,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SwitchSidecar {
     pub name: SwitchSidecarName,
     pub status: SwitchReadiness,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SwitchSidecarName {
     LiveKit,
     Egress,
@@ -6467,8 +7290,10 @@ pub enum SwitchSidecarName {
     FunASR,
     Collabora,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_string_enum! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SwitchSource {
     #[serde(rename = "database")]
     Database,
@@ -6477,19 +7302,26 @@ pub enum SwitchSource {
     #[serde(rename = "default")]
     Default,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SwitchUpdate {
     pub enabled: bool,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemplateBindings {
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Option<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TemplateBindings {
+    #[serde(flatten)]
+    #[serde(deserialize_with = "crate::wire::unique_rule_map")]
+    pub extra: BTreeMap<String, Option<String>>,
+}
+}
+
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TotpConfirmRequest {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6497,8 +7329,10 @@ pub struct TotpConfirmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_id: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TotpEnrollConfirmRequest {
     pub code: String,
     pub mfa_token: String,
@@ -6507,47 +7341,61 @@ pub struct TotpEnrollConfirmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_id: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TotpEnrollSetupRequest {
     pub mfa_token: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TotpRemoveBeginRequest {
     pub password: String,
     pub code: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TotpRemoveBeginResponse {
     pub step_up_token: String,
     pub expires_in: i64,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TotpRemoveRequest {
     pub step_up_token: String,
     pub confirm: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TotpSetupResponse {
     pub provisioning_uri: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_id: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TotpVerifyRequest {
     pub code: String,
     pub mfa_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpop_jwk: Option<BTreeMap<String, serde_json::Value>>,
 }
+}
 
+wire_object! {
 /// Authentication mechanism verification outcome.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TraceAuthResult {
     pub result: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6555,9 +7403,11 @@ pub struct TraceAuthResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
 }
+}
 
+wire_object! {
 /// Aggregate SPF/DKIM/DMARC/ARC verification outcomes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TraceAuthResults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spf: Option<TraceAuthResult>,
@@ -6568,18 +7418,22 @@ pub struct TraceAuthResults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arc: Option<TraceAuthResult>,
 }
+}
 
+wire_string_enum! {
 /// Direction of a traced message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum TraceDirection {
     #[serde(rename = "inbound")]
     Inbound,
     #[serde(rename = "outbound")]
     Outbound,
 }
+}
 
+wire_object! {
 /// A parsed Received header hop for an inbound message trace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TraceHop {
     pub index: i32,
     #[serde(rename = "fromHost", default, skip_serializing_if = "Option::is_none")]
@@ -6609,9 +7463,11 @@ pub struct TraceHop {
     #[serde(rename = "rawLine", default, skip_serializing_if = "Option::is_none")]
     pub raw_line: Option<String>,
 }
+}
 
+wire_object! {
 /// Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateAgentGrantRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6631,9 +7487,11 @@ pub struct UpdateAgentGrantRequest {
     )]
     pub reauth_token: Option<String>,
 }
+}
 
+wire_object! {
 /// A user-owned personal mail rule.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UserRule {
     pub id: i64,
     #[serde(rename = "mailboxId")]
@@ -6656,9 +7514,11 @@ pub struct UserRule {
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
+}
 
+wire_object! {
 /// User view preferences JSON document (preserves additional sibling preference keys and explicit nulls).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ViewPreferences {
     #[serde(
         rename = "defaultView",
@@ -6710,10 +7570,24 @@ pub struct ViewPreferences {
     )]
     pub offline_window: Option<Option<String>>,
     #[serde(flatten)]
+    #[serde(deserialize_with = "crate::wire::unique_rule_map")]
+    #[serde(serialize_with = "crate::wire::preference_extras")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) const TYPED_PREFERENCE_FIELDS: &[&str] = &[
+    "defaultView",
+    "readingPane",
+    "senderImages",
+    "extSenderWarning",
+    "smartMute",
+    "undoSendDelay",
+    "offlineWindow",
+];
+
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebAuthnAssertionPayload {
     #[serde(rename = "authenticatorData")]
     pub authenticator_data: String,
@@ -6728,24 +7602,30 @@ pub struct WebAuthnAssertionPayload {
     )]
     pub user_handle: Option<Option<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebAuthnAttestationPayload {
     #[serde(rename = "attestationObject")]
     pub attestation_object: String,
     #[serde(rename = "clientDataJSON")]
     pub client_data_json: String,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebAuthnBeginOptionsResponse {
     #[serde(rename = "publicKey", default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebAuthnLoginFinishRequest {
     pub id: String,
     #[serde(rename = "rawId")]
@@ -6755,8 +7635,10 @@ pub struct WebAuthnLoginFinishRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpop_jwk: Option<BTreeMap<String, serde_json::Value>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebAuthnLoginFinishResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
@@ -6779,8 +7661,10 @@ pub struct WebAuthnLoginFinishResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<String>>,
 }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+wire_object! {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebAuthnRegisterFinishRequest {
     pub id: String,
     #[serde(rename = "rawId")]
@@ -6789,6 +7673,7 @@ pub struct WebAuthnRegisterFinishRequest {
     pub response: WebAuthnAttestationPayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reauth_token: Option<String>,
+}
 }
 
 /// OpenAPI 3.1 contract version embedded at generation time.

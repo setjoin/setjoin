@@ -62,6 +62,26 @@ describe('PPTX presenter console', () => {
 		expect(onPauseChange).not.toHaveBeenCalled();
 	});
 
+	it.each([0, null, ''])('excludes slides with malformed visibility %j from frames and navigation', async hidden => {
+		const draft = { ...slides[1], hidden: hidden as unknown as boolean };
+		const { onSlideChange } = setup({ slides: [draft, { ...slides[0], hidden: false }, slides[2]] });
+		expect(current()).toHaveTextContent('Opening');
+		expect(screen.queryByText('Do not present')).toBeNull();
+		expect(button('Previous')).toBeDisabled();
+		await fireEvent.click(button('Jump to slide'));
+		expect(screen.queryByRole('button', { name: /Internal draft/ })).toBeNull();
+		await fireEvent.click(button('Slide 3 Results'));
+		expect(onSlideChange).toHaveBeenCalledExactlyOnceWith(2);
+	});
+
+	it('keeps jump targets distinct by deck index when slide IDs repeat', async () => {
+		const { onSlideChange } = setup({ slides: [slides[0], { ...slides[2], id: slides[0].id }] });
+		await fireEvent.click(button('Jump to slide'));
+		await fireEvent.click(button('Slide 2 Results'));
+		expect(onSlideChange).toHaveBeenCalledExactlyOnceWith(1);
+		expect(current()).toHaveTextContent('Results');
+	});
+
 	it('navigates visible slides by deck index, updates notes and stops at both ends', async () => {
 		const { onSlideChange } = setup();
 		expect(button('Previous')).toBeDisabled();
@@ -82,10 +102,11 @@ describe('PPTX presenter console', () => {
 		expect(onSlideChange.mock.calls).toEqual([[2], [3], [4], [3], [2]]);
 	});
 
-	it('keeps host-controlled values until the host accepts a change', async () => {
+	it.each([false, 'false'])('requires host confirmation to pause or blank the screen from %j', async flag => {
 		const { rerender, onSlideChange, onBlackScreenChange, onPauseChange } = setup({
-			currentIndex: 0, blackScreen: false, paused: false,
+			currentIndex: 0, blackScreen: flag as boolean, paused: flag as boolean,
 		});
+		expect(screen.getByRole('status')).not.toHaveTextContent(/Timer paused|Audience screen is black/);
 		await key('ArrowRight');
 		await key('b');
 		await fireEvent.click(button('Pause timer'));

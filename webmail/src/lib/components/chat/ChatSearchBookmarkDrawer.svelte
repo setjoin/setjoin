@@ -1,13 +1,14 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy, tick } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { listSaves, searchMessages, toggleSave } from '$lib/chat/api';
 	import type { ChatMessage, ChatSearchFilters, Conversation, RosterMember } from '$lib/chat/api';
 	import { Button, Checkbox, Drawer, Input, ListSkeleton, Select } from '$lib/components/ui';
 	import { formatDateTime, locale, t } from '$lib/i18n';
 	import { authGeneration } from '$lib/stores/auth';
+	import { snippet, validateSearchPage } from './messagePreview';
 
 	let {
 		open = true, channels, senders, onClose, onJump, onCreateFollowUpTask,
@@ -55,7 +56,9 @@
 	let searchPhase = $state<Phase>('idle');
 	let pendingBookmark = $state<number | null>(null);
 	let bookmarkError = $state(false);
-	const session = $derived({ open, generation: $authGeneration });
+	const drawerOpen = $derived(open);
+	const session = $derived({ open: drawerOpen, generation: $authGeneration });
+	let bookmarkGeneration: number | undefined;
 	const criteria = $derived({ query: query.trim(), channel, sender, hasAttachment });
 	let submitted = $state.raw<typeof criteria>();
 	const searching = $derived(activeTab === 'results');
@@ -73,9 +76,10 @@
 		submitted = undefined;
 		hits = [];
 		saved = [];
-		pendingBookmark = null;
+		if (bookmarkGeneration !== session.generation) pendingBookmark = null;
 		bookmarkError = false;
-		void loadSaved();
+		if (untrack(() => pendingBookmark) === null) void loadSaved();
+		else savedPhase = 'loading';
 		void tick().then(focusPanel);
 	});
 
@@ -95,6 +99,7 @@
 		try {
 			const messages = await listSaves();
 			if (owner !== session) return;
+			validateSearchPage(messages, {});
 			saved = messages;
 			savedPhase = 'ready';
 		} catch {
@@ -115,6 +120,7 @@
 		try {
 			const messages = await searchMessages(request.query, filters);
 			if (owner !== session || submitted !== request) return;
+			validateSearchPage(messages, filters);
 			hits = messages;
 			searchPhase = 'ready';
 		} catch {
@@ -125,6 +131,7 @@
 	async function toggle(message: ChatMessage, button: HTMLButtonElement) {
 		if (pendingBookmark !== null || savedPhase !== 'ready') return;
 		const owner = session;
+		bookmarkGeneration = owner.generation;
 		pendingBookmark = message.messageId;
 		bookmarkError = false;
 		function beforeRemoval() {
@@ -144,7 +151,10 @@
 			beforeRemoval();
 			await loadSaved();
 		} finally {
-			if (owner === session) pendingBookmark = null;
+			if (!destroyed && owner.generation === session.generation) {
+				pendingBookmark = null;
+				if (session.open && owner !== session) void loadSaved();
+			}
 		}
 	}
 
@@ -169,8 +179,8 @@
 
 	// Keep context around late matches. Captured odd segments are always plain text.
 	function excerpt(message: ChatMessage, term: string) {
-		if (message.deletedAt) return [t('chat.row.deleted')];
-		const body = message.body || (message.msgType === 'voice' ? t('chat.list.voiceMessage') : t('chat.attach.list'));
+		const body = snippet(message) || t('chat.attach.list');
+		if (message.deletedAt != null || message.spamQuarantined) return [body];
 		const pattern = term ? new RegExp('(' + term.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&') + ')', 'iu') : null;
 		const index = pattern ? body.search(pattern) : -1;
 		const start = Math.max(0, index - 64);
@@ -305,7 +315,7 @@
 								<div class="actions">
 									<Button variant="secondary" aria-label={copy.jump + ' · ' + context}
 										onclick={() => onJump(message.channelId, message.seq)}>{copy.jump}</Button>
-									{#if onCreateFollowUpTask && !message.deletedAt}
+									{#if onCreateFollowUpTask && !message.deletedAt && !message.spamQuarantined}
 										<Button variant="ghost" aria-label={copy.task + ' · ' + context}
 											onclick={() => onCreateFollowUpTask?.(message)}>
 											<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24">

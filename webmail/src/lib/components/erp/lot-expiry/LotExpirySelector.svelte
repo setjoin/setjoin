@@ -71,16 +71,18 @@
 		quantity: new Intl.NumberFormat(localeCode(), { maximumSignificantDigits: 17 }),
 	});
 
-	let today = $state(new Date().toISOString().slice(0, 10));
-	let selected = $state.raw<{ scope: StockScope; stock: TrackedStock } | null>(null);
+	let checkedAt = $state.raw(new SvelteDate(Date.now()));
+	let selected = $state.raw<{ scope: StockScope; row: LotChoice } | null>(null);
 	const scope = $derived(stockScope(enabled, activeCompanyId, identityId));
-	const inventory = $derived(scope && scopedLots(stock, scope, today));
+	const inventory = $derived(scope && scopedLots(stock, scope, checkedAt.toISOString().slice(0, 10)));
 	const choices = $derived(inventory?.choices);
 	const revokedCount = $derived(inventory?.revokedCount ?? 0);
 	const first = $derived(choices?.[0]?.blocked === null ? choices[0] : null);
-	const picked = $derived(selected?.scope === scope
-		? choices?.find(row => row.stock === selected?.stock && !row.blocked)
-		: undefined);
+	const picked = $derived(selected && selected.scope === scope ? eligibleChoice(selected.row) : undefined);
+
+	function eligibleChoice(row: LotChoice) {
+		return choices?.find(current => current.stock === row.stock && current.key === row.key && !current.blocked);
+	}
 
 	$effect.pre(() => {
 		if (selected && !picked) selected = null;
@@ -90,9 +92,9 @@
 		if (!scope) return;
 		let timer: number;
 		function refresh() {
-			const now = new SvelteDate(Date.now());
-			today = now.toISOString().slice(0, 10);
-			const midnight = now.setUTCHours(24, 0, 0, 0);
+			const now = Date.now();
+			checkedAt = new SvelteDate(now);
+			const midnight = new SvelteDate(now).setUTCHours(24, 0, 0, 0);
 			timer = window.setTimeout(refresh, Math.max(1, midnight - Date.now()));
 		}
 		refresh();
@@ -101,12 +103,12 @@
 
 	function pick(row: LotChoice) {
 		const item = row.stock;
-		// A suspended tab can resume after midnight before the timer has run.
-		today = new Date().toISOString().slice(0, 10);
+		// Recheck retained stock on every pick. Reservations can change within the same UTC day.
+		checkedAt = new SvelteDate(Date.now());
 		if (!scope || item.companyId !== scope.companyId || item.identityId !== scope.identityId ||
 			item.revoked !== false || picked?.stock === item) return;
-		if (!choices?.some(current => current.stock === item && !current.blocked)) return;
-		selected = { scope, stock: item };
+		if (!eligibleChoice(row)) return;
+		selected = { scope, row };
 		onPick?.(item);
 	}
 </script>
@@ -133,8 +135,9 @@
 			</p>
 			{#if choices?.length || revokedCount}
 				<ol>
-					{#each choices ?? [] as row, index (row.stock.tracking + ':' + row.stock.number)}
+					{#each choices ?? [] as row, index (JSON.stringify([scope, row.key]))}
 						{@const item = row.stock}
+						{@const available = row.stock.available}
 						{@const name = text[item.tracking] + ' ' + item.number}
 						{@const description = uid + '-stock-' + index}
 						<li>
@@ -144,8 +147,8 @@
 									{#if row.expiry !== null}
 										<span>{text.expiry} <time datetime={item.expiresOn}>{text.date.format(row.expiry)}</time></span>
 									{/if}
-									{#if Number.isFinite(item.available)}
-										<span>{text.available} {text.quantity.format(item.available)}</span>
+									{#if Number.isFinite(available)}
+										<span>{text.available} {text.quantity.format(available)}</span>
 									{/if}
 								</div>
 							</div>

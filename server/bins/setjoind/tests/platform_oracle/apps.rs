@@ -137,7 +137,7 @@ fn catalog(label: &str, rows: &[Value]) -> Result<Value, BoxError> {
  "managedDeliveryEnabled":false,"allowedActions":[]});
     let mut revisions = vec![];
     let mut operations = vec![];
-    if matches!(label, "success" | "scoped" | "installed") {
+    if matches!(label, "success" | "installed") {
         let row = rows
             .iter()
             .find(|r| r["revision"] == 1)
@@ -146,7 +146,7 @@ fn catalog(label: &str, rows: &[Value]) -> Result<Value, BoxError> {
       "state":"installed_inactive","imageReference":"registry.example/code:1","imageDigest":format!("sha256:{DIGEST}"),"runtimeConfig":{},"artifactReceipt":{},
       "createdAt":row["created"],"updatedAt":row["updated"]}));
     }
-    if matches!(label, "success" | "scoped" | "active-operation") {
+    if matches!(label, "success" | "active-operation") {
         let row = rows
             .iter()
             .find(|r| r["id"] == OP)

@@ -45,9 +45,18 @@
 	}
 
 	// Reset when (re)opened for a role: default to the largest allowed preset.
+	let prevKey: number | undefined;
+	let generation = 0;
 	$effect(() => {
-		const allowed = DURATION_PRESETS.filter((p) => p <= role.policy.maxDurationMinutes);
-		selectedMinutes = allowed.length ? allowed[allowed.length - 1] : role.policy.maxDurationMinutes;
+		const key = role.roleGroupId;
+		if (key === prevKey && selectedMinutes <= max) return;
+		const allowed = DURATION_PRESETS.filter((p) => p <= max);
+		selectedMinutes = allowed.length ? allowed[allowed.length - 1] : max;
+		if (key === prevKey) return;
+		prevKey = key;
+		generation++;
+		submitting = false;
+		refreshing = false;
 		reason = '';
 		inlineError = '';
 		unconfirmed = false;
@@ -78,6 +87,7 @@
 			reasonEl?.focus();
 			return;
 		}
+		const request = generation;
 		submitting = true;
 		inlineError = '';
 		try {
@@ -86,32 +96,35 @@
 				selectedMinutes,
 				reason.trim() || undefined
 			);
-			if (disposed) return;
+			if (disposed || request !== generation) return;
 			if ('pendingApproval' in result) {
 				onActivated(result);
 				return;
 			}
-			// A delayed receipt may already have expired. Recheck instead of resubmitting.
-			if (Date.parse(result.activatedUntil) <= Date.now()) {
+			const expires = Date.parse(result.activatedUntil);
+			// D6 cold-start: re-mint the token before the console is treated as active.
+			if (result.tokenRefreshRequired && expires > Date.now()) {
+				refreshing = true;
+				await refreshSession();
+				if (disposed || request !== generation) return;
+			}
+			if (!Number.isFinite(expires) || expires <= Date.now()) {
 				unconfirmed = true;
 				inlineError = t('admin.jit.activation_unconfirmed');
 				return;
 			}
-			// D6 cold-start: re-mint the token before the console is treated as active.
-			if (result.tokenRefreshRequired) {
-				refreshing = true;
-				await refreshSession();
-			}
-			if (!disposed) onActivated(result);
+			onActivated(result);
 		} catch (e) {
-			if (disposed) return;
+			if (disposed || request !== generation) return;
 			const status = getUnavailableStatus(e);
 			// A refused request can be corrected. A lost acknowledgement cannot be safely replayed.
 			unconfirmed = refreshing || (status !== 400 && status !== 403);
 			inlineError = unconfirmed ? t('admin.jit.activation_unconfirmed') : parseError(e).message;
 		} finally {
-			submitting = false;
-			refreshing = false;
+			if (request === generation) {
+				submitting = false;
+				refreshing = false;
+			}
 		}
 	}
 

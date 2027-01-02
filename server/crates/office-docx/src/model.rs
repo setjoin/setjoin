@@ -4,7 +4,10 @@
 //! fragments so an edit never has to understand or reserialize formatting it
 //! does not own. Only text and its exposed whitespace nodes are rewritten.
 
-use crate::error::{EditError, OpenError};
+use std::sync::Arc;
+
+use crate::error::{EditError, OpenError, SaveError};
+use crate::style_cascade::Visibility;
 
 /// Which run formatting properties this slice understands well enough to
 /// expose to callers. The raw `w:rPr` fragment is also preserved verbatim and
@@ -102,8 +105,8 @@ impl RunDraft {
 ///
 /// Only the paragraph style reference is exposed; spacing, indentation and
 /// other properties come from the referenced style, the document defaults or
-/// stay unset. A style id is written verbatim (XML-escaped) and is not
-/// resolved against `word/styles.xml` by this crate.
+/// stay unset. A style id is written verbatim (XML-escaped). Display and
+/// layout resolve supported properties against `word/styles.xml`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParagraphFormat {
     /// `w:pStyle w:val` of the new paragraph; `None` leaves its default style.
@@ -146,6 +149,8 @@ pub struct Run {
     pub(crate) open_tag: String,
     pub(crate) qname: String,
     pub(crate) rpr_raw: Option<String>,
+    // Items remain intact for lossless editing even when display omits them.
+    pub(crate) hidden: bool,
     pub(crate) items: Vec<RunItem>,
     pub(crate) style: RunStyle,
     pub(crate) raw: String,
@@ -153,10 +158,13 @@ pub struct Run {
 }
 
 impl Run {
-    /// Text of the run. A `w:tab` is returned as `\t`; a plain `w:br`/`w:cr`
+    /// Visible text of the run. A `w:tab` is returned as `\t`; a plain `w:br`/`w:cr`
     /// is returned as `\n`.
     pub fn text(&self) -> String {
         let mut out = String::new();
+        if self.hidden {
+            return out;
+        }
         for item in &self.items {
             item.push_text(&mut out);
         }
@@ -175,6 +183,7 @@ impl Run {
             open_tag: format!("<{qname}>"),
             qname,
             rpr_raw: None,
+            hidden: false,
             items,
             style: RunStyle::default(),
             raw: String::new(),
@@ -192,12 +201,18 @@ impl Run {
         draft: &RunDraft,
         originals: &[Run],
         paragraph: Option<usize>,
+        visibility: Option<&Visibility>,
+        paragraph_style: Option<&str>,
     ) -> Result<Self, EditError> {
         let items = parse_edit_text(&draft.text)?;
         let qname = qualified(w_prefix, "r");
         let mut open_tag = format!("<{qname}");
-        let (rpr_raw, style) = match &draft.format {
-            RunFormat::Plain => (None, RunStyle::default()),
+        let (rpr_raw, style, hidden) = match &draft.format {
+            RunFormat::Plain => (
+                None,
+                RunStyle::default(),
+                inherited_hidden(visibility, paragraph_style, None)?,
+            ),
             RunFormat::Keep(index) => {
                 let Some(original) = originals.get(*index) else {
                     return Err(EditError::KeepRunOutOfRange {
@@ -209,20 +224,45 @@ impl Run {
                 if original.rpr_raw.is_some() {
                     original.push_namespace_declarations(&mut open_tag)?;
                 }
-                (original.rpr_raw.clone(), original.style.clone())
+                (
+                    original.rpr_raw.clone(),
+                    original.style.clone(),
+                    original.hidden,
+                )
             }
-            RunFormat::Styled(style) => (Some(render_run_style(w_prefix, style)?), style.clone()),
+            RunFormat::Styled(style) => (
+                Some(render_run_style(w_prefix, style)?),
+                style.clone(),
+                inherited_hidden(visibility, paragraph_style, style.run_style.as_deref())?,
+            ),
         };
         open_tag.push('>');
         Ok(Self {
             open_tag,
             qname,
             rpr_raw,
+            hidden,
             items,
             style,
             raw: String::new(),
             dirty: true,
         })
+    }
+
+    /// Siblings share paragraph bindings, but identical raw properties can
+    /// use different run-local namespaces, even for properties absent from RunStyle.
+    pub(crate) fn can_collapse_with(&self, other: &Self) -> Result<bool, EditError> {
+        if self.rpr_raw != other.rpr_raw || self.hidden != other.hidden {
+            return Ok(false);
+        }
+        if self.rpr_raw.is_none() || self.open_tag == other.open_tag {
+            return Ok(true);
+        }
+        let mut left = String::new();
+        let mut right = String::new();
+        self.push_namespace_declarations(&mut left)?;
+        other.push_namespace_declarations(&mut right)?;
+        Ok(left == right)
     }
 
     /// The copied properties inherit the same paragraph bindings, but may
@@ -251,42 +291,53 @@ impl Run {
     }
 
     pub(crate) fn render(&self, w_prefix: &str) -> String {
-        if !self.dirty {
-            return self.raw.clone();
-        }
         let mut out = String::new();
-        out.push_str(&self.open_tag);
-        if let Some(rpr) = &self.rpr_raw {
-            out.push_str(rpr);
-        }
-        for item in &self.items {
-            match item {
-                RunItem::Text(text) => {
-                    out.push('<');
-                    out.push_str(&qualified(w_prefix, "t"));
-                    out.push_str(" xml:space=\"preserve\">");
-                    push_escaped_text(&mut out, text);
-                    out.push_str("</");
-                    out.push_str(&qualified(w_prefix, "t"));
-                    out.push('>');
-                }
-                RunItem::Tab => {
-                    out.push('<');
-                    out.push_str(&qualified(w_prefix, "tab"));
-                    out.push_str("/>");
-                }
-                RunItem::Break => {
-                    out.push('<');
-                    out.push_str(&qualified(w_prefix, "br"));
-                    out.push_str("/>");
-                }
-            }
-        }
-        out.push_str("</");
-        out.push_str(&self.qname);
-        out.push('>');
+        self.write_xml(w_prefix, &mut |s| out.push_str(s));
         out
     }
+
+    fn write_xml(&self, w_prefix: &str, push: &mut impl FnMut(&str)) {
+        if !self.dirty {
+            push(&self.raw);
+            return;
+        }
+        push(&self.open_tag);
+        if let Some(rpr) = &self.rpr_raw {
+            push(rpr);
+        }
+        let colon = if w_prefix.is_empty() { "" } else { ":" };
+        for item in &self.items {
+            push("<");
+            push(w_prefix);
+            push(colon);
+            match item {
+                RunItem::Text(text) => {
+                    push("t xml:space=\"preserve\">");
+                    emit_escaped_text(text, push);
+                    push("</");
+                    push(w_prefix);
+                    push(colon);
+                    push("t>");
+                }
+                RunItem::Tab => push("tab/>"),
+                RunItem::Break => push("br/>"),
+            }
+        }
+        push("</");
+        push(&self.qname);
+        push(">");
+    }
+}
+
+pub(crate) fn inherited_hidden(
+    visibility: Option<&Visibility>,
+    paragraph: Option<&str>,
+    character: Option<&str>,
+) -> Result<bool, EditError> {
+    visibility
+        .ok_or("invalid visibility styles")
+        .and_then(|sheet| sheet.hidden(paragraph, character, None, false))
+        .map_err(|_| EditError::InvalidRunStyle { field: "vanish" })
 }
 
 /// One body paragraph with its raw paragraph properties and its runs.
@@ -307,11 +358,11 @@ impl Paragraph {
         &self.runs
     }
 
-    /// Paragraph text: runs concatenated, with tabs as `\t` and plain soft
+    /// Visible runs concatenated, with tabs as `\t` and plain soft
     /// breaks as `\n`.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for run in &self.runs {
+        for run in self.runs.iter().filter(|run| !run.hidden) {
             for item in &run.items {
                 item.push_text(&mut out);
             }
@@ -331,6 +382,7 @@ impl Paragraph {
         w_prefix: &str,
         runs: &[RunDraft],
         format: &ParagraphFormat,
+        visibility: Option<&Visibility>,
     ) -> Result<Self, EditError> {
         let ppr_raw = match &format.style_id {
             None => None,
@@ -351,7 +403,14 @@ impl Paragraph {
         };
         let mut built = Vec::with_capacity(runs.len());
         for draft in runs {
-            built.push(Run::from_draft(w_prefix, draft, &[], None)?);
+            built.push(Run::from_draft(
+                w_prefix,
+                draft,
+                &[],
+                None,
+                visibility,
+                format.style_id.as_deref(),
+            )?);
         }
         let qname = qualified(w_prefix, "p");
         Ok(Self {
@@ -365,22 +424,21 @@ impl Paragraph {
         })
     }
 
-    pub(crate) fn render(&self, w_prefix: &str) -> String {
+    fn write_xml(&self, w_prefix: &str, push: &mut impl FnMut(&str)) {
         if !self.dirty {
-            return self.raw.clone();
+            push(&self.raw);
+            return;
         }
-        let mut out = String::new();
-        out.push_str(&self.open_tag);
+        push(&self.open_tag);
         if let Some(ppr) = &self.ppr_raw {
-            out.push_str(ppr);
+            push(ppr);
         }
         for run in &self.runs {
-            out.push_str(&run.render(w_prefix));
+            run.write_xml(w_prefix, push);
         }
-        out.push_str("</");
-        out.push_str(&self.qname);
-        out.push('>');
-        out
+        push("</");
+        push(&self.qname);
+        push(">");
     }
 }
 
@@ -388,6 +446,10 @@ impl Paragraph {
 /// raw separators between paragraphs, and the parsed paragraphs themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EditableDocument {
+    // An opaque style part can survive an empty body. No run can be read
+    // or authored until its visibility is known.
+    // Cloned mail merge documents share this immutable index.
+    pub(crate) visibility: Option<Arc<Visibility>>,
     pub(crate) w_prefix: String,
     pub(crate) head: String,
     pub(crate) prefixes: Vec<String>,
@@ -409,7 +471,8 @@ impl EditableDocument {
         if index > count {
             return Err(EditError::ParagraphInsertOutOfRange { index, count });
         }
-        let paragraph = Paragraph::from_drafts(&self.w_prefix, runs, format)?;
+        let paragraph =
+            Paragraph::from_drafts(&self.w_prefix, runs, format, self.visibility.as_deref())?;
         let separator = insertion_separator(&self.prefixes, index);
         self.prefixes.insert(index, separator);
         self.paragraphs.insert(index, paragraph);
@@ -465,7 +528,14 @@ impl EditableDocument {
                 count,
             });
         }
-        let run = Run::from_draft(&w_prefix, draft, &target.runs, Some(paragraph))?;
+        let run = Run::from_draft(
+            &w_prefix,
+            draft,
+            &target.runs,
+            Some(paragraph),
+            self.visibility.as_deref(),
+            target.style_id(),
+        )?;
         target.runs.insert(run_index, run);
         target.dirty = true;
         self.changed = true;
@@ -525,6 +595,8 @@ impl EditableDocument {
                 draft,
                 &target.runs,
                 Some(paragraph),
+                self.visibility.as_deref(),
+                target.style_id(),
             )?);
         }
         target.runs = built;
@@ -533,17 +605,28 @@ impl EditableDocument {
         Ok(())
     }
 
-    pub(crate) fn render(&self) -> String {
-        let mut out = String::with_capacity(self.head.len() + self.tail.len() + 4096);
-        out.push_str(&self.head);
+    fn write_xml(&self, mut push: impl FnMut(&str)) {
+        push(&self.head);
         for (index, paragraph) in self.paragraphs.iter().enumerate() {
             if let Some(prefix) = self.prefixes.get(index) {
-                out.push_str(prefix);
+                push(prefix);
             }
-            out.push_str(&paragraph.render(&self.w_prefix));
+            paragraph.write_xml(&self.w_prefix, &mut push);
         }
-        out.push_str(&self.tail);
-        out
+        push(&self.tail);
+    }
+
+    pub(crate) fn render(&self, limit: usize) -> Result<String, SaveError> {
+        // A source prefix can be repeated for every edited tab or break.
+        // Count the exact expansion before allocating the output.
+        let mut bytes = 0usize;
+        self.write_xml(|s| bytes = bytes.saturating_add(s.len()));
+        if bytes > limit || bytes > isize::MAX as usize {
+            return Err(SaveError::DocumentTooLarge { bytes, limit });
+        }
+        let mut out = String::with_capacity(bytes);
+        self.write_xml(|s| out.push_str(s));
+        Ok(out)
     }
 }
 
@@ -614,14 +697,21 @@ fn is_valid_xml_char(character: char) -> bool {
 }
 
 pub(crate) fn push_escaped_text(out: &mut String, text: &str) {
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(character),
-        }
+    emit_escaped_text(text, &mut |s| out.push_str(s));
+}
+
+fn emit_escaped_text(text: &str, push: &mut impl FnMut(&str)) {
+    let mut start = 0;
+    for (index, ch) in text.match_indices(['&', '<', '>']) {
+        push(&text[start..index]);
+        push(match ch {
+            "&" => "&amp;",
+            "<" => "&lt;",
+            _ => "&gt;",
+        });
+        start = index + ch.len();
     }
+    push(&text[start..]);
 }
 
 /// Escape a value written inside a double-quoted XML attribute.
@@ -819,6 +909,38 @@ mod tests {
         OFFICE_DOCUMENT_REL, PACKAGE_RELS_NS, PACKAGE_RELS_PART, WML_NS,
     };
     use crate::{Document, RunDraft};
+
+    #[test]
+    fn expanded_prefix_is_counted_before_buffering_oversized_run_xml() {
+        let prefix = "p".repeat(4096);
+        let xml = format!(
+            "<{prefix}:document xmlns:{prefix}='{WML_NS}' xmlns:w='{WML_NS}'>\
+             <w:body><w:p></w:p></w:body></{prefix}:document>"
+        );
+        let mut doc = crate::wordml::parse_document_xml(&xml, Ok(super::Visibility::default()))
+            .expect("valid XML")
+            .editable
+            .expect("editable");
+        let count = 4096;
+        let draft = RunDraft::plain("\t\n".repeat(count));
+        doc.insert_run(0, 0, &draft).expect("insert run");
+        let limit = xml.len();
+        let bytes = limit
+            + format!("<{prefix}:r></{prefix}:r>").len()
+            + count * format!("<{prefix}:tab/><{prefix}:br/>").len();
+        doc.write_xml(|fragment| assert!(fragment.len() <= limit));
+        assert_eq!(
+            doc.render(limit),
+            Err(crate::SaveError::DocumentTooLarge { bytes, limit })
+        );
+        doc.set_paragraph_runs(0, &[RunDraft::plain("é<&>")])
+            .expect("retry");
+        let run = format!(
+            "<{prefix}:r><{prefix}:t xml:space=\"preserve\">é&lt;&amp;&gt;</{prefix}:t></{prefix}:r>"
+        );
+        let expected = xml.replace("</w:p>", &format!("{run}</w:p>"));
+        assert_eq!(doc.render(expected.len()), Ok(expected));
+    }
 
     #[test]
     fn keep_roundtrips_run_local_namespaces() -> Result<(), Box<dyn std::error::Error>> {

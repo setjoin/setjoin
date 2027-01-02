@@ -5,10 +5,11 @@ import {
 } from './gaWaveQualificationMatrix';
 
 const media = { baselineIndex: 'a'.repeat(64), patchIndex: 'b'.repeat(64) };
-const scope: ExchangeScope = {
-	estate: 'lab-estate', deployment: 'single-node', windowsBuild: 'win-1', macBuild: 'mac-2',
+const legacyScope = {
+	estate: 'lab-estate', deployment: 'single-node', windowsBuild: 'win-1', macBuild: '16.11.12345678',
 	adSetup: 'forest-3', migrationPlan: 'sample-4', recoveryPlan: 'checkpoint-5'
 };
+const scope: ExchangeScope = { ...legacyScope, macChannel: 'current' };
 
 type CoreReceipt = NonNullable<QualificationInput['core']>[number];
 function coreReceipt(gate: CoreReceipt['gate']): CoreReceipt {
@@ -86,6 +87,19 @@ describe('First Core GA delivery (#796)', () => {
 		expect(result.waves.find(w => w.id === 'W6')?.missing).toEqual(['isolated-restore']);
 		expect(gaWaveQualificationMatrix({ core }).core.checklistComplete).toBe(false);
 	});
+
+	it('rejects array-wrapped legacy or repeated indices even when all receipts share the pair', () => {
+		for (const pair of [
+			{ ...media, baselineIndex: [gaScope.v340Index] as unknown as string },
+			{ ...media, patchIndex: [media.baselineIndex] as unknown as string }
+		]) {
+			const rows = core.map(row => ({ ...row, media: pair }));
+			const report = gaWaveQualificationMatrix({ ...complete, core: rows, media: pair });
+			expect(report.core.checklistComplete).toBe(false);
+			expect(report.core.waves.find(w => w.id === 'W6')?.missing).toContain('signed-baseline');
+			expect(report.exchange.checklistComplete).toBe(true);
+		}
+	});
 });
 
 describe('Exchange lab preconditions (#1)', () => {
@@ -127,6 +141,38 @@ describe('Exchange lab preconditions (#1)', () => {
 		const blank = { ...scope, adSetup: ' ' };
 		const rows = exchange.map(row => ({ ...row, scope: blank }));
 		expect(gaWaveQualificationMatrix({ scope: blank, exchange: rows }).exchange.checklistComplete).toBe(false);
+	});
+
+	// #14 pins both the Mac build and channel independently of Windows (mailboxes/DOX.md).
+	it('rejects stale Mac samples and requires the customer decision to match the same build and channel', () => {
+		for (const previous of [
+			legacyScope, { ...scope, macBuild: '16.11.12345679' }, { ...scope, macChannel: 'current_preview' }
+		]) {
+			const stale = (gate: 'mac-outlook' | 'customer-decision') =>
+				exchange.map(row => row.gate === gate ? { ...row, scope: previous } : row);
+			const sample = gaWaveQualificationMatrix({ ...complete, exchange: stale('mac-outlook') });
+			expect(sample.core.checklistComplete).toBe(true);
+			expect(sample.exchange.gates.filter(g => !g.checklistComplete).map(g => g.issue)).toEqual([14, 1]);
+			expect(sample.exchange.gates.find(g => g.issue === 1)).toMatchObject({
+				scopedEvidence: true, blockedBy: [14]
+			});
+
+			const decision = gaWaveQualificationMatrix({ scope, exchange: stale('customer-decision') }).exchange;
+			expect(decision.gates.find(g => g.issue === 1)).toMatchObject({
+				scopedEvidence: false, blockedBy: []
+			});
+			expect(decision.checklistComplete).toBe(false);
+		}
+		expect(gaWaveQualificationMatrix(complete).exchange.checklistComplete).toBe(true);
+	});
+
+	it('keeps Mac evidence pending when the scope and every receipt lack a channel', () => {
+		for (const incomplete of [legacyScope, { ...scope, macChannel: '  ' }]) {
+			const rows = exchange.map(row => ({ ...row, scope: incomplete }));
+			const result = gaWaveQualificationMatrix({ scope: incomplete, exchange: rows }).exchange;
+			expect(result.gates.filter(g => !g.scopedEvidence).map(g => g.issue)).toEqual([14, 1]);
+			expect(result.checklistComplete).toBe(false);
+		}
 	});
 
 	it('freezes nested results and omits customer values and receipt references', () => {

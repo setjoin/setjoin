@@ -54,6 +54,26 @@ afterEach(() => {
 });
 
 describe('MyThreadsView', () => {
+	it('withholds ambiguous thread targets until a valid retry', async () => {
+		listMyThreads.mockResolvedValueOnce([thread(), thread({ channelId: 6 })]).mockResolvedValueOnce([thread()]);
+		const onJump = vi.fn();
+		render(MyThreadsView, { onJump });
+		expect(await screen.findByText("Couldn't load threads")).toBeTruthy();
+		expect(screen.queryByText('kick off the thread')).toBeNull();
+		await fireEvent.click(screen.getByText('Retry'));
+		await fireEvent.click(await screen.findByText('kick off the thread'));
+		expect(onJump).toHaveBeenCalledExactlyOnceWith(5, 10);
+	});
+
+	it('keeps the thread usable when its reply timestamp is malformed', async () => {
+		listMyThreads.mockResolvedValue([thread({ lastReplyAt: 'invalid' })]);
+		const onJump = vi.fn();
+		const { container } = render(MyThreadsView, { onJump });
+		await fireEvent.click(await screen.findByText('kick off the thread'));
+		expect(container.querySelector('.threads-view__time')?.textContent).toBe('');
+		expect(onJump).toHaveBeenCalledWith(5, 10);
+	});
+
 	it('loads and renders threads with channel name, reply count and unread badge', async () => {
 		chatStore.conversations = [conv()];
 		listMyThreads.mockResolvedValue([thread()]);

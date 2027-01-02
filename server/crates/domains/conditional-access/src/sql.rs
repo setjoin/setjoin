@@ -310,10 +310,12 @@ pub const POLICY_REORDER: SqlContract = SqlContract {
 pub const POLICY_IMPACT_7D: SqlContract = SqlContract {
     id: "conditional_access.policy_impact_7d",
     domain: "conditional-access",
-    sql: "SELECT ca_policy_impact($1, '7d', $2::text)::text \
-          WHERE $4::boolean OR COALESCE(rust_ca_policy_row_reach($3, $1, '{access.policy_read,access.policy_write}'::text[]), true)",
-    params: &[Type::INT8, Type::TEXT, Type::INT8, Type::BOOL],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    sql: "SELECT ca_policy_impact($1, '7d', NULL)::text, \
+                 CASE WHEN NOT $3::boolean THEN ca_policy_impact($1, '7d', 'blocked_users')::text END \
+          WHERE public.rust_ca_policy_impact_reach($2, $1, CASE WHEN NOT $3 THEN '7d' END, \
+                                                   '{access.policy_write}'::text[])",
+    params: &[Type::INT8, Type::INT8, Type::BOOL],
+    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -493,6 +495,27 @@ pub const BREAK_GLASS_SET: SqlContract = SqlContract {
     scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const SIMULATION_SIGNIN: SqlContract = SqlContract {
+    id: "conditional_access.simulation_signin",
+    domain: "conditional-access",
+    sql: "SELECT s.id, COALESCE(s.user_id, 0), COALESCE(pg_catalog.host(s.source_ip), ''), \
+          COALESCE(s.protocol, ''), COALESCE(s.client_type, ''), COALESCE(s.country, '') \
+          FROM (SELECT 1 WHERE public.admin_org_wide_grant($1, '{access.policy_read,access.policy_write}'::text[])) AS permitted \
+          LEFT JOIN public.ca_signin_log AS s ON s.id = $2",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[
+        ColumnSpec::named("id", Type::INT8),
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
 };
 
 const SIGNIN_COLS: &[ColumnSpec] = &[
@@ -735,8 +758,10 @@ pub const POLICY_IMPACT: SqlContract = SqlContract {
     id: "conditional_access.policy_impact",
     domain: "conditional-access",
     sql: "SELECT ca_policy_impact($1, $2, $3::text)::text \
-          WHERE $5::boolean OR COALESCE(rust_ca_policy_row_reach($4, $1, '{access.policy_read,access.policy_write}'::text[]), true)",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::BOOL],
+          WHERE public.rust_ca_policy_impact_reach(\
+              $4, $1, CASE WHEN $3 = 'blocked_users' THEN $2 END, \
+              '{access.policy_read,access.policy_write}'::text[])",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -958,6 +983,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     GROUPS_BY_IDS,
     BREAK_GLASS_GET,
     BREAK_GLASS_SET,
+    SIMULATION_SIGNIN,
     SIGNIN_LOG_BY_CORRELATION,
     SIGNIN_LOG_BY_USER,
     USER_EXISTS,

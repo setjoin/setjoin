@@ -92,6 +92,66 @@ describe('ERP operations live subscription', () => {
 		expect(subscriptionTransition).not.toHaveBeenCalled();
 	});
 
+	it('rejects nested grant getters before checking or displaying the subscription', async () => {
+		const read = vi.fn(() => { throw new Error('Unexpected grant read'); });
+		const record = { ...identity, access: 'granted', recordId: 'order-1' } as const;
+		const inherited = Object.create(Object.defineProperty({}, 'access', { get: read }));
+		Object.assign(inherited, identity, { recordId: record.recordId });
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(pause()).toBeEnabled();
+		for (const change of [
+			{ subscription: Object.defineProperty({ ...subscription }, 'revoked', { get: read }) },
+			{ scope: Object.defineProperty({ ...scope }, 'companyId', { get: read }), record },
+			{ record: inherited }
+		]) {
+			await rerender({ data: { ...data, ...change } });
+			expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+			expect(container).not.toHaveTextContent(subscription.subId);
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		expect(read).not.toHaveBeenCalled();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
+	it('withholds a transition when both records agree on an out-of-range tenant ID', () => {
+		const tenantId = '9223372036854775808';
+		const { container } = render(Page, { props: { data: {
+			...data, scope: { ...scope, tenantId }, subscription: { ...subscription, tenantId }
+		} } });
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
+	it('withholds a non-string subscription ID before building the request context', () => {
+		const row = { ...subscription };
+		Reflect.set(row, 'subId', 42n);
+		render(Page, { props: { data: { ...data, subscription: row } } });
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
+	it('rejects a non-string scope key before serializing the live context', () => {
+		const host = { ...data };
+		Reflect.set(host, 'scopeKey', 42n);
+		const { container } = render(Page, { props: { data: host } });
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
+	it('withholds subscription details if the client method is not callable', () => {
+		const client = { ...liveClient };
+		Reflect.set(client, 'subscriptionTransition', { call: subscriptionTransition });
+		const { container } = render(Page, { props: { data: { ...data, liveClient: client } } });
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(subscriptionTransition).not.toHaveBeenCalled();
+	});
+
 	it('dispatches only the scoped DTO on click and waits for confirmation across refreshes', async () => {
 		const pending = Promise.withResolvers<null>();
 		subscriptionTransition.mockReturnValueOnce(pending.promise);
@@ -146,6 +206,9 @@ describe('ERP operations live subscription', () => {
 		expect(container).toHaveTextContent(subscription.subId);
 		await fireEvent.click(pause());
 		expect(await screen.findByText(/Live changes are unavailable/)).toBeVisible();
+		const options = subscriptionTransition.mock.calls[0][1];
+		expect(options?.signal?.aborted).toBe(true);
+		expect(options?.stillCurrent?.()).toBe(false);
 		expect(container).not.toHaveTextContent(subscription.subId);
 		expect(container).not.toHaveTextContent('internal detail');
 		expect(screen.queryByRole('alert')).toBeNull();
@@ -153,6 +216,13 @@ describe('ERP operations live subscription', () => {
 		await rerender({ data: { ...data, subscription: { ...subscription } } });
 		expect(container).not.toHaveTextContent(subscription.subId);
 		expect(screen.queryByRole('button')).toBeNull();
+		const replacement = { subscriptionTransition: vi.fn<ReturnType<typeof createV033OpsCnClient>['subscriptionTransition']>() };
+		await rerender({ data: { ...data, liveClient: replacement } });
+		expect(container).not.toHaveTextContent(subscription.subId);
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ data: { ...data, liveClient: replacement, scopeKey: 'session-b' } });
+		expect(pause()).toBeEnabled();
+		expect(replacement.subscriptionTransition).not.toHaveBeenCalled();
 		expect(subscriptionTransition).toHaveBeenCalledTimes(1);
 	});
 
@@ -187,6 +257,27 @@ describe('ERP operations live subscription', () => {
 		await tick();
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(pause()).toBeEnabled();
+	});
+
+	it('aborts a pending transition when the same host withdraws its scope', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		const host = proxy({ ...data });
+		const pending = Promise.withResolvers<null>();
+		subscriptionTransition.mockReturnValueOnce(pending.promise);
+		const { container } = render(Page, { props: { data: host } });
+		await fireEvent.click(pause());
+		const options = subscriptionTransition.mock.calls[0][1];
+		expect(options?.stillCurrent?.()).toBe(true);
+		Object.assign(host, { scope: { ...scope, revoked: true } });
+		await tick();
+		expect(options?.signal?.aborted).toBe(true);
+		expect(options?.stillCurrent?.()).toBe(false);
+		expect(container).not.toHaveTextContent(subscription.subId);
+		pending.resolve(null);
+		await tick();
+		expect(screen.getByText(/Live changes are unavailable/)).toBeVisible();
+		expect(container).not.toHaveTextContent('Subscription updated.');
+		expect(subscriptionTransition).toHaveBeenCalledTimes(1);
 	});
 
 	it('cancels on disable and ignores the old result after re-enabling the same company', async () => {

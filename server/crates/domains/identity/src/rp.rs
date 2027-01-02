@@ -37,7 +37,7 @@ impl reqwest::dns::Resolve for PublicDns {
             if addresses.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "unsafe OIDC destination",
+                    "invalid OIDC destination",
                 )
                 .into());
             }
@@ -45,8 +45,45 @@ impl reqwest::dns::Resolve for PublicDns {
         })
     }
 }
+fn oidc_url(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !scheme.eq_ignore_ascii_case(url.scheme())
+        || authority.is_empty()
+        || authority.contains(['@', '\\'])
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    match url.scheme() {
+        "https" => Some(url),
+        "http" if matches!(host, "127.0.0.1" | "[::1]" | "localhost") => {
+            // URL normalization maps other spellings (e.g. 127.1) to loopback.
+            let original = authority.parse::<http::uri::Authority>().ok()?;
+            original.host().eq_ignore_ascii_case(host).then_some(url)
+        }
+        _ => None,
+    }
+}
+
 pub struct SafeHttp(reqwest::Client);
 impl SafeHttp {
+    fn destination(raw: &str) -> Option<url::Url> {
+        let url = oidc_url(raw)?;
+        // The HTTP loopback exception is only for browser navigation.
+        if url.scheme() != "https" {
+            return None;
+        }
+        let blocked = match url.host()? {
+            url::Host::Ipv4(ip) => setjoin_authz::ssrf::blocked(ip.into()),
+            url::Host::Ipv6(ip) => setjoin_authz::ssrf::blocked(ip.into()),
+            url::Host::Domain(name) => name.trim_end_matches('.') == "localhost",
+        };
+        (!blocked).then_some(url)
+    }
+
     pub fn new() -> Result<Self, String> {
         setjoin_tls::install_default_provider();
         reqwest::Client::builder()
@@ -63,19 +100,9 @@ impl SafeHttp {
 impl Http for SafeHttp {
     fn send(&self, request: http::Request<Vec<u8>>) -> HttpFuture<'_> {
         Box::pin(async move {
-            let url = url::Url::parse(&request.uri().to_string()).map_err(io::Error::other)?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
-                || url
-                    .host_str()
-                    .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
-                    .is_some_and(setjoin_authz::ssrf::blocked)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "unsafe OIDC destination",
-                ));
-            }
+            let url = Self::destination(&request.uri().to_string()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "invalid OIDC destination")
+            })?;
             let (parts, data) = request.into_parts();
             let response = self
                 .0
@@ -251,17 +278,16 @@ impl Jwk {
                 return false;
             }
         }
-        match (alg, &self.key) {
+        matches!(
+            (alg, &self.key),
             (
                 Alg::Rs256 | Alg::Rs384 | Alg::Rs512 | Alg::Ps256 | Alg::Ps384 | Alg::Ps512,
                 JwkKey::Rsa { .. },
-            ) => true,
-            (Alg::Es256, JwkKey::EcP256 { .. }) => true,
-            (Alg::Es384, JwkKey::EcP384 { .. }) => true,
-            (Alg::Es512, JwkKey::EcP521 { .. }) => true,
-            (Alg::EdDsa, JwkKey::Ed25519 { .. }) => true,
-            _ => false,
-        }
+            ) | (Alg::Es256, JwkKey::EcP256 { .. })
+                | (Alg::Es384, JwkKey::EcP384 { .. })
+                | (Alg::Es512, JwkKey::EcP521 { .. })
+                | (Alg::EdDsa, JwkKey::Ed25519 { .. })
+        )
     }
     fn verify(&self, alg: Alg, input: &[u8], sig: &[u8]) -> Result<(), ()> {
         use ring::signature::{
@@ -485,12 +511,13 @@ impl Provider {
         let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
 
-        let mut url =
-            url::Url::parse(&self.discovery.authorization_endpoint).map_err(|e| e.to_string())?;
+        let mut url = oidc_url(&self.discovery.authorization_endpoint)
+            .ok_or("invalid OIDC authorization endpoint")?;
         let mut pairs: Vec<(String, String)> = url
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
+        let endpoint_len = pairs.len();
         pairs.push(("response_type".into(), "code".into()));
         pairs.push(("client_id".into(), self.config.client_id.clone()));
         pairs.push(("state".into(), state.clone()));
@@ -500,6 +527,13 @@ impl Provider {
         pairs.push(("code_challenge_method".into(), "S256".into()));
         if !self.config.redirect_url.is_empty() {
             pairs.push(("redirect_uri".into(), self.config.redirect_url.clone()));
+        }
+        let (endpoint, request) = pairs.split_at(endpoint_len);
+        if endpoint
+            .iter()
+            .any(|(name, _)| request.iter().any(|(key, _)| key == name))
+        {
+            return Err("duplicate OIDC authorization parameter".into());
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         let query = form_urlencoded::Serializer::new(String::new())
@@ -528,6 +562,11 @@ pub struct Registry {
     transport: Transport,
     providers: Cache<Provider>,
 }
+
+fn valid_redirect_url(raw: &str) -> bool {
+    raw.is_empty() || oidc_url(raw).is_some()
+}
+
 impl Registry {
     pub async fn load(exec: AuthDb, master: &[u8], http: Arc<dyn Http>) -> Arc<Self> {
         let registry = Arc::new(Self {
@@ -599,11 +638,7 @@ impl Registry {
                 if issuer.scheme() != "https" || issuer.host_str().is_none() {
                     return Err("OIDC discovery requires https".into());
                 }
-                if !config.redirect_url.is_empty()
-                    && !url::Url::parse(&config.redirect_url).is_ok_and(|u| {
-                        matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
-                    })
-                {
+                if !valid_redirect_url(&config.redirect_url) {
                     return Err("invalid OIDC redirect URL".into());
                 }
                 let request = http::Request::builder()
@@ -629,9 +664,7 @@ impl Registry {
                 if discovery.issuer != config.provider_url {
                     return Err("discovery issuer mismatch".into());
                 }
-                if !url::Url::parse(&discovery.authorization_endpoint)
-                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-                {
+                if oidc_url(&discovery.authorization_endpoint).is_none() {
                     return Err("invalid OIDC authorization endpoint".into());
                 }
 
@@ -856,7 +889,12 @@ fn parse_and_precheck_id_token(
         }
     }
     ensure_optional_string(obj, "nonce")?;
-    ensure_optional_string(obj, "at_hash")?;
+    if obj
+        .get("at_hash")
+        .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+    {
+        return Err("invalid access token hash".into());
+    }
 
     Ok(ParsedIdToken {
         alg,
@@ -940,11 +978,7 @@ fn verify_claims(parsed: &ParsedIdToken, access_token: &str, now_f64: f64) -> Re
         Some(Value::String(s)) if s == "false" => false,
         Some(_) => return Err("invalid email_verified claim".into()),
     };
-    if let Some(expected) = obj
-        .get("at_hash")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(expected) = obj.get("at_hash").and_then(Value::as_str) {
         if access_token.is_empty() {
             return Err("missing access token for at_hash".into());
         }
@@ -1046,6 +1080,10 @@ impl Provider {
                 Err(_) if style == 0 => (self.token_request(code, verifier, true).await?, 2),
                 Err(error) => return Err(error),
             };
+        // An empty bearer in a successful response is not an auth-style failure.
+        if access_token.is_empty() {
+            return Err("OIDC token exchange failed".into());
+        }
         if style == 0 {
             self.auth_style
                 .store(chosen, std::sync::atomic::Ordering::Relaxed);
@@ -1078,7 +1116,7 @@ impl Provider {
         }
         let now_f64 = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .map_err(|_| "invalid ID token verification clock")?
             .as_secs_f64();
         let email_verified = verify_claims(&parsed, &access_token, now_f64)?;
         Ok(VerifiedClaims {
@@ -1169,9 +1207,12 @@ mod wave5b_tests {
         }
     }
 
+    type StubHandler = dyn Fn(&http::Request<Vec<u8>>) -> http::Response<Vec<u8>> + Send + Sync;
+    type RecordedCall = (String, String, Option<String>, String);
+
     struct StubHttp {
-        handler: Box<dyn Fn(&http::Request<Vec<u8>>) -> http::Response<Vec<u8>> + Send + Sync>,
-        calls: std::sync::Mutex<Vec<(String, String, Option<String>, String)>>,
+        handler: Box<StubHandler>,
+        calls: std::sync::Mutex<Vec<RecordedCall>>,
     }
     impl StubHttp {
         fn new(
@@ -1272,6 +1313,71 @@ mod wave5b_tests {
             transport: Transport(http),
             keys: tokio::sync::Mutex::new(Vec::new()),
             auth_style: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    #[test]
+    fn configured_redirect_url_rejects_even_empty_fragments() {
+        assert!(valid_redirect_url(""));
+        assert!(valid_redirect_url("https://sp.example/cb?tag=%23"));
+        assert!(!valid_redirect_url("https://sp.example/cb#"));
+        assert!(!valid_redirect_url("https://sp.example/cb#section"));
+    }
+
+    #[test]
+    fn browser_urls_require_https_except_for_exact_loopbacks() {
+        let http = StubHttp::new(|_| http::Response::new(Vec::new()));
+        let mut provider = provider_with(http, vec![Alg::Rs256], base_config());
+        for (raw, allowed) in [
+            ("https://idp.example.test/auth", true),
+            ("http://127.0.0.1:8080/auth", true),
+            ("http://[::1]:8080/auth", true),
+            ("http://localhost/auth", true),
+            ("http://idp.example.test/auth", false),
+            ("http://localhost.example.test/auth", false),
+            ("http://localhost@idp.example.test/auth", false),
+            ("http://127.0.0.2/auth", false),
+            ("http://127.1/auth", false),
+            ("http://[::ffff:127.0.0.1]/auth", false),
+            ("ftp://localhost/auth", false),
+            ("https:idp.example.test/auth", false),
+        ] {
+            assert_eq!(valid_redirect_url(raw), allowed, "{raw}");
+            provider.discovery.authorization_endpoint = raw.into();
+            assert_eq!(provider.authorization().is_ok(), allowed, "{raw}");
+        }
+    }
+
+    #[test]
+    fn safe_http_requires_https_and_rejects_loopback() {
+        assert!(SafeHttp::destination("https://idp.example.test/token").is_some());
+        for raw in [
+            "http://idp.example.test/token",
+            "http://localhost:8080/.well-known/openid-configuration",
+            "http://127.0.0.1:8080/jwks",
+            "http://[::1]:8080/token",
+            "https://localhost/token",
+            "https://localhost./token",
+            "https://127.0.0.1/token",
+            "https://[::1]/token",
+        ] {
+            assert!(SafeHttp::destination(raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn authorization_preserves_routing_parameters_and_rejects_conflicting_endpoints() {
+        let http = StubHttp::new(|_| http::Response::new(Vec::new()));
+        let mut provider = provider_with(http, vec![Alg::Rs256], base_config());
+        let endpoint = "https://idp.example.test/authorize";
+        provider.discovery.authorization_endpoint = format!("{endpoint}?tenant=a%2Fb");
+        let auth = provider.authorization().unwrap();
+        let url = url::Url::parse(&auth.url).unwrap();
+        assert!(url.query_pairs().any(|(k, v)| k == "tenant" && v == "a/b"));
+
+        for suffix in ["?client_id=client-1", "?tenant=a&st%61te=x", "#fragment"] {
+            provider.discovery.authorization_endpoint = format!("{endpoint}{suffix}");
+            assert!(provider.authorization().is_err(), "{suffix}");
         }
     }
 
@@ -1778,6 +1884,17 @@ mod wave5b_tests {
             .await
             .is_err());
 
+        // A missing optional hash is distinct from a malformed supplied hash.
+        let (provider, http) = make_claims_case(base_claims(), "");
+        assert!(provider.exchange("c", &verifier).await.is_err());
+        assert_eq!(http.paths(), vec!["/token"]);
+        for hash in [json!(""), json!(null), json!(false)] {
+            let mut claims = base_claims();
+            claims["at_hash"] = hash;
+            let (provider, http) = make_claims_case(claims, "good-at");
+            assert!(provider.exchange("c", &verifier).await.is_err());
+            assert_eq!(http.paths(), vec!["/token"]);
+        }
         // at_hash RS256 valid, mismatch, missing access_token
         let mut c_at = base_claims();
         c_at["at_hash"] = json!(compute_at_hash(Alg::Rs256, "good-at"));

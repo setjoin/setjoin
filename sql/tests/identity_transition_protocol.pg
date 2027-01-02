@@ -1,6 +1,6 @@
 -- pgTAP: authoritative I5 transition protocol, protected approval, retry, and rollback.
 BEGIN;
-SELECT plan(59);
+SELECT plan(71);
 
 SELECT ok(
   feature_registry_classify('feature.identity_model_v2') = 'unknown'
@@ -437,6 +437,63 @@ SELECT 'execute_elevation',pg_temp.identity_transition_test_elevation(
   digest('itp-execute-session','sha256'),digest('itp-execute-factor','sha256'),
   ARRAY['pwd','totp']::text[],'urn:setjoin:acr:mfa',gen_random_uuid()
 )::text;
+-- The SCIM writer changes individual field generations without changing
+-- the source or link generation. Each rejected edit rolls back with its call.
+CREATE FUNCTION pg_temp.itp_execute_after_edit(p_edit text, p_bad_proof boolean)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  v_t identity_transitions%ROWTYPE;
+  v_elevation uuid;
+  v_result jsonb;
+BEGIN
+  SELECT * INTO STRICT v_t FROM identity_transitions
+   WHERE id=(SELECT (value::jsonb->>'transitionId')::uuid FROM itp WHERE key='preview');
+  SELECT (value::jsonb->>'elevationId')::uuid INTO STRICT v_elevation
+    FROM itp WHERE key='execute_elevation';
+  CASE p_edit
+    WHEN 'upsert', 'disable' THEN
+      IF p_edit='disable' THEN
+        INSERT INTO passkey_credentials(id,user_id,public_key)
+        VALUES(gen_random_bytes(16),v_t.user_id,gen_random_bytes(32));
+      END IF;
+      v_result := identity_source_scim_apply(
+        v_t.source_id,v_t.source_generation,gen_random_uuid(),'itp-protected-subject',
+        CASE WHEN p_edit='disable' THEN '{"operation":"disable"}'::jsonb
+             ELSE '{"operation":"upsert","email":"itp-protected@transition-protocol.test","displayName":"Protected target","enabled":true}'::jsonb END);
+      IF v_result->>'state' IS DISTINCT FROM 'applied' THEN
+        RAISE EXCEPTION 'SCIM edit did not apply';
+      END IF;
+    WHEN 'override' THEN
+      UPDATE identity_attribute_authority SET local_override_state='active'
+       WHERE user_id=v_t.user_id AND source_id=v_t.source_id AND link_id=v_t.link_id
+         AND field='display_name';
+    WHEN 'add' THEN
+      INSERT INTO identity_attribute_authority(user_id,field,authority_kind,source_id,link_id)
+      VALUES(v_t.user_id,'phone','source',v_t.source_id,v_t.link_id);
+    WHEN 'remove' THEN
+      DELETE FROM identity_attribute_authority
+       WHERE user_id=v_t.user_id AND source_id=v_t.source_id AND link_id=v_t.link_id
+         AND field='display_name';
+  END CASE;
+  RETURN identity_transition_execute(v_t.actor_user_id,v_t.id,encode(v_t.preview_digest,'hex'),
+    CASE WHEN p_bad_proof THEN gen_random_uuid() ELSE v_elevation END,
+    v_t.approval_request_id,v_t.reason,gen_random_uuid());
+END;
+$$;
+SELECT throws_ok(format('SELECT pg_temp.itp_execute_after_edit(%L,false)',edit),
+  'BZ235','identity attributes changed after preview',
+  'stale attribute snapshot rejected after '||edit)
+FROM unnest(ARRAY['upsert','disable','override','add','remove']) AS changes(edit);
+SELECT throws_ok($$SELECT pg_temp.itp_execute_after_edit('override',true)$$,
+  'BZ235','identity attributes changed after preview',
+  'attribute drift takes precedence over consuming an execution proof');
+SELECT ok((
+  SELECT t.state='authorized' AND t.execution_elevation_id IS NULL AND e.consumed_at IS NULL
+    AND NOT EXISTS (SELECT FROM identity_link_events l WHERE l.transition_id=t.id AND l.action='transition_committed')
+    FROM identity_transitions t JOIN identity_transition_elevations e ON e.transition_id=t.id
+   WHERE e.id=(SELECT (value::jsonb->>'elevationId')::uuid FROM itp WHERE key='execute_elevation')
+), 'a rejected review leaves the transition and the original execution proof intact');
+
 INSERT INTO itp
 SELECT 'execute',identity_transition_execute(
   (SELECT value::bigint FROM itp WHERE key='actor'),
@@ -850,6 +907,47 @@ SELECT is((SELECT rollback_boundary FROM identity_transitions
             WHERE id=(SELECT (value::jsonb->>'transitionId')::uuid
                         FROM itp WHERE key='preview')),
   'rolled_back','rollback completion closes the durable rollback boundary');
+
+-- Re-preview the same transition with fresh request and execution proofs.
+SELECT value::bigint AS actor FROM itp WHERE key='actor' \gset
+SELECT id AS src,generation AS gen FROM identity_sources WHERE source_key='legacy:scim' \gset
+SELECT (identity_source_scim_apply(:src,:gen,gen_random_uuid(),'itp-repreview',
+  '{"operation":"upsert","email":"itp-repreview@transition-protocol.test","displayName":"First","enabled":true}')
+  ->>'userId')::bigint AS reviewer_target \gset
+UPDATE users SET password_hash='itp-recovery' WHERE id=:reviewer_target;
+CREATE FUNCTION pg_temp.itp_fresh_proof(p_actor bigint,p_id uuid,p_digest text)
+RETURNS uuid LANGUAGE sql AS $$
+  SELECT (pg_temp.identity_transition_test_elevation(
+    p_actor,p_id,p_digest,digest('itp-session','sha256'),digest('itp-factor','sha256'),
+    ARRAY['pwd','otp','mfa'],'aal2',gen_random_uuid())->>'elevationId')::uuid;
+$$;
+SELECT identity_transition_preview(:actor,:reviewer_target,'review current fields',gen_random_uuid()) AS v1 \gset
+SELECT (:'v1'::jsonb->>'transitionId')::uuid AS tid, :'v1'::jsonb->>'previewDigest' AS digest1 \gset
+SELECT identity_transition_request(:actor,:'tid',:'digest1',
+  pg_temp.itp_fresh_proof(:actor,:'tid',:'digest1'),'review current fields',gen_random_uuid()) AS requested1 \gset
+SELECT pg_temp.itp_fresh_proof(:actor,:'tid',:'digest1') AS proof1 \gset
+SELECT is(identity_source_scim_apply(:src,:gen,gen_random_uuid(),'itp-repreview',
+  '{"operation":"upsert","email":"itp-repreview@transition-protocol.test","displayName":"Second","enabled":true}')
+  ->>'state','applied','SCIM commits an edit after the first approval');
+SELECT throws_ok(format($q$SELECT identity_transition_execute(%s,%L,%L,%L,NULL,
+  'review current fields',gen_random_uuid())$q$,:actor,:'tid',:'digest1',:'proof1'),
+  'BZ235','identity attributes changed after preview','the superseded approval cannot move the edited fields');
+SELECT identity_transition_preview(:actor,:reviewer_target,'review current fields',gen_random_uuid(),:'tid') AS v2 \gset
+SELECT :'v2'::jsonb->>'previewDigest' AS digest2 \gset
+SELECT ok(:'digest2'<>:'digest1' AND (SELECT invalidated_at IS NOT NULL AND consumed_at IS NULL
+  FROM identity_transition_elevations WHERE id=:'proof1'),'reviewing the edit retires the unused old proof');
+SELECT identity_transition_request(:actor,:'tid',:'digest2',
+  pg_temp.itp_fresh_proof(:actor,:'tid',:'digest2'),'review current fields',gen_random_uuid()) AS requested2 \gset
+SELECT pg_temp.itp_fresh_proof(:actor,:'tid',:'digest2') AS proof2, gen_random_uuid() AS execute_key \gset
+SELECT is(identity_transition_execute(:actor,:'tid',:'digest2',:'proof2',NULL,
+  'review current fields',:'execute_key')->>'state','effects_pending','new authorization applies the current preview');
+SELECT ok((identity_transition_execute(:actor,:'tid',:'digest2',:'proof2',NULL,
+  'review current fields',:'execute_key')->>'replayed')::boolean
+  AND (SELECT count(*)=1 FROM identity_link_events WHERE transition_id=:'tid' AND action='transition_committed')
+  AND (SELECT display_name='Second' FROM users WHERE id=:reviewer_target)
+  AND (SELECT authority_kind='local' AND generation=3 FROM identity_attribute_authority
+       WHERE user_id=:reviewer_target AND field='display_name'),
+  'a retry preserves the SCIM edit and publishes one transition');
 
 SELECT * FROM finish();
 ROLLBACK;

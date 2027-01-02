@@ -83,6 +83,12 @@ fn child_named<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a
         .find(|child| child.tag_name().name() == name)
 }
 
+fn read_rgb(node: Node<'_, '_>, matchable: &mut bool) -> Option<Rgb> {
+    let color = attr_value(node, "rgb").and_then(Rgb::from_hex);
+    *matchable &= color.is_some() && node.attributes().len() == 1;
+    color
+}
+
 fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<(CfStyle, bool)> {
     let mut style = CfStyle::default();
     let mut matchable = true;
@@ -93,13 +99,7 @@ fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<(CfStyle, bool)> {
                     match fchild.tag_name().name() {
                         "b" => style.bold = Some(bool_attr(fchild, "val").unwrap_or(true)),
                         "i" => style.italic = Some(bool_attr(fchild, "val").unwrap_or(true)),
-                        "color" => {
-                            if let Some(rgb) = attr_value(fchild, "rgb").and_then(Rgb::from_hex) {
-                                style.font_color = Some(rgb);
-                            } else {
-                                matchable = false;
-                            }
-                        }
+                        "color" => style.font_color = read_rgb(fchild, &mut matchable),
                         _ => matchable = false,
                     }
                 }
@@ -118,8 +118,7 @@ fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<(CfStyle, bool)> {
                 if let Some(pattern) = child_named(child, "patternFill") {
                     let color = child_named(pattern, "bgColor")
                         .or_else(|| child_named(pattern, "fgColor"))
-                        .and_then(|c| attr_value(c, "rgb"))
-                        .and_then(Rgb::from_hex);
+                        .and_then(|c| read_rgb(c, &mut matchable));
                     if color.is_none() {
                         matchable = false;
                     }
@@ -320,18 +319,7 @@ impl StyleTable {
                         }
                     }
                     "name" => desc.name = attr_value(child, "val").map(str::to_owned),
-                    "color" => match attr_value(child, "rgb") {
-                        Some(rgb) => match Rgb::from_hex(rgb) {
-                            Some(color) => desc.color = Some(color),
-                            None => desc.matchable = false,
-                        },
-                        None => {
-                            desc.color = None;
-                            if attr_value(child, "indexed").is_some() {
-                                desc.matchable = false;
-                            }
-                        }
-                    },
+                    "color" => desc.color = read_rgb(child, &mut desc.matchable),
                     // Properties the slice neither sets nor interprets are
                     // preserved in the original `font` XML. Marking the font
                     // unmatchable keeps append-only reuse from silently
@@ -362,11 +350,7 @@ impl StyleTable {
                 desc.matchable = true;
                 if attr_value(child, "patternType") == Some("solid") {
                     if let Some(color_node) = child_named(child, "fgColor") {
-                        if let Some(rgb) = attr_value(color_node, "rgb").and_then(Rgb::from_hex) {
-                            desc.solid_rgb = Some(rgb);
-                        } else {
-                            desc.matchable = false;
-                        }
+                        desc.solid_rgb = read_rgb(color_node, &mut desc.matchable);
                     }
                 }
             }
@@ -377,15 +361,37 @@ impl StyleTable {
             .into_iter()
             .filter(|child| child.tag_name().name() == "border")
             .count();
-        let style_xf_count = element_children(style_xfs_node)
-            .into_iter()
-            .filter(|child| child.tag_name().name() == "xf")
-            .count();
-        if fonts.is_empty() || fills.is_empty() || border_count == 0 || style_xf_count == 0 {
+        let xf_number_format = |xf: Node<'_, '_>| -> Result<u32> {
+            let id = u32_attr(xf, "numFmtId")?.unwrap_or(0);
+            if id >= 164 && !num_fmts.contains_key(&id) {
+                return Err(Error::Invalid(format!(
+                    "xl/styles.xml xf references missing custom numFmtId {id}"
+                )));
+            }
+            Ok(id)
+        };
+        let mut style_xfs = style_xfs_node
+            .children()
+            .filter(|node| node.has_tag_name((MAIN_NS, "xf")))
+            .peekable();
+        if fonts.is_empty() || fills.is_empty() || border_count == 0 || style_xfs.peek().is_none() {
             return Err(Error::Invalid(
                 "xl/styles.xml must define at least one font, fill, border and cellStyleXf"
                     .to_owned(),
             ));
+        }
+        let mut style_xf_count = 0usize;
+        for xf in style_xfs {
+            xf_number_format(xf)?;
+            if u32_attr(xf, "fontId")?.unwrap_or(0) as usize >= fonts.len()
+                || u32_attr(xf, "fillId")?.unwrap_or(0) as usize >= fills.len()
+                || u32_attr(xf, "borderId")?.unwrap_or(0) as usize >= border_count
+            {
+                return Err(Error::Invalid(
+                    "xl/styles.xml cellStyleXf references a missing font, fill or border".into(),
+                ));
+            }
+            style_xf_count += 1;
         }
 
         let mut xfs = Vec::new();
@@ -394,7 +400,7 @@ impl StyleTable {
             if xf_node.tag_name().name() != "xf" {
                 continue;
             }
-            let num_fmt_id = u32_attr(xf_node, "numFmtId")?.unwrap_or(0);
+            let num_fmt_id = xf_number_format(xf_node)?;
             let font_id = u32_attr(xf_node, "fontId")?.unwrap_or(0);
             let fill_id = u32_attr(xf_node, "fillId")?.unwrap_or(0);
             let border_id = u32_attr(xf_node, "borderId")?.unwrap_or(0);
@@ -579,7 +585,8 @@ impl StyleTable {
     }
 
     fn num_fmt_id_for(&mut self, code: &str) -> Result<u32> {
-        if let Some(id) = Self::builtin_id_for_code(code) {
+        let builtin = Self::builtin_id_for_code(code);
+        if let Some(id) = builtin.filter(|id| !self.num_fmts.contains_key(id)) {
             return Ok(id);
         }
         if let Some((id, _)) = self
@@ -633,9 +640,8 @@ impl StyleTable {
             }
             None => (self.default_xf_xml(), XfDesc::default()),
         };
-        let opening_end = base_xml
-            .find('>')
-            .map(|index| index + 1)
+        let opening_end = start_tag_slice(&base_xml, 0)
+            .map(str::len)
             .ok_or_else(|| Error::Invalid("invalid xf fragment in style table".to_owned()))?;
         let mut start_tag = base_xml[..opening_end].to_owned();
         start_tag = set_attr(&start_tag, "numFmtId", &num_fmt_id.to_string());
@@ -1365,6 +1371,79 @@ mod tests {
     }
 
     #[test]
+    fn cell_style_xfs_reject_missing_style_components() {
+        for (attribute, index) in [("fontId", 1), ("fillId", 2), ("borderId", 1)] {
+            let dangling = STYLE_XFS_ONE.replace(
+                &format!(r#"{attribute}="0""#),
+                &format!(r#"{attribute}="{index}""#),
+            );
+            let body = base_style_body().replace(STYLE_XFS_ONE, &dangling);
+            assert!(matches!(
+                StyleTable::parse(Some(&style_sheet(&body))),
+                Err(Error::Invalid(message)) if message.contains("cellStyleXf references a missing")
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_custom_format_cannot_be_rebound_by_a_later_edit() {
+        for section in [STYLE_XFS_ONE, XFS_ONE] {
+            let dangling = section.replace(r#"numFmtId="0""#, r#"numFmtId="164""#);
+            let body = base_style_body().replace(section, &dangling);
+            assert!(matches!(
+                StyleTable::parse(Some(&style_sheet(&body))),
+                Err(Error::Invalid(message)) if message.contains("missing custom numFmtId 164")
+            ));
+        }
+    }
+
+    #[test]
+    fn register_format_does_not_inherit_theme_or_tint() -> Result<()> {
+        let fonts = concat!(
+            r#"<fonts count="3"><font/><font><b/><color theme="4"/></font>"#,
+            r#"<font><color rgb="FFFF0000" tint="0.5"/></font></fonts>"#
+        );
+        let fills = concat!(
+            r#"<fills count="2"><fill><patternFill patternType="none"/></fill>"#,
+            r#"<fill><patternFill patternType="solid"><fgColor rgb="FFFF0000" tint="0.5"/>"#,
+            "</patternFill></fill></fills>"
+        );
+        let dxfs = concat!(
+            r#"<dxfs count="2"><dxf><font><color rgb="FFFF0000" tint="0.5"/></font></dxf>"#,
+            r#"<dxf><fill><patternFill patternType="solid"><bgColor rgb="FFFF0000" tint="0.5"/>"#,
+            "</patternFill></fill></dxf></dxfs>"
+        );
+        let xml = style_sheet(&format!(
+            "{fonts}{fills}{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}{dxfs}"
+        ));
+        let mut table = StyleTable::parse(Some(&xml))?;
+        let bold = table.register_format(&CellFormat::general().with_bold())?;
+        assert_eq!(table.xfs[bold as usize].font_id, 3);
+        let red = Rgb::new(255, 0, 0);
+        let plain = table.register_format(
+            &CellFormat::general()
+                .with_font_color(red)
+                .with_fill_color(red),
+        )?;
+        let xf = &table.xfs[plain as usize];
+        assert_eq!((xf.font_id, xf.fill_id), (4, 2));
+        let font = CfStyle {
+            font_color: Some(red),
+            ..CfStyle::default()
+        };
+        let fill = CfStyle {
+            fill_color: Some(red),
+            ..CfStyle::default()
+        };
+        assert_eq!(table.register_dxf(&font)?, 2);
+        assert_eq!(table.register_dxf(&fill)?, 3);
+        let rendered = table.render()?;
+        assert!(rendered.contains(r#"<color theme="4"/>"#));
+        assert_eq!(rendered.matches(r#"tint="0.5""#).count(), 4);
+        Ok(())
+    }
+
+    #[test]
     fn register_format_reuses_fonts_fills_and_supports_prefixed_roots() {
         let source = style_sheet(&format!(
             "{FONTS_ONE}<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFF0000\"/></patternFill></fill></fills>{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}"
@@ -1442,6 +1521,39 @@ mod tests {
         assert!(rendered
             .contains("<ns:alignment horizontal=\"right\" vertical=\"bottom\" wrapText=\"1\"/>"));
         assert!(parse_xml(&rendered, "rendered styles").is_ok());
+    }
+
+    #[test]
+    fn derived_xf_preserves_quoted_greater_than_before_number_format() -> Result<()> {
+        let body = base_style_body().replace(
+            "<cellXfs count=\"1\"><xf ",
+            r#"<cellXfs count="1"><xf xmlns:ext="urn:example" ext:label="a>b" "#,
+        );
+        let mut table = StyleTable::parse(Some(&style_sheet(&body)))?;
+        let derived = table.derive_number_format(Some(0), "0.00")?;
+        let rendered = table.render()?;
+        let reopened = StyleTable::parse(Some(&rendered))?;
+        assert_eq!(reopened.number_format(0), Some("General"));
+        assert_eq!(reopened.number_format(derived), Some("0.00"));
+        assert!(reopened.xf_xml(derived)?.contains(r#"ext:label="a>b""#));
+        Ok(())
+    }
+
+    #[test]
+    fn requested_date_format_preserves_an_overridden_builtin() -> Result<()> {
+        let xml = style_sheet(&format!(
+            "<numFmts count=\"1\"><numFmt numFmtId=\"14\" formatCode=\"0.000\"/></numFmts>{}",
+            base_style_body()
+        ));
+        let mut table = StyleTable::parse(Some(&xml))?;
+        let number = table.derive_number_format(None, "0.000")?;
+        let date = table.derive_number_format(Some(number), "mm-dd-yy")?;
+        let rendered = table.render()?;
+        let reopened = StyleTable::parse(Some(&rendered))?;
+        assert_eq!(reopened.number_format(number), Some("0.000"));
+        assert_eq!(reopened.number_format(date), Some("mm-dd-yy"));
+        assert!(reopened.is_date_style(Some(date)));
+        Ok(())
     }
 
     #[test]

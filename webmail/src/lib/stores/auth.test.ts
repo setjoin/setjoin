@@ -41,7 +41,9 @@ import {
 	POSSESSION_WEBAUTHN_BEGIN_PATH,
 	POSSESSION_WEBAUTHN_FINISH_PATH,
 	bufferToBase64url,
+	adminConsoles,
 	adminPermissions,
+	scopedAgentAudit,
 	hasPermission,
 	registerAuthSessionTeardown,
 	reset,
@@ -83,10 +85,12 @@ const FAKE_DPOP_JWK = { kty: 'EC', crv: 'P-256', x: 'fake-x', y: 'fake-y' } as J
 
 // Helper: build a /jmap/session payload whose vendor admin block carries the
 // caller's own resolved permissions (the real wire shape adminPermissions reads).
-function sessionWithAdminPerms(perms: string[]): JmapSession {
+function sessionWithAdminPerms(perms: string[], agentAudit?: unknown, consoles: string[] = []): JmapSession {
 	return {
 		capabilities: {
-			'urn:setjoin:params:jmap:mail': { admin: { consoles: [], permissions: perms } }
+			'urn:setjoin:params:jmap:mail': {
+				admin: { consoles, permissions: perms, agentAudit }
+			}
 		}
 	} as unknown as JmapSession;
 }
@@ -122,6 +126,54 @@ describe('auth store', () => {
 		it('adminPermissions parses the vendor admin block from the session', () => {
 			jmapSession.set(sessionWithAdminPerms(['queue.write', 'domains.read']));
 			expect(get(adminPermissions)).toEqual(['queue.write', 'domains.read']);
+		});
+
+		it('replaces Agent audit visibility on each discovery without changing global grants', () => {
+			const hint = { query: true, export: true, accessOnly: true };
+			jmapSession.set(sessionWithAdminPerms(['audit.read'], hint, ['logs', 'access']));
+			expect(get(adminConsoles)).toEqual(['logs', 'access']);
+			expect(get(adminPermissions)).toEqual(['audit.read']);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: true, accessOnly: true });
+			jmapSession.set(sessionWithAdminPerms([], { ...hint, export: false }, ['access']));
+			expect(get(adminConsoles)).toEqual(['access']);
+			expect(get(adminPermissions)).toEqual([]);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: false, accessOnly: true });
+			jmapSession.set(sessionWithAdminPerms([]));
+			expect(get(adminPermissions)).toEqual([]);
+			expect(get(adminConsoles)).toEqual([]);
+			expect(get(scopedAgentAudit)).toBeNull();
+		});
+
+		it('ignores raw Agent audit markers and preserves independent Access grants', () => {
+			const raw = ['roles.manage', 'agent.audit.query', 'agent.audit.export', 'agent.audit.accessOnly'];
+			jmapSession.set(sessionWithAdminPerms(raw));
+			expect(get(adminPermissions)).toEqual(['roles.manage']);
+			expect(get(scopedAgentAudit)).toBeNull();
+			jmapSession.set(sessionWithAdminPerms(raw, { query: true, export: false, accessOnly: false }, ['access']));
+			expect(get(adminPermissions)).toEqual(['roles.manage']);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: false, accessOnly: false });
+		});
+
+		it.each([undefined, 'false', 0])('restricts scoped Access when accessOnly is %j', accessOnly => {
+			jmapSession.set(sessionWithAdminPerms(['users.read'], { query: true, export: true, accessOnly }, ['auth', 'access']));
+			expect(get(adminPermissions)).toEqual(['users.read']);
+			expect(get(scopedAgentAudit)).toEqual({ query: true, export: true, accessOnly: true });
+		});
+
+		it.each([
+			null, 'true', { export: true }, { query: false, export: true },
+			{ query: 'true', export: true }, { query: true, export: 1 }, { query: true, accessOnly: false }
+		])('rejects malformed or denied Agent audit visibility %j', hint => {
+			jmapSession.set(sessionWithAdminPerms(['users.read'], hint, ['auth', 'access']));
+			expect(get(adminPermissions)).toEqual(['users.read']);
+			expect(get(scopedAgentAudit)).toEqual({ query: false, export: false, accessOnly: true });
+		});
+
+		it('ignores Agent audit visibility for a guest session', () => {
+			const session = sessionWithAdminPerms([], { query: true, export: true, accessOnly: true });
+			jmapSession.set({ ...session, isGuest: true });
+			expect(get(adminPermissions)).toEqual([]);
+			expect(get(scopedAgentAudit)).toBeNull();
 		});
 
 		it('adminPermissions falls back to [] when the session or admin block is absent', () => {
@@ -202,6 +254,20 @@ describe('auth store', () => {
 			await expect(checkAuth()).resolves.toBe(false);
 			expect(get(authResolution)).toMatchObject({ state: 'unavailable', cause: 'invalid-response' });
 			expect(get(user)).toBeNull();
+		});
+
+		it.each([
+			{ email: '   ' }, { user_id: '7' }, { user_id: 0 }, { user_id: -1 },
+			{ user_id: 1.5 }, { user_id: Number.MAX_SAFE_INTEGER + 1 }
+		])('rejects an invalid session owner %j before discovery', async change => {
+			const probe = vi.fn().mockResolvedValue(Response.json({
+				email: 'member@example.test', is_admin: false, has_mailbox: true, ...change
+			}));
+			vi.stubGlobal('fetch', probe);
+			await expect(checkAuth()).resolves.toBe(false);
+			expect(get(authResolution)).toMatchObject({ state: 'unavailable', cause: 'invalid-response' });
+			expect(get(user)).toBeNull();
+			expect(probe).toHaveBeenCalledOnce();
 		});
 
 		it('fences a late result from an older probe attempt', async () => {
@@ -468,6 +534,32 @@ describe('auth store', () => {
 			);
 		});
 	});
+
+	it.each([
+		{ method: 'password', start: () => login('member@example.test', 'fixture') },
+		{ method: 'captcha', start: () => loginWithCaptcha('member@example.test', 'fixture', 'challenge', 'answer', false) },
+		{ method: 'totp', start: () => verifyTOTP('123456', 'pending') },
+		{ method: 'enrollment', start: () => confirmTOTPEnrollment('123456', 'pending') },
+		{ method: 'push', start: () => verifyPush('nonce', 'pending') },
+		{ method: 'impersonation', start: () => impersonateUser(17) }
+	])(
+		'discards a late $method response after the session is cleared', async ({ start }) => {
+			const response = Promise.withResolvers<Response>();
+			const fetchMock = vi.fn().mockReturnValueOnce(response.promise);
+			vi.stubGlobal('fetch', fetchMock);
+			const retired = expect(start()).rejects.toThrow();
+			await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+			reset();
+			const generation = get(authGeneration);
+			vi.mocked(rememberAccessTokenForProofs).mockClear();
+			response.resolve(Response.json({ approved: true, target_email: 'member@example.test' }));
+			await retired;
+			expect(rememberAccessTokenForProofs).not.toHaveBeenCalled();
+			expect(get(authGeneration)).toBe(generation);
+			expect(fetchMock).toHaveBeenCalledOnce();
+			expect(get(authenticated)).toBe(false);
+		}
+	);
 
 	describe('logout', () => {
 		it('rejects checkAuth without a new identity request while logout is pending', async () => {
@@ -1676,6 +1768,21 @@ describe('auth store — possession proof endpoints', () => {
 		const finishBody = JSON.parse((mockFetch.mock.calls[1][1] as RequestInit).body as string);
 		expect(finishBody.mfa_token).toBe('pending-jwt');
 		expect(finishBody.operation).toBe('bootstrap.totp.enroll');
+	});
+
+	it.each(['login', 'verification'])('does not submit a %s assertion returned after login teardown', async method => {
+		const assertion = Promise.withResolvers<ReturnType<typeof fakeAssertion>>();
+		const request = vi.fn().mockReturnValue(assertion.promise);
+		vi.stubGlobal('navigator', { credentials: { get: request } });
+		const mockFetch = vi.fn().mockResolvedValueOnce(jsonResponse({ publicKey: { challenge: 'YWJj' } }));
+		vi.stubGlobal('fetch', mockFetch);
+		const proof = method === 'login' ? startWebAuthnLogin('member@example.test') : provePossessionWebAuthn('webauthn.register');
+		await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+		reset();
+		assertion.resolve(fakeAssertion());
+		await expect(proof).rejects.toMatchObject({ name: 'AbortError' });
+		expect(request.mock.calls[0][0].signal.aborted).toBe(true);
+		expect(mockFetch).toHaveBeenCalledOnce();
 	});
 
 	it('provePossessionWebAuthn throws the cancellation message when the gesture is dismissed', async () => {

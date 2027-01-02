@@ -30,6 +30,12 @@ describe('H10 synthetic post-cutover replay', () => {
 		expect(Object.isFrozen(FILE_POST_CUTOVER_DELTA_POSTURE)).toBe(true);
 	});
 
+	it('rejects a scalar reader instead of granting access to each character', () => {
+		const file = { ...initial };
+		Reflect.set(file, 'readers', 'ab');
+		expect(() => startFilePostCutover(scope, file)).toThrow('Invalid readers');
+	});
+
 	it('requires a pause and approval of the current pair before proposing a reverse add', () => {
 		const empty = startFilePostCutover(scope, null);
 		const added = append(empty, 'target', add);

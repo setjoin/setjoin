@@ -396,6 +396,9 @@ describe('admin REST helper endpoint contracts', () => {
 	// segment must never reach the wire as a request-retargeting primitive —
 	// it is either percent-encoded into a single segment or the helper throws.
 	it('encodes hostile path segments and refuses segment-boundary values', async () => {
+		await expect(admin.adminUserSetAppAccess(7, '.', false)).rejects.toThrow(RangeError);
+		expect(fetchMock).not.toHaveBeenCalled();
+
 		// '..' and '/' cannot be smuggled through: the guard throws before fetch.
 		await expect(
 			(admin.adminUserSetAppAccess as unknown as (a: unknown, b: unknown, c: unknown) => Promise<unknown>)(
@@ -444,7 +447,7 @@ describe('admin feature operator projection wire contract', () => {
 
 	afterEach(() => vi.unstubAllGlobals());
 
-	function respond(rows: unknown[]) {
+	function respond(rows: unknown) {
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
 			ok: true,
 			status: 200,
@@ -475,8 +478,20 @@ describe('admin feature operator projection wire contract', () => {
 		});
 	});
 
+	it('rejects a non-list or conflicting rows for the same feature', async () => {
+		respond('');
+		await expect(admin.adminFeatureList()).rejects.toThrow('invalid feature registry response');
+		respond([base, { ...base, enabled: false }]);
+		await expect(admin.adminFeatureList()).rejects.toThrow('invalid feature registry response');
+	});
+
 	it('rejects malformed operator axes and dependencies', async () => {
 		for (const invalid of [
+			{ ...base, key: 7 },
+			{ ...base, key: ' ' },
+			{ ...base, enabled: 'false' },
+			{ ...base, defaultEnabled: 'false' },
+			{ ...base, gatewayEffective: 0 },
 			{ ...base, changeMode: 'restart-process' },
 			{ ...base, dependencies: ['feature.meet', 7] }
 		]) {

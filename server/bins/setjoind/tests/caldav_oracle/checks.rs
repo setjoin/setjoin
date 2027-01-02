@@ -1,6 +1,6 @@
 //! The expected DAV resources are built from the application contract and
 //! fixture values, without using the server's DAV or iCalendar renderer.
-use super::{BoxError, Reply, RequestData, Window, CAL, OTHER};
+use super::{roundtrip::timed_move, BoxError, Reply, RequestData, Window, CAL, OTHER};
 use crate::calendar_mail_checks::row;
 use crate::dav_checks::{
     attr, empty, folded, forbidden, group, multistatus, ns, reports, resource, text, too_large,
@@ -58,10 +58,13 @@ impl Call<'_> {
             changes.blocked(self.a.user, "calendar");
             return forbidden(reply, path);
         }
-        if self.fault == Some("malformed-destroy") && reply.headers.contains_key("x-operation-id") {
-            return Err("rolled-back DELETE exposed an operation handle".into());
-        }
-        if matches!(self.fault, Some("missing-etag" | "malformed-destroy")) {
+        if matches!(
+            self.fault,
+            Some("missing-etag" | "malformed-destroy" | "wrong-transparency")
+        ) {
+            if reply.headers.contains_key("x-operation-id") {
+                return Err("rolled-back DAV write exposed an operation handle".into());
+            }
             return reply.json(
                 REQUEST_ID,
                 500,
@@ -132,7 +135,9 @@ impl Call<'_> {
             | ("delete", "cross-tenant" | "invalid-input" | "repeat") => empty(reply, 404, &[]),
             ("get", _) => {
                 let id = if self.label == "peer" { OTHER } else { CAL };
-                let event = if self.label == "recurring" {
+                let event = if timed_move(self.label).is_some() {
+                    row(&s["events"], "recurrence_override", &Value::Null)?
+                } else if self.label == "recurring" {
                     row(&s["events"], "id", &json!(2))?
                 } else {
                     row(&s["events"], "calendar_id", &json!(id))?
@@ -169,6 +174,7 @@ impl Call<'_> {
                 );
                 xml(reply, 403, &refusal)
             }
+            ("put", "recurrence-invalid" | "todo-mixed-dates") => empty(reply, 400, &[]),
             ("put", "bad-path") => empty(reply, 409, &[]),
             ("put", "uid-mismatch") => empty(reply, 403, &[]),
             ("put", "if-none" | "if-match" | "if-match-create") | ("delete", "if-match") => {
@@ -233,6 +239,9 @@ impl Call<'_> {
 
     fn ical(&self, reply: &Reply, event: &Value) -> Result<String, BoxError> {
         let start = self.stamp(reply, 0)?;
+        if let Some(case) = timed_move(self.label) {
+            return Ok(case.calendar(&start, &self.stamp(reply, 1)?));
+        }
         let mut calendar =
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mailserver//CalDAV//EN\r\n".to_owned();
         let kind = match self.label {
@@ -430,7 +439,11 @@ impl Call<'_> {
             };
             return multistatus(reply, NS, responses, None);
         }
-        let event = row(&s["events"], "calendar_id", &json!(CAL))?;
+        let event = if timed_move(self.label).is_some() {
+            row(&s["events"], "recurrence_override", &Value::Null)?
+        } else {
+            row(&s["events"], "calendar_id", &json!(CAL))?
+        };
         let uid = event["uid"].as_str().ok_or("missing calendar UID")?;
         let mut props = vec![text(
             "getetag",

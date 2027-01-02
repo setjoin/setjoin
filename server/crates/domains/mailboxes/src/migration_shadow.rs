@@ -439,6 +439,11 @@ impl MigrationShadow {
     ) -> Result<(), MigrationError> {
         let folder = self.syncing_folder(folder)?;
         if source_id.trim().is_empty() {
+            folder.caught_up = false;
+            if let Some(page) = &mut folder.pending {
+                // Draining an older page cannot establish readiness for this meeting.
+                page.more_changes = true;
+            }
             return Err(MigrationError::InvalidInventory);
         }
         let diffs = source.compare(target);
@@ -467,6 +472,8 @@ impl MigrationShadow {
     ) -> Result<(), MigrationError> {
         let folder = self.syncing_folder(folder)?;
         folder.check_cursor(from)?;
+        // A rejected response at the current cursor needs a valid retry before cutover.
+        folder.caught_up = false;
         if page.through <= from.sequence
             || page.sync_state.trim().is_empty()
             || page.tombstones.iter().any(|t| {
@@ -494,7 +501,6 @@ impl MigrationShadow {
         {
             return Err(MigrationError::InvalidPage);
         }
-        folder.caught_up = false;
         folder.pending = Some(page);
         folder.publish_if_ready();
         Ok(())
@@ -636,6 +642,42 @@ mod tests {
         assert!(run.meeting_diffs("inbox").unwrap().is_empty());
         run.transition(4, Transition::Cutover).unwrap();
         assert_eq!(check(&mut run, "a", &SERIES), Err(SyncDisabled));
+    }
+
+    #[test]
+    fn unidentified_meeting_requires_a_fresh_page_before_cutover() {
+        let changed = RecurringMeeting {
+            recurrence_ids: &[],
+            ..SERIES
+        };
+        for pending in [false, true] {
+            let mut run = at(Phase::Shadow, 7);
+            let from = cursor(&run);
+            let deletion = delete(2, "old");
+            if pending {
+                let mut prior = page(2, "prior");
+                prior.tombstones.push(deletion.clone());
+                assert_eq!(run.stage_page("inbox", &from, prior), Ok(()));
+            }
+            assert_eq!(
+                run.reconcile_meeting("inbox", " ", &SERIES, &changed),
+                Err(InvalidInventory)
+            );
+            assert!(cursor(&run) == from);
+            if pending {
+                assert_eq!(run.acknowledge("inbox", &deletion), Ok(()));
+                assert_eq!(cursor(&run).sequence, 2);
+            }
+            assert_eq!(run.transition(7, Transition::Cutover), Err(SyncIncomplete));
+            assert_eq!(run.authority_epoch(), 7);
+            assert_eq!(
+                run.reconcile_meeting("inbox", "a", &SERIES, &SERIES),
+                Ok(())
+            );
+            let retry = cursor(&run);
+            assert_eq!(run.stage_page("inbox", &retry, page(3, "next")), Ok(()));
+            assert_eq!(run.transition(7, Transition::Cutover), Ok(()));
+        }
     }
 
     #[test]
@@ -1003,6 +1045,31 @@ mod tests {
             Err(StaleWatermark)
         );
         assert_eq!(cursor(&run).sync_state.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn rejected_final_page_blocks_cutover_until_retry_and_delete_ack() {
+        let mut run = at(Phase::Shadow, 7);
+        let from = cursor(&run);
+        let deletion = delete(2, "a");
+        let mut bad = page(2, " ");
+        bad.tombstones.push(deletion.clone());
+        assert_eq!(run.stage_page("inbox", &from, bad), Err(InvalidPage));
+        assert!(cursor(&run) == from);
+        assert_eq!(run.next_tombstone("inbox"), Ok(None));
+        assert_eq!(run.transition(7, Transition::Cutover), Err(SyncIncomplete));
+
+        let mut retry = page(2, "next");
+        retry.tombstones.push(deletion.clone());
+        run.stage_page("inbox", &from, retry).unwrap();
+        assert_eq!(run.transition(7, Transition::Cutover), Err(SyncIncomplete));
+        run.acknowledge("inbox", &deletion).unwrap();
+        assert_eq!(cursor(&run).sequence, 2);
+        assert_eq!(
+            run.stage_page("inbox", &from, page(2, "next")),
+            Err(StaleWatermark)
+        );
+        assert_eq!(run.transition(7, Transition::Cutover), Ok(()));
     }
 
     #[test]

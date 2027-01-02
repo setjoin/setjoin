@@ -48,8 +48,9 @@ describe('blocked screen (CA-3b policy block)', () => {
 		expect(h1.getAttribute('tabindex')).toBe('-1');
 	});
 
-	it('hides the correlation chip when no correlation_id is present', () => {
-		const { queryByLabelText } = render(Blocked, { props: { block: payload({ correlation_id: '' }) } });
+	it.each(['', '   ', 'first\nsecond', 'first\u2028second'])('hides an unusable policy reference %j', (correlation_id) => {
+		const { container, queryByLabelText } = render(Blocked, { props: { block: payload({ correlation_id }) } });
+		expect(container.querySelector('.bl-id-chip')).toBeNull();
 		expect(queryByLabelText(/copy/i)).toBeNull();
 	});
 

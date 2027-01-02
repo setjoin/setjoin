@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ChannelList from './ChannelList.svelte';
 import type { Conversation, RosterMember } from '$lib/chat/api';
@@ -179,6 +180,60 @@ describe('ChannelList', () => {
 		expect(listMembers).toHaveBeenCalledWith(2);
 	});
 
+	it('invalidates a cached DM title when self resolves and ignores stale counterpart lookups', async () => {
+		const dm = conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] });
+		const original = [member({ userId: 42, displayName: 'Me' }), member()];
+		const late = Promise.withResolvers<RosterMember[]>();
+		listMembers.mockResolvedValueOnce(original).mockReturnValueOnce(late.promise)
+			.mockResolvedValueOnce([member({ userId: 44, displayName: 'Carol' })]);
+		getPresence.mockResolvedValue({});
+		const { rerender } = render(ChannelList, {
+			conversations: [dm], activeChannelId: null, selfUserId: null,
+			onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+		});
+		await screen.findByText('Me, Bob');
+		await rerender({ selfUserId: 42 });
+		expect(screen.queryByText('Me, Bob')).toBeNull();
+		expect(listMembers).toHaveBeenCalledTimes(2);
+		await rerender({ conversations: [{ ...dm, memberIds: [42, 44] }] });
+		await screen.findByText('Carol');
+		late.resolve(original);
+		await tick();
+		expect(screen.getByText('Carol')).toBeTruthy();
+		expect(screen.queryByText('Bob')).toBeNull();
+	});
+
+	it('clears published presence when the last local DM disappears', async () => {
+		getPresence.mockResolvedValueOnce({ '43': true });
+		const onPresenceChange = vi.fn();
+		const view = render(ChannelList, {
+			conversations: [conv({ channelId: 2, kind: 'dm', name: 'Bob', memberIds: [42, 43] })],
+			activeChannelId: null, selfUserId: 42, onPresenceChange,
+			onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+		});
+		await waitFor(() => expect(onPresenceChange).toHaveBeenCalledWith({ '43': 'available' }));
+		await view.rerender({ conversations: [conv()] });
+		await waitFor(() => expect(onPresenceChange).toHaveBeenLastCalledWith({}));
+		expect(getPresence).toHaveBeenCalledExactlyOnceWith([43]);
+	});
+
+	it('does not publish a pending presence lookup after the list unmounts', async () => {
+		const late = Promise.withResolvers<Record<string, boolean>>();
+		getPresence.mockReturnValueOnce(late.promise);
+		const onPresenceChange = vi.fn();
+		const view = render(ChannelList, {
+			conversations: [conv({ channelId: 2, kind: 'dm', name: 'Bob', memberIds: [42, 43] })],
+			activeChannelId: null, selfUserId: 42, onPresenceChange,
+			onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+		});
+		await waitFor(() => expect(getPresence).toHaveBeenCalledWith([43]));
+		view.unmount();
+		late.resolve({ '43': true });
+		await late.promise;
+		await tick();
+		expect(onPresenceChange).not.toHaveBeenCalled();
+	});
+
 	it('shows an accessible 5-state presence badge for an online local DM counterpart and offline when absent', async () => {
 		listMembers.mockResolvedValue([member({ userId: 42, displayName: 'Me' }), member({ userId: 43, displayName: 'Bob' })]);
 		getPresence.mockResolvedValue({ '43': true });
@@ -334,6 +389,23 @@ describe('ChannelList', () => {
 			await waitFor(() => expect(screen.getByText('7')).toBeTruthy());
 		});
 
+		it('ignores a late thread count after a newer conversation refresh', async () => {
+			const first = Promise.withResolvers<{ unreadCount: number }[]>();
+			listMyThreads.mockReturnValueOnce(first.promise).mockResolvedValueOnce([{ unreadCount: 2 }]);
+			const view = render(ChannelList, {
+				conversations: [conv()], activeChannelId: null, selfUserId: 42,
+				onSelect: noop, onNewChannel: noop, onNewDM: noop, onBrowse: noop,
+			});
+			await waitFor(() => expect(listMyThreads).toHaveBeenCalledOnce());
+			await view.rerender({ conversations: [conv({ changeSeq: 6 })] });
+			await screen.findByText('2');
+			first.resolve([{ unreadCount: 7 }]);
+			await first.promise;
+			await tick();
+			expect(screen.getByText('2')).toBeTruthy();
+			expect(screen.queryByText('7')).toBeNull();
+		});
+
 		it('submits a global search query from the header input on Enter', async () => {
 			const onSearch = vi.fn();
 			render(ChannelList, {
@@ -348,6 +420,9 @@ describe('ChannelList', () => {
 			});
 			const input = screen.getByPlaceholderText('Search messages');
 			await fireEvent.input(input, { target: { value: 'deploy' } });
+			await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+			await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+			expect(onSearch).not.toHaveBeenCalled();
 			await fireEvent.keyDown(input, { key: 'Enter' });
 			expect(onSearch).toHaveBeenCalledWith('deploy');
 		});

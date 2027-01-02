@@ -404,12 +404,6 @@ def build():
         run(
             "membership-uid-mode",
             [
-                {
-                    "action": {
-                        "kind": "sql",
-                        "sql": "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) ON CONFLICT (key) DO UPDATE SET enabled=true",
-                    }
-                },
                 login(),
                 select(),
                 cmd("m1", "FETCH 1:* (UID)"),

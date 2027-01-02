@@ -9,7 +9,7 @@
 use crate::mapi_rop::MAX_BUFFER_SIZE;
 use crate::mapi_rop_codec::{
     PropertyTag, PropertyValue, MAX_STRING_BYTES, PTYP_BINARY, PTYP_BOOLEAN, PTYP_INTEGER32,
-    PTYP_STRING, PTYP_TIME,
+    PTYP_INTEGER64, PTYP_STRING, PTYP_TIME,
 };
 use crate::mapi_session_engine::SessionScope;
 use std::cmp::Ordering;
@@ -144,7 +144,7 @@ fn value_bytes(ty: u16, value: &PropertyValue<'_>) -> Result<usize, Error> {
         (_, V::Unavailable) => Ok(0),
         (_, V::Error(_)) | (PTYP_INTEGER32, V::PtypInteger32(_)) => Ok(4),
         (PTYP_BOOLEAN, V::PtypBoolean(_)) => Ok(1),
-        (PTYP_TIME, V::PtypTime(_)) => Ok(8),
+        (PTYP_INTEGER64, V::PtypInteger64(_)) | (PTYP_TIME, V::PtypTime(_)) => Ok(8),
         (PTYP_STRING, V::PtypString(s)) => string_bytes(s),
         (PTYP_BINARY, V::PtypBinary(b)) if b.len() > MAX_BINARY_BYTES => Err(Error::LimitExceeded),
         (PTYP_BINARY, V::PtypBinary(b)) => b.len().checked_add(2).ok_or(Error::LimitExceeded),
@@ -162,6 +162,7 @@ fn compare(left: &PropertyValue<'_>, right: &PropertyValue<'_>) -> Ordering {
     use PropertyValue::*;
     match (left, right) {
         (PtypInteger32(a), PtypInteger32(b)) => a.cmp(b),
+        (PtypInteger64(a), PtypInteger64(b)) => a.cmp(b),
         (PtypBoolean(a), PtypBoolean(b)) => a.cmp(b),
         (PtypTime(a), PtypTime(b)) => a.cmp(b),
         (PtypString(a), PtypString(b)) => a.cmp(b),
@@ -311,7 +312,12 @@ impl<'a> TableView<'a> {
             if matches!(tag.property_id, 0 | 0xffff)
                 || !matches!(
                     tag.property_type,
-                    PTYP_INTEGER32 | PTYP_BOOLEAN | PTYP_TIME | PTYP_STRING | PTYP_BINARY
+                    PTYP_INTEGER32
+                        | PTYP_INTEGER64
+                        | PTYP_BOOLEAN
+                        | PTYP_TIME
+                        | PTYP_STRING
+                        | PTYP_BINARY
                 )
                 || schema
                     .iter()
@@ -629,13 +635,18 @@ mod tests {
     use crate::mapi_rop_codec::{encode_responses, Request, Response};
     use Direction::{Backward, Forward};
     use PropertyValue::{
-        PtypBinary, PtypBoolean, PtypInteger32 as Number, PtypString as Text, PtypTime, Unavailable,
+        PtypBinary, PtypBoolean, PtypInteger32 as Number, PtypInteger64, PtypString as Text,
+        PtypTime, Unavailable,
     };
     use Restriction::*;
 
     const ID: PropertyTag = PropertyTag {
         property_type: PTYP_INTEGER32,
         property_id: 0x3000,
+    };
+    const FOLDER: PropertyTag = PropertyTag {
+        property_type: PTYP_INTEGER64,
+        property_id: 0x6748,
     };
     const SUBJECT: PropertyTag = PropertyTag {
         property_type: PTYP_STRING,
@@ -793,13 +804,14 @@ mod tests {
             property_type: PTYP_BOOLEAN,
             property_id: 0x0e1b,
         };
-        let schema = [ID, SUBJECT, BINARY, time, flag];
+        let schema = [ID, SUBJECT, BINARY, time, flag, FOLDER];
         let cells = [
             Number(-3),
             Text("文🌱".into()),
             PtypBinary(&[1, 2]),
             PtypTime(7),
             PtypBoolean(true),
+            PtypInteger64(i64::MIN),
         ];
         let missing = [
             Number(9),
@@ -807,6 +819,7 @@ mod tests {
             PropertyValue::Error(7),
             PtypTime(8),
             PtypBoolean(false),
+            PtypInteger64(i64::MAX),
         ];
         let rows = [row(&cells), row(&missing)];
         let mut view = TableView::new(s, &schema, &rows).unwrap();
@@ -814,7 +827,7 @@ mod tests {
             view.query_rows(s, Forward, 1, false, 10),
             Err(Error::ColumnsNotSet)
         );
-        let projection = [SUBJECT, ID, time, flag, BINARY];
+        let projection = [SUBJECT, FOLDER, ID, time, flag, BINARY];
         view.set_columns(s, &projection).unwrap();
         for (expected, flagged) in [(&cells, false), (&missing, true)] {
             let page = view
@@ -826,6 +839,7 @@ mod tests {
                 projected.values,
                 [
                     expected[1].clone(),
+                    expected[5].clone(),
                     expected[0].clone(),
                     expected[3].clone(),
                     expected[4].clone(),
@@ -848,6 +862,113 @@ mod tests {
             .unwrap();
             assert_eq!(page.row_data_bytes, bytes.len() - 6);
         }
+    }
+
+    #[test]
+    fn integer64_pages_charge_only_complete_rows() {
+        let s = owner();
+        let cells = [
+            [PtypInteger64(i64::MIN)],
+            [Unavailable],
+            [PropertyValue::Error(7)],
+        ];
+        let rows = cells.each_ref().map(|v| row(v));
+        let mut view = TableView::new(s, &[FOLDER], &rows).unwrap();
+        view.set_columns(s, &[FOLDER]).unwrap();
+        for (index, (size, flagged)) in [(9, false), (2, true), (6, true)].into_iter().enumerate() {
+            for budget in 0..size {
+                assert_eq!(
+                    view.query_rows(s, Forward, 3, false, budget),
+                    Err(Error::BufferTooSmall)
+                );
+            }
+            let peek = view.query_rows(s, Forward, 3, true, size).unwrap();
+            assert_eq!(view.position(s), Ok((index, 3)));
+            assert_eq!(peek.row_data_bytes, size);
+            assert_eq!(peek.rows.len(), 1);
+            assert_eq!(peek.rows[0].flagged, flagged);
+            assert_eq!(peek.rows[0].values, cells[index]);
+            assert_eq!(view.query_rows(s, Forward, 3, false, size).unwrap(), peek);
+            assert_eq!(view.position(s), Ok((index + 1, 3)));
+        }
+    }
+
+    #[test]
+    fn integer64_sort_and_restrictions_use_signed_order() {
+        let s = owner();
+        let cells = [
+            [Number(1), PtypInteger64(i64::MAX)],
+            [Number(2), Unavailable],
+            [Number(3), PtypInteger64(0)],
+            [Number(4), PtypInteger64(i64::MIN)],
+            [Number(5), PropertyValue::Error(7)],
+            [Number(6), PtypInteger64(-1)],
+        ];
+        let rows = cells.each_ref().map(|v| row(v));
+        let mut view = TableView::new(s, &[ID, FOLDER], &rows).unwrap();
+        view.set_columns(s, &[ID]).unwrap();
+        let key = SortKey {
+            tag: FOLDER,
+            descending: false,
+        };
+        view.sort_table(s, &[key]).unwrap();
+        assert_eq!(read_ids(&mut view, Forward, 6), [4, 6, 3, 1, 2, 5]);
+        view.restrict(s, Some(&Exists(FOLDER))).unwrap();
+        assert_eq!(read_ids(&mut view, Forward, 6), [4, 6, 3, 1]);
+        view.sort_table(
+            s,
+            &[SortKey {
+                descending: true,
+                ..key
+            }],
+        )
+        .unwrap();
+        assert_eq!(read_ids(&mut view, Forward, 6), [1, 3, 6, 4]);
+        view.restrict(s, Some(&Compare(FOLDER, Relation::Less, &PtypInteger64(0))))
+            .unwrap();
+        assert_eq!(read_ids(&mut view, Forward, 6), [6, 4]);
+    }
+
+    #[test]
+    fn integer64_rejects_unknown_columns_and_mismatched_cells_and_literals() {
+        let s = owner();
+        let mut view = TableView::new(s, &[FOLDER], &[]).unwrap();
+        let absent = PropertyTag {
+            property_id: 0x674a,
+            ..FOLDER
+        };
+        assert_eq!(view.set_columns(s, &[absent]), Err(Error::InvalidColumn));
+        assert_eq!(
+            view.restrict(s, Some(&Exists(absent))),
+            Err(Error::InvalidColumn)
+        );
+        for (ty, value) in [(PTYP_TIME, PtypTime(0)), (PTYP_INTEGER32, Number(0))] {
+            let other = PropertyTag {
+                property_type: ty,
+                ..FOLDER
+            };
+            assert!(matches!(
+                TableView::new(s, &[other], &[row(&[PtypInteger64(0)])]),
+                Err(Error::InvalidRow)
+            ));
+            assert_eq!(view.set_columns(s, &[other]), Err(Error::InvalidColumn));
+            assert_eq!(
+                view.restrict(s, Some(&Compare(FOLDER, Relation::Equal, &value))),
+                Err(Error::InvalidRestriction)
+            );
+            assert!(matches!(
+                TableView::new(s, &[FOLDER], &[row(&[value])]),
+                Err(Error::InvalidRow)
+            ));
+        }
+        let unknown = PropertyTag {
+            property_type: 0x1014,
+            ..FOLDER
+        };
+        assert!(matches!(
+            TableView::new(s, &[unknown], &[]),
+            Err(Error::InvalidColumn)
+        ));
     }
 
     #[test]

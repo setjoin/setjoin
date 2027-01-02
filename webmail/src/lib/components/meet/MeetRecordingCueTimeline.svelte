@@ -71,8 +71,11 @@
 	});
 
 	// Keep simultaneous markers in source order. A chapter never replaces the active Office cue.
-	const markers = $derived(cues
-		.filter(({ atUs }) => duration > 0 && Number.isSafeInteger(atUs) && atUs >= 0 && atUs <= duration)
+	const cueList: readonly RecordingCue[] = $derived(Array.isArray(cues) ? cues : []);
+	const markers = $derived(cueList
+		.filter(cue => cue && duration > 0 && Number.isSafeInteger(cue.atUs)
+			&& cue.atUs >= 0 && cue.atUs <= duration && typeof cue.label === 'string'
+			&& ['chapter', 'slide', 'sheet', 'doc'].includes(cue.kind))
 		.map(cue => ({ ...cue, label: cue.label.replace(/\p{Bidi_Control}/gu, '').trim() }))
 		.sort((a, b) => a.atUs - b.atUs));
 	const chapters = $derived(markers.filter((cue) => cue.kind === 'chapter'));

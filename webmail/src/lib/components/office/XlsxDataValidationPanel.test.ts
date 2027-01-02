@@ -158,7 +158,7 @@ describe('validation rule editor', () => {
 		expect(within(field('Rule type')).getAllByRole('option')).toHaveLength(7);
 		expect(within(field('Operator')).getAllByRole('option')).toHaveLength(8);
 		expect(within(field('Error style')).getAllByRole('option')).toHaveLength(3);
-		for (const range of ['', 'A0', 'XFE1', 'A1048577', 'A2:A1', 'C1:A1', 'A1:B1:C1', 'Sheet2!A1']) {
+		for (const range of ['', 'A0', 'ß1', '$ı$2', 'XFE1', 'A1048577', 'A2:A1', 'C1:A1', 'A1:B1:C1', 'Sheet2!A1']) {
 			await input('Applies to', range);
 			await invalid('Applies to', /cell or range/);
 		}
@@ -256,12 +256,23 @@ describe('validation rule editor', () => {
 		}]);
 	});
 
+	it('distinguishes a quote in a local sheet name from literal bracketed text', async () => {
+		const { onChange } = setup();
+		await edit();
+		await choose('Rule type', 'Custom');
+		const formula1 = `='A"'!A1="[Other]"`;
+		await input('Formula', formula1);
+		await save();
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ kind: 'Custom', formula1 })]);
+	});
+
 	it('checks custom formula shape without evaluating quoted text or accepting external references', async () => {
 		const { onChange } = setup();
 		await edit();
 		await choose('Rule type', 'Custom');
 		for (const value of [
 			'A2', '=', '==A2', '=A2>', '=AND(A2', '="x', '=[Other]Sheet!A1',
+			`='A"'!A1+'[Other.xlsx]Data'!B2+'B"'!C3`, `='A"'!A1+SUM('B"'!C3`,
 			"='[Other]Sheet'!A1", '=#REF!', '=' + 'x'.repeat(8193)
 		]) {
 			await input('Formula', value);
@@ -299,6 +310,32 @@ describe('editor lifecycle', () => {
 		expect(button('Add rule')).toBeDisabled();
 		pending.resolve();
 		await vi.waitFor(() => expect(button('Add rule')).toHaveFocus());
+	});
+
+	it('releases the previous worksheet lock without letting its completion unlock a new save', async () => {
+		const { onChange, rerender } = setup();
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		onChange.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		await fireEvent.click(button('Delete rule B2:B12'));
+		await fireEvent.click(button('Delete rule'));
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([]);
+
+		await rerender({ rules: [{ ...original, range: 'D1' }] });
+		expect(button('Edit rule D1')).toBeEnabled();
+		await fireEvent.click(button('Edit rule D1'));
+		await input('Minimum', '4');
+		await save();
+		expect(onChange).toHaveBeenCalledTimes(2);
+		first.resolve();
+		await first.promise;
+		await tick();
+		expect(button('Saving…')).toBeDisabled();
+		expect(field('Minimum')).toHaveValue('4');
+		second.resolve();
+		await second.promise;
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
 	it('discards cancelled edits and confirms deletion without mutating the source', async () => {

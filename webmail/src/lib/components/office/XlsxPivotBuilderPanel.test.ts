@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick, type ComponentProps } from 'svelte';
-import XlsxPivotBuilderPanel, { type PivotLayout, type PivotSource } from './XlsxPivotBuilderPanel.svelte';
+import XlsxPivotBuilderPanel, { type PivotAggregation, type PivotLayout, type PivotSource } from './XlsxPivotBuilderPanel.svelte';
 
 const source = { name: 'Orders', fields: ['Region', 'Month', 'Sales', 'Units', 'Channel'], rowCount: 24 };
 const initialLayout: PivotLayout = {
@@ -169,10 +169,15 @@ describe('XlsxPivotBuilderPanel', () => {
 
 	it.each<[PivotSource | null, string]>([
 		[null, 'Select a valid worksheet range or table.'],
+		[{ ...source, name: null as unknown as string }, 'Select a valid worksheet range or table.'],
+		[{ ...source, valid: 'false' as unknown as boolean }, 'Select a valid worksheet range or table.'],
 		[{ ...source, valid: false }, 'Select a valid worksheet range or table.'],
 		[{ ...source, fields: [] }, 'Select a source with headers and data rows.'],
+		[{ ...source, fields: 'Sales' as unknown as string[] }, 'Select a source with headers and data rows.'],
 		[{ ...source, rowCount: 0 }, 'Select a source with headers and data rows.'],
 		[{ ...source, rowCount: 100_001 }, 'Select a smaller source'],
+		[{ ...source, fields: ['Sales'].concat(Array<string>(1)) }, 'unique, non-empty header'],
+		[{ ...source, fields: ['Sales', null as unknown as string] }, 'unique, non-empty header'],
 		[{ ...source, fields: ['Sales', ' sales '] }, 'unique, non-empty header'],
 		[{ ...source, fields: ['Sales', ' '] }, 'unique, non-empty header']
 	])('guards an unavailable or invalid source %#', (invalid, message) => {
@@ -182,6 +187,19 @@ describe('XlsxPivotBuilderPanel', () => {
 		expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
 		expect(button('Cancel')).toBeEnabled();
+	});
+
+	it('blocks an unsupported imported aggregation until the layout is replaced', async () => {
+		const { rerender, onSave } = setup({
+			initialLayout: { ...initialLayout, values: [['Sales', 'PRODUCT' as PivotAggregation]] }
+		});
+		expect(status()).toHaveTextContent('unsupported aggregation');
+		expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+		expect(onSave).not.toHaveBeenCalled();
+		await rerender({ initialLayout });
+		expect(picker('Sales')).toHaveValue('AVERAGE');
+		await fireEvent.click(button('Save'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith(initialLayout);
 	});
 
 	it('discards drafts on a source switch and reports missing bound headers', async () => {

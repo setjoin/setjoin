@@ -20,7 +20,9 @@ verify() {
   passed="${passed:-0}"; failed="${failed:-0}"
   echo "quick-check-tests: executed=$((passed + failed)) passed=$passed failed=$failed skip_markers=$skips"
   if [[ "${1:-}" == --required ]]; then
+    # suite runs one --test target. A second summary can hide ignored cases.
     if [[ "$passed" -eq 0 || "$failed" -gt 0 || "$skips" -gt 0 ]] ||
+      [[ "$(grep -c '^test result:' <<<"$log")" != 1 ]] ||
       ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' <<<"$log"; then
       echo "quick-check-tests: FAIL: a required suite was empty, ignored, skipped or failed" >&2
       return 1
@@ -111,6 +113,7 @@ selftest() {
   expect required-green 0 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.02s' --required
   expect required-zero 1 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.02s' --required
   expect required-ignored 1 'test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; finished in 0.02s' --required
+  expect required-mixed 1 $'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s' --required
   expect required-skip 1 $'CONFORMANCE-SKIP (reason=no-db)\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s' --required
   expect zero-run-filtered 1 $'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s' --filtered
   expect zero-run-no-filter 0 $'running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'

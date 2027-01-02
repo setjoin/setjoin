@@ -280,7 +280,7 @@ export function createContractBridge(options: {
 		return table;
 	}
 
-	function engineRefusal(sql: string): string | null {
+	function engineRefusal(sql: string, entry: ContractBridgeLog['entry']): string | null {
 		const tokenized = tokenizeStatement(sql);
 		if (tokenized.unterminated) return 'unterminated-literal';
 		if (tokenized.hasStatementSeparator) return 'multi-statement';
@@ -290,7 +290,11 @@ export function createContractBridge(options: {
 			return 'transaction-control';
 		}
 		if (['pragma', 'attach', 'detach', 'vacuum'].includes(keyword)) return 'forbidden-keyword';
-		return null;
+		if (entry === 'migrateStore') return null;
+		if (['create', 'alter', 'drop'].includes(keyword)) return entry === 'execSchemaInit' ? null : 'schema-ddl';
+		if (['select', 'values', 'with'].includes(keyword)) return null;
+		if (entry !== 'query' && ['insert', 'replace', 'update', 'delete'].includes(keyword)) return null;
+		return 'forbidden-keyword';
 	}
 
 	function applyStatement(appKey: NativeDbAppKey, statement: NativeBatchStatement): void {
@@ -334,20 +338,39 @@ export function createContractBridge(options: {
 		}
 	}
 
-	function commitBatch(appKey: NativeDbAppKey, statements: readonly NativeBatchStatement[]): number {
+	function commitBatch(appKey: NativeDbAppKey, statements: readonly NativeBatchStatement[], budget?: NativeBatchBudget): number {
+		let bytes = 0;
+		const admitted: NativeBatchStatement[] = [];
 		for (const statement of statements) {
-			const refusal = engineRefusal(statement.sql);
-			if (refusal !== null) throw new Error(`native batch refused: ${refusal}`);
+			if (budget && admitted.length >= budget.maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
+			const sql = statement.sql;
+			const refusal = engineRefusal(sql, budget ? 'transactionBatch' : 'migrateStore');
+			if (refusal !== null) {
+				if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'refused', reason: refusal });
+				throw new Error(`native batch refused: ${refusal}`);
+			}
+			if (budget) {
+				const { params: supplied = [] } = statement;
+				if (!Array.isArray(supplied)) refuse('transactionBatch', appKey, 'invalid-params');
+				const serialized = JSON.stringify(supplied);
+				bytes += Buffer.byteLength(sql) + Buffer.byteLength(serialized);
+				if (bytes > budget.maxParamBytes) refuse('transactionBatch', appKey, 'too-many-bytes');
+				const params: unknown = JSON.parse(serialized);
+				if (!Array.isArray(params)) refuse('transactionBatch', appKey, 'invalid-params');
+				admitted.push({ sql, params });
+			} else admitted.push(statement);
 		}
+		if (budget && admitted.length === 0) refuse('transactionBatch', appKey, 'empty-batch');
 		// Crash injection models a native rollback: the whole batch applies
 		// nothing. A crash before commit exposes neither page nor checkpoint.
-		if (fault.crashBatchAtStatement !== undefined && statements.length > fault.crashBatchAtStatement) {
+		if (fault.crashBatchAtStatement !== undefined && admitted.length > fault.crashBatchAtStatement) {
+			if (budget) log.push({ entry: 'transactionBatch', appKey, disposition: 'crashed', statementCount: admitted.length });
 			throw new Error('native batch crashed before commit; nothing applied');
 		}
-		for (const statement of statements) {
+		for (const statement of admitted) {
 			applyStatement(appKey, statement);
 		}
-		return statements.length;
+		return admitted.length;
 	}
 
 	function refuse(entry: ContractBridgeLog['entry'], appKey: NativeDbAppKey, reason: string): never {
@@ -367,17 +390,17 @@ export function createContractBridge(options: {
 		async isOpen(appKey) {
 			return authorized.has(appKey) && (stores.get(appKey)?.has('__open') ?? false);
 		},
-		async exec(appKey, sql) {
+		async exec(appKey, sql, params = []) {
 			if (!authorized.has(appKey)) refuse('exec', appKey, 'foreign-app-handle');
-			const refusal = engineRefusal(sql);
+			const refusal = engineRefusal(sql, 'exec');
 			if (refusal !== null) refuse('exec', appKey, refusal);
 			log.push({ entry: 'exec', appKey, disposition: 'admitted', statementCount: 1 });
-			applyStatement(appKey, { sql });
+			applyStatement(appKey, { sql, params });
 			return 1;
 		},
 		async query<T = Record<string, unknown>>(appKey: NativeDbAppKey, sql: string, params: unknown[] = []): Promise<T[]> {
 			if (!authorized.has(appKey)) refuse('query', appKey, 'foreign-app-handle');
-			const refusal = engineRefusal(sql);
+			const refusal = engineRefusal(sql, 'query');
 			if (refusal !== null) refuse('query', appKey, refusal);
 			log.push({ entry: 'query', appKey, disposition: 'admitted', statementCount: 1 });
 			const lower = sql.toLowerCase();
@@ -388,24 +411,32 @@ export function createContractBridge(options: {
 			if (lower.includes('meta_mail')) {
 				const rows = tableOf(appKey, 'meta_mail');
 				const key = params[0];
-				return rows.filter((row) => row.key === key || key === undefined) as T[];
+				return rows.filter((row) => row.key === key || key === undefined).map((row) => ({ ...row })) as T[];
 			}
 			return [] as T[];
 		},
 		async transactionBatch(appKey, statements, budget: NativeBatchBudget) {
 			if (!authorized.has(appKey)) refuse('transactionBatch', appKey, 'foreign-app-handle');
 			if (statements.length === 0) refuse('transactionBatch', appKey, 'empty-batch');
-			if (statements.length > budget.maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
+			const maxStatements = budget?.maxStatements;
+			const maxParamBytes = budget?.maxParamBytes;
+			if (!Number.isSafeInteger(maxStatements) || maxStatements < 1 ||
+				!Number.isSafeInteger(maxParamBytes) || maxParamBytes < 1) {
+				refuse('transactionBatch', appKey, 'invalid-budget');
+			}
+			if (statements.length > maxStatements) refuse('transactionBatch', appKey, 'too-many-statements');
+			const changed = commitBatch(appKey, statements.slice(), { maxStatements, maxParamBytes });
 			log.push({
 				entry: 'transactionBatch',
 				appKey,
 				disposition: 'admitted',
-				statementCount: statements.length,
+				statementCount: changed,
 			});
-			return commitBatch(appKey, statements);
+			return changed;
 		},
 		async migrateStore(appKey, targetVersion) {
 			if (!authorized.has(appKey)) refuse('migrateStore', appKey, 'foreign-app-handle');
+			if (appKey !== 'mail') refuse('migrateStore', appKey, 'unmanaged-store');
 			if (!Number.isSafeInteger(targetVersion)) refuse('migrateStore', appKey, 'unknown-version');
 			if (targetVersion > MAIL_SCHEMA_VERSION) refuse('migrateStore', appKey, 'ahead-version');
 			const current = storeVersions.get(appKey) ?? 0;
@@ -434,12 +465,12 @@ export function createContractBridge(options: {
 			// The authorized init seam validates statement-by-statement: DDL is
 			// batch-valid here, transaction control never is.
 			const statements = sql.split(';').map((part) => part.trim()).filter(Boolean);
+			if (statements.length === 0) refuse('execSchemaInit', appKey, 'empty-statement');
 			for (const statement of statements) {
-				const keyword = tokenizeStatement(statement).leadingKeyword;
-				if (keyword !== null && ['begin', 'commit', 'end', 'rollback', 'savepoint', 'release'].includes(keyword)) {
-					refuse('execSchemaInit', appKey, 'transaction-control');
-				}
+				const refusal = engineRefusal(statement, 'execSchemaInit');
+				if (refusal !== null) refuse('execSchemaInit', appKey, refusal);
 			}
+			if (appKey === 'mail') refuse('execSchemaInit', appKey, 'managed-store');
 			schemaInitConsumed.add(appKey);
 			log.push({ entry: 'execSchemaInit', appKey, disposition: 'admitted' });
 			for (const statement of statements) {
@@ -451,6 +482,7 @@ export function createContractBridge(options: {
 			if (!authorized.has(appKey)) refuse('exec', appKey, 'foreign-app-handle');
 			stores.delete(appKey);
 			storeVersions.delete(appKey);
+			schemaInitConsumed.delete(appKey);
 		},
 	};
 }
@@ -529,7 +561,7 @@ export function auditTransferLifecycle(audit: TransferLifecycleAudit): CaseVerdi
 		persistedRowCount: audit.persistedTexts.length,
 	};
 	const prohibited = audit.persistedTexts.filter((text) =>
-		/bearer|authorization:/i.test(text) || /https?:\/\//.test(text));
+		/bearer|authorization:/i.test(text) || /https?:\/\//i.test(text));
 	if (prohibited.length > 0) {
 		return violated(caseId, 'prohibited-bearer-or-url-retained', observations);
 	}
@@ -565,8 +597,9 @@ export interface ConsumerParityPair {
 	projected: SchedulerState;
 }
 
-function expectedProjection(pair: ConsumerParityPair): SchedulerState {
-	if (pair.readKind === 'unknown' || !pair.resultState) return { kind: 'idle' };
+function expectedProjection(pair: ConsumerParityPair): SchedulerState | null {
+	if (pair.readKind === 'unknown') return { kind: 'idle' };
+	if (!pair.resultState) return null;
 	switch (pair.resultState) {
 		case 'complete':
 			return { kind: 'idle' };
@@ -596,7 +629,8 @@ export function auditConsumerParity(pairs: readonly ConsumerParityPair[]): CaseV
 		if (pair.readKind === 'unknown' && pair.projected.kind !== 'idle') {
 			return violated(caseId, `unknown-invented-state-${index}`, observations);
 		}
-		if (!projectionEquals(pair.projected, expectedProjection(pair))) {
+		const expected = expectedProjection(pair);
+		if (!expected || !projectionEquals(pair.projected, expected)) {
 			observations.disagreeAtIndex = index;
 			return violated(caseId, `projection-disagreement-${index}`, observations);
 		}
@@ -619,6 +653,11 @@ export interface E5NeverUnknownAudit {
 	committedPairsAgree: boolean;
 }
 
+function hasDistinctKeys(...keys: unknown[]): boolean {
+	const trimmed = keys.map(key => typeof key === 'string' ? key.trim() : '');
+	return trimmed.every((key, index) => key !== '' && trimmed.indexOf(key) === index);
+}
+
 /** CAS-E5-NEVER-UNKNOWN oracle. */
 export function auditE5NeverUnknown(audit: E5NeverUnknownAudit): CaseVerdict {
 	const caseId: E5CaseId = 'CAS-E5-NEVER-UNKNOWN';
@@ -628,7 +667,7 @@ export function auditE5NeverUnknown(audit: E5NeverUnknownAudit): CaseVerdict {
 	};
 	if (!audit.unknownProjectedIdle) return violated(caseId, 'unknown-not-idle', observations);
 	if (!audit.committedPairsAgree) return violated(caseId, 'committed-mapping-disagreement', observations);
-	if (audit.unknownKey === audit.neverSyncedKey) {
+	if (!hasDistinctKeys(audit.unknownKey, audit.neverSyncedKey)) {
 		return violated(caseId, 'freshness-keys-collapsed', observations);
 	}
 	return ok(caseId, observations);
@@ -660,7 +699,10 @@ export function auditE5TransferTerminals(audit: E5TransferTerminalsAudit): CaseV
 	if (!audit.expiredOffersAuthorizedRestart) return violated(caseId, 'expired-restart-missing', observations);
 	if (!audit.unavailableOffersNoRetry) return violated(caseId, 'unavailable-offered-retry', observations);
 	if (!audit.verificationFailedOffersNoOpenSave) return violated(caseId, 'verification-offered-open-save', observations);
-	if (!audit.pauseReasonKeyDistinct || audit.pauseReasonKeyCount === 0) {
+	if (!hasDistinctKeys(audit.expiredKey, audit.unavailableKey, audit.verificationFailedKey)) {
+		return violated(caseId, 'terminal-keys-invalid', observations);
+	}
+	if (!audit.pauseReasonKeyDistinct || !Number.isSafeInteger(audit.pauseReasonKeyCount) || audit.pauseReasonKeyCount < 1) {
 		return violated(caseId, 'pause-reasons-collapsed', observations);
 	}
 	return ok(caseId, observations);
@@ -676,8 +718,15 @@ export interface E5SaveAllPartialAudit {
 /** CAS-E5-SAVE-ALL-PARTIAL oracle. */
 export function auditE5SaveAllPartial(audit: E5SaveAllPartialAudit): CaseVerdict {
 	const caseId: E5CaseId = 'CAS-E5-SAVE-ALL-PARTIAL';
-	const observations: Record<string, unknown> = { summary: { ...audit.summary } };
-	if (!audit.partialNotSuccess) return violated(caseId, 'partial-reported-success', observations);
+	const observations = { summary: { ...audit.summary } };
+	const { allComplete, total, completed, failed, cancelled, expired } = observations.summary;
+	if (!audit.partialNotSuccess || (allComplete && (completed !== total || failed !== 0 || cancelled !== 0 || expired !== 0))) {
+		return violated(caseId, 'partial-reported-success', observations);
+	}
+	if ([total, completed, failed, cancelled, expired].some(count => !Number.isSafeInteger(count) || count < 0) ||
+		completed + failed + cancelled + expired > total) {
+		return violated(caseId, 'invalid-count', observations);
+	}
 	if (!audit.unknownSizesIndeterminate) return violated(caseId, 'unknown-size-determinate', observations);
 	return ok(caseId, observations);
 }
@@ -719,7 +768,11 @@ export function auditE5GroupAnnouncer(audit: E5GroupAnnouncerAudit): CaseVerdict
 		announcementCount: audit.announcementCount,
 		changedChildren: audit.changedChildren,
 	};
-	if (audit.announcementCount > 1 && audit.changedChildren > 1) {
+	if (!Number.isSafeInteger(audit.announcementCount) || audit.announcementCount < 0 ||
+		!Number.isSafeInteger(audit.changedChildren) || audit.changedChildren < 0) {
+		return violated(caseId, 'invalid-count', observations);
+	}
+	if (audit.announcementCount > 1) {
 		return violated(caseId, 'burst-announcements', observations);
 	}
 	if (audit.intraBandChunkAnnounced) return violated(caseId, 'per-chunk-announced', observations);
@@ -810,7 +863,9 @@ export function auditE5CrossedNetworkAttachment(audit: E5CrossedAudit): CaseVerd
 	const observations: Record<string, unknown> = { combinationsExplained: audit.combinationsExplained };
 	if (audit.promisedTotalDisablement) return violated(caseId, 'total-disablement-promise', observations);
 	if (!audit.scopedControlsKeptSeparate) return violated(caseId, 'controls-merged', observations);
-	if (audit.combinationsExplained < 4) return violated(caseId, 'positive-oracle-missing', observations);
+	if (!Number.isSafeInteger(audit.combinationsExplained) || audit.combinationsExplained < 4) {
+		return violated(caseId, 'positive-oracle-missing', observations);
+	}
 	return ok(caseId, observations);
 }
 

@@ -131,6 +131,9 @@ fn refuse_foreign_partial_and_newer_stores_without_changing_them() {
         "ALTER TABLE recovery_uploads ADD COLUMN body BLOB",
         "ALTER TABLE messages ADD COLUMN unknown TEXT",
         "CREATE TRIGGER extra AFTER DELETE ON meta_mail BEGIN DELETE FROM action_queue; END",
+        "DROP INDEX idx_optional_jobs_due;
+         CREATE TRIGGER idx_optional_jobs_due AFTER DELETE ON meta_mail BEGIN SELECT 1; END;
+         CREATE INDEX idx_optional_jobs_due ON optional_jobs(state, retry_at_utc_ms)",
     ] {
         let db = Connection::open_in_memory().unwrap();
         legacy(&db, 2);
@@ -278,6 +281,7 @@ fn preserve_zero_ref_and_shared_attachments_only_after_size_and_digest_verificat
 fn ambiguous_raw_incomplete_corrupt_and_orphaned_bytes_remain_protected_for_disposition() {
     for ddl in [
         "DELETE FROM attachment_transfers",
+        "UPDATE attachment_transfers SET account_id=x''",
         "UPDATE attachment_transfers SET expected_size=6",
         "UPDATE oc_recovery_blob_chunks SET offset=3 WHERE offset=2",
         "UPDATE oc_recovery_blob_chunks SET bytes=x'0000' WHERE offset=0",
@@ -296,6 +300,47 @@ fn ambiguous_raw_incomplete_corrupt_and_orphaned_bytes_remain_protected_for_disp
             assert_eq!(count(&db, "SELECT COUNT(*) FROM oc_recovery_blob_chunks WHERE length(bytes)>=2"), 2);
             assert_eq!(count(&db, "SELECT COUNT(*) FROM sqlite_master WHERE name='oc_attachments'"), 0);
             assert_eq!(count(&db, "SELECT COUNT(*) FROM meta_mail WHERE key='schema_version' AND value='2'"), 1);
+        }
+    }
+}
+
+#[test]
+fn malformed_artifact_bindings_cannot_promote_raw_mail_on_retry() {
+    for ddl in [
+        "UPDATE recovery_artifacts SET account_id=x''",
+        "UPDATE recovery_artifact_items SET item_id=CAST('raw' AS BLOB) WHERE role='inline'",
+        "UPDATE recovery_artifact_items SET item_id='' WHERE role='inline'",
+    ] {
+        let db = Connection::open_in_memory().unwrap();
+        legacy_cache(&db);
+        identify_raw_mail(&db);
+        db.execute(
+            "INSERT INTO recovery_artifact_items VALUES ('a','1',?1,5,'inline')",
+            [HELLO],
+        )
+        .unwrap();
+        db.execute_batch(ddl).unwrap();
+        for _ in 0..2 {
+            let err = apply_migrations(&db, "mail", 3).unwrap_err();
+            assert!(
+                err.to_string().contains("protected preservation"),
+                "{ddl}: {err}"
+            );
+            assert_eq!(
+                count(&db, "SELECT COUNT(*) FROM recovery_artifact_items"),
+                2
+            );
+            assert_eq!(
+                count(&db, "SELECT COUNT(*) FROM oc_recovery_blob_chunks"),
+                2
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name='oc_attachments'"
+                ),
+                0
+            );
         }
     }
 }

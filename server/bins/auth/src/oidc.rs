@@ -5,15 +5,85 @@ use setjoin_http_wire::html_escape;
 use setjoin_identity::issuance::form;
 use setjoin_identity::oidc;
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unix_seconds(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn reauth_reason(
+    auth_time: i64,
+    prompt: &str,
+    max_age: Option<i64>,
+    created_at: Option<i64>,
+    now: i64,
+) -> Option<&'static str> {
+    // max_age=0 is equivalent to prompt=login. Both consent steps check the
+    // same request creation second. A silent request has no fresh login yet.
+    if (max_age == Some(0) || prompt.split(' ').any(|p| p == "login"))
+        && created_at.is_none_or(|created| created <= 0 || auth_time < created)
+    {
+        return Some("fresh authentication required");
+    }
+    let limit = max_age.filter(|&age| age != 0)?;
+    if limit < 0 || auth_time <= 0 || now <= 0 || now.saturating_sub(auth_time) > limit {
+        return Some("authentication age exceeds max_age");
+    }
+    None
+}
+
+// Pending requests have no response mode field. Only admit code flows that
+// can be completed in query mode, including any deferred callback errors.
+fn code_response_mode_error(mode: &str, redirect: &str, state: &str) -> Option<String> {
+    if matches!(mode, "" | "query") {
+        return None;
+    }
+    Some(oidc::query_response(
+        redirect,
+        &[
+            ("error", "invalid_request"),
+            ("error_description", "unsupported response_mode"),
+            ("state", state),
+        ],
+        mode == "fragment",
+    ))
+}
 
 async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String>, &'static str> {
     let mut fields = form(req.uri().query().unwrap_or("").as_bytes())?;
+    // RFC 6749 §§2.3.1, 4.1.3, 6, RFC 7662 §2.1 and RFC 7009 §2.1
+    // require these parameters in the form body. Check decoded names before merging.
+    let body_only: &[&str] = match req.uri().path() {
+        "/oauth/token" => &[
+            "grant_type",
+            "client_id",
+            "client_secret",
+            "client_assertion",
+            "client_assertion_type",
+            "code",
+            "code_verifier",
+            "redirect_uri",
+            "refresh_token",
+            "scope",
+        ],
+        "/oauth/introspect" | "/revoke" => super::issuance::TOKEN_FORM_FIELDS,
+        _ => &[],
+    };
+    let misplaced = body_only.iter().any(|name| fields.contains_key(*name));
     if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH)
         && req
             .headers()
             .get("content-type")
             .and_then(|s| s.to_str().ok())
-            .is_some_and(|s| s.split(';').next() == Some("application/x-www-form-urlencoded"))
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            })
     {
         let raw = setjoin_http_wire::input::read_body(req, 1 << 20)
             .await
@@ -23,6 +93,9 @@ async fn request_form(req: &mut Request<Body>) -> Result<BTreeMap<String, String
                 return Err("duplicate parameter");
             }
         }
+    }
+    if misplaced {
+        return Err("invalid request body");
     }
     Ok(fields)
 }
@@ -74,18 +147,22 @@ impl AuthServer {
             }),
         )
     }
-    /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
-    /// responses, errors included, must never be cached.
     fn oidc_finish(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
-        if req.uri().path() == "/oauth/token" {
-            reply.headers_mut().insert(
-                "cache-control",
-                hyper::header::HeaderValue::from_static("no-store"),
-            );
-            reply.headers_mut().insert(
-                "pragma",
-                hyper::header::HeaderValue::from_static("no-cache"),
-            );
+        // RFC 9110 §15.5.2 and RFC 6749 §5.2 require a challenge on 401.
+        if reply.status() == 401 {
+            let challenge = match req.uri().path() {
+                "/userinfo" => Some("Bearer realm=\"authserver\""),
+                "/oauth/token" | "/oauth/introspect" | "/revoke" => {
+                    Some("Basic realm=\"authserver\"")
+                }
+                _ => None,
+            };
+            if let Some(value) = challenge {
+                reply.headers_mut().insert(
+                    "www-authenticate",
+                    hyper::header::HeaderValue::from_static(value),
+                );
+            }
         }
         self.oidc_cors(req, reply)
     }
@@ -95,6 +172,8 @@ impl AuthServer {
             .header("content-type", "application/json");
         finish_response(reply, body(error.wire()))
     }
+    /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
+    /// responses, errors included, must never be cached.
     pub(super) async fn oidc_oauth(&self, req: Request<Body>) -> Response<Body> {
         if !self.config.oidc_enabled {
             return Self::not_found();
@@ -104,19 +183,43 @@ impl AuthServer {
         {
             return self.oidc_cors(&req, Response::new(body("")));
         }
+        let token_endpoint = req.uri().path() == "/oauth/token";
+        let mut reply = self.oidc_oauth_with_admission(req).await;
+        if token_endpoint {
+            reply.headers_mut().insert(
+                "cache-control",
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
+            reply.headers_mut().insert(
+                "pragma",
+                hyper::header::HeaderValue::from_static("no-cache"),
+            );
+        }
+        reply
+    }
+    async fn oidc_oauth_with_admission(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.oidc_oauth_admitted(req)).await;
         self.threat_tail(admitted, reply).await
     }
     async fn oidc_oauth_admitted(&self, mut req: Request<Body>) -> Response<Body> {
         let method = req.method().clone();
+        // RFC 6749 §3.2, RFC 7662 §2.1 and RFC 7009 §2.1 require POST.
+        if method != Method::POST
+            && matches!(
+                req.uri().path(),
+                "/oauth/token" | "/oauth/introspect" | "/revoke"
+            )
+        {
+            return self.oidc_finish(&req, Self::mux_reply(&req, Some("POST")));
+        }
         let mut fields = match request_form(&mut req).await {
             Ok(fields) => fields,
             Err(error) => {
@@ -218,7 +321,19 @@ impl AuthServer {
                     v.get(..7)
                         .is_some_and(|s| s.eq_ignore_ascii_case("Bearer "))
                 })
-                .map(|v| &v[7..])
+                .map(|v| &v[7..]);
+            // RFC 6750 §§2, 3.1: a request must use only one bearer token transport.
+            if token.is_some() && fields.contains_key("access_token") {
+                let mut reply = Self::oidc_plain(400, "multiple access token methods");
+                reply.headers_mut().insert(
+                    "www-authenticate",
+                    hyper::header::HeaderValue::from_static(
+                        r#"Bearer realm="authserver", error="invalid_request""#,
+                    ),
+                );
+                return self.oidc_finish(&req, reply);
+            }
+            let token = token
                 .unwrap_or_else(|| fields.get("access_token").map(String::as_str).unwrap_or(""));
             match oidc::access(key, cipher, &issuer, token) {
                 None => Self::oidc_plain(401, "access token invalid"),
@@ -345,6 +460,35 @@ impl AuthServer {
         };
         self.oidc_finish(&req, reply)
     }
+    fn oidc_consent_request<E>(
+        lookup: Result<Option<oidc::Authorization>, E>,
+    ) -> AuthResult<oidc::Authorization> {
+        match lookup {
+            Ok(Some(r)) if r.user().is_none() && !r.done() => Ok(r),
+            Ok(_) => Err(Box::new(Self::failure(
+                400,
+                "Invalid authorization request",
+                "",
+            ))),
+            Err(_) => Err(Box::new(Self::failure(
+                503,
+                "unable to verify authorization request",
+                "",
+            ))),
+        }
+    }
+    fn oidc_callback_request<E>(
+        lookup: Result<Option<oidc::Authorization>, E>,
+    ) -> AuthResult<oidc::Authorization> {
+        match lookup {
+            Ok(Some(r)) => Ok(r),
+            Ok(None) => Err(Box::new(Self::oidc_plain(400, "auth request not found"))),
+            Err(_) => Err(Box::new(Self::oidc_plain(
+                503,
+                "unable to verify authorization request",
+            ))),
+        }
+    }
     fn oidc_callback_error(
         method: &Method,
         request: &oidc::Authorization,
@@ -375,11 +519,11 @@ impl AuthServer {
         }
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.oidc_callback_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -392,7 +536,7 @@ impl AuthServer {
         // method, OPTIONS included, must present the bound user's session.
         let session = match self.totp_session(&req) {
             Ok(s) => s,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let Ok(fields) = form(req.uri().query().unwrap_or("").as_bytes()) else {
             return self.oidc_cors(
@@ -403,10 +547,10 @@ impl AuthServer {
         let id = fields.get("id").map(String::as_str).unwrap_or("");
         let reply=async {
             if id.is_empty(){return Self::oidc_plain(400,"auth request callback is missing id");}
-            let request=match oidc::request(&self.auth_db,id).await {
-                Ok(Some(r))=>r,
-                Ok(None)=>return Self::oidc_plain(400,"auth request not found"),
-                Err(_)=>return Self::oidc_plain(400,"auth request not found"),
+            let lookup = oidc::request(&self.auth_db, id).await;
+            let request = match Self::oidc_callback_request(lookup) {
+                Ok(r) => r,
+                Err(reply) => return *reply,
             };
             if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found");}
             if !request.done(){return Self::oidc_callback_error(req.method(),&request,"interaction_required","Unfortunately, the user may be not logged in and/or additional interaction is required.");}
@@ -473,7 +617,7 @@ impl AuthServer {
         let session = match self.totp_session(&req) {
             Ok(s) => s,
             Err(r) if r.status() == 401 && browse => return login(),
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         // Go decodes these into typed Claims before middleware accepts them.
         if session
@@ -519,9 +663,10 @@ impl AuthServer {
                 return invalid();
             }
 
-            let pending = match oidc::request(&self.auth_db, id).await {
-                Ok(Some(r)) if r.user().is_none() && !r.done() => r,
-                _ => return invalid(),
+            let lookup = oidc::request(&self.auth_db, id).await;
+            let pending = match Self::oidc_consent_request(lookup) {
+                Ok(r) => r,
+                Err(reply) => return *reply,
             };
             if Self::oidc_reauth_required(&session, &pending).is_some() {
                 return login();
@@ -637,10 +782,10 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
                 )),
             );
         }
-        let pending = match oidc::request(&self.auth_db, id).await {
-            Ok(Some(r)) if r.user().is_none() && !r.done() => r,
-            Ok(_) => return invalid(),
-            Err(_) => return Self::failure(503, "unable to verify authorization request", ""),
+        let lookup = oidc::request(&self.auth_db, id).await;
+        let pending = match Self::oidc_consent_request(lookup) {
+            Ok(r) => r,
+            Err(reply) => return *reply,
         };
         if let Some(detail) = Self::oidc_reauth_required(&session, &pending) {
             return Self::failure(401, detail, "");
@@ -660,27 +805,13 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
         session: &setjoin_identity::session::Session,
         pending: &oidc::Authorization,
     ) -> Option<&'static str> {
-        let auth_time = Self::oidc_session_auth_time(session);
-        if pending.prompt().split(' ').any(|p| p == "login") {
-            let created = pending
-                .created_at()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            if auth_time <= 0 || auth_time < created {
-                return Some("fresh authentication required");
-            }
-        }
-        if let Some(max_age) = pending.max_age() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            if auth_time <= 0 || now.saturating_sub(auth_time) > max_age {
-                return Some("authentication age exceeds max_age");
-            }
-        }
-        None
+        reauth_reason(
+            Self::oidc_session_auth_time(session),
+            pending.prompt(),
+            pending.max_age(),
+            Some(unix_seconds(pending.created_at())),
+            unix_seconds(SystemTime::now()),
+        )
     }
     async fn oidc_bind(
         &self,
@@ -735,11 +866,11 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
         }
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.oidc_authorize_admitted(req)).await;
         self.threat_tail(admitted, reply).await
@@ -783,22 +914,34 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
                 let (kind,description)=if get("response_type").is_empty(){("invalid_request","The response type is missing in your request. If you have any questions, you may contact the administrator of the application.")}else{("unauthorized_client","The requested response type is missing in the client configuration. If you have any questions, you may contact the administrator of the application.")};
                 return Self::oidc_redirect(&method,&oidc::query_response(get("redirect_uri"),&[("error",kind),("error_description",description),("state",get("state"))],get("response_mode")=="fragment" || (get("response_mode").is_empty() && matches!(get("response_type"),"id_token"|"id_token token"))));
             }
+            if let Some(location) = code_response_mode_error(
+                get("response_mode"),
+                get("redirect_uri"),
+                get("state"),
+            ) {
+                return Self::oidc_redirect(&method, &location);
+            }
             // OAuth 2.1 (#523): a confidential client without a PKCE challenge would only get an unredeemable code.
             if !client.public&&get("code_challenge").is_empty(){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
             if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().and_then(|k|k.verify(get("id_token_hint"))).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
             if !get("request").is_empty(){return fail("request_not_supported","");}
+            if !get("request_uri").is_empty() {
+                return fail("request_uri_not_supported", "");
+            }
             // #306: prompt=none must never redirect to an interactive login/consent handoff.
             if get("prompt").split(' ').any(|p|p=="none") {
                 let session=match self.totp_session(&req){
                     Ok(s) if s.user()>0=>s,
                     _=>return fail("login_required","user is not authenticated"),
                 };
-                if let Some(max_age)=max_age {
-                    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-                    let auth_time=Self::oidc_session_auth_time(&session);
-                    if auth_time<=0 || now.saturating_sub(auth_time)>max_age {
-                        return fail("login_required","authentication age exceeds max_age");
-                    }
+                if let Some(reason) = reauth_reason(
+                    Self::oidc_session_auth_time(&session),
+                    get("prompt"),
+                    max_age,
+                    None,
+                    unix_seconds(SystemTime::now()),
+                ) {
+                    return fail("login_required", reason);
                 }
                 return fail("consent_required","user consent is required");
             }
@@ -812,8 +955,146 @@ button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
 }
 
 #[cfg(test)]
+mod authorization_tests {
+    use super::{code_response_mode_error, reauth_reason, AuthServer};
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn lookup_failure_is_distinct_from_a_missing_request() -> Result<(), crate::Error> {
+        let fault = || Err("store diagnostic");
+        for (result, content_type) in [
+            (
+                AuthServer::oidc_consent_request(fault()),
+                "application/problem+json",
+            ),
+            (
+                AuthServer::oidc_callback_request(fault()),
+                "text/plain; charset=utf-8",
+            ),
+        ] {
+            let reply = result.err().ok_or("accepted a failed lookup")?;
+            assert_eq!(reply.status(), 503);
+            assert_eq!(reply.headers()["content-type"], content_type);
+            assert!(!reply.headers().contains_key("location"));
+            assert!(!reply.headers().contains_key("set-cookie"));
+            let raw = reply.into_body().collect().await?.to_bytes();
+            let text = std::str::from_utf8(&raw)?;
+            assert!(text.contains("unable to verify authorization request"));
+            assert!(!text.contains("store diagnostic"));
+        }
+        for result in [
+            AuthServer::oidc_consent_request(Ok::<_, ()>(None)),
+            AuthServer::oidc_callback_request(Ok::<_, ()>(None)),
+        ] {
+            let reply = result.err().ok_or("accepted a missing request")?;
+            assert_eq!(reply.status(), 400);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_max_age_keeps_fresh_login_valid_through_consent() {
+        let check = |auth_time, now| reauth_reason(auth_time, "", Some(0), Some(100), now);
+        assert_eq!(check(101, 101), None);
+        assert_eq!(check(101, 145), None);
+        assert_eq!(check(100, 145), None);
+        assert!(check(99, 145).is_some());
+        assert!(check(0, 145).is_some());
+        assert!(reauth_reason(101, "none", Some(0), None, 101).is_some());
+    }
+
+    #[test]
+    fn positive_max_age_still_expires_during_consent_and_respects_prompt_login() {
+        assert_eq!(reauth_reason(101, "login", Some(60), Some(100), 161), None);
+        assert!(reauth_reason(101, "login", Some(60), Some(100), 162).is_some());
+        assert!(reauth_reason(99, "consent login", Some(60), Some(100), 101).is_some());
+        assert_eq!(reauth_reason(99, "", Some(60), Some(100), 101), None);
+    }
+
+    #[test]
+    fn code_flow_rejects_fragment_in_the_requested_component_with_state() {
+        let redirect = "https://rp.example/cb?app=mail";
+        let error = code_response_mode_error("fragment", redirect, "a+b&c");
+        assert_eq!(
+            error.as_deref(),
+            Some(concat!(
+                "https://rp.example/cb?app=mail#error=invalid_request",
+                "&error_description=unsupported+response_mode&state=a%2Bb%26c"
+            ))
+        );
+        assert!(code_response_mode_error("form_post", redirect, "").is_some());
+        assert!(code_response_mode_error("query", redirect, "").is_none());
+        assert!(code_response_mode_error("", redirect, "").is_none());
+    }
+}
+
+#[cfg(test)]
 mod form_tests {
-    use super::form;
+    use super::{body, form, request_form, Body, Method, Request};
+
+    const FORM: &str = " Application/X-WWW-Form-Urlencoded \t; charset=UTF-8";
+
+    fn request(method: Method, media_type: &str, payload: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri("/authorize?%73tate=from+query")
+            .header("content-type", media_type)
+            .body(body(payload.to_owned()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_form_accepts_case_and_whitespace_around_the_media_type() {
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            let mut req = request(method, FORM, "scope=openid+email&hint=%E9%9B%AA");
+            let fields = request_form(&mut req).await.unwrap();
+            assert_eq!(fields["state"], "from query");
+            assert_eq!(fields["scope"], "openid email");
+            assert_eq!(fields["hint"], "雪");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_form_ignores_non_form_bodies_and_get_bodies() {
+        for (method, media_type) in [
+            (Method::GET, FORM),
+            (Method::POST, "application/x-www-form-urlencoded-extra"),
+            (
+                Method::POST,
+                "text/plain; type=application/x-www-form-urlencoded",
+            ),
+            (Method::POST, "application/json"),
+            (Method::POST, ""),
+        ] {
+            let mut req = request(method, media_type, "state=from+body");
+            let fields = request_form(&mut req).await.unwrap();
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields["state"], "from query");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_form_rejects_duplicate_decoded_names_and_malformed_fields() {
+        for payload in ["st%61te=from+body", "scope=a&%73cope=b"] {
+            let mut req = request(Method::POST, FORM, payload);
+            assert_eq!(request_form(&mut req).await, Err("duplicate parameter"));
+        }
+        for payload in ["scope=openid&other=%2", "%ff=bad"] {
+            let mut req = request(Method::POST, FORM, payload);
+            assert_eq!(request_form(&mut req).await, Err("invalid request body"));
+        }
+    }
+
+    #[tokio::test]
+    async fn request_form_limits_the_encoded_body_to_one_mebibyte() {
+        let len = (1 << 20) - "hint=".len();
+        let mut payload = format!("hint={}", "x".repeat(len));
+        let mut req = request(Method::POST, FORM, &payload);
+        assert_eq!(request_form(&mut req).await.unwrap()["hint"].len(), len);
+        payload.push('x');
+        let mut req = request(Method::POST, FORM, &payload);
+        assert_eq!(request_form(&mut req).await, Err("invalid request body"));
+    }
 
     #[test]
     fn oidc_rejects_invalid_encoded_utf8_and_duplicate_parameters() {

@@ -87,8 +87,11 @@ unmirrored toggles. Current `jmap_db` retains the unconfigured-key forwarding ca
 [bench-mark-read](tools/bench-mark-read/) is a standalone package with its
 own lockfile outside the Rust workspace. Its std-only HTTP/1.1 driver uses
 keep-alive, a fixed request sequence and [fixture](tools/bench-mark-read/fixture.sql).
-It reads process CPU and RSS from `/proc`. The Rust guard tests this package
-separately. Historical comparison results are recorded under
+It reads process CPU and RSS from `/proc`. The sampler owns its peak
+readings and wakes when measurement ends. The final CPU reading follows
+the sampler join, so it no longer includes a wait for the next 100 ms
+sample. Transport failures retain a 20 ms backoff. The Rust guard tests
+this package separately. Historical comparison results are recorded under
 `retired-docs:verification/2026-10-29-rp07-rust-vs-go-mark-read.md`.
 
 ## Shared format vectors
@@ -391,11 +394,16 @@ requests get a read-only token and no secrets (the lane needs none); caches are 
   affect unrelated cases. `scripts/nextest-db-wrapper.sh` (experimental
   `wrapper-scripts`) re-points every inherited DSN env var (`TEST_DB_DSN`, `DB_DSN`, `DB_DIRECT_DSN`,
   `DB_APP_DSN`, `DB_WORKER_DSN`, ...) from the base database to an isolated database for each test.
-  The [lane profile](.config/nextest.toml) routes the three
-  [notification listener tests](tests/conformance/DOX.md#notification-boundaries)
-  and the [identity result projection case](crates/domains/identity/DOX.md#database-result-decoding)
-  through this wrapper by exact name. Other in-memory harness tests still run
-  with the base database closed and without a private database.
+  The [lane profile](.config/nextest.toml) routes integration tests through
+  `lane-db`. Register database-backed unit tests by exact binary ID and full
+  test name in both `lane-db` and the complementary `lane-cov` filter.
+  The [archive smoke test](../scripts/ci/test-lane-nextest.py) pairs database
+  cases with in-memory controls from the same modules. Examples include
+  [notification listeners](tests/conformance/DOX.md#notification-boundaries),
+  [identity results](crates/domains/identity/DOX.md#database-result-decoding)
+  and [SMTP routing and submission](crates/protocols/smtp/DOX.md#verification).
+  In-memory controls run with the base database closed and without a private
+  database.
   In parallel non-quick runs (`LANE_DB_POOL=1`, default), `scripts/ci/server-rust-parallel-lane.sh`
   pre-creates `LANE_JOBS` reusable slot databases (`<prefix>slot_0..N-1`) from the template and
   generates a self-contained SQL reset script (`scripts/ci/lane-db-pool-meta.py`, `$LANE_DB_POOL_META`)
@@ -764,8 +772,8 @@ reconciliation backstop.
 | `feature.imap` | IMAP4 on `:143` / `:993` |
 | `feature.ldap_gal` | Read-only LDAP GAL on `:389` / `:636` |
 | `feature.gal_carddav` | Read-only GAL CardDAV collection at `/carddav/gal/` (default ON) |
-| `feature.dmarc_reporting` | Aggregate DMARC report receiver |
-| `feature.tls_rpt` | TLS-RPT (RFC 8460) report receiver |
+| `feature.dmarc_reporting` | DMARC aggregate report worker at startup |
+| `feature.tls_rpt` | SMTP session collection and TLS-RPT submission (RFC 8460) |
 | `feature.assist` | AI compose assist + admin ops copilot (default off; provider not yet implemented) |
 | `feature.offline_mail` | Native-shell offline mail cache (default OFF; seeded by `V029__offline_mail_toggle.sql`; gated by bridge presence + `caps.offline.allowed` before activating UI) |
 | `device_telemetry` | Privacy-first device telemetry endpoint |
@@ -777,7 +785,7 @@ The host dispatches to the in-process or remote Rust authority. Unknown
 OAuth and authorization paths cannot expose internal auth endpoints.
 DAV and Drive also support their own Basic and Negotiate admission.
 
-First-party user sessions use ES256 or the configured SM2 profile.
+First-party sessions use ES256, opt-in ES384 or the configured SM2 profile.
 HS256 user sessions are rejected. The separate Drive-native HMAC profile
 requires its dedicated key ID, Drive scope and explicit admission. See
 [key custody](crates/authz/DOX.md#first-party-key-custody-sm2-and-drive-native-jwts-331-758).
@@ -815,7 +823,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - RBL/DNSBL checking
 - SPF verification (`spf.go`)
 - DKIM verification + ARC chain (`arc.go`)
-- DMARC enforcement + aggregate report receiver (`dmarc_report.go`)
+- DMARC enforcement and [aggregate reports](crates/domains/mail-security/DOX.md#slice-dmarc)
 - Anti-spam scoring: per-user FTRL ML model (`antispam.go`, `spam/` package), plus the `shared/spam` deterministic-detector suite (arch review #A5) wired ADDITIVELY via `ml_detectors.go`'s `applyMLDetectorSignal` — sender-mismatch, forged-recipients, mixed-charset, fake-HTML — behind `feature.spam_ml_detectors` (DEFAULT OFF, V137); off, scoring is byte-for-byte unchanged. The rest of `shared/spam` (OSB tokenizer / multi-class FTRL / composite YAML rules / phishing-template hash / image hash / spamtrap) stays unwired — each needs infra (attachment-byte extraction, a template/hash feed, a trained model store, a rule config file) not yet built. See `internal/AGENTS.md` "Spam scoring" + `docs/design/mail/archive/spam-enhancement.md`.
 - ClamAV antivirus (`clamav.go`)
 - Milter protocol integration — external filter appliance (SpamAssassin, etc.)
@@ -834,7 +842,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - App-password authentication for mail clients (no TOTP bypass)
 - DANE/MTA-STS outbound policy enforcement (`dane.go`, `mtasts.go`, `tls_policy.go`)
 - DSN generation for bounces (async, in the `scheduled_action_dsn` reducer — the `dsn` scheduled-action handler; the synchronous Go `dsn.go` was retired in WAVE 9)
-- TLS-RPT aggregate report submission (`tlsrpt.go`)
+- [TLS-RPT aggregate reports](crates/domains/mail-security/DOX.md#slice-tls)
 - Outbound DKIM signing (`pipeline_modify_dkim.go`)
 - Spool-to-disk for large messages before queuing
 
@@ -1048,7 +1056,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 **SMTP inbound pipeline checks** (all in `internal/smtp/`)
 - SPF (RFC 7208) — `spf.go`
 - DKIM (RFC 6376) + ARC (RFC 8617) — `dkim.go`, `arc.go`
-- DMARC (RFC 7489) + DMARC aggregate report receiver — `dmarc.go`, `dmarc_report.go`; feature-toggle gated (`feature.dmarc_reporting`)
+- The [DMARC aggregate report worker](crates/domains/mail-security/DOX.md#slice-dmarc) checks `feature.dmarc_reporting` at startup.
 - Greylisting
 - RBL / Spamhaus DROP
 - ClamAV antivirus — `clamav.go`
@@ -1060,7 +1068,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 - DKIM signing — `pipeline_modify_dkim.go`; per-domain keys managed via admin
 - DANE/TLSA verification — `dane.go`
 - MTA-STS policy enforcement — `mtasts.go`
-- TLS-RPT report submission — `tlsrpt.go`; feature-toggle gated
+- [TLS-RPT report submission](crates/domains/mail-security/DOX.md#slice-tls) uses the `feature.tls_rpt` gate.
 - Outbound TLS policy per domain — `tls_policy.go`; admin at `GET/PUT /admin/outbound-tls-policy`
 
 **Link protection**
@@ -1089,22 +1097,48 @@ See the listener contract for Groups, Resources, TLS and paging.
 - Policy engine + conditional access: device trust, IP risk scoring, conditional access policies
 
 **Conditional access policies (CA-F substrate — V025; CA-0a engine + write path)**
-- Admin CRUD at `/admin/conditional-access/policies`; `admin/admin_conditional_access.go`. Create and Update each wrap `ca_policy_upsert` plus optional `set_session_control` in one transaction, so BZ098/BZ080 cannot commit a partial policy mutation.
-- Break-glass read/write: `GET /admin/conditional-access/break-glass` (resolves set to display data) + `PUT /admin/conditional-access/break-glass` (calls `ca_break_glass_set` reducer); `ConditionalAccessHandler.GetBreakGlass`/`SetBreakGlass`. Gated: `access.policy_read`/`access.policy_write`. V222 serializes this write with policy and admin-authority mutations; deferred database validation rejects a commit that would remove the last enabled, permanent, non-JIT escape admin.
+- The [policy store](crates/authz/DOX.md#shared-policy-evaluator-420) reads
+  `public.ca_runtime_policies` on the request pool. V036 denies `setjoin_app`
+  direct access to the policy and sign-in tables and their sequences.
+- [Policy operations](crates/domains/conditional-access/DOX.md#policy-operations-313-760)
+  at `/api/admin/conditional-access/policies` use the worker pool under
+  the administrator's grants. A save combines
+  `ca_policy_upsert` and optional `set_session_control` in one transaction.
+  Either BZ098 or BZ080 rolls back the save.
+- `GET` and `PUT` on `/api/admin/conditional-access/break-glass` require
+  organization-wide policy access. The V222 triggers serialize changes with
+  policy and administrator updates. For each enforcing global block or step-up
+  policy, deferred checks require an exempt, enabled administrator with a
+  permanent, non-JIT assignment.
 - Resolve-principals: `GET /admin/conditional-access/resolve-principals?users=…&groups=…` — batch id→display for exclude picker; `ConditionalAccessHandler.ResolvePrincipals`. Gated: `access.policy_read`.
 - All CA routes now use `access.policy_read` (read) / `access.policy_write` (write) (adopted from CA-F §F5; replaced prior `requireAuthPerm`/`requireIdentityWrite`).
 - **CA-F substrate (`V025__ca_foundation.sql`)**: `user_group_members` table (+ RLS FORCE); `user_devices.device_id` FK→`devices.id` (SET NULL; canonical device model F3); `oauth_tokens.family_id` (refresh-family UUID, inert until CA-3); `access.policy_read`/`access.policy_write` seeds in `admin_permissions`; `ca_fail_mode` seed in `system_config` (`"closed"` default); `ca_validate_policy_document(p_conditions jsonb, p_grants jsonb) RETURNS boolean` SQL allow-list CHECK helper (F6 mirror of `shared/threat/policyschema.go`).
 - **`ca_notify_policy_change(p_reason TEXT)`** reducer (`reducers/ca_notify_policy_change.sql`): the single choke point that announces any CA policy mutation. Calls `app_notify('conditional_access', …)`. Error BZ079 on empty reason. All admin CA write paths call this reducer; both servers subscribe to the resulting NOTIFY.
 - **`ca_break_glass_set(p_actor, p_ip, p_ids[])→VOID`** reducer: writes `system_config.ca_break_glass_user_ids`, appends `admin_audit_log` row, calls `PERFORM ca_notify_policy_change('break_glass_set')`. Requires non-empty array (22000). See `sql/AGENTS.md` for details.
-- **`conditional_access` NOTIFY channel**: the single fixed channel both mailserver and authserver LISTEN on. Mailserver: `listener.Subscribe(ctx, "conditional_access", …)` calls `policyEngine.InvalidateCache()` + `policyStore.LoadBreakGlass` + `policyEngine.SetBreakGlass` (CA-0a Task 9). Authserver: same pattern in the LISTEN goroutine. `InvalidateCache()` flushes BOTH the policy-set cache and the F8 per-principal decision cache; `SetBreakGlass` refreshes the break-glass snapshot so changes propagate within the engine's TTL window.
+- A `conditional_access` notification invalidates policy, location and
+  strength metadata. The shared evaluator keeps the membership cache
+  separate and evaluates each request.
 - **`session_revoke` NOTIFY channel** (CA-3a): fixed global channel; gateway LISTENs once at startup and applies each `{user_id, scope, not_before, expires_at, jti?, family_id?}` payload to both `SessionDenylist` (indexed future request/handshake rejection) and the process-wide `ProtocolSessionRegistry` (immediate closure of established IMAP/SMTP/WS/SSE transports). Paired access/refresh tokens carry the same family; WS/SSE's client signal uses exact all/JTI/family semantics rather than a user-wide fallback. Missing-`iat` push tokens are refused. The 30 s reconcile repairs missed notifications; refreshes serialize and merge concurrent `Apply`, and both caches compact keys and prune expired enforcement. `revoke_user_sessions` is the sole producer: all scope is the complete user boundary and compacts to one watermark, family scope also revokes matching OAuth anchors, and JTI scope removes its persisted web session. V172 requires expiry and adds targeted indexes; audit evidence remains separate. Expired rows are pruned daily. Possession gate (V273): the same boundary also deletes the first-factor gate's artifacts — all scope deletes every `mfa_reauth_step_ups`/`webauthn_ceremonies` row for the user; family/JTI scopes delete the rows whose `refresh_family_id`/`session_jti` match (narrow predicate — no widening).
 - **`sessions` table population (web-session-revoke Tier 1)**: authserver's `issueTokensWithFactors` now INSERTs one row per web login (id = the access token's jti); before this the table was only ever written by tests. `GET /user/sessions` (`internal/user/sessions.go` `SessionsHandler.List`) surfaces these alongside OAuth/IMAP families. `sessions_auth_method_check` (V001 baseline + V066 + V094) must stay a superset of every value authserver's `authMethodFromFactors` can emit.
-- **Break-glass startup load (CA-0a Task 9)**: at startup (after `policyEngine.CheckFailModePosture()`), both mailserver and authserver call `policyStore.LoadBreakGlass(ctx)` and `policyEngine.SetBreakGlass(bg)` so the engine honours the break-glass set immediately on boot.
+- The engine loads the break-glass set at initialization. It checks
+  exemptions before loading policies or resolving membership.
 - **IMAP/SMTP post-auth gate (CA-F F1)**: after a successful LOGIN/AUTHENTICATE (IMAP) or AUTH PLAIN (SMTP submission), `threat.ThreatInterceptor.EvaluatePostAuth(ctx, &meta)` runs a user-scoped CA evaluation with resolved UserID/GroupIDs. A `threat.ActionReject` result disconnects the session. Wired at the IMAP LOGIN+AUTHENTICATE completion points and the SMTP PLAIN/LOGIN completion points.
 - **`scripts/guards/check-migration-allocation.sh`**: CI guard (wired into `scripts/test.sh`) — confirms V025 is the true next-free migration and BZ079 is unused before CA-F allocation. Self-tested by `check-migration-allocation-selftest.sh`.
-- **CA-0b sign-in log (`V027__ca_signin_log.sql`, CA-F §6 structured-decision-log)**: the `ca_signin_log` table is append-only telemetry (BZ083 on UPDATE or unauthorized DELETE — see [`docs/reducer-error-codes.md#BZ083`](../docs/reducer-error-codes.md)). Each row records: `user_id`, `source_ip`, `protocol`, `client_type`, `device_fp`, `country`, `matched_policy_id`, `decision`, `report_only`, `evaluated` (jsonb — ordered per-policy outcome trace: `applied`/`would_block`/`would_step_up`/`would_notify`/`skipped`/`excluded`), `correlation_id` (opaque `CA-<hex>` reference minted on enforcing or report-only evaluations), `occurred_at`. No hash-chain; retention pruned by the `prune-ca-signin-log` cron (see below). **CA-F §6 satisfied**: `ca_signin_log` records all resolved attributes (trust_tier, ip_band/score, geo_tier, auth_method/acr via `evaluated` jsonb + `protocol`/`client_type`), matched `policy_id`, decision, principal, source_ip, ts, report_only flag, and correlation_id — the structured decision log the CA-F §6/CONDITIONAL_ACCESS_BREAK_GLASS deferred TODO required.
-- **`ca_signin_log_append(p_row jsonb)→VOID`** reducer (`reducers/ca_signin_log_append.sql`): the single write seam for telemetry rows; called by `shared/threat/recorder.go` (`pgxSignInRecorder`). Best-effort — a write failure is logged and never blocks the sign-in.
-- **`ca_signin_log_prune(p_retain_days int)→VOID`** reducer (`reducers/ca_signin_log_prune.sql`): deletes rows older than `p_retain_days` days. Must run on the `DB_WORKER_DSN` (`setjoin_worker`, BYPASSRLS) pool — `setjoin_app` cannot DELETE from `ca_signin_log` (BZ083). Wired as the `prune-ca-signin-log` cron task (`internal/cron/tasks.go`, daily at 03:45, retention from `system_config.ca_signin_log_retain_days`, default 30 days).
+- The CA-0b `ca_signin_log` table (historical `V027__ca_signin_log.sql`) records
+  the user, source IP, protocol, client type, device fingerprint, country,
+  matched policy, decision, ordered `evaluated` trace and event time.
+  `report_only` and `would_decision` describe a report-only outcome.
+  Enforced blocks and step-up challenges can carry a `correlation_id`.
+  The append-only trigger rejects updates and unauthorized deletes
+  with [BZ083](../docs/reducer-error-codes.md).
+- When a worker pool is available, [auth](bins/auth/src/ca.rs) attempts
+  one `ca_signin_log_append(jsonb)` per evaluation. Missing workers and
+  failed appends leave the decision unchanged.
+- The `prune-ca-signin-log` worker runs daily at 03:45. It calls
+  `ca_signin_log_prune(integer)` through `DB_WORKER_DSN` with the value
+  of `system_config.ca_signin_log_retain_days` or the 30-day default.
+  The reducer deletes older rows and returns the count. Both log reducers
+  reject unprivileged callers with `42501`.
 - The [conditional access console](crates/domains/conditional-access/DOX.md#console-reports-and-risk-314-760)
   mounts under `/api/admin/conditional-access`. Organization-wide
   `access.policy_read` and `access.policy_write` grants govern location and
@@ -1306,6 +1340,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 - `/admin/storage/`; `admin/admin_storage.go`, `admin/admin_storage_migrate.go`
 
 **Backup + disaster recovery** (the ARCH-007 collapse had dropped the `backup_runs` table, leaving this dormant; rebuilt 2026-06-21)
+- [Backup manifest signing and rotation](crates/backup/DOX.md#manifest-signing-and-key-rotation) covers the Ed25519 and ML-DSA-65 formats, verified incremental reuse, independent restore pins and rollback. [Shared artifact signatures](crates/config-secret/DOX.md#artifact-signatures) specify the key formats and algorithm binding for backup, offline updates, jurisdiction packs and Exchange receipts.
 - **Blob backup to S3/OSS/B2.** A `backup_runs` row — admin `POST /admin/system/backup` or a scheduled insert — fires `trg_backup_runs_notify` → the worker CAS-claims it (single-flight; a startup drain reprocesses stranded `pending` rows), snapshots live blobs, idempotently copies them (HeadObject **size**-skip + post-write size check), emits the manifest set (`manifests/incr-<ts>.json`, `config-<ts>.json`, the `backup-manifest-<ts>.json` index + the `backup-manifest.json` latest pointer written LAST as the commit point), mirrors to the optional cross-region replica (async, best-effort), then applies **real GFS tiered retention** (the `7d4w12m` counts are tier depths — retain the newest run per the most-recent `daily` distinct days, `weekly` distinct ISO-weeks, `monthly` distinct months; prune only runs in no retained bucket, so old monthly snapshots survive — prunes index objects, never blobs; per pruned run the secondary incr/config objects delete FIRST and the self-contained `backup-manifest-<ts>.json` index LAST, and the run's remaining deletes abort at the first failure: the `backup_runs` row is removed only after every object delete of that run succeeded (D-MAILSERVER-INTERNAL-BACKUP-F-003), so a failed pass keeps row + surviving objects for the next-pass retry). Restore treats that embedded manifest as integrity evidence only: it automatically applies reducer-classified safe configuration and quarantines every operator-approved/protected/unknown row; no public boolean can promote an embedded-only backup to a trusted source.
 - **OSS driver transport posture** (storage-s3-plaintext-downgrade SHIP): empty `Endpoint` with explicit `Secure=false` is rejected before client construction (the region-derived default endpoint is always TLS); nil/true keep TLS — same contract as the backup-S3 constructor, enforced in direct construction and `NewDriver`. Loopback-HTTP compatibility and both scheme-conflict rejections unchanged. Migration `setStatus` detached writes are timeout-bounded (10s) and never silently ignored (errors log migration ID + intended status for reconciliation).
 - **Restore.** `mailctl restore` drives the gateway setup-mode `POST /setup/{preflight,restore}` for config + blob restore (`internal/restore`, SHA-256-verified, hash-validated, single-flight). The full DB dump/restore (`pg_dump`/`pg_restore`) is operator-run via `mailctl backup-db`/`restore` with operator creds — the gateway's `setjoin_app` role is RLS-constrained, so it cannot dump every row. A full restore does blob-restore-through-the-gateway FIRST (while the system is empty, past the no-users guard) then `pg_restore`.
@@ -1570,8 +1605,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `SyncWakeupHub` (`crates/domains/jmap/src/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [setjoind DOX](bins/setjoind/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
 - `crates/edge-contract` (`setjoin-edge-contract`, #561) — [native gateway/auth routes and middleware](crates/edge-contract/DOX.md), [ERP reducer DTOs](crates/edge-contract/DOX.md#erp-reducer-contracts) and plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (zero OpenAPI proc-macros, `scripts/guards/check-openapi-proc-macro-ban.sh` + `scripts/guards/check-edge-contract-drift.sh`).
-- [Agent Access Door](crates/domains/agent/DOX.md) (`setjoin-agent`, #719) owns Agent REST, OAuth and MCP contracts, step-up grant management, [reply draft confirmation](crates/domains/agent/DOX.md#reply-drafts) and metadata-only audit. [Grant review](crates/domains/agent/DOX.md#grant-review-evidence) and [collaboration app and bot admission](crates/domains/agent/DOX.md#collaboration-app-and-bot-admission) remain inactive. The [adapter](crates/admin-adapters/DOX.md#agent-requests) preserves protocol errors.
-- [Agent Access Door](crates/domains/agent/DOX.md) (`setjoin-agent`, #719) owns Agent REST, OAuth and MCP contracts, step-up grant management, [reply draft confirmation](crates/domains/agent/DOX.md#reply-drafts) and metadata-only audit. The [grant review classifier](crates/domains/agent/DOX.md#grant-review-evidence) and [monthly report verifier](crates/domains/agent/DOX.md#monthly-report-resume-i02-stage-a-1185) have no runtime wiring. The [adapter](crates/admin-adapters/DOX.md#agent-requests) preserves protocol errors.
+- [Agent Access Door](crates/domains/agent/DOX.md) (`setjoin-agent`, #719) owns Agent REST, OAuth and MCP contracts, step-up grant management, [reply draft confirmation](crates/domains/agent/DOX.md#reply-drafts) and [scoped audit access](crates/domains/agent/DOX.md#agent-audit-scope). The [adapter](crates/admin-adapters/DOX.md#agent-requests) preserves protocol errors. The [grant review classifier](crates/domains/agent/DOX.md#grant-review-evidence), [collaboration app and bot admission](crates/domains/agent/DOX.md#collaboration-app-and-bot-admission) and [monthly report verifier](crates/domains/agent/DOX.md#monthly-report-resume-i02-stage-a-1185) remain inactive.
 
 ## Office engine slice index
 

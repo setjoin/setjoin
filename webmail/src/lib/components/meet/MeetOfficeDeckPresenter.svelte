@@ -7,6 +7,7 @@
 	import { MAX_PAGE_INDEX } from '$lib/meet/presentation';
 	import type { PresentationCheckpoint } from '$lib/meet/presentationCheckpoint';
 	import type { PresentationStore } from '$lib/meet/presentationStore.svelte';
+	import { eligibleHandoffTargets } from './handoffTargets';
 
 	interface Props {
 		presentation: Pick<PresentationStore,
@@ -66,8 +67,8 @@
 		presentation.pageState === 'current' && !presentation.resyncing &&
 		Number.isSafeInteger(cp.checkpointSeq) && cp.checkpointSeq >= 0);
 	const cue = $derived.by(() => {
-		if (typeof recordingCue === 'string') return recordingCue;
-		if (!current || !cp || recordingCue.presentationId !== cp.presentationId) return 'unavailable';
+		if (recordingCue === 'off' || recordingCue === 'pending' || recordingCue === 'unavailable') return recordingCue;
+		if (!current || !cp || !recordingCue || recordingCue.presentationId !== cp.presentationId) return 'unavailable';
 		if (!Number.isSafeInteger(recordingCue.checkpointSeq) || recordingCue.checkpointSeq < 0) return 'unavailable';
 		return recordingCue.checkpointSeq === cp.checkpointSeq ? 'synced' : 'pending';
 	});
@@ -80,8 +81,7 @@
 		presenterEpoch?.presentationId === cp.presentationId &&
 		presenterEpoch.presenterGeneration === cp.presenterGeneration);
 	const epoch = $derived(authorized && cp ? `${cp.presentationId}/${cp.presenterGeneration}` : null);
-	const targets = $derived(handoffTargets.filter(({ participantId }) =>
-		positiveId(participantId) && participantId !== cp?.myParticipantId));
+	const targets = $derived(eligibleHandoffTargets(handoffTargets, cp?.myParticipantId));
 	let choosingFor = $state<string | null>(null);
 	let pendingFor = $state<string | null>(null);
 	let failedFor = $state<string | null>(null);

@@ -18,22 +18,22 @@ pub fn run(cmd: &str, action: &str, args: &[String]) -> Result<(), Failure> {
             if f.get("hostname").is_empty() {
                 return Err("--hostname is required (e.g., mail.example.com)".into());
             }
-            let usage = f.get("usage").parse::<i64>().unwrap_or(3) as u8;
-            let selector = f.get("selector").parse::<i64>().unwrap_or(1) as u8;
-            let matching = f.get("matching").parse::<i64>().unwrap_or(1) as u8;
-            if usage > 3 {
+            let usage = f.get("usage").parse::<i64>().unwrap_or(3);
+            let selector = f.get("selector").parse::<i64>().unwrap_or(1);
+            let matching = f.get("matching").parse::<i64>().unwrap_or(1);
+            if !(0..=3).contains(&usage) {
                 return Err(format!(
                     "invalid usage {usage}: must be 0-3 (PKIX-TA, PKIX-EE, DANE-TA, DANE-EE)"
                 )
                 .into());
             }
-            if selector > 1 {
+            if !(0..=1).contains(&selector) {
                 return Err(format!(
                     "invalid selector {selector}: must be 0 (full cert) or 1 (SPKI)"
                 )
                 .into());
             }
-            if matching > 2 {
+            if !(0..=2).contains(&matching) {
                 return Err(format!("invalid matching type {matching}: must be 0 (exact), 1 (SHA-256), or 2 (SHA-512)").into());
             }
             let data = std::fs::read(f.get("cert")).map_err(|e| {
@@ -76,6 +76,9 @@ pub fn run(cmd: &str, action: &str, args: &[String]) -> Result<(), Failure> {
             }
             if host.len() > 253 {
                 return Err(format!("hostname exceeds 253 octets ({})", host.len()).into());
+            }
+            if "_25._tcp.".len() + host.len() > 253 {
+                return Err("TLSA owner name exceeds 253 octets".into());
             }
             for label in host.split('.') {
                 if label.is_empty() {
@@ -138,6 +141,13 @@ pub(super) fn utc_second(s: &str) -> bool {
 }
 
 pub(super) fn strict<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
+    strict_at_depth(raw, 0)
+}
+
+pub(super) fn strict_at_depth<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    depth: usize,
+) -> Result<T, String> {
     use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
     struct Depth(usize);
     impl<'de> DeserializeSeed<'de> for Depth {
@@ -188,7 +198,7 @@ pub(super) fn strict<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, St
         }
     }
     let mut d = serde_json::Deserializer::from_slice(raw);
-    Depth(0)
+    Depth(depth)
         .deserialize(&mut d)
         .map_err(|e| json_diagnostic(&e))?;
     d.end().map_err(|_| "multiple JSON values".to_owned())?;

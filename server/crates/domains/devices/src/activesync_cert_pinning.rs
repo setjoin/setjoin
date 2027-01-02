@@ -171,7 +171,7 @@ impl Binding<'_> {
         if cert.leaf_sha256 == [0; 32]
             || cert.spki_sha256 == [0; 32]
             || cert.not_before < 0
-            || cert.not_before > cert.not_after
+            || cert.not_before >= cert.not_after
         {
             return Err(Denial::InvalidCertificate);
         }
@@ -463,6 +463,11 @@ mod tests {
             },
             ClientCertificate {
                 not_after: 9,
+                ..CURRENT
+            },
+            ClientCertificate {
+                not_before: 50,
+                not_after: 50,
                 ..CURRENT
             },
             ClientCertificate {

@@ -13,32 +13,88 @@ export interface MailDraftSession {
 	replayed?: boolean;
 }
 
-export async function mailDraftLease(input: {
+type ActiveLeaseAction = 'renew' | 'handoff' | 'takeover';
+
+interface LeaseInput {
 	accountId: string;
 	session: MailDraftSession;
-	action: 'renew' | 'release' | 'handoff' | 'takeover';
+	action: ActiveLeaseAction | 'release';
 	targetUserId?: string;
 	reason: string;
-}): Promise<MailDraftSession> {
+}
+
+type ReleasedDraft = Omit<MailDraftSession, 'leaseExpiresAt'> & { leaseHolderUserId: null; leaseExpiresAt: null };
+
+export function mailDraftLease(input: LeaseInput & { action: 'release' }): Promise<ReleasedDraft>;
+export function mailDraftLease(input: LeaseInput & { action: ActiveLeaseAction }): Promise<MailDraftSession>;
+export function mailDraftLease(input: LeaseInput): Promise<MailDraftSession | ReleasedDraft>;
+export async function mailDraftLease(input: LeaseInput): Promise<MailDraftSession | ReleasedDraft> {
 	const operationId = crypto.randomUUID();
+	const { accountId, action, session: { id, messageId, receivedAt, finalSenderAddress } } = input;
 	const data = await jmapCall([['MailDraft/lease', {
-		accountId: input.accountId,
+		accountId,
 		operationId,
-		id: input.session.id,
-		action: input.action,
+		id,
+		action,
 		expectedEpoch: input.session.leaseEpoch,
 		...(input.targetUserId ? { targetUserId: input.targetUserId } : {}),
 		reason: input.reason,
 	}, operationId]]);
-	return resultOf(data);
+	const receipt = receiptOf(data, 'MailDraft/lease', operationId, accountId, id);
+	if (receipt.accountId !== accountId ||
+		('state' in receipt && !nonEmpty(receipt.state)) ||
+		('replayed' in receipt && typeof receipt.replayed !== 'boolean')) {
+		throw new Error('Invalid draft response');
+	}
+	// A lease changes ownership or expiry, never the message tuple or pinned sender.
+	const { leaseHolderUserId, leaseExpiresAt } = receipt;
+	if (action === 'release') {
+		if (leaseHolderUserId !== null || leaseExpiresAt !== null) throw new Error('Invalid draft response');
+		return { ...receipt, messageId, receivedAt, finalSenderAddress, leaseHolderUserId, leaseExpiresAt };
+	}
+	if (!nonEmpty(leaseHolderUserId) || !nonEmpty(leaseExpiresAt)) throw new Error('Invalid draft response');
+	return { ...receipt, messageId, receivedAt, finalSenderAddress, leaseHolderUserId, leaseExpiresAt };
 }
 
-function resultOf(data: Awaited<ReturnType<typeof jmapCall>>): MailDraftSession {
-	const response = data.methodResponses[0][1] as JmapMethodResponse;
-	if (response && typeof response.type === 'string') {
+function nonEmpty(value: unknown): value is string {
+	return typeof value === 'string' && !!value.trim();
+}
+
+function receiptOf(
+	data: Awaited<ReturnType<typeof jmapCall>>, method: string, operationId: string, accountId: string, sessionId?: string,
+) {
+	const replies = data.methodResponses;
+	const reply = replies?.[0];
+	if (!Array.isArray(replies) || replies.length !== 1 || !Array.isArray(reply) || reply.length !== 3 ||
+		reply[2] !== operationId || (reply[0] !== method && reply[0] !== 'error')) {
+		throw new Error('Mismatched draft response');
+	}
+	const response = reply[1] as JmapMethodResponse & Partial<Omit<MailDraftSession, 'leaseExpiresAt'>> & {
+		leaseExpiresAt?: string | null;
+	};
+	if (typeof response?.type === 'string') {
 		throw new Error(response.description || response.type);
 	}
-	return response as unknown as MailDraftSession;
+	if (reply[0] === 'error' || !response || typeof response !== 'object' || Array.isArray(response) ||
+		!nonEmpty(response.id) || !nonEmpty(response.contentRevision) || !nonEmpty(response.leaseEpoch) ||
+		(sessionId !== undefined && response.id !== sessionId) ||
+		('accountId' in response && response.accountId !== accountId) ||
+		('operationId' in response && response.operationId !== operationId)) {
+		throw new Error('Invalid draft response');
+	}
+	return { ...response, id: response.id, contentRevision: response.contentRevision, leaseEpoch: response.leaseEpoch };
+}
+
+function sessionOf(
+	data: Awaited<ReturnType<typeof jmapCall>>, method: 'MailDraft/open' | 'MailDraft/replace',
+	operationId: string, accountId: string, sessionId?: string,
+): MailDraftSession {
+	const receipt = receiptOf(data, method, operationId, accountId, sessionId);
+	const { messageId, receivedAt, leaseExpiresAt } = receipt;
+	if (!nonEmpty(messageId) || !nonEmpty(receivedAt) || !nonEmpty(leaseExpiresAt)) {
+		throw new Error('Invalid draft response');
+	}
+	return { ...receipt, messageId, receivedAt, leaseExpiresAt };
 }
 
 export async function mailDraftOpen(input: {
@@ -48,8 +104,9 @@ export async function mailDraftOpen(input: {
 	finalSenderAddress: string;
 }): Promise<MailDraftSession> {
 	const operationId = crypto.randomUUID();
+	const { accountId } = input;
 	const data = await jmapCall([['MailDraft/open', { ...input, operationId }, operationId]]);
-	return resultOf(data);
+	return sessionOf(data, 'MailDraft/open', operationId, accountId);
 }
 
 export async function mailDraftReplace(input: {
@@ -58,13 +115,14 @@ export async function mailDraftReplace(input: {
 	draft: Record<string, unknown>;
 }): Promise<MailDraftSession> {
 	const operationId = crypto.randomUUID();
+	const { accountId, session: { id } } = input;
 	const data = await jmapCall([['MailDraft/replace', {
-		accountId: input.accountId,
+		accountId,
 		operationId,
-		id: input.session.id,
+		id,
 		expectedEpoch: input.session.leaseEpoch,
 		baseRevision: input.session.contentRevision,
 		draft: input.draft,
 	}, operationId]]);
-	return resultOf(data);
+	return sessionOf(data, 'MailDraft/replace', operationId, accountId, id);
 }

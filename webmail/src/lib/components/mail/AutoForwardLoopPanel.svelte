@@ -109,7 +109,7 @@
 	const uid = $props.id();
 	const copy = $derived(messages[$locale]);
 	const separator = $derived($locale === 'zh' ? '' : ' ');
-	const guard = $derived(forwardingGuard(report, check));
+	let guard = $derived(forwardingGuard(report, check));
 	const view = $derived(guard.view);
 	const rows = $derived(view?.rows.map(({ key, n }) => ({
 		key, label: copy[key], value: formatNumber(n || 0).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
@@ -125,9 +125,11 @@
 	let heading: HTMLHeadingElement;
 	let controls = $state<HTMLDivElement>();
 
+	let previousReview: typeof review | undefined;
 	$effect.pre(() => {
 		// Approval belongs to one report, preflight and callback, even if counts match.
-		void review;
+		if (previousReview === review) return;
+		previousReview = review;
 		confirmed = null;
 		savePhase = null;
 		if (!review && controls?.contains(document.activeElement)) heading.focus();
@@ -137,6 +139,12 @@
 		const current = review;
 		if (!current || !canSave) return;
 		confirmed = null;
+		const fresh = forwardingGuard(report, check);
+		if (!fresh.canReview || fresh.external !== guard.external || fresh.hops !== guard.hops
+			|| fresh.view?.tier !== view?.tier || fresh.view?.maxHops !== view?.maxHops) {
+			guard = fresh;
+			return;
+		}
 		savePhase = 'saving';
 		try {
 			const saved = await current.run();
@@ -146,8 +154,11 @@
 		}
 	}
 
+	let previousAction: typeof action | undefined;
 	$effect.pre(() => {
 		// A replacement report or callback retires the previous request, even for equal counts.
+		if (previousAction === action) return;
+		previousAction = action;
 		phase = null;
 		if (!action && header?.contains(document.activeElement)) heading.focus();
 	});

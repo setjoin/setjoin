@@ -136,7 +136,12 @@ async fn snapshot(c: &tokio_postgres::Client, devices: bool) -> Result<Value, Bo
 /// Cases share fixed fixture keys and global windows (audit id, receipts), so they run one at a time.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
+pub async fn run(action: &str, case: &str) -> Result<(), BoxError> {
+    let label = match (action, case) {
+        ("simulate", "signin-foreign") => "foreign",
+        ("simulate", "signin-denied") => "denied",
+        _ => case,
+    };
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("conditional-access-console") else {
         return Ok(());
@@ -165,6 +170,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     // Grant shapes: global admin, scoped to the other domain, or no permission.
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
+        "signin-grants" => (vec!["access.policy_read"], None),
         "foreign" | "scoped-own" => (
             vec!["access.policy_read", "access.policy_write"],
             Some(b.domain),
@@ -352,22 +358,23 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     }
     // Sign-in log rows for the trace and impact reads.
     let signin = "INSERT INTO ca_signin_log(id,occurred_at,user_id,source_ip,protocol,client_type,device_fp,country,matched_policy_id,decision,would_decision,report_only,correlation_id,evaluated) OVERRIDING SYSTEM VALUE VALUES($1,now()-$2::text::interval,$3,$4::text::inet,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::text::jsonb)";
-    let seeded_signins: [(
+    type SignIn<'a> = (
         i64,
-        &str,
+        &'a str,
         i64,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
         Option<i64>,
-        &str,
-        Option<&str>,
+        &'a str,
+        Option<&'a str>,
         bool,
-        Option<&str>,
-        &str,
-    ); 4] = [
+        Option<&'a str>,
+        &'a str,
+    );
+    let seeded_signins: [SignIn<'_>; 4] = [
         (
             941101,
             "10 minutes",
@@ -514,6 +521,14 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .await?;
     // Label-specific tweaks.
     match (action, label) {
+        ("simulate", "signin-override") => {
+            owner
+                .execute(
+                    "UPDATE conditional_access_policies SET scope_target = $2, conditions = $3::text::jsonb WHERE id = $1",
+                    &[&POL_B, &b.user.to_string(), &r#"{"client_type":"imap","country_in":["US"]}"#],
+                )
+                .await?;
+        }
         ("bg-get", "empty") => {
             owner
                 .execute(
@@ -693,6 +708,9 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             issuer: "mailserver".into(),
         };
 
+        if (action, label) == ("simulate", "signin-grants") {
+            signin_grants(&owner, &adapter.tx_factory, a.user, a.domain, role).await?;
+        }
         let table = RouteTable::default().with(adapter);
         let table = table.with_policy_gate(
             setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(runtime.policy_gate().clone()),
@@ -824,7 +842,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                     _ => "{\"name\":\"ca2-new\",\"description\":\"made <here> & now\",\"cidrs\":[\"198.51.100.0/24\"],\"countries\":[\"US\",\"CA\"],\"is_trusted\":true}".into(),
                 }
         };
-        let body:String = match (action,label){
+        let body:String = match (action,case){
      ("loc-create","bad-element")=>r#"{"name":"one","countries":["US",null]}"#.into(),
      ("loc-update","unknown")=>r#"{"name":"Branch","cidrs":[],"trusted":true}"#.into(),
      ("str-create","unknown")=>r#"{"name":"ok","slug":"example","typo":1}"#.into(),
@@ -832,7 +850,8 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
      ("diff"|"import","bad-element")=>r#"{"schemaVersion":1,"policies":[null]}"#.into(),
 
                 ("simulate", "invalid") => input("{\"user_id\":\"bad\"}"),
-                ("simulate", "from-signin") => input("{\"from_signin\":941101}"),
+                ("simulate", "from-signin" | "signin-grants" | "signin-foreign" | "signin-denied") => input("{\"from_signin\":941101}"),
+                ("simulate", "signin-override") => json!({"from_signin":941101,"user_id":b.user}).to_string(),
                 ("simulate", "missing-signin") => input("{\"from_signin\":99999999}"),
                 ("simulate", "folded") => input("{\"IP\":\"203.0.113.5\",\"CLIENT_TYPE\":\"web\",\"ignored\":true} trailing"),
                 ("simulate", _) => input("{}"),
@@ -1010,7 +1029,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             if fault {
                 owner
                     .batch_execute(
-                        "ALTER TABLE conditional_access_policies RENAME TO authzgates_policies_missing",
+                        "ALTER VIEW public.ca_runtime_policies RENAME TO authzgates_policies_missing",
                     )
                     .await?;
             }
@@ -1020,7 +1039,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             if fault {
                 owner
                     .batch_execute(
-                        "ALTER TABLE authzgates_policies_missing RENAME TO conditional_access_policies",
+                        "ALTER VIEW public.authzgates_policies_missing RENAME TO ca_runtime_policies",
                     )
                     .await?;
             }
@@ -1177,6 +1196,80 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
 }
+
+// #467 requires current organization-wide reach even after dispatch minted a proof.
+async fn signin_grants(
+    owner: &tokio_postgres::Client,
+    factory: &setjoin_authz::principals::TxFactory,
+    actor: i64,
+    domain: i64,
+    role: i64,
+) -> Result<(), BoxError> {
+    use setjoin_conditional_access::console::{simulation_signin, SimulationSigninError};
+
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert("host", "mail.test".parse()?);
+    headers.insert("origin", "http://mail.test".parse()?);
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", admin_token(actor)).parse()?,
+    );
+    let auth = setjoin_authz::authorize_request(
+        factory.app_pool(),
+        &common::recovery_keys(),
+        "mailserver",
+        &headers,
+        "http",
+    )
+    .await
+    .ok_or("verified administrator")?;
+    let proof = factory
+        .mint_admin_from_authorized(&auth, "127.0.0.1")
+        .await?
+        .require_permission("access.policy_read")?;
+    let event = simulation_signin(factory, &proof, 941101).await.unwrap();
+    assert_eq!(event.user_id, actor);
+    assert_eq!(event.source_ip, "203.0.113.7");
+    assert_eq!(event.protocol, "imap");
+    assert_eq!(event.client_type, "imap");
+    assert_eq!(event.country, "US");
+
+    owner
+        .execute(
+            "UPDATE admin_role_groups SET permissions = ARRAY['access.policy_write'] WHERE id = $1",
+            &[&role],
+        )
+        .await?;
+    let empty = simulation_signin(factory, &proof, 941103).await.unwrap();
+    assert_eq!(empty.user_id, actor);
+    assert_eq!(empty.source_ip, "");
+    assert_eq!(empty.protocol, "");
+    assert_eq!(empty.client_type, "");
+    assert_eq!(empty.country, "");
+
+    for (scope, permission) in [(Some(domain), "access.policy_read"), (None, "users.read")] {
+        owner
+            .execute(
+                "UPDATE admin_role_groups SET domain_scope = $2, permissions = ARRAY[$3::text] WHERE id = $1",
+                &[&role, &scope, &permission],
+            )
+            .await?;
+        for target in [941101, MISSING] {
+            assert!(matches!(
+                simulation_signin(factory, &proof, target).await,
+                Err(SimulationSigninError::Forbidden)
+            ));
+        }
+    }
+    owner
+        .execute(
+            "UPDATE admin_role_groups SET permissions = ARRAY['access.policy_read'] WHERE id = $1",
+            &[&role],
+        )
+        .await?;
+    Ok(())
+}
+
 fn check_envelopes(value: &Value) -> Result<(), BoxError> {
     match value {
         Value::Object(map) => {

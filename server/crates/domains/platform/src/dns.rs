@@ -75,6 +75,10 @@ impl Resolver {
         if hosts.is_empty() {
             return Err("no records found".into());
         }
+        // RFC 7505 forbids combining a null MX with ordinary mail exchangers.
+        if hosts.iter().any(|(_, host)| host == ".") {
+            return Err("null MX record".into());
+        }
         hosts.sort_by_key(|(p, _)| *p);
         Ok(hosts.into_iter().map(|(_, h)| h).collect())
     }
@@ -228,17 +232,37 @@ impl Check {
     }
 }
 
-/// The first TXT record containing `marker`, as a passing check; else a failing one.
+fn select_txt(records: Vec<String>, version: &str) -> Option<String> {
+    let mut matching = records.into_iter().filter(|record| {
+        if version == "spf1" {
+            // RFC 7208 section 4.5 requires SP or end of record after the version.
+            return record
+                .split(' ')
+                .next()
+                .is_some_and(|v| v.eq_ignore_ascii_case("v=spf1"));
+        }
+        record
+            .split(';')
+            .next()
+            .and_then(|tag| tag.split_once('='))
+            .is_some_and(|(key, value)| {
+                key.trim_matches([' ', '\t']) == "v" && value.trim_matches([' ', '\t']) == version
+            })
+    });
+    let record = matching.next()?;
+    matching.next().is_none().then_some(record)
+}
+
 async fn txt_check(
     resolver: &Resolver,
     kind: &'static str,
     name: String,
-    marker: &str,
+    version: &str,
     expected: &str,
     checks: &mut Vec<Check>,
 ) -> bool {
     if let Ok(records) = resolver.txt(&name).await {
-        if let Some(found) = records.into_iter().find(|t| t.contains(marker)) {
+        if let Some(found) = select_txt(records, version) {
             checks.push(Check {
                 kind,
                 name,
@@ -291,7 +315,7 @@ pub async fn verify(
         resolver,
         "SPF",
         domain.into(),
-        "v=spf1",
+        "spf1",
         "v=spf1 ...",
         &mut checks,
     )
@@ -300,7 +324,7 @@ pub async fn verify(
         resolver,
         "DMARC",
         format!("_dmarc.{domain}"),
-        "v=DMARC1",
+        "DMARC1",
         "v=DMARC1; ...",
         &mut checks,
     )
@@ -314,7 +338,7 @@ pub async fn verify(
             resolver,
             "DKIM",
             format!("{selector}._domainkey.{domain}"),
-            "v=DKIM1",
+            "DKIM1",
             "v=DKIM1; ...",
             &mut checks,
         )
@@ -336,4 +360,38 @@ pub async fn verify(
             )
         }
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_txt;
+
+    #[test]
+    fn spf_requires_one_record_with_an_exact_version_token() {
+        for invalid in ["note=v=spf1", "v=spf10 -all", "v=spf1\t-all", " v=spf1"] {
+            assert_eq!(select_txt(vec![invalid.into()], "spf1"), None);
+        }
+        let records = vec!["v=spf10".into(), "V=SpF1 mx -all".into()];
+        assert_eq!(
+            select_txt(records, "spf1").as_deref(),
+            Some("V=SpF1 mx -all")
+        );
+        let duplicates = vec!["v=spf1".into(), "V=SPF1 -all".into()];
+        assert_eq!(select_txt(duplicates, "spf1"), None);
+    }
+
+    #[test]
+    fn policy_versions_must_be_the_first_complete_tag() {
+        for (version, policy) in [("DMARC1", "p=reject"), ("DKIM1", "k=rsa")] {
+            for invalid in [format!("x=1; v={version}"), format!("v={version}0;")] {
+                assert_eq!(select_txt(vec![invalid], version), None);
+            }
+            let record = format!("v = {version}; {policy}");
+            assert_eq!(
+                select_txt(vec![record.clone(), format!("v={version}")], version),
+                None
+            );
+            assert_eq!(select_txt(vec![record.clone()], version), Some(record));
+        }
+    }
 }

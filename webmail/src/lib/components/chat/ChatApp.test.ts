@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ChatApp from './ChatApp.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
 import type { BrowseChannel, Conversation } from '$lib/chat/api';
@@ -24,6 +25,8 @@ const joinChannel = vi.fn();
 const openDM = vi.fn();
 const openFederatedDM = vi.fn();
 const listMessages = vi.fn();
+const searchMessages = vi.fn();
+const threadMessages = vi.fn();
 const sinceMessages = vi.fn();
 // A3 QoL Task 15: Composer's onMount now calls chatStore.loadScheduled() (the
 // "N scheduled" chip), which reaches this route whenever ChatApp mounts a
@@ -48,8 +51,11 @@ vi.mock('$lib/chat/api', async () => {
 		openDM: (...a: unknown[]) => openDM(...a),
 		openFederatedDM: (...a: unknown[]) => openFederatedDM(...a),
 		listMessages: (...a: unknown[]) => listMessages(...a),
+		searchMessages: (...a: unknown[]) => searchMessages(...a),
+		threadMessages: (...a: unknown[]) => threadMessages(...a),
 		sinceMessages: (...a: unknown[]) => sinceMessages(...a),
 		listScheduled: (...a: unknown[]) => listScheduled(...a),
+		sendTyping: vi.fn().mockResolvedValue(undefined),
 		getFederationRoomRoster: (...a: unknown[]) => getFederationRoomRoster(...a),
 	};
 });
@@ -214,6 +220,141 @@ describe('ChatApp', () => {
 		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
 	});
 
+	it('ignores a retired conversation failure while the same actor’s new login is loading', async () => {
+		verified();
+		const late = Promise.withResolvers<never>();
+		const fresh = Promise.withResolvers<never>();
+		const load = vi.spyOn(chatStore, 'loadConversations')
+			.mockReturnValueOnce(late.promise).mockReturnValueOnce(fresh.promise);
+		render(ChatApp);
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+		endLogin();
+		verified();
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+
+		late.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText('No channels yet')).toBeNull();
+
+		fresh.reject(refusal());
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+		expect(screen.getByText('No channels yet')).toBeVisible();
+	});
+
+	it('keeps the guest reconnect load pending when the initial conversation request fails late', async () => {
+		user.set({ email: 'guest@example.test', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		const initial = Promise.withResolvers<never>();
+		const reconnect = Promise.withResolvers<never>();
+		const load = vi.spyOn(chatStore, 'loadConversations')
+			.mockReturnValueOnce(initial.promise).mockReturnValueOnce(reconnect.promise);
+		render(ChatApp);
+		await waitFor(() => expect(capturedGuestOpen).not.toBeNull());
+		capturedGuestOpen!();
+		expect(load).toHaveBeenCalledTimes(2);
+
+		initial.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText('Waiting for access')).toBeNull();
+
+		reconnect.reject(refusal());
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+		expect(screen.getByText('Waiting for access')).toBeVisible();
+	});
+
+	it('does not read a late conversation error after unmount', async () => {
+		const late = Promise.withResolvers<never>();
+		const load = vi.spyOn(chatStore, 'loadConversations').mockReturnValueOnce(late.promise);
+		const view = render(ChatApp);
+		await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+		await view.unmount();
+		const detail = vi.fn(() => 'private details');
+		late.reject(Object.defineProperty(refusal(), 'detail', { get: detail }));
+		await tick();
+		expect(detail).not.toHaveBeenCalled();
+	});
+
+	it('ignores a late deep-link failure after selecting the same channel successfully', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const late = Promise.withResolvers<never>();
+		const jump = vi.spyOn(chatStore, 'openChannelAt').mockReturnValueOnce(late.promise);
+		const select = vi.spyOn(chatStore, 'openChannel').mockResolvedValueOnce(undefined);
+		render(ChatApp, { props: { deepLinkChannel: 1, deepLinkSeq: 4 } });
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(jump).toHaveBeenCalledExactlyOnceWith(1, 4);
+		expect(select).toHaveBeenCalledExactlyOnceWith(1);
+
+		late.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('keeps the newer deep-link error when an earlier channel selection fails late', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const late = Promise.withResolvers<never>();
+		const select = vi.spyOn(chatStore, 'openChannel').mockReturnValueOnce(late.promise);
+		vi.spyOn(chatStore, 'openChannelAt').mockRejectedValueOnce(refusal());
+		const view = render(ChatApp, { props: { deepLinkChannel: null, deepLinkSeq: null } });
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(select).toHaveBeenCalledExactlyOnceWith(1);
+		await view.rerender({ deepLinkChannel: 1, deepLinkSeq: 4 });
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+
+		late.reject(new Error());
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('private details');
+	});
+
+	it('keeps a deep-link error when the initial conversation list finishes loading', async () => {
+		const list = Promise.withResolvers<{ conversations: Conversation[]; attachmentsEnabled: boolean }>();
+		listConversations.mockReturnValueOnce(list.promise);
+		vi.spyOn(chatStore, 'openChannelAt').mockRejectedValueOnce(refusal());
+		render(ChatApp, { props: { deepLinkChannel: 1, deepLinkSeq: 4 } });
+		expect(await screen.findByRole('alert')).toHaveTextContent('private details');
+
+		list.resolve({ conversations: [conv()], attachmentsEnabled: true });
+		await screen.findByText('eng');
+		expect(screen.getByRole('alert')).toHaveTextContent('private details');
+	});
+
+	it('ignores a pending channel selection failure after switching to search', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		searchMessages.mockResolvedValue([]);
+		const late = Promise.withResolvers<never>();
+		const select = vi.spyOn(chatStore, 'openChannel').mockReturnValueOnce(late.promise);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(select).toHaveBeenCalledExactlyOnceWith(1);
+		const sidebar = screen.getByPlaceholderText('Search messages');
+		await fireEvent.input(sidebar, { target: { value: 'report' } });
+		await fireEvent.keyDown(sidebar, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenCalledExactlyOnceWith('report', {});
+
+		late.reject(refusal());
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('discards channel selection and deep-link failures after a 401 retires chat', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const late = Promise.withResolvers<never>();
+		const jump = vi.spyOn(chatStore, 'openChannelAt').mockReturnValueOnce(late.promise);
+		const select = vi.spyOn(chatStore, 'openChannel').mockReturnValueOnce(late.promise);
+		render(ChatApp, { props: { deepLinkChannel: 7, deepLinkSeq: 42 } });
+		await fireEvent.click(await screen.findByText('eng'));
+		expect(select).toHaveBeenCalledWith(1);
+
+		browseChannels.mockRejectedValueOnce(refusal(401));
+		await fireEvent.click(screen.getByRole('button', { name: 'Browse channels' }));
+		await screen.findByText('No channels yet');
+		late.reject(refusal());
+		await tick();
+		expect(jump).toHaveBeenCalledExactlyOnceWith(7, 42);
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('renders Waiting for access without member creation actions for a guest with zero memberships', async () => {
 		jmapSession.set({
 			isGuest: true,
@@ -343,6 +484,30 @@ describe('ChatApp', () => {
 		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
 		expect(screen.queryByRole('button', { name: 'Add people…' })).toBeNull();
 		expect(screen.queryByRole('button', { name: 'Start call' })).toBeNull();
+	});
+
+	it.each([
+		{ accountType: 'guest', removed: false, allowed: false },
+		{ accountType: 'member', removed: true, allowed: false },
+		{ accountType: 'member', removed: false, allowed: true },
+	] as const)('gates timeline moderation for a $accountType with an admin roster entry (removed=$removed)', async ({ accountType, removed, allowed }) => {
+		if (accountType === 'member') verified();
+		else user.set({ email: 'pat@example.test', userId: 42, isAdmin: false, hasMailbox: false, accountType });
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		listMembers.mockResolvedValue([{ ...members[0], role: 'admin', removed }, members[1]]);
+		listMessages.mockResolvedValue([{
+			messageId: 1, channelId: 1, seq: 5, authorId: 43, authorExternal: false, authorRemoved: false,
+			parentMessageId: null, msgType: 'text', broadcast: null, body: 'hello', editedAt: null,
+			deletedAt: null, createdAt: '2026-07-11T00:00:00Z', reactions: [], mentionsMe: false,
+			replyCount: 0, lastReplyAt: null,
+		}]);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		const row = within(await screen.findByTestId('msg-1'));
+		await row.findByText('Bob');
+		await fireEvent.click(row.getByLabelText('More actions'));
+		expect(row.queryByRole('menuitem', { name: 'Delete' }) !== null).toBe(allowed);
+		expect(row.queryByRole('menuitem', { name: 'Pin message' }) !== null).toBe(allowed);
 	});
 
 	it('renders the channel list once conversations load, with a placeholder main pane', async () => {
@@ -764,6 +929,84 @@ describe('ChatApp', () => {
 		expect(screen.queryByText('Select a conversation')).toBeNull();
 	});
 
+	it('keeps the composer and subscription when the same user refreshes their display name', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await fireEvent.input(await screen.findByTestId('composer-input'), { target: { value: 'unfinished' } });
+		const handler = capturedHandler;
+		user.update((actor) => actor && { ...actor, displayName: 'New name' });
+		await tick();
+		expect(capturedHandler).toBe(handler);
+		expect(listConversations).toHaveBeenCalledTimes(1);
+		expect(screen.getByTestId('composer-input')).toHaveValue('unfinished');
+	});
+
+	it('preserves the composer draft while saving channel settings refreshes conversations', async () => {
+		const refresh = Promise.withResolvers<{ conversations: Conversation[]; attachmentsEnabled: boolean }>();
+		listConversations.mockResolvedValueOnce({ conversations: [conv()], attachmentsEnabled: true })
+			.mockReturnValueOnce(refresh.promise);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await fireEvent.input(await screen.findByTestId('composer-input'), { target: { value: 'unfinished' } });
+		await fireEvent.click(screen.getByRole('button', { name: /settings/i }));
+		await fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Save' }));
+		expect(listConversations).toHaveBeenCalledTimes(2);
+		expect(screen.getByTestId('composer-input')).toHaveValue('unfinished');
+		refresh.resolve({ conversations: [conv({ name: 'renamed' })], attachmentsEnabled: true });
+		await screen.findAllByText('renamed');
+		expect(screen.getByTestId('composer-input')).toHaveValue('unfinished');
+	});
+
+	it('keeps the next draft and the send lock through a same-channel metadata refresh', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const receipt = Promise.withResolvers<Awaited<ReturnType<typeof chatStore.send>>>();
+		const send = vi.spyOn(chatStore, 'send').mockReturnValue(receipt.promise);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		const input = await screen.findByTestId('composer-input');
+		await fireEvent.input(input, { target: { value: 'first' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(send).toHaveBeenCalledExactlyOnceWith('first', null, [], null);
+		await fireEvent.input(input, { target: { value: 'next' } });
+		chatStore.conversations = [conv({ name: 'renamed' })];
+		await screen.findAllByText('renamed');
+		expect(input).toHaveValue('next');
+		expect(screen.getByLabelText('Send')).toBeDisabled();
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(send).toHaveBeenCalledOnce();
+		receipt.reject(new Error('No receipt'));
+		await waitFor(() => expect(screen.getByLabelText('Send')).toBeEnabled());
+		expect(screen.getByTestId('composer-input')).toHaveValue('next');
+	});
+
+	it('keeps an inline edit on a thread-only reply when conversation metadata refreshes', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const root = {
+			messageId: 1, channelId: 1, seq: 1, authorId: 43, authorExternal: false, authorRemoved: false,
+			parentMessageId: null, msgType: 'text', broadcast: null, body: 'root', editedAt: null,
+			deletedAt: null, createdAt: '2026-07-20T00:00:00Z', reactions: [], mentionsMe: false,
+			replyCount: 1, lastReplyAt: null,
+		};
+		listMessages.mockResolvedValueOnce([root]);
+		threadMessages.mockResolvedValue([root, {
+			...root, messageId: 2, seq: 2, parentMessageId: 1, authorId: 42, body: 'reply', replyCount: 0,
+		}]);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await fireEvent.click(await screen.findByLabelText('Reply in thread'));
+		const reply = within(await screen.findByTestId('msg-2'));
+		await fireEvent.click(reply.getByLabelText('More actions'));
+		await fireEvent.click(reply.getByText('Edit'));
+		await fireEvent.input(reply.getByRole('textbox'), { target: { value: 'unfinished' } });
+		chatStore.conversations = [conv({ name: 'renamed' })];
+		await screen.findAllByText('renamed');
+		expect(threadMessages).toHaveBeenCalledExactlyOnceWith(1);
+		expect(within(screen.getByTestId('msg-2')).getByRole('textbox')).toHaveValue('unfinished');
+	});
+
 	// grill Q5: a DM's header offers "Add people…"; a channel's never does.
 	it('a DM conversation header offers "Add people…"; a channel does not', async () => {
 		listConversations.mockResolvedValue({
@@ -1012,6 +1255,41 @@ describe('ChatApp', () => {
 		expect(dialog.getByLabelText('Address')).toHaveValue('');
 	});
 
+	it('reruns the same sidebar search after a different query in the results pane', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		searchMessages.mockResolvedValue([]);
+		render(ChatApp);
+		const sidebar = await screen.findByPlaceholderText('Search messages');
+		await fireEvent.input(sidebar, { target: { value: 'first' } });
+		await fireEvent.keyDown(sidebar, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenCalledExactlyOnceWith('first', {});
+		const results = screen.getAllByPlaceholderText('Search messages').find((input) => input !== sidebar)!;
+		await fireEvent.input(results, { target: { value: 'second' } });
+		await fireEvent.keyDown(results, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenNthCalledWith(2, 'second', {});
+		await fireEvent.keyDown(sidebar, { key: 'Enter' });
+		expect(searchMessages).toHaveBeenNthCalledWith(3, 'first', {});
+		expect(screen.queryByDisplayValue('second')).toBeNull();
+	});
+
+	it('does not resubmit a previous login’s chat search when the next conversation list loads', async () => {
+		verified();
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		searchMessages.mockResolvedValue([]);
+		render(ChatApp);
+		const input = await screen.findByPlaceholderText('Search messages');
+		await fireEvent.input(input, { target: { value: 'private query' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() => expect(searchMessages).toHaveBeenCalledExactlyOnceWith('private query', {}));
+
+		listConversations.mockResolvedValue({ conversations: [conv({ name: 'fresh room' })], attachmentsEnabled: true });
+		endLogin();
+		user.set({ email: 'new@example.test', displayName: 'New', userId: 77, isAdmin: false, hasMailbox: true, accountType: 'member' });
+		await screen.findByText('fresh room');
+		expect(screen.queryByDisplayValue('private query')).toBeNull();
+		expect(searchMessages).toHaveBeenCalledTimes(1);
+	});
+
 	it('ignores the first login’s late DM after returning as the same actor', async () => {
 		verified();
 		directory([alex]);
@@ -1208,6 +1486,32 @@ describe('ChatApp', () => {
 			await waitFor(() => expect(chatStore.selfUserId).toBe(42));
 		});
 
+		it('ignores a legacy roster lookup after another login resolves the same name by ID', async () => {
+			const late = Promise.withResolvers<typeof members>();
+			user.set({ email: 'old@example.test', displayName: 'Me', isAdmin: false, hasMailbox: true });
+			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 2, kind: 'dm', name: 'Team', memberIds: [42, 43] })], attachmentsEnabled: true });
+			listMembers.mockReturnValueOnce(late.promise);
+			render(ChatApp);
+			await waitFor(() => expect(listMembers).toHaveBeenCalledWith(2));
+			endLogin();
+			user.set({ email: 'new@example.test', displayName: 'Me', isAdmin: false, hasMailbox: true, userId: 77 });
+			await waitFor(() => expect(chatStore.selfUserId).toBe(77));
+			late.resolve(members);
+			await late.promise;
+			await tick();
+			expect(chatStore.selfUserId).toBe(77);
+		});
+
+		it('leaves self unresolved for ambiguous legacy roster names', async () => {
+			user.set({ email: 'me@example.test', displayName: 'Me', isAdmin: false, hasMailbox: true });
+			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 2, kind: 'dm', name: 'Team', memberIds: [42, 43] })], attachmentsEnabled: true });
+			listMembers.mockResolvedValue(members.map((m) => ({ ...m, displayName: 'Me' })));
+			render(ChatApp);
+			await waitFor(() => expect(listMembers).toHaveBeenCalledWith(2));
+			await tick();
+			expect(chatStore.selfUserId).toBeNull();
+		});
+
 		it('falls back to the displayName match only when $user.userId is absent (old-gateway compatibility)', async () => {
 			user.set({ email: 'me@example.com', displayName: 'Me', isAdmin: false, hasMailbox: true });
 			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] })], attachmentsEnabled: true });
@@ -1232,6 +1536,20 @@ describe('ChatApp', () => {
 		render(ChatApp, { props: { deepLinkChannel: 7, deepLinkSeq: 42 } });
 		await waitFor(() => expect(openChannelAt).toHaveBeenCalledWith(7, 42));
 		openChannelAt.mockRestore();
+	});
+
+	it('consumes a deep link once until the route clears or changes it', async () => {
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		const jump = vi.spyOn(chatStore, 'openChannelAt').mockResolvedValue(undefined);
+		const link = { deepLinkChannel: 1, deepLinkSeq: 4 };
+		const view = render(ChatApp, { props: link });
+		await view.rerender(link);
+		expect(jump).toHaveBeenCalledExactlyOnceWith(1, 4);
+		await view.rerender({ deepLinkSeq: 5 });
+		expect(jump).toHaveBeenNthCalledWith(2, 1, 5);
+		await view.rerender({ deepLinkChannel: null, deepLinkSeq: null });
+		await view.rerender(link);
+		expect(jump).toHaveBeenNthCalledWith(3, 1, 4);
 	});
 
 	it('without deep-link props, no jump happens (plain mount is unaffected)', async () => {
@@ -1323,6 +1641,22 @@ describe('ChatApp', () => {
 	// accepts chatChannelId and MessageRow already renders the receiver-side
 	// call card, but nothing ever posted one. This is the sender.
 	describe('Start call (UX #3 — the chat→meet huddle bridge sender)', () => {
+		it('does not navigate on a late meeting receipt after switching channels', async () => {
+			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
+			listConversations.mockResolvedValue({ conversations: [conv(), conv({ channelId: 2, name: 'ops' })], attachmentsEnabled: true });
+			const first = Promise.withResolvers<{ slug: string }>();
+			createMeeting.mockReturnValueOnce(first.promise);
+			render(ChatApp);
+			await fireEvent.click(await screen.findByText('eng'));
+			await fireEvent.click(await screen.findByLabelText('Start call'));
+			expect(createMeeting).toHaveBeenCalledTimes(1);
+			await fireEvent.click(screen.getByText('ops'));
+			await waitFor(() => expect(chatStore.activeChannelId).toBe(2));
+			first.resolve({ slug: 'old-meeting' });
+			await tick();
+			expect(goto).not.toHaveBeenCalled();
+		});
+
 		it('shows the Start call button in the conversation header once a channel is open when meet is enabled', async () => {
 			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
 			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 1, name: 'eng' })], attachmentsEnabled: true });
@@ -1369,6 +1703,25 @@ describe('ChatApp', () => {
 	// subscription fix (the two event names added to the reload trigger +
 	// the channel-scoped refreshFedRoom() call) makes both tests below fail.
 	describe('Pillar C2 Task 7 review (M1) — live federation_removed/roster events', () => {
+		it('keeps the latest organization count when the initial roster arrives after a refresh', async () => {
+			const initial = Promise.withResolvers<unknown>();
+			listConversations.mockResolvedValue({
+				conversations: [conv({ federatedRoomId: 'room@hub.test', isFederatedRoomHub: true })], attachmentsEnabled: true,
+			});
+			getFederationRoomRoster.mockReturnValueOnce(initial.promise).mockResolvedValueOnce({
+				roomId: 'room@hub.test', isHub: true, members: [{ state: 'active' }, { state: 'parked' }],
+			});
+			const { container } = render(ChatApp);
+			await fireEvent.click(await screen.findByText('eng'));
+			await waitFor(() => expect(getFederationRoomRoster).toHaveBeenCalledTimes(1));
+			capturedHandler!({ '@type': 'ChatEvent', event: { event: 'federation_roster', channelId: 1, messageId: null, seq: null } });
+			const badge = () => container.querySelector('.chat-app__external-badge');
+			await waitFor(() => expect(badge()).toHaveTextContent('2'));
+			initial.resolve({ roomId: 'room@hub.test', isHub: true, members: [] });
+			await tick();
+			expect(badge()).toHaveTextContent('2');
+		});
+
 		it('a federation_removed event for the OPEN channel reloads conversations (banner appears) and refetches that channel’s roster', async () => {
 			listConversations
 				.mockResolvedValueOnce({

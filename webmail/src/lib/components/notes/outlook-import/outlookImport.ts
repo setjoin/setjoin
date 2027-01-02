@@ -86,12 +86,17 @@ function failureRows(batch: Batch, failures: Failures | null): readonly FailureR
 	return rows.sort((a, b) => a.ordinal - b.ordinal);
 }
 
+export function validBatchMetadata(batch: Omit<Batch, 'packageSha256'>) {
+	return statuses.some(status => status === batch.status)
+		&& validId(batch.batchId) && positive(batch.revision)
+		&& positive(batch.totalItems) && batch.totalItems <= 500
+		&& counters.every(key => Number.isSafeInteger(batch[key]) && batch[key] >= 0)
+		&& counters.reduce((sum, key) => sum + batch[key], 0) === batch.totalItems;
+}
+
 export function reviewBatch(batch: Batch, original: SourceDigest | null, failures: Failures | null) {
 	const status = statuses.find(value => value === batch.status);
-	if (!status || !validId(batch.batchId) || !positive(batch.revision)
-		|| !positive(batch.totalItems) || batch.totalItems > 500
-		|| !counters.every(key => Number.isSafeInteger(batch[key]) && batch[key] >= 0)
-		|| counters.reduce((sum, key) => sum + batch[key], 0) !== batch.totalItems) return null;
+	if (!status || !validBatchMetadata(batch)) return null;
 
 	const active = status === 'staged' || status === 'running' || status === 'paused';
 	if (!active && (batch.pendingCount || batch.conflictCount || batch.invalidCount)) return null;

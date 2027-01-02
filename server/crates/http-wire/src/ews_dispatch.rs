@@ -145,8 +145,34 @@ pub enum SearchScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GetItemResult<'a> {
     Found(&'a item::ItemId),
+    Message(&'a item::ItemId),
     NotFound,
+    InvalidChangeKey,
     AccessDenied,
+}
+
+/// An IdOnly batch never uses a hierarchy cursor. Keep the original IDs
+/// for result validation without asking a mailbox reader for a signing key.
+pub struct GetItemBatch(Vec<item::ItemId>);
+
+impl GetItemBatch {
+    pub fn decode(body: &[u8]) -> Result<Self, Error> {
+        if classify(body)? != Operation::GetItem {
+            return Err(Error::InvalidReadRequest);
+        }
+        let Request::GetItem { item_ids } = read::decode(body, Operation::GetItem)? else {
+            return Err(Error::InvalidReadRequest);
+        };
+        Ok(Self(item_ids))
+    }
+
+    pub fn ids(&self) -> &[item::ItemId] {
+        &self.0
+    }
+
+    pub fn encode_response(&self, results: &[GetItemResult<'_>]) -> Result<String, Error> {
+        read::get_item(&self.0, results)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,6 +233,9 @@ pub fn classify(body: &[u8]) -> Result<Operation, Error> {
     let envelope = ews_soap::parse_envelope(body, MAX_DEPTH).map_err(Error::Soap)?;
     if envelope.identity_override {
         return Err(Error::MailboxScope);
+    }
+    if envelope.unsupported_mandatory_header {
+        return Err(Error::Soap(SoapError::InvalidEnvelope));
     }
     Operation::from_element(envelope.local).map_err(Error::Soap)
 }
@@ -282,7 +311,7 @@ impl<'body> Dispatch<'body, '_> {
                     includes_last,
                 },
             ) => {
-                if !includes_last && *previous == Some(sync_state) {
+                if *previous == Some(sync_state) && (!includes_last || !changes.is_empty()) {
                     return Err(Error::InvalidReadResponse);
                 }
                 read::sync_items(*max_changes_returned, changes, sync_state, includes_last)
@@ -295,16 +324,27 @@ impl<'body> Dispatch<'body, '_> {
                 },
             ) => read::resolve_names(mailboxes, includes_last),
             (
-                Request::Hierarchy(hierarchy::Request::SyncFolderHierarchy { shape, .. }),
+                Request::Hierarchy(hierarchy::Request::SyncFolderHierarchy {
+                    shape,
+                    sync_state,
+                    ..
+                }),
                 Response::SyncFolderHierarchy {
                     changes,
                     cursor,
                     includes_last,
                 },
-            ) => self
-                .hierarchy
-                .sync_folder_hierarchy_response(*shape, changes, cursor, includes_last)
-                .map_err(Error::Hierarchy),
+            ) => {
+                if sync_state.is_some_and(|previous| {
+                    cursor < previous
+                        || (cursor == previous && (!includes_last || !changes.is_empty()))
+                }) {
+                    return Err(Error::Hierarchy(hierarchy::Error::InvalidPage));
+                }
+                self.hierarchy
+                    .sync_folder_hierarchy_response(*shape, changes, cursor, includes_last)
+                    .map_err(Error::Hierarchy)
+            }
             (
                 Request::Hierarchy(hierarchy::Request::FindFolder(find)),
                 Response::FindFolder { folders, total },
@@ -554,10 +594,26 @@ mod read {
             return false;
         }
         let payload = state.trim_end_matches('=');
-        state.len() - payload.len() <= 2
-            && payload
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        // XML Schema base64Binary requires zero unused bits in the last sextet.
+        let padding = state.len() - payload.len();
+        if padding != 0 {
+            const ALPHABET: &str =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let Some(last) = payload.chars().next_back().and_then(|c| ALPHABET.find(c)) else {
+                return false;
+            };
+            let mask = match padding {
+                1 => 0b11,
+                2 => 0b1111,
+                _ => return false,
+            };
+            if last & mask != 0 {
+                return false;
+            }
+        }
+        payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
     }
 
     pub(super) fn decode(body: &[u8], op: Operation) -> Result<Request<'_>, Error> {
@@ -764,16 +820,30 @@ mod read {
         let mut reply = Reply::new(Operation::GetItem);
         for (requested, result) in ids.iter().zip(results) {
             match result {
-                GetItemResult::Found(id) => {
-                    if id.id != requested.id {
+                GetItemResult::Found(id) | GetItemResult::Message(id) => {
+                    if id.id != requested.id
+                        || (requested.change_key.is_some() && id.change_key != requested.change_key)
+                    {
                         return Err(BadResult);
                     }
                     reply.message("Success", "NoError")?;
                     reply.push("<m:Items>")?;
-                    reply.item(id)?;
+                    if matches!(result, GetItemResult::Message(_)) {
+                        reply.push("<t:Message>")?;
+                        reply.id(id)?;
+                        reply.push("</t:Message>")?;
+                    } else {
+                        reply.item(id)?;
+                    }
                     reply.push("</m:Items>")?;
                 }
                 GetItemResult::NotFound => reply.message("Error", "ErrorItemNotFound")?,
+                GetItemResult::InvalidChangeKey => {
+                    if requested.change_key.is_none() {
+                        return Err(BadResult);
+                    }
+                    reply.message("Error", "ErrorInvalidChangeKey")?;
+                }
                 GetItemResult::AccessDenied => reply.message("Error", "ErrorAccessDenied")?,
             }
             reply.end_message()?;
@@ -949,6 +1019,30 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_reads_reject_unknown_mandatory_soap_headers_for_this_recipient() {
+        for op in [GET, SEARCH, SYNC, RESOLVE] {
+            let request = |attrs: &str| {
+                envelope(
+                    &format!("<s:Header><x:Extension xmlns:x='urn:ext' {attrs}/></s:Header>"),
+                    op,
+                )
+            };
+            for attrs in [
+                "s:mustUnderstand='1'",
+                "s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/next'",
+            ] {
+                assert_eq!(
+                    route(&request(attrs)).err(),
+                    Some(Error::Soap(SoapError::InvalidEnvelope))
+                );
+            }
+            assert!(route(&request("s:mustUnderstand='0'")).is_ok());
+            assert!(route(&request("x:actor='metadata'")).is_ok());
+            assert!(route(&request("s:mustUnderstand='1' s:actor='urn:other'")).is_ok());
+        }
+    }
+
+    #[test]
     fn get_item_binds_ordered_results_to_body_ids() {
         let xml = envelope(&format!("<s:Header>{SYNC}</s:Header>"), GET);
         let call = route(&xml).unwrap();
@@ -1003,6 +1097,47 @@ mod tests {
             .unwrap();
         let (_, success) = reply.split_once("ErrorItemNotFound").unwrap();
         assert!(success.contains(r#"<t:ItemId Id="b&amp;c" ChangeKey="v1"/>"#));
+        let missing_key = item_id("b&c");
+        for invalid in [
+            [GetItemResult::InvalidChangeKey, GetItemResult::NotFound],
+            [
+                GetItemResult::Found(&id),
+                GetItemResult::Found(&missing_key),
+            ],
+        ] {
+            assert_eq!(
+                call.encode_response(Response::GetItem(&invalid)),
+                Err(Error::InvalidReadResponse)
+            );
+        }
+        let reply = call
+            .encode_response(Response::GetItem(&[
+                GetItemResult::AccessDenied,
+                GetItemResult::InvalidChangeKey,
+            ]))
+            .unwrap();
+        let (_, stale) = reply.split_once("ErrorAccessDenied").unwrap();
+        assert!(stale.contains("<m:ResponseCode>ErrorInvalidChangeKey</m:ResponseCode>"));
+        assert!(!reply.contains("<m:Items>"));
+        let batch = GetItemBatch::decode(xml.as_bytes()).unwrap();
+        let mixed = batch
+            .encode_response(&[GetItemResult::Message(&id), GetItemResult::Found(&other)])
+            .unwrap();
+        assert!(mixed.contains(r#"<t:Message><t:ItemId Id="aXRlbTE="/></t:Message>"#));
+        assert!(mixed.contains(r#"<t:Item><t:ItemId Id="b&amp;c" ChangeKey="v1"/></t:Item>"#));
+        assert_eq!(
+            batch.encode_response(&[
+                GetItemResult::Found(&id),
+                GetItemResult::Message(&missing_key),
+            ]),
+            Err(Error::InvalidReadResponse)
+        );
+        assert_eq!(batch.ids(), [id, other]);
+        assert_eq!(
+            batch.encode_response(&[GetItemResult::AccessDenied, GetItemResult::InvalidChangeKey]),
+            Ok(reply)
+        );
+        assert!(GetItemBatch::decode(envelope("", SYNC).as_bytes()).is_err());
     }
 
     #[test]
@@ -1052,6 +1187,86 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn item_sync_requires_zero_base64_padding_bits_in_both_directions() {
+        let xml = envelope("", SYNC);
+        let call = route(&xml).unwrap();
+        for (canonical, alias) in [("YQ==", "YR=="), ("YWI=", "YWJ=")] {
+            let response = |state| {
+                call.encode_response(Response::SyncFolderItems {
+                    changes: &[],
+                    sync_state: state,
+                    includes_last: true,
+                })
+            };
+            assert!(route(&xml.replace("YWJj", canonical)).is_ok());
+            assert!(response(canonical).is_ok());
+            assert_eq!(
+                route(&xml.replace("YWJj", alias)).err(),
+                Some(Error::InvalidReadRequest)
+            );
+            assert_eq!(response(alias), Err(Error::InvalidReadResponse));
+        }
+    }
+
+    #[test]
+    fn only_empty_final_sync_pages_can_repeat_the_request_state() {
+        let item_xml = envelope("", SYNC);
+        let items = route(&item_xml).unwrap();
+        let token = hierarchy::HierarchyCodec::new(42, KEY)
+            .unwrap()
+            .encode_sync_state(17)
+            .unwrap();
+        let folder_xml = envelope(
+            "",
+            &format!(
+                "<m:SyncFolderHierarchy>{SHAPE}\
+                 <m:SyncState>{token}</m:SyncState></m:SyncFolderHierarchy>"
+            ),
+        );
+        let folders = route(&folder_xml).unwrap();
+        let id = item_id("item");
+        let item_changes = [ItemChange::Delete(&id)];
+        let folder_changes = [hierarchy::Change::Delete("folder")];
+        for (count, includes_last) in [(0, false), (1, false), (1, true), (0, true)] {
+            let item_page = items.encode_response(Response::SyncFolderItems {
+                changes: &item_changes[..count],
+                sync_state: "YWJj",
+                includes_last,
+            });
+            let folder_page = folders.encode_response(Response::SyncFolderHierarchy {
+                changes: &folder_changes[..count],
+                cursor: 17,
+                includes_last,
+            });
+            assert_eq!(
+                folders.encode_response(Response::SyncFolderHierarchy {
+                    changes: &folder_changes[..count],
+                    cursor: 16,
+                    includes_last,
+                }),
+                Err(Error::Hierarchy(hierarchy::Error::InvalidPage))
+            );
+            if count == 0 && includes_last {
+                assert!(item_page.is_ok());
+                assert!(folder_page.is_ok());
+            } else {
+                assert_eq!(item_page, Err(Error::InvalidReadResponse));
+                assert_eq!(
+                    folder_page,
+                    Err(Error::Hierarchy(hierarchy::Error::InvalidPage))
+                );
+            }
+        }
+        assert!(folders
+            .encode_response(Response::SyncFolderHierarchy {
+                changes: &folder_changes,
+                cursor: 18,
+                includes_last: false,
+            })
+            .is_ok());
     }
 
     #[test]

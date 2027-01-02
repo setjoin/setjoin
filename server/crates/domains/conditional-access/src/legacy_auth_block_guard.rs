@@ -272,7 +272,12 @@ impl LegacyAuthBlockGuard {
     ) -> Result<(), Denial> {
         self.observe(live.binding, live.status)?;
         self.binding.require_target(target, live.binding.auth)?;
-        if !matches!(self.state, State::Blocked) || !self.binding.auth.legacy()? {
+        if !self.binding.auth.legacy()? {
+            return Err(Denial::Blocked);
+        }
+        if !matches!(self.state, State::Blocked) {
+            authorize(self.binding)?;
+            self.check_window(live, now)?;
             return Err(Denial::Blocked);
         }
         live.require_eligible()?;
@@ -318,6 +323,10 @@ impl LegacyAuthBlockGuard {
         if !auth.legacy()? {
             return Ok(());
         }
+        self.check_window(live, now)
+    }
+
+    fn check_window(&mut self, live: Live, now: i64) -> Result<(), Denial> {
         let State::Active {
             issued_at,
             expires_at,
@@ -764,6 +773,53 @@ mod tests {
         assert_eq!(guard.check(user(1), AUTH, live(), 129), Ok(()));
         assert_eq!(
             guard.check(user(1), AUTH, live(), 130),
+            Err(Denial::Expired)
+        );
+    }
+
+    #[test]
+    fn rejected_reissue_retains_the_tighter_deadline_and_clock() {
+        let mut guard = granted();
+        let short = Live {
+            policy: Some(Policy {
+                max_ttl_secs: 30,
+                ..POLICY
+            }),
+            ..live()
+        };
+        assert_eq!(
+            guard.issue(user(1), short, 10, 120, authorize),
+            Err(Denial::Blocked)
+        );
+        assert_eq!(
+            guard.check(user(1), AUTH, live(), 119),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(guard.check(user(1), AUTH, live(), 129), Ok(()));
+        assert_eq!(
+            guard.check(user(1), AUTH, live(), 130),
+            Err(Denial::Expired)
+        );
+    }
+
+    #[test]
+    fn only_authorized_reissue_can_record_expiry_during_a_policy_outage() {
+        let mut guard = granted();
+        let outage = Live {
+            policy: None,
+            ..live()
+        };
+        assert_eq!(
+            guard.issue(user(1), outage, 1, 160, |_| Err(Denial::Forbidden)),
+            Err(Denial::Forbidden)
+        );
+        assert_eq!(guard.check(user(1), AUTH, live(), 159), Ok(()));
+        assert_eq!(
+            guard.issue(user(1), outage, 1, 160, authorize),
+            Err(Denial::Expired)
+        );
+        assert_eq!(
+            guard.check(user(1), AUTH, live(), 159),
             Err(Denial::Expired)
         );
     }

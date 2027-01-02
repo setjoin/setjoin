@@ -87,8 +87,14 @@ describe('inbox rule preview', () => {
 		expect(reviewInboxRules(scope, input)?.findings.map(item => item.kind))
 			.toEqual(['silent-external-forward', 'shadowed']);
 		expect(reviewInboxRules(scope, {
-			...input, dismissals: [{ scope, ruleId: 2, kind: 'shadowed' }]
+			...input, dismissals: [{ scope, ruleId: 2 }]
 		})?.findings).toEqual([{ kind: 'silent-external-forward', ruleId: 2, relatedRuleIds: [] }]);
+	});
+
+	it('rejects missing destination or match entries instead of reporting a clean rule', () => {
+		const forwards = Array<InboxRule['forwards'][number]>(1);
+		expect(reviewInboxRules(scope, snapshot(rule(1, { forwards })))).toBeNull();
+		expect(reviewInboxRules(scope, snapshot(rule(1, { matchClasses: Array<string>(1) })))).toBeNull();
 	});
 
 	it('distinguishes missing evidence from a clean or empty snapshot', () => {

@@ -43,7 +43,7 @@ describe('purchase order budget checks', () => {
 			expect(validatePurchaseOrder({ ...context, ...change, policy: stale, total: '1' }))
 				.toEqual({ status: 'revoked' });
 		}
-		for (const companyId of ['', ' ', ' company-a']) {
+		for (const companyId of ['', ' ', ' company-a', '\u200b', '\u2800', 'company\u0000a', 'company\u202ea']) {
 			expect(validatePurchaseOrder({
 				...context, activeCompanyId: companyId, policy: { ...policy, companyId }, total: '1'
 			})).toEqual({ status: 'revoked' });
@@ -66,6 +66,35 @@ describe('purchase order budget checks', () => {
 			status: 'approvals', tier, remainingMinor,
 			target: { approverKind: 'user', approverRef: tier.approverUserId }
 		});
+	});
+
+	it('keeps the selected reviewer and target together across an in-place policy refresh', () => {
+		const tier = { ...last };
+		const limits = { tiers: [tier] };
+		const result = check('1', limits);
+
+		tier.approverUserId = policy.requesterUserId;
+		tier.approverName = 'Pat';
+		expect(result).toEqual({
+			status: 'approvals', tier: last, remainingMinor: 79_900n,
+			target: { approverKind: 'user', approverRef: last.approverUserId }
+		});
+		expect(check('1', limits)).toEqual({ status: 'selfApproval' });
+	});
+
+	it('routes only to the reviewer ID checked in the current snapshot', () => {
+		let reads = 0;
+		const tier = {
+			...last,
+			get approverUserId() {
+				return reads++ === 0 ? last.approverUserId : 0;
+			}
+		};
+		expect(check('1', { tiers: [tier] })).toEqual({
+			status: 'approvals', tier: last, remainingMinor: 79_900n,
+			target: { approverKind: 'user', approverRef: last.approverUserId }
+		});
+		expect(check('1', { tiers: [tier] })).toEqual({ status: 'invalidPolicy' });
 	});
 
 	it('enforces the cap even when a higher approval tier covers the total', () => {
@@ -91,6 +120,68 @@ describe('purchase order budget checks', () => {
 		for (const total of ['0', '0.00', '-1', '1.', '1.005', '1,000', '1,2.3', '1e2', 'NaN', 'Infinity']) {
 			expect(check(total)).toEqual({ status: 'invalidAmount' });
 		}
+	});
+
+	it('rejects oversized pasted totals without truncating or rounding them', () => {
+		const whole = '9'.repeat(128);
+		expect(check(whole + ',99')).toEqual({
+			status: 'overBudget', excessMinor: 10n ** 130n - 1n - policy.budgetCapMinor
+		});
+		expect(check(whole + '9')).toEqual({ status: 'invalidAmount' });
+		expect(check('0'.repeat(128) + '1.00')).toEqual({ status: 'invalidAmount' });
+	});
+
+	it('rejects invisible or direction-controlling reviewers even in an unselected tier', () => {
+		for (const approverName of [' \u200b\u2060 ', '\u2800', 'Lin\u202e', 'Lin\u0000']) {
+			expect(check('1', { tiers: [first, { ...last, approverName }] }))
+				.toEqual({ status: 'invalidPolicy' });
+		}
+		const reviewer = { ...last, approverName: 'ليلى' };
+		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
+	});
+
+	it.each(['\u2800Lin', 'L\u2800in', 'Lin\u2800'])('rejects Braille blank in company and reviewer identities: %s', (identity) => {
+		expect(validatePurchaseOrder({
+			...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+		})).toEqual({ status: 'revoked' });
+		expect(check('1', { tiers: [first, { ...last, approverName: identity }] }))
+			.toEqual({ status: 'invalidPolicy' });
+	});
+
+	it('rejects annotation-only and multiline identities before exposing a preview', () => {
+		for (const identity of ['\ufff9\ufffa\ufffb', 'A\u2028B', 'A\u2029B']) {
+			expect(validatePurchaseOrder({
+				...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+			})).toEqual({ status: 'revoked' });
+			expect(check('1', { tiers: [{ ...last, approverName: identity }] }))
+				.toEqual({ status: 'invalidPolicy' });
+		}
+		const reviewer = { ...last, approverName: 'علی\u200cرضا' };
+		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
+	});
+
+	it('rejects combining marks without a base character in company and reviewer identities', () => {
+		for (const identity of ['\u0301', '\u200b\u0338']) {
+			expect(validatePurchaseOrder({
+				...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+			})).toEqual({ status: 'revoked' });
+			expect(check('1', { tiers: [{ ...last, approverName: identity }] }))
+				.toEqual({ status: 'invalidPolicy' });
+		}
+		const reviewer = { ...last, approverName: 'Jose\u0301' };
+		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
+	});
+
+	it('rejects unpaired surrogates in company and reviewer identities but accepts valid pairs', () => {
+		for (const identity of ['A\ud800', '\udc00B']) {
+			expect(validatePurchaseOrder({
+				...context, activeCompanyId: identity, policy: { ...policy, companyId: identity }, total: '1'
+			})).toEqual({ status: 'revoked' });
+			expect(check('1', { tiers: [first, { ...last, approverName: identity }] }))
+				.toEqual({ status: 'invalidPolicy' });
+		}
+		const reviewer = { ...last, approverName: '\u{20000}' };
+		expect(check('1', { tiers: [reviewer] })).toMatchObject({ status: 'approvals', tier: reviewer });
 	});
 
 	it('keeps adjacent cents distinct beyond the safe integer boundary', () => {

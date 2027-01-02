@@ -515,6 +515,29 @@ fn undo_and_redo_restore_both_annotation_kinds_at_one_anchor() -> Result<()> {
 }
 
 #[test]
+fn merged_regions_inherit_worksheet_prefixes_during_comparison() -> Result<()> {
+    let bytes = replace_part_text(&Workbook::new().to_bytes()?, SHEET, |xml| {
+        xml.replace(
+            "<worksheet ",
+            r#"<worksheet xmlns:m="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#,
+        )
+        .replace(
+            "</worksheet>",
+            r#"<m:mergeCells><m:mergeCell ref="A2:D4"/></m:mergeCells></worksheet>"#,
+        )
+    });
+    let base = Workbook::from_bytes(&bytes)?;
+    let mut left = base.clone();
+    let mut right = base.clone();
+    put(&mut left, 0, "A2", 1.)?;
+    put(&mut right, 0, "D4", 2.)?;
+    let result = classify(&base, &left, &right)?;
+    assert_eq!(result.classification(), Classification::Conflict);
+    assert!(result.to_string().contains("A2:D4"));
+    Ok(())
+}
+
+#[test]
 fn merged_regions_and_dynamic_output_ranges_are_not_just_anchors() -> Result<()> {
     let empty = Workbook::new();
     let merged = with_merge(&empty, "A2:D4")?;

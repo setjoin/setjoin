@@ -45,6 +45,7 @@
 
 	const uid = $props.id();
 	const titleId = `${uid}-title`;
+	const labelOverride = $derived(ariaLabel?.trim() || undefined);
 	const OVERLAY_MEDIA_QUERY = '(max-width: 1279px)';
 
 	function readNarrowViewport(): boolean {
@@ -99,7 +100,11 @@
 			</div>
 		{/if}
 	</header>
-	<div class="sj-drawer__body">{@render children()}</div>
+	<!-- Keyboard users need a focus target to scroll the drawer body even when it has no controls. -->
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div class="sj-drawer__body" role="region" aria-label={labelOverride ?? title} tabindex="0">
+		{@render children()}
+	</div>
 	{#if footer}
 		<footer class="sj-drawer__footer">{@render footer()}</footer>
 	{/if}
@@ -114,8 +119,8 @@
 			data-drawer-mode="overlay"
 			role="dialog"
 			aria-modal="true"
-			aria-label={ariaLabel}
-			aria-labelledby={ariaLabel ? undefined : titleId}
+			aria-label={labelOverride}
+			aria-labelledby={labelOverride ? undefined : titleId}
 			tabindex="-1"
 			use:focusTrap={{ onEscape: () => onClose?.() }}
 		>
@@ -126,7 +131,7 @@
 			class="sj-drawer sj-drawer--{size} sj-drawer--inline {className}"
 			data-drawer-size={size}
 			data-drawer-mode="inline"
-			aria-label={ariaLabel ?? title}
+			aria-label={labelOverride ?? title}
 		>
 			{@render drawerContent()}
 		</aside>
@@ -213,6 +218,11 @@
 		padding: var(--space-3) var(--space-4);
 	}
 
+	.sj-drawer__body:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
 	.sj-drawer__footer {
 		display: flex;
 		align-items: center;
@@ -257,7 +267,8 @@
 			border-left: 1px solid ButtonBorder;
 		}
 
-		.sj-drawer:focus-visible {
+		.sj-drawer:focus-visible,
+		.sj-drawer__body:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: -2px;
 		}

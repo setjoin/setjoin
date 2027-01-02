@@ -278,6 +278,9 @@ impl LruCache {
         if self.capacity == 0 || self.ttl.is_zero() {
             return;
         }
+        let Some(expires_at) = now.checked_add(self.ttl) else {
+            return;
+        };
         if let Some(old) = self.entries.remove(&user_id) {
             self.lru.remove(&old.order);
         }
@@ -294,7 +297,7 @@ impl LruCache {
             user_id,
             CacheEntry {
                 value,
-                expires_at: now + self.ttl,
+                expires_at,
                 order,
             },
         );
@@ -379,9 +382,6 @@ impl GroupResolver {
         self.lock().invalidate_all();
     }
 
-    /// Process one `group_membership_changed` `LISTEN` notification payload.
-    ///
-    /// - `{"all": true}` (or any malformed/unknown payload) -> [`Self::invalidate_all`]
     /// Apply a membership event delivered by the shared LISTEN connection.
     pub fn on_listen_event(&self, event: ListenEvent) {
         match event {
@@ -390,6 +390,9 @@ impl GroupResolver {
         }
     }
 
+    /// Process one `group_membership_changed` `LISTEN` notification payload.
+    ///
+    /// - `{"all": true}` (or any malformed/unknown payload) -> [`Self::invalidate_all`]
     /// - `{"user_id": N}` (`N > 0`) -> [`Self::invalidate_user`]
     pub fn on_notification(&self, payload: &str) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
@@ -682,6 +685,17 @@ mod tests {
             DistributionGroupId::new(9).map(DistributionGroupId::get),
             Some(9)
         );
+    }
+
+    #[test]
+    fn unrepresentable_ttl_skips_insertion_before_eviction() {
+        let mut cache = LruCache::new(1, Duration::from_secs(60));
+        let now = Instant::now();
+        cache.insert(1, Arc::new(GroupMembership::default()), now);
+        cache.ttl = Duration::MAX;
+        cache.insert(2, Arc::new(GroupMembership::default()), now);
+        assert!(cache.get(1, now).is_some());
+        assert!(cache.get(2, now).is_none());
     }
 
     #[test]

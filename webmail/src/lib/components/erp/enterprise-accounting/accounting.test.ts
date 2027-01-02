@@ -22,6 +22,28 @@ describe('monthly recognition', () => {
 		});
 	});
 
+	it.each(['revenue', 'expense'] as const)('reconciles every month of the maximum %s schedule', (kind) => {
+		const { rows, total } = schedule({ kind, amount: '9999999999.99', start: '2000-01', months: '600' });
+		const original = 999_999_999_999n;
+		expect(total).toBe(original);
+		expect(rows).toHaveLength(600);
+		expect(rows.slice(0, 4).map(row => row.end)).toEqual([
+			'2000-01-31', '2000-02-29', '2000-03-31', '2000-04-30'
+		]);
+		expect(rows[13].end).toBe('2001-02-28');
+		expect(rows[599].end).toBe('2049-12-31');
+
+		let recognized = 0n;
+		for (const [index, row] of rows.entries()) {
+			const extra = BigInt(index) < original % 600n ? 1n : 0n;
+			expect(row.charge).toBe(original / 600n + extra);
+			recognized += row.charge;
+			expect(row.accumulated).toBe(recognized);
+			expect(row.balance).toBe(original - recognized);
+		}
+		expect(recognized).toBe(original);
+	});
+
 	it('never creates a negative final installment when there are fewer cents than months', () => {
 		const { rows } = schedule({ amount: '0.01', months: '3' });
 		expect(rows.map((row) => row.charge)).toEqual([1n, 0n, 0n]);
@@ -33,7 +55,16 @@ describe('monthly recognition', () => {
 		}
 	);
 
-	it.each(['2025-00', '2025-13', '2025-02-28', '2025-2', '9999-12', ''])(
+	it.each([
+		['0001-01', '0001-01-31'],
+		['0004-02', '0004-02-29'],
+		['0999-12', '0999-12-31'],
+		['9999-12', '9999-12-31']
+	])('keeps the exact UTC month end for %s', (start, end) => {
+		expect(schedule({ start, months: '1' }).rows.map(row => row.end)).toEqual([end]);
+	});
+
+	it.each(['0000-01', '2025-00', '2025-13', '2025-02-28', '2025-2', '9999-12', ''])(
 		'rejects invalid or overflowing periods starting in "%s"', (start) => {
 			expect(calculate({ start })).toEqual({ kind: 'invalid', field: 'start' });
 		}

@@ -1,12 +1,14 @@
 //! Thin gateway adapter for F08 `terms-domains` (#684) over `setjoin_platform::http::terms`.
 use crate::blob_store::ObjectStore as _;
-use crate::platform::admit_platform_admin;
+use crate::platform::admit_with_scope;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, WorkerPool};
+use setjoin_platform::http::admission::AdminScope;
 use setjoin_platform::http::terms::{
-    action, gate, handle_authorized, setup_status_response, Action, PlatformTermsLogoStore,
+    action, gate, handle_authorized, is_org_wide_only, setup_status_response, Action,
+    PlatformTermsLogoStore,
 };
 use setjoin_platform::http::{BoxFuture as DomainFuture, RequestContext as DomainCtx};
 use std::sync::Arc;
@@ -128,9 +130,14 @@ impl<K: KeySource + 'static> Intercept for PlatformTermsRoute<K> {
                 return setup_status_response(first, second, r.headers(), &ctx)
                     .unwrap_or_else(|| crate::catchall::not_found(&r, &c));
             }
-            let required = gate(what);
+            let scope = if is_org_wide_only(what) {
+                AdminScope::Global
+            } else {
+                AdminScope::Domain
+            };
+            let required = (scope, gate(what));
             let (r, adm) =
-                match admit_platform_admin(&exec, (&keys, &issuer), &factory, r, &c, required, 500)
+                match admit_with_scope(&exec, (&keys, &issuer), &factory, r, &c, required, 500)
                     .await
                 {
                     Ok(pair) => pair,

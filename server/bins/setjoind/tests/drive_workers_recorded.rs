@@ -89,6 +89,7 @@ fn maintenance_cases() -> Vec<Case> {
         ("drive/g/{sha:fresh}", HOUR),
         ("drive/s9400002/{sha:orphan2}", 48 * HOUR),
         ("drive/s9400002/{sha:locked}", 48 * HOUR),
+        // Noncanonical scopes must survive the sweep without a DELETE attempt.
         ("drive/s+9400002/{sha:signed}", 48 * HOUR),
         ("drive/s0/{sha:zero}", 48 * HOUR),
         ("drive/s09/{sha:leading}", 48 * HOUR),
@@ -123,6 +124,16 @@ fn maintenance_cases() -> Vec<Case> {
         name: name.into(),
         seed: vec![
             "INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref,ref_count,retain_until,worm_applied_until) VALUES ('s9400002','{sha:w-null}',7777,'drive/s9400002/{sha:w-null}',1,'2030-01-02 03:04:05.123456+00',NULL),('s9400002','{sha:w-stale}',7777,'drive/s9400002/{sha:w-stale}',1,'2030-01-02 03:04:05+00','2029-01-01 00:00:00+00'),('s9400002','{sha:w-applied}',7777,'drive/s9400002/{sha:w-applied}',1,'2030-01-02 03:04:05+00','2030-01-02 03:04:05+00'),('s9400002','{sha:w-rejected}',7777,'drive/s9400002/{sha:w-rejected}',1,'2100-06-07 08:09:10.5+00',NULL),('s9400003','{sha:w-default}',7777,'drive/s9400003/{sha:w-default}',1,'2101-03-04 05:06:07.000001+00',NULL),('g','{sha:w-regular}',7777,'drive/g/{sha:w-regular}',1,'2030-01-02 03:04:05+00',NULL)".into(),
+            "INSERT INTO drive_nodes(id,space_id,kind,name,created_by) OVERRIDING SYSTEM VALUE VALUES (9500091,9400002,'file','governed.bin',{u});
+             INSERT INTO drive_files(node_id,space_id) VALUES (9500091,9400002);
+             INSERT INTO drive_file_versions(id,file_node_id,space_id,content_sha256,size_bytes,author_user_id) OVERRIDING SYSTEM VALUE
+                VALUES (9600091,9500091,9400002,'{sha:w-versions}',15554,{u});
+             INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref,retain_until) VALUES
+                ('g','{sha:w-global}',7777,'drive/g/{sha:w-global}','2100-06-07 08:09:10.5+00'),
+                ('g','{sha:w-preview}',7777,'drive/g/{sha:w-preview}','2100-06-07 08:09:10.5+00');
+             INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256) VALUES
+                (9600091,'content',0,'g','{sha:w-global}'),(9600091,'content',1,'g','{sha:w-global}'),
+                (9600091,'preview',0,'g','{sha:w-preview}')".into(),
         ],
         reject_retention: vec!["drive/s9400002/{sha:w-rejected}".into()],
         no_retention,
@@ -474,7 +485,6 @@ async fn check_maintenance(
                     "drive/g/{sha:orphan}",
                     "drive/s9400002/{sha:orphan2}",
                     "drive/s9400002/{sha:locked}",
-                    "drive/s+9400002/{sha:signed}",
                 ]
                 .map(key),
             );
@@ -489,6 +499,7 @@ async fn check_maintenance(
                 locks.insert(format!("drive/s9400002/{}", sha(label)), "COMPLIANCE");
             }
             locks.insert(key("drive/s9400003/{sha:w-default}"), "GOVERNANCE");
+            locks.insert(key("drive/g/{sha:w-global}"), "COMPLIANCE");
         }
         "drive-maint-no-retention" => {}
         "drive-maint-list-denied" => {
@@ -734,6 +745,194 @@ async fn run_case(
     }
 }
 
+async fn mixed_chat_retry(
+    db: &Db,
+    owner: &Client,
+    fixture: &Fixture,
+    s3: &DriveS3,
+) -> Result<(), BoxError> {
+    use futures_util::FutureExt;
+    reset(owner, fixture).await?;
+    let mut setup = db.connect().await?;
+    let tx = setup.transaction().await?;
+    let actor = fixture.user;
+    let enabled: bool = tx
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.chat_compliance' FOR UPDATE",
+            &[],
+        )
+        .await?
+        .get(0);
+    tx.execute(
+        "UPDATE feature_toggles SET enabled=true WHERE key='feature.chat_compliance'",
+        &[],
+    )
+    .await?;
+    let role: i64 = tx
+        .query_one(
+            "INSERT INTO admin_role_groups(name,permissions)
+        VALUES(gen_random_uuid()::text,ARRAY['chat.compliance_manage']) RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+    tx.execute(
+        "INSERT INTO admin_role_assignments(user_id,role_group_id) VALUES ($1,$2)",
+        &[&actor, &role],
+    )
+    .await?;
+    let channel: i64 = tx
+        .query_one(
+            "INSERT INTO chat_channels(kind,name,created_by)
+        VALUES('channel','Drive worker retention',$1) RETURNING id",
+            &[&actor],
+        )
+        .await?
+        .get(0);
+    let message: i64 = tx
+        .query_one(
+            "INSERT INTO chat_messages(channel_id,seq,author_id,body)
+        VALUES($1,1,$2,'shared object') RETURNING id",
+            &[&channel, &actor],
+        )
+        .await?
+        .get(0);
+    tx.batch_execute(&render(fixture,
+        "UPDATE drive_spaces SET classification='gxp',retention_days=90,worm_mode='governance'
+           WHERE id=9400003 AND owner_user_id={u};
+         INSERT INTO drive_nodes(id,space_id,kind,name,created_by) OVERRIDING SYSTEM VALUE VALUES
+           (9500092,9400003,'file','drive.bin',{u}),(9500093,9400001,'file','chat.bin',{u}),
+           (9500094,9400001,'file','only.bin',{u});
+         INSERT INTO drive_files(node_id,space_id) VALUES (9500092,9400003),(9500093,9400001),(9500094,9400001);
+         INSERT INTO drive_file_versions(id,file_node_id,space_id,content_sha256,size_bytes,author_user_id)
+           OVERRIDING SYSTEM VALUE VALUES (9600092,9500092,9400003,'{sha:drive-chat}',10,{u}),
+             (9600093,9500093,9400001,'{sha:drive-chat}',10,{u}),
+             (9600094,9500094,9400001,'{sha:chat-only}',9,{u});
+         INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref) VALUES
+           ('g','{sha:drive-chat}',10,'drive/g/{sha:drive-chat}'),
+           ('g','{sha:chat-only}',9,'drive/g/{sha:chat-only}');
+         INSERT INTO drive_version_chunks(version_id,ordinal,scope_key,chunk_sha256) VALUES
+           (9600092,0,'g','{sha:drive-chat}'),(9600093,0,'g','{sha:drive-chat}'),
+           (9600094,0,'g','{sha:chat-only}');
+         UPDATE drive_chunks SET retain_until='2100-06-07 08:09:10.5+00',
+           worm_applied_until='2100-06-07 08:09:10.500001+00'
+           WHERE scope_key='g' AND sha256='{sha:drive-chat}'"
+    )).await?;
+    tx.execute("INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes,ordinal)
+        VALUES($1,$2,9500093,9600093,'chat.bin',10,0),($1,$2,9500094,9600094,'only.bin',9,1)",
+        &[&channel,&message]).await?;
+    tx.batch_execute("SET LOCAL ROLE setjoin_worker").await?;
+    tx.query_one(
+        "SELECT rust_chat_classify_channel($1,$2,'gxp',60,'compliance')",
+        &[&actor, &channel],
+    )
+    .await?;
+    tx.batch_execute("RESET ROLE").await?;
+    // Restore the switch and the fixture's authorization before publishing
+    // the classified channel to a new worker connection.
+    tx.execute(
+        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.chat_compliance'",
+        &[&enabled],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
+        &[&actor, &role],
+    )
+    .await?;
+    tx.execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
+        .await?;
+    tx.commit().await?;
+
+    let exercise = async {
+        const UNTIL: &str = "2100-06-07T08:09:10.500001";
+        let key = format!("drive/g/{}", sha("drive-chat"));
+        let chat = format!("drive/g/{}", sha("chat-only"));
+        let mut expected = chunks(owner).await?;
+        assert_eq!(expected[&key].until.as_deref(), Some(UNTIL));
+        assert!(expected[&key].applied.is_none());
+        assert!(expected[&chat].until.is_some() && expected[&chat].applied.is_none());
+        for attempt in 0..3 {
+            // Restart with the same database after a rejected Object Lock.
+            if attempt < 2 {
+                s3.reset();
+                s3.put(&key, b"drive-chat", HOUR);
+                s3.put(&chat, b"chat-only", HOUR);
+                if attempt == 0 {
+                    s3.reject_retention(&key);
+                }
+            }
+            let store = Arc::new(S3Store::new(
+                &format!("http://127.0.0.1:{}", s3.addr.port()),
+                "mailblobs",
+                "test-access",
+                "test-secret",
+            )?);
+            let worker =
+                DriveMaintenance::new(WorkerPool::from_dsn(db.worker_dsn(), 2)?, store, true);
+            worker.tick().await;
+            let calls = s3.take_log();
+            let inventory: Vec<_> = calls
+                .iter()
+                .filter(|r| r["method"] == "GET")
+                .map(|r| r["query"].clone())
+                .collect();
+            assert_eq!(inventory, inventory_calls(None));
+            assert_eq!(calls.len(), if attempt < 2 { 3 } else { 2 });
+            if attempt < 2 {
+                let put = &calls[2];
+                assert_eq!(put["method"], "PUT");
+                assert_eq!(put["path"], format!("/mailblobs/{key}"));
+                assert_eq!(put["query"], json!({"retention":""}));
+                assert!(put["body"].as_str().unwrap().contains(&format!(
+                    "<Mode>COMPLIANCE</Mode><RetainUntilDate>{UNTIL}Z</RetainUntilDate>"
+                )));
+            }
+            if attempt == 1 {
+                expected.get_mut(&key).unwrap().applied = Some(UNTIL.to_owned());
+            }
+            assert_eq!(chunks(owner).await?, expected);
+            assert_eq!(s3.bytes(&key).as_deref(), Some(b"drive-chat".as_slice()));
+            assert_eq!(s3.bytes(&chat).as_deref(), Some(b"chat-only".as_slice()));
+        }
+        Ok::<(), BoxError>(())
+    };
+    let result = std::panic::AssertUnwindSafe(exercise).catch_unwind().await;
+    let cleanup = setup.transaction().await?;
+    cleanup
+        .batch_execute("SET LOCAL session_replication_role=replica")
+        .await?;
+    cleanup
+        .execute(
+            "DELETE FROM chat_message_attachments WHERE channel_id=$1 AND message_id=$2",
+            &[&channel, &message],
+        )
+        .await?;
+    cleanup
+        .execute(
+            "DELETE FROM chat_messages WHERE channel_id=$1 AND id=$2",
+            &[&channel, &message],
+        )
+        .await?;
+    cleanup
+        .execute(
+            "DELETE FROM chat_audit_log WHERE channel_id=$1 AND user_id=$2",
+            &[&channel, &actor],
+        )
+        .await?;
+    cleanup
+        .execute(
+            "DELETE FROM chat_channels WHERE id=$1 AND created_by=$2",
+            &[&channel, &actor],
+        )
+        .await?;
+    cleanup.commit().await?;
+    match result {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 async fn run_all(prefix: &str, preview: bool, cases: Vec<Case>) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case(prefix) else {
@@ -747,8 +946,13 @@ async fn run_all(prefix: &str, preview: bool, cases: Vec<Case>) -> Result<(), Bo
         eprintln!("checking {}", case.name);
         run_case(&db, &owner, &fixture, &s3, case, preview).await?;
     }
+    let result = if preview {
+        Ok(())
+    } else {
+        mixed_chat_retry(&db, &owner, &fixture, &s3).await
+    };
     teardown(&owner, &fixture).await;
-    Ok(())
+    result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

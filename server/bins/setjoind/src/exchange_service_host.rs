@@ -241,6 +241,9 @@ impl<B: ExchangeBackend> ServiceExchangeHostProvider<B> {
             ));
         };
         request.headers_mut().remove(COOKIE);
+        if endpoint == Endpoint::Autodiscover {
+            router.restrict_discovery(&mut request);
+        }
         let reply = self
             .dispatch_request(endpoint, request, ctx, id.to_owned())
             .await?;
@@ -389,15 +392,17 @@ async fn dispatch_ews(
     ctx: &RequestContext,
     id: &str,
 ) -> Result<Response<Body>, ExchangeDenial> {
-    Ok(EwsDispatchService { enabled: true }
-        .handle(
-            request,
-            Some(principal),
-            ctx,
-            id,
-            host.ews_backend().ok_or(Forbidden)?,
-        )
-        .await)
+    // Check Send at the EWS boundary so the gateway connection task does not
+    // have to resolve the entire nested database future through every route.
+    let service = EwsDispatchService { enabled: true };
+    let response: AuthFuture<'_, Response<Body>> = Box::pin(service.handle(
+        request,
+        Some(principal),
+        ctx,
+        id,
+        host.ews_backend().ok_or(Forbidden)?,
+    ));
+    Ok(response.await)
 }
 
 async fn dispatch_mapi(
@@ -607,13 +612,35 @@ impl<H: ServiceHost> ProtocolHost for GatewayHost<H> {
             .host
             .execute(principal, scope, mapi::Operation::Directory(request))
     }
+    fn mapi_execute_binding(&self) -> Option<(AuthorityKey, MapiBinding<'_>)> {
+        self.mailbox()?;
+        Some((self.grant.current, self.grant.host.transport()?))
+    }
+    fn execute_mapi<'a>(
+        &'a self,
+        principal: &'a MailboxPrincipal,
+        scope: mapi::Scope<'a>,
+        operation: mapi::Operation<'a>,
+    ) -> AuthFuture<'a, Result<mapi::Reply<'static>, mapi::DispatchError>> {
+        if self.mailbox() != Some(principal)
+            || !matches!(
+                operation,
+                mapi::Operation::Execute { .. } | mapi::Operation::FreeBusy { .. }
+            )
+        {
+            return Box::pin(async { Err(mapi::DispatchError::Forbidden) });
+        }
+        self.grant.host.execute(principal, scope, operation)
+    }
     fn mapi<'a>(
         &'a self,
         principal: &'a MailboxPrincipal,
         request: ValidatedRequest<'a>,
     ) -> AuthFuture<'a, Result<Vec<u8>, mapi_http::Error>> {
         Box::pin(async move {
-            if self.mailbox() != Some(principal) {
+            if self.mailbox() != Some(principal)
+                || matches!(request.frame.body, mapi_http::Request::Execute { .. })
+            {
                 return Err(mapi_http::Error::InvalidStatus);
             }
             let post = self.post("/mapi/emsmdb/", mapi_http::encode_request(&request.frame)?);

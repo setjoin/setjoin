@@ -73,6 +73,14 @@ describe('MailSidebar', () => {
 		expect(shared).toHaveAccessibleDescription('Shared mailbox · 42');
 		expect(primary.dataset.identity).not.toEqual(shared.dataset.identity);
 		primary.focus();
+		await fireEvent.keyDown(primary, { key: 'ArrowDown', isComposing: true });
+		expect(primary).toHaveFocus();
+		await fireEvent.keyDown(primary, { key: 'End', keyCode: 229 });
+		expect(primary).toHaveFocus();
+		const consumed = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		primary.dispatchEvent(consumed);
+		expect(primary).toHaveFocus();
 		await fireEvent.keyDown(primary, { key: 'ArrowDown' });
 		expect(shared).toHaveFocus();
 		shared.click();
@@ -397,6 +405,40 @@ describe('MailSidebar manage labels', () => {
 		const group = container.querySelector('[role="group"][aria-label="Color"]');
 		expect(group).not.toBeNull();
 		expect(group?.querySelectorAll('.sj-swatch').length).toBe(8);
+	});
+
+	it.each(['New tag', 'Edit label'])('keeps %s drafts local to the primary mailbox', async name => {
+		const view = render(MailSidebar, { ...baseProps, primaryId: '31', mailboxes });
+		const open = () => fireEvent.click(view.getByRole('button', { name }));
+		await open();
+		await fireEvent.input(view.getByRole('textbox'), { target: { value: 'Private draft' } });
+		await view.rerender({ mailboxes: [...mailboxes] });
+		expect(view.getByRole('textbox')).toHaveValue('Private draft');
+		await view.rerender({ primaryId: '42', mailboxes: [makeMailbox({ id: 'finance', name: 'Budget' })] });
+		expect(view.queryByRole('textbox')).toBeNull();
+		await open();
+		expect(view.getByRole('textbox')).toHaveValue(name === 'New tag' ? '' : 'Budget');
+	});
+
+	it.each(['New tag', 'Edit label'])('keeps %s open through IME and consumed keys', async name => {
+		const onNewTag = vi.fn();
+		const onUpdateTag = vi.fn();
+		const view = render(MailSidebar, { ...baseProps, mailboxes, onNewTag, onUpdateTag });
+		await fireEvent.click(view.getByRole('button', { name }));
+		const input = view.getByRole('textbox');
+		await fireEvent.input(input, { target: { value: 'Pending' } });
+		await fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+		await fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+		const consumed = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		consumed.preventDefault();
+		input.dispatchEvent(consumed);
+		expect(onNewTag).not.toHaveBeenCalled();
+		expect(onUpdateTag).not.toHaveBeenCalled();
+		expect(view.getByRole('textbox')).toHaveValue('Pending');
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		if (name === 'New tag') expect(onNewTag).toHaveBeenCalledExactlyOnceWith('Pending', 'blue');
+		else expect(onUpdateTag).toHaveBeenCalledExactlyOnceWith('finance', expect.objectContaining({ name: 'Pending' }));
 	});
 
 	it('opens the inline edit form and Save calls onUpdateTag with the patch', async () => {

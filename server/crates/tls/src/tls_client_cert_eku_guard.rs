@@ -190,6 +190,8 @@ impl<C: Checks> Guard<C> {
         {
             return Err(Error::UntrustedAnchor);
         }
+        // Remember expiry even on refusal so rollback cannot revive the path.
+        self.last_now = now;
         if chain.certificates.len() > policy.max_chain_depth {
             return Err(Error::InvalidDepth);
         }
@@ -197,8 +199,6 @@ impl<C: Checks> Guard<C> {
             .certificates
             .split_first()
             .ok_or(Error::MissingCertificate)?;
-        // Remember expiry even on refusal so rollback cannot revive the path.
-        self.last_now = now;
         for cert in &chain.certificates {
             if cert.not_before < 0 || !(cert.not_before..cert.not_after).contains(&now) {
                 return Err(Error::InvalidValidity);
@@ -380,6 +380,32 @@ mod tests {
                 }
             ),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn depth_refusal_at_expiry_prevents_clock_rollback() {
+        let mut guard = guard();
+        let path = chain(&[LEAF, CA]);
+        let tighter = Policy {
+            max_chain_depth: 1,
+            ..POLICY
+        };
+        assert_eq!(
+            guard.authorize(LOCAL, State::Good, POLICY, Some(&path), 19),
+            Ok(())
+        );
+        assert_eq!(
+            guard.authorize(LOCAL, State::Good, tighter, Some(&path), 20),
+            Err(Error::InvalidDepth)
+        );
+        assert_eq!(
+            guard.authorize(LOCAL, State::Good, POLICY, Some(&path), 19),
+            Err(Error::InvalidClock)
+        );
+        assert_eq!(
+            guard.authorize(LOCAL, State::Good, POLICY, Some(&path), 20),
+            Err(Error::InvalidValidity)
         );
     }
 

@@ -5,6 +5,9 @@
 //! Initialize only after a confirmed baseline. Apply a successor only after
 //! delivering the corresponding page. Loading a missing or damaged record
 //! requires explicit recovery. Initialization only accepts a vacant stream.
+//! A MAPI receipt can advance content, read state, or both. Only content
+//! progress may change membership or confirmed deletions. The first read
+//! revision refreshes all retained flags, including unread messages.
 //!
 //! The checkpoint and bounded FIFO share one SQLCipher row. Each update
 //! compares the exact reviewed snapshot, including its owner and stream.
@@ -52,7 +55,7 @@ pub enum Error {
     DuplicateConflict,
     #[error("invalid resolution or acknowledgement for the queue head")]
     InvalidResolution,
-    #[error("Exchange revision or record size exceeded its limit")]
+    #[error("Exchange revision, page or record size exceeded its limit")]
     Overflow,
     #[error("offline access denied: {0:?}")]
     Access(A01AccessState),
@@ -122,7 +125,7 @@ impl Scope {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Watermark {
-    /// Complete server ICS2 receipt, including replica ranges and CRC.
+    /// Complete server ICS2 or ICS3 receipt, including replica ranges and CRC.
     MapiIcs(Vec<u8>),
     /// Zero requests initial sync and is never a committed SyncKey.
     EasSyncKey(u64),
@@ -406,8 +409,9 @@ impl<'a> Store<'a> {
         // still returns NULL so it cannot be mistaken for a vacant stream.
         let mut stmt = conn
             .prepare(
-                "SELECT CASE WHEN typeof(record)='blob' AND length(record)<=?3 THEN record END
-                   FROM exchange_sync WHERE owner_id=?1 AND scope=?2",
+                "SELECT CASE WHEN typeof(scope)='blob' AND typeof(record)='blob'
+                                  AND length(record)<=?3 THEN record END
+                   FROM exchange_sync WHERE owner_id=?1 AND scope IN (?2, CAST(?2 AS TEXT))",
             )
             .map_err(OfflineError::from)?;
         let mut rows = stmt

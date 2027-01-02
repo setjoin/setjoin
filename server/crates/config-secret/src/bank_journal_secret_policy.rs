@@ -131,7 +131,8 @@ pub struct RotationPolicy {
 }
 
 impl RotationPolicy {
-    /// Start with no inherited grace access.
+    /// Start with no inherited grace access. A prior writer may have sealed
+    /// during the bootstrap second, so grace must wait until the next second.
     pub fn new(scope: Scope, active: KeyEpoch, now_utc: i64) -> Result<Self, Denial> {
         if !scope.valid() {
             return Err(Denial::InvalidScope);
@@ -145,7 +146,7 @@ impl RotationPolicy {
             active,
             grace: None,
             last_utc: now_utc,
-            last_seal_utc: None,
+            last_seal_utc: Some(now_utc),
         })
     }
 
@@ -567,6 +568,35 @@ mod tests {
         assert_eq!(
             policy.validate_for_open(&old, &bytes, 21),
             Ok(EpochUse::Grace)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_preserves_the_same_second_grace_boundary() -> Result<(), Denial> {
+        let old = RotationPolicy::new(JOURNAL, FIRST, 10)?.metadata_for_seal(1, 20)?;
+        let bytes = frame(FIRST.profile, 1);
+        let mut policy = RotationPolicy::new(JOURNAL, FIRST, 20)?;
+        assert_eq!(policy.rotate(NEXT, 10, 20), Err(Denial::InvalidOverlap));
+        assert_eq!(
+            policy.validate_for_open(&old, &bytes, 20),
+            Ok(EpochUse::Active)
+        );
+        let next = KeyEpoch {
+            active_from_utc: 21,
+            ..NEXT
+        };
+        policy.rotate(next, 10, 21)?;
+        assert_eq!(
+            policy.validate_for_open(&old, &bytes, 21),
+            Ok(EpochUse::Grace)
+        );
+
+        let mut immediate = RotationPolicy::new(JOURNAL, FIRST, 20)?;
+        immediate.rotate(NEXT, 0, 20)?;
+        assert_eq!(
+            immediate.validate_for_open(&old, &bytes, 20),
+            Err(Denial::UnknownEpoch)
         );
         Ok(())
     }

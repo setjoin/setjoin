@@ -24,7 +24,10 @@
 
 	const labels = $derived(copy[$locale]);
 	const card = $derived(sanitizeVCard(vCardText, mimeType));
-	const map = $derived(card.kind === 'ready' && location ? reviewAddressMap(location, mapContext) : null);
+	const cardKey = $derived(card.kind === 'ready' ? vCardText : null);
+	const selectedLocation = $derived(location);
+	const policy = $derived(mapContext);
+	const map = $derived(cardKey !== null && selectedLocation ? reviewAddressMap(selectedLocation, policy) : null);
 	const address = $derived(map?.copyText);
 	const scalarKeys = ['jobTitle', 'company', 'department', 'photoUrl'] as const;
 	const listKeys = ['emails', 'phones', 'urls'] as const;
@@ -33,23 +36,25 @@
 	const busy = $derived(status === 'busy');
 	let pending = $state.raw<AddressMapReview | null>(null);
 
-	function makeReceipt(status: Status) {
-		return { vCardText, mimeType, address, status };
+	function makeReceipt(status: Status, postalAddress?: string) {
+		return { address: postalAddress, status };
 	}
 
-	// A map policy refresh can rebuild the review without changing the export selection.
+	// Equivalent accepted MIME types and map policy refreshes keep the same export selection.
+	let prevKey: string | null = null;
 	$effect.pre(() => {
-		if (!receipt) return;
-		if (receipt.vCardText !== vCardText || receipt.mimeType !== mimeType || receipt.address !== address) {
+		const key = cardKey;
+		if (receipt && (key !== prevKey || (receipt.address !== undefined && receipt.address !== address))) {
 			receipt = null;
 		}
+		prevKey = key;
 	});
 
 	async function exchange(action: 'copy' | 'download' | 'copyAddress') {
 		if (busy || card.kind !== 'ready') return;
 		const value = action === 'copyAddress' ? address : card.wire;
 		if (!value) return;
-		const request = makeReceipt('busy');
+		const request = makeReceipt('busy', action === 'copyAddress' ? value : undefined);
 		receipt = request;
 		try {
 			if (action === 'copyAddress') await navigator.clipboard.writeText(value);
@@ -69,9 +74,9 @@
 		try {
 			const link = navigator.onLine && review.decide('open', mapContext);
 			if (link) window.open(link.href, '_blank', 'noopener,noreferrer');
-			receipt = link ? null : makeReceipt('failed');
+			receipt = link ? null : makeReceipt('failed', review.copyText);
 		} catch {
-			receipt = makeReceipt('failed');
+			receipt = makeReceipt('failed', review.copyText);
 		}
 	}
 </script>

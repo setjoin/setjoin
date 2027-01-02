@@ -1,18 +1,25 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { toasts, clearToasts } from '$lib/components/ui';
 import InboxPage from './inbox/+page.svelte';
 import { page } from '$app/stores';
+import { goto, replaceState } from '$app/navigation';
 import { tick } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import { get } from 'svelte/store';
+import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
+import { jmapSession } from '$lib/stores/session';
+import type { Email } from '$lib/types/jmap';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
 import * as jmap from '$lib/jmap/client';
 import * as writes from '$lib/jmap/offline-client';
+import * as mailWork from '$lib/mail/mailWork';
 import * as inboxModel from '$lib/stores/inboxModel';
 import { EmailActionStore } from '$lib/stores/emailActionStore.svelte';
 import { InboxStore } from '$lib/stores/inboxStore.svelte';
+import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 
 vi.mock('$app/stores', async (original) => {
@@ -63,7 +70,7 @@ vi.mock('$lib/logger', () => ({
 	logger: { log: vi.fn(), error: vi.fn() },
 }));
 
-// Mock sanitize
+// Keep the mock narrow so plain-text messages fail if they invoke HTML-only helpers.
 vi.mock('$lib/sanitize', () => ({
 	sanitizeHTML: (h: string) => h,
 }));
@@ -115,7 +122,7 @@ type SavedSearchDeleteReply = { ok: true } | { ok: false; description: string };
 function setupInboxTest(
 	emails: any[] = [testEmail()],
 	grants?: string[],
-	submissionResponse: Record<string, unknown> = { created: { 'sub-1': { id: 'accepted' } } },
+	submissionResponse?: Record<string, unknown>,
 	extraFolders: { id: string; name: string; role?: string }[] = [],
 	savedSearchSetFailure?: { description: string },
 	initialSavedSearches: { id: string; name: string; query: string; position: number }[] = [],
@@ -129,8 +136,13 @@ function setupInboxTest(
 	const savedSearchDeleteResults: Array<{ id: string; deleted: boolean }> = [];
 	const mailboxGetGates: Promise<void>[] = [];
 	const mailboxRequests: string[] = [];
+	// Thread/get membership is account-scoped and independent of the visible
+	// Email/query page. Unseeded threads exercise the single-row reader fallback.
+	const threads = new Map<string, Awaited<ReturnType<typeof jmap.threadGet>>>();
+	const threadReads: { accountId: string; ids: string[] }[] = [];
 	const savedSearchListReplies: Array<Promise<void>> = [];
 	const savedSearchListResults: Array<{ method: string; accountId: string; callId: string }> = [];
+	const sendAsAliases: string[] = [];
 	const discovery = grants ? {
 		...sessionResponse,
 		accounts: {
@@ -138,13 +150,14 @@ function setupInboxTest(
 			shared: {
 				name: 'shared@example.test',
 				isPersonal: false, isReadOnly: !grants.includes('full_access'),
-				accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: grants } },
+				accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: grants, sendAsAliases } },
 			},
 		},
 	} : sessionResponse;
 	let emailSetResolve: ((v: Response) => void) | null = null;
 	let emailSetPromise: Promise<Response> | null = null;
 	const emailSetRequests: { body: any }[] = [];
+	const submissions: { accountId: string; create: Record<string, unknown> }[] = [];
 	const cancellations: { accountId: string; emailId: string }[] = [];
 
 	function createEmailSetPromise() {
@@ -204,13 +217,26 @@ function setupInboxTest(
 						}, callId]);
 						break;
 					}
-					case 'EmailSubmission/set':
-						responses.push([name, submissionResponse, callId]);
+					case 'EmailSubmission/set': {
+						submissions.push(_args);
+						const { emailId, sendAt } = _args.create['sub-1'];
+						responses.push([name, submissionResponse ?? {
+							accountId: _args.accountId,
+							created: { 'sub-1': { id: emailId, emailId, undoStatus: 'pending', sendAt } },
+						}, callId]);
 						break;
+					}
 					case 'EmailSubmission/cancel':
 						cancellations.push(_args);
-						responses.push([name, {}, callId]);
+						responses.push([name, { cancelled: true, messageId: _args.emailId }, callId]);
 						break;
+					case 'Thread/get': {
+						const { accountId, ids } = _args;
+						threadReads.push({ accountId, ids });
+						const list = (threads.get(accountId) ?? []).filter(thread => ids.includes(thread.id));
+						responses.push([name, { accountId, list, state: 's1' }, callId]);
+						break;
+					}
 					case 'Email/get': {
 						const list = Array.isArray(_args.ids) ? emails.filter((email) => _args.ids.includes(email.id)) : emails;
 						responses.push([name, { accountId: _args.accountId, list, state: 's1' }, callId]);
@@ -287,9 +313,13 @@ function setupInboxTest(
 		savedSearchDeletes,
 		savedSearchDeleteResults,
 		mailboxRequests,
+		threads,
+		threadReads,
+		sendAsAliases,
 		queueMailboxLoad: (gate: Promise<void>) => mailboxGetGates.push(gate),
 		savedSearchListResults,
 		emailSetRequests,
+		submissions,
 		cancellations,
 		queueSavedSearchDelete: (reply: Promise<SavedSearchDeleteReply>) => {
 			savedSearchDeleteReplies.push(reply);
@@ -329,6 +359,587 @@ function setupInboxTest(
 		},
 	};
 }
+
+describe('Inbox reply sources and folder commands', () => {
+	const actor = inboxMember.email;
+	const row = testEmail({ keywords: { $seen: true } });
+	const full: Email = {
+		...row,
+		replyTo: [{ email: ' desk@test.com ' }, { email: 'next@test.com' }, { email: 'DESK@test.com' }],
+		to: [{ email: actor }, { email: 'Next@test.com' }, { email: 'team@test.com' }],
+		cc: [{ email: 'Team@test.com' }, { email: ' copy@test.com ' }],
+		bcc: [{ email: 'blind@test.com' }], sensitivity: 'private',
+	};
+	const folders = [{ id: 'sent', role: 'sent', name: 'Sent' }, { id: 'drafts', role: 'drafts', name: 'Drafts' }];
+	const sessions = () => get(composeStore).sessions;
+	const route = page as unknown as { set(value: { url: URL; state: unknown }): void };
+	const navigate = (query: string) => route.set({ url: new URL('/inbox' + query, 'https://local.test'), state: {} });
+
+	beforeEach(() => {
+		resetStores();
+		updateMailIdentity(inboxMember, true, false);
+		clearToasts();
+		navigate('');
+		vi.mocked(goto).mockClear();
+		vi.mocked(replaceState).mockReset().mockImplementation((url, state) => {
+			route.set({ url: new URL(url, 'https://local.test'), state });
+		});
+	});
+
+	afterEach(() => {
+		endMailLogin();
+		clearToasts();
+		vi.mocked(replaceState).mockReset();
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	async function openLink(grant?: string) {
+		const harness = setupInboxTest([row], grant ? [grant] : ['full_access'], undefined, folders);
+		navigate(grant ? '?mbx=shared&t=t1' : '?t=t1');
+		await renderInbox();
+		await screen.findByRole('heading', { name: row.subject });
+		return harness;
+	}
+
+	it('hydrates a deep link once, ignoring partial list addresses and preserving the sender', async () => {
+		const deferred = Promise.withResolvers<Email[]>();
+		const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(deferred.promise);
+		const harness = await openLink();
+		const reply = screen.getByRole('button', { name: 'Reply' });
+		await fireEvent.click(reply);
+		await fireEvent.click(reply);
+		expect(read).toHaveBeenCalledOnce();
+		expect(read).toHaveBeenCalledWith([row.id], expect.arrayContaining(['replyTo', 'cc', 'sensitivity', 'cryptoType']),
+			expect.any(AbortSignal), expect.objectContaining({ accountId: '1', errorPolicy: 'throw', stillCurrent: expect.any(Function) }));
+		expect(sessions()).toHaveLength(0);
+		deferred.resolve([full]);
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			to: 'desk@test.com, next@test.com', replyTo: row.id, replyAccountId: '1', subject: 'Re: Test Email', sensitivity: 'private',
+		}));
+		expect(sessions()[0].opts).not.toHaveProperty('cc');
+		expect(sessions()[0].opts).not.toHaveProperty('accountId');
+		expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ replyTo: row.id, replyAccountId: '1', accountId: null });
+		expect(document.querySelector('.sj-reading-body__sender')).toHaveTextContent('Sender');
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('uses a complete thread card for Reply All and retains keyboard and IME guards', async () => {
+		vi.spyOn(jmap, 'threadGet').mockResolvedValue([{ id: row.threadId, emailIds: [row.id] }]);
+		const read = vi.spyOn(jmap, 'emailGet').mockResolvedValue([full]);
+		await openLink();
+		await waitFor(() => expect(read).toHaveBeenCalledOnce());
+		for (const modifier of [{ ctrlKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+			await fireEvent.keyDown(document.body, { key: 'a', ...modifier });
+		}
+		await fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search mail' }), { key: 'a' });
+		expect(sessions()).toHaveLength(0);
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			to: 'desk@test.com, next@test.com', cc: 'team@test.com, copy@test.com', replyTo: row.id, sensitivity: 'private',
+		}));
+		expect(sessions()[0].opts).not.toHaveProperty('bcc');
+		expect(read).toHaveBeenCalledOnce();
+	});
+
+	it('shares a pending pane read and falls back to From only after confirmation', async () => {
+		const deferred = Promise.withResolvers<Email[]>();
+		const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(deferred.promise);
+		setupInboxTest([row]);
+		await renderInbox();
+		await fireEvent.click(await screen.findByText(row.subject));
+		await fireEvent.keyDown(document.body, { key: 'r' });
+		expect(sessions()).toHaveLength(0);
+		expect(read).toHaveBeenCalledOnce();
+		deferred.resolve([{ ...full, replyTo: [{ email: '  ' }], sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] } }]);
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({ to: 'sender@test.com', omitReplyQuote: true }));
+		expect(read).toHaveBeenCalledOnce();
+	});
+
+	it.each(['wrong message', 'wrong thread', 'missing', 'duplicate', 'failure', 'encrypted', 'malformed'])(
+		'does not fall back to a list sender on a %s source', async reason => {
+			const read = vi.spyOn(jmap, 'emailGet');
+			if (reason === 'failure') read.mockRejectedValueOnce(new Error('offline'));
+			else read.mockResolvedValueOnce(
+				reason === 'wrong message' ? [{ ...full, id: 'other' }] :
+				reason === 'wrong thread' ? [{ ...full, threadId: 'other' }] :
+				reason === 'missing' ? [] : reason === 'duplicate' ? [full, full] :
+				reason === 'encrypted' ? [{ ...full, cryptoType: 'smime-encrypted' }] :
+				[{ ...full, replyTo: [{ email: 'first@test.com,second@test.com' }] }],
+			);
+			const harness = await openLink();
+			await fireEvent.keyDown(document.body, { key: 'r' });
+			await waitFor(() => expect(toasts).toHaveLength(1));
+			expect(sessions()).toHaveLength(0);
+			expect(harness.emailSetRequests).toHaveLength(0);
+		},
+	);
+
+	it.each(['folder', 'selection', 'mailbox', 'login', 'discovery', 'revoked'])(
+		'discards a delayed projection after a change of %s, including a return to the same ID', async reason => {
+			const pending = Promise.withResolvers<Email[]>();
+			const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(pending.promise);
+			const threads = vi.spyOn(InboxStore.prototype, 'loadThread');
+			await openLink(reason === 'revoked' ? 'send_as' : undefined);
+			await fireEvent.keyDown(document.body, { key: 'a' });
+			expect(read).toHaveBeenCalledOnce();
+			const options = read.mock.calls[0][3] as jmap.MailReadOptions;
+			expect(options.stillCurrent?.()).toBe(true);
+			if (reason === 'folder') navigate('?folder=sent');
+			if (reason === 'login') endMailLogin();
+			if (reason === 'discovery') jmapSession.set(get(jmapSession));
+			if (reason === 'revoked') (threads.mock.contexts[0] as InboxStore).revokeSharedMailbox('shared');
+			if (reason === 'selection') {
+				await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+				await fireEvent.click(await screen.findByText(row.subject));
+			}
+			if (reason === 'mailbox') {
+				mailbox('shared');
+				await waitFor(() => expect(document.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+				navigate('?t=t1');
+				await screen.findByRole('heading', { name: row.subject });
+			}
+			await tick();
+			expect(options.stillCurrent?.()).toBe(false);
+			pending.resolve([full]);
+			await pending.promise;
+			await tick();
+			expect(sessions()).toHaveLength(0);
+			expect(toasts).toHaveLength(0);
+		},
+	);
+
+	it.each(['read', 'send_as', 'send_on_behalf', 'full_access'])('respects %s for delegated replies', async grant => {
+		const read = vi.spyOn(jmap, 'emailGet').mockResolvedValue([{ ...full, cc: [{ email: 'SHARED@example.test' }] }]);
+		const harness = await openLink(grant);
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		if (grant === 'read') {
+			expect(read).not.toHaveBeenCalled();
+			expect(sessions()).toHaveLength(0);
+		} else {
+			await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+				from: 'shared@example.test', accountId: 'shared', to: 'desk@test.com, next@test.com',
+				cc: 'team@test.com', replyTo: row.id,
+			}));
+			expect(read.mock.calls[0][3]).toMatchObject({ accountId: 'shared' });
+		}
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	async function openAliasReply(shared: boolean) {
+		const harness = setupInboxTest([row], ['full_access', 'send_as'], undefined, folders);
+		harness.sendAsAliases.push('desk@example.test', 'orders@example.test');
+		navigate(shared ? '?mbx=shared&t=t1' : '?t=t1');
+		await renderInbox();
+		await screen.findByRole('heading', { name: row.subject });
+		return harness;
+	}
+
+	it.each([
+		{
+			mailbox: 'shared',
+			to: 'Zoe@example.test',
+			cc: 'amy@example.test, desk+east@example.test, Bob@example.test',
+		},
+		{
+			mailbox: 'personal',
+			to: 'Desk@example.test, SHARED@example.test',
+			cc: 'Zoe@example.test, amy@example.test, Orders@example.test, desk+east@example.test, Bob@example.test',
+		},
+	])('keeps Reply All recipient order for $mailbox mail with shared aliases after retry', async ({ mailbox, to, cc }) => {
+		const read = vi.spyOn(jmap, 'emailGet').mockRejectedValueOnce(new Error('offline')).mockResolvedValue([{
+			...full,
+			replyTo: [
+				{ email: ' Desk@example.test ' }, { email: actor.toUpperCase() },
+				{ email: 'SHARED@example.test' }, { email: 'desk@example.test' },
+			],
+			to: [{ email: actor }, { email: ' Zoe@example.test ' }, { email: 'amy@example.test' }],
+			cc: [
+				{ email: 'ZOE@example.test' }, { email: 'Orders@example.test' }, { email: 'DESK@example.test' },
+				{ email: 'desk+east@example.test' }, { email: 'AMY@example.test' }, { email: 'Bob@example.test' },
+			],
+		}]);
+		const shared = mailbox === 'shared';
+		const harness = await openAliasReply(shared);
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		await waitFor(() => expect(toasts).toHaveLength(1));
+		expect(sessions()).toHaveLength(0);
+		clearToasts();
+
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		await waitFor(() => expect(sessions()).toHaveLength(1));
+		const [session] = sessions();
+		expect(session.opts).toMatchObject({ to, cc, replyTo: row.id });
+		expect(session.opts.accountId).toBe(shared ? 'shared' : undefined);
+		expect(session.opts.replyAccountId).toBe(shared ? undefined : '1');
+		expect(session.opts).not.toHaveProperty('bcc');
+
+		// Reopening from the same projection must not consume the promoted recipient.
+		composeStore.close(session.id);
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		await waitFor(() => expect(sessions()[0]?.opts).toEqual(session.opts));
+		expect(sessions()[0].id).not.toBe(session.id);
+		expect(read).toHaveBeenCalledTimes(2);
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('keeps Reply All closed when only the actor and shared aliases remain', async () => {
+		const read = vi.spyOn(jmap, 'emailGet').mockResolvedValueOnce([{
+			...full,
+			replyTo: [{ email: 'DESK@example.test' }],
+			to: [{ email: actor }, { email: 'shared@example.test' }],
+			cc: [{ email: ' Orders@example.test ' }, { email: 'desk@example.test' }],
+		}]);
+		const harness = await openAliasReply(true);
+		await fireEvent.keyDown(document.body, { key: 'a' });
+		await waitFor(() => expect(toasts).toHaveLength(1));
+		expect(read).toHaveBeenCalledOnce();
+		expect(sessions()).toHaveLength(0);
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it.each(['stale_unanswered', 'no_reply_sent'] as const)('binds a %s nudge to its own source and policy', async kind => {
+		const counterpart = 'counterpart@test.com';
+		vi.spyOn(jmap, 'emailNudges').mockResolvedValue([{
+			kind, counterpart, emailId: 'nudged', threadId: 'nudge-thread', subject: 'Follow-up', lastActivityAt: row.receivedAt,
+		}]);
+		const read = vi.spyOn(jmap, 'emailGet').mockResolvedValue([{
+			...full, id: 'nudged', threadId: 'nudge-thread', subject: 'Confirmed subject',
+			from: kind === 'no_reply_sent' ? [{ email: actor }] : full.from,
+			sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] },
+		}]);
+		const harness = setupInboxTest([row]);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		await fireEvent.click(await screen.findByRole('button', { name: kind === 'no_reply_sent' ? 'Follow up' : 'Reply' }));
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			replyTo: 'nudged', replyAccountId: '1', subject: 'Re: Confirmed subject', omitReplyQuote: true,
+			to: kind === 'no_reply_sent' ? counterpart : 'desk@test.com, next@test.com',
+		}));
+		expect(read.mock.calls[0][0]).toEqual(['nudged']);
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('keeps the vote and source in a new addressed editor without sending', async () => {
+		const message = { ...full, voteOptions: ['Agree'] };
+		vi.spyOn(jmap, 'emailGet').mockResolvedValue([message]);
+		const harness = setupInboxTest([row]);
+		await renderInbox();
+		await fireEvent.click(await screen.findByText(row.subject));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Agree' }));
+		await waitFor(() => expect(sessions()[0]?.opts).toMatchObject({
+			to: 'desk@test.com, next@test.com', replyTo: row.id, voteResponse: 'Agree',
+		}));
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('retires a shared mailbox on a denied reply read', async () => {
+		vi.spyOn(jmap, 'emailGet').mockRejectedValueOnce(new jmap.JmapMethodError('forbidden'));
+		await openLink('full_access');
+		await fireEvent.keyDown(document.body, { key: 'r' });
+		await screen.findByText('You no longer have access to this mailbox');
+		expect(sessions()).toHaveLength(0);
+	});
+
+	it.each(['confirmed', 'edited', 'full', 'failure'])('handles a %s delayed Schedule transfer without sending', async state => {
+		const pending = Promise.withResolvers<Email[]>();
+		const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(pending.promise);
+		const submit = vi.spyOn(writes, 'emailSubmissionSet');
+		const harness = await openLink();
+		if (state === 'full') for (let i = 0; i < MAX_COMPOSE_SESSIONS; i++) composeStore.open();
+		const text = '  <literal>\nsecond line  ';
+		const input = document.querySelector<HTMLTextAreaElement>('.sj-reading-body__reply textarea')!;
+		const schedule = screen.getByRole('button', { name: 'Schedule send' });
+		await fireEvent.input(input, { target: { value: text } });
+		await fireEvent.click(schedule);
+		await fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+		expect(read).toHaveBeenCalledOnce();
+		expect(schedule).toBeDisabled();
+		expect(input).toHaveValue(text);
+		if (state === 'edited') await fireEvent.input(input, { target: { value: 'newer' } });
+		if (state === 'failure') pending.reject(new Error('read failed'));
+		else pending.resolve([full]);
+		await waitFor(() => expect(schedule).toBeEnabled());
+		if (state === 'confirmed' || state === 'edited') {
+			expect(sessions()[0]?.opts).toMatchObject({ expanded: true, body: text, replyTo: row.id, to: 'desk@test.com, next@test.com' });
+		} else expect(sessions()).toHaveLength(state === 'full' ? MAX_COMPOSE_SESSIONS : 0);
+		expect(input).toHaveValue(state === 'confirmed' ? '' : state === 'edited' ? 'newer' : text);
+		expect(harness.emailSetRequests).toHaveLength(0);
+		expect(submit).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ folder: 'sent', filter: { inMailbox: 'sent' } },
+		{ folder: 'drafts', filter: { inMailbox: 'drafts' } },
+		{ folder: 'starred', filter: { hasKeyword: '$flagged' } },
+	])('applies mounted $folder once even after an active search, preserving unrelated state', async ({ folder, filter }) => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const discovery = vi.spyOn(jmap, 'mailboxGet');
+		setupInboxTest([row], undefined, undefined, folders);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		const input = screen.getByRole('textbox', { name: 'Search mail' });
+		await fireEvent.input(input, { target: { value: 'in:Trash' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).toEqual({ inMailbox: 'mb2' }));
+		const state = { marker: 'retain' };
+		route.set({ url: new URL('https://local.test/inbox?folder=' + folder + '&keep=1&keep=2#hash'), state });
+		await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).toEqual(filter));
+		await tick();
+		expect(input).toHaveValue('');
+		expect(String(get(page).url)).toBe('https://local.test/inbox?keep=1&keep=2#hash');
+		expect(get(page).state).toEqual(state);
+		expect(replaceState).toHaveBeenCalledOnce();
+		expect(goto).not.toHaveBeenCalled();
+		expect(query).toHaveBeenCalledTimes(3);
+		expect(discovery).toHaveBeenCalledOnce();
+		// Cleaning the URL permits the same command again without remounting.
+		navigate('?folder=' + folder);
+		await waitFor(() => expect(query).toHaveBeenCalledTimes(4));
+		expect(replaceState).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([false, true])('waits for the latest command while loading folders (retry %s)', async retry => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const discovery = vi.spyOn(jmap, 'mailboxGet');
+		const pending = Promise.withResolvers<void>();
+		const harness = setupInboxTest([row], undefined, undefined, folders);
+		harness.queueMailboxLoad(pending.promise);
+		if (retry) discovery.mockRejectedValueOnce(new Error('folders unavailable'));
+		navigate('?folder=sent');
+		await renderInbox();
+		if (retry) {
+			const button = await screen.findByRole('button', { name: /retry|try again/i });
+			expect(replaceState).not.toHaveBeenCalled();
+			await fireEvent.click(button);
+		}
+		await waitFor(() => expect(harness.mailboxRequests).toHaveLength(1));
+		navigate('?folder=drafts&t=t1');
+		await tick();
+		expect(query).not.toHaveBeenCalled();
+		expect(replaceState).not.toHaveBeenCalled();
+		pending.resolve();
+		await screen.findByRole('heading', { name: row.subject });
+		expect(query).toHaveBeenCalledOnce();
+		expect(query.mock.calls[0][0]).toEqual({ inMailbox: 'drafts' });
+		expect(discovery).toHaveBeenCalledTimes(retry ? 2 : 1);
+		expect(replaceState).toHaveBeenCalledOnce();
+		expect(get(page).url.search).toBe('?t=t1');
+	});
+
+	it('uses only the current mailbox folders on a switch and refuses personal commands in shared context', async () => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const pending = Promise.withResolvers<void>();
+		const harness = setupInboxTest([row], ['read'], undefined, folders);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		harness.queueMailboxLoad(pending.promise);
+		navigate('?mbx=shared&folder=sent');
+		await waitFor(() => expect(harness.mailboxRequests.at(-1)).toBe('shared'));
+		navigate('?mbx=shared&folder=drafts&keep=1');
+		await tick();
+		expect(query).toHaveBeenCalledOnce();
+		pending.resolve();
+		await screen.findByText(row.subject);
+		expect(get(page).url.search).toBe('?mbx=shared&keep=1');
+		expect(query.mock.calls[1][0]).toEqual({ inMailbox: 'drafts' });
+		expect(query.mock.calls[1][5]).toBe('shared');
+		navigate('?mbx=shared&folder=starred');
+		await tick();
+		expect(query).toHaveBeenCalledTimes(2);
+		expect(get(page).url.search).toBe('?mbx=shared');
+		navigate('?mbx=shared&folder=invalid');
+		await tick();
+		expect(query).toHaveBeenCalledTimes(2);
+		expect(get(page).url.search).toBe('?mbx=shared&folder=invalid');
+		navigate('?mbx=shared&folder=sent');
+		await waitFor(() => expect(query).toHaveBeenCalledTimes(3));
+		expect(query.mock.calls[2][0]).toEqual({ inMailbox: 'sent' });
+		expect(query.mock.calls[2][5]).toBe('shared');
+	});
+
+	it('can turn off Flagged after a zero-result search without editing the quoted subject', async () => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		setupInboxTest([], undefined, undefined, folders);
+		await renderInbox();
+		await screen.findByText('Your inbox is empty');
+		const search = screen.getByRole('textbox', { name: 'Search mail' });
+		const chips = within(screen.getByRole('group', { name: 'Quick filters' }));
+		const flagged = chips.getByRole('button', { name: 'Flagged' });
+		const unread = chips.getByRole('button', { name: 'Unread' });
+		const subject = 'Launch  is:unread notes';
+		await fireEvent.input(search, { target: { value: `subject:"${subject}" IS:Flagged` } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+
+		await screen.findByText(/^No matches\./);
+		expect(query.mock.calls.at(-1)?.[0]).toEqual({ inMailbox: 'mb1', subject, hasKeyword: '$flagged' });
+		expect(search).toHaveValue(`subject:"${subject}" is:starred`);
+		expect(flagged).toHaveAttribute('aria-pressed', 'true');
+		expect(unread).toHaveAttribute('aria-pressed', 'false');
+		await fireEvent.click(flagged);
+		await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).toEqual({ inMailbox: 'mb1', subject }));
+		expect(search).toHaveValue(`subject:"${subject}"`);
+		expect(flagged).toHaveAttribute('aria-pressed', 'false');
+		await screen.findByText(/^No matches\./);
+
+		navigate('?folder=drafts');
+		await screen.findByText('No drafts');
+		expect(screen.queryByText(/^No matches\./)).toBeNull();
+		expect(search).toHaveValue('');
+		expect(query.mock.calls.at(-1)?.[0]).toEqual({ inMailbox: 'drafts' });
+	});
+
+	it.each(["O'Reilly", `O'Reilly  subject:"keep  is:flagged literal"`])(
+		'preserves the raw search %s when toggling Flagged and saving',
+		async raw => {
+			const harness = setupInboxTest([]);
+			await renderInbox();
+			await screen.findByText('Your inbox is empty');
+			const search = screen.getByRole('textbox', { name: 'Search mail' });
+			const chips = within(screen.getByRole('group', { name: 'Quick filters' }));
+			const flagged = chips.getByRole('button', { name: 'Flagged' });
+			await fireEvent.input(search, { target: { value: raw } });
+			expect(flagged).toHaveAttribute('aria-pressed', 'false');
+
+			await fireEvent.click(flagged);
+			await screen.findByText(/^No matches\./);
+			expect(search).toHaveValue(`${raw} is:flagged`);
+			expect(flagged).toHaveAttribute('aria-pressed', 'true');
+			await fireEvent.click(flagged);
+			await screen.findByText(/^No matches\./);
+			expect(search).toHaveValue(raw);
+			expect(flagged).toHaveAttribute('aria-pressed', 'false');
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Save search' }));
+			const name = screen.getByLabelText('Name this saved search');
+			await fireEvent.input(name, { target: { value: 'Reading list' } });
+			await fireEvent.keyDown(name, { key: 'Enter' });
+			await screen.findByRole('button', { name: 'Reading list' });
+			expect(harness.savedSearchSets).toEqual([{ name: 'Reading list', query: raw }]);
+		},
+	);
+
+	it('shows only the effective keyword and removes all equivalent quick-filter terms', async () => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		setupInboxTest([]);
+		await renderInbox();
+		await screen.findByText('Your inbox is empty');
+		const search = screen.getByRole('textbox', { name: 'Search mail' });
+		const chips = within(screen.getByRole('group', { name: 'Quick filters' }));
+		const flagged = chips.getByRole('button', { name: 'Flagged' });
+		const unread = chips.getByRole('button', { name: 'Unread' });
+		await fireEvent.input(search, { target: { value: 'is:unread is:flagged IS:STARRED has:attachment' } });
+		expect(unread).toHaveAttribute('aria-pressed', 'false');
+		expect(flagged).toHaveAttribute('aria-pressed', 'true');
+		await fireEvent.click(flagged);
+		await screen.findByText(/^No matches\./);
+		expect(search).toHaveValue('is:unread has:attachment');
+		expect(flagged).toHaveAttribute('aria-pressed', 'false');
+		expect(unread).toHaveAttribute('aria-pressed', 'true');
+		expect(query.mock.calls.at(-1)?.[0]).toEqual({ inMailbox: 'mb1', hasKeyword: '$unseen', hasAttachment: true });
+	});
+
+	it('does not announce zero matches alongside results when a search omits the total', async () => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		setupInboxTest([row]);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		query.mockResolvedValueOnce({ ids: [row.id], position: 0 });
+		const search = screen.getByRole('textbox', { name: 'Search mail' });
+		await fireEvent.input(search, { target: { value: 'subject:"Test Email"' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		await waitFor(() => expect(query.mock.calls.at(-1)?.[0]).toEqual({ inMailbox: 'mb1', subject: row.subject }));
+		await screen.findByText(row.subject);
+		expect(screen.queryByText(/^No matches\./)).toBeNull();
+		expect(screen.queryByText('No matching messages')).toBeNull();
+	});
+
+	it('restarts conversation shortcuts at the first row when a live refresh drops the open message', async () => {
+		const emails = [row];
+		setupInboxTest(emails);
+		navigate('?t=t1');
+		await renderInbox();
+		expect(await screen.findByRole('grid')).toHaveAttribute('aria-rowcount', '1');
+		await screen.findByRole('heading', { level: 1, name: row.subject });
+
+		emails.splice(0, 1,
+			{ ...row, id: 'e2', threadId: 't2', subject: 'First arrival' },
+			{ ...row, id: 'e3', threadId: 't3', subject: 'Second arrival' },
+		);
+		const coordinator = getWebmailSyncCoordinator('member');
+		coordinator.trigger({ kind: 'mailbox', id: 'primary' }, {
+			wakeup: { scopeKind: 'mailbox', scopeId: 'primary', seq: 1, dataTypes: ['Email'], changed: { Email: 's2' } },
+		});
+		await coordinator.flush();
+		const grid = await screen.findByRole('grid');
+		expect(grid).toHaveAttribute('aria-rowcount', '2');
+		expect(within(grid).queryByText(row.subject)).toBeNull();
+		await fireEvent.keyDown(document.body, { key: 'k' });
+		expect(goto).not.toHaveBeenCalled();
+		await fireEvent.keyDown(document.body, { key: 'j' });
+		await screen.findByRole('heading', { level: 1, name: 'First arrival' });
+		expect(within(grid).getByRole('row', { selected: true })).toHaveAttribute('aria-rowindex', '1');
+	});
+
+	it('keeps conversation shortcuts within the refreshed shared work filter, including zero rows', async () => {
+		navigate('?mbx=shared');
+		setupInboxTest([
+			row,
+			{ ...row, id: 'e2', threadId: 't2', subject: 'Completed' },
+			{ ...row, id: 'e3', threadId: 't3', subject: 'Another request' },
+		], ['read']);
+		vi.spyOn(mailWork, 'mailWorkGet')
+			.mockResolvedValueOnce({ accountId: 'shared', state: 's1', list: [] })
+			.mockResolvedValue({ accountId: 'shared', state: 's2', list: [
+				{ id: 'w2', threadId: 't2', status: 'done', assigneeUserId: null, dueAt: null, generation: '2' },
+			] });
+		await renderInbox();
+		expect(await screen.findByRole('grid')).toHaveAttribute('aria-rowcount', '3');
+		await fireEvent.click(screen.getByRole('button', { name: 'Unassigned' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+		await waitFor(() => expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '2'));
+		const grid = screen.getByRole('grid');
+		expect(within(grid).queryByText('Completed')).toBeNull();
+		for (const [key, subject, index] of [
+			['j', row.subject, '1'], ['j', 'Another request', '2'], ['k', row.subject, '1'],
+		]) {
+			await fireEvent.keyDown(document.body, { key });
+			await screen.findByRole('heading', { level: 1, name: subject });
+			expect(within(grid).getByRole('row', { selected: true })).toHaveAttribute('aria-rowindex', index);
+		}
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Waiting' }));
+		await screen.findByText('No messages match this work filter');
+		expect(screen.queryByRole('grid')).toBeNull();
+		vi.mocked(goto).mockClear();
+		await fireEvent.keyDown(document.body, { key: 'j' });
+		await fireEvent.keyDown(document.body, { key: 'k' });
+		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('keeps the new destination after a stale search failure and never replays a consumed command on retry', async () => {
+		const query = vi.spyOn(jmap, 'emailQuery');
+		const previous = Promise.withResolvers<Awaited<ReturnType<typeof jmap.emailQuery>>>();
+		setupInboxTest([row], undefined, undefined, folders);
+		await renderInbox();
+		await screen.findByText(row.subject);
+		query.mockReturnValueOnce(previous.promise).mockRejectedValueOnce(new Error('new query failed'));
+		const input = screen.getByRole('textbox', { name: 'Search mail' });
+		await fireEvent.input(input, { target: { value: 'previous' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() => expect(query).toHaveBeenCalledTimes(2));
+		navigate('?folder=sent');
+		const retry = await screen.findByRole('button', { name: /retry|try again/i });
+		previous.reject(new Error('previous query failed'));
+		await tick();
+		await fireEvent.click(retry);
+		await screen.findByText(row.subject);
+		expect(input).toHaveValue('');
+		expect(query.mock.calls.slice(2).map(([filter]) => filter)).toEqual([{ inMailbox: 'sent' }, { inMailbox: 'sent' }]);
+		expect(replaceState).toHaveBeenCalledOnce();
+		expect(screen.queryByText(/previous query failed/)).toBeNull();
+	});
+});
 
 describe('Inbox Page - Coordinator', () => {
 	beforeEach(() => {
@@ -376,11 +987,16 @@ describe('Inbox Page - Coordinator', () => {
 			const { container } = await renderInbox();
 			await fireEvent.click(await screen.findByText('Newsletters'));
 			await fireEvent.click(screen.getByText('digest@example.test'));
-			expect(read).toHaveBeenCalledWith(['digest'], undefined, expect.any(AbortSignal));
+			expect(read).toHaveBeenCalledWith(['digest'], undefined, expect.any(AbortSignal), {
+				accountId: '1', errorPolicy: 'throw', stillCurrent: expect.any(Function),
+			});
 			const signal = read.mock.calls[0][2]!;
+			const options = read.mock.calls[0][3] as jmap.MailReadOptions;
+			expect(options.stillCurrent?.()).toBe(true);
 			mailbox('shared');
 			await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
 			expect(signal.aborted).toBe(true);
+			expect(options.stillCurrent?.()).toBe(false);
 			if (outcome === 'message') late.resolve([{ ...testEmail(), id: 'digest', subject: 'Private newsletter' }]);
 			else late.reject(new Error('retired'));
 			await tick();
@@ -981,8 +1597,8 @@ describe('Inbox Page - Coordinator', () => {
 		});
 	});
 
-	it('email selection opens reading pane', async () => {
-		const emails = [testEmail()];
+	it('email selection opens reading pane without HTML measurement for plain text', async () => {
+		const emails = [testEmail({ bodyText: 'Plain message body' })];
 		setupInboxTest(emails);
 
 		await renderInbox();
@@ -999,12 +1615,41 @@ describe('Inbox Page - Coordinator', () => {
 			const senderBlock = document.querySelector('.sj-reading-body__sender');
 			expect(senderBlock).toBeTruthy();
 			expect(senderBlock!.textContent).toContain('Sender');
+			expect(document.querySelector('.sj-reading-body__text')).toHaveTextContent('Plain message body');
 		});
+		expect(document.querySelector('.sj-msg-card__measurer, .sj-reading-body__html-frame')).toBeNull();
+	});
+
+	// The ordinary personal receipt in jmap_email_submission.sql has no
+	// pending action. A Sent copy and a staged ID cannot prove cancellability.
+	it('does not offer Cancel for an immediate personal reply', async () => {
+		clearToasts();
+		const harness = setupInboxTest([testEmail({ keywords: { $seen: true } })], undefined, {
+			accountId: '1', created: { 'sub-1': { id: 'sent-copy', emailId: 'stage', heldForApproval: false } },
+		});
+		const { container } = await renderInbox();
+		await fireEvent.click(await screen.findByText('Test Email'));
+		const input = container.querySelector<HTMLTextAreaElement>('.sj-reading-body__reply textarea')!;
+		await fireEvent.input(input, { target: { value: 'Got it' } });
+		expect(input).toHaveValue('Got it');
+		await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
+		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(input).toHaveValue(''));
+		expect(harness.emailSetRequests).toHaveLength(1);
+		expect(harness.submissions).toEqual([{
+			accountId: '1', create: { 'sub-1': expect.objectContaining({ emailId: 'stage' }) },
+		}]);
+		expect(harness.cancellations).toEqual([]);
+		expect(toasts.some(item => item.actionLabel === 'Cancel' || /Sending in/.test(item.message))).toBe(false);
+		expect(toasts.some(item => item.message === 'Message sent')).toBe(true);
 	});
 
 	it('inline reply send submits via EmailSubmission and shows a Sending/Cancel toast', async () => {
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2030-01-01T00:00:00Z'));
+		onTestFinished(() => { clock.mockRestore(); });
 		clearToasts();
-		const harness = setupInboxTest([testEmail()]);
+		const harness = setupInboxTest([testEmail({ keywords: { $seen: true } })]);
 
 		await renderInbox();
 		await waitFor(() => expect(screen.getByText('Test Email')).toBeTruthy());
@@ -1015,40 +1660,30 @@ describe('Inbox Page - Coordinator', () => {
 		const textarea = document.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
 		expect(textarea).toBeTruthy();
 		await fireEvent.input(textarea, { target: { value: 'Got it, thanks!' } });
-		const sendBtn = document.querySelector('.sj-reading-body__reply [aria-label="Send"]') as HTMLButtonElement;
-		expect(sendBtn).toBeTruthy();
-		expect(sendBtn.disabled).toBe(false);
+		const sendBtn = screen.getByRole('button', { name: /^Send$/ });
+		expect(sendBtn).toBeEnabled();
 		await fireEvent.click(sendBtn);
 
 		// The draft Email/set is the controlled promise — resolve it so the
 		// submission step can proceed.
-		await waitFor(() => expect(harness.emailSetRequests.length).toBeGreaterThan(0));
+		await waitFor(() => expect(harness.emailSetRequests[0]?.body.methodCalls[0][1].create['reply-1']).toMatchObject({
+			to: [{ email: 'sender@test.com' }], inReplyTo: 'e1',
+		}));
 		harness.resolveEmailSet({ created: { 'reply-1': { id: 'reply-1' } } });
 
-		// kit $8: in-flight send shows "Sending in 5s…" with a Cancel action,
-		// NOT the old "Reply opened in composer" compose hand-off.
-		await waitFor(() => {
-			expect(toasts.some((tt) => /Sending in 5s/i.test(tt.message))).toBe(true);
-		});
-		const sendToast = toasts.find((tt) => /Sending in 5s/i.test(tt.message));
-		expect(sendToast?.actionLabel).toBe('Cancel');
-		expect(toasts.some((tt) => tt.message === 'Reply opened in composer')).toBe(false);
-
-		// An EmailSubmission/set must have been issued (not a compose-store open).
-		const submissionCall = harness.mockFetch.mock.calls.find((c: unknown[]) => {
-			const init = c[1] as RequestInit | undefined;
-			if (!init?.body) return false;
-			try {
-				const b = JSON.parse(init.body as string);
-				return (b.methodCalls || []).some((mc: string[]) => mc[0] === 'EmailSubmission/set');
-			} catch {
-				return false;
-			}
-		});
-		expect(submissionCall).toBeTruthy();
+		await waitFor(() => expect(toasts.some(item => item.message === 'Sending in 5s…')).toBe(true));
+		const sendToast = toasts.find(item => item.actionLabel === 'Cancel');
+		expect(sendToast?.durationMs).toBe(5000);
+		expect(toasts.some(item => item.message === 'Reply opened in composer')).toBe(false);
+		expect(harness.submissions).toEqual([{
+			accountId: '1', create: { 'sub-1': expect.objectContaining({
+				emailId: 'reply-1', onSendUndoWindowSeconds: 5, sendAt: '2030-01-01T00:00:05.000Z',
+			}) },
+		}]);
 		await sendToast!.onAction!();
 		await sendToast!.onAction!();
 		expect(harness.cancellations).toEqual([{ accountId: '1', emailId: 'reply-1' }]);
+		expect(toasts.some(item => item.variant === 'danger')).toBe(false);
 	});
 
 	it('preserves edits during inline submission and ignores Cancel after switching mailboxes', async () => {
@@ -1075,6 +1710,9 @@ describe('Inbox Page - Coordinator', () => {
 
 	it.each([
 		{ status: 'held', response: { created: { 'sub-1': { id: 'hold', heldForApproval: true } } }, copy: /Held for approval/, retained: '' },
+		{ status: 'unconfirmed', response: { accountId: '1', created: { 'sub-1': {
+			id: 'stage', emailId: 'stage', undoStatus: 'pending',
+		} } }, copy: /The result is unconfirmed/, retained: 'Keep my reply' },
 		{ status: 'refused', response: { notCreated: { 'sub-1': { type: 'overQuota', description: 'internal detail' } } }, copy: /Could not submit the reply/, retained: 'Keep my reply' },
 	])('offers no Cancel action for a $status inline reply', async ({ status, response, copy, retained }) => {
 		clearToasts();
@@ -1088,6 +1726,12 @@ describe('Inbox Page - Coordinator', () => {
 		harness.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
 		await waitFor(() => expect(toasts.some((item) => copy.test(item.message))).toBe(true));
 		expect(input.value).toBe(retained);
+		if (status === 'unconfirmed') {
+			expect(screen.getByRole('button', { name: /^Send$/ })).toBeDisabled();
+			expect(screen.getByRole('button', { name: 'Schedule send' })).toBeDisabled();
+			expect(harness.emailSetRequests).toHaveLength(1);
+			expect(harness.submissions).toHaveLength(1);
+		}
 		expect(toasts.some((item) => item.actionLabel === 'Cancel' || item.message.includes('internal detail'))).toBe(false);
 		expect(harness.cancellations).toEqual([]);
 	});
@@ -1097,27 +1741,31 @@ describe('Inbox Page - Coordinator', () => {
 		mailbox('shared');
 		const messages = [testEmail(), testEmail({ id: 'e2', subject: 'Second' })];
 		const harness = setupInboxTest(messages, [grant]);
+		harness.threads.set('shared', [{ id: 't1', emailIds: ['e1', 'e2'] }]);
 		await renderInbox();
 		await waitFor(() => expect(document.body.textContent).toContain('shared@example.test'));
 		const button = await screen.findByRole('button', { name: 'Archive thread' });
 		await fireEvent.click(button);
 		if (grant === 'send_as') {
 			await tick();
+			expect(harness.threadReads).toHaveLength(0);
 			expect(harness.emailSetRequests).toHaveLength(0);
 			expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(false);
 			return;
 		}
 		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(1));
+		expect(harness.threadReads).toEqual([{ accountId: 'shared', ids: ['t1'] }]);
 		const args = () => harness.emailSetRequests.at(-1)!.body.methodCalls[0][1];
 		expect(args().accountId).toBe('shared');
 		expect(Object.keys(args().update).sort()).toEqual(['e1', 'e2']);
+		expect(args().update).toEqual({ e1: { 'mailboxIds/mb1': null }, e2: { 'mailboxIds/mb1': null } });
 		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
 		await waitFor(() => expect(toasts.some((item) => item.message === 'Conversation archived')).toBe(true));
 		const undo = toasts.find((item) => item.message === 'Conversation archived')!.onAction!;
 		const done = undo();
 		await waitFor(() => expect(harness.emailSetRequests).toHaveLength(2));
 		expect(args().accountId).toBe('shared');
-		expect(args().update.e1.mailboxIds).toEqual({ mb1: true });
+		expect(args().update).toEqual({ e1: { 'mailboxIds/mb1': true }, e2: { 'mailboxIds/mb1': true } });
 		harness.resolveEmailSet({ updated: { e1: null, e2: null } });
 		await done;
 		await undo();
@@ -1264,9 +1912,16 @@ describe('Inbox action receipts and lifetimes', () => {
 		const harness = setupInboxTest(messages, [grant ?? 'full_access'], undefined, [
 			{ id: 'other', name: 'Other' }, { id: 'sent', name: 'Sent', role: 'sent' }, { id: 'junk', name: 'Spam', role: 'spam' },
 		]);
+		if (mode === 'thread') harness.threads.set(grant ? 'shared' : '1', [{ id: 't1', emailIds: [id, 'second'] }]);
 		const view = await renderInbox();
 		if (grant) await waitFor(() => expect(view.container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
-		if (mode === 'sent') await fireEvent.click(await screen.findByText('Sent'));
+		if (mode === 'sent') {
+			// The sidebar renders before folder discovery enables view changes.
+			await screen.findByRole('button', { name: /message from .*Test Email/ });
+			const sent = screen.getByRole('button', { name: 'Sent' });
+			await fireEvent.click(sent);
+			expect(sent).toHaveAttribute('aria-current', 'true');
+		}
 		return { ...harness, ...view };
 	}
 
@@ -1275,6 +1930,133 @@ describe('Inbox action receipts and lifetimes', () => {
 		await screen.findByRole('heading', { name: subject });
 	}
 
+	// Force each Email/get to return its own object, as it does over the wire.
+	async function openReadThread(schedule?: Pick<Email, 'flagDueAt' | 'flagReminderAt'>) {
+		const messages: Email[] = [
+			testEmail({ keywords: { $seen: true, $answered: true, $flagged: !!schedule }, ...schedule }),
+			testEmail({
+				id: 'second', subject: 'Earlier email', receivedAt: '2025-12-31T09:00:00Z', keywords: { $seen: true },
+			}),
+		];
+		const harness = setupInboxTest(messages);
+		harness.threads.set('1', [{ id: 't1', emailIds: ['e1', 'second'] }]);
+		const copies = (ids: string[]) => messages.filter(email => ids.includes(email.id))
+			.map(email => ({ ...email, keywords: { ...email.keywords } }));
+		vi.spyOn(jmap, 'emailGetWithState').mockImplementation(async ids => ({ list: copies(ids), state: 's1' }));
+		vi.spyOn(jmap, 'emailGet').mockImplementation(async ids => copies(ids));
+		const threads = vi.spyOn(InboxStore.prototype, 'loadThread');
+		const { container } = await renderInbox();
+		const openThread = async () => {
+			await fireEvent.click(await screen.findByRole('button', { name: 'Test Email 2' }));
+			await open();
+			await waitFor(() => expect(container.querySelectorAll('.sj-msg-card')).toHaveLength(2));
+		};
+		await openThread();
+		const store = threads.mock.contexts[0] as InboxStore;
+		const projections = () => [store.emails[0], store.selectedEmail, store.threadEmails.find(email => email.id === 'e1')];
+		expect(new SvelteSet(projections()).size).toBe(3);
+		const child = () => container.querySelector<HTMLElement>('[data-vkey="child:t1:e1"]')!;
+		const toolbar = () => within(screen.getByRole('toolbar', { name: 'Message actions' }));
+		const expectReadState = (read: boolean) => {
+			const unread = String(!read);
+			expect(container.querySelector('.sj-msglist__thread-header')).toHaveAttribute('data-unread', unread);
+			expect(child().querySelector('.sj-mailrow__subject')).toHaveAttribute('data-unread', unread);
+			expect(toolbar().getByRole('button', { name: read ? 'Mark unread' : 'Mark read' })).toBeInTheDocument();
+			for (const copy of projections()) expect(copy?.keywords?.$seen).toBe(read);
+		};
+		child().querySelector<HTMLElement>('.sj-mailrow__subject')!.focus();
+		return { container, messages, openThread, store, projections, child, toolbar, expectReadState };
+	}
+
+	const refusedEdit: writes.MailWriteResult = {
+		kind: 'online', response: { notUpdated: { e1: { type: 'serverFail', description: 'Edit failed' } } },
+	};
+	const acceptedEdit: writes.MailWriteResult = { kind: 'online', response: { updated: { e1: null } } };
+
+	it.each([
+		{ queued: false, readFirst: false }, { queued: false, readFirst: true },
+		{ queued: true, readFirst: false }, { queued: true, readFirst: true },
+	])('keeps follow-up independent of rejected Mark unread (queued $queued, read first $readFirst)', async ({ queued, readFirst }) => {
+		const view = await openReadThread();
+		const read = deferred<writes.MailWriteResult>();
+		const flag = deferred<writes.MailWriteResult>();
+		const write = vi.spyOn(writes, 'emailSet').mockReturnValueOnce(read.promise).mockReturnValueOnce(flag.promise);
+		const record = vi.spyOn(view.store, 'recordFlagChange');
+		const counts = vi.spyOn(view.store, 'refreshMailboxes');
+		await fireEvent.click(within(view.child()).getByRole('button', { name: 'Mark unread' }));
+		await waitFor(() => expect(write).toHaveBeenCalledOnce());
+		view.expectReadState(false);
+		await fireEvent.click(view.toolbar().getByRole('button', { name: 'Flag for follow-up' }));
+		const picker = within(screen.getByRole('dialog', { name: 'Follow up' }));
+		await fireEvent.click(picker.getByRole('button', { name: 'Tomorrow' }));
+		await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+		expect(write.mock.calls[0][1]).toEqual({ e1: { keywords: { $seen: false } } });
+		const patch = write.mock.calls[1][1]?.e1 as Partial<Email>;
+		expect(patch.flagDueAt).toEqual(expect.any(String));
+		expect(patch).toEqual({ keywords: { $flagged: true }, flagDueAt: patch.flagDueAt, flagReminderAt: patch.flagDueAt });
+
+		const rejectRead = async () => {
+			read.resolve(refusedEdit);
+			await waitFor(() => expect(view.container.querySelector('.sj-inbox-error')).toHaveTextContent('Could not save the change'));
+		};
+		const finishFollowUp = async () => {
+			if (!queued) {
+				const saved = view.messages[0];
+				view.messages[0] = { ...saved, ...patch, keywords: { ...saved.keywords, ...patch.keywords } };
+			}
+			flag.resolve(queued ? { kind: 'queued', operation: 'edit', offline: true } : acceptedEdit);
+			const notice = queued ? 'Change queued on this device.' : 'Flagged — due ';
+			await waitFor(() => expect(toasts.some(item => item.message.startsWith(notice))).toBe(true));
+		};
+		if (readFirst) await rejectRead();
+		await finishFollowUp();
+		if (!readFirst) await rejectRead();
+		expect(record).toHaveBeenCalledTimes(queued ? 0 : 1);
+		expect(counts).not.toHaveBeenCalled();
+		const checkResult = () => {
+			view.expectReadState(true);
+			const chip = view.container.querySelector('.sj-reading-body__followup-chip');
+			if (queued) expect(chip).toBeNull();
+			else expect(chip).toHaveTextContent('Due');
+			for (const copy of view.projections()) {
+				expect(copy?.keywords).toEqual({ $seen: true, $answered: true, $flagged: !queued });
+				expect(copy?.flagDueAt).toBe(queued ? undefined : patch.flagDueAt);
+				expect(copy?.flagReminderAt).toBe(queued ? undefined : patch.flagReminderAt);
+			}
+		};
+		checkResult();
+		const previous = view.projections();
+		const error = within(view.container.querySelector<HTMLElement>('.sj-inbox-error')!);
+		await fireEvent.click(error.getByRole('button', { name: 'Retry' }));
+		await view.openThread();
+		view.projections().forEach((copy, index) => expect(copy).not.toBe(previous[index]));
+		checkResult();
+		expect(write).toHaveBeenCalledTimes(2);
+	});
+
+	it('restores the schedule after an unstar fails while the pane marks the message unread', async () => {
+		const schedule = { flagDueAt: '2026-09-01T12:00:00Z', flagReminderAt: '2026-09-01T11:00:00Z' };
+		const view = await openReadThread(schedule);
+		const unstar = deferred<writes.MailWriteResult>();
+		const dispatch = vi.spyOn(EmailActionStore.prototype, 'dispatch');
+		const write = vi.spyOn(writes, 'emailSet').mockReturnValueOnce(unstar.promise).mockResolvedValueOnce(acceptedEdit);
+		await fireEvent.click(within(view.child()).getByRole('button', { name: 'Unstar' }));
+		await waitFor(() => expect(write).toHaveBeenCalledOnce());
+		expect(view.container.querySelector('.sj-reading-body__followup-chip')).toBeNull();
+		await fireEvent.click(view.toolbar().getByRole('button', { name: 'Mark unread' }));
+		await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+		expect(write.mock.calls[1][1]).toEqual({ e1: { keywords: { $seen: false } } });
+		await dispatch.mock.results[1].value;
+		await tick();
+		unstar.resolve(refusedEdit);
+		await waitFor(() => expect(view.container.querySelector('.sj-inbox-error')).toHaveTextContent('Could not save the change'));
+		view.expectReadState(false);
+		for (const copy of view.projections()) {
+			expect(copy).toMatchObject({ ...schedule, keywords: { $flagged: true, $seen: false, $answered: true } });
+		}
+		expect(view.container.querySelector('.sj-reading-body__followup-chip')).toHaveTextContent('Due');
+	});
+
 	async function reply(text: string) {
 		await open();
 		const input = document.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
@@ -1282,6 +2064,70 @@ describe('Inbox action receipts and lifetimes', () => {
 		await fireEvent.click(screen.getByRole('button', { name: /^Send$/ }));
 		return input;
 	}
+
+	// Undo-send is measured from submission. Hover or keyboard focus can
+	// pause toast dismissal, but cannot extend the server deadline.
+	it.each([1750, 5000])('limits inline Cancel after a %i ms submission delay', async elapsed => {
+		const view = await inbox('delayed');
+		const now = Date.parse('2030-01-01T00:00:00Z');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		const pending = deferred<writes.MailWriteResult>();
+		const submit = vi.spyOn(writes, 'emailSubmissionSet').mockReturnValueOnce(pending.promise);
+		const input = await reply('Got it');
+		await waitFor(() => expect(view.emailSetRequests).toHaveLength(1));
+		view.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+		expect(submit.mock.calls[0][0]['sub-1']).toMatchObject({
+			emailId: 'stage', sendAt: '2030-01-01T00:00:05.000Z', onSendUndoWindowSeconds: 5,
+		});
+		clock.mockReturnValue(now + elapsed);
+		const receipt = { id: 'stage', emailId: 'stage', undoStatus: 'pending', sendAt: '2030-01-01T00:00:05Z' };
+		pending.resolve({ kind: 'online', response: { accountId: '1', created: { 'sub-1': receipt } } });
+		await waitFor(() => expect(input).toHaveValue(''));
+		if (elapsed === 5000) {
+			expect(toasts.some(item => item.message === 'Message sent')).toBe(true);
+			expect(toasts.some(item => item.actionLabel === 'Cancel')).toBe(false);
+		} else {
+			const cancel = await screen.findByRole('button', { name: 'Cancel' });
+			expect(toasts.find(item => item.actionLabel === 'Cancel')).toMatchObject({
+				message: 'Sending in 4s…', durationMs: 3250,
+			});
+			await fireEvent.focusIn(cancel);
+			clock.mockReturnValue(now + 5000);
+			await fireEvent.click(cancel);
+			expect(await screen.findByText('Could not cancel the message. Check its status.')).toBeVisible();
+		}
+		expect(view.cancellations).toEqual([]);
+		expect(submit).toHaveBeenCalledOnce();
+	});
+
+	it.each(['refused', 'failed', 'mailbox change'])('reports an inline Cancel outcome only in its mailbox (%s)', async outcome => {
+		const view = await inbox('cancel');
+		vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2030-01-01T00:00:00Z'));
+		const pending = Promise.withResolvers<{ cancelled: boolean; messageId: string }>();
+		const request = vi.spyOn(jmap, 'emailSubmissionCancel').mockReturnValueOnce(pending.promise);
+		await reply('Got it');
+		await waitFor(() => expect(view.emailSetRequests).toHaveLength(1));
+		view.resolveEmailSet({ created: { 'reply-1': { id: 'stage' } } });
+		await waitFor(() => expect(toasts.some(item => item.actionLabel === 'Cancel')).toBe(true));
+		const cancel = toasts.find(item => item.actionLabel === 'Cancel')!.onAction!;
+		const done = cancel();
+		await cancel();
+		expect(request).toHaveBeenCalledOnce();
+		expect(request).toHaveBeenCalledWith('stage', '1');
+		if (outcome === 'mailbox change') {
+			mailbox('shared');
+			await waitFor(() => expect(view.container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+		}
+		if (outcome === 'failed') pending.reject(new Error('private detail'));
+		else pending.resolve({ cancelled: false, messageId: 'stage' });
+		await done;
+		expect(toasts.some(item => item.message === 'Could not cancel the message. Check its status.'))
+			.toBe(outcome !== 'mailbox change');
+		expect(toasts.some(item => item.message.includes('private detail'))).toBe(false);
+		expect(view.emailSetRequests).toHaveLength(1);
+		expect(view.submissions).toHaveLength(1);
+	});
 
 	it('keeps Cancel bound to an accepted reply after selecting another message in the same mailbox', async () => {
 		const view = await inbox('accepted', 'pair');
@@ -1452,6 +2298,21 @@ describe('Inbox action receipts and lifetimes', () => {
 		expect(container.textContent).not.toContain('private detail');
 	});
 
+	it.each(['membership', 'receipt'])('thread refuses incomplete %s without offering Undo', async missing => {
+		const view = await inbox('first', 'thread');
+		if (missing === 'membership') view.threads.set('1', [{ id: 't1', emailIds: ['first'] }]);
+		const settled = observeActions();
+		const write = vi.spyOn(writes, 'emailSet').mockResolvedValueOnce({
+			kind: 'online', response: { accountId: '1', updated: { first: null } },
+		});
+		await fireEvent.click(await screen.findByRole('button', { name: 'Archive thread' }));
+		await settled();
+		expect(view.threadReads).toEqual([{ accountId: '1', ids: ['t1'] }]);
+		expect(write).toHaveBeenCalledTimes(missing === 'membership' ? 0 : 1);
+		expect(view.container.querySelector('.sj-inbox-error')).toHaveTextContent('The result is unconfirmed.');
+		expect(toasts.some(item => item.actionLabel === 'Undo' || item.message === 'Conversation archived')).toBe(false);
+	});
+
 	for (const mode of ['thread', 'spam'] as const) {
 		it.each(edits)(mode + ' displays $state without claiming success', async ({ state, result, message }) => {
 			const { container } = await inbox(mode + '-' + state, mode);
@@ -1525,11 +2386,16 @@ describe('Inbox action receipts and lifetimes', () => {
 		});
 
 		it(action + ' honors the shared mutation grant even when the user can send', async () => {
-			await inbox('read-only', action === 'spam' ? 'spam' : 'inbox', 'send_as');
+			const { container } = await inbox('read-only', action === 'spam' ? 'spam' : 'inbox', 'send_as');
 			if (action === 'spam') await open();
 			const move = vi.spyOn(jmap, 'setMessageFocus');
 			const edit = vi.spyOn(writes, 'emailSet');
-			await fireEvent.click(await screen.findByRole('button', { name: action === 'focus' ? 'Move to Other' : 'Not Spam' }));
+			const button = await screen.findByRole('button', { name: action === 'focus' ? 'Mark unread' : 'Not Spam' });
+			// Focus is personal-only. Exercise the shared row's mutation guard as well.
+			expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('Can send as');
+			expect(screen.queryByRole('button', { name: /^Move to (Other|Focused)$/ })).toBeNull();
+			await fireEvent.click(button);
+			expect(container.querySelector('.sj-inbox-error')).toHaveTextContent('Read only');
 			expect(move).not.toHaveBeenCalled();
 			expect(edit).not.toHaveBeenCalled();
 			expect(toasts.some((item) => item.message.startsWith('Moved to'))).toBe(false);

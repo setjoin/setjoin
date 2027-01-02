@@ -41,8 +41,13 @@
 
 	let { block = null as PolicyBlock | null } = $props();
 
-	// Read correlation ref from ?ref= query param (set by jmapCall from X-CA-Correlation-Id).
-	const ref = $derived(page.url.searchParams.get('ref') ?? undefined);
+	// Keep the displayed and copied ID identical. Reject blank or hidden control text.
+	function validReference(value: unknown) {
+		if (typeof value !== 'string' || !value.trim() || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) return undefined;
+		return value;
+	}
+
+	const ref = $derived(validReference(page.url.searchParams.get('ref')));
 	const native = $derived(isNative());
 	const copy = $derived(blockedCopy(native));
 
@@ -63,7 +68,22 @@
 	let h1El: HTMLHeadingElement | undefined = $state(undefined);
 	let active = false;
 
-	const reference = $derived({ value: block ? block.correlation_id : ref });
+	let verification = $state.raw<{ target: PolicyBlock; status: 'pending' | 'failed' } | null>(null);
+	const verifyStatus = $derived(verification && verification.target === block ? verification.status : null);
+
+	async function handleVerify() {
+		if (!block || policyMode !== 'step_up' || verifyStatus === 'pending') return;
+		const request = { target: block, status: 'pending' } as const;
+		verification = request;
+		try {
+			await goto('/inbox');
+			if (active && verification === request) verification = null;
+		} catch {
+			if (active && verification === request) verification = { target: request.target, status: 'failed' };
+		}
+	}
+
+	const reference = $derived({ value: block ? validReference(block.correlation_id) : ref });
 	type CopyNotice = { target: typeof reference; result: 'pending' | 'copied' | 'manual' };
 	let notice = $state.raw<CopyNotice | null>(null);
 	const copyResult = $derived(notice?.target === reference ? notice.result : null);
@@ -169,7 +189,7 @@
 			if (!active || !approvalAvailable) return;
 			if (res.ok) {
 				// The existing route still decides admission after this liveness read.
-				void goto('/inbox', { replaceState: true });
+				await goto('/inbox', { replaceState: true });
 			} else {
 				checkResult = res.status === 401 ? 'expired' : 'waiting';
 			}
@@ -231,9 +251,12 @@
 					<!-- CTA -->
 					<div class="bl-actions">
 						{#if policyMode === 'step_up'}
-							<Button variant="primary" size="lg" class="bl-btn-full" onclick={() => goto('/inbox')}>
+							<Button variant="primary" size="lg" class="bl-btn-full" onclick={handleVerify} disabled={verifyStatus === 'pending'}>
 								{t('blocked.verify')}
 							</Button>
+							{#if verifyStatus === 'failed'}
+								<p class="bl-body" role="alert">{t('blocked.offline_contact')}</p>
+							{/if}
 						{:else if contactEmail}
 							<a class="bl-contact-link" href={'mailto:' + contactEmail}>
 								{t('blocked.contact_it')}
@@ -244,9 +267,9 @@
 					</div>
 
 					<!-- Copyable correlation-ID chip (only when id is non-empty) -->
-					{#if block.correlation_id}
+					{#if reference.value}
 						<div class="bl-id-row">
-							<span class="bl-id-chip">{block.correlation_id}</span>
+							<span class="bl-id-chip">{reference.value}</span>
 							<button
 								class="bl-copy-btn"
 								aria-label={t('blocked.copy_id')}

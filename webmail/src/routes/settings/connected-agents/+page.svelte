@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import {
 		authenticated,
@@ -59,8 +60,9 @@
 		allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403],
 	});
 
-	let enabled = $derived($effectiveCaps.agentAccess);
 	const accountIdentity = $derived($user ? authIdentity($user) : null);
+	const entitled = $derived(!!accountIdentity && $authenticated && $user?.accountType !== 'guest' && $effectiveCaps.agentAccess);
+	const enabled = $derived(entitled && !$authInitializing);
 
 	let grants = $state<AgentGrantSummary[]>([]);
 	let policy = $state<AgentPolicySummary | null>(null);
@@ -229,19 +231,35 @@
 	});
 
 	function defaultReadOnlyScopes(scopes: readonly string[]): string[] {
-		const reads = scopes.filter((s) => s.endsWith(':read'));
-		return reads.length > 0 ? reads : scopes.slice(0, 1);
+		return scopes.filter((s) => s.endsWith(':read'));
 	}
 
 	// Auth-generation fencing: wipe one-time secret and pending reauth ceremonies on session/user change.
-	$effect(() => {
+	$effect.pre(() => {
 		void accountIdentity;
 		void $authGeneration;
+		void entitled;
+		if (pageGeneration > 0) untrack(() => agentPendingStore.reset());
 		pageGeneration += 1;
 		activeAbort?.abort();
 		activeAbort = null;
 		auditAbort?.abort();
 		auditAbort = null;
+		grants = [];
+		policy = null;
+		auditEntries = [];
+		grantName = '';
+		grantNameError = undefined;
+		selectedScopes = defaultReadOnlyScopes(DEFAULT_AVAILABLE_SCOPES);
+		scopesTouched = false;
+		allowDelegatedMailboxes = false;
+		ttlSecondsStr = '2592000';
+		creating = false;
+		formError = null;
+		uvPasskeyEnrolled = false;
+		editSaving = false;
+		revoking = false;
+		closeNarrowing();
 		createdToken = null;
 		createdGrantName = '';
 		tokenCopyState = 'idle';
@@ -305,7 +323,15 @@
 					message: problem.detail || t('agent.settings.audit_load_error'),
 				};
 			}
-			return { kind: 'ok', entries: data.entries ?? [] };
+			const { entries } = data;
+			if (!Array.isArray(entries) || entries.some(entry =>
+				!Number.isSafeInteger(entry?.id) || !Array.isArray(entry.targetIds) ||
+				!entry.targetIds.every((id: unknown) => typeof id === 'string') ||
+				![entry.occurredAt, entry.surface, entry.toolOrAction, entry.outcome].every(value => typeof value === 'string')
+			) || new SvelteSet(entries.map(entry => entry.id)).size !== entries.length) {
+				return { kind: 'error', message: t('agent.settings.audit_load_error') };
+			}
+			return { kind: 'ok', entries };
 		} catch (err) {
 			if ((err as { name?: string })?.name === 'AbortError') return { kind: 'aborted' };
 			return {
@@ -445,7 +471,11 @@
 
 	// Strictly gated load: zero /api/v1/agent/* calls unless authenticated member & agentAccess enabled.
 	$effect(() => {
-		if (!enabled || !$authenticated || $authInitializing) {
+		void accountIdentity;
+		void $authGeneration;
+		if (!enabled) {
+			activeAbort?.abort();
+			activeAbort = null;
 			grants = [];
 			auditEntries = [];
 			policy = null;
@@ -459,7 +489,7 @@
 			lastAuditSuccessAt = null;
 			return;
 		}
-		void loadAll();
+		untrack(() => void loadAll());
 	});
 
 	function toggleScope(scope: string, checked: boolean): void {
@@ -1172,7 +1202,7 @@
 </Dialog>
 
 <Dialog
-	open={editTarget !== null}
+	open={enabled && editTarget !== null}
 	title={t('agent.settings.edit_dialog_title')}
 	onClose={() => {
 		if (!editSaving) {
@@ -1267,7 +1297,7 @@
 </Dialog>
 
 <Dialog
-	open={revokeTarget !== null}
+	open={enabled && revokeTarget !== null}
 	title={t('agent.settings.revoke_dialog_title')}
 	onClose={() => {
 		if (!revoking) revokeTarget = null;

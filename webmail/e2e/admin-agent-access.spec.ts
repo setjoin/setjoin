@@ -1,8 +1,12 @@
+import { buffer } from 'node:stream/consumers';
 import { expect, test, type Page } from './fixtures/test';
 
 const NOW = '2026-12-04T02:00:00Z';
 
-async function installAdminMocks(page: Page) {
+async function installAdminMocks(
+	page: Page,
+	agentAudit?: { query: true; export: boolean; accessOnly: true }
+) {
 	await page.addInitScript(() => localStorage.setItem('sj-welcome-tour:admin@test.local', '1'));
 	await page.routeWebSocket(/\/jmap\/ws(?:\?|$)/, () => {});
 	await page.route(/\/auth\/me(?:\?|$)/, (route) =>
@@ -33,11 +37,13 @@ async function installAdminMocks(page: Page) {
 				username: 'admin@test.local',
 				accounts: {},
 				primaryAccounts: {},
+				effectiveCapabilities: agentAudit ? { apps: {} } : undefined,
 				capabilities: {
 					'urn:setjoin:params:jmap:mail': {
 						admin: {
 							consoles: ['access'],
-							permissions: [
+							agentAudit,
+							permissions: agentAudit ? [] : [
 								'system.config',
 								'roles.manage',
 								'access.policy_read',
@@ -78,6 +84,97 @@ async function installAdminMocks(page: Page) {
 
 test.describe('@admin Admin Portal -> Agent Access Governance', () => {
 	test.use({ serviceWorkers: 'block' });
+
+	// An OU audit grant permits Agent queries without global audit or governance access.
+	for (const canExport of [false, true]) {
+		const viewer = canExport ? 'exporter' : 'reader';
+		test(`OU audit ${viewer} opens only Agent audit from Apps`, async ({ page, allowExpectedErrors }) => {
+			allowExpectedErrors({
+				reason: 'Mocked admin shell warm-up returns 503 for /jmap',
+				http: { status: 503, url: /\/jmap(?:\?|$)/ },
+			});
+			await installAdminMocks(page, { query: true, export: canExport, accessOnly: true });
+
+			const auditPath = '/api/admin/agent/audit';
+			const csv = Buffer.from('id,user_email\r\n102,member@example.test\r\n');
+			const requests: string[] = [];
+			await page.route('**/api/admin/**', async (route) => {
+				const request = route.request();
+				const { pathname, searchParams } = new URL(request.url());
+				requests.push(pathname);
+				expect(request.method()).toBe('GET');
+				if (pathname === auditPath) {
+					return route.fulfill({
+						json: {
+							entries: [{
+								id: 102,
+								occurredAt: NOW,
+								userId: 70002,
+								userEmail: 'member@example.test',
+								agentGrantId: null,
+								clientId: 'ou-client',
+								surface: 'agent',
+								toolOrAction: 'mail_search',
+								targetType: 'email',
+								targetIds: ['m-2'],
+								outcome: 'ok',
+								confirmationId: null,
+								metadata: {},
+							}],
+							total: 1,
+							hasMore: false,
+							auditPolicy: { level: 'full', reasonRequiredAreas: ['audit'], agentAuditRetentionDays: 365 },
+						},
+					});
+				}
+				if (canExport && pathname === auditPath + '/export') {
+					expect(searchParams.get('format')).toBe('csv');
+					expect(searchParams.getAll('reason')).toEqual(['审计 & 复查 + 102']);
+					expect(request.headers()['x-audit-reason']).toBeUndefined();
+					return route.fulfill({ contentType: 'text/csv', body: csv });
+				}
+				throw new Error(`Unexpected admin request for OU audit ${viewer}: ${pathname}`);
+			});
+
+			await page.goto('/apps');
+			const admin = page.getByRole('link', { name: /^Admin\b/ });
+			await expect(admin).toHaveAttribute('href', '/admin/agent-access');
+			await admin.click();
+			await expect(page).toHaveURL(/\/admin\/agent-access$/);
+			const access = page.getByRole('navigation', { name: 'Access', exact: true });
+			await expect(access.getByRole('button', { name: 'Agent Access' })).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Logs & threats' })).toHaveCount(0);
+			const agent = page.locator('[data-agent-admin-page]');
+			await expect(agent.getByRole('row', { name: /member@example\.test/ })).toBeVisible();
+			await expect(agent.getByRole('tab')).toHaveText(['Audit & Export']);
+			await expect(agent.getByRole('switch')).toHaveCount(0);
+			expect(requests).toEqual([auditPath]);
+
+			const exportCsv = agent.getByRole('button', { name: 'Export CSV' });
+			const exportJson = agent.getByRole('button', { name: 'Export JSON' });
+			if (!canExport) {
+				await expect(exportCsv).toHaveCount(0);
+				await expect(exportJson).toHaveCount(0);
+				await expect(agent.getByPlaceholder('Ticket or audit purpose')).toHaveCount(0);
+				return;
+			}
+			await expect(exportJson).toBeEnabled();
+			await exportCsv.click();
+			await expect(agent.getByText(/requires a reason/i)).toBeVisible();
+			expect(requests).toEqual([auditPath]);
+			await agent.getByPlaceholder('Ticket or audit purpose').fill('审计 & 复查 + 102');
+			const pending = page.waitForEvent('download');
+			await exportCsv.click();
+			const download = await pending;
+			try {
+				expect(download.suggestedFilename()).toBe('agent-audit-export.csv');
+				expect(await buffer(await download.createReadStream())).toEqual(csv);
+				expect(requests).toEqual([auditPath, auditPath + '/export']);
+			} finally {
+				await download.delete();
+			}
+		});
+	}
 
 	test('manages feature toggle, policy ceilings, OAuth clients, grants emergency revoke, and audit export', async ({
 		page,

@@ -375,24 +375,25 @@ SELECT ok(
 --    calendar batch pre-lock assertions.
 -- ───────────────────────────────────────────────────────────────────────────
 WITH delivery AS (
-  SELECT pg_get_functiondef('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure) AS def
+  SELECT pg_get_functiondef('public.mail_deliver_attributed_v3(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text,text)'::regprocedure) AS def
 )
 SELECT ok(
   position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN def) > 0
   AND position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN def)
       < position('IF NOT check_quota(v_mailbox.id' IN def),
-  'mail_deliver_attributed_v2 pre-locks mailboxes FOR UPDATE before check_quota'
+  'mail_deliver_attributed_v3 pre-locks mailboxes FOR UPDATE before check_quota'
 ) FROM delivery;
 
 SELECT ok(
-  position('v_result := public.mail_deliver_attributed_v2(' IN pg_get_functiondef('public.mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)) > 0,
-  'mail_deliver_attributed delegates to mail_deliver_attributed_v2'
+  position('v_result := public.mail_deliver_attributed_v2(' IN pg_get_functiondef('public.mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)) > 0
+  AND position('RETURN public.mail_deliver_attributed_v3(' IN pg_get_functiondef('public.mail_deliver_attributed_v2(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)) > 0,
+  'mail_deliver_attributed delegates through v2 to the locked v3 implementation'
 );
 
 SELECT ok(
-  position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint)'::regprocedure)) > 0
-  AND position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint)'::regprocedure))
-      < position('check_quota(' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint)'::regprocedure)),
+  position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint,timestamp with time zone)'::regprocedure)) > 0
+  AND position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint,timestamp with time zone)'::regprocedure))
+      < position('check_quota(' IN pg_get_functiondef('import_message(bigint,bigint,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,bigint,boolean,boolean,text,timestamp with time zone,bigint,text,bigint,bigint,timestamp with time zone)'::regprocedure)),
   'import_message pre-locks mailboxes FOR UPDATE before check_quota'
 );
 

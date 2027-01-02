@@ -15,6 +15,14 @@ The report lists the seven iOS Mail results separately. Synthetic results
 stay synthetic. The [unit fixtures](src/exchange_4client_conformance/tests.rs)
 simulate all tiers and provide no live-client evidence or release approval.
 
+The Rust verifier and both offline Python validators require 24 distinct
+revocation probe references per capture, including all six for iOS Mail
+even when `client_observed` is false. Verify JSON and SSE cases from
+`server/` with `cargo test --locked -p setjoin-conformance --lib exchange_4client_conformance`.
+The [Exchange guard](../../../scripts/guards/check-exchange-4client.sh)
+runs the Python evidence, scorecard and revocation self-tests in the
+existing `scripts/run-guards.sh` lane using only synthetic fixtures.
+
 ## Live response and state assertions (#760)
 
 Use [check](src/check.rs) for complete HTTP headers, wire length, JSON fields

@@ -223,7 +223,7 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
 
     // 1. AgentRoute /api/v1/agent/confirm/{id} GET / POST / DELETE / Guest paths
     let worker = WorkerPool::from_dsn_with(
-        &db.worker_dsn(),
+        db.worker_dsn(),
         4,
         Timeouts {
             pool_wait: Duration::from_secs(2),
@@ -465,7 +465,7 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
         services: None,
         exec: closed_app,
         worker: None,
-        keys: (*jmap_cmds).keys.clone(),
+        keys: jmap_cmds.keys.clone(),
         issuer: ISSUER.into(),
         denylist: None,
         tx_factory: closed_tf.clone(),
@@ -507,7 +507,7 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
         .admit_dav(
             Some(runtime.policy_gate()),
             &closed_tf,
-            &Arc::new((*jmap_cmds).keys.clone()),
+            &Arc::new(jmap_cmds.keys.clone()),
             ISSUER,
             ProtocolSurface::CalDav,
             &mut req_dav,

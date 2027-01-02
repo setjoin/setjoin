@@ -31,16 +31,31 @@
 	// branch is opened.
 	let refetched = $state<DriveBranch | null>(null);
 	let currentBranch = $derived(refetched ?? branch);
-	$effect(() => {
-		branch;
-		refetched = null;
-	});
+	let generation = 0;
+	let stale = $state(false);
+	const actionable = $derived(!stale && (currentBranch.status === 'open' || currentBranch.status === 'review'));
 
 	let error = $state('');
 	let submitting = $state(false);
 	let showKeepBoth = $state(false);
 	let showDiscardConfirm = $state(false);
 	let keepBothName = $state('');
+
+	let prevKey: string | undefined;
+	$effect(() => {
+		const key = JSON.stringify([open, nodeId, branch.id, branch.status, branch.headVersionId, branch.ffEligible]);
+		if (prevKey === key) return;
+		prevKey = key;
+		generation++;
+		refetched = null;
+		stale = false;
+		error = '';
+		submitting = false;
+		showKeepBoth = false;
+		showDiscardConfirm = false;
+		keepBothName = '';
+	});
+	$effect(() => () => { generation++; });
 
 	function defaultKeepBothName(): string {
 		const dot = fileName.lastIndexOf('.');
@@ -50,25 +65,37 @@
 	}
 
 	async function resolve(verb: ResolveVerb, newName?: string) {
+		if (!open || submitting || !actionable) return;
+		const current = generation;
+		const branchId = currentBranch.id;
 		submitting = true;
 		error = '';
 		try {
-			const res = await api.resolveBranch(currentBranch.id, verb, newName);
+			const res = await api.resolveBranch(branchId, verb, newName);
+			if (current !== generation) return;
 			onResolved?.(res);
 			onClose();
 		} catch (e) {
+			if (current !== generation) return;
 			error = driveErrorMessage(e);
 			if (e instanceof DriveError && e.code === 'BZ150') {
+				stale = true;
+				showKeepBoth = false;
+				showDiscardConfirm = false;
 				try {
 					const fresh = await api.listBranches(nodeId, { all: true });
-					const match = fresh.find((b) => b.id === currentBranch.id);
-					if (match) refetched = match;
+					if (current !== generation) return;
+					const match = fresh.find((b) => b.id === branchId);
+					if (match) {
+						refetched = match;
+						stale = false;
+					}
 				} catch {
-					/* keep the shown error; branch state stays stale-but-safe */
+					/* Keep the conflict visible and actions unavailable. */
 				}
 			}
 		} finally {
-			submitting = false;
+			if (current === generation) submitting = false;
 		}
 	}
 
@@ -84,27 +111,27 @@
 			<p class="rd__error" role="alert">{error}</p>
 		{/if}
 
-		{#if showKeepBoth}
+		{#if actionable && showKeepBoth}
 			<div class="rd__keep-both">
-				<Input label={t('drive.resolve.keepBothName')} bind:value={keepBothName} />
+				<Input label={t('drive.resolve.keepBothName')} bind:value={keepBothName} disabled={submitting} />
 				<div class="rd__row">
 					<Button variant="primary" size="sm" disabled={submitting || !keepBothName.trim()} onclick={() => resolve('keep_both', keepBothName.trim())}>
 						{t('common.confirm')}
 					</Button>
-					<Button variant="ghost" size="sm" onclick={() => (showKeepBoth = false)}>{t('common.cancel')}</Button>
+					<Button variant="ghost" size="sm" disabled={submitting} onclick={() => (showKeepBoth = false)}>{t('common.cancel')}</Button>
 				</div>
 			</div>
-		{:else if showDiscardConfirm}
+		{:else if actionable && showDiscardConfirm}
 			<div class="rd__discard-confirm">
 				<p>{t('drive.resolve.discardConfirm')}</p>
 				<div class="rd__row">
 					<Button variant="danger" size="sm" disabled={submitting} onclick={() => resolve('discard')}>{t('common.confirm')}</Button>
-					<Button variant="ghost" size="sm" onclick={() => (showDiscardConfirm = false)}>{t('common.cancel')}</Button>
+					<Button variant="ghost" size="sm" disabled={submitting} onclick={() => (showDiscardConfirm = false)}>{t('common.cancel')}</Button>
 				</div>
 			</div>
-		{:else}
+		{:else if actionable}
 			<div class="rd__verbs">
-				{#if currentBranch.ffEligible}
+				{#if currentBranch.ffEligible === true}
 					<Button variant="primary" disabled={submitting} onclick={() => resolve('ff')}>
 						{t('drive.resolve.ff')}
 					</Button>

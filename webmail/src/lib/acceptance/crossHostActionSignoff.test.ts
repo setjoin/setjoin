@@ -76,6 +76,7 @@ describe('cross-host original package sign-off', () => {
 	it('requires a complete plan, exact approval, redaction and one review per scope', () => {
 		for (const change of [
 			{ authorizationId: '' }, { reviewerId: ' ' }, { candidateBuild: '' },
+			{ binding: 'invalid' as unknown as CrossHostBinding },
 			{ binding: { ...binding, to: binding.from } }, { binding: { ...binding, environment: '' } },
 			{ binding: { ...binding, sampleDigest: 'a'.repeat(63) } },
 			{ binding: { ...binding, packageDigest: 'x'.repeat(64) } },
@@ -87,6 +88,25 @@ describe('cross-host original package sign-off', () => {
 			expect(local({}, changes)).toMatchObject({ verdict: 'pending', checks: [], gaps: ['unapproved-review'] });
 		}
 		expect(buildCrossHostActionSignoff(plan, [sample, sample]).rows[0].gaps).toEqual(['duplicate-review']);
+	});
+
+	it('withholds original and native evidence when a missing review could hide a duplicate', () => {
+		const reviews: CrossHostReview[] = [
+			sample, { ...sample, evidenceId: 'rewrite', candidate: { ...sample.candidate, source: 'native' } }
+		];
+		reviews.length += 1;
+		const result = buildCrossHostActionSignoff(plan, reviews);
+		expect(result.rows[0]).toMatchObject({ verdict: 'pending', evidenceId: null, checks: [], gaps: ['missing-review'] });
+		expect(result.nativeAlternatives).toEqual([]);
+	});
+
+	it('rejects all-zero package or sample digests even when both runs match the plan', () => {
+		for (const key of ['packageDigest', 'sampleDigest'] as const) {
+			const target = { ...binding, [key]: '0'.repeat(64) };
+			const result = buildCrossHostActionSignoff({ ...plan, binding: target }, [review('local', target)]);
+			expect(result.plan).toBeNull();
+			expect(result.rows[0]).toMatchObject({ verdict: 'pending', gaps: ['incomplete-plan'], checks: [] });
+		}
 	});
 
 	it('rejects stale evidence on either copy even when both observations match', () => {
@@ -120,6 +140,46 @@ describe('cross-host original package sign-off', () => {
 		expect(buildCrossHostActionSignoff(plan, [native, sample]).rows[0].evidenceId).toBe(sample.evidenceId);
 	});
 
+	it('rejects unsafe reference evidence with an unchanged candidate', () => {
+		const localReview = review('local');
+		const secondDevice = review('second-device');
+		const reviews = [localReview, secondDevice];
+		const baseline = buildCrossHostActionSignoff(plan, reviews);
+		expect(baseline.rows.map(row => row.verdict)).toEqual(['as-is', 'pending', 'as-is', 'pending', 'pending']);
+		expect(baseline.comparison).toBe('pending');
+		expect(baseline.nativeAlternatives).toEqual([]);
+
+		for (const change of [{ syntheticInput: false }, { isolatedReceiver: false }, { externalDeliveries: 1 }]) {
+			const reference = { ...localReview.reference, ...change };
+			const result = buildCrossHostActionSignoff(plan, [{ ...localReview, reference }, secondDevice]);
+			expect(result.rows[0]).toEqual({
+				scope: 'local', verdict: 'pending', gaps: ['unsafe-run'], evidenceId: null, checks: []
+			});
+			expect(result.rows.slice(1)).toEqual(baseline.rows.slice(1));
+			expect(result.nativeAlternatives).toEqual([]);
+			expect(result.comparison).toBe('pending');
+		}
+
+		expect(buildCrossHostActionSignoff(plan, reviews)).toEqual(baseline);
+		expect(localReview.reference.rollback).toEqual(rollback);
+		expect(localReview.candidate.rollback).toEqual(rollback);
+
+		const reference = { ...localReview.reference, rollback: { ...rollback, restoredDigest: 'd'.repeat(64) } };
+		const failed = buildCrossHostActionSignoff(plan, [{ ...localReview, reference }, secondDevice]);
+		expect(failed.rows[0]).toMatchObject({
+			scope: 'local', verdict: 'unavailable', gaps: ['unsafe-exit'],
+			checks: [
+				{ check: 'action', verdict: 'as-is' },
+				{ check: 'interruption', verdict: 'as-is' },
+				{ check: 'revocation', verdict: 'as-is' },
+				{ check: 'uninstall', verdict: 'as-is' },
+				{ check: 'return-to-host', verdict: 'unavailable', gap: 'unsafe-exit' }
+			]
+		});
+		expect(failed.rows.slice(1)).toEqual(baseline.rows.slice(1));
+		expect(buildCrossHostActionSignoff(plan, reviews)).toEqual(baseline);
+	});
+
 	it('distinguishes missing exit proof from an observed failure on either host', () => {
 		expect(local({ rollback: undefined })).toMatchObject({ verdict: 'pending', gaps: ['missing-rollback'] });
 		expect(local({ rollback: { ...rollback, beforeDigest: '' } }).verdict).toBe('pending');
@@ -133,6 +193,27 @@ describe('cross-host original package sign-off', () => {
 		}
 		expect(local({ observations: { action } }).gaps).toEqual(['incomplete-check']);
 		expect(local({}, { findings: {} }).verdict).toBe('pending');
+	});
+
+	it('treats all-zero restore digests as missing proof on either copy', () => {
+		// com_vsto_boundary::plan_trial requires a nonzero restore point.
+		const zero = '0'.repeat(64);
+		for (const change of [
+			{ beforeDigest: zero }, { restoredDigest: zero }, { beforeDigest: zero, restoredDigest: zero }
+		]) {
+			const proof = { ...rollback, ...change };
+			for (const row of [
+				local({ rollback: proof }),
+				local({}, { reference: { ...sample.reference, rollback: proof } })
+			]) {
+				expect(row).toMatchObject({ verdict: 'pending', gaps: ['missing-rollback'] });
+				expect(row.checks.find(check => check.check === 'return-to-host')).toMatchObject({
+					verdict: 'pending', gap: 'missing-rollback'
+				});
+			}
+		}
+		const valid = '0'.repeat(63) + '1';
+		expect(local({ rollback: { ...rollback, beforeDigest: valid, restoredDigest: valid } }).verdict).toBe('as-is');
 	});
 
 	it('checks the actual values even when marked matched and retains approved differences as partial', () => {

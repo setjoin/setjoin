@@ -29,13 +29,6 @@ describe('isSenderAllowed', () => {
 	});
 });
 
-// Sender-gate matching matrix (deep-scan package desktop-drive-bridge-
-// unconfined, proposedTest "sender-gate matrix"): the gate is SCHEME-SPECIFIC.
-// http(s) origins match by parsed origin (scheme+host+port exact); file://
-// entries match by STRING PREFIX, which is strictly weaker. The prefix
-// behavior is pinned here as KNOWN-WEAKER-but-accepted: the deep scan found no
-// exploitable navigation path (session lockdown denies off-origin
-// navigation), so this documents the discrepancy instead of changing it.
 describe('isSenderAllowed scheme-specific matrix', () => {
 	const fileOrigin = ['file:///Applications/SetJoin.app/build/index.html'];
 	const devOrigin = ['http://localhost:5173'];
@@ -51,19 +44,18 @@ describe('isSenderAllowed scheme-specific matrix', () => {
 		expect(isSenderAllowed('https://mail.corp.example.evil/', prodHttps)).toBe(false);
 	});
 
-	it('file://: prefix matching is KNOWN-WEAKER — suffix-prefixed paths pass (pinned, not exploited)', () => {
-		// Legitimate hash/query routes pass:
-		expect(isSenderAllowed(`${fileOrigin[0]}#/inbox`, fileOrigin)).toBe(true);
-		// KNOWN-WEAKER: a different path whose string merely extends the allowed
-		// one also passes the prefix check. Pinned as documented accepted
-		// weakness (no exploitable navigation path established — deep-scan row
-		// counterevidence); if this ever becomes reachable, tighten to
-		// parsed-URL path comparison, do not silently rely on this pin.
-		expect(isSenderAllowed(`${fileOrigin[0]}-evil.html`, fileOrigin)).toBe(true);
-		expect(isSenderAllowed(`${fileOrigin[0]}/../elsewhere.html`, fileOrigin)).toBe(true);
-		// A genuinely different file path still fails:
-		expect(isSenderAllowed('file:///Applications/SetJoin.app/other.html', fileOrigin)).toBe(false);
-		expect(isSenderAllowed('file:///etc/passwd', fileOrigin)).toBe(false);
+	it('allows only a query or fragment after the entry path', () => {
+		expect(isSenderAllowed(`${fileOrigin[0]}?lang=en#/inbox`, fileOrigin)).toBe(true);
+		for (const suffix of ['-evil.html', '/../elsewhere.html', '%2fother', '%3Fother', '/']) {
+			expect(isSenderAllowed(fileOrigin[0] + suffix, fileOrigin)).toBe(false);
+		}
+	});
+
+	it('rejects credentials, derived origins, remote plaintext and opaque origins', () => {
+		for (const url of ['blob:https://mail.corp.example/id', 'https://u@mail.corp.example',
+			'https:mail.corp.example', 'http://mail.corp.example', 'about:blank', 42, null]) {
+			expect(isSenderAllowed(url, [...prodHttps, 'http://mail.corp.example', 'null'])).toBe(false);
+		}
 	});
 
 	it('mixed-list matching stays per-entry scheme-specific', () => {

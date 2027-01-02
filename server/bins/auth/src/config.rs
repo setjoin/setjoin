@@ -1,6 +1,47 @@
 //! Boot configuration for the ported auth process. JWT key custody is startup-only in Go.
+use setjoin_authz::es256::EcAlgorithm;
 use setjoin_boot::HostConfig;
 use setjoin_config_secret::CryptoProfile;
+/// An omitted EC setting preserves the active key. Assigning "ES256"
+/// explicitly also selects ES256 when the current signer is ES384.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SigningSelection(Option<String>);
+
+impl SigningSelection {
+    /// The configured name or the fallback for a new EC keystore.
+    pub fn as_str(&self) -> &str {
+        self.requested().unwrap_or("ES256")
+    }
+
+    fn requested(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl From<String> for SigningSelection {
+    fn from(value: String) -> Self {
+        Self((!value.is_empty()).then_some(value))
+    }
+}
+
+impl From<&str> for SigningSelection {
+    fn from(value: &str) -> Self {
+        Self::from(value.to_owned())
+    }
+}
+
+impl PartialEq<&str> for SigningSelection {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl std::fmt::Display for SigningSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 pub struct Config {
     pub saml_enabled: bool,
     pub saml_cert_file: String,
@@ -26,7 +67,7 @@ pub struct Config {
     pub client_proxy: String,
     pub secret: String,
     pub issuer: String,
-    pub signing_alg: String,
+    pub signing_alg: SigningSelection,
     pub profile: CryptoProfile,
     pub sm2_pem: Option<String>,
     pub access_seconds: i64,
@@ -69,7 +110,7 @@ impl Config {
             client_proxy: String::new(),
             secret,
             issuer: "mailserver".into(),
-            signing_alg: String::new(),
+            signing_alg: SigningSelection::default(),
             profile: CryptoProfile::Standard,
             sm2_pem: None,
             access_seconds: 3600,
@@ -80,7 +121,9 @@ impl Config {
             trusted_proxies: Vec::new(),
             listen: "127.0.0.1:8443".into(),
             dsn: String::new(),
-            worker_dsn: std::env::var("DB_WORKER_DSN").ok(),
+            worker_dsn: std::env::var("DB_WORKER_DSN")
+                .ok()
+                .filter(|dsn| !dsn.trim().is_empty()),
             cookie_secure: false,
             ad_sync_enabled: false,
             ad_env: setjoin_directory_sync::ad::EnvConfig::default(),
@@ -195,14 +238,15 @@ impl Config {
         c.dsn = get("DB_DSN", "db.dsn")
             .filter(|dsn| !dsn.trim().is_empty())
             .ok_or("DB_DSN required")?;
-        c.worker_dsn = get("DB_WORKER_DSN", "db.worker_dsn");
+        c.worker_dsn = get("DB_WORKER_DSN", "db.worker_dsn").filter(|dsn| !dsn.trim().is_empty());
         c.direct_dsn = get("DB_DIRECT_DSN", "db.direct_dsn")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| c.dsn.clone());
         c.geoip_path = get("GEOIP_DB_PATH", "geoip.db_path").unwrap_or_default();
         c.issuer = get("JWT_ISSUER", "jwt.issuer").unwrap_or(c.issuer);
-        let explicit_signing_alg =
-            get("JWT_SIGNING_ALG", "jwt.signing_alg").filter(|s| !s.is_empty());
+        c.signing_alg = get("JWT_SIGNING_ALG", "jwt.signing_alg")
+            .unwrap_or_default()
+            .into();
         let profile =
             get("CRYPTO_ALGORITHM_PROFILE", "crypto.algorithm_profile").unwrap_or_default();
         if !matches!(profile.as_str(), "" | "standard" | "smx" | "hybrid") {
@@ -218,34 +262,10 @@ impl Config {
                     Some(std::fs::read_to_string(path).map_err(|_| "read SM2_PRIVATE_KEY_FILE")?);
             }
         }
-        if let Some(ref alg) = explicit_signing_alg {
-            match alg.as_str() {
-                "HS256" => {
-                    return Err("JWT_SIGNING_ALG=HS256 is retired; use ES256 or SM2".into());
-                }
-                "ES256" => {
-                    if c.profile == CryptoProfile::Smx {
-                        return Err("JWT_SIGNING_ALG=ES256 is not supported for profile smx".into());
-                    }
-                }
-                "SM2" => {
-                    if c.profile == CryptoProfile::Standard {
-                        return Err(
-                            "JWT_SIGNING_ALG=SM2 requires CRYPTO_ALGORITHM_PROFILE=smx or hybrid"
-                                .into(),
-                        );
-                    }
-                    if c.profile == CryptoProfile::Hybrid && c.sm2_pem.is_none() {
-                        return Err(
-                            "JWT_SIGNING_ALG=SM2 under hybrid requires SM2_PRIVATE_KEY_FILE".into(),
-                        );
-                    }
-                }
-                _ => return Err("JWT_SIGNING_ALG must be ES256 or SM2".into()),
-            }
+        c.selected_ec_algorithm()?;
+        if c.signing_alg.requested().is_none() && c.effective_signing_alg() == "SM2" {
+            c.signing_alg = "SM2".into();
         }
-        c.signing_alg = explicit_signing_alg.unwrap_or_default();
-        c.signing_alg = c.effective_signing_alg().into();
         c.access_seconds = duration(&get("JWT_EXPIRY", "jwt.expiry").unwrap_or("1h".into()))?;
         c.refresh_seconds =
             duration(&get("JWT_REFRESH_EXPIRY", "jwt.refresh_expiry").unwrap_or("720h".into()))?;
@@ -267,18 +287,8 @@ impl Config {
         if c.profile == CryptoProfile::Smx && c.sm2_pem.is_none() {
             return Err("SM2_PRIVATE_KEY_FILE required for smx".into());
         }
-        if c.access_seconds <= 0 || c.access_seconds > 2592000 {
-            return Err("JWT_EXPIRY must be greater than zero and no more than 720h".into());
-        }
-        if c.refresh_seconds <= 0 {
-            return Err("JWT_REFRESH_EXPIRY must be greater than zero".into());
-        }
-        if c.secret.len() < min_secret
-            || c.issuer.is_empty()
-            || c.access_seconds <= 0
-            || c.access_seconds > 2592000
-            || c.refresh_seconds <= 0
-        {
+        c.session_times()?;
+        if c.secret.len() < min_secret || c.issuer.is_empty() {
             return Err("invalid JWT configuration".into());
         }
         let auth = get("AUTHSERVER_URL", "authserver.url");
@@ -340,16 +350,64 @@ impl Config {
         Ok(c)
     }
 
-    /// Effective JWT signing algorithm matching `AuthServer::sign` dispatch (#268, #758).
+    /// Check issuance, access expiry and refresh expiry at load and again at rotation.
+    pub(super) fn session_times(&self) -> Result<(i64, i64, i64), &'static str> {
+        if self.access_seconds <= 0 || self.access_seconds > 2_592_000 {
+            return Err("JWT_EXPIRY must be greater than zero and no more than 720h");
+        }
+        if self.refresh_seconds <= 0 {
+            return Err("JWT_REFRESH_EXPIRY must be greater than zero");
+        }
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .ok_or("invalid JWT clock")?;
+        let access = now
+            .checked_add(self.access_seconds)
+            .ok_or("JWT_EXPIRY exceeds the timestamp range")?;
+        let refresh = now
+            .checked_add(self.refresh_seconds)
+            .ok_or("JWT_REFRESH_EXPIRY exceeds the timestamp range")?;
+        Ok((now, access, refresh))
+    }
+
+    /// Only an explicit EC selection requests a change to the stored key.
+    pub fn selected_ec_algorithm(&self) -> Result<Option<EcAlgorithm>, String> {
+        let Some(alg) = self.signing_alg.requested() else {
+            return Ok(None);
+        };
+        match alg {
+            "HS256" => Err("JWT_SIGNING_ALG=HS256 is retired; use ES256, ES384 or SM2".into()),
+            "SM2" if self.profile == CryptoProfile::Standard => {
+                Err("JWT_SIGNING_ALG=SM2 requires CRYPTO_ALGORITHM_PROFILE=smx or hybrid".into())
+            }
+            "SM2" if self.profile == CryptoProfile::Hybrid && self.sm2_pem.is_none() => {
+                Err("JWT_SIGNING_ALG=SM2 under hybrid requires SM2_PRIVATE_KEY_FILE".into())
+            }
+            "SM2" => Ok(None),
+            alg => {
+                let ec = EcAlgorithm::from_alg(alg)
+                    .ok_or("JWT_SIGNING_ALG must be ES256, ES384 or SM2")?;
+                if self.profile == CryptoProfile::Smx {
+                    return Err(format!(
+                        "JWT_SIGNING_ALG={alg} is not supported for profile smx"
+                    ));
+                }
+                Ok(Some(ec))
+            }
+        }
+    }
+
+    /// Configured default before opening the keystore. See `AuthServer::signing_alg` at runtime.
     pub fn effective_signing_alg(&self) -> &str {
+        let ec = self.signing_alg.requested().and_then(EcAlgorithm::from_alg);
         if self.profile == CryptoProfile::Smx
-            || (self.profile == CryptoProfile::Hybrid
-                && self.sm2_pem.is_some()
-                && self.signing_alg != "ES256")
+            || (self.profile == CryptoProfile::Hybrid && self.sm2_pem.is_some() && ec.is_none())
         {
             "SM2"
         } else {
-            "ES256"
+            ec.unwrap_or(EcAlgorithm::Es256).as_str()
         }
     }
 }
@@ -409,6 +467,71 @@ fn go_bool(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_dsn_ignores_blank_settings() {
+        const NAME: &str = "config::tests::worker_dsn_ignores_blank_settings";
+        const WORKER: &str = " user=worker ";
+        if let Ok(case) = std::env::var("AUTH_WORKER_CONFIG_CASE") {
+            let expected = (case == "explicit").then_some(WORKER);
+            let cfg = Config::for_secret("x".repeat(32));
+            assert!(cfg.worker_dsn.as_deref() == expected);
+            let host = HostConfig::parse_ordered("", &[]).unwrap();
+            let cfg = Config::from_host(&host, true).unwrap();
+            assert!(cfg.worker_dsn.as_deref() == expected);
+            for (setting, fallback) in [
+                ("   ", None),
+                (WORKER, Some(WORKER)),
+                ("user=file", Some("user=file")),
+            ] {
+                let yaml = format!("db:\n  worker_dsn: '{setting}'");
+                let host = HostConfig::parse_ordered(&yaml, &[]).unwrap();
+                let cfg = Config::from_host(&host, true).unwrap();
+                let selected = if case == "missing" {
+                    fallback
+                } else {
+                    expected
+                };
+                assert!(cfg.worker_dsn.as_deref() == selected);
+            }
+            return;
+        }
+        for (case, worker) in [
+            ("missing", None),
+            ("explicit", Some(WORKER)),
+            ("blank", Some(" \t ")),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear()
+                .envs(setjoin_conformance::coverage_env())
+                .args(["--exact", NAME])
+                .env("AUTH_WORKER_CONFIG_CASE", case)
+                .env("DB_DSN", "user=app")
+                .env("JWT_SECRET", "x".repeat(32));
+            if let Some(dsn) = worker {
+                cmd.env("DB_WORKER_DSN", dsn);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "worker configuration case {case} failed"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_lifetime_must_fit_the_absolute_expiration() {
+        let mut cfg = Config::for_secret(String::new());
+        let (issued, access, refresh) = cfg.session_times().unwrap();
+        assert_eq!(access - issued, 3600);
+        assert_eq!(refresh - issued, 2_592_000);
+        cfg.refresh_seconds = duration("9223372036854775807s").unwrap();
+        assert_eq!(
+            cfg.session_times(),
+            Err("JWT_REFRESH_EXPIRY exceeds the timestamp range")
+        );
+    }
 
     #[test]
     fn effective_signing_alg_reflects_profile_and_sm2_key() {

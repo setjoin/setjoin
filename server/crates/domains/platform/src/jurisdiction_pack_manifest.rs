@@ -5,6 +5,10 @@
 //! The host supplies trust and the installed version for the selected jurisdiction.
 //! Keep the checked bytes immutable through installation.
 
+use serde::{Deserialize, Serialize};
+use setjoin_config_secret::artifact_signing::{
+    deserialize_signing_algorithm, PublicKey, SigningAlgorithm, SigningKey,
+};
 use std::cmp::Ordering;
 use std::str::FromStr;
 
@@ -24,7 +28,7 @@ pub enum Rejection {
     DigestMismatch,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Jurisdiction {
     CN,
     US,
@@ -56,7 +60,8 @@ impl Jurisdiction {
 
 /// Signed declaration for all contents. The license applies to the pack,
 /// and the reference identifies the public specification used to author it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Provenance<'a> {
     pub clean_room: bool,
     pub license: &'a str,
@@ -83,12 +88,20 @@ impl Provenance<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JurisdictionPack<'a> {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_signing_algorithm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signing_algorithm: Option<SigningAlgorithm>,
     pub jurisdiction: Jurisdiction,
     pub version: &'a str,
     /// Exactly 64 lowercase hexadecimal digits, with no prefix.
     pub bundle_sha256: &'a str,
+    #[serde(borrow)]
     pub provenance: Provenance<'a>,
     /// Unix seconds in UTC. The start is inclusive and the end exclusive.
     pub valid_from_utc: i64,
@@ -103,16 +116,10 @@ pub struct Policy<'a> {
     pub now_utc: i64,
 }
 
-/// Trusted host adapter backed by a cryptographic library. Resolve the
-/// authorized Ed25519 key independently of the bundle, rejecting unavailable,
-/// ambiguous or revoked keys. Return None if hashing fails.
+/// Resolve the jurisdiction's key independently of the pack. Return None for
+/// unavailable, ambiguous or revoked keys, or if hashing fails.
 pub trait Verifier {
-    fn verify_ed25519(
-        &self,
-        jurisdiction: Jurisdiction,
-        message: &[u8],
-        signature: &[u8; 64],
-    ) -> bool;
+    fn trusted_key(&self, jurisdiction: Jurisdiction) -> Option<PublicKey>;
 
     fn sha256(&self, bundle: &[u8]) -> Option<[u8; 32]>;
 }
@@ -131,16 +138,34 @@ impl JurisdictionPack<'_> {
         Ok((version, digest))
     }
 
-    /// Canonical v1 Ed25519 input for publishers. All variable fields have
-    /// ASCII grammars excluding LF. The final LF is part of the message.
+    /// Untagged v1 is Ed25519. Tagged v2 includes the algorithm immediately
+    /// after the domain line. The final LF is part of both messages.
     pub fn signing_bytes(&self) -> Result<Vec<u8>, Rejection> {
         self.check_fields()?;
         Ok(self.encode())
     }
 
+    pub fn sign(&self, key: &SigningKey) -> Result<Vec<u8>, Rejection> {
+        if self.algorithm() != key.algorithm() {
+            return Err(Rejection::Signature);
+        }
+        key.sign(&self.signing_bytes()?)
+            .map_err(|_| Rejection::Signature)
+    }
+
+    fn algorithm(&self) -> SigningAlgorithm {
+        self.signing_algorithm.unwrap_or(SigningAlgorithm::Ed25519)
+    }
+
     fn encode(&self) -> Vec<u8> {
+        let header = match self.signing_algorithm {
+            None => "setjoin.jurisdiction-pack.v1".to_owned(),
+            Some(algorithm) => {
+                format!("setjoin.jurisdiction-pack.v2\nsigning_algorithm={algorithm}")
+            }
+        };
         format!(
-            "setjoin.jurisdiction-pack.v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            "{header}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.jurisdiction.code(),
             self.version,
             self.bundle_sha256,
@@ -177,12 +202,16 @@ impl JurisdictionPack<'_> {
         if bundle.is_empty() {
             return Err(Rejection::EmptyBundle);
         }
-        let signature: &[u8; 64] = signature.try_into().map_err(|_| Rejection::Signature)?;
-        if signature == &[0; 64]
-            || !verifier.verify_ed25519(self.jurisdiction, &self.encode(), signature)
-        {
+        let algorithm = self.algorithm();
+        if signature.len() != algorithm.signature_len() || signature.iter().all(|b| *b == 0) {
             return Err(Rejection::Signature);
         }
+        let key = verifier
+            .trusted_key(self.jurisdiction)
+            .filter(|key| key.algorithm() == algorithm)
+            .ok_or(Rejection::Signature)?;
+        key.verify(&self.encode(), signature)
+            .map_err(|_| Rejection::Signature)?;
         if verifier.sha256(bundle) != Some(expected) {
             return Err(Rejection::DigestMismatch);
         }
@@ -295,8 +324,13 @@ mod tests {
     use super::*;
 
     const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    const SIGNATURE: [u8; 64] = [7; 64];
+    use std::sync::LazyLock;
+
+    static PUBLISHER: LazyLock<SigningKey> =
+        LazyLock::new(|| SigningKey::from_ed25519_seed(&[7; 32]).unwrap());
+    static SIGNATURE: LazyLock<Vec<u8>> = LazyLock::new(|| PUBLISHER.sign(MESSAGE).unwrap());
     const PACK: JurisdictionPack<'static> = JurisdictionPack {
+        signing_algorithm: None,
         jurisdiction: Jurisdiction::CN,
         version: "1.10.0+001",
         bundle_sha256: SHA256_ABC,
@@ -319,16 +353,11 @@ mod tests {
         ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n\
         true\nPolyForm-Noncommercial-1.0.0\nPRC-VAT-Law\n100\n200\n";
 
-    struct Fixture<'a>(Jurisdiction, &'a [u8]);
+    struct Fixture(Jurisdiction);
 
-    impl Verifier for Fixture<'_> {
-        fn verify_ed25519(
-            &self,
-            jurisdiction: Jurisdiction,
-            message: &[u8],
-            signature: &[u8; 64],
-        ) -> bool {
-            jurisdiction == self.0 && message == self.1 && signature == &SIGNATURE
+    impl Verifier for Fixture {
+        fn trusted_key(&self, jurisdiction: Jurisdiction) -> Option<PublicKey> {
+            (jurisdiction == self.0).then(|| PUBLISHER.public_key())
         }
 
         fn sha256(&self, bundle: &[u8]) -> Option<[u8; 32]> {
@@ -343,7 +372,7 @@ mod tests {
         }
     }
 
-    const TRUST: Fixture<'static> = Fixture(Jurisdiction::CN, MESSAGE);
+    const TRUST: Fixture = Fixture(Jurisdiction::CN);
 
     #[test]
     fn deterministic_signed_upgrade() -> Result<(), Rejection> {
@@ -379,8 +408,8 @@ mod tests {
                 installed_version: None,
                 ..POLICY
             };
-            let bytes = pack.signing_bytes()?;
-            pack.validate(policy, b"abc", &SIGNATURE, &Fixture(jurisdiction, &bytes))?;
+            let signature = pack.sign(&PUBLISHER)?;
+            pack.validate(policy, b"abc", &signature, &Fixture(jurisdiction))?;
         }
         for code in ["", "cn", "Eu", "US ", " CN", "UK", "CN\0", "CN/US"] {
             assert_eq!(code.parse::<Jurisdiction>(), Err(Rejection::Jurisdiction));

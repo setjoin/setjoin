@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		Dialog, Switch, Button, Badge,
 		Spinner, showToast,
@@ -40,20 +41,23 @@
 	}
 
 	const APP_ORDER: GuestApp[] = ['mail', 'calendar', 'contacts', 'tasks', 'chat', 'drive', 'meet'];
-	let isGuest = $derived(guestEntitlements !== null);
+	const activeUserId = $derived(open || embedded ? userId : 0);
+	const profile = $derived(guestEntitlements);
+	let isGuest = $derived(profile !== null);
 
 	let apps = $state<AppRow[]>([]);
 	let loading = $state(true);
 	let error = $state('');
-	let saving = $state<string | null>(null);
+	const saving = new SvelteSet<string>();
+	let generation = 0;
 
-	async function load() {
-		if (!userId) return;
+	async function load(id: number, request: number) {
 		loading = true;
 		error = '';
-		if (guestEntitlements) {
+		const guest = profile;
+		if (guest) {
 			apps = APP_ORDER.map((app) => ({
-				app, label: t(`app.${app}`), enabled: guestEntitlements[app] === true, globalEnabled: true,
+				app, label: t(`app.${app}`), enabled: guest[app] === true, globalEnabled: true,
 			}));
 			loading = false;
 			return;
@@ -69,7 +73,9 @@
 				// Global features may fail if user lacks system console access; default to true.
 			}
 
-			const entitlements = await adminUserAppAccess(userId);
+			if (request !== generation) return;
+			const entitlements = await adminUserAppAccess(id);
+			if (request !== generation) return;
 			apps = APP_ORDER.map(app => {
 				const ent = entitlements.find(e => e.app === app);
 				const enabled = ent ? ent.enabled : true;
@@ -85,31 +91,39 @@
 				};
 			});
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === generation) loading = false;
 		}
 	}
 
 	async function toggleApp(row: AppRow) {
-		if (isGuest) return;
+		if (!userId || isGuest || saving.has(row.app) || !hasPermission($adminPermissions, 'users.create')) return;
+		const request = generation;
 		const newVal = !row.enabled;
-		saving = row.app;
+		saving.add(row.app);
 		try {
 			await adminUserSetAppAccess(userId, row.app, newVal);
+			if (request !== generation) return;
 			row.enabled = newVal;
 			showToast(t(newVal ? 'admin.appAccess.enabled' : 'admin.appAccess.disabled', { app: row.label }));
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			saving = null;
+			if (request === generation) saving.delete(row.app);
 		}
 	}
 
 	$effect(() => {
-		if ((open || embedded) && userId) {
-			load();
+		const request = ++generation;
+		saving.clear();
+		apps = [];
+		error = '';
+		loading = false;
+		if (activeUserId) {
+			void load(activeUserId, request);
 		}
+		return () => { generation++; };
 	});
 </script>
 
@@ -140,7 +154,7 @@
 						<Switch
 							checked={row.enabled}
 							label={row.label}
-							disabled={isGuest || saving === row.app || effectiveAccess(row.globalEnabled, row.enabled).limitedGlobally || !hasPermission($adminPermissions, 'users.create')}
+							disabled={isGuest || saving.has(row.app) || effectiveAccess(row.globalEnabled, row.enabled).limitedGlobally || !hasPermission($adminPermissions, 'users.create')}
 							onchange={() => toggleApp(row)}
 						/>
 					</div>

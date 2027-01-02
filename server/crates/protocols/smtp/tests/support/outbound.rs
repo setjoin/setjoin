@@ -31,7 +31,7 @@ use setjoin_pg::WorkerPool;
 use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{watch, Mutex},
     task::JoinSet,
@@ -333,6 +333,57 @@ async fn replay_fixture(
     if let Some(sql) = case["teardown_sql"].as_str().filter(|s| !s.is_empty()) {
         owner.batch_execute(sql).await.unwrap();
     }
+    if matches!(
+        name,
+        "trace-connection-lost" | "delivered-update-connection-lost" | "receipt-commit-refused"
+    ) {
+        // The transaction failed after complete 250 replies. The durable
+        // recipient decisions must survive, with no claim left after recovery.
+        let checkpoint = owner
+            .query_one(
+                "SELECT c.accepted, c.in_flight, c.first_host FROM smtp_outbound_claims c
+             JOIN outbound_queue q ON q.id=c.queue_id AND q.mailbox_id=c.mailbox_id
+             WHERE q.id=9350011 AND q.mailbox_id=9348021 AND q.status='sending'
+               AND c.attempt=q.attempt_count",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.get::<_, Vec<bool>>(0), [true, true]);
+        assert_eq!(checkpoint.get::<_, Option<i32>>(1), None);
+        assert_eq!(checkpoint.get::<_, String>(2), "mx.dest.test.");
+        owner
+            .batch_execute(
+                "UPDATE smtp_outbound_claims SET claimed_at=now()-interval '6 minutes',
+               lease_until=now()-interval '1 second' WHERE queue_id=9350011",
+            )
+            .await
+            .unwrap();
+        // Both peers have shut down. Only a local settlement can succeed.
+        worker.tick().await.unwrap();
+        worker.tick().await.unwrap();
+        let after = contract::observe(&owner, case).await;
+        assert_eq!(after["queue"][0]["status"], "delivered");
+        assert_eq!(after["queue"][0]["attempt_count"], 1);
+        assert_eq!(after["attempts"], observed["attempts"]);
+        assert_eq!(after["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(after["traces"][0]["event"], "delivered");
+        assert_eq!(
+            after["settlements"],
+            observed["settlements"].as_i64().unwrap() + 1
+        );
+        assert_eq!(
+            owner
+                .query_one(
+                    "SELECT count(*) FROM smtp_outbound_claims WHERE queue_id=9350011",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+    }
     owner
         .batch_execute(include_str!("../../oracle/outbound-cleanup.sql"))
         .await
@@ -415,6 +466,17 @@ async fn serve_mta(
     let mut io = BufReader::new(Box::new(socket) as BoxStream);
     let mut commands = vec![];
     let mut data = vec![];
+    let mut extensions = String::new();
+    if let Some(offered) = case.get("extensions") {
+        for keyword in offered.as_array().expect("peer EHLO extensions") {
+            let keyword = keyword.as_str().unwrap();
+            assert!(matches!(
+                keyword,
+                "8BITMIME" | "SMTPUTF8" | "CHUNKING" | "BINARYMIME"
+            ));
+            extensions.push_str(&format!("250-{keyword}\r\n"));
+        }
+    }
     let default = |key: &str, value: &str| {
         case[key]
             .as_str()
@@ -452,6 +514,7 @@ async fn serve_mta(
                 ready.await;
             }
             "250-fake\r\n".to_owned()
+                + &extensions
                 + if case["advertise_tls"] == true {
                     "250-STARTTLS\r\n"
                 } else {
@@ -484,6 +547,30 @@ async fn serve_mta(
                 .or_else(|| case["replies"][&host].as_str())
                 .unwrap_or("250 recipient ok")
                 .to_owned()
+        } else if let Some(chunk) = line.strip_prefix("BDAT ") {
+            // RFC 3030 has no intermediate 354. A dot line can occur in the
+            // payload, and there may be no newline after the last octet.
+            assert!(extensions.contains("250-CHUNKING\r\n"));
+            assert!(extensions.contains("250-BINARYMIME\r\n"));
+            let size: usize = chunk
+                .strip_suffix(" LAST")
+                .expect("one final chunk")
+                .parse()
+                .unwrap();
+            assert!(
+                size <= 1024 * 1024,
+                "unexpected fixture chunk length {size}"
+            );
+            let mut body = vec![0; size];
+            tokio::time::timeout(std::time::Duration::from_secs(5), io.read_exact(&mut body))
+                .await
+                .expect("incomplete BDAT payload")
+                .unwrap();
+            data.push(body);
+            if case["hang_at"] == "final" {
+                continue;
+            }
+            default("final_reply", "250 queued")
         } else if line == "DATA" {
             let reply = default("data_reply", "354 send body");
             io.write_all(format!("{reply}\r\n").as_bytes())

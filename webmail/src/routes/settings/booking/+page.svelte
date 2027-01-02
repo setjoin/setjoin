@@ -112,7 +112,8 @@
 		candidate: BookingPage | null;
 	} | null>(null);
 
-	const draft = $derived(JSON.stringify({ editing, days }));
+	const pageDraft = $derived(editing && { ...editing, availability: availabilityFromDays(days) });
+	const draft = $derived(JSON.stringify(pageDraft));
 	const isDirty = $derived(editing !== null && editSnapshot !== null && draft !== editSnapshot);
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 	const locked = $derived(saving || checking || (!!uncertain && !uncertain.canEdit));
@@ -185,7 +186,9 @@
 
 	function addQuestion() {
 		if (!editing) return;
-		editing.questions = [...editing.questions, { id: `q${Date.now()}`, label: '', required: false }];
+		let next = Date.now();
+		while (editing.questions.some((q) => q.id === `q${next}`)) next++;
+		editing.questions = [...editing.questions, { id: `q${next}`, label: '', required: false }];
 	}
 
 	function removeQuestion(id: string) {
@@ -199,7 +202,8 @@
 	}
 
 	async function save() {
-		if (!editing || !canSave) return;
+		const payload = pageDraft;
+		if (!payload || !canSave) return;
 		saveError = '';
 		fieldError = invalidHours();
 		if (fieldError) {
@@ -210,7 +214,6 @@
 		}
 		const current = captureOwner();
 		const submission = draft;
-		const payload = { ...editing, availability: availabilityFromDays(days) };
 		saving = true;
 		try {
 			const receipt = await upsertBookingPage(payload);

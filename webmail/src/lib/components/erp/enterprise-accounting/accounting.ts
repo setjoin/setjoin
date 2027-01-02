@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 // Illustrative amounts only. No ledger records, company identifiers or posting instructions.
 export type AccountingDraft = {
 	kind: 'revenue' | 'expense' | 'asset' | 'budget';
@@ -60,12 +62,14 @@ export function validateAccounting(draft: AccountingDraft): AccountingPreview {
 	const asset = kind === 'asset';
 	const count = asset ? periodCount(draft.years, 100) : periodCount(draft.months, 600);
 	if (count === null) return invalid(asset ? 'years' : 'months');
-	if (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(start)) return invalid('start');
+	if (!/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(start)) return invalid('start');
 	const year = Number(start.slice(0, 4));
 	const month = Number(start.slice(5));
 	const stride = asset ? 12 : 1;
+	// Anchor month offsets at the epoch so UTC does not map years 1–99 to 1901–1999.
+	const startMonth = (year - 1970) * 12 + month - 1;
 	// Day zero of the following month avoids month-end rollover, including leap days.
-	const endOf = (period: number) => new Date(Date.UTC(year, month - 1 + period * stride, 0));
+	const endOf = (period: number) => new SvelteDate(SvelteDate.UTC(1970, startMonth + period * stride, 0));
 	if (endOf(count).getUTCFullYear() > 9999) return invalid('start');
 	const endDate = (period: number) => endOf(period).toISOString().slice(0, 10);
 

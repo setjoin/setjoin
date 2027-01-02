@@ -362,6 +362,48 @@ mod tests {
     }
 
     #[test]
+    fn reaction_refreshes_respect_read_edit_and_delete_order() -> Result<(), ThreadError> {
+        let mut thread = ThreadSummary::new(root())?;
+        let added = reply(2, 8);
+        let removed = Message {
+            reactions: &[],
+            ..added
+        };
+        thread.reconcile(removed)?;
+        thread.mark_read(8);
+        // Reaction notifications carry the current message sequence.
+        for (refresh, count) in [(added, 2), (removed, 0)] {
+            assert!(thread.reconcile(refresh)?);
+            assert!(!thread.reconcile(refresh)?);
+            let digest = thread.digest();
+            assert_eq!(digest.reaction_count, count);
+            assert_eq!((digest.unread_count, digest.mention_count), (0, 0));
+            assert_eq!((thread.watermark(), thread.reply_watermark()), (8, 8));
+        }
+
+        let edited = Message {
+            seq: 9,
+            mentions_me: false,
+            ..removed
+        };
+        assert!(thread.reconcile(edited)?);
+        assert!(!thread.reconcile(added)?);
+        let digest = thread.digest();
+        assert_eq!((digest.unread_count, digest.mention_count), (1, 0));
+        assert_eq!(digest.reaction_count, 0);
+
+        assert!(thread.reconcile(Message {
+            deleted: true,
+            ..edited
+        })?);
+        assert!(!thread.reconcile(Message { seq: 9, ..added })?);
+        let digest = thread.digest();
+        assert_eq!((digest.reply_count, digest.unread_count), (0, 0));
+        assert_eq!(digest.reaction_count, 0);
+        Ok(())
+    }
+
+    #[test]
     fn reaction_refresh_and_edit_replace_saturated_counts() -> Result<(), ThreadError> {
         let mut thread = ThreadSummary::new(root())?;
         let row = Message {

@@ -79,7 +79,7 @@ async fn list(r: Request<Body>, call: &Call<'_>) -> Response<Body> {
     )
     .await
     {
-        Ok(body) => raw_json(body, r.method(), r.headers().get("if-none-match"), c, id),
+        Ok(body) => raw_json(body, r.method(), r.headers(), c, id),
         Err(e) => refusal(e, call.go_path, c, id),
     }
 }
@@ -123,7 +123,7 @@ async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
         200,
         Some(generation),
         r.method(),
-        r.headers().get("if-none-match"),
+        r.headers(),
         c,
         id,
     )
@@ -140,15 +140,7 @@ async fn report(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
             Ok(None) => return c.problem(404, "identity transition not found", id),
             Err(e) => return c.problem(500, &e.detail, id),
         };
-    let mut response = raw_json_as(
-        raw,
-        200,
-        Some(etag),
-        r.method(),
-        r.headers().get("if-none-match"),
-        c,
-        id,
-    );
+    let mut response = raw_json_as(raw, 200, Some(etag), r.method(), r.headers(), c, id);
     response.headers_mut().insert(
         "content-disposition",
         format!("attachment; filename=\"identity-transition-{transition}.json\"")
@@ -161,25 +153,9 @@ async fn report(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
 type Members = std::collections::BTreeMap<&'static str, Box<serde_json::value::RawValue>>;
 
 /// Decode a bounded, strictly typed request.
-async fn decode(
-    r: &mut Request<Body>,
-    names: &[&'static str],
-    detail: &str,
-    call: &Call<'_>,
-) -> Result<Members, Response<Body>> {
-    let Some(bytes) = read_body(r).await else {
-        return Err(call.c.problem(400, detail, call.id));
-    };
-    wr::strict_object(&bytes, names).map_err(|e| body_refusal(e, detail, call.c, call.id))
-}
-
-fn text(
-    members: &Members,
-    name: &str,
-    detail: &str,
-    call: &Call<'_>,
-) -> Result<String, Response<Body>> {
-    wr::text(members, name).map_err(|_| call.c.problem(400, detail, call.id))
+async fn decode(r: &mut Request<Body>, names: &[&'static str]) -> Result<Members, wr::BodyError> {
+    let bytes = read_body(r).await.ok_or(wr::BodyError::Invalid)?;
+    wr::strict_object(&bytes, names)
 }
 
 fn fail(status: u16, detail: &str, call: &Call<'_>) -> Response<Body> {
@@ -187,26 +163,17 @@ fn fail(status: u16, detail: &str, call: &Call<'_>) -> Response<Body> {
 }
 
 /// `identityTransitionDigestFence`.
-fn digest_fence(r: &Request<Body>, digest: &str, call: &Call<'_>) -> Result<(), Response<Body>> {
+fn digest_fence(r: &Request<Body>, digest: &str) -> Result<(), (u16, &'static str)> {
     if !tr::valid_digest(digest) {
-        return Err(fail(400, "invalid transition preview digest", call));
+        return Err((400, "invalid transition preview digest"));
     }
     if header_text(r, "if-match").trim() != format!("\"{digest}\"") {
-        return Err(fail(
+        return Err((
             412,
             "If-Match must be the strong transition preview digest ETag",
-            call,
         ));
     }
     Ok(())
-}
-
-fn key_of(r: &Request<Body>, body: &str, call: &Call<'_>) -> Result<String, Response<Body>> {
-    mutation_key(r, body).map_err(|(status, detail)| fail(status, detail, call))
-}
-
-fn reason_of(r: &Request<Body>, body: &str, call: &Call<'_>) -> Result<(), Response<Body>> {
-    reason_matches(r, body).map_err(|(status, detail)| fail(status, detail, call))
 }
 
 /// `identityTransitionApprovalID`: digits only, no leading zero, positive `int64`.
@@ -253,15 +220,7 @@ fn outcome(
                     Err(detail) => return c.problem(500, detail, id),
                 },
             };
-            raw_json_as(
-                raw,
-                status,
-                Some(version),
-                r.method(),
-                r.headers().get("if-none-match"),
-                c,
-                id,
-            )
+            raw_json_as(raw, status, Some(version), r.method(), r.headers(), c, id)
         }
         CommandOutcome::RolledBack(e) => rejection(&e, op_detail, call.go_path, c, id),
         CommandOutcome::Unknown { .. } => unknown_outcome(c, id),
@@ -284,13 +243,11 @@ async fn authorized(
             "reason",
             "idempotencyKey",
         ],
-        BAD,
-        call,
     )
     .await
     {
         Ok(m) => m,
-        Err(e) => return e,
+        Err(e) => return body_refusal(e, BAD, call.c, call.id),
     };
     let (Ok(digest), Ok(elevation), Ok(reason), Ok(key_text)) = (
         wr::text(&members, "previewDigest"),
@@ -308,11 +265,11 @@ async fn authorized(
             Err(_) => return fail(400, BAD, call),
         },
     };
-    if let Err(e) = reason_of(r, &reason, call) {
-        return e;
+    if let Err((status, detail)) = reason_matches(r, &reason) {
+        return fail(status, detail, call);
     }
-    if let Err(e) = digest_fence(r, &digest, call) {
-        return e;
+    if let Err((status, detail)) = digest_fence(r, &digest) {
+        return fail(status, detail, call);
     }
     let elevation = uuid(&elevation);
     let approval = approval_id(approval_text.as_deref());
@@ -322,9 +279,9 @@ async fn authorized(
     if op == Op::Rollback && approval.is_none() {
         return fail(400, "rollback requires an approvalRequestId", call);
     }
-    let key = match key_of(r, &key_text, call) {
+    let key = match mutation_key(r, &key_text) {
         Ok(k) => k,
-        Err(e) => return e,
+        Err((status, detail)) => return fail(status, detail, call),
     };
     let word = match op {
         Op::Request => "request",
@@ -398,16 +355,9 @@ async fn generation(
     } else {
         "invalid identity transition command"
     };
-    let members = match decode(
-        r,
-        &["expectedGeneration", "reason", "idempotencyKey"],
-        bad,
-        call,
-    )
-    .await
-    {
+    let members = match decode(r, &["expectedGeneration", "reason", "idempotencyKey"]).await {
         Ok(m) => m,
-        Err(e) => return e,
+        Err(e) => return body_refusal(e, bad, call.c, call.id),
     };
     let (Ok(expected_text), Ok(reason), Ok(key_text)) = (
         wr::text(&members, "expectedGeneration"),
@@ -416,11 +366,11 @@ async fn generation(
     ) else {
         return fail(400, bad, call);
     };
-    if let Err(e) = reason_of(r, &reason, call) {
-        return e;
+    if let Err((status, detail)) = reason_matches(r, &reason) {
+        return fail(status, detail, call);
     }
     // `identityTransitionGenerationFence`.
-    let Some(expected) = expected_text.parse::<i64>().ok().filter(|n| *n > 0) else {
+    let Some(expected) = super::parse_generation(&expected_text) else {
         return fail(400, "invalid expected transition generation", call);
     };
     if header_text(r, "if-match").trim() != format!("\"{expected_text}\"") {
@@ -430,9 +380,9 @@ async fn generation(
             call,
         );
     }
-    let key = match key_of(r, &key_text, call) {
+    let key = match mutation_key(r, &key_text) {
         Ok(k) => k,
-        Err(e) => return e,
+        Err((status, detail)) => return fail(status, detail, call),
     };
     let (word, status) = match op {
         Op::Cancel => ("cancel", 200),
@@ -476,22 +426,22 @@ async fn generation(
 
 async fn issue(r: &mut Request<Body>, transition: &str, call: &Call<'_>) -> Response<Body> {
     const BAD: &str = "invalid transition challenge request";
-    let members = match decode(r, &["previewDigest", "idempotencyKey"], BAD, call).await {
+    let members = match decode(r, &["previewDigest", "idempotencyKey"]).await {
         Ok(m) => m,
-        Err(e) => return e,
+        Err(e) => return body_refusal(e, BAD, call.c, call.id),
     };
     let (Ok(digest), Ok(key_text)) = (
-        text(&members, "previewDigest", BAD, call),
-        text(&members, "idempotencyKey", BAD, call),
+        wr::text(&members, "previewDigest"),
+        wr::text(&members, "idempotencyKey"),
     ) else {
         return fail(400, BAD, call);
     };
-    if let Err(e) = digest_fence(r, &digest, call) {
-        return e;
+    if let Err((status, detail)) = digest_fence(r, &digest) {
+        return fail(status, detail, call);
     }
-    let key = match key_of(r, &key_text, call) {
+    let key = match mutation_key(r, &key_text) {
         Ok(k) => k,
-        Err(e) => return e,
+        Err((status, detail)) => return fail(status, detail, call),
     };
     let actor_id = call.actor.user_id();
     let done = crate::mailboxes::worker_write_contract(
@@ -515,33 +465,26 @@ async fn issue(r: &mut Request<Body>, transition: &str, call: &Call<'_>) -> Resp
 
 async fn complete(r: &mut Request<Body>, transition: &str, call: &Call<'_>) -> Response<Body> {
     const BAD: &str = "invalid transition challenge completion";
-    let members = match decode(
-        r,
-        &["challengeId", "previewDigest", "idempotencyKey"],
-        BAD,
-        call,
-    )
-    .await
-    {
+    let members = match decode(r, &["challengeId", "previewDigest", "idempotencyKey"]).await {
         Ok(m) => m,
-        Err(e) => return e,
+        Err(e) => return body_refusal(e, BAD, call.c, call.id),
     };
     let (Ok(challenge), Ok(digest), Ok(key_text)) = (
-        text(&members, "challengeId", BAD, call),
-        text(&members, "previewDigest", BAD, call),
-        text(&members, "idempotencyKey", BAD, call),
+        wr::text(&members, "challengeId"),
+        wr::text(&members, "previewDigest"),
+        wr::text(&members, "idempotencyKey"),
     ) else {
         return fail(400, BAD, call);
     };
-    if let Err(e) = digest_fence(r, &digest, call) {
-        return e;
+    if let Err((status, detail)) = digest_fence(r, &digest) {
+        return fail(status, detail, call);
     }
     let Some(challenge) = uuid(&challenge) else {
         return fail(400, "invalid transition challenge id", call);
     };
-    let key = match key_of(r, &key_text, call) {
+    let key = match mutation_key(r, &key_text) {
         Ok(k) => k,
-        Err(e) => return e,
+        Err((status, detail)) => return fail(status, detail, call),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -597,27 +540,20 @@ async fn complete(r: &mut Request<Body>, transition: &str, call: &Call<'_>) -> R
 
 async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
     const BAD: &str = "invalid transition preview";
-    let members = match decode(
-        r,
-        &["userId", "reason", "idempotencyKey", "targetLinkId"],
-        BAD,
-        call,
-    )
-    .await
-    {
+    let members = match decode(r, &["userId", "reason", "idempotencyKey", "targetLinkId"]).await {
         Ok(m) => m,
-        Err(e) => return e,
+        Err(e) => return body_refusal(e, BAD, call.c, call.id),
     };
     let (Ok(user_text), Ok(reason), Ok(mut key_text), Ok(target_text)) = (
-        text(&members, "userId", BAD, call),
-        text(&members, "reason", BAD, call),
-        text(&members, "idempotencyKey", BAD, call),
-        text(&members, "targetLinkId", BAD, call),
+        wr::text(&members, "userId"),
+        wr::text(&members, "reason"),
+        wr::text(&members, "idempotencyKey"),
+        wr::text(&members, "targetLinkId"),
     ) else {
         return fail(400, BAD, call);
     };
-    if let Err(e) = reason_of(r, &reason, call) {
-        return e;
+    if let Err((status, detail)) = reason_matches(r, &reason) {
+        return fail(status, detail, call);
     }
     let header = header_text(r, "idempotency-key");
     let header = header.trim();
@@ -705,7 +641,7 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
                 200,
                 Some(digest),
                 r.method(),
-                r.headers().get("if-none-match"),
+                r.headers(),
                 call.c,
                 call.id,
             )

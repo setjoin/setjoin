@@ -56,10 +56,10 @@
 		if (!raw || typeof raw !== 'object') throw new Error('invalid password policy');
 		const value = raw as Partial<PasswordPolicy>;
 		if (
-			!Number.isInteger(value.minLength) ||
-			(value.minLength ?? 0) < 1 ||
-			!Number.isInteger(value.maxBytes) ||
-			(value.maxBytes ?? 0) < 1 ||
+			typeof value.minLength !== 'number' || !Number.isInteger(value.minLength) || value.minLength < 1 ||
+			typeof value.maxBytes !== 'number' || !Number.isInteger(value.maxBytes) ||
+			// Each character takes at least one UTF-8 byte within the shared 72-byte ceiling.
+			value.maxBytes < value.minLength || value.maxBytes > 72 ||
 			typeof value.requireUppercase !== 'boolean' ||
 			typeof value.requireLowercase !== 'boolean' ||
 			typeof value.requireDigit !== 'boolean' ||
@@ -131,18 +131,18 @@
 	}
 
 	onMount(() => {
-		token = page.url.searchParams.get('token') ?? '';
-		// Keep the credential in memory for the POST, but remove it from the
-		// address bar/history before any user interaction or screenshot.
-		if (token) {
+		const tokens = page.url.searchParams.getAll('token');
+		// Scrub even ambiguous links where the first value is empty.
+		if (tokens.length) {
 			history.replaceState(history.state, '', page.url.pathname);
 		}
-		if (!token) {
+		if (tokens.length !== 1 || !tokens[0]?.trim()) {
 			viewState = 'error';
 			error = t('guest_accept.invalid');
 			errorRetryable = false;
 			return;
 		}
+		token = tokens[0];
 		void loadInvite();
 	});
 
@@ -157,7 +157,10 @@
 				});
 			if (!disclosureRes.ok || disclosureError !== undefined || !disclosureData ||
 				typeof disclosureData.disclosure_text !== 'string' || !disclosureData.disclosure_text.trim() ||
-				typeof disclosureData.invited_email !== 'string' || !Array.isArray(disclosureData.channels)) {
+				typeof disclosureData.org_name !== 'string' || !disclosureData.org_name.trim() ||
+				typeof disclosureData.invited_email !== 'string' || !disclosureData.invited_email.trim() ||
+				!Array.isArray(disclosureData.channels) ||
+				disclosureData.channels.some((channel) => typeof channel !== 'string')) {
 				throw new Error('Incomplete invitation disclosure');
 			}
 			disclosure = disclosureData;
@@ -228,7 +231,7 @@
 			{#if viewState === 'loading'}
 				<div class="loading" role="status" aria-live="polite">
 					<Spinner size={28} label={t('guest_accept.loading')} />
-					<p>{t('guest_accept.loading')}</p>
+					<h1 id="guest-accept-title">{t('guest_accept.loading')}</h1>
 				</div>
 			{:else if viewState === 'error' || viewState === 'unknown'}
 				<div class="terminal-state">
@@ -407,7 +410,7 @@
 
 	.invite-header p,
 	.terminal-state p,
-	.loading p,
+	.loading h1,
 	.privacy-note {
 		color: var(--text-caption);
 		font-size: var(--text-sm);

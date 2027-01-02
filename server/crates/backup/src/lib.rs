@@ -23,6 +23,37 @@ pub fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
         .as_ref()
         .to_vec()
 }
+
+// Derived struct decoders also accept positional arrays. Require named fields
+// before canonicalization, passing the original map through for duplicate checks.
+struct Object<T>(T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        deserialize_object(de).map(Self)
+    }
+}
+
+fn deserialize_object<'de, D, T>(de: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct NamedFields<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for NamedFields<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    de.deserialize_map(NamedFields(std::marker::PhantomData))
+}
+
 pub fn json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value)
         .unwrap()
@@ -34,6 +65,9 @@ pub fn json<T: serde::Serialize>(value: &T) -> String {
 }
 pub fn file_digest(path: &Path) -> Result<(String, u64), String> {
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    digest_open_file(&mut f)
+}
+fn digest_open_file(f: &mut std::fs::File) -> Result<(String, u64), String> {
     let mut h = Sha256::new();
     let mut buffer = [0u8; 65536];
     let mut size = 0;
@@ -82,7 +116,7 @@ impl Drop for TempFile {
     }
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DumpEnvelope {
     pub schema: String,
     pub object_key: String,
@@ -118,7 +152,7 @@ pub fn seal_dump(path: &Path, key: &str, secret: &[u8]) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 pub fn verify_dump(path: &Path, key: &str, secret: &[u8], sidecar: &[u8]) -> Result<(), String> {
-    let mut e: DumpEnvelope = serde_json::from_slice(sidecar).map_err(|err| {
+    let Object(mut e) = serde_json::from_slice::<Object<DumpEnvelope>>(sidecar).map_err(|err| {
         let msg = err.to_string();
         if msg.starts_with("trailing characters") {
             return "dump authentication sidecar carries trailing data".into();

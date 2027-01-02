@@ -170,8 +170,25 @@ describe('transfer executor lifecycle edges', () => {
 		await ports.persist.upsertCheckpoint(persistedRow({ state: 'expired', committedBytes: 4 }));
 		const expired = await executor.runTransfer('job-t1');
 		expect(expired.kind).toBe('terminal-expired');
+		await ports.persist.upsertCheckpoint(persistedRow({ state: 'complete' }));
+		expect(await executor.runTransfer('job-t1')).toMatchObject({ kind: 'promoted', checkpoint: { committedBytes: 10 } });
 		// No range request was ever sent for terminal replays.
 		expect(ports.fetchRange).not.toHaveBeenCalled();
+	});
+
+	it('rejects incomplete and misdirected completion receipts before replay', async () => {
+		const ports = createPorts();
+		const executor = createTransferExecutor(ports);
+		const incomplete = persistedRow({ state: 'complete', committedBytes: 4 });
+		await ports.persist.upsertCheckpoint(incomplete);
+		const refused = { kind: 'safe-restart', reason: 'invalid-checkpoint', purged: false };
+		expect(await executor.runTransfer('job-t1')).toEqual(refused);
+		vi.spyOn(ports.persist, 'loadCheckpoint').mockResolvedValueOnce(persistedRow({ jobId: 'job-t2', state: 'complete' }));
+		expect(await executor.runTransfer('job-t1')).toEqual(refused);
+		expect(ports.persist.snapshot()).toEqual([incomplete]);
+		expect(ports.mintTransferToken).not.toHaveBeenCalled();
+		expect(ports.sink.promote).not.toHaveBeenCalled();
+		expect(ports.sink.purge).not.toHaveBeenCalled();
 	});
 
 	it('a blob id that is not a SHA-256 rejects the destination before any mint', async () => {
@@ -184,6 +201,50 @@ describe('transfer executor lifecycle edges', () => {
 });
 
 describe('transfer executor authorization and transport edges', () => {
+	it('keeps a single owner during initial authorization and allows replay after settlement', async () => {
+		const ports = createPorts();
+		const executor = createTransferExecutor(ports);
+		const first = executor.startTransfer(start());
+		const duplicate = executor.startTransfer(start());
+		expect(await duplicate).toEqual({ kind: 'stale-result' });
+		expect((await first).kind).toBe('promoted');
+		expect((await executor.runTransfer('job-t1')).kind).toBe('promoted');
+		expect(ports.fetchRange).toHaveBeenCalledTimes(1);
+		expect(ports.sink.promote).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([1, 2, 3])('honors revocation during authorization read %i before a 503 can schedule retry', async (when) => {
+		const ports = createPorts({
+			fetchRange: vi.fn(async () => ({ ...range206(10), status: 503, bodyByteCount: 0, bodyBytes: undefined })),
+		});
+		const executor = createTransferExecutor(ports);
+		let reads = 0;
+		ports.authorization = async () => {
+			if (++reads === when) await executor.cancelTransfer('job-t1', 'revoked');
+			return { accountId: 'acct-1', deviceId: 'dev-1', policyGeneration: 1 };
+		};
+		expect(await executor.startTransfer(start())).toEqual({ kind: 'paused-admission', reason: 'authExpired' });
+		expect(ports.mintTransferToken).toHaveBeenCalledTimes(when === 1 ? 0 : 1);
+		expect(ports.fetchRange).toHaveBeenCalledTimes(when === 3 ? 1 : 0);
+		expect(ports.persist.snapshot()).toEqual([]);
+		expect(ports.sink.purge).toHaveBeenCalledExactlyOnceWith('job-t1');
+	});
+
+	it.each([2, 3])('rejects a changed device on authorization read %i even at the same generation', async (when) => {
+		let reads = 0;
+		const context = { accountId: 'acct-1', deviceId: 'dev-1', policyGeneration: 1 };
+		const ports = createPorts({
+			authorization: async () => {
+				if (++reads === when) context.deviceId = 'dev-2';
+				return context;
+			},
+		});
+		expect(await createTransferExecutor(ports).startTransfer(start())).toEqual({ kind: 'stale-result' });
+		expect(ports.fetchRange).toHaveBeenCalledTimes(when === 3 ? 1 : 0);
+		expect(ports.sink.openPartial).not.toHaveBeenCalled();
+		expect(ports.persist.snapshot()).toEqual([expect.objectContaining({ state: 'queued', committedBytes: 0 })]);
+	});
+
 	it('a failing mint pauses admission without any state change', async () => {
 		const ports = createPorts({
 			mintTransferToken: vi.fn(async () => {
@@ -278,11 +339,11 @@ describe('transfer executor authorization and transport edges', () => {
 });
 
 describe('transfer executor effect-path edges', () => {
-	it('an accepted range whose body never arrived purges and safe-restarts', async () => {
+	it.each([0, 4, 6])('refuses a %i byte body for a declared five-byte range before writing', async (size) => {
 		const ports = createPorts({
 			fetchRange: vi.fn(async () => ({
-				...range206(10),
-				bodyBytes: new Uint8Array(0),
+				...range206(5),
+				bodyBytes: new Uint8Array(size),
 			})),
 		});
 		const executor = createTransferExecutor(ports);
@@ -439,9 +500,22 @@ describe('transfer executor cancellation scoping', () => {
 });
 
 describe('transfer executor interruption and disposal races', () => {
+	it('does not replay a completion revoked during checkpoint load', async () => {
+		const ports = createPorts();
+		const executor = createTransferExecutor(ports);
+		await ports.persist.upsertCheckpoint(persistedRow({ state: 'complete' }));
+		vi.spyOn(ports.persist, 'loadCheckpoint').mockImplementationOnce(async (jobId) => {
+			const [snapshot] = ports.persist.snapshot();
+			await executor.cancelTransfer(jobId, 'revoked');
+			return snapshot;
+		});
+		expect(await executor.runTransfer('job-t1')).toEqual({ kind: 'paused-admission', reason: 'authExpired' });
+		expect(ports.persist.snapshot()).toEqual([]);
+		expect(ports.fetchRange).not.toHaveBeenCalled();
+	});
+
 	it('a corrupt persisted row (bytes beyond expected size) is refused as a safe restart', async () => {
 		const ports = createPorts();
-		// Fails rowToCheckpoint's cheap structural guard: committed > expected.
 		await ports.persist.upsertCheckpoint(persistedRow({ committedBytes: 50 }));
 		const executor = createTransferExecutor(ports);
 		const outcome = await executor.runTransfer('job-t1');

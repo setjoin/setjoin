@@ -115,6 +115,51 @@ describe('parseSearch', () => {
 		expect(parseSearch('size:2G', mboxes)).toEqual({ minSize: 2 * 1024 ** 3 });
 	});
 
+	// Inbox workflows (#902) allow binary sizes through 1 TiB. Quick filters
+	// and saved searches can reach the query parser before Enter runs the preview.
+	it('keeps raw terabyte bounds when a quick filter is added', () => {
+		expect(parseSearch('larger:0.5t smaller:1TB is:flagged', mboxes)).toEqual({
+			minSize: 549_755_813_888,
+			maxSize: 1_099_511_627_776,
+			hasKeyword: '$flagged',
+		});
+	});
+
+	it('rounds a fractional terabyte in the raw size alias to the nearest byte', () => {
+		expect(parseSearch('size:0.1tB', mboxes)).toEqual({ minSize: 109_951_162_778 });
+		expect(parseSearch('larger:1TB', mboxes)).toEqual({ minSize: 1_099_511_627_776 });
+	});
+
+	it('keeps over-limit terabyte terms as text alongside valid filters', () => {
+		expect(parseSearch('larger:1.5T is:flagged smaller:2TB', mboxes)).toEqual({
+			text: 'larger:1.5T smaller:2TB',
+			hasKeyword: '$flagged',
+		});
+	});
+
+	it('applies the same 1 TiB limit in every unit and preserves invalid bounds as text', () => {
+		const invalid = `larger:1025G smaller:1048577MB size:1073741825K size:1099511627777 size:${'9'.repeat(310)} size:bad`;
+		expect(parseSearch(`larger:1024G smaller:1099511627776 ${invalid}`, mboxes)).toEqual({
+			minSize: 1024 ** 4,
+			maxSize: 1024 ** 4,
+			text: invalid,
+		});
+	});
+
+	it('preserves unrepresentable relative dates without throwing or erasing other filters', () => {
+		const invalid = 'older_than:999999999y newer:3000y';
+		expect(parseSearch(`before:2026-01-01 ${invalid}`, mboxes)).toEqual({
+			before: '2026-01-01',
+			text: invalid,
+		});
+	});
+
+	it('treats inherited object names as unknown keywords', () => {
+		expect(parseSearch('is:constructor is:__proto__', mboxes)).toEqual({
+			text: 'is:constructor is:__proto__',
+		});
+	});
+
 	it('in:/label: are aliases of tag:', () => {
 		expect(parseSearch('in:finance', mboxes)).toEqual({ inMailbox: 'mb9' });
 		expect(parseSearch('label:Projects', mboxes)).toEqual({ inMailbox: 'mb10' });

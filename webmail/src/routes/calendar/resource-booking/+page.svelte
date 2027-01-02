@@ -9,11 +9,12 @@
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
+	import { hasCalendarAppGrant } from '../calendarAppGrant';
 
 	const calendars = 'urn:ietf:params:jmap:calendars';
 	const personalCalendar = $derived.by(() => {
-		const primary = $jmapSession?.primaryAccounts;
-		const accounts = $jmapSession?.accounts;
+		if (!$jmapSession || !Object.hasOwn($jmapSession, 'primaryAccounts') || !Object.hasOwn($jmapSession, 'accounts')) return false;
+		const { primaryAccounts: primary, accounts } = $jmapSession;
 		if (!primary || Array.isArray(primary) || !Object.hasOwn(primary, calendars)) return false;
 		const id = primary[calendars];
 		if (!isPositiveBigIntId(id) || !accounts || Array.isArray(accounts) || !Object.hasOwn(accounts, id)) return false;
@@ -28,12 +29,11 @@
 
 	const uid = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const caps = $derived($jmapSession?.effectiveCapabilities);
-	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
+	const allowed = $derived($authenticated && $sessionResolved
+		&& !!$user && Object.hasOwn($user, 'accountType') && $user.accountType === 'member'
 		&& !$isGuestSession && !$impersonating
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
-		&& !!caps && !Array.isArray(caps) && Object.hasOwn(caps, 'apps')
-		&& !!caps.apps && !Array.isArray(caps.apps) && Object.hasOwn(caps.apps, 'calendar')
+		&& hasCalendarAppGrant($jmapSession)
 		&& $effectiveCaps.enabledApps.includes('calendar') && personalCalendar);
 	const owner = $derived(!checking && allowed
 		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }

@@ -31,15 +31,29 @@ optional primary MailboxPrincipal via `authorize_basic_member` and TxFactory.
 - Groups and Resources use the optional GAL worker pool for organization-wide
   read-only queries. Without that pool, they use the bound user's read
   transaction. Contacts always use the bound user's read transaction.
-- The configured base resolves to the domain entry. A missing naming context
-  returns NoSuchObject. A request for root children returns full OU names.
+- The empty DN supports Base and OneLevel discovery. The configured domain
+  supports Base, OneLevel and Subtree. Its subtree includes the domain,
+  the four OU containers and visible rows in People, Groups, Resources
+  and Contacts order. A missing naming context returns NoSuchObject.
+  Search results leave the matched DN empty.
 - An empty attribute list or `*` selects available user attributes. Named
   lists apply to photos too. Types-only searches omit values. Unknown
-  attributes and unsupported matching rules evaluate to Undefined in SQL,
-  including under NOT. Compare rejects invalid UTF-8 in textual assertions.
-- The People search limit is at most 1,000. A positive page size may lower
-  the limit. The listener does not implement continuation cookies. Truncation
-  returns SizeLimitExceeded and no paging response control.
+  attributes and unsupported matching rules evaluate to Undefined, including
+  under NOT. Compare rejects invalid UTF-8 in textual assertions.
+- Both [generated entries](src/directory.rs) and [SQL rows](src/filter.rs)
+  apply the filter before projection, including for a Base lookup.
+  `objectClass` supports presence and equality against the classes of
+  each entry. Substring and approximate assertions on that attribute
+  evaluate to Undefined, as does an all-empty substring on any attribute.
+  Ordinary text equality matches the entire literal without regard to case,
+  including an empty value. People ANR uses prefix matching. Empty ANR,
+  proxyAddresses and legacyExchangeDN assertions evaluate to Undefined.
+  Text substrings preserve order and anchors, treat `%`,
+  `_` and `\` literally and must match one address for People mail.
+- Containers and rows share one search limit of at most 1,000. A positive
+  size limit or page size may lower it. An exact fill succeeds. One further
+  match in any view causes SizeLimitExceeded with no paging response control.
+  The listener does not implement continuation cookies.
 
 ## Address book policies (EX13-18 Stage B, #1566)
 
@@ -164,6 +178,11 @@ verified TLS. The client decodes whole messages and checks result types,
 diagnostics, membership, projections, ordering, controls, database effects
 and connection reuse. Each authenticated directory script has a separate
 selector. The suite checks complete, unique input membership.
+
+`listener::people_boolean_filter` also checks Base and domain subtree
+filters, alias matching, class selection and overflow across views.
+`listener::totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_password`
+checks guest and hidden-user exclusion on the bound connection.
 
 The [proxy macro tests](../../../bins/setjoind/tests/proxy_address_macros.rs)
 in `setjoind` `suite_misc` use the same database lane to mint a sealed viewer

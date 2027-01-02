@@ -17,6 +17,15 @@ const today = new Date();
 const todayStr = today.toISOString().slice(0, 10);
 
 const mockCalendars = [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }];
+const calendarSession = {
+	username: 'alice@test.local',
+	accounts: { '71': { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
+	primaryAccounts: { 'urn:ietf:params:jmap:mail': '71', 'urn:ietf:params:jmap:calendars': '71' }
+};
+
+function renderCalendar() {
+	return renderAsUser(CalendarPage, undefined, undefined, calendarSession);
+}
 
 const mockEvents = [
 	{
@@ -93,9 +102,7 @@ function setupCalendarTest(): CalendarTestHarness {
 					apiUrl: '/jmap',
 					downloadUrl: '/blobs',
 					uploadUrl: '/blobs',
-					accounts: { a1: { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
-					primaryAccounts: { 'urn:ietf:params:jmap:calendar': 'a1' },
-					username: 'alice@test.local',
+					...calendarSession,
 					capabilities: { 'urn:ietf:params:jmap:core': {} },
 				}),
 				text: async () => '',
@@ -110,12 +117,12 @@ function setupCalendarTest(): CalendarTestHarness {
 					case 'Session':
 						responses.push([
 							name,
-							{ accounts: { a1: { name: 'alice@test.local', isPrimary: true } }, primaryAccounts: {}, capabilities: {} },
+							{ ...calendarSession, capabilities: {} },
 							callId,
 						]);
 						break;
 					case 'Calendar/get':
-						responses.push([name, { list: mockCalendars, state: 's1' }, callId]);
+						responses.push([name, { accountId: '71', list: mockCalendars, state: 's1' }, callId]);
 						break;
 					case 'Identity/get':
 						responses.push([name, { list: [], state: 's1' }, callId]);
@@ -123,12 +130,12 @@ function setupCalendarTest(): CalendarTestHarness {
 					case 'CalendarEvent/query':
 						responses.push([
 							name,
-							{ ids: mockEvents.map((e: { id: string }) => e.id), total: mockEvents.length, position: mockEvents.length },
+							{ accountId: '71', state: 's1', ids: mockEvents.map(e => e.id), total: mockEvents.length, position: 0 },
 							callId,
 						]);
 						break;
 					case 'CalendarEvent/get':
-						responses.push([name, { list: mockEvents, state: 's1' }, callId]);
+						responses.push([name, { accountId: '71', list: mockEvents, state: 's1' }, callId]);
 						break;
 					default:
 						responses.push([name, {}, callId]);
@@ -217,13 +224,13 @@ describe('Calendar Page - Loading States', () => {
 
 	it('mounts calendar page without crashing', async () => {
 		setupCalendarTest();
-		const { container } = await renderAsUser(CalendarPage);
+		const { container } = await renderCalendar();
 		expect(container).toBeTruthy();
 	});
 
 	it('shows events after loading', async () => {
 		setupCalendarTest();
-		await renderAsUser(CalendarPage);
+		await renderCalendar();
 		await waitFor(() => {
 			expect(screen.getByText((c) => c.includes('Meeting with Team'))).toBeTruthy();
 		});
@@ -231,7 +238,7 @@ describe('Calendar Page - Loading States', () => {
 
 	it('renders month view with cells and New event button', async () => {
 		setupCalendarTest();
-		await renderAsUser(CalendarPage);
+		await renderCalendar();
 
 		await waitFor(() => {
 			const cells = document.querySelectorAll('.month-cell');
@@ -249,7 +256,7 @@ describe('Calendar Page - Loading States', () => {
 
 	it('shows Delete button in event detail dialog', async () => {
 		setupCalendarTest();
-		await renderAsUser(CalendarPage);
+		await renderCalendar();
 
 		// Wait for event to render
 		await waitFor(() => {
@@ -269,7 +276,7 @@ describe('Calendar Page - Loading States', () => {
 
 	it('disables RSVP Accept button during handleRsvp', async () => {
 		const fetcher = setupCalendarTest();
-		await renderAsUser(CalendarPage);
+		await renderCalendar();
 
 		await waitFor(() => {
 			expect(screen.getByText((c) => c.includes('Meeting with Team'))).toBeTruthy();
@@ -302,7 +309,7 @@ describe('Calendar Page - Loading States', () => {
 
 	it('disables RSVP Tentative button during handleRsvp', async () => {
 		const fetcher = setupCalendarTest();
-		await renderAsUser(CalendarPage);
+		await renderCalendar();
 
 		await waitFor(() => {
 			expect(screen.getByText((c) => c.includes('Meeting with Team'))).toBeTruthy();
@@ -331,7 +338,7 @@ describe('Calendar Page - Loading States', () => {
 
 	it('disables RSVP Decline button during handleRsvp', async () => {
 		const fetcher = setupCalendarTest();
-		await renderAsUser(CalendarPage);
+		await renderCalendar();
 
 		await waitFor(() => {
 			expect(screen.getByText((c) => c.includes('Meeting with Team'))).toBeTruthy();

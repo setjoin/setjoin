@@ -1,6 +1,7 @@
 // SchedulingStore — client-side scheduling assistant state (Roadmap 3.4)
 // Uses Svelte 5 $state runes. All mutual free-slot computation is client-side.
 
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type {
 	BusyInterval,
 	MutualFreeSlot,
@@ -37,15 +38,20 @@ export interface BucketSlot {
 
 // ── Helpers ──
 
-/** Format a Date as ISO 8601 without milliseconds (e.g. 2026-06-01T08:00:00Z). */
-function isoNoMs(d: Date): string {
-	const y = d.getUTCFullYear();
-	const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
-	const day = String(d.getUTCDate()).padStart(2, '0');
-	const h = String(d.getUTCHours()).padStart(2, '0');
-	const mi = String(d.getUTCMinutes()).padStart(2, '0');
-	const s = String(d.getUTCSeconds()).padStart(2, '0');
-	return `${y}-${mo}-${day}T${h}:${mi}:${s}Z`;
+function isoBoundary(ms: number): string {
+	return new SvelteDate(ms).toISOString().replace('.000Z', 'Z');
+}
+
+function validBoundary(value: string): boolean {
+	const date = typeof value === 'string' &&
+		/^(\d{4}-\d{2}-(\d{2}))(?:T(?:[01]\d|2[0-3]):\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(value);
+	// Check the written day before applying any offset. Date.parse rolls February 30 into March.
+	return !!date && new SvelteDate(date[1] + 'T00:00:00Z').getUTCDate() === Number(date[2]);
+}
+
+function validInterval(interval: TimeRange): boolean {
+	return validBoundary(interval?.start) && validBoundary(interval.end) &&
+		Date.parse(interval.start) < Date.parse(interval.end);
 }
 
 // ── Pure Algorithm Functions ──
@@ -55,16 +61,16 @@ function isoNoMs(d: Date): string {
 export function mergeIntervals(intervals: BusyInterval[]): BusyInterval[] {
 	if (intervals.length === 0) return [];
 
-	const sorted = [...intervals].sort((a, b) => a.start.localeCompare(b.start));
+	const sorted = [...intervals].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
 	const merged: BusyInterval[] = [{ ...sorted[0] }];
 
 	for (let i = 1; i < sorted.length; i++) {
 		const last = merged[merged.length - 1];
 		const cur = sorted[i];
 
-		if (cur.start <= last.end) {
+		if (Date.parse(cur.start) <= Date.parse(last.end)) {
 			// Overlapping or adjacent — extend
-			if (cur.end > last.end) {
+			if (Date.parse(cur.end) > Date.parse(last.end)) {
 				last.end = cur.end;
 			}
 			// Busy status wins over tentative
@@ -81,7 +87,7 @@ export function mergeIntervals(intervals: BusyInterval[]): BusyInterval[] {
 
 /**
  * Split a time range into fixed-size buckets and mark each bucket
- * as free, busy, or tentative based on the provided merged busy intervals.
+ * as free, busy, or tentative based on intervals overlapping that bucket.
  */
 export function toBuckets(
 	busyIntervals: BusyInterval[],
@@ -89,30 +95,31 @@ export function toBuckets(
 	rangeEnd: string,
 	bucketMinutes: number = GRID_BUCKET_MINUTES
 ): BucketSlot[] {
-	const merged = mergeIntervals(busyIntervals);
+	if (!Number.isSafeInteger(bucketMinutes * 60) || bucketMinutes <= 0 ||
+		!validInterval({ start: rangeStart, end: rangeEnd }) ||
+		!Array.isArray(busyIntervals) || !busyIntervals.every(validInterval)) return [];
 	const buckets: BucketSlot[] = [];
 	const bucketMs = bucketMinutes * 60 * 1000;
-	const startTime = new Date(rangeStart).getTime();
-	const endTime = new Date(rangeEnd).getTime();
+	const startTime = Date.parse(rangeStart);
+	const endTime = Date.parse(rangeEnd);
 
 	for (let t = startTime; t < endTime; t += bucketMs) {
-		const bucketStart = isoNoMs(new Date(t));
-		const bucketEnd = isoNoMs(new Date(t + bucketMs));
+		const end = Math.min(t + bucketMs, endTime);
 
 		let status: BucketSlot['status'] = 'free';
 
-		for (const interval of merged) {
-			const ivStart = new Date(interval.start).getTime();
-			const ivEnd = new Date(interval.end).getTime();
+		for (const interval of busyIntervals) {
+			const ivStart = Date.parse(interval.start);
+			const ivEnd = Date.parse(interval.end);
 
 			// Bucket overlaps busy interval if bucket start < iv end AND bucket end > iv start
-			if (t < ivEnd && t + bucketMs > ivStart) {
+			if (t < ivEnd && end > ivStart) {
 				status = interval.status === 'tentative' ? 'tentative' : 'busy';
-				break;
+				if (status === 'busy') break;
 			}
 		}
 
-		buckets.push({ start: bucketStart, end: bucketEnd, status });
+		buckets.push({ start: isoBoundary(t), end: isoBoundary(end), status });
 	}
 
 	return buckets;
@@ -132,24 +139,25 @@ export function toBuckets(
  */
 export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 	const { attendees, timeRange, selectedRoom } = state;
+	if (!validInterval(timeRange)) return [];
 	const bucketMinutes = GRID_BUCKET_MINUTES;
 
 	// Union all attendee busy intervals
 	const allAttendeeBusy: BusyInterval[] = [];
 	for (const intervals of attendees.values()) {
+		if (!Array.isArray(intervals)) return [];
 		allAttendeeBusy.push(...intervals);
 	}
+	const roomBusy = selectedRoom ? selectedRoom.busyIntervals : [];
+	if (!allAttendeeBusy.every(validInterval) || !Array.isArray(roomBusy) || !roomBusy.every(validInterval)) return [];
 	const mergedAttendeeBusy = mergeIntervals(allAttendeeBusy);
-
-	// Room busy intervals
-	const roomBusy = selectedRoom?.busyIntervals ?? [];
 	const mergedRoomBusy = roomBusy.length > 0 ? mergeIntervals(roomBusy) : [];
 
 	// Build continuum buckets
 	const bucketMs = bucketMinutes * 60 * 1000;
-	const startTime = new Date(timeRange.start).getTime();
-	const endTime = new Date(timeRange.end).getTime();
-	const totalBuckets = Math.floor((endTime - startTime) / bucketMs);
+	const startTime = Date.parse(timeRange.start);
+	const endTime = Date.parse(timeRange.end);
+	const totalBuckets = Math.ceil((endTime - startTime) / bucketMs);
 
 	if (totalBuckets <= 0) return [];
 
@@ -158,12 +166,12 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 
 	for (let i = 0; i < totalBuckets; i++) {
 		const t = startTime + i * bucketMs;
-		const bt = t + bucketMs;
+		const bt = Math.min(t + bucketMs, endTime);
 
 		let attendeeFree = true;
 		for (const iv of mergedAttendeeBusy) {
-			const ivStart = new Date(iv.start).getTime();
-			const ivEnd = new Date(iv.end).getTime();
+			const ivStart = Date.parse(iv.start);
+			const ivEnd = Date.parse(iv.end);
 			if (t < ivEnd && bt > ivStart) {
 				attendeeFree = false;
 				break;
@@ -173,8 +181,8 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 		let roomFree = true;
 		if (selectedRoom) {
 			for (const iv of mergedRoomBusy) {
-				const ivStart = new Date(iv.start).getTime();
-				const ivEnd = new Date(iv.end).getTime();
+				const ivStart = Date.parse(iv.start);
+				const ivEnd = Date.parse(iv.end);
 				if (t < ivEnd && bt > ivStart) {
 					roomFree = false;
 					break;
@@ -215,13 +223,14 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 		}
 
 		// End the run: [runStart, i)
-		const runEnd = i;
-		const durMinutes = (runEnd - runStart) * bucketMinutes;
+		const runStartMs = startTime + runStart * bucketMs;
+		const runEndMs = Math.min(startTime + i * bucketMs, endTime);
+		const durMinutes = (runEndMs - runStartMs) / 60_000;
 
 		// Only emit if duration >= MIN_SLOT_MINUTES (15 min)
 		if (durMinutes >= MIN_SLOT_MINUTES) {
-			const slotStart = isoNoMs(new Date(startTime + runStart * bucketMs));
-			const slotEnd = isoNoMs(new Date(startTime + runEnd * bucketMs));
+			const slotStart = isoBoundary(runStartMs);
+			const slotEnd = isoBoundary(runEndMs);
 			slots.push({
 				start: slotStart,
 				end: slotEnd,
@@ -244,10 +253,10 @@ export function computeMutualFree(state: SchedulingState): MutualFreeSlot[] {
 
 /** Generate a default time range centered on today, 08:00–18:00 local. */
 function defaultTimeRange(): TimeRange {
-	const now = new Date();
-	const start = new Date(now);
+	const now = Date.now();
+	const start = new SvelteDate(now);
 	start.setHours(8, 0, 0, 0);
-	const end = new Date(now);
+	const end = new SvelteDate(now);
 	end.setHours(18, 0, 0, 0);
 	return { start: start.toISOString(), end: end.toISOString() };
 }
@@ -262,14 +271,14 @@ export {
 
 export class SchedulingStore {
 	// ── $state fields ──
-	attendees: Map<string, BusyInterval[]> = $state(new Map());
+	attendees: Map<string, BusyInterval[]> = $state.raw(new SvelteMap<string, BusyInterval[]>());
 	timeRange: TimeRange = $state(defaultTimeRange());
 	selectedRoom: SelectedRoom | null = $state(null);
 	durationMinutes: number = $state(DEFAULT_DURATION_MINUTES);
 	roomFilters: RoomFilter = $state({
 		minCapacity: 0,
 		maxCapacity: 1000,
-		equipment: new Set(),
+		equipment: new SvelteSet<string>(),
 		location: ''
 	});
 	loading: boolean = $state(false);
@@ -313,6 +322,8 @@ export class SchedulingStore {
 			this.roomFilters.minCapacity = 0;
 		} else if (key === 'maxCapacity' && typeof value === 'number' && value <= 0) {
 			this.roomFilters.maxCapacity = 1000;
+		} else if (key === 'equipment' && typeof value === 'object') {
+			this.roomFilters.equipment = new SvelteSet(value);
 		} else {
 			(this.roomFilters as unknown as Record<string, unknown>)[key] = value;
 		}
@@ -328,14 +339,14 @@ export class SchedulingStore {
 	}
 
 	reset(): void {
-		this.attendees = new Map();
+		this.attendees = new SvelteMap<string, BusyInterval[]>();
 		this.timeRange = defaultTimeRange();
 		this.selectedRoom = null;
 		this.durationMinutes = DEFAULT_DURATION_MINUTES;
 		this.roomFilters = {
 			minCapacity: 0,
 			maxCapacity: 1000,
-			equipment: new Set(),
+			equipment: new SvelteSet<string>(),
 			location: ''
 		};
 		this.loading = false;

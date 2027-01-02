@@ -32,8 +32,8 @@ describe('paneMode', () => {
 	it('picks image for a non-svg image content type', () => {
 		expect(paneMode({ contentType: 'image/png', previewStatus: 'none' }, 'x.png')).toBe('image');
 	});
-	it('never picks image for svg (routes to metadataOnly — no sandboxed pane here)', () => {
-		expect(paneMode({ contentType: 'image/svg+xml', previewStatus: 'none' }, 'x.svg')).toBe('metadataOnly');
+	it.each(['image/svg+xml', 'image/svg+xml; charset=UTF-8', 'image/SVG+XML'])('keeps %s metadata-only', (contentType) => {
+		expect(paneMode({ contentType, previewStatus: 'none' }, 'x.svg')).toBe('metadataOnly');
 	});
 	it('picks text for a text/* content type', () => {
 		expect(paneMode({ contentType: 'text/csv', previewStatus: 'none' }, 'x.csv')).toBe('text');
@@ -108,6 +108,7 @@ describe('CompareView', () => {
 
 	it('always renders the metadata diff table: size, author, note, date, labels, identical/differs', () => {
 		render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, size: 1024, sha256: 'a'.repeat(64) }),
 			right: version({ id: 2, size: 2048, sha256: 'b'.repeat(64) }),
 			fileName: 'notes.txt',
@@ -125,6 +126,7 @@ describe('CompareView', () => {
 		httpRequest.mockResolvedValueOnce({ status: 200, blob: async () => new Blob(['image']) })
 			.mockRejectedValueOnce({ status });
 		const { container } = render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, contentType: 'image/png', authorName: 'Rowan' }),
 			right: version({ id: 2, contentType: 'image/png', authorName: null }),
 			fileName: 'image.png', onSessionExpired,
@@ -139,8 +141,26 @@ describe('CompareView', () => {
 		expect(revokedUrls).toEqual(createdUrls);
 	});
 
+	it.each([204, 206])('rejects an incomplete Office rendition (%s) and releases the other pane', async status => {
+		const blob = vi.fn(async () => new Blob(['partial']));
+		httpRequest.mockResolvedValueOnce({ status: 200, blob: async () => new Blob(['pdf']) })
+			.mockResolvedValueOnce({ status, blob });
+		const { container } = render(CompareView, {
+			classification: 'secure',
+			left: version({ id: 1, contentType: 'application/msword', previewStatus: 'ready' }),
+			right: version({ id: 2, contentType: 'application/msword', previewStatus: 'ready' }),
+			fileName: 'report.doc',
+		});
+		await screen.findByText('Preview not available — comparing details only.');
+		expect(blob).not.toHaveBeenCalled();
+		expect(container.querySelector('embed')).toBeNull();
+		expect(createdUrls).toHaveLength(1);
+		expect(revokedUrls).toEqual(createdUrls);
+	});
+
 	it('shows "Identical content" when both sides share a sha256', () => {
 		render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, sha256: 'a'.repeat(64) }),
 			right: version({ id: 2, sha256: 'a'.repeat(64) }),
 			fileName: 'notes.txt',
@@ -148,9 +168,32 @@ describe('CompareView', () => {
 		expect(screen.getByText('Identical content')).toBeTruthy();
 	});
 
+	it.each(['secure', 'gxp'] as const)('compares %s originals by metadata and fetches only Office renditions', async (classification) => {
+		const pair = (contentType: string) => ({
+			left: version({ id: 1, contentType, previewStatus: 'ready' }),
+			right: version({ id: 2, contentType, previewStatus: 'ready' }),
+		});
+		const { rerender, container } = render(CompareView, {
+			classification, ...pair('image/png'), fileName: 'photo.png',
+		});
+		expect(screen.getByText('Preview not available — comparing details only.')).toBeTruthy();
+		await rerender({ ...pair('text/plain'), fileName: 'notes.txt' });
+		expect(screen.getByText('Preview not available — comparing details only.')).toBeTruthy();
+		expect(httpRequest).not.toHaveBeenCalled();
+
+		httpRequest.mockResolvedValue({ status: 200, blob: async () => new Blob(['pdf'], { type: 'application/pdf' }) });
+		await rerender({ ...pair('application/msword'), fileName: 'report.doc' });
+		await vi.waitFor(() => expect(createdUrls).toHaveLength(2));
+		expect(container.querySelectorAll('embed')).toHaveLength(2);
+		expect(httpRequest.mock.calls.map(([url]) => url)).toEqual([
+			'/api/drive/versions/1/preview', '/api/drive/versions/2/preview',
+		]);
+	});
+
 	it('renders side-by-side <img> panes for two images', async () => {
 		httpRequest.mockResolvedValue({ status: 200, blob: async () => new Blob(['x'], { type: 'image/png' }) });
 		const { container } = render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, contentType: 'image/png' }),
 			right: version({ id: 2, contentType: 'image/png' }),
 			fileName: 'photo.png',
@@ -162,6 +205,7 @@ describe('CompareView', () => {
 		const gate = deferred<FakeRes>();
 		httpRequest.mockReturnValue(gate.promise);
 		const { container, unmount } = render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, contentType: 'image/png' }),
 			right: version({ id: 2, contentType: 'image/png' }),
 			fileName: 'photo.png',
@@ -183,6 +227,7 @@ describe('CompareView', () => {
 			}),
 		);
 		const { unmount } = render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, contentType: 'image/png' }),
 			right: version({ id: 2, contentType: 'image/png' }),
 			fileName: 'photo.png',
@@ -205,6 +250,7 @@ describe('CompareView', () => {
 			return gate.promise;
 		});
 		const { container, rerender, unmount } = render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, contentType: 'image/png' }),
 			right: version({ id: 2, contentType: 'image/png' }),
 			fileName: 'data',
@@ -242,6 +288,7 @@ describe('CompareView', () => {
 			url.includes('/versions/1/') ? leftGate.promise : rightGate.promise,
 		);
 		const { container } = render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, contentType: 'application/msword', previewStatus: 'ready' }),
 			right: version({ id: 2, contentType: 'application/msword', previewStatus: 'ready' }),
 			fileName: 'report.doc',
@@ -259,6 +306,7 @@ describe('CompareView', () => {
 
 	it('office pane not ready on either side: degrades to metadata-only with the noPreview note', () => {
 		render(CompareView, {
+			classification: 'regular',
 			left: version({ id: 1, contentType: 'application/msword', previewStatus: 'none' }),
 			right: version({ id: 2, contentType: 'application/msword', previewStatus: 'none' }),
 			fileName: 'report.doc',

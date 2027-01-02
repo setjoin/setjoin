@@ -12,7 +12,7 @@ use crate::{
         MAX_RESPONSE_BYTES,
     },
     parse_reducer_json, parse_reducer_json_owned, record_agent_audit, sha256_hex, sql,
-    unwrap_user_outcome, user_envelope, AgentError,
+    unwrap_user_outcome, user_envelope, AgentError, AuditTarget,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AgentPrincipal, TxFactory};
@@ -26,18 +26,20 @@ use tokio::sync::mpsc;
 
 pub const MAX_DRIVE_DRAFT_BYTES: usize = 256 * 1024;
 
+pub type OpenChunkStream<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::Receiver<Result<Vec<u8>, String>>, AgentError>>
+            + Send
+            + 'a,
+    >,
+>;
+
 pub trait DriveBlobReader: Send + Sync {
     fn open_chunk_stream<'a>(
         &'a self,
         storage_ref: &'a str,
         size_bytes: u64,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<mpsc::Receiver<Result<Vec<u8>, String>>, AgentError>>
-                + Send
-                + 'a,
-        >,
-    >;
+    ) -> OpenChunkStream<'a>;
 }
 
 pub trait DriveBlobWriter: Send + Sync {
@@ -55,6 +57,33 @@ struct ChunkRef {
     size: u64,
 }
 
+fn read_manifest(meta: &Value) -> Result<(i64, Vec<ChunkRef>), AgentError> {
+    let invalid = || AgentError::Unavailable("invalid drive file manifest".into());
+    let size_bytes = meta["sizeBytes"].as_i64().ok_or_else(invalid)?;
+    let mut remaining = u64::try_from(size_bytes).map_err(|_| invalid())?;
+    if remaining == 0 && meta["manifest"].is_null() {
+        return Ok((0, Vec::new()));
+    }
+    let chunks = meta["manifest"].as_array().ok_or_else(invalid)?;
+    let mut manifest = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let key = chunk["key"]
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(invalid)?;
+        let size = chunk["size"].as_u64().ok_or_else(invalid)?;
+        remaining = remaining.checked_sub(size).ok_or_else(invalid)?;
+        manifest.push(ChunkRef {
+            key: key.to_owned(),
+            size,
+        });
+    }
+    if remaining != 0 {
+        return Err(invalid());
+    }
+    Ok((size_bytes, manifest))
+}
+
 async fn require_drive_read_scope(
     tx: &TxFactory,
     agent: &AgentPrincipal,
@@ -69,8 +98,7 @@ async fn require_drive_read_scope(
         tx,
         agent,
         tool_name,
-        Some("drive"),
-        &[],
+        AuditTarget(Some("drive"), &[]),
         "denied",
         &json!({
             "reason": "missing_scope",
@@ -132,8 +160,7 @@ pub async fn drive_search(
                 tx,
                 agent,
                 "drive_search",
-                Some("drive_space"),
-                &ids,
+                AuditTarget(Some("drive_space"), &ids),
                 "error",
                 &json!({"reason": "not_found", "transport": transport}),
                 client_ip,
@@ -150,8 +177,7 @@ pub async fn drive_search(
                 tx,
                 agent,
                 "drive_search",
-                Some("drive_space"),
-                &ids,
+                AuditTarget(Some("drive_space"), &ids),
                 "denied",
                 &json!({"reason": "excluded_space", "transport": transport}),
                 client_ip,
@@ -243,7 +269,7 @@ pub async fn drive_search(
         truncated: false,
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
+    while serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_RESPONSE_BYTES)
         && !resp.items.is_empty()
     {
         resp.items.pop();
@@ -256,8 +282,7 @@ pub async fn drive_search(
         tx,
         agent,
         "drive_search",
-        Some("drive_node"),
-        &target_ids,
+        AuditTarget(Some("drive_node"), &target_ids),
         "ok",
         &json!({
             "space_id": req.space_id,
@@ -312,8 +337,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str],
+                AuditTarget(Some("drive_file"), &[node_str]),
                 "error",
                 &json!({"reason": "not_found", "transport": transport}),
                 client_ip,
@@ -326,8 +350,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str],
+                AuditTarget(Some("drive_file"), &[node_str]),
                 "denied",
                 &json!({"reason": "excluded_space", "transport": transport}),
                 client_ip,
@@ -342,8 +365,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_node"),
-                &[node_str],
+                AuditTarget(Some("drive_node"), &[node_str]),
                 "error",
                 &json!({"reason": "not_file", "transport": transport}),
                 client_ip,
@@ -358,8 +380,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str],
+                AuditTarget(Some("drive_file"), &[node_str]),
                 "denied",
                 &json!({"reason": "download_forbidden", "transport": transport}),
                 client_ip,
@@ -394,9 +415,7 @@ pub async fn drive_read_text(
         .get("contentType")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
         .to_owned();
-    let size_bytes = meta.get("sizeBytes").and_then(Value::as_i64).unwrap_or(0);
     let audit_reads = meta
         .get("auditReads")
         .and_then(Value::as_bool)
@@ -407,8 +426,7 @@ pub async fn drive_read_text(
             tx,
             agent,
             "drive_read_text",
-            Some("drive_file"),
-            &[node_str, ver_id_str],
+            AuditTarget(Some("drive_file"), &[node_str, ver_id_str]),
             "denied",
             &json!({
                 "reason": "unsupported_or_binary_type",
@@ -423,17 +441,7 @@ pub async fn drive_read_text(
         ));
     }
 
-    let manifest: Vec<ChunkRef> = meta
-        .get("manifest")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| {
-            let key = c.get("key").and_then(Value::as_str)?.to_owned();
-            let size = c.get("size").and_then(Value::as_i64).unwrap_or(0).max(0) as u64;
-            Some(ChunkRef { key, size })
-        })
-        .collect();
+    let (size_bytes, manifest) = read_manifest(&meta)?;
 
     let Some(blobs) = blobs else {
         return Err(AgentError::Unavailable(
@@ -456,8 +464,7 @@ pub async fn drive_read_text(
                 tx,
                 agent,
                 "drive_read_text",
-                Some("drive_file"),
-                &[node_str, ver_id_str],
+                AuditTarget(Some("drive_file"), &[node_str, ver_id_str]),
                 "error",
                 &json!({"reason": "stream_or_binary_rejected", "transport": transport}),
                 client_ip,
@@ -490,8 +497,7 @@ pub async fn drive_read_text(
         tx,
         agent,
         "drive_read_text",
-        Some("drive_file"),
-        &[node_str.clone(), ver_id_str.clone()],
+        AuditTarget(Some("drive_file"), &[node_str.clone(), ver_id_str.clone()]),
         "ok",
         &json!({
             "space_id": space_id,
@@ -535,16 +541,16 @@ async fn stream_and_frame_drive_text(
             break;
         }
         let mut rx = blobs.open_chunk_stream(&chunk.key, chunk.size).await?;
+        let mut bytes_left = chunk.size;
         while let Some(item) = rx.recv().await {
             let bytes =
                 item.map_err(|e| AgentError::Unavailable(format!("drive blob stream error: {e}")))?;
             if bytes.is_empty() {
                 continue;
             }
-            if buf.len() >= stream_cap {
-                stream_truncated = true;
-                break 'chunks;
-            }
+            bytes_left = bytes_left
+                .checked_sub(bytes.len() as u64)
+                .ok_or_else(|| AgentError::Unavailable("oversized drive chunk".into()))?;
             let remaining = stream_cap - buf.len();
             let take = bytes.len().min(remaining);
             if bytes[..take].contains(&0) {
@@ -553,10 +559,13 @@ async fn stream_and_frame_drive_text(
                 ));
             }
             buf.extend_from_slice(&bytes[..take]);
-            if bytes.len() > take {
+            if bytes.len() > take || (buf.len() == stream_cap && bytes_left > 0) {
                 stream_truncated = true;
                 break 'chunks;
             }
+        }
+        if bytes_left != 0 {
+            return Err(AgentError::Unavailable("incomplete drive chunk".into()));
         }
     }
 
@@ -592,9 +601,14 @@ async fn stream_and_frame_drive_text(
     Ok(env)
 }
 
-fn validate_drive_draft_input(
-    req: &AgentDriveWriteDraftRequest,
-) -> Result<(Option<i64>, Option<i64>, Option<String>, Option<String>), AgentError> {
+struct DriveDraft {
+    node_id: Option<i64>,
+    base_version: Option<i64>,
+    name: Option<String>,
+    content_type: Option<String>,
+}
+
+fn validate_drive_draft_input(req: &AgentDriveWriteDraftRequest) -> Result<DriveDraft, AgentError> {
     let bytes = req.content.as_bytes();
     if bytes.len() > MAX_DRIVE_DRAFT_BYTES {
         return Err(AgentError::InvalidArgument(
@@ -607,21 +621,11 @@ fn validate_drive_draft_input(
         ));
     }
 
-    let node_id_opt = match req
-        .node_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let node_id_opt = match req.node_id.as_deref() {
         Some(raw) => Some(crate::parse_positive_id_str(raw, "nodeId")?),
         None => None,
     };
-    let base_version_opt = match req
-        .base_version_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let base_version_opt = match req.base_version_id.as_deref() {
         Some(raw) => Some(crate::parse_positive_id_str(raw, "baseVersionId")?),
         None => None,
     };
@@ -656,8 +660,7 @@ fn validate_drive_draft_input(
         ));
     }
 
-    let content_type_opt = non_empty_opt(req.content_type.as_deref());
-    if let Some(ct) = &content_type_opt {
+    if let Some(ct) = req.content_type.as_deref() {
         if !is_allowed_text_file(name_opt.as_deref(), ct) {
             return Err(AgentError::InvalidArgument(
                 "unsupported or executable Drive draft file type".into(),
@@ -671,7 +674,13 @@ fn validate_drive_draft_input(
         }
     }
 
-    Ok((node_id_opt, base_version_opt, name_opt, content_type_opt))
+    let content_type_opt = non_empty_opt(req.content_type.as_deref());
+    Ok(DriveDraft {
+        node_id: node_id_opt,
+        base_version: base_version_opt,
+        name: name_opt,
+        content_type: content_type_opt,
+    })
 }
 
 pub async fn drive_write_draft(
@@ -687,8 +696,7 @@ pub async fn drive_write_draft(
             tx,
             agent,
             "drive_write_draft",
-            Some("drive_node"),
-            &[],
+            AuditTarget(Some("drive_node"), &[]),
             "denied",
             &json!({
                 "reason": "missing_scope",
@@ -703,8 +711,12 @@ pub async fn drive_write_draft(
         ));
     }
 
-    let (node_id_opt, base_version_opt, name_opt, content_type_opt) =
-        validate_drive_draft_input(&req)?;
+    let DriveDraft {
+        node_id: node_id_opt,
+        base_version: base_version_opt,
+        name: name_opt,
+        content_type: content_type_opt,
+    } = validate_drive_draft_input(&req)?;
 
     let uid = agent.user().get();
     let preflight_rows = tx
@@ -729,8 +741,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -745,8 +756,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "forbidden", "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -776,8 +786,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "error",
                 &json!({"reason": other, "transport": transport}),
                 client_ip,
@@ -806,8 +815,7 @@ pub async fn drive_write_draft(
             tx,
             agent,
             "drive_write_draft",
-            Some("drive_node"),
-            &audit_targets,
+            AuditTarget(Some("drive_node"), &audit_targets),
             "denied",
             &json!({"reason": "disallowed_file_type", "transport": transport}),
             client_ip,
@@ -905,8 +913,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                std::slice::from_ref(&node_id),
+                AuditTarget(Some("drive_node"), std::slice::from_ref(&node_id)),
                 "ok",
                 &json!({
                     "space_id": space_id,
@@ -936,8 +943,7 @@ pub async fn drive_write_draft(
                 tx,
                 agent,
                 "drive_write_draft",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "transport": transport}),
                 client_ip,
@@ -972,8 +978,7 @@ async fn require_drive_act_scope(
         tx,
         agent,
         tool_name,
-        Some(target_type),
-        &[],
+        AuditTarget(Some(target_type), &[]),
         "denied",
         &json!({
             "reason": "missing_scope",
@@ -986,16 +991,21 @@ async fn require_drive_act_scope(
     Err(AgentError::Forbidden("missing drive:act scope".into()))
 }
 
-fn validate_drive_share_input(
-    req: &AgentDriveShareRequest,
-) -> Result<(Option<i64>, String, Option<String>, Option<i64>), AgentError> {
+struct DriveShare {
+    folder_id: Option<i64>,
+    role: String,
+    grantee_email: Option<String>,
+    grantee_user_id: Option<i64>,
+}
+
+fn validate_drive_share_input(req: &AgentDriveShareRequest) -> Result<DriveShare, AgentError> {
     if req.space_id <= 0 {
         return Err(AgentError::InvalidArgument(
             "spaceId must be a positive integer".into(),
         ));
     }
-    let folder_id_opt = match non_empty_opt(req.folder_node_id.as_deref()) {
-        Some(raw) => Some(crate::parse_positive_id_str(&raw, "folderNodeId")?),
+    let folder_id_opt = match req.folder_node_id.as_deref() {
+        Some(raw) => Some(crate::parse_positive_id_str(raw, "folderNodeId")?),
         None => None,
     };
     let role = req.role.trim().to_ascii_lowercase();
@@ -1031,12 +1041,33 @@ fn validate_drive_share_input(
             "granteeEmail or granteeUserId is required".into(),
         ));
     }
-    Ok((folder_id_opt, role, grantee_email_opt, req.grantee_user_id))
+    Ok(DriveShare {
+        folder_id: folder_id_opt,
+        role,
+        grantee_email: grantee_email_opt,
+        grantee_user_id: req.grantee_user_id,
+    })
+}
+
+fn checked_share_folder(
+    requested: Option<i64>,
+    precheck: &Value,
+) -> Result<Option<(&str, &str)>, AgentError> {
+    match (requested, &precheck["folderNodeId"]) {
+        (None, Value::Null) => Ok(None),
+        (Some(id), Value::String(actual)) if actual == &id.to_string() => Ok(Some((
+            actual,
+            precheck["folderName"].as_str().unwrap_or(""),
+        ))),
+        _ => Err(AgentError::Unavailable(
+            "unexpected Drive share target".into(),
+        )),
+    }
 }
 
 fn build_drive_share_summary(
     space_name: &str,
-    folder_name: Option<&str>,
+    folder: Option<(&str, &str)>,
     grantee_email: &str,
     role: &str,
     requires_org_approval: bool,
@@ -1048,10 +1079,16 @@ fn build_drive_share_summary(
     } else {
         ""
     };
-    match folder_name.map(sanitize_plain_text).filter(|s| !s.is_empty()) {
-        Some(clean_folder) => format!(
-            "Share folder \"{clean_folder}\" in Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
-        ),
+    match folder {
+        Some((id, name)) => {
+            let mut clean_folder = sanitize_plain_text(name);
+            if clean_folder.is_empty() {
+                clean_folder = format!("#{id}");
+            }
+            format!(
+                "Share folder \"{clean_folder}\" in Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
+            )
+        }
         None => format!(
             "Share Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
         ),
@@ -1076,8 +1113,12 @@ pub async fn drive_share(
         transport,
     )
     .await?;
-    let (folder_id_opt, role, grantee_email_opt, grantee_uid_opt) =
-        validate_drive_share_input(&req)?;
+    let DriveShare {
+        folder_id: folder_id_opt,
+        role,
+        grantee_email: grantee_email_opt,
+        grantee_user_id: grantee_uid_opt,
+    } = validate_drive_share_input(&req)?;
 
     let uid = agent.user().get();
     let rows = tx
@@ -1105,8 +1146,7 @@ pub async fn drive_share(
                 tx,
                 agent,
                 "drive_share",
-                Some("drive_space"),
-                &audit_targets,
+                AuditTarget(Some("drive_space"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -1125,8 +1165,7 @@ pub async fn drive_share(
                 tx,
                 agent,
                 "drive_share",
-                Some("drive_space"),
-                &audit_targets,
+                AuditTarget(Some("drive_space"), &audit_targets),
                 "denied",
                 &json!({"reason": reason, "space_id": req.space_id, "transport": transport}),
                 client_ip,
@@ -1163,14 +1202,7 @@ pub async fn drive_share(
         .get("spaceName")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let folder_node_id = precheck
-        .get("folderNodeId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let folder_name = precheck
-        .get("folderName")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let folder = checked_share_folder(folder_id_opt, &precheck)?;
     let grantee_uid = precheck
         .get("granteeUserId")
         .and_then(Value::as_i64)
@@ -1190,7 +1222,7 @@ pub async fn drive_share(
 
     let summary = build_drive_share_summary(
         space_name,
-        folder_name.as_deref(),
+        folder,
         grantee_email,
         &role,
         requires_org_approval,
@@ -1202,10 +1234,8 @@ pub async fn drive_share(
         "spaceName".into(),
         Value::String(sanitize_plain_text(space_name)),
     );
-    if let Some(fid) = &folder_node_id {
-        payload.insert("folderNodeId".into(), Value::String(fid.clone()));
-    }
-    if let Some(fname) = &folder_name {
+    if let Some((fid, fname)) = folder {
+        payload.insert("folderNodeId".into(), Value::String(fid.to_owned()));
         payload.insert(
             "folderName".into(),
             Value::String(sanitize_plain_text(fname)),
@@ -1316,8 +1346,7 @@ pub async fn drive_delete(
                 tx,
                 agent,
                 "drive_delete",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": "excluded_space", "node_id": node_id, "transport": transport}),
                 client_ip,
@@ -1336,8 +1365,7 @@ pub async fn drive_delete(
                 tx,
                 agent,
                 "drive_delete",
-                Some("drive_node"),
-                &audit_targets,
+                AuditTarget(Some("drive_node"), &audit_targets),
                 "denied",
                 &json!({"reason": reason, "node_id": node_id, "transport": transport}),
                 client_ip,
@@ -1436,13 +1464,7 @@ mod tests {
             &'a self,
             _storage_ref: &'a str,
             _size_bytes: u64,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<mpsc::Receiver<Result<Vec<u8>, String>>, AgentError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
+        ) -> OpenChunkStream<'a> {
             let opened = self.chunks_opened.clone();
             let payload = self.chunk_bytes.clone();
             Box::pin(async move {
@@ -1503,6 +1525,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drive_manifest_requires_every_chunk_and_the_exact_file_size() {
+        let mut meta = json!({
+            "sizeBytes": 5,
+            "manifest": [{"key":"first","size":2}, {"key":"second","size":3}]
+        });
+        let (size, chunks) = read_manifest(&meta).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].key, "second");
+        for size in [json!(4), json!(6), json!(-1), Value::Null] {
+            meta["sizeBytes"] = size;
+            assert!(matches!(
+                read_manifest(&meta),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+        meta["sizeBytes"] = json!(2);
+        for malformed in [
+            json!({"size":0}),
+            json!({"key":"second"}),
+            json!({"key":"second","size":-1}),
+            json!({"key":"second","size":u64::MAX}),
+        ] {
+            meta["manifest"][1] = malformed;
+            assert!(matches!(
+                read_manifest(&meta),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+        assert!(read_manifest(&json!({"sizeBytes":1})).is_err());
+        assert!(read_manifest(&json!({"sizeBytes":0,"manifest":[]})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn drive_stream_rejects_incomplete_or_oversized_chunks_before_continuing() {
+        for size in [2, 3, 4] {
+            let reader = MockMultiChunkReader {
+                chunks_opened: Arc::new(AtomicUsize::new(0)),
+                chunk_bytes: b"abc".to_vec(),
+            };
+            let manifest = [
+                ChunkRef {
+                    key: "first".into(),
+                    size,
+                },
+                ChunkRef {
+                    key: "second".into(),
+                    size: 3,
+                },
+            ];
+            let result = stream_and_frame_drive_text(&reader, &manifest, "text/plain", 8, 8).await;
+            if size == 3 {
+                let env = result.unwrap();
+                assert_eq!(env.content, "abcabc");
+                assert!(!env.truncated);
+            } else {
+                assert!(matches!(result, Err(AgentError::Unavailable(_))));
+                assert_eq!(reader.chunks_opened.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn drive_stream_rejects_binary_nul_bytes_even_with_text_mime() {
         let reader = MockMultiChunkReader {
@@ -1526,6 +1611,36 @@ mod tests {
     }
 
     #[test]
+    fn drive_draft_checks_supplied_mime_before_trimming_or_defaulting() {
+        let mut req = AgentDriveWriteDraftRequest {
+            space_id: Some(10),
+            parent_id: None,
+            node_id: None,
+            name: Some("notes.txt".into()),
+            content_type: None,
+            content: "notes".into(),
+            base_version_id: None,
+            note: None,
+        };
+        assert_eq!(validate_drive_draft_input(&req).unwrap().content_type, None);
+        for mime in ["", "  ", "\r\n", "\ntext/plain", "text/plain\r\n"] {
+            req.content_type = Some(mime.into());
+            assert!(matches!(
+                validate_drive_draft_input(&req),
+                Err(AgentError::InvalidArgument(_))
+            ));
+        }
+        req.content_type = Some(" text/plain ".into());
+        assert_eq!(
+            validate_drive_draft_input(&req)
+                .unwrap()
+                .content_type
+                .as_deref(),
+            Some("text/plain")
+        );
+    }
+
+    #[test]
     fn drive_draft_validation_enforces_size_nul_and_text_mime() {
         let valid = AgentDriveWriteDraftRequest {
             space_id: Some(10),
@@ -1538,6 +1653,19 @@ mod tests {
             note: Some("draft".into()),
         };
         assert!(validate_drive_draft_input(&valid).is_ok());
+
+        let mut update = valid.clone();
+        update.node_id = Some(" ".into());
+        assert!(matches!(
+            validate_drive_draft_input(&update),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        update.node_id = Some("7".into());
+        update.base_version_id = Some(String::new());
+        assert!(matches!(
+            validate_drive_draft_input(&update),
+            Err(AgentError::InvalidArgument(_))
+        ));
 
         let mut too_big = valid.clone();
         too_big.content = "x".repeat(MAX_DRIVE_DRAFT_BYTES + 1);
@@ -1563,6 +1691,31 @@ mod tests {
     }
 
     #[test]
+    fn drive_share_confirmation_preserves_the_requested_folder_scope() {
+        let space = json!({"folderNodeId": null});
+        assert_eq!(checked_share_folder(None, &space), Ok(None));
+        let folder = json!({"folderNodeId": "99", "folderName": "\u{200b}"});
+        for (requested, result) in [
+            (Some(99), &space),
+            (Some(99), &json!({})),
+            (Some(99), &json!({"folderNodeId": false})),
+            (None, &folder),
+            (Some(98), &folder),
+        ] {
+            assert!(matches!(
+                checked_share_folder(requested, result),
+                Err(AgentError::Unavailable(_))
+            ));
+        }
+        let target = checked_share_folder(Some(99), &folder).unwrap();
+        assert_eq!(target, Some(("99", "\u{200b}")));
+        assert_eq!(
+            build_drive_share_summary("Team", target, "bob@example.test", "viewer", false),
+            "Share folder \"#99\" in Drive space \"Team\" with bob@example.test as viewer"
+        );
+    }
+
+    #[test]
     fn drive_share_and_delete_validation_and_summaries() {
         let ok_share = AgentDriveShareRequest {
             space_id: 42,
@@ -1572,11 +1725,25 @@ mod tests {
             role: "Editor".into(),
             ttl_seconds: Some(300),
         };
-        let (folder_id, role, email, uid) = validate_drive_share_input(&ok_share).unwrap();
-        assert_eq!(folder_id, None);
-        assert_eq!(role, "editor");
-        assert_eq!(email.as_deref(), Some("bob@example.com"));
-        assert_eq!(uid, None);
+        let share = validate_drive_share_input(&ok_share).unwrap();
+        assert_eq!(share.folder_id, None);
+        assert_eq!(share.role, "editor");
+        assert_eq!(share.grantee_email.as_deref(), Some("bob@example.com"));
+        assert_eq!(share.grantee_user_id, None);
+
+        let mut folder_share = ok_share;
+        for blank in ["", "  "] {
+            folder_share.folder_node_id = Some(blank.into());
+            assert!(matches!(
+                validate_drive_share_input(&folder_share),
+                Err(AgentError::InvalidArgument(_))
+            ));
+        }
+        folder_share.folder_node_id = Some("99".into());
+        assert_eq!(
+            validate_drive_share_input(&folder_share).unwrap().folder_id,
+            Some(99)
+        );
 
         let folder_mgr = AgentDriveShareRequest {
             space_id: 42,

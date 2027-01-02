@@ -22,6 +22,7 @@
 
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Checkbox, Dialog, Input, Select, Textarea } from '$lib/components/ui';
 
 	type Action = 'save' | 'record' | 'export';
@@ -88,6 +89,10 @@
 		return '';
 	}
 
+	function validVolume(row: Draft) {
+		return Number.isInteger(row.volume) && row.volume >= 0 && row.volume <= 100000;
+	}
+
 	function changed(row: Draft) {
 		const clip = row.original;
 		return milliseconds(row.start) !== clip.startMs || milliseconds(row.end) !== clip.endMs
@@ -105,29 +110,63 @@
 		};
 	}
 
-	const source = $derived({ slideId, readOnly, revoked, rows: revoked ? [] : clips.map(draft) });
-	let previous = untrack(() => source);
-	let rows = $state(previous.rows);
+	function sameNumber(a: number, b: number) {
+		return a === b || (Number.isNaN(a) && Number.isNaN(b));
+	}
+
+	function sameClips(left: readonly PptxMediaClip[], right: readonly PptxMediaClip[]) {
+		return left.length === right.length && left.every((clip, index) => {
+			const other = right[index];
+			return clip.objectId === other.objectId && clip.name === other.name && clip.kind === other.kind
+				&& sameNumber(clip.durationMs, other.durationMs) && sameNumber(clip.startMs, other.startMs)
+				&& sameNumber(clip.endMs, other.endMs) && sameNumber(clip.volume, other.volume)
+				&& clip.muted === other.muted && clip.looping === other.looping
+				&& clip.autoplay === other.autoplay && clip.captions?.language === other.captions?.language
+				&& clip.captions?.webvtt === other.captions?.webvtt;
+		});
+	}
+
+	const validIds = $derived.by(() => {
+		if (revoked || !Number.isSafeInteger(slideId) || slideId <= 0 || !Array.isArray(clips)) return false;
+		const ids = new SvelteSet<number>();
+		for (const clip of clips) {
+			const id = clip?.objectId;
+			if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff || ids.has(id)) return false;
+			if (typeof clip.name !== 'string' || (clip.kind !== 'audio' && clip.kind !== 'video') ||
+				typeof clip.durationMs !== 'number' || typeof clip.startMs !== 'number' || typeof clip.endMs !== 'number' ||
+				typeof clip.volume !== 'number' ||
+				typeof clip.muted !== 'boolean' || typeof clip.looping !== 'boolean' || typeof clip.autoplay !== 'boolean') return false;
+			if (clip.captions !== undefined && (typeof clip.captions?.language !== 'string' ||
+				typeof clip.captions.webvtt !== 'string')) return false;
+			ids.add(id);
+		}
+		return true;
+	});
+	const source = $derived({ slideId, readOnly, validIds, clips: validIds ? $state.snapshot(clips) : [] });
+	let prevKey = untrack(() => source);
+	let rows = $state(prevKey.clips.map(draft));
 	let selected = $state(0);
 	let current = $derived(rows[selected]);
 	let dirty = $derived(rows.some(changed));
-	let invalid = $derived(rows.some((row) => trimError(row) !== ''));
+	let invalid = $derived(rows.some((row) => trimError(row) !== '' || !validVolume(row)));
 	let format = $state<PptxExportFormat>('pptx');
 	let pending = $state.raw<{ action: Action; controller: AbortController }>();
-	let locked = $derived(readOnly || revoked || !!pending);
+	let locked = $derived(readOnly || !validIds || !!pending);
 	let message = $state('');
 	let failure = $state('');
 	let editor = $state<PptxMediaClip['captions']>();
 
 	// A host can publish clips while its save or recording is still pending.
 	$effect(() => {
-		if (source === previous) return;
-		const reset = source.slideId !== previous.slideId
-			|| (source.readOnly && !previous.readOnly) || (source.revoked && !previous.revoked);
-		previous = source;
+		if (source === prevKey) return;
+		const previous = prevKey;
+		prevKey = source;
+		const reset = source.slideId !== previous.slideId || !source.validIds || (source.readOnly && !previous.readOnly);
+		if (!reset && (sameClips(source.clips, previous.clips) ||
+			untrack(() => sameClips(source.clips, rows.map(row => row.original))))) return;
 		const selectedId = untrack(() => current?.original.objectId);
-		rows = source.rows;
-		selected = reset ? 0 : Math.max(0, source.rows.findIndex(row => row.original.objectId === selectedId));
+		rows = source.clips.map(draft);
+		selected = reset ? 0 : Math.max(0, source.clips.findIndex(clip => clip.objectId === selectedId));
 		editor = undefined;
 		if (!reset) return;
 		untrack(() => pending?.controller.abort());
@@ -149,7 +188,7 @@
 	});
 
 	function navigate(event: KeyboardEvent, index: number) {
-		if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const count = rows.length;
 		switch (event.key) {
 			case 'ArrowDown': selected = (index + 1) % count; break;
@@ -219,6 +258,8 @@
 	<h2 id="{uid}-title">Media and narration</h2>
 	{#if revoked}
 		<p role="alert">Access to this presentation was revoked.</p>
+	{:else if !validIds}
+		<p role="alert">Media unavailable. Check the slide ID, clip settings and each clip’s unique object ID.</p>
 	{:else}
 		{#if readOnly}<p>Read-only presentation</p>{/if}
 		{#if current}
@@ -237,6 +278,7 @@
 						<strong>{clip.name.split(/[\\/]/).pop() || 'Untitled clip'}</strong>
 						<span>{clip.kind === 'audio' ? 'Audio' : 'Video'} · {clip.durationMs / 1000} s</span>
 						{#if trimError(row)}<Badge variant="danger" label="Check trim" />
+						{:else if !validVolume(row)}<Badge variant="danger" label="Check volume" />
 						{:else if changed(row)}<Badge variant="accent" label="Edited" />{/if}
 					</button>
 				{/each}
@@ -259,6 +301,7 @@
 				<div class="line">
 					<label for="{uid}-volume">Volume</label>
 					<input id="{uid}-volume" type="range" min="0" max="100000" step="1"
+						aria-invalid={!validVolume(current)}
 						aria-valuetext={current.volume / 1000 + '%'} bind:value={current.volume}
 						disabled={locked || current.muted} />
 					<span>{current.volume / 1000}%</span>

@@ -1,5 +1,6 @@
 //! AD planning and the PostgreSQL reducers used by the normalized directory worker.
-//! Database cases require the conformance database and roll back their fixtures.
+//! Reducer cases roll back their fixtures. Each normalized export case commits
+//! through the worker in a dedicated clone of the idle lane template.
 #![forbid(unsafe_code)]
 
 use serde_json::json;
@@ -18,6 +19,177 @@ use setjoin_directory_sync::{
     ldap::{client::entry_disabled, new_uuid},
 };
 use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
+
+#[path = "ad_lifecycle_interop/ad_export.rs"]
+mod ad_export;
+
+// scripts/ci/server-rust-parallel-lane.sh::sweep_lane_dbs must also be
+// able to recover this clone if the whole test process is interrupted.
+fn export_clone_name(prefix: &str) -> Option<String> {
+    if !prefix.contains("_e2e_")
+        || prefix.len() > 63 - 24
+        || !prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return None;
+    }
+    let suffix = new_uuid().replace('-', "");
+    Some(format!("{prefix}{}", &suffix[..24]))
+}
+
+#[test]
+fn normalized_ad_export_clone_names_follow_lane_sweep() {
+    let longest = format!("{}_e2e_", "a".repeat(34));
+    for prefix in ["gofree_e2e_lane_", longest.as_str()] {
+        let name = export_clone_name(prefix).unwrap();
+        let suffix = name.strip_prefix(prefix).unwrap();
+        assert!(name.len() <= 63);
+        assert_eq!(suffix.len(), 24);
+        assert!(suffix
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+    }
+    for prefix in [
+        "",
+        "ad_export_",
+        "ad_e2e",
+        "ad_e2e_.*",
+        "ad_e2e_\"",
+        "ad_e2e_\n",
+        "ad_e2e_é",
+    ] {
+        assert!(export_clone_name(prefix).is_none());
+    }
+    assert!(export_clone_name(&format!("{longest}x")).is_none());
+}
+
+async fn in_export_clone<F>(
+    db: &Db,
+    run: impl FnOnce(url::Url, String) -> F + Send + 'static,
+) -> (String, Result<(), tokio::task::JoinError>)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let prefix = std::env::var("LANE_DB_PREFIX").expect("requires an isolated LANE_DB_PREFIX");
+    let clone = export_clone_name(&prefix)
+        .expect("LANE_DB_PREFIX needs _e2e_ and at most 39 ASCII letters, digits or underscores");
+    let mut worker = url::Url::parse(db.worker.as_deref().expect("explicit DB_WORKER_DSN"))
+        .expect("worker database URL");
+    let template = std::env::var("LANE_TEMPLATE_DB").expect("requires an idle LANE_TEMPLATE_DB");
+    assert!(
+        (1..=63).contains(&template.len())
+            && template
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !matches!(template.as_str(), "postgres" | "template0" | "template1"),
+        "expected a dedicated schema-loaded test template"
+    );
+    let admin = db.connect().await.expect("test lane connection");
+    let assigned = worker.path().trim_start_matches('/');
+    assert!(
+        admin
+            .query_one(
+                "SELECT current_database()::text=$1 AND current_database()::text<>$2
+            AND current_setting('server_version_num')::integer >= 170000
+            AND EXISTS (SELECT FROM pg_database WHERE datname::text=$2)
+            AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname::text=$2)",
+                &[&assigned, &template],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0),
+        "expected matching lane databases and a separate idle PG17+ template"
+    );
+
+    worker.set_path(&clone);
+    eprintln!("Creating disposable AD export database {clone}");
+    admin
+        .batch_execute(&format!(
+            "CREATE DATABASE \"{clone}\" TEMPLATE \"{template}\""
+        ))
+        .await
+        .expect("create isolated AD export clone");
+    // Unwind any assertion failure inside the task before disposing of this clone.
+    let target = clone.clone();
+    let result = tokio::spawn(async move {
+        tokio::time::timeout(std::time::Duration::from_secs(90), run(worker, target))
+            .await
+            .expect("AD export replay timed out");
+    })
+    .await;
+    admin
+        .batch_execute(&format!("DROP DATABASE \"{clone}\" WITH (FORCE)"))
+        .await
+        .expect("remove isolated AD export clone");
+    eprintln!("Removed disposable AD export database {clone}");
+    (clone, result)
+}
+
+#[tokio::test]
+async fn normalized_ad_export_replay() {
+    let domain = ad_export::validate_snapshots();
+    let db = Db::for_case("normalized_ad_export_replay").expect("requires a disposable PG lane");
+    let (_, result) = in_export_clone(&db, move |worker, clone| {
+        ad_export::exercise(worker, clone, domain)
+    })
+    .await;
+    result.expect("AD export replay failed");
+}
+
+#[tokio::test]
+async fn normalized_ad_mailbox_insert_failure_resumes_once() {
+    let db = Db::for_case("normalized_ad_mailbox_insert_failure_resumes_once")
+        .expect("requires a disposable PG lane");
+    let owner = url::Url::parse(&db.dsn).expect("fixture database URL");
+    let (clone, result) = in_export_clone(&db, move |worker, clone| {
+        ad_export::mailbox_recovery(worker, clone, owner)
+    })
+    .await;
+    assert_clone_removed(&db, &clone).await;
+    result.expect("AD mailbox recovery failed");
+}
+
+async fn assert_clone_removed(db: &Db, clone: &str) {
+    let observer = db.connect().await.expect("fresh lane observer");
+    assert!(
+        observer
+            .query_opt(
+                "SELECT 1 FROM pg_database WHERE datname::text=$1",
+                &[&clone]
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "AD export clone left behind"
+    );
+}
+
+#[tokio::test]
+async fn normalized_ad_export_clone_cleanup_after_setup_failure() {
+    let db = Db::for_case("normalized_ad_export_clone_cleanup_after_setup_failure")
+        .expect("requires a disposable PG lane");
+    let (clone, result) = in_export_clone(&db, |worker, target| async move {
+        let pool = WorkerPool::from_dsn(worker.as_str(), 1).expect("worker pool");
+        let mut tx = pool.begin_read_write().await.unwrap();
+        one(
+            &mut tx,
+            "SELECT 1 WHERE current_database()::text=$1 AND current_user='setjoin_worker'",
+            &[(&target, Type::TEXT)],
+        )
+        .await;
+        panic!("injected AD export setup failure");
+    })
+    .await;
+    assert_clone_removed(&db, &clone).await;
+    let panic = result
+        .expect_err("setup failure must propagate")
+        .into_panic();
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"injected AD export setup failure")
+    );
+}
 
 const DOMAIN: &str = "example.com";
 const BASE: &str = "DC=example,DC=com";

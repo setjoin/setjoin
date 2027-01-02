@@ -1,3 +1,4 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 import type { ApprovalRequest } from '$lib/types/approvals';
 
 export interface PriceList {
@@ -105,14 +106,14 @@ export function hasQuotationAccess(quote: Quotation, access?: QuotationAccess): 
 function day(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
 	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === value;
 }
 
 function rate(bps: number): boolean {
 	return Number.isInteger(bps) && bps >= 0 && bps <= 10_000;
 }
 
-function validQuote(quote: Quotation): boolean {
+export function validQuote(quote: Quotation): boolean {
 	return present(quote.quotationId) && present(quote.customerId)
 		&& Number.isSafeInteger(quote.revision) && quote.revision > 0
 		&& typeof quote.currency === 'string' && /^[A-Z]{3}$/.test(quote.currency)
@@ -122,12 +123,10 @@ function validQuote(quote: Quotation): boolean {
 
 function validProducts(products: PriceList['products']): boolean {
 	if (!Array.isArray(products) || !products.length) return false;
-	const seen = new Set<string>();
 	for (const product of products) {
-		if (!validProduct(product) || seen.has(product.sku)) return false;
-		seen.add(product.sku);
+		if (!validProduct(product)) return false;
 	}
-	return true;
+	return new SvelteSet(products.map(product => product.sku)).size === products.length;
 }
 
 function validProduct(product: PriceList['products'][number]): boolean {
@@ -151,7 +150,7 @@ export function availableLists(quote: Quotation, access?: QuotationAccess): read
 		&& list.validFrom <= quote.asOf && quote.asOf <= list.validUntil
 		&& (list.taxMode === 'exclusive' || list.taxMode === 'inclusive')
 		&& validProducts(list.products));
-	return new Set(lists.map(list => list.id)).size === lists.length ? lists : [];
+	return new SvelteSet(lists.map(list => list.id)).size === lists.length ? lists : [];
 }
 
 function parseDiscount(value: string): number | null {
@@ -187,7 +186,7 @@ function priceLine(product: PriceList['products'][number], quantity: bigint,
 	};
 }
 
-function discountGate(approval: DiscountApproval | undefined, termsKey: string, actorUserId: number): Gate {
+export function discountGate(approval: DiscountApproval | undefined, termsKey: string, actorUserId: number): Gate {
 	if (!approval || approval.termsKey !== termsKey || !validId(approval.id)
 		|| approval.requesterUserId !== actorUserId || !validId(approval.approverRef)
 		|| (approval.approverKind !== 'user' && approval.approverKind !== 'role_group')

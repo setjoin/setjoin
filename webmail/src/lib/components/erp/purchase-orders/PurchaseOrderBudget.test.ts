@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localeCode, setLocale } from '$lib/i18n';
 import PurchaseOrderBudget from './PurchaseOrderBudget.svelte';
@@ -80,6 +81,24 @@ describe('purchase order budget preview', () => {
 		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
 	});
 
+	it('withdraws the preview and draft if a reviewer can reorder the balance text', async () => {
+		const { rerender } = render(PurchaseOrderBudget, {
+			props: { ...context, policy, initialTotal: '600' }
+		});
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(/Lin.*650\.00/);
+		await rerender({
+			policy: { ...policy, tiers: [{ upToMinor: 125_000n, approverUserId: 9, approverName: 'Lin\u202e' }] }
+		});
+		expect(status).toHaveTextContent('The budget or approval rules are unavailable');
+		expect(status.textContent).not.toMatch(/Lin|650\.00|\u202e/);
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		await rerender({ policy });
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		expect(status).toHaveTextContent('Please enter');
+	});
+
 	it('keeps a cached policy hidden until every live access field is resolved', async () => {
 		const { rerender } = render(PurchaseOrderBudget, { props: { enabled: true, policy } });
 		expectTombstone();
@@ -89,6 +108,43 @@ describe('purchase order budget preview', () => {
 		expectTombstone();
 		await rerender({ revoked: false });
 		expect(screen.getByRole('textbox')).toHaveValue('');
+	});
+
+	it('refreshes the matrix and status together when an edit reads a newer policy', async () => {
+		let reviewer = { approverUserId: 9, approverName: 'Lin' };
+		const livePolicy = {
+			...policy,
+			get tiers() {
+				return [{ upToMinor: 125_000n, ...reviewer }];
+			}
+		};
+		render(PurchaseOrderBudget, {
+			props: { ...context, policy: livePolicy, initialTotal: '600' }
+		});
+		expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Lin');
+
+		reviewer = { approverUserId: 8, approverName: 'Morgan' };
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '601' } });
+		expect(screen.getByRole('status')).toHaveTextContent(/Morgan.*649\.00/);
+		expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Morgan');
+		expect(screen.queryByText('Lin')).toBeNull();
+	});
+
+	it('preserves edits across equivalent policy refreshes and rechecks the current reviewer', async () => {
+		const { rerender } = render(PurchaseOrderBudget, {
+			props: { ...context, policy, initialTotal: '20' }
+		});
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '500,01' } });
+		await rerender({ policy: { ...policy, tiers: policy.tiers.map((tier) => ({ ...tier })) } });
+		expect(screen.getByRole('textbox')).toHaveValue('500,01');
+		expect(screen.getByRole('status')).toHaveTextContent(/Lin.*749\.99/);
+
+		await rerender({
+			policy: { ...policy, tiers: [{ upToMinor: 125_000n, approverUserId: 7, approverName: 'Pat' }] }
+		});
+		expect(screen.getByRole('textbox')).toHaveValue('500,01');
+		expect(screen.getByRole('status')).toHaveTextContent('The requester cannot approve this order');
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
 	});
 
 	it('clears edits even when a matching replacement policy arrives with the new context', async () => {
@@ -103,6 +159,73 @@ describe('purchase order budget preview', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('');
 		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
 		expect(screen.queryByText(/Morgan/)).toBeNull();
+	});
+
+	it('clears the amount and reviewer when the policy currency changes in place', async () => {
+		const currency = writable<PurchaseOrderPolicy['currency']>('EUR');
+		const liveCurrency = fromStore(currency);
+		const livePolicy = {
+			...policy,
+			get currency() {
+				return liveCurrency.current;
+			}
+		};
+		render(PurchaseOrderBudget, { props: { ...context, policy: livePolicy } });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '600' } });
+		expect(screen.getByRole('status')).toHaveTextContent(/Lin.*EUR 650\.00/);
+
+		currency.set('USD');
+		await tick();
+		expect(screen.getByRole('textbox', { name: 'Order total (USD)' })).toHaveValue('');
+		expect(screen.getByRole('status')).toHaveTextContent('Please enter');
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
+	it('keeps separate amounts in an initial draft visibly invalid', () => {
+		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '12\r\n34' } });
+		const input = screen.getByRole('textbox');
+		expect(input).toHaveValue('12 34');
+		expect(input).toBeInvalid();
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
+	it('prevents a multiline paste from joining digits and routing a different amount', async () => {
+		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '100.5' } });
+		const input = screen.getByRole<HTMLInputElement>('textbox');
+		expect(screen.getByRole('status')).toHaveTextContent('Morgan');
+		input.setSelectionRange(1, 3);
+		const paste = Object.assign(new Event('paste', { bubbles: true, cancelable: true }), {
+			clipboardData: { getData: () => '2\n34' }
+		});
+		await fireEvent(input, paste);
+		expect(paste.defaultPrevented).toBe(true);
+		expect(input).toHaveValue('12 34.5');
+		expect(input.selectionStart).toBe(5);
+		expect(input.selectionEnd).toBe(5);
+		expect(input).toBeInvalid();
+		expect(screen.getByRole('status')).toHaveTextContent('two decimal places');
+		expect(screen.queryByRole('listitem', { current: 'step' })).toBeNull();
+	});
+
+	it.each(['6\n00', '6\r00', '6\r\n00'])('blocks a multiline drop of %j before digits can merge', async (text) => {
+		render(PurchaseOrderBudget, { props: { ...context, policy, initialTotal: '100' } });
+		const input = screen.getByRole('textbox');
+		const drop = Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
+			dataTransfer: { getData: (type: string) => type === 'text/plain' ? text : '' }
+		});
+		await fireEvent(input, drop);
+		expect(drop.defaultPrevented).toBe(true);
+		expect(input).toHaveValue('100');
+		expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent('Morgan');
+	});
+
+	it('leaves single-line drops to the browser', async () => {
+		render(PurchaseOrderBudget, { props: { ...context, policy } });
+		const drop = Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
+			dataTransfer: { getData: () => '600.25' }
+		});
+		await fireEvent(screen.getByRole('textbox'), drop);
+		expect(drop.defaultPrevented).toBe(false);
 	});
 
 	it('formats large caps and distinguishes adjacent tier and budget boundaries to the cent', async () => {

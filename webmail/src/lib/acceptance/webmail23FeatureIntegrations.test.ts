@@ -36,9 +36,33 @@ describe('W23 T62 registry and preset review', () => {
 	];
 	const plan = required(previewPreset(view, targets, 'preset-button'));
 
+	it('blocks unrecognized categories and nonboolean switches before preset review', () => {
+		const malformed = 'false' as unknown as boolean;
+		expect(registry('ready' as unknown as Feature[], admin.permissions))
+			.toMatchObject({ status: 'failed', canEdit: false, canEnforce: false });
+		for (const change of [
+			{ category: 'other' as Feature['category'] }, { name: null as unknown as string }, { storedEnabled: malformed },
+			{ defaultEnabled: malformed }, { gatewayEffective: malformed }
+		]) {
+			expect(registry([{ ...imap, ...change }], admin.permissions))
+				.toMatchObject({ status: 'failed', rows: [], canEdit: false, canEnforce: false });
+		}
+		expect(previewPreset(view, [{ key: imap.key, enabled: false }, { key: smtp.key, enabled: malformed }], 'button'))
+			.toBeNull();
+	});
+
+	it('rejects scalar permissions at both preset review and confirmation', () => {
+		const permissions = 'system.config.extra' as unknown as Decision['permissions'];
+		expect(registry(rows, permissions)).toMatchObject({ canEdit: false, canEnforce: false });
+		expect(closePreset(plan, view, { ...admin, permissions })).toMatchObject({ writes: [], audit: null });
+	});
+
 	it('defaults OFF and gates mode and preset until a permitted retry succeeds', () => {
 		expect(posture).toEqual({ enabledByDefault: false, liveVerification: 'pending' });
 		const failed = registry('failed', admin.permissions);
+		expect(registry(new Array<Feature>(1), admin.permissions))
+			.toMatchObject({ status: 'failed', canEdit: false, canEnforce: false, rows: [] });
+		expect(previewPreset(view, [...new Array<typeof targets[number]>(1)], 'button')).toBeNull();
 		expect(failed.canRetry).toBe(true);
 		for (const blocked of [failed, registry('loading', admin.permissions), registry(rows),
 			registry(rows, manager.permissions), registry([imap, imap], admin.permissions)]) {
@@ -52,7 +76,7 @@ describe('W23 T62 registry and preset review', () => {
 	});
 
 	it('discards the entire registry when a key is blank or duplicated', () => {
-		for (const key of [' ', imap.key]) {
+		for (const key of [' ', imap.key, 1 as unknown as string]) {
 			const failed = registry([imap, { ...smtp, key }], admin.permissions);
 			expect(failed).toEqual({
 				status: 'failed', rows: [], canRetry: true, canEdit: false, canEnforce: false
@@ -149,6 +173,14 @@ describe('W23 T63 Office setup and activation', () => {
 		expect(reviewOffice({ ...draft, editorUrl: 'https://a.test/editor' })).not.toBeNull();
 	});
 
+	it('withholds Office review when either allowlist has a missing entry', () => {
+		for (const key of ['privateAllowHosts', 'privateAllowCidrs'] as const) {
+			const entries = [...draft[key]];
+			entries.length += 1;
+			expect(reviewOffice({ ...draft, [key]: entries })).toBeNull();
+		}
+	});
+
 	it('allows corrections before first write and after save, invalidating prior checks on edit', () => {
 		expect(first.back).toBe('endpoints');
 		expect(review).toMatchObject({ fields: corrected, firstWrite: 'confirm-save' });
@@ -164,6 +196,23 @@ describe('W23 T63 Office setup and activation', () => {
 		expect(reviewActivation(updated, 'q1', check, now).target).toBeNull();
 	});
 
+	it('withholds Office save and activation when receipt identifiers are missing', () => {
+		const missing = null as unknown as string;
+		expect(saveOffice(review, manager, { ...configured, configSha256: missing })).toBeNull();
+		expect(reviewActivation(saved, null, { ...check, qualificationId: missing }, now))
+			.toEqual({ status: 'stale', target: null });
+	});
+
+	it('rejects generation overflow on save and activation', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		const last = required(reviewOffice({ ...draft, expectedGeneration: max - 1 }));
+		const final = required(saveOffice(last, manager, { ...configured, generation: max }));
+		expect(saveOffice(required(reviewOffice(final.edit)), manager, { ...configured, generation: max + 1 })).toBeNull();
+		const next = required(reviewActivation(final, 'q1', { ...check, providerGeneration: max }, now).target);
+		expect(required(activateOffice(next, manager, now, { ...receipt, generation: max + 1 },
+			{ ...active, generation: max + 1 })).enabled).toBe(false);
+	});
+
 	it('requires the current passed qualification and checks expiry again at confirmation', () => {
 		expect(reviewActivation(saved, null, null, now)).toEqual({ status: 'pending', target: null });
 		for (const status of ['pending', 'failed', 'expired'] as const) {
@@ -171,7 +220,14 @@ describe('W23 T63 Office setup and activation', () => {
 		}
 		expect(reviewActivation(saved, 'q2', check, now).status).toBe('stale');
 		expect(reviewActivation(saved, 'q1', { ...check, configSha256: 'other' }, now).target).toBeNull();
-		expect(reviewActivation(saved, 'q1', { ...check, expiresAt: 'invalid' }, now).target).toBeNull();
+		for (const expiresAt of ['invalid', '2025-02-29T12:00:00Z', '2025-03-01', '2025-03-01T12:00:00']) {
+			expect(reviewActivation(saved, 'q1', { ...check, expiresAt }, now).target).toBeNull();
+			expect(activateOffice({ ...target, expiresAt }, manager, now, receipt, active)).toBeNull();
+		}
+		const expiresAt = '2024-06-15T01:00:00.000001+01:00';
+		expect(reviewActivation(saved, 'q1', { ...check, expiresAt }, now).status).toBe('passed');
+		expect(reviewActivation(saved, 'q1', check, now + 0.5).target).toBeNull();
+		expect(activateOffice(target, manager, now + 0.5, receipt, active)).toBeNull();
 		expect(activateOffice(target, manager, Date.parse(check.expiresAt), receipt, active)).toBeNull();
 	});
 
@@ -181,6 +237,7 @@ describe('W23 T63 Office setup and activation', () => {
 			expect(activateOffice(target, decision, now, receipt, active)).toBeNull();
 		}
 		for (const response of [null, { ...receipt, scope: { type: 'self' } },
+			{ ...receipt, scope: undefined as unknown as typeof receipt.scope },
 			{ ...receipt, qualificationId: 'q2' }, { ...receipt, generation: 1 }]) {
 			expect(required(activateOffice(target, manager, now, response, active)).enabled).toBe(false);
 		}
@@ -202,6 +259,15 @@ describe('W23 T66 synthetic webhook operations', () => {
 		secret: 'synthetic-only-value', reloaded: newRow } as const;
 	const delivery = { eventType: 'mail.sent', status: 'delivered', createdAt: '2024-06-15T00:00:00Z' };
 
+	it('blocks webhook creation when a string impersonates a subscription list', () => {
+		for (const result of ['ready', 'empty', 'unexpected']) {
+			const state = subscriptions(result as unknown as typeof a[]);
+			expect(state).toMatchObject({ status: 'failed', rows: [] });
+			expect(reviewWebhook(state, create).review).toBeNull();
+		}
+		expect(reviewWebhook(subscriptions([]), create).review).toMatchObject(create);
+	});
+
 	it('distinguishes retry and successful empty reads and exposes every event selection', () => {
 		for (const status of ['failed', 'loading'] as const) {
 			const state = subscriptions(status);
@@ -209,6 +275,14 @@ describe('W23 T66 synthetic webhook operations', () => {
 			expect(reviewWebhook(state, create).review).toBeNull();
 		}
 		expect(subscriptions([]).status).toBe('empty');
+		expect(subscriptions(new Array<typeof a>(1)).status).toBe('failed');
+		expect(subscriptions([...new Array<typeof a>(1)]).status).toBe('failed');
+		const incomplete = new Array<string>(1);
+		expect(subscriptions([{ ...a, eventTypes: incomplete }]).status).toBe('failed');
+		expect(reviewWebhook(list, { ...create, eventTypes: incomplete }).review).toBeNull();
+		expect(eventChoices(incomplete, incomplete)).toEqual({ choices: [], eventTypes: [], count: 0 });
+		expect(eventChoices(events, incomplete, 'mail.sent').count).toBe(0);
+		expect(eventChoices(incomplete, events).choices).toEqual([]);
 		const one = eventChoices(events, [], 'mail.sent');
 		const both = eventChoices(events, one.eventTypes, 'user.created');
 		expect(both.count).toBe(2);
@@ -228,7 +302,7 @@ describe('W23 T66 synthetic webhook operations', () => {
 		expect(submitWebhook(busy, admin)).toBe(busy);
 		expect(reviewWebhook(busy, { kind: 'delete', id: a.id })).toBe(busy);
 		for (const invalid of [null, { ...receipt, id: 0 }, { ...receipt, url: a.url },
-			{ ...receipt, secret: '' }]) {
+			{ ...receipt, secret: '' }, { ...receipt, secret: null as unknown as string }]) {
 			expect(settleWebhook(busy, request, invalid)).toMatchObject({
 				result: 'failed', review: create, pending: null, oneTimeSecret: null
 			});
@@ -248,14 +322,24 @@ describe('W23 T66 synthetic webhook operations', () => {
 	it('does not infer activation from creation or include credentials in the review', () => {
 		const busy = submitWebhook(reviewWebhook(list, create), admin);
 		const request = required(busy.pending);
+		const eventTypes = undefined as unknown as string[];
+		expect(settleWebhook(busy, request, { ...receipt, reloaded: { ...newRow, eventTypes } }).result)
+			.toBe('unconfirmed');
 		for (const reloaded of [null, b, { ...newRow, eventTypes: ['mail.sent'] }]) {
 			expect(settleWebhook(busy, request, { ...receipt, reloaded }).result).toBe('unconfirmed');
+		}
+		for (const value of [undefined, 'false']) {
+			const reloaded = { ...newRow, isActive: value as unknown as boolean };
+			expect(subscriptions([reloaded])).toMatchObject({ status: 'failed', rows: [] });
+			const result = settleWebhook(busy, request, { ...receipt, reloaded });
+			expect(result.result).toBe('unconfirmed');
+			expect(result.rows).toBe(list.rows);
 		}
 		expect(settleWebhook(busy, request, {
 			...receipt, reloaded: { ...newRow, isActive: false }
 		}).result).toBe('inactive');
 		for (const url of ['https://user:private@hooks.test/', 'https://hooks.test/?key=private',
-			'https://.test/', 'https://hooks..test/']) {
+			'https://.test/', 'https://hooks..test/', [a.url] as unknown as string]) {
 			expect(reviewWebhook(list, { ...create, url }).review).toBeNull();
 			expect(subscriptions([{ ...a, url }]).rows).toEqual([]);
 		}
@@ -266,6 +350,8 @@ describe('W23 T66 synthetic webhook operations', () => {
 		const second = openLog(first, b.id, true);
 		expect(second.log).toEqual({ id: b.id, url: b.url, status: 'loading', rows: [] });
 		const loaded = receiveLog(second, required(second.log), [delivery]);
+		expect(receiveLog(second, required(second.log), new Array<typeof delivery>(1)).log?.status).toBe('failed');
+		expect(receiveLog(second, required(second.log), [{ ...delivery, createdAt: '2024-06-15' }]).log?.status).toBe('failed');
 		expect(receiveLog(loaded, required(first.log), 'failed')).toBe(loaded);
 		expect(loaded.log).toMatchObject({ url: b.url, rows: [delivery], status: 'ready' });
 		const back = openLog(loaded, a.id, true);
@@ -276,6 +362,14 @@ describe('W23 T66 synthetic webhook operations', () => {
 		expect(receiveLog(retry, required(retry.log), []).log?.status).toBe('never-delivered');
 		const revoked = openLog(retry, a.id, false);
 		expect(receiveLog(revoked, required(retry.log), [delivery]).log).toBeNull();
+		expect(openLog(retry, a.id, 'false' as unknown as boolean).log).toBeNull();
+	});
+
+	it('clears the prior review and blocks submission for an unknown action', () => {
+		const reviewed = reviewWebhook(list, create);
+		const invalid = reviewWebhook(reviewed, { kind: 'unexpected' as 'rotate', id: a.id });
+		expect(invalid).toMatchObject({ result: 'failed', review: null });
+		expect(submitWebhook(invalid, admin).pending).toBeNull();
 	});
 
 	it('previews consequences and keeps the subscription on cancellation or failure', () => {

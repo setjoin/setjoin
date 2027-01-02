@@ -33,9 +33,9 @@ use setjoin_http_wire::{
     autodiscover_srv_lookup::SrvRecord,
     mapi_nspi::DirectoryPrincipal,
     oab_binpatch::Scope,
-    oab_manifest_verifier::{CachedBook, MAX_MANIFEST_BYTES},
+    oab_manifest_verifier::{BinPatch, CachedBook, MAX_MANIFEST_BYTES},
 };
-use setjoin_mailboxes::oab_v4::{generate_revision, AddressList, Download};
+use setjoin_mailboxes::oab_v4::{apply_diff, generate_revision, AddressList, Download};
 use sha2::{Digest, Sha256};
 
 const SERVICE: AutodiscoverOabService = AutodiscoverOabService { enabled: true };
@@ -519,11 +519,14 @@ async fn download(
 const XML: &str = "application/xml; charset=utf-8";
 const BINARY: &str = "application/octet-stream";
 
-async fn check_live_downloads(user: &Mailbox, list: &AddressList<'_>) {
+async fn check_live_downloads(
+    user: &Mailbox,
+    list: &AddressList<'_>,
+    book: &PublishedBook<'_>,
+    xml: &str,
+) {
     let scope = user.scope;
-    let book = PublishedBook::new(scope.tenant_id, list);
-    let xml = manifest(true);
-    let publication = pin(scope, &xml);
+    let publication = pin(scope, xml);
     for (name, mime, expected) in [
         ("oab.xml", XML, xml.as_bytes()),
         ("full.lzx", BINARY, list.full.bytes),
@@ -536,8 +539,17 @@ async fn check_live_downloads(user: &Mailbox, list: &AddressList<'_>) {
             .insert(LiveDirectory(Arc::new(move || {
                 DirectoryPrincipal::Active(scope)
             })));
-        let reply = download(user, active, &book, &publication).await;
+        let reply = download(user, active, book, &publication).await;
         assert_eq!(success(reply, mime).await.as_ref(), expected);
+
+        let mut stale = get(&path);
+        stale.extensions_mut().insert(AuthorityKey {
+            actor: user.principal.actor(),
+            scope: ResourceScope::Mailbox(user.principal.mailbox()),
+            generation: Generation(user.principal.generation().0 + 1),
+        });
+        let reply = download(user, stale, book, &publication).await;
+        empty(reply, StatusCode::NOT_FOUND).await;
 
         let mut changing = get(&path);
         let checked = AtomicBool::new(false);
@@ -550,27 +562,201 @@ async fn check_live_downloads(user: &Mailbox, list: &AddressList<'_>) {
                     DirectoryPrincipal::Active(scope)
                 }
             })));
-        let reply = download(user, changing, &book, &publication).await;
+        let reply = download(user, changing, book, &publication).await;
         empty(reply, StatusCode::NOT_FOUND).await;
 
         let legacy = format!("/OAB/{name}");
-        let reply = download(user, get(&legacy), &book, &publication).await;
+        let reply = download(user, get(&legacy), book, &publication).await;
         assert_eq!(success(reply, mime).await.as_ref(), expected);
         let mut disabled = get(&legacy);
         disabled
             .extensions_mut()
             .insert(DirectoryPrincipal::Disabled);
-        let reply = download(user, disabled, &book, &publication).await;
+        let reply = download(user, disabled, book, &publication).await;
         empty(reply, StatusCode::NOT_FOUND).await;
         for invalid in [
             format!("{path}?abp={ABP}"),
             format!("/OAB/{}/{ABP}/{name}", scope.tenant_id + 1),
             format!("/OAB/{}/{}/{name}", scope.tenant_id, ABP + 1),
         ] {
-            let reply = download(user, get(&invalid), &book, &publication).await;
+            let reply = download(user, get(&invalid), book, &publication).await;
             empty(reply, StatusCode::NOT_FOUND).await;
         }
     }
+}
+
+// Pin both views independently of the publication and the GET responses.
+fn reference_manifests(full: &[u8], patch: &[u8]) -> (String, String) {
+    let prefix = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<OAB>
+  <OAL id="team" dn="/o=Team" name="Team">
+    <Full seq="3" ver="32" size="65584" uncompressedsize="65536" SHA="{:x}">full.lzx</Full>
+"#,
+        Sha256::digest(full)
+    );
+    let diff = format!(
+        r#"    <Diff seq="3" ver="32" size="{}" uncompressedsize="65536" SHA="{:x}">3.binpatch</Diff>
+"#,
+        patch.len(),
+        Sha256::digest(patch)
+    );
+    let suffix = "  </OAL>\n</OAB>\n";
+    (
+        format!("{prefix}{diff}{suffix}"),
+        format!("{prefix}{suffix}"),
+    )
+}
+
+async fn check_full_only_downloads(
+    user: &Mailbox,
+    book: &PublishedBook<'_>,
+    stale: &Publication,
+    xml: &str,
+    full: &[u8],
+) {
+    let current = pin(user.scope, xml);
+    let scoped = format!("/OAB/{}/{ABP}", user.scope.tenant_id);
+    for prefix in ["/OAB", &scoped] {
+        for (name, mime, expected) in [("oab.xml", XML, xml.as_bytes()), ("full.lzx", BINARY, full)]
+        {
+            let path = format!("{prefix}/{name}");
+            let reply = download(user, get(&path), book, stale).await;
+            empty(reply, StatusCode::NOT_FOUND).await;
+            let reply = download(user, get(&path), book, &current).await;
+            assert_eq!(success(reply, mime).await.as_ref(), expected);
+        }
+        let path = format!("{prefix}/3.binpatch");
+        let reply = download(user, get(&path), book, &current).await;
+        empty(reply, StatusCode::NOT_FOUND).await;
+    }
+}
+
+#[tokio::test]
+async fn scoped_reference_patch_requires_the_verified_parent_and_current_pin() {
+    with_mailbox("oabreference", async |user| {
+        let scope = user.scope;
+        let tenant = scope.tenant_id;
+        let active = DirectoryPrincipal::Active(scope);
+        // Update the first 32 KiB frame and copy the unchanged second frame.
+        let mut source = [32_u32, 6, 0].map(u32::to_le_bytes).as_flattened().to_vec();
+        source.resize(65536, 17);
+        let mut target = source.clone();
+        target[4] = 7;
+        let base = CachedBook {
+            scope,
+            oal_id: "team",
+            revision: generate_revision(active, "team", 2, &source, None)
+                .unwrap()
+                .revision,
+            bytes: &source,
+        };
+        let next = generate_revision(active, "team", 3, &target, Some(base)).unwrap();
+        let patch = next.diff.as_deref().unwrap();
+        assert!(patch.len() < next.full.len());
+        let full = Download {
+            abp_id: ABP,
+            seq: 3,
+            filename: "full.lzx",
+            bytes: &next.full,
+        };
+        let list = AddressList {
+            abp_id: ABP,
+            id: "team",
+            dn: "/o=Team",
+            name: "Team",
+            full,
+            diffs: &[Download {
+                filename: "3.binpatch",
+                bytes: patch,
+                ..full
+            }],
+        };
+        let (xml, full_xml) = reference_manifests(full.bytes, patch);
+        let current = pin(scope, &xml);
+        let retired = pin(scope, &full_xml);
+        let book = PublishedBook::with_retained_parent(tenant, &list, base, None);
+        check_live_downloads(user, &list, &book, &xml).await;
+
+        let path = |name| format!("/OAB/{tenant}/{ABP}/{name}");
+        let url = path("3.binpatch");
+        let reply = download(user, get(&url), &book, &current).await;
+        let bytes = success(reply, BINARY).await;
+        let staged = BinPatch {
+            base_seq: 2,
+            target_seq: 3,
+            parent_sha256: Sha256::digest(&source).into(),
+            patched_sha256: Sha256::digest(&target).into(),
+            url: &url,
+            bytes: &bytes,
+        };
+        assert_eq!(
+            current.verify_incremental(xml.as_bytes(), || active, base, &[staged], apply_diff),
+            Ok((next.revision, target))
+        );
+        let reply = download(user, get(&url), &book, &retired).await;
+        empty(reply, StatusCode::NOT_FOUND).await;
+
+        let mut other = source.clone();
+        other[32768] ^= 1;
+        let wrong = CachedBook {
+            revision: generate_revision(active, "team", 2, &other, None)
+                .unwrap()
+                .revision,
+            bytes: &other,
+            ..base
+        };
+        let mut stale = base;
+        stale.revision.seq = 1;
+        let mut corrupt = patch.to_vec();
+        corrupt[24] ^= 1; // Target CRC, leaving the frame lengths intact.
+        let broken = AddressList {
+            diffs: &[Download {
+                bytes: &corrupt,
+                ..list.diffs[0]
+            }],
+            ..list
+        };
+        for fallback in [
+            PublishedBook::new(tenant, &list),
+            PublishedBook::with_retained_parent(tenant, &list, wrong, None),
+            PublishedBook::with_retained_parent(tenant, &list, stale, None),
+            PublishedBook::with_retained_parent(tenant, &broken, base, None),
+            PublishedBook::with_retained_parent(tenant, &list, base, Some(SystemTime::UNIX_EPOCH)),
+        ] {
+            check_full_only_downloads(user, &fallback, &current, &full_xml, full.bytes).await;
+        }
+
+        for foreign in [
+            CachedBook {
+                scope: Scope {
+                    tenant_id: tenant + 1,
+                    ..scope
+                },
+                ..base
+            },
+            CachedBook {
+                scope: Scope {
+                    abp_id: ABP + 1,
+                    ..scope
+                },
+                ..base
+            },
+            CachedBook {
+                oal_id: "other",
+                ..base
+            },
+        ] {
+            let hidden = PublishedBook::with_retained_parent(tenant, &list, foreign, None);
+            for name in ["oab.xml", "full.lzx", "3.binpatch"] {
+                let mut settings = user.settings();
+                settings.book = Some(&hidden);
+                let reply = user.send(get(&path(name)), settings).await;
+                empty(reply, StatusCode::NOT_FOUND).await;
+            }
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -607,9 +793,10 @@ async fn expired_or_broken_chains_require_a_new_pin_and_never_serve_full_as_diff
             },
             diffs: &[diff],
         };
-        check_live_downloads(user, &list).await;
-
         let tenant = user.scope.tenant_id;
+        let book = PublishedBook::new(tenant, &list);
+        check_live_downloads(user, &list, &book, &manifest(true)).await;
+
         let broken = AddressList {
             diffs: &[Download { seq: 2, ..diff }],
             ..list
@@ -621,16 +808,7 @@ async fn expired_or_broken_chains_require_a_new_pin_and_never_serve_full_as_diff
             PublishedBook::with_diff_expiry(tenant, &list, SystemTime::UNIX_EPOCH),
             PublishedBook::new(tenant, &broken),
         ] {
-            for path in ["/OAB/oab.xml", "/OAB/full.lzx"] {
-                let reply = download(user, get(path), &book, &old).await;
-                empty(reply, StatusCode::NOT_FOUND).await;
-            }
-            let reply = download(user, get("/OAB/oab.xml"), &book, &current).await;
-            assert_eq!(success(reply, XML).await.as_ref(), xml.as_bytes());
-            let reply = download(user, get("/OAB/full.lzx"), &book, &current).await;
-            assert_eq!(success(reply, BINARY).await.as_ref(), list.full.bytes);
-            let reply = download(user, get("/OAB/3.binpatch"), &book, &current).await;
-            empty(reply, StatusCode::NOT_FOUND).await;
+            check_full_only_downloads(user, &book, &old, &xml, list.full.bytes).await;
         }
 
         // A policy mismatch must hide the entire book, even with a valid Full pin.

@@ -40,7 +40,7 @@
         "lines": 0
       }
     ],
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN IF p_envelope_to='bob@smtp1-other.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}'; END $smtp1$;",
+    "fault_sql": "IF p_envelope_to='bob@smtp1-other.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}';",
     "restore_reducer": true
   },
   {
@@ -84,7 +84,7 @@
         "lines": 0
       }
     ],
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN IF p_envelope_to='bob@smtp1-other.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}'; END $smtp1$;",
+    "fault_sql": "IF p_envelope_to='bob@smtp1-other.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}';",
     "restore_reducer": true
   },
   {
@@ -128,7 +128,7 @@
         "lines": 0
       }
     ],
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN IF p_envelope_to='alice@smtp1.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}'; END $smtp1$;",
+    "fault_sql": "IF p_envelope_to='alice@smtp1.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}';",
     "restore_reducer": true
   },
   {
@@ -172,7 +172,7 @@
         "lines": 0
       }
     ],
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN IF p_envelope_to='alice@smtp1.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}'; END $smtp1$;",
+    "fault_sql": "IF p_envelope_to='alice@smtp1.test' THEN PERFORM pg_sleep(0.5); RAISE EXCEPTION USING MESSAGE='private slow diagnostic', ERRCODE='BZ001', HINT='{\"type\":\"over_quota\"}'; END IF; RAISE EXCEPTION USING MESSAGE='private first diagnostic', ERRCODE='XX000', HINT='{\"type\":\"over_quota\"}';",
     "restore_reducer": true
   }
 ]

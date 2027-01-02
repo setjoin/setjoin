@@ -51,7 +51,7 @@
 	function focusFallback() {
 		if (focusFallbackEl && focusFallbackEl.isConnected) {
 			focusFallbackEl.focus();
-			return;
+			if (document.activeElement === focusFallbackEl) return;
 		}
 		const triggerBtn = triggerWrapEl?.querySelector<HTMLButtonElement>('button');
 		if (triggerBtn && triggerBtn.isConnected) {
@@ -59,11 +59,12 @@
 			return;
 		}
 		const anyControl = barEl?.querySelector<HTMLElement>(
-			'input, select, button:not([data-filter-clear="true"])',
+			'input:enabled:not([type="hidden"]), select:enabled, button:enabled:not([data-filter-clear="true"])',
 		);
 		if (anyControl && anyControl.isConnected) {
 			anyControl.focus();
 		}
+		if (document.activeElement === document.body) barEl?.focus();
 	}
 
 	function applyFocusTarget(target: FilterFocusTarget) {
@@ -103,6 +104,7 @@
 <div
 	class="sj-filterbar {className}"
 	role="region"
+	tabindex="-1"
 	aria-label={ariaLabel ?? t('filter.bar_label')}
 	bind:this={barEl}
 	data-filter-bar="true"

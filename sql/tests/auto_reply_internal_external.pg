@@ -1,4 +1,4 @@
--- pgTAP: A5 Out-of-Office — deliver() selects the internal vs external auto-reply body,
+-- pgTAP: A5 Out-of-Office — SMTP delivery selects the internal vs external auto-reply body,
 -- and ENFORCES every external_audience value (all | contacts | none) — one assertion per value.
 --
 -- The vacation reply is emitted via send(), which always lands a Sent copy in `messages`
@@ -8,7 +8,7 @@
 -- Fixtures use DIVERGENT user_id != mailbox_id (regression guard for the
 -- p_mailbox_id-is-a-mailbox-id confusion class).
 BEGIN;
-SELECT plan(9);
+SELECT plan(12);
 
 -- Keep send()/deliver() side-channels quiet so the only Sent copies are the auto-replies.
 SET LOCAL app.skip_rules       = 'true';
@@ -35,23 +35,36 @@ INSERT INTO contacts (addressbook_id, vcard_uid, display_name, emails)
   VALUES (8900, 'uid-knownext', 'Known External',
           '[{"type":"work","address":"known@partner.example","is_primary":true}]'::jsonb);
 
+-- From is deliberately the same saved contact for all eight envelopes.
+-- Neither a supplied JSON reverse path nor the header author may win.
+CREATE FUNCTION pg_temp.vacation_inbound(
+  p_ref text,p_id text,p_reverse_path text,p_subject text,p_score real,p_list text DEFAULT NULL
+) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT delivery_evidence FROM public.smtp_inbound_deliver_v2(jsonb_build_object(
+    'p_raw_ref',p_ref,'p_message_id',p_id,'p_from_addr','known@partner.example',
+    'p_from_name','Header author','p_rcpt_addr','boss@oof2.test',
+    'p_reverse_path','bogus@partner.example','p_sender_addr','bogus@partner.example',
+    'p_to_addrs','[]'::jsonb,'p_cc_addrs','[]'::jsonb,'p_bcc_addrs','[]'::jsonb,
+    'p_subject',p_subject,'p_body_text','body','p_size_bytes',100,
+    'p_has_attachments',false,'p_sent_at',now(),'p_spf_result','pass','p_dkim_result','pass',
+    'p_dmarc_result','pass','p_spam_score',p_score,'p_list_id',p_list,'p_is_external',true,
+    'p_is_name_spoof',false,'p_suppress_vacation',false),p_reverse_path,'boss@oof2.test');
+$$;
+SET LOCAL ROLE setjoin_worker;
+
 -- ── Case 1: internal sender → INTERNAL body, audience='all' ─────────────────
 SELECT set_vacation(8902, TRUE, 'Away', 'INTERNAL-REPLY', NULL,
                     'EXTERNAL-REPLY', NULL, NULL, NULL, 'all');
 
 SELECT lives_ok(
-  $$ SELECT deliver('r1','<m1@x>', 'colleague@oof2.test', 'Colleague', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Hi', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 0.0, NULL) $$,
+  $$ SELECT pg_temp.vacation_inbound('r1','<m1@x>','colleague@oof2.test','Hi',0.0::real) $$,
   'deliver from internal sender succeeds');
 SELECT ok(
   EXISTS(SELECT 1 FROM messages WHERE mailbox_id = 8902 AND body_text = 'INTERNAL-REPLY'),
   'internal sender receives the INTERNAL body');
 
 -- ── Case 2: external sender → EXTERNAL body, audience='all' ─────────────────
-SELECT deliver('r2','<m2@x>', 'someone@external.example', 'Someone', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Hi', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 0.0, NULL);
+SELECT pg_temp.vacation_inbound('r2','<m2@x>','someone@external.example','Hi',0.0::real);
 SELECT ok(
   EXISTS(SELECT 1 FROM messages WHERE mailbox_id = 8902 AND body_text = 'EXTERNAL-REPLY'),
   'external sender (audience=all) receives the EXTERNAL body');
@@ -59,9 +72,7 @@ SELECT ok(
 -- ── Case 3: audience='none' → NO reply to external senders ──────────────────
 SELECT set_vacation(8902, TRUE, 'Away', 'INTERNAL-REPLY', NULL,
                     'EXTERNAL-NONE', NULL, NULL, NULL, 'none');
-SELECT deliver('r3','<m3@x>', 'stranger@external.example', 'Stranger', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Hi', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 0.0, NULL);
+SELECT pg_temp.vacation_inbound('r3','<m3@x>','stranger@external.example','Hi',0.0::real);
 SELECT ok(
   NOT EXISTS(SELECT 1 FROM messages WHERE mailbox_id = 8902 AND body_text = 'EXTERNAL-NONE'),
   'audience=none suppresses the auto-reply to external senders');
@@ -71,17 +82,13 @@ SELECT set_vacation(8902, TRUE, 'Away', 'INTERNAL-REPLY', NULL,
                     'EXTERNAL-CONTACTS', NULL, NULL, NULL, 'contacts');
 
 -- 4a. external sender that IS a saved contact → gets the external body
-SELECT deliver('r4','<m4@x>', 'known@partner.example', 'Known', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Hi', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 0.0, NULL);
+SELECT pg_temp.vacation_inbound('r4','<m4@x>','known@partner.example','Hi',0.0::real);
 SELECT ok(
   EXISTS(SELECT 1 FROM messages WHERE mailbox_id = 8902 AND body_text = 'EXTERNAL-CONTACTS'),
   'audience=contacts replies to an external sender who IS a contact');
 
 -- 4b. external sender that is NOT a contact → no reply (must NOT behave like all)
-SELECT deliver('r5','<m5@x>', 'nobody@partner.example', 'Nobody', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Hi', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 0.0, NULL);
+SELECT pg_temp.vacation_inbound('r5','<m5@x>','nobody@partner.example','Hi',0.0::real);
 SELECT ok(
   NOT EXISTS(
     SELECT 1 FROM messages m
@@ -95,32 +102,35 @@ SELECT set_vacation(8902, TRUE, 'Away', 'INTERNAL-REPLY', NULL,
                     'EXTERNAL-BS', NULL, NULL, NULL, 'all');
 
 -- 5: a SPAM-scored message (>= threshold 5.0) must NOT trigger an auto-reply.
-SELECT deliver('r6','<m6@x>', 'spammer@external.example', 'Spammer', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Cheap', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 9.0, NULL);
+SELECT pg_temp.vacation_inbound('r6','<m6@x>','spammer@external.example','Cheap',9.0::real);
 SELECT ok(
   NOT EXISTS(SELECT 1 FROM messages
              WHERE mailbox_id = 8902 AND to_addrs @> '[{"email":"spammer@external.example"}]'::jsonb),
   'no auto-reply to a spam-scored message (backscatter)');
 
 -- 6: mailing-list traffic (List-Id present) must NOT trigger an auto-reply.
-SELECT deliver('r7','<m7@x>', 'list@external.example', 'List', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Digest', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 0.0, NULL,
-       p_list_id => '<announce.external.example>');
+SELECT pg_temp.vacation_inbound('r7','<m7@x>','list@external.example','Digest',0.0::real,'<announce.external.example>');
 SELECT ok(
   NOT EXISTS(SELECT 1 FROM messages
              WHERE mailbox_id = 8902 AND to_addrs @> '[{"email":"list@external.example"}]'::jsonb),
   'no auto-reply to mailing-list traffic (List-Id present)');
 
 -- 7: an empty Return-Path (null sender / bounce) must NOT trigger an auto-reply.
-SELECT deliver('r8','<m8@x>', '', 'Bounce', 'boss@oof2.test',
-       '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Bounce', NULL, NULL, 'body', NULL,
-       100, FALSE, now(), 'pass','pass','pass', 0.0, NULL);
+SELECT pg_temp.vacation_inbound('r8','<m8@x>','','Bounce',0.0::real);
 SELECT ok(
   NOT EXISTS(SELECT 1 FROM messages
              WHERE mailbox_id = 8902 AND to_addrs @> '[{"email":""}]'::jsonb),
   'no auto-reply to an empty return-path (null sender)');
 
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=8902 AND from_addr='known@partner.example'
+  AND sender_addr IS NULL),8::bigint,'the original author survives delivery without a fabricated Sender');
+SELECT is((SELECT array_agg(sender_email ORDER BY sender_email) FROM vacation_replies WHERE mailbox_id=8902),
+  ARRAY['colleague@oof2.test','known@partner.example','someone@external.example'],
+  'only eligible reverse paths consume the daily reply allowance');
+SELECT ok((SELECT count(*)=2 AND bool_and(from_addr='' AND rcpt_addrs IN (
+    ARRAY['someone@external.example'],ARRAY['known@partner.example']))
+  FROM outbound_queue_hot WHERE mailbox_id=8902),
+  'the queue uses empty return paths and never the untrusted JSON sender');
+RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;

@@ -18,7 +18,10 @@ describe('parseOIDCOPContinuation', () => {
 		'/auth/oidc/op/complete?id=x&id=y',
 		'/auth/oidc/op/complete?id=x&next=%2Fapps',
 		'/auth/oidc/op/complete?id=x#fragment',
-	])('rejects an unsafe or unrelated continuation: %s', (raw) => {
+		'/auth/oidc/op/complete?id=x#',
+		'/apps/../auth/oidc/op/complete?id=x',
+		'/auth/oidc/other/%2e%2e/op/complete?id=x',
+	])('rejects an invalid or unrelated continuation: %s', (raw) => {
 		expect(parseOIDCOPContinuation(raw)).toBeNull();
 	});
 
@@ -28,5 +31,19 @@ describe('parseOIDCOPContinuation', () => {
 				`/auth/oidc/op/complete?id=${'x'.repeat(257)}`,
 			),
 		).toBeNull();
+	});
+
+	it('bounds the decoded request identifier at 256 UTF-8 bytes', () => {
+		const prefix = '/auth/oidc/op/complete?id=';
+		const exact = 'é'.repeat(128);
+		expect(parseOIDCOPContinuation(prefix + exact)).toBe(prefix + encodeURIComponent(exact));
+		expect(parseOIDCOPContinuation(prefix + encodeURIComponent(exact + 'x'))).toBeNull();
+	});
+
+	it('counts UTF-8 bytes before URL parsing discards empty query fields', () => {
+		const raw = '/auth/oidc/op/complete?id=é';
+		const exact = raw + '&'.repeat(1024 - new TextEncoder().encode(raw).length);
+		expect(parseOIDCOPContinuation(exact)).toBe('/auth/oidc/op/complete?id=%C3%A9');
+		expect(parseOIDCOPContinuation(exact + '&')).toBeNull();
 	});
 });

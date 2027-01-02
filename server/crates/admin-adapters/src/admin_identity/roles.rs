@@ -91,10 +91,13 @@ async fn failed(
         Some("BZ066") => (403, "BZ066", remediation),
         _ => return database(),
     };
+    let denied = || reducer(status, class, &e.message, remediation, go_path, c, id);
     if let Some(target) = target {
-        db::protection_denied(factory, user, target, class, ip, operation).await;
+        let audit = db::protection_denied(factory, user, target, class, ip, operation).await;
+        protection_response(audit, c, id, denied)
+    } else {
+        denied()
     }
-    reducer(status, class, &e.message, remediation, go_path, c, id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,9 +132,9 @@ pub(super) async fn serve(
     };
     let full = |status: u16, detail: &str| problem(status, detail, go_path, c, id);
     let db_failed = || full(500, "database error");
-    let created = |key: &str, value: i64, status: u16| {
+    let created = |key: &str, value: i64, status: hyper::StatusCode| {
         let mut response = reply(format!("{{\"{key}\":{value}}}\n"));
-        *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
+        *response.status_mut() = status;
         response
     };
     let unknown = || c.problem(503, "operation outcome unknown", id);
@@ -208,7 +211,7 @@ pub(super) async fn serve(
                 domain_scope: body.domain_scope,
             };
             match db::create_role(factory, admin_proof, &new, &ip, operation).await {
-                CommandOutcome::Committed(role) => created("id", role, 201),
+                CommandOutcome::Committed(role) => created("id", role, hyper::StatusCode::CREATED),
                 CommandOutcome::RolledBack(e) => {
                     failed(
                         factory,
@@ -358,9 +361,11 @@ pub(super) async fn serve(
             )
             .await
             {
-                CommandOutcome::Committed(reply) => {
-                    created("id", reply.id.unwrap_or_default(), 201)
-                }
+                CommandOutcome::Committed(reply) => created(
+                    "id",
+                    reply.id.unwrap_or_default(),
+                    hyper::StatusCode::CREATED,
+                ),
                 CommandOutcome::RolledBack(e) => {
                     failed(
                         factory,
@@ -470,7 +475,9 @@ pub(super) async fn serve(
                 eligible: assign && body.eligible.unwrap_or(false),
             };
             match db::enqueue_bulk(factory, user_principal, admin_proof, &job, operation).await {
-                CommandOutcome::Committed(job) => created("jobId", job, 202),
+                CommandOutcome::Committed(job) => {
+                    created("jobId", job, hyper::StatusCode::ACCEPTED)
+                }
                 CommandOutcome::RolledBack(e) => {
                     failed(
                         factory,
@@ -489,5 +496,31 @@ pub(super) async fn serve(
             }
         }
         _ => full(404, "not found"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{protection_response, CommandOutcome, Rejection};
+    use crate::problems::response_projection::{assert_problem, context, failure, REQUEST_ID};
+
+    #[tokio::test]
+    async fn protection_audit_statement_failure_replaces_the_denial() {
+        let ctx = context();
+        let audit = CommandOutcome::<(), setjoin_pg::StatementFailure>::RolledBack(
+            Rejection::Statement(failure("42501")),
+        );
+        let response = protection_response(audit, &ctx, REQUEST_ID, || {
+            ctx.problem(403, "protected", REQUEST_ID)
+        });
+        assert_problem(
+            response,
+            500,
+            "protection audit failed",
+            "",
+            None,
+            serde_json::json!({}),
+        )
+        .await;
     }
 }

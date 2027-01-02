@@ -24,33 +24,42 @@
 	let loadingMore = $state(false);
 	let hasMore = $state(false);
 	let error = $state('');
+	let generation = 0;
 
 	async function loadFirst() {
+		const current = generation;
 		loading = true;
+		loadingMore = false;
+		items = [];
+		hasMore = false;
+		error = '';
 		try {
 			const res = await api.activity(spaceId, { node: nodeId, max: PAGE });
+			if (current !== generation) return;
 			items = res.items;
 			hasMore = res.items.length === PAGE;
-			error = '';
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (current === generation) error = driveErrorMessage(e);
 		} finally {
-			loading = false;
+			if (current === generation) loading = false;
 		}
 	}
 
 	async function loadMore() {
 		const last = items[items.length - 1];
-		if (!last) return;
+		if (!last || loading || loadingMore || !hasMore) return;
+		const current = generation;
 		loadingMore = true;
 		try {
 			const res = await api.activity(spaceId, { node: nodeId, max: PAGE, beforeId: last.id });
+			if (current !== generation) return;
+			error = '';
 			items = [...items, ...res.items];
 			hasMore = res.items.length === PAGE;
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (current === generation) error = driveErrorMessage(e);
 		} finally {
-			loadingMore = false;
+			if (current === generation) loadingMore = false;
 		}
 	}
 
@@ -58,6 +67,7 @@
 		spaceId;
 		nodeId;
 		void loadFirst();
+		return () => { generation++; };
 	});
 
 	// §9.3 closed-catalog action lines — unknown/forward-compat actions (a

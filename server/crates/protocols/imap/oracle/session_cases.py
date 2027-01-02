@@ -42,12 +42,6 @@ def run(name, steps, **extra):
     return dict(name=name, transport="plain", steps=steps, **extra)
 
 
-MEMBERSHIP = sql(
-    "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) "
-    "ON CONFLICT (key) DO UPDATE SET enabled=true"
-)
-
-
 def build():
     s = []
     s.append(
@@ -240,7 +234,6 @@ def build():
         run(
             "expunge-membership-uid",
             [
-                MEMBERSHIP,
                 login(),
                 select(),
                 cmd("m1", "STORE 2,4 +FLAGS (\\Deleted)"),
@@ -518,7 +511,6 @@ def build():
         run(
             "copy-move-membership-uid",
             [
-                MEMBERSHIP,
                 login(),
                 select(),
                 cmd("g01", "COPY 1 Project"),
@@ -581,8 +573,11 @@ def build():
                 *append("p09", "[Gmail]/Trash", "to trash"),
                 *append("p10", "Empty ()", "empty flags"),
                 *append("p11", "Dup (\\seen)", "lower flag"),
-                *append("p12", "Inbox (\\Seen", "open paren"),
-                *append("p13", "Inbox \\Seen)", "close paren"),
+                # A refused synchronizing literal has no continuation or body.
+                cmd("p12", r"APPEND Inbox (\Seen {10}"),
+                cmd("p12b", r'APPEND "Project" (\Seen {4}'),
+                cmd("p13", r"APPEND Inbox \Seen) {11}"),
+                cmd("p13b", r'APPEND "Project" (\Seen) (\Draft) {4}'),
                 *append("p14", "Inbox", "with\u0000nul"),
                 *append("p15", "Inbox", "multi\r\nline\r\nbody\r\n"),
                 *append("p16", "Inbox", "café 中"),
@@ -594,11 +589,12 @@ def build():
                 cmd("q06", "APPEND Inbox"),
                 cmd("q07", "APPEND"),
                 cmd("q08", "APPEND {5}"),
-                *append("q09", "( )", "12345"),
+                cmd("q09", "APPEND ( ) {5}"),
+                cmd("q09b", 'APPEND "Project" "Inbox" {5}'),
                 cmd("q10", "APPEND Inbox 5}"),
                 cmd("q11", "APPEND Inbox {}"),
-                step("q12 APPEND Inbox {1}{2}\r\n"),
-                step("hi\r\n"),
+                cmd("q12", "APPEND Inbox {1}{2}"),
+                cmd("q12b", 'APPEND Inbox "Project" {2}'),
                 step("q13 APPEND Inbox {+5}\r\n"),
                 step("hello\r\n"),
                 step("q14 APPEND Inbox {05}\r\n"),
@@ -656,7 +652,6 @@ def build():
         run(
             "append-membership-uid",
             [
-                MEMBERSHIP,
                 login(),
                 *append("m1", "Inbox", "first"),
                 *append("m2", "Dup", "second"),

@@ -156,14 +156,14 @@ impl FileCutover {
             if delta.revision == last.revision {
                 return Err(RecoveryError::ConflictingRevision);
             }
+            if matches!(delta.change, FileChange::Delete) && delta.blob != last.blob {
+                return Err(RecoveryError::ChecksumMismatch);
+            }
         }
         let live = previous.filter(|last| !matches!(last.change, FileChange::Delete));
         match (&delta.change, live) {
             (FileChange::Add { .. }, Some(_)) => return Err(RecoveryError::AlreadyExists),
             (FileChange::Update { .. }, None) => return Err(RecoveryError::MissingFile),
-            (FileChange::Delete, Some(last)) if delta.blob != last.blob => {
-                return Err(RecoveryError::ChecksumMismatch);
-            }
             _ => {}
         }
         self.files.insert(file_id, delta);
@@ -351,6 +351,15 @@ mod tests {
         assert!(state.grant_active(scope, file, 22));
         assert!(state.apply(scope, file, delete.clone())?);
         assert!(!state.apply(scope, file, delete)?);
+        let conflicting_delete = FileDelta {
+            revision: 4,
+            blob: update().blob,
+            change: FileChange::Delete,
+        };
+        assert_eq!(
+            state.apply(scope, file, conflicting_delete),
+            Err(RecoveryError::ChecksumMismatch)
+        );
         assert!(!state.apply(scope, file, add())?);
         assert!(!state.apply(scope, file, update())?);
         assert!(!state.grant_active(scope, file, 22));

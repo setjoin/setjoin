@@ -11,7 +11,8 @@ vi.mock('$lib/stores/directory', () => ({
 }));
 
 import ApprovalDelegationPage from './+page.svelte';
-import { directorySearch } from '$lib/stores/directory';
+import { loadSession } from '$lib/jmap/client';
+import { directorySearch, setDirectoryAccountId } from '$lib/stores/directory';
 import type { DirectoryMember } from '$lib/stores/directory';
 
 const searchMock = vi.mocked(directorySearch);
@@ -174,6 +175,21 @@ describe('/settings/approval-delegation', () => {
 		});
 	});
 
+	it('does not reset the directory or fetch delegation when session loading finishes after leaving', async () => {
+		type Session = Awaited<ReturnType<typeof loadSession>>;
+		const pending = Promise.withResolvers<Session>();
+		vi.mocked(loadSession).mockReturnValueOnce(pending.promise);
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+		const { unmount } = render(ApprovalDelegationPage);
+		expect(loadSession).toHaveBeenCalledTimes(1);
+		unmount();
+		pending.resolve({} as Session);
+		await pending.promise;
+		expect(setDirectoryAccountId).not.toHaveBeenCalled();
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it('hides the form while the current delegation is still loading', async () => {
 		let resolveGet!: (value: Response) => void;
 		const pendingGet = new Promise<Response>((resolve) => {
@@ -254,6 +270,22 @@ describe('/settings/approval-delegation', () => {
 		expect(searchMock).toHaveBeenLastCalledWith('alice', 8);
 		expect(input.value).toBe('alice');
 		expect(input).not.toHaveAttribute('aria-invalid', 'true');
+	});
+
+	it('returns focus on retry without moving it again when the directory responds', async () => {
+		const retry = Promise.withResolvers<DirectoryMember[]>();
+		searchMock.mockRejectedValueOnce(new Error('directory offline')).mockReturnValueOnce(retry.promise);
+		vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(delegationWithoutDelegate())));
+		render(ApprovalDelegationPage);
+		const input = await screen.findByLabelText('Delegate');
+		await fireEvent.input(input, { target: { value: 'alice' } });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+		expect(input).toHaveFocus();
+		const start = screen.getByLabelText('Start');
+		start.focus();
+		retry.resolve([member('77', 'Alice', 'alice@example.test')]);
+		expect(await screen.findByText('Alice')).toBeVisible();
+		expect(start).toHaveFocus();
 	});
 
 	it('keeps only the latest search when the first request resolves last', async () => {
@@ -392,6 +424,8 @@ describe('/settings/approval-delegation', () => {
 		await waitFor(() => expect(saveButton).toBeDisabled());
 		expect(putBodies[0].ends_at).toBe('2026-07-05T18:00');
 
+		await fireEvent.input(endInput, { target: { value: '2026-07-05T17:00' } });
+		expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
 		await fireEvent.input(endInput, { target: { value: '2026-07-05T19:00' } });
 		resolvePut(jsonResponse({ status: 'saved' }));
 		await waitFor(() => expect(screen.getByTestId('ad-save')).not.toBeDisabled());
@@ -451,6 +485,11 @@ describe('/settings/approval-delegation', () => {
 	it.each([
 		{ label: 'empty object', data: {} },
 		{ label: 'wrongly typed fields', data: { enabled: true, delegate_user_id: '42' } },
+		{ label: 'out-of-range delegate ID', data: { ...delegationWithAlice(), delegate_user_id: Number.MAX_SAFE_INTEGER + 1 } },
+		{ label: 'disabled delegation retaining a delegate', data: { ...delegationWithAlice(), enabled: false, starts_at: null, ends_at: null } },
+		{ label: 'disabled delegation retaining dates', data: { ...delegationWithoutDelegate(), enabled: false } },
+		{ label: 'impossible start date', data: { ...delegationWithAlice(), starts_at: '2026-02-30T09:00' } },
+		{ label: 'invalid end time', data: { ...delegationWithAlice(), ends_at: '2026-07-05T24:01' } },
 	])('blocks the form after a malformed $label load response and recovers through retry', async ({ data }) => {
 		let gets = 0;
 		const puts: unknown[] = [];
@@ -483,12 +522,13 @@ describe('/settings/approval-delegation', () => {
 
 	it('clears delegate and dates after a saved revocation so re-enabling requires explicit input', async () => {
 		const puts: Array<Record<string, unknown>> = [];
+		const pending = Promise.withResolvers<Response>();
 		vi.stubGlobal(
 			'fetch',
 			vi.fn(async (_url: string, opts?: RequestInit) => {
 				if (opts?.method === 'PUT') {
 					puts.push(JSON.parse(String(opts.body)));
-					return jsonResponse({ status: 'saved' });
+					return pending.promise;
 				}
 				return jsonResponse(delegationWithAlice());
 			})
@@ -507,7 +547,12 @@ describe('/settings/approval-delegation', () => {
 			starts_at: null,
 			ends_at: null
 		});
+		expect(sw).toBeDisabled();
+		(sw as HTMLInputElement).click();
+		expect(sw).not.toBeChecked();
+		pending.resolve(jsonResponse({ status: 'saved' }));
 		await waitFor(() => expect(screen.getByTestId('ad-save')).not.toBeDisabled());
+		expect(sw).toBeEnabled();
 		expect(sw).not.toBeChecked();
 
 		await fireEvent.click(sw);
@@ -540,9 +585,15 @@ describe('/settings/approval-delegation', () => {
 		expect(screen.queryByText('Searching…')).toBeNull();
 	});
 
-	it('treats a malformed directory response as a search failure with retry', async () => {
+	it.each([
+		{ reason: 'missing list', rows: null as unknown as DirectoryMember[] },
+		{ reason: 'duplicate member ID', rows: [
+			member('77', 'Alice', 'alice@example.test'),
+			member('77', 'Alex', 'alex@example.test')
+		] }
+	])('treats a malformed directory response ($reason) as a search failure with retry', async ({ rows }) => {
 		searchMock
-			.mockResolvedValueOnce(null as unknown as DirectoryMember[])
+			.mockResolvedValueOnce(rows)
 			.mockResolvedValueOnce([member('77', 'Alice', 'alice@example.test')]);
 		vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(delegationWithoutDelegate())));
 		render(ApprovalDelegationPage);
@@ -558,7 +609,7 @@ describe('/settings/approval-delegation', () => {
 		expect(searchMock).toHaveBeenCalledTimes(2);
 	});
 
-	it.each(['0', '-1', 'abc', '1.5', '01'])(
+	it.each(['0', '-1', 'abc', '1.5', '01', '9007199254740993'])(
 		'treats directory member id %s as a malformed search response',
 		async (id) => {
 			searchMock
@@ -596,6 +647,20 @@ describe('/settings/approval-delegation', () => {
 			/\.sj-ad-result:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+Highlight/
 		);
 		expect(block).toMatch(/\.sj-ad-result:focus-visible\s*\{[^}]*outline-offset:\s*2px/);
+	});
+
+	it('rejects equal local times when the saved end includes seconds', async () => {
+		const request = vi.fn(async () => jsonResponse({
+			...delegationWithAlice(), ends_at: '2026-07-05T17:00:00'
+		}));
+		vi.stubGlobal('fetch', request);
+		render(ApprovalDelegationPage);
+		await fireEvent.input(await screen.findByLabelText('Start'), { target: { value: '2026-07-05T17:00' } });
+		await fireEvent.click(screen.getByTestId('ad-save'));
+		const end = screen.getByLabelText('End');
+		await waitFor(() => expect(end).toHaveAccessibleDescription('The start time must be before the end time.'));
+		expect(end).toHaveFocus();
+		expect(request).toHaveBeenCalledTimes(1);
 	});
 
 	it('associates delegate and date validation errors with fields and focuses the first invalid control', async () => {

@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 /** ERP-09 (#1943, ARCH-049). Keep the snapshot bound to its originating company. */
 export interface CustomerInvoice {
 	readonly companyId: string;
@@ -17,6 +19,13 @@ interface Installment {
 }
 
 type Blocker = 'invoice' | 'issueDate' | 'amount' | 'terms' | 'recipient' | 'taxId';
+
+// Some invisible fillers count as letters and survive trim().
+const invalidFieldCharacters = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
+
+export function validCompanyId(value: unknown): value is string {
+	return typeof value === 'string' && value.trim().length > 0 && !invalidFieldCharacters.test(value);
+}
 
 function paymentSchedule(invoice: CustomerInvoice, issued: number): Installment[] | null {
 	const { terms, totalMinor } = invoice;
@@ -39,7 +48,7 @@ function paymentSchedule(invoice: CustomerInvoice, issued: number): Installment[
 		const subtotal = Number((BigInt(totalMinor) * BigInt(cumulativeBps) + 5_000n) / 10_000n);
 		if (subtotal <= allocated) return null;
 		rows.push({
-			dueDate: new Date(due).toISOString().slice(0, 10),
+			dueDate: new SvelteDate(due).toISOString().slice(0, 10),
 			shareBps: term.shareBps,
 			amountMinor: subtotal - allocated
 		});
@@ -51,10 +60,11 @@ function paymentSchedule(invoice: CustomerInvoice, issued: number): Installment[
 
 // One plain mailbox only. Delivery and jurisdiction-specific tax checks belong to the server.
 function validRecipient(value: CustomerInvoice['recipient']): boolean {
-	if (typeof value !== 'string' || /[\p{Cc}\p{Cf}]/u.test(value)) return false;
+	if (typeof value !== 'string' || invalidFieldCharacters.test(value)) return false;
 	const address = value.trim();
+	if (address.length > 254) return false;
 	const [local, domain, extra] = address.split('@');
-	return address.length <= 254 && extra === undefined && !!local && local.length <= 64
+	return extra === undefined && !!local && local.length <= 64
 		&& /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/i.test(local)
 		&& !!domain && domain.includes('.')
 		&& domain.split('.').every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part));
@@ -65,14 +75,14 @@ export function validateCustomerInvoice(invoice?: CustomerInvoice | null) {
 	const blockers: Blocker[] = [];
 	let schedule: Installment[] | null = null;
 
-	if (!invoice) {
+	if (!invoice || !validCompanyId(invoice.companyId)) {
 		blockers.push('invoice');
 	} else {
 		const { issueDate, totalMinor, currency, recipient, taxId } = invoice;
 		const issued = typeof issueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(issueDate)
 			? Date.parse(issueDate + 'T00:00:00Z') : NaN;
 		if (!Number.isFinite(issued) || issueDate.startsWith('0000')
-			|| new Date(issued).toISOString().slice(0, 10) !== issueDate) blockers.push('issueDate');
+			|| new SvelteDate(issued).toISOString().slice(0, 10) !== issueDate) blockers.push('issueDate');
 		if (!Number.isSafeInteger(totalMinor) || totalMinor <= 0
 			|| !['CNY', 'EUR', 'USD'].includes(currency)) blockers.push('amount');
 
@@ -82,7 +92,7 @@ export function validateCustomerInvoice(invoice?: CustomerInvoice | null) {
 		}
 		if (!validRecipient(recipient)) blockers.push('recipient');
 		if (typeof taxId !== 'string' || !/[\p{L}\p{N}]/u.test(taxId)
-			|| /[\p{Cc}\p{Cf}]/u.test(taxId)) blockers.push('taxId');
+			|| invalidFieldCharacters.test(taxId)) blockers.push('taxId');
 	}
 
 	return { ready: blockers.length === 0, blockers, schedule };

@@ -90,6 +90,7 @@
 </script>
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Button, Input, Select, Spinner, Textarea } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 
@@ -124,13 +125,23 @@
 		const fields = $state({
 			writable,
 			needsReview,
+			source: { ...snapshot },
 			values,
 			confirmed,
 			status: 'idle' as 'idle' | 'busy' | 'saved' | 'failed'
 		});
 		return fields;
 	}
-	const draft = $derived(editor(settings, readOnly === false && typeof onChange === 'function'));
+	const writable = $derived(readOnly === false && typeof onChange === 'function');
+	let prevSettings = untrack(() => settings);
+	let prevWritable = untrack(() => writable);
+	let draft = $state.raw<ReturnType<typeof editor>>(untrack(() => editor(settings, writable)));
+	$effect.pre(() => {
+		if (settings === prevSettings && writable === prevWritable) return;
+		prevSettings = settings;
+		prevWritable = writable;
+		draft = editor(settings, writable);
+	});
 	const busy = $derived(draft?.status === 'busy');
 	const disabled = $derived(!draft?.writable || busy);
 	const next = $derived(draft && effective(draft.values));
@@ -160,10 +171,15 @@
 	async function save() {
 		if (!canSave || !draft || !next || !onChange) return;
 		const target = draft;
+		if (!settings || (changed(settings, target.source) && changed(settings, target.confirmed))) {
+			draft = null;
+			return;
+		}
 		const change = next;
 		target.status = 'busy';
 		try {
 			await onChange({ ...change });
+			if (settings && !changed(settings, change)) target.source = { ...change };
 			// After saving, re-enabling replies must not revive a discarded external audience or draft.
 			target.values = { ...change };
 			target.confirmed = change;

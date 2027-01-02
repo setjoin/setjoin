@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 // Local checks mirror spreadsheet/{calc_mode,spill,limits}. No workbook access.
 export const modes = ['auto', 'autoNoTable', 'manual'] as const;
 export const rules = ['whole', 'decimal', 'list'] as const;
@@ -131,7 +133,7 @@ function entries(raw: string): string[] | null {
 	if (raw.length > 2048) return null;
 	const items = raw.split(/[,，]/).map((item) => item.trim());
 	if (items.some((item) => !item || item.length > 255 || /\p{Cc}/u.test(item))) return null;
-	return new Set(items.map((item) => item.toLowerCase())).size === items.length ? items : null;
+	return new SvelteSet(items.map((item) => item.toLowerCase())).size === items.length ? items : null;
 }
 
 export function checkTable(input: {
@@ -139,8 +141,10 @@ export function checkTable(input: {
 	min: string; max: string; choices: string;
 }) {
 	const name = input.name.trim();
+	const currentColumnRow = Number(/^r(\d+)c$/i.exec(name)?.[1]);
 	if (!/^[\p{L}_][\p{L}\p{N}_.]{0,254}$/u.test(name) || parseCell(name) ||
-		/^(?:true|false|r|c|r\d+c\d+)$/i.test(name)) return { status: 'badName' } as const;
+		/^(?:true|false|r|c|rc|r\d+c\d+)$/i.test(name) ||
+		(currentColumnRow >= 1 && currentColumnRow <= caps.rows)) return { status: 'badName' } as const;
 	const area = parseRange(input.range);
 	if (!area || area.start.row === area.end.row) return { status: 'badTableRange' } as const;
 	const headers = entries(input.headers);
@@ -148,7 +152,8 @@ export function checkTable(input: {
 		headers.some((header) => /[[\]#'@]/.test(header))) return { status: 'badHeaders' } as const;
 
 	if (input.kind === 'list') {
-		if (!entries(input.choices)) return { status: 'badList' } as const;
+		const choices = entries(input.choices);
+		if (!choices || choices.join(',').length > 255) return { status: 'badList' } as const;
 	} else if (input.kind === 'whole' || input.kind === 'decimal') {
 		const parse = input.kind === 'whole' ? integer : decimal;
 		if (!(parse(input.min) <= parse(input.max))) return { status: 'badBounds' } as const;

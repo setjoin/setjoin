@@ -528,6 +528,24 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_checks_the_configured_recognizer_path() {
+        use tokio_tungstenite::tungstenite::handshake::server;
+
+        struct CheckReadyPath;
+
+        impl server::Callback for CheckReadyPath {
+            fn on_request(
+                self,
+                request: &server::Request,
+                response: server::Response,
+            ) -> Result<server::Response, server::ErrorResponse> {
+                assert_eq!(
+                    request.uri().path_and_query().unwrap().as_str(),
+                    "/custom/asr?instance=2"
+                );
+                Ok(response)
+            }
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let srv = test_server(format!(
             "ws://{}/custom/asr?instance=2",
@@ -537,18 +555,9 @@ mod tests {
         assert_eq!(request(None).await.status(), StatusCode::UNAUTHORIZED);
         let serve = async {
             let (stream, _) = listener.accept().await.unwrap();
-            let _socket = tokio_tungstenite::accept_hdr_async(
-                stream,
-                |req: &tokio_tungstenite::tungstenite::handshake::server::Request, res| {
-                    assert_eq!(
-                        req.uri().path_and_query().unwrap().as_str(),
-                        "/custom/asr?instance=2"
-                    );
-                    Ok(res)
-                },
-            )
-            .await
-            .unwrap();
+            let _socket = tokio_tungstenite::accept_hdr_async(stream, CheckReadyPath)
+                .await
+                .unwrap();
         };
         let (response, ()) = tokio::join!(request(Some(b"Bearer secret-tok")), serve);
         assert_eq!(response.status(), StatusCode::OK);

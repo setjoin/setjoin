@@ -13,8 +13,9 @@ use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, S
 use setjoin_authz::principals::{MailboxPrincipal, ReadCapability};
 use setjoin_contracts::ids::ActorId;
 use setjoin_http_wire::{
-    input::read_body, mapi_emsmdb_rop_table as table, mapi_http as mapi, mapi_rop,
-    mapi_rop_codec as rop, mapi_session_engine::SessionScope,
+    input::read_body,
+    mapi_emsmdb_rop_table as table, mapi_http as mapi, mapi_rop, mapi_rop_codec as rop,
+    mapi_session_engine::{OwnedSessionScope, SessionScope},
 };
 use std::sync::Weak;
 
@@ -28,10 +29,10 @@ const HEADER_LIMIT: StatusCode = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
 
 // Four Execute DWORDs, one RPC_HEADER_EXT and the two bounded buffers.
 const BODY_LIMIT: usize = 16 + 8 + mapi_rop::MAX_BUFFER_SIZE + mapi::MAX_AUXILIARY_BYTES;
-const SET_COLUMNS: u8 = 0x12;
+pub(crate) const SET_COLUMNS: u8 = 0x12;
 const SORT_TABLE: u8 = 0x13;
 const RESTRICT: u8 = 0x14;
-const QUERY_ROWS: u8 = 0x15;
+pub(crate) const QUERY_ROWS: u8 = 0x15;
 const QUERY_POSITION: u8 = 0x17;
 const SEEK_ROW: u8 = 0x18;
 const SEEK_BOOKMARK: u8 = 0x19;
@@ -54,6 +55,8 @@ pub struct Admission<'a, 's> {
 pub struct ContentsBinding<'a> {
     pub(crate) principal: &'a MailboxPrincipal,
     pub(crate) directory: setjoin_http_wire::mapi_nspi::SessionContext<'a>,
+    pub(crate) folder_id: u64,
+    pub(crate) flags: u8,
     pub(crate) logon: u8,
     pub(crate) handle: u32,
     pub(crate) live: Weak<()>,
@@ -72,7 +75,140 @@ pub struct TableSession<'s> {
     table: Table<'s>,
 }
 
+pub(crate) enum TableCommand {
+    SetColumns(Vec<rop::PropertyTag>),
+    QueryRows {
+        direction: table::Direction,
+        count: u16,
+        no_advance: bool,
+    },
+}
+
+impl TableCommand {
+    pub(crate) fn parse(opcode: u8, args: &[u8]) -> Result<Self> {
+        match (opcode, args) {
+            (SET_COLUMNS, [0, lo, hi, data @ ..]) => {
+                let tags = counted::<4>(*lo, *hi, data, table::MAX_COLUMNS)?;
+                Ok(Self::SetColumns(tags.iter().copied().map(tag).collect()))
+            }
+            (QUERY_ROWS, [flags, forward, lo, hi]) => Ok(Self::QueryRows {
+                direction: if boolean(*forward)? {
+                    table::Direction::Forward
+                } else {
+                    table::Direction::Backward
+                },
+                count: u16::from_le_bytes([*lo, *hi]),
+                no_advance: boolean(*flags)?,
+            }),
+            _ => Err(BAD),
+        }
+    }
+}
+
+pub(crate) const INBOX_SCHEMA: &[rop::PropertyTag] = &[
+    rop::PropertyTag {
+        property_id: 0x6748,
+        property_type: rop::PTYP_INTEGER64,
+    },
+    rop::PropertyTag {
+        property_id: 0x674a,
+        property_type: rop::PTYP_INTEGER64,
+    },
+    rop::PropertyTag {
+        property_id: 0x0e69,
+        property_type: rop::PTYP_BOOLEAN,
+    },
+];
+
+pub(crate) struct FlatBinding {
+    read: ReadCapability,
+    impersonator: Option<ActorId>,
+    scope: OwnedSessionScope,
+    logon_id: u8,
+    handle: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct FlatCursor {
+    columns: Vec<rop::PropertyTag>,
+    gap: usize,
+}
+
+impl FlatBinding {
+    pub(crate) fn handle(&self) -> u32 {
+        self.handle
+    }
+
+    pub(crate) fn resume<'s>(
+        &'s self,
+        live: Weak<()>,
+        rows: &'s [table::Row<'s>],
+        cursor: &FlatCursor,
+        command: &TableCommand,
+    ) -> Result<TableSession<'s>> {
+        let scope = self.scope.as_scope();
+        let mut table = Table::new(scope, self.logon_id, self.handle, INBOX_SCHEMA, rows)?;
+        table.live = Some(live);
+        cursor.restore(&mut table, scope, command)?;
+        Ok(TableSession {
+            read: self.read.clone(),
+            impersonator: self.impersonator,
+            table,
+        })
+    }
+}
+
+impl FlatCursor {
+    fn restore(
+        &self,
+        table: &mut Table<'_>,
+        scope: SessionScope<'_>,
+        command: &TableCommand,
+    ) -> Result<()> {
+        table.check_live()?;
+        // Validate the proposed projection on this disposable view before sizing.
+        let columns = match command {
+            TableCommand::SetColumns(tags) => tags,
+            TableCommand::QueryRows {
+                direction: table::Direction::Forward,
+                count: 1..=16,
+                ..
+            } if !self.columns.is_empty() => &self.columns,
+            _ => return Err(DENIED),
+        };
+        table.view.set_columns(scope, columns).map_err(|_| DENIED)?;
+        table.columns.clone_from(columns);
+        let gap = i32::try_from(self.gap).map_err(|_| DENIED)?;
+        let moved = table
+            .view
+            .seek_row(scope, table::Origin::Beginning, gap)
+            .map_err(|_| DENIED)?;
+        if moved.has_sought_less || moved.rows_sought != gap {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+}
+
 impl<'s> TableSession<'s> {
+    pub(crate) fn into_flat(self, scope: SessionScope<'_>) -> FlatBinding {
+        FlatBinding {
+            read: self.read,
+            impersonator: self.impersonator,
+            scope: scope.to_owned_scope(),
+            logon_id: self.table.logon_id,
+            handle: self.table.handle,
+        }
+    }
+
+    pub(crate) fn into_cursor(self, current: SessionScope<'_>) -> Result<FlatCursor> {
+        let (gap, _) = self.table.view.position(current).map_err(table_error)?;
+        Ok(FlatCursor {
+            columns: self.table.columns,
+            gap,
+        })
+    }
+
     /// Retain the session for subsequent table ROPs under the same transport
     /// lock. Return the proof to EMSMDB only after the snapshot is ready.
     pub fn open_contents(
@@ -416,15 +552,20 @@ impl<'s> Table<'s> {
         };
         let remaining = budget.checked_sub(fixed).ok_or(LARGE)?;
         match (opcode, args) {
-            (SET_COLUMNS, [0, lo, hi, data @ ..]) => {
-                let tags = counted::<4>(*lo, *hi, data, table::MAX_COLUMNS)?;
-                let columns: Vec<_> = tags.iter().copied().map(tag).collect();
-                self.view
-                    .set_columns(current, &columns)
-                    .map_err(table_error)?;
-                self.columns = columns;
-                Ok(vec![0])
-            }
+            (SET_COLUMNS | QUERY_ROWS, _) => match TableCommand::parse(opcode, args)? {
+                TableCommand::SetColumns(columns) => {
+                    self.view
+                        .set_columns(current, &columns)
+                        .map_err(table_error)?;
+                    self.columns = columns;
+                    Ok(vec![0])
+                }
+                TableCommand::QueryRows {
+                    direction,
+                    count,
+                    no_advance,
+                } => self.rows(current, direction, count, no_advance, remaining),
+            },
             (SORT_TABLE, [0, lo, hi, 0, 0, 0, 0, data @ ..]) => {
                 // Flat sort only. Both category counts must be zero.
                 let items = counted::<5>(*lo, *hi, data, table::MAX_SORT_KEYS)?;
@@ -457,15 +598,6 @@ impl<'s> Table<'s> {
                     .map_err(table_error)?;
                 self.bookmarks.clear();
                 Ok(vec![0])
-            }
-            (QUERY_ROWS, [flags, forward, lo, hi]) => {
-                let direction = if boolean(*forward)? {
-                    table::Direction::Forward
-                } else {
-                    table::Direction::Backward
-                };
-                let count = u16::from_le_bytes([*lo, *hi]);
-                self.rows(current, direction, count, boolean(*flags)?, remaining)
             }
             (QUERY_POSITION, []) => {
                 let (cursor, total) = self.view.position(current).map_err(table_error)?;
@@ -623,7 +755,7 @@ fn seek_reply(moved: table::SeekResult, want: bool, bookmark: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rop::PropertyValue::{PtypInteger32, Unavailable};
+    use rop::PropertyValue::{PtypInteger32, PtypInteger64, Unavailable};
     use setjoin_http_wire::{mapi_notification::Session, mapi_nspi::SessionContext};
 
     const ID: rop::PropertyTag = rop::PropertyTag {
@@ -883,6 +1015,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flat_commands_check_scope_lease_projection_and_gap_before_budget() -> Result<()> {
+        use std::sync::Arc;
+        let original = owner()?.to_owned_scope();
+        let lease = Arc::new(());
+        let live = Arc::downgrade(&lease);
+        let resume = |cursor: &FlatCursor, list: &[u8]| {
+            let command = TableCommand::parse(list[0], &list[3..])?;
+            let scope = original.as_scope();
+            let mut view = Table::new(scope, 7, 42, INBOX_SCHEMA, &[])?;
+            view.live = Some(live.clone());
+            cursor.restore(&mut view, scope, &command)?;
+            Ok::<_, StatusCode>(view)
+        };
+        let fresh = FlatCursor::default();
+        let projected = FlatCursor {
+            columns: INBOX_SCHEMA.to_vec(),
+            gap: 0,
+        };
+        let set = [0x12, 7, 0, 0, 1, 0, 0x14, 0, 0x48, 0x67];
+        for (cursor, list) in [
+            (&fresh, QUERY),
+            (&fresh, COLUMNS),
+            (&fresh, &[0x12, 7, 0, 0, 0, 0]),
+            (&fresh, &[0x12, 7, 0, 0, 1, 0, 3, 0, 0x48, 0x67]),
+            (
+                &fresh,
+                &[
+                    0x12, 7, 0, 0, 2, 0, 0x14, 0, 0x48, 0x67, 0x14, 0, 0x48, 0x67,
+                ],
+            ),
+            (&projected, &[0x15, 7, 0, 0, 0, 1, 0]),
+            (&projected, &[0x15, 7, 0, 0, 1, 0, 0]),
+            (&projected, &[0x15, 7, 0, 1, 1, 17, 0]),
+        ] {
+            let request = execute(list, 42, 1)?;
+            let result = match resume(cursor, list) {
+                Ok(mut view) => view.serve(request, owner()?).await,
+                Err(status) => Err(status),
+            };
+            assert_eq!(result, Err(DENIED));
+        }
+        let mut view = resume(&fresh, &set)?;
+        assert_eq!(
+            view.serve(execute(&set, 42, 1)?, scope(1, 2, 4)?).await,
+            Err(DENIED)
+        );
+        assert_eq!(
+            view.serve(execute(&set, 42, 1)?, owner()?).await,
+            Err(LARGE)
+        );
+        assert_eq!(run(&mut view, &set, 21).await?, [0]);
+        let mut view = resume(&projected, QUERY)?;
+        assert_eq!(
+            view.serve(execute(QUERY, 42, 22)?, owner()?).await,
+            Err(LARGE)
+        );
+        assert_eq!(run(&mut view, QUERY, 23).await?, [2, 0, 0]);
+        let beyond_end = FlatCursor {
+            columns: INBOX_SCHEMA.to_vec(),
+            gap: 1,
+        };
+        assert!(matches!(resume(&beyond_end, QUERY), Err(DENIED)));
+        drop(lease);
+        assert!(matches!(resume(&projected, QUERY), Err(DENIED)));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn release_during_body_read_cannot_update_projection() -> Result<()> {
         use std::sync::Arc;
         let mut view = table()?;
@@ -929,6 +1129,54 @@ mod tests {
             [1, 1, 0, 0, 4, 0, 0, 0]
         );
         assert_eq!(view.view.position(owner()?), Ok((2, 3)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_rows_retries_a_high_bit_folder_id_at_exact_max_out() -> Result<()> {
+        let schema = [rop::PropertyTag {
+            property_type: rop::PTYP_INTEGER64,
+            property_id: 0x6748,
+        }];
+        let rows = [
+            table::Row {
+                tenant_id: 1,
+                mailbox_id: 2,
+                values: &[PtypInteger64(i64::MIN | 0x0123_4567_89ab_0001)],
+            },
+            table::Row {
+                tenant_id: 1,
+                mailbox_id: 2,
+                values: &[PtypInteger64(0x0123_4567_89ab_0001)],
+            },
+        ];
+        let mut view = Table::new(owner()?, 7, 42, &schema, &rows)?;
+        let columns = [0x12, 7, 0, 0, 1, 0, 0x14, 0, 0x48, 0x67];
+        assert_eq!(run(&mut view, &columns, 21).await?, [0]);
+
+        // One handle takes 20 bytes with framing, plus 3 for Origin/RowCount and 9 per row.
+        let reply = response(view.serve(execute(QUERY, 42, 31)?, owner()?).await);
+        assert_eq!(reply.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(reply.headers()["x-responsecode"], "1");
+        assert!(reply
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| BAD)?
+            .to_bytes()
+            .is_empty());
+        assert_eq!(
+            run(&mut view, &[0x17, 7, 0], 28).await?,
+            [0, 0, 0, 0, 2, 0, 0, 0]
+        );
+        assert_eq!(
+            run(&mut view, QUERY, 32).await?,
+            [1, 1, 0, 0, 1, 0, 0xab, 0x89, 0x67, 0x45, 0x23, 0x81]
+        );
+        assert_eq!(
+            run(&mut view, QUERY, 32).await?,
+            [2, 1, 0, 0, 1, 0, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]
+        );
         Ok(())
     }
 

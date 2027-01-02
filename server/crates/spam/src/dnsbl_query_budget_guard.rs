@@ -335,6 +335,8 @@ fn domain(name: &str, is_domain: fn(&str) -> bool) -> Result<(), Denial> {
             "home",
             "arpa",
             "onion",
+            "invalid",
+            "alt",
         ]
         .iter()
         .any(|suffix| tld.eq_ignore_ascii_case(suffix))
@@ -643,6 +645,32 @@ mod tests {
                     Some(InvalidName)
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_dns_names_never_dispatch_or_charge() -> Result<(), Denial> {
+        let g = DnsblQueryBudgetGuard::with_parser(BINDING, POLICY, |_| true)?;
+        for name in ["bl.OnIoN", "bl.INVALID", "bl.alt"] {
+            for q in [
+                Query {
+                    zone: name,
+                    ..query(A)
+                },
+                Query {
+                    target: Uribl(name),
+                    ..query(A)
+                },
+            ] {
+                let mut dispatched = false;
+                let result = g.begin(LIVE, 1, q, |_, _| dispatched = true);
+                assert_eq!(result.err(), Some(InvalidName));
+                assert!(!dispatched);
+            }
+        }
+        for _ in 0..POLICY.max_queries {
+            drop(start(&g, LIVE, 0, A)?);
         }
         Ok(())
     }

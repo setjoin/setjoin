@@ -117,7 +117,10 @@ describe('RetentionHoldBanner', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		await fireEvent.click(trigger);
 		const drawer = screen.getByRole('dialog', { name: 'Retention details' });
+		const scrollRegion = within(drawer).getByRole('region', { name: 'Retention details' });
 		const region = within(drawer).getByRole('region', { name: 'Retention policy' });
+		expect(scrollRegion).toHaveAttribute('tabindex', '0');
+		expect(scrollRegion).toContainElement(region);
 		expect(trigger).toHaveAttribute('aria-expanded', 'true');
 		expect(trigger).toHaveAttribute('aria-controls', region.id);
 		expect(drawer).toHaveFocus();
@@ -125,6 +128,8 @@ describe('RetentionHoldBanner', () => {
 		const close = within(drawer).getByRole('button', { name: 'Close' });
 		expect(close).toHaveFocus();
 		await fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
+		expect(scrollRegion).toHaveFocus();
+		await fireEvent.keyDown(scrollRegion, { key: 'Tab' });
 		expect(close).toHaveFocus();
 		await fireEvent.keyDown(close, { key: 'Escape' });
 		expect(screen.queryByRole('dialog')).toBeNull();

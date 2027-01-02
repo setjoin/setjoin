@@ -25,10 +25,16 @@
 	let failed = $state(false);
 	const result = $derived(reconnectPage(active, page, check));
 	const editable = $derived(result.state === 'conflict' && tab === 0 && !pending && !submitted);
+	const reviewKey = $derived.by(() => {
+		if (result.state !== 'conflict') return result.state;
+		const { scope, base, local, remote } = result.comparison;
+		return JSON.stringify([scope.accountId, scope.deviceId, scope.mailboxId, scope.itemId, scope.surface,
+			base.revision, base.body, local.operationId, local.body, remote.revision, remote.body]);
+	});
 
 	let generation = 0;
 	$effect.pre(() => {
-		void result;
+		void reviewKey;
 		pending = false;
 		submitted = false;
 		failed = false;

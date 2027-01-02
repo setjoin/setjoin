@@ -31,7 +31,7 @@
 	let restoring = $state(false);
 	let trashRequestSeq = 0;
 
-	async function load() {
+	async function load(unknownOutcome = false) {
 		const targetSpaceId = spaceId;
 		const requestId = ++trashRequestSeq;
 		loading = true;
@@ -39,7 +39,7 @@
 			const res = await api.trashAdminList(targetSpaceId);
 			if (requestId !== trashRequestSeq || spaceId !== targetSpaceId) return;
 			items = res.items;
-			error = '';
+			error = unknownOutcome ? t('drive.errors.unknownOutcome') : '';
 		} catch (e) {
 			if (requestId !== trashRequestSeq || spaceId !== targetSpaceId) return;
 			items = [];
@@ -49,8 +49,10 @@
 		}
 	}
 
+	let prevKey: number | undefined;
 	$effect(() => {
-		void spaceId; // re-run on space switch
+		if (spaceId === prevKey) return;
+		prevKey = spaceId;
 		items = [];
 		error = '';
 		restoreTarget = null;
@@ -58,9 +60,16 @@
 		void load();
 	});
 
+	let prevCanManage: boolean | undefined;
+	$effect(() => {
+		if (canManage === prevCanManage) return;
+		prevCanManage = canManage;
+		if (!canManage) restoreTarget = null;
+	});
+
 	async function confirmRestore() {
 		const target = restoreTarget;
-		if (!target || !items.some((item) => item.id === target.id)) {
+		if (!canManage || restoring || !target || !items.some((item) => item.id === target.id)) {
 			restoreTarget = null;
 			return;
 		}
@@ -86,8 +95,7 @@
 			if (generation === trashRequestSeq) restoring = false;
 		}
 		if (refresh && generation === trashRequestSeq && spaceId === targetSpaceId) {
-			await load();
-			if (unknownOutcome && spaceId === targetSpaceId && !error) error = t('drive.errors.unknownOutcome');
+			await load(unknownOutcome);
 		}
 	}
 
@@ -135,7 +143,7 @@
 						{item.purgedBy ?? t('drive.trash.agedOut')}
 					{:else if col.key === 'actions'}
 						{#if canManage}
-							<Button variant="ghost" size="sm" onclick={() => (restoreTarget = item)}>
+							<Button variant="ghost" size="sm" disabled={restoring} onclick={() => (restoreTarget = item)}>
 								{t('drive.trash.restore')}
 							</Button>
 						{/if}

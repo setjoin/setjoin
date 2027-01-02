@@ -60,7 +60,7 @@
 			return text.restricted;
 		}
 		if (!unbound.length) return text.complete;
-		if (!tx?.canBind) return text.readOnly;
+		if (tx?.canBind !== true) return text.readOnly;
 		return view.choices.length ? text.hint : text.noChoices;
 	});
 

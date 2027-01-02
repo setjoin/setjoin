@@ -12,6 +12,7 @@
 		nodes,
 		loading,
 		deletedView,
+		pendingTrashChanges,
 		onOpenFolder,
 		onSelectFile,
 		onRename,
@@ -25,6 +26,7 @@
 		nodes: DriveNode[];
 		loading: boolean;
 		deletedView: boolean;
+		pendingTrashChanges?: ReadonlySet<number>;
 		onOpenFolder: (id: number) => void;
 		onSelectFile: (node: DriveNode, trigger: HTMLButtonElement) => void;
 		onRename: (node: DriveNode, newName: string) => void;
@@ -44,14 +46,29 @@
 	}
 
 	let renamingId = $state<number | null>(null);
+	let originalName = '';
 	let renameValue = $state('');
 
+	$effect(() => {
+		if (renamingId !== null && (deletedView || !nodes.some(n => n.id === renamingId && n.name === originalName && allows(n, 'rename')))) {
+			renamingId = null;
+			renameValue = '';
+		}
+	});
+
 	function startRename(node: DriveNode) {
+		if (deletedView || !allows(node, 'rename')) return;
 		renamingId = node.id;
+		originalName = node.name;
 		renameValue = node.name;
 	}
 
+	function focusInput(input: HTMLInputElement) {
+		input.focus();
+	}
+
 	function commitRename(node: DriveNode) {
+		if (renamingId !== node.id || node.name !== originalName || deletedView || !allows(node, 'rename')) return;
 		const v = renameValue.trim();
 		renamingId = null;
 		if (v && v !== node.name) onRename(node, v);
@@ -66,15 +83,18 @@
 	{:else}
 		<ul class="fl__rows">
 			{#each nodes as node (node.id)}
+				{@const trashPending = pendingTrashChanges?.has(node.id) ?? false}
 				<li class="fl-row">
-					{#if renamingId === node.id}
+					{#if renamingId === node.id && !deletedView && allows(node, 'rename')}
 						<Icon name={node.kind === 'folder' ? 'Folder' : 'FileText'} size={16} />
 						<input
 							class="fl-row__rename"
+							use:focusInput
+							aria-label={t('drive.tree.rename')}
 							bind:value={renameValue}
 							onblur={() => commitRename(node)}
 							onkeydown={(e) => {
-								if (e.key === 'Enter') commitRename(node);
+								if (e.key === 'Enter' && !e.isComposing) commitRename(node);
 								if (e.key === 'Escape') renamingId = null;
 							}}
 						/>
@@ -84,8 +104,8 @@
 							data-drive-node-id={node.id}
 							onclick={(event) => (node.kind === 'folder' ? onOpenFolder(node.id) : onSelectFile(node, event.currentTarget))}
 							onkeydown={(e) => {
-								if (e.key === 'F2' && allows(node, 'rename')) startRename(node);
-								if (e.key === 'Delete' && allows(node, 'delete') && !deletedView) onTrash(node);
+								if (e.key === 'F2') startRename(node);
+								if (e.key === 'Delete' && !e.repeat && !trashPending && allows(node, 'delete') && !deletedView) onTrash(node);
 							}}
 						>
 							<Icon name={node.kind === 'folder' ? 'Folder' : 'FileText'} size={16} />
@@ -116,10 +136,10 @@
 					{#if allows(node, 'rename') || allows(node, 'delete') || allows(node, 'manage_acl')}
 						<div class="fl-row__actions">
 							{#if deletedView}
-								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.restore')} size="sm" onclick={() => onRestore(node)}>
+								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.restore')} size="sm" disabled={trashPending} onclick={() => onRestore(node)}>
 									<Icon name="Undo2" size={14} />
 								</IconButton>{/if}
-								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.destroy')} size="sm" onclick={() => onDestroy(node)}>
+								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.destroy')} size="sm" disabled={trashPending} onclick={() => onDestroy(node)}>
 									<Icon name="Trash2" size={14} />
 								</IconButton>{/if}
 							{:else}
@@ -131,7 +151,7 @@
 								{#if allows(node, 'rename')}<IconButton label={t('drive.tree.rename')} size="sm" onclick={() => startRename(node)}>
 									<Icon name="Pencil" size={14} />
 								</IconButton>{/if}
-								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.trash')} size="sm" onclick={() => onTrash(node)}>
+								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.trash')} size="sm" disabled={trashPending} onclick={() => onTrash(node)}>
 									<Icon name="Trash2" size={14} />
 								</IconButton>{/if}
 							{/if}

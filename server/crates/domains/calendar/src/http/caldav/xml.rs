@@ -116,6 +116,12 @@ pub struct Input {
     pub children: Vec<Input>,
 }
 impl Input {
+    pub(in crate::http) fn dav_hrefs(&self) -> impl Iterator<Item = &str> {
+        self.children
+            .iter()
+            .filter(|c| c.ns == "DAV:" && c.name == "href" && c.children.is_empty())
+            .map(|c| c.text.as_str())
+    }
     pub fn child(&self, name: &str) -> Option<&Input> {
         self.children.iter().find(|c| c.name == name)
     }
@@ -136,6 +142,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Input, ()> {
     loop {
         match reader.read_event().map_err(|_| ())? {
             Event::Start(e) => {
+                // Bound recursive traversal and drop, as in the CardDAV REPORT preflight.
+                if stack.len() >= 32 {
+                    return Err(());
+                }
                 let (ns, name) = reader.resolver().resolve_element(e.name());
                 let ns = match ns {
                     ResolveResult::Bound(n) => String::from_utf8_lossy(n.as_ref()).into_owned(),
@@ -147,7 +157,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Input, ()> {
                     .map(|a| {
                         let a = a.map_err(|_| ())?;
                         Ok((
-                            String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned(),
+                            String::from_utf8_lossy(a.key.as_ref()).into_owned(),
                             a.decoded_and_normalized_value(
                                 quick_xml::XmlVersion::Implicit1_0,
                                 reader.decoder(),
@@ -326,6 +336,32 @@ mod tests {
         let parsed = parse(body.as_bytes()).unwrap();
         assert_eq!(parsed.text, "海 & < > \" '\t\n\r\u{fffd} <extra> ★");
         assert_eq!(parsed.ns, "");
+    }
+
+    #[test]
+    fn multiget_selects_only_direct_text_only_dav_hrefs() {
+        let root = parse(
+            br#"<c:calendar-multiget xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+                <d:href>/42/one.ics</d:href>
+                <c:href>/42/foreign.ics</c:href>
+                <href>/42/unqualified.ics</href>
+                <d:href>/42/t<c:other/>wo.ics</d:href>
+                <d:prop><d:href>/42/nested.ics</d:href></d:prop>
+                <href xmlns="DAV:">/42/a&amp;b.ics</href>
+            </c:calendar-multiget>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            root.dav_hrefs().collect::<Vec<_>>(),
+            ["/42/one.ics", "/42/a&b.ics"]
+        );
+    }
+
+    #[test]
+    fn dav_tree_limits_nesting_including_empty_elements() {
+        let nested = |depth| format!("{}<leaf/>{}", "<x>".repeat(depth), "</x>".repeat(depth));
+        assert!(parse(nested(31).as_bytes()).is_ok());
+        assert!(parse(nested(32).as_bytes()).is_err());
     }
 
     #[test]

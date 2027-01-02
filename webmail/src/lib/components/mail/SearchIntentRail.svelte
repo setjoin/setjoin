@@ -25,6 +25,13 @@
 	let error = $state('');
 	let canonical = $derived(compileSearchIntent(intent, mailboxes));
 
+	$effect.pre(() => {
+		void canonical;
+		editing = null;
+		editValue = '';
+		error = '';
+	});
+
 	function oneFilterRaw(filter: SearchIntentFilter): string {
 		return compileSearchIntent({ version: 1, filters: [filter], source: 'typed', confidence: 'exact' }, mailboxes);
 	}
@@ -65,6 +72,7 @@
 						aria-label={t('inbox.search_intent.edit_filter')}
 						bind:value={editValue}
 						onkeydown={(event) => {
+							if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
 							if (event.key === 'Enter') saveEdit(index);
 							if (event.key === 'Escape') { editing = null; error = ''; }
 						}}

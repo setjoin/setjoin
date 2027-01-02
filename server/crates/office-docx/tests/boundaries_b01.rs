@@ -14,12 +14,23 @@ use support::{
 };
 
 fn assert_read_only(package: &[u8], expected_code: &str, detail_fragment: &str) -> Document {
+    assert_read_only_case(detail_fragment, package, expected_code, detail_fragment)
+}
+
+fn assert_read_only_case(
+    case: &str,
+    package: &[u8],
+    expected_code: &str,
+    detail_fragment: &str,
+) -> Document {
     let before = package.to_vec();
     let mut document = match Document::open(package) {
         Ok(document) => document,
-        Err(error) => panic!("expected a valid DOCX to open read-only, got open error: {error}"),
+        Err(error) => {
+            panic!("{case}: expected a valid DOCX to open read-only, got open error: {error}")
+        }
     };
-    assert!(!document.is_editable());
+    assert!(!document.is_editable(), "{case}: package remained editable");
     assert!(
         document.paragraphs().is_none(),
         "read-only documents expose no partial model"
@@ -30,7 +41,7 @@ fn assert_read_only(package: &[u8], expected_code: &str, detail_fragment: &str) 
             .iter()
             .any(|reason| reason.code() == expected_code
                 && reason.detail().contains(detail_fragment)),
-        "expected {expected_code} containing {detail_fragment:?}, got {reasons:?}"
+        "{case}: expected {expected_code} containing {detail_fragment:?}, got {reasons:?}"
     );
     assert!(!reasons.is_empty());
 
@@ -160,6 +171,13 @@ fn unsupported_body_content_is_read_only_before_modification() {
             "w:rPrChange",
         ),
         (
+            r#"<w:p><w:r><w:rPr><mc:AlternateContent>
+                <mc:Choice Requires="w14"><w:rPrChange w:id="1" w:author="A"><w:rPr/></w:rPrChange></mc:Choice>
+                <mc:Fallback/></mc:AlternateContent></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            "tracked_changes",
+            "w:rPrChange",
+        ),
+        (
             r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>item</w:t></w:r></w:p>"#,
             "unsupported_property",
             "w:numPr",
@@ -208,6 +226,16 @@ fn unsupported_body_content_is_read_only_before_modification() {
             r#"<w:p><w:r><w:t>x</w:t></w:r></w:p>stray text"#,
             "unsupported_structure",
             "non-whitespace text",
+        ),
+        (
+            "<w:p>\u{3000}<w:r><w:t>甲</w:t></w:r></w:p>",
+            "unsupported_structure",
+            "not inside w:r/w:t",
+        ),
+        (
+            "<w:p><w:r><w:t>乙</w:t>&#xA0;</w:r></w:p>",
+            "unsupported_structure",
+            "directly inside w:r",
         ),
         (
             r#"<w:p><!--not allowed--><w:r><w:t>x</w:t></w:r></w:p>"#,
@@ -336,10 +364,14 @@ fn unsupported_package_content_marks_read_only() {
         "unsupported_part",
         "customXml/item1.xml",
     );
-    assert_read_only(
-        &package_with_parts(contract, &[("word/unknown.xml", b"<root/>")]),
-        "unsupported_part",
-        "word/unknown.xml",
+    let unknown = "word/unknown.xml";
+    let input = package_with_parts(contract, &[(unknown, b"<root/>")]);
+    let doc = assert_read_only(&input, "unsupported_part", unknown);
+    assert_eq!(
+        doc.save(),
+        Err(SaveError::ReadOnly {
+            reasons: vec![ReadOnlyReason::UnsupportedPart(unknown.into())],
+        })
     );
     assert_read_only(
         &package_with_parts(contract, &[("word/vbaProject.bin", b"macro bytes")]),
@@ -445,6 +477,356 @@ fn unsupported_package_content_marks_read_only() {
         "macro_enabled",
         "macroEnabled",
     );
+}
+
+const OFFICE_DOCUMENT: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+
+fn package_with_root_links(links: &str) -> Vec<u8> {
+    let rels = format!(
+        r#"<r:Relationships xmlns:r="http://schemas.openxmlformats.org/package/2006/relationships">
+          <r:Relationship Id="props" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+          {links}
+        </r:Relationships>"#
+    );
+    let types = content_types().replace(
+        "<Override ",
+        r#"<ct:Override xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types" "#,
+    );
+    package_with_parts(
+        "<w:p/>",
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("[Content_Types].xml", types.as_bytes()),
+        ],
+    )
+}
+
+#[test]
+fn package_main_relationship_accepts_reordered_prefixed_and_absolute_bindings() {
+    for target in [
+        "word/document.xml",
+        "/word/document.xml",
+        "./word/document.xml",
+    ] {
+        let package = package_with_root_links(&format!(
+            r#"<r:Relationship TargetMode="Internal" Target="{target}" Type="{OFFICE_DOCUMENT}" Id="main"/>"#
+        ));
+        let mut doc = Document::open(&package).unwrap();
+        assert_eq!(doc.save().unwrap(), package);
+        doc.set_paragraph_text(0, "Edited").unwrap();
+        let saved = doc.save().unwrap();
+        let before = unzip(&package);
+        let after = unzip(&saved);
+        for part in ["_rels/.rels", "[Content_Types].xml"] {
+            assert_eq!(after[part], before[part]);
+        }
+        let reopened = Document::open(&saved).unwrap();
+        assert_eq!(reopened.paragraphs().unwrap()[0].text(), "Edited");
+        assert_eq!(reopened.save().unwrap(), saved);
+    }
+}
+
+#[test]
+fn package_main_relationship_requires_one_internal_binding_and_unique_ids() {
+    let main = format!(
+        r#"<r:Relationship Id="main" Type="{OFFICE_DOCUMENT}" Target="word/document.xml"/>"#
+    );
+    let second = main.replace(r#"Id="main""#, r#"Id="second""#);
+    let wrong = main.replace("word/document.xml", "word/styles.xml");
+    let valid = package_with_root_links(&main);
+    let doc = Document::open(&valid).unwrap();
+    assert!(
+        doc.is_editable(),
+        "unqualified attributes on a prefixed relationship"
+    );
+    assert_eq!(doc.save().unwrap(), valid);
+    for (case, links) in [
+        ("absent", String::new()),
+        ("duplicate", format!("{main}{second}")),
+        ("wrong part", wrong.clone()),
+        ("conflicting parts", format!("{wrong}{second}")),
+        (
+            "network path",
+            main.replace("word/document.xml", "//word/document.xml"),
+        ),
+        (
+            "empty path segment",
+            main.replace("word/document.xml", "word//document.xml"),
+        ),
+        (
+            "directory target",
+            main.replace("word/document.xml", "word/document.xml/"),
+        ),
+        (
+            "terminal dot",
+            main.replace("word/document.xml", "word/document.xml/."),
+        ),
+        (
+            "terminal parent",
+            main.replace("word/document.xml", "word/document.xml/child/.."),
+        ),
+        (
+            "UNC path",
+            main.replace("word/document.xml", r"\\word\document.xml"),
+        ),
+        (
+            "absolute URL",
+            main.replace(
+                "word/document.xml",
+                "https://example.test/word/document.xml",
+            ),
+        ),
+        (
+            "wrong element namespace",
+            main.replace("r:Relationship", "Relationship"),
+        ),
+        ("missing Id", main.replace(r#"Id="main""#, "")),
+        ("qualified Id", main.replace("Id=", "r:Id=")),
+        ("qualified Type", main.replace("Type=", "r:Type=")),
+        ("qualified Target", main.replace("Target=", "r:Target=")),
+        (
+            "qualified TargetMode",
+            main.replace("/>", r#" r:TargetMode="Internal"/>"#),
+        ),
+        (
+            "shadowed TargetMode",
+            main.replace("/>", r#" r:TargetMode="Internal" TargetMode="External"/>"#),
+        ),
+        (
+            "foreign Id next to Id",
+            main.replace("Id=", r#"xmlns:x="urn:other" x:Id="other" Id="#),
+        ),
+        ("blank Id", main.replace(r#"Id="main""#, r#"Id=" ""#)),
+        (
+            "duplicate Id",
+            main.replace(r#"Id="main""#, r#"Id="props""#),
+        ),
+        (
+            "unknown mode",
+            main.replace("/>", r#" TargetMode="unknown"/>"#),
+        ),
+    ] {
+        let bytes = package_with_root_links(&links);
+        assert_read_only_case(case, &bytes, "unsupported_structure", "_rels/.rels");
+        assert!(
+            matches!(
+                setjoin_office_docx::flow::FlowDocument::open(&bytes),
+                Err(setjoin_office_docx::flow::FlowError::ReadOnly(_))
+            ),
+            "{case}: flow admission"
+        );
+        assert!(
+            matches!(
+                setjoin_office_docx::toc::Engine::default().refresh(&bytes),
+                Err(setjoin_office_docx::toc::Error::ReadOnly(_))
+            ),
+            "{case}: TOC admission"
+        );
+    }
+    let external = main.replace("/>", r#" TargetMode="External"/>"#);
+    for (case, links) in [
+        ("external", external.clone()),
+        ("internal and external", format!("{second}{external}")),
+    ] {
+        assert_read_only_case(
+            case,
+            &package_with_root_links(&links),
+            "external_relationship",
+            "officeDocument",
+        );
+    }
+    let impostor = main.replace(OFFICE_DOCUMENT, "urn:other/officeDocument");
+    assert_read_only(
+        &package_with_root_links(&impostor),
+        "unsupported_relationship",
+        "urn:other/officeDocument",
+    );
+}
+
+#[test]
+fn document_relationship_ids_must_be_present_distinct_and_whitespace_free() {
+    for replacement in ["", r#"Id="""#, r#"Id="rId1""#, r#"Id="r Id2""#] {
+        let links = document_rels().replace(r#"Id="rId2""#, replacement);
+        let bytes = package_with_parts(
+            "<w:p/>",
+            &[("word/_rels/document.xml.rels", links.as_bytes())],
+        );
+        assert_read_only(
+            &bytes,
+            "unsupported_structure",
+            "word/_rels/document.xml.rels",
+        );
+        assert!(matches!(
+            setjoin_office_docx::flow::FlowDocument::open(&bytes),
+            Err(setjoin_office_docx::flow::FlowError::Open(
+                OpenError::InvalidDocument(_)
+            ))
+        ));
+    }
+}
+
+#[test]
+fn document_relationships_must_bind_the_parts_used_by_editors() {
+    for (kind, target, xml) in [
+        ("styles", "stylesWithEffects.xml", support::styles_xml()),
+        (
+            "settings",
+            "webSettings.xml",
+            settings_xml("<w:writeProtection/>"),
+        ),
+        (
+            "numbering",
+            "fontTable.xml",
+            format!("<w:numbering xmlns:w='{WML}'/>"),
+        ),
+    ] {
+        let links = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="part" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>
+            </Relationships>"#
+        );
+        let bytes = package_with_parts(
+            "<w:p><w:r><w:t>text</w:t></w:r></w:p>",
+            &[
+                ("word/_rels/document.xml.rels", links.as_bytes()),
+                (&format!("word/{target}"), xml.as_bytes()),
+            ],
+        );
+        assert_read_only(&bytes, "unsupported_structure", target);
+    }
+}
+
+#[test]
+fn package_requires_manifest_attributes_on_their_declaring_elements() {
+    for link in [
+        r#"<r:Relationship Id="main" Target="word/document.xml"/>"#.to_owned(),
+        format!(r#"<r:Relationship Id="main" Type="{OFFICE_DOCUMENT}"/>"#),
+    ] {
+        let bytes = package_with_root_links(&link);
+        assert!(matches!(
+            Document::open(&bytes),
+            Err(OpenError::InvalidXml { part, .. }) if part == "_rels/.rels"
+        ));
+    }
+    for extra in [
+        r#"<Default ContentType="application/xml"/>"#,
+        r#"<Default Extension="png"/>"#,
+        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+        r#"<Default Extension="RELS" ContentType="text/plain"/>"#,
+        r#"<Override ContentType="application/xml"/>"#,
+        r#"<Override PartName="/word/document.xml"/>"#,
+        r#"<Override PartName="//word/document.xml" ContentType="application/xml"/>"#,
+        r#"<Override PartName="/word/../word/document.xml" ContentType="application/xml"/>"#,
+    ] {
+        let types = content_types().replace("</Types>", &format!("{extra}</Types>"));
+        let bytes = package_with_parts("<w:p/>", &[("[Content_Types].xml", types.as_bytes())]);
+        assert!(matches!(
+            Document::open(&bytes),
+            Err(OpenError::InvalidXml { part, .. }) if part == "[Content_Types].xml"
+        ));
+    }
+}
+
+#[test]
+fn package_main_override_requires_unqualified_attributes() {
+    let binding = r#"PartName="/word/document.xml" ContentType="#;
+    let build = |attrs: &str| {
+        let types = content_types().replace(
+            binding,
+            &format!(
+                r#"xmlns:c="http://schemas.openxmlformats.org/package/2006/content-types" {attrs}"#
+            ),
+        );
+        package_with_parts("<w:p/>", &[("[Content_Types].xml", types.as_bytes())])
+    };
+    let valid = build(binding);
+    assert!(Document::open(&valid).unwrap().is_editable());
+    for (case, attrs) in [
+        ("qualified PartName", format!("c:{binding}")),
+        (
+            "qualified ContentType",
+            binding.replace("ContentType=", "c:ContentType="),
+        ),
+        (
+            "shadowed PartName",
+            format!(r#"c:PartName="/word/styles.xml" {binding}"#),
+        ),
+    ] {
+        let bytes = build(&attrs);
+        assert!(
+            matches!(
+                Document::open(&bytes),
+                Err(OpenError::InvalidXml { part, detail })
+                    if part == "[Content_Types].xml" && detail.contains("unqualified")
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn package_rejects_identical_and_conflicting_overrides_in_either_order() {
+    let normal = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+    let template =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml";
+    let declaration = |part: &str, mime: &str| {
+        format!(
+            r#"<ct:Override xmlns:ct="http://schemas.openxmlformats.org/package/2006/content-types" ContentType="{mime}" PartName="/{part}"/>"#
+        )
+    };
+    for extra in [
+        declaration("word/document.xml", normal),
+        declaration("word/document.xml", template),
+        declaration("Word/Document.xml", normal),
+        declaration("word/styles.xml", "application/xml"),
+    ] {
+        for types in [
+            content_types().replacen("<Override ", &format!("{extra}<Override "), 1),
+            content_types().replace("</Types>", &format!("{extra}</Types>")),
+        ] {
+            let bytes = package_with_parts("<w:p/>", &[("[Content_Types].xml", types.as_bytes())]);
+            let before = bytes.clone();
+            assert!(matches!(
+                Document::open(&bytes),
+                Err(OpenError::InvalidXml { part, detail })
+                    if part == "[Content_Types].xml" && detail.contains("duplicate Override")
+            ));
+            assert_eq!(bytes, before);
+        }
+    }
+}
+
+#[test]
+fn settings_restrictions_in_either_compatibility_branch_block_edits() {
+    let package = |choice: &str, fallback: &str| {
+        let settings = settings_xml(&format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+                <mc:Choice Requires="w14">{choice}</mc:Choice>
+                <mc:Fallback>{fallback}</mc:Fallback>
+            </mc:AlternateContent>"#
+        ));
+        package_with_parts(
+            contract_body(),
+            &[("word/settings.xml", settings.as_bytes())],
+        )
+    };
+    let disabled = r#"<w:trackRevisions w:val="0"/>"#;
+    assert_read_only(
+        &package(
+            r#"<w:documentProtection w:edit="readOnly" w:enforcement="1"/>"#,
+            r#"<w:documentProtection w:edit="readOnly" w:enforcement="0"/>"#,
+        ),
+        "editing_restriction",
+        "documentProtection",
+    );
+    assert_read_only(
+        &package(disabled, "<w:trackRevisions/>"),
+        "tracked_changes",
+        "trackRevisions",
+    );
+    assert!(Document::open(&package(disabled, disabled)).is_ok_and(|doc| doc.is_editable()));
 }
 
 #[test]
@@ -703,6 +1085,23 @@ fn resource_limits_fail_closed_before_editing_and_without_output() {
     };
     let document = Document::open_with_limits(&input, &exact).expect("exact limits allow opening");
     assert!(document.is_editable());
+}
+
+#[test]
+fn drive_prefixed_entries_are_rejected_before_part_lookup() {
+    use setjoin_office_docx::mail_merge::{parse_xlsx, MailMergeError, XlsxOptions};
+
+    for path in ["X:/item.xml", "x:item.xml"] {
+        let package = raw_stored_zip(&[(path.to_owned(), b"<x/>".to_vec())]);
+        assert!(matches!(
+            Document::open(&package),
+            Err(OpenError::UnsafeEntryName(name)) if name == path
+        ));
+        assert!(matches!(
+            parse_xlsx(&package, &XlsxOptions::new("Sheet1")),
+            Err(MailMergeError::UnsafeEntryName(name)) if name == path
+        ));
+    }
 }
 
 #[test]

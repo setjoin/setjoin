@@ -178,7 +178,10 @@ each write.
   `mailboxId` is nullable. Summary renders `oldestMinutes` as `"%.0f min"`.
 - `rust_mailsec_queue_retry` and `rust_mailsec_queue_bounce` are
   worker operations. The same statement runs the DSN trigger and immutable
-  status guard. Bouncing a delivered item returns 500 (BZ012). A repeated
+  status guard. A `sending` or `uncertain` row rejects both commands with
+  404 and retains its delivery evidence without scheduling a DSN. The list
+  exposes the original status and diagnostic, including an explicit
+  `?status=uncertain` filter. Bouncing a delivered item returns 500 (BZ012). A repeated
   bounce returns 204. A missing or non-retriable item returns 404 and a
   non-integer ID returns 400. Neither operation emits an audit or notification.
   `tests/mailsec_oracle/queue.rs` verifies the queue and DSN rows together.
@@ -205,6 +208,26 @@ each write.
 
 See [TLS settings, certificate import and outbound policy](tls.DOX.md#slice-tls).
 
+The [TLS-RPT worker](src/worker/tls_rpt.rs) reports yesterday's UTC sessions
+by policy domain and exact stored URI. [SMTP](../../protocols/smtp/src/outbound/DOX.md#transport-policy)
+uses ASCII lowercase for domain discovery and recording. It fills a missing
+or empty URI on conflict and keeps the first nonempty URI. Reports group
+counts by policy type, ordered policy lines and MX patterns. Authenticated
+nonempty TLSA answers take precedence over effective MTA-STS policies
+in `testing` or `enforce` mode. Without either policy, SMTP stores
+`no-policy-found` with empty `policy_string` and `mx_host` arrays.
+
+An empty `policy_evidence` object marks historical rows. They retain
+their policy type and original ID format without invented policy lines.
+The worker submits and retires historical and current rows separately.
+Malformed policy evidence stops both reports for that domain and URI.
+Each current report must pass [`parse_report`](src/tlsrpt_report_parser.rs).
+Choose a `HOSTNAME` that makes `tls-rpt@HOSTNAME` a valid contact.
+A suffix such as `.internal` prevents submission of current reports.
+Current reports include an opaque hash of the URI and row versions in
+`report-id` and `Message-ID`. After a [settlement](../../worker-adapters/src/tls_rpt.rs)
+attempt, the worker tries no other destination for that snapshot.
+
 ## Slice `trace`
 
 See [slices/trace.md](slices/trace.md) for #327.
@@ -223,8 +246,8 @@ See [slices/threat.md](slices/threat.md) for #326.
 
 ## Slice `dmarc`
 
-- Four reads, no reducer. `/admin/dmarc/*` need `requireMailPerm`; `/admin/auth-log` needs
-  `requireLogsPerm` (`audit.read`, org-wide only, so a domain-scoped admin is refused with the
+- The four HTTP reads use no reducer. `/api/admin/dmarc/*` requires `MAIL_CONSOLE`.
+  `/api/admin/auth-log` requires `LOGS_CONSOLE` (`audit.read`, org-wide only, so a domain-scoped admin is refused with the
   audited `console.denied`). Read and decoding errors return 500. A vanished
   scoped domain yields zero live counts and `{"days":[]}` for trend.
   Empty `byDomain`, `failures` and `days` otherwise render as `null`.
@@ -236,10 +259,21 @@ See [slices/threat.md](slices/threat.md) for #326.
 - `auth-log`: validates `limit` (`1..=10000`) and `since` (PostgreSQL interval) returning `400`
   on bad input, handles NULL `email` safely (`""`) without truncating rows, and propagates
   DB/scan errors as `500` instead of silently returning `200 []` (#245).
-- `dmarc-report` (`src/worker/dmarc_report.rs`): gzip-compresses and base64-encodes the
-  `dmarc.xml.gz` attachment, resolves real `source_ip` from `message_trace` when present, emits
-  per-row/per-outcome `<record>` blocks with accurate `dkim`/`spf` results, and orders org-name
-  lookup deterministically (`ORDER BY end_time DESC, id DESC LIMIT 1`, #245).
+- [`dmarc-report`](src/worker/dmarc_report.rs) requires a row older than
+  one hour for the exact domain and stored `report_uri`. It includes newer
+  rows for that pair in the same snapshot. It uses the first `mailto:`
+  entry and checks the encoded message against its size limit.
+  Invalid destinations, oversized reports and snapshots with no messages
+  leave the rows pending.
+- The worker takes the organization name and policy percentage from the
+  latest row in the pair (`ORDER BY end_time DESC, id DESC`, #245).
+  It resolves `source_ip` from `message_trace` when available and emits
+  a `<record>` per row and outcome with the DKIM and SPF results.
+  It compresses the XML with gzip and base64-encodes `dmarc.xml.gz`.
+- The XML `report_id` and `Message-ID` share an opaque hash of the stored
+  URI and row versions. This distinguishes reports sent to the same
+  mailbox in one second. The [worker adapter](../../worker-adapters/src/dmarc_report.rs)
+  queues the message and removes only those versions in one transaction.
 - `tests/mailsec_oracle/dmarc.rs` derives trend dates from the seeded UTC
   window. The live test also covers a report ending at tomorrow's midnight.
 

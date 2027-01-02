@@ -1,14 +1,17 @@
 //! TOTP enrollment, factor replacement, verification and authenticated removal.
-#[path="mfa_oracle/outcome.rs"]
+#[path = "mfa_oracle/outcome.rs"]
 mod outcome;
-use common::{listener::{gateway,auth_server},factors};
-use crate::common;
 use crate::commit::{CommitCut, Publication};
+use crate::common;
 use crate::revoke;
+use common::{
+    factors,
+    listener::{auth_server, gateway},
+};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, check, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use std::sync::Arc;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Err = Box<dyn std::error::Error + Send + Sync>;
@@ -65,7 +68,7 @@ async fn request(
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    common::http::receive(resp,method).await
+    common::http::receive(resp, method).await
 }
 
 const ENC: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -74,6 +77,29 @@ const ENROLLMENT: &str = "00000000-0000-4000-8000-000000000334";
 const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 async fn run(route: &str, kind: &str) -> Result<(), Err> {
     exercise(route, kind, None).await
+}
+
+// Admission checks the committed revocations before TOTP management. Keep
+// this JTI invisible until the reducer waits on the actor's identity fence.
+async fn publish_revocation(c: &tokio_postgres::Client) -> Result<(), Err> {
+    let wait = async {
+        while !c
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                 AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                &[],
+            )
+            .await?
+            .get::<_, bool>(0)
+        {
+            tokio::task::yield_now().await;
+        }
+        c.batch_execute("COMMIT").await
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+        .await
+        .map_err(|_| "TOTP reducer did not reach the identity fence")??;
+    Ok(())
 }
 
 async fn exercise(
@@ -157,8 +183,14 @@ async fn exercise(
             None,
         )
     };
-    let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
-    let gw=gateway(auth.addr,route=="subtree").await;
+    let auth = auth_server(Arc::new(
+        AuthServer::load(exec, cfg)
+            .await?
+            .with_threat_gate(db.worker_dsn())
+            .await?,
+    ))
+    .await;
+    let gw = gateway(auth.addr, route == "subtree").await;
     let fault = fault_plan(route, kind, a.user);
     let guest_body = match kind {
         "guest-scope-unavailable" => Some("RAISE EXCEPTION 'gofree-idmfa1 guest scope fault';"),
@@ -218,7 +250,18 @@ async fn exercise(
     while [0,30,60].iter().any(|offset|setjoin_identity::totp::validate(&code,&secret,now as i64+offset)){secret.push_str("ABCD2345");}
     c.execute("UPDATE users SET totp_secret_enc=pgp_sym_encrypt($2,$3) WHERE id=$1",&[&b.user,&secret,&ENC]).await?;
   }
-  seed_mode(&c,&a,route,kind,&claims).await?;
+  let revocation = if kind == "revoked-challenge" && matches!(route, "setup" | "confirm") {
+      let blocker = db.connect().await?;
+      blocker.batch_execute("BEGIN").await?;
+      blocker
+          .query_one("SELECT identity_auth_person_fence($1)", &[&a.user])
+          .await?;
+      Some(blocker)
+  } else {
+      None
+  };
+  let fixture = revocation.as_ref().unwrap_or(&c);
+  seed_mode(fixture, &a, route, kind, &claims).await?;
   let path=match route{"subtree"=>if kind=="invalid-input"{"/auth/totp/verify"}else{"/auth/totp/unknown"},"begin"=>"/auth/totp/remove/begin","setup"=>"/auth/totp/setup","confirm"=>"/auth/totp/confirm","bootstrap-setup"=>"/auth/totp/enroll/setup","verify"=>"/auth/totp/verify","bootstrap-confirm"=>"/auth/totp/enroll/confirm","login-totp"|"login-bootstrap"=>"/auth/login",_=>"/auth/totp/remove"};let method=if route=="subtree"{if kind=="invalid-input"{"DELETE"}else{"GET"}}else if route=="setup"{"GET"}else{"POST"};
   let mut payload=if kind=="invalid-input" {"{}".into()}else if route.starts_with("login-"){json!({"email":actor_email,"password":"Password1!"}).to_string()}else if route=="bootstrap-confirm"{json!({"mfa_token":bearer.strip_prefix("Bearer ").unwrap(),"code":setjoin_identity::totp::code(STAGED,now as i64).unwrap(),"enrollment_id":ENROLLMENT}).to_string()}else if route=="verify"{json!({"mfa_token":bearer.strip_prefix("Bearer ").unwrap(),"code":setjoin_identity::totp::code(SECRET,now as i64).unwrap()}).to_string()}else if route=="bootstrap-setup"{json!({"mfa_token":bearer.strip_prefix("Bearer ").unwrap()}).to_string()}else if route=="confirm"{json!({"code":setjoin_identity::totp::code(STAGED,now as i64).unwrap(),"enrollment_id":ENROLLMENT,"reauth_token":"idmfa1-reauth"}).to_string()}else if route=="begin"{json!({"password":"Password1!","code":setjoin_identity::totp::code(SECRET,now as i64).unwrap()}).to_string()}else{json!({"step_up_token":"idmfa1-removal-token","confirm":"REMOVE"}).to_string()};
   payload=case_input(payload,route,kind,now as i64);
@@ -246,9 +289,14 @@ async fn exercise(
       if step==1 && kind=="elapsed-code-replay" {
           c.execute("UPDATE users SET last_totp_used_at=now()-interval '31 seconds' WHERE id=$1",&[&a.user]).await?;
       }
-      let before=factors::snapshot(&c,&a,&b,&since).await?;
+      let before=factors::snapshot(fixture,&a,&b,&since).await?;
       let started=jiff::Timestamp::now().as_second();
-      let reply=request(gw.addr,method,path,payload.clone(),&headers_in).await?;
+      let call = request(gw.addr, method, path, payload.clone(), &headers_in);
+      let reply = if let Some(blocker) = &revocation {
+          tokio::try_join!(call, publish_revocation(blocker))?.0
+      } else {
+          call.await?
+      };
       let lost = match publication.take() {
           Some((sql, action, proxy)) => Some((sql, action, proxy.committed().await?, db.connect().await?)),
           None => None,
@@ -267,6 +315,12 @@ async fn exercise(
               .map_err(|e|format!("{route} {action} committed={committed}: {e}"))?;
       } else {
           ceremony.expect(before,&after,reply).await.map_err(|e|format!("{route}/{kind} step {step}: {e}"))?;
+      }
+      if revocation.is_some() {
+          let retry = request(gw.addr, method, path, payload.clone(), &headers_in).await?;
+          factors::verify(path, retry, factors::unauthorized())?;
+          let retried = factors::snapshot(&c, &a, &b, &since).await?;
+          check::same("revoked session left factor and session rows unchanged", &after, &retried)?;
       }
       for notices in [&mut revocations,&mut actor_notifications,&mut foreign_notifications] {
           if !notices.drain(&c).await?.is_empty(){return Err("unexpected session or mailbox notification".into())}
@@ -345,15 +399,15 @@ async fn exercise(
     result
 }
 #[tokio::test]
-async fn login_rejects_an_explicit_owner_before_any_factor_change(){
-    for route in ["login-totp","login-bootstrap"]{
-        run(route,"unknown-owner").await.unwrap();
+async fn login_rejects_an_explicit_owner_before_any_factor_change() {
+    for route in ["login-totp", "login-bootstrap"] {
+        run(route, "unknown-owner").await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn remove_success() {
-    run("remove","success").await.unwrap();
+    run("remove", "success").await.unwrap();
 }
 
 #[tokio::test]
@@ -582,7 +636,6 @@ async fn remove_repeat() {
     run("remove", "repeat").await.unwrap();
 }
 
-
 #[tokio::test]
 async fn begin_cross_tenant() {
     run("begin", "cross-tenant").await.unwrap();
@@ -597,7 +650,6 @@ async fn begin_invalid_input() {
 async fn begin_repeat() {
     run("begin", "repeat").await.unwrap();
 }
-
 
 #[tokio::test]
 async fn setup_cross_tenant() {
@@ -614,7 +666,6 @@ async fn setup_repeat() {
     run("setup", "repeat").await.unwrap();
 }
 
-
 #[tokio::test]
 async fn confirm_cross_tenant() {
     run("confirm", "cross-tenant").await.unwrap();
@@ -629,7 +680,6 @@ async fn confirm_invalid_input() {
 async fn confirm_repeat() {
     run("confirm", "repeat").await.unwrap();
 }
-
 
 #[tokio::test]
 async fn verify_cross_tenant() {
@@ -646,7 +696,6 @@ async fn verify_repeat() {
     run("verify", "repeat").await.unwrap();
 }
 
-
 #[tokio::test]
 async fn bootstrap_setup_cross_tenant() {
     run("bootstrap-setup", "cross-tenant").await.unwrap();
@@ -654,9 +703,7 @@ async fn bootstrap_setup_cross_tenant() {
 
 #[tokio::test]
 async fn bootstrap_setup_invalid_input() {
-    run("bootstrap-setup", "invalid-input")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "invalid-input").await.unwrap();
 }
 
 #[tokio::test]
@@ -664,26 +711,20 @@ async fn bootstrap_setup_repeat() {
     run("bootstrap-setup", "repeat").await.unwrap();
 }
 
-
 #[tokio::test]
 async fn bootstrap_confirm_cross_tenant() {
-    run("bootstrap-confirm", "cross-tenant")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "cross-tenant").await.unwrap();
 }
 
 #[tokio::test]
 async fn bootstrap_confirm_invalid_input() {
-    run("bootstrap-confirm", "invalid-input")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "invalid-input").await.unwrap();
 }
 
 #[tokio::test]
 async fn bootstrap_confirm_repeat() {
     run("bootstrap-confirm", "repeat").await.unwrap();
 }
-
 
 struct Fault {
     table: &'static str,
@@ -1022,9 +1063,7 @@ async fn edge_bootstrap_setup_wrong_type() {
 
 #[tokio::test]
 async fn edge_bootstrap_setup_expired_token() {
-    run("bootstrap-setup", "expired-token")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "expired-token").await.unwrap();
 }
 
 #[tokio::test]
@@ -1034,9 +1073,7 @@ async fn edge_bootstrap_setup_no_grant() {
 
 #[tokio::test]
 async fn edge_bootstrap_setup_proof_generation() {
-    run("bootstrap-setup", "proof-generation")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "proof-generation").await.unwrap();
 }
 
 #[tokio::test]
@@ -1046,16 +1083,12 @@ async fn edge_bootstrap_setup_bound_dead() {
 
 #[tokio::test]
 async fn edge_bootstrap_setup_revoked_challenge() {
-    run("bootstrap-setup", "revoked-challenge")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "revoked-challenge").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_setup_optional_policy() {
-    run("bootstrap-setup", "optional-policy")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "optional-policy").await.unwrap();
 }
 
 #[tokio::test]
@@ -1070,30 +1103,22 @@ async fn edge_bootstrap_setup_impersonated() {
 
 #[tokio::test]
 async fn edge_bootstrap_setup_stale_credential() {
-    run("bootstrap-setup", "stale-credential")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "stale-credential").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_setup_identity_stale() {
-    run("bootstrap-setup", "identity-stale")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "identity-stale").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_setup_fault_staging() {
-    run("bootstrap-setup", "fault-staging")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "fault-staging").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_setup_fault_binding() {
-    run("bootstrap-setup", "fault-binding")
-        .await
-        .unwrap();
+    run("bootstrap-setup", "fault-binding").await.unwrap();
 }
 
 #[tokio::test]
@@ -1118,65 +1143,47 @@ async fn edge_bootstrap_confirm_no_grant() {
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_proof_session() {
-    run("bootstrap-confirm", "proof-session")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "proof-session").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_proof_generation() {
-    run("bootstrap-confirm", "proof-generation")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "proof-generation").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_proof_operation() {
-    run("bootstrap-confirm", "proof-operation")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "proof-operation").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_pending_expired() {
-    run("bootstrap-confirm", "pending-expired")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "pending-expired").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_pending_session() {
-    run("bootstrap-confirm", "pending-session")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "pending-session").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_pending_missing() {
-    run("bootstrap-confirm", "pending-missing")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "pending-missing").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_pending_corrupt() {
-    run("bootstrap-confirm", "pending-corrupt")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "pending-corrupt").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_revoked_challenge() {
-    run("bootstrap-confirm", "revoked-challenge")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "revoked-challenge").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_optional_policy() {
-    run("bootstrap-confirm", "optional-policy")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "optional-policy").await.unwrap();
 }
 
 #[tokio::test]
@@ -1186,37 +1193,27 @@ async fn edge_bootstrap_confirm_disabled() {
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_impersonated() {
-    run("bootstrap-confirm", "impersonated")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "impersonated").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_stale_credential() {
-    run("bootstrap-confirm", "stale-credential")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "stale-credential").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_identity_stale() {
-    run("bootstrap-confirm", "identity-stale")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "identity-stale").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_fault_audit() {
-    run("bootstrap-confirm", "fault-audit")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "fault-audit").await.unwrap();
 }
 
 #[tokio::test]
 async fn edge_bootstrap_confirm_fault_anchor() {
-    run("bootstrap-confirm", "fault-anchor")
-        .await
-        .unwrap();
+    run("bootstrap-confirm", "fault-anchor").await.unwrap();
 }
 
 #[tokio::test]
@@ -1232,7 +1229,6 @@ async fn edge_bootstrap_setup_oversized() {
     run("bootstrap-setup", "oversized").await.unwrap();
 }
 
-
 #[tokio::test]
 async fn edge_verify_elapsed_code_replay() {
     run("verify", "elapsed-code-replay").await.unwrap();
@@ -1244,9 +1240,7 @@ async fn guest_verify_ok() {
 }
 #[tokio::test]
 async fn guest_verify_scope_503() {
-    run("verify", "guest-scope-unavailable")
-        .await
-        .unwrap();
+    run("verify", "guest-scope-unavailable").await.unwrap();
 }
 #[tokio::test]
 async fn guest_verify_acct_500() {

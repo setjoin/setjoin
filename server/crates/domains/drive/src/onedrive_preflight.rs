@@ -340,7 +340,7 @@ fn inventory<'a>(
             desktop_visible, ..
         } = file.state
         {
-            if !live_paths.insert(file.path) {
+            if !live_paths.insert(file.path.to_lowercase()) {
                 return Err(PreflightError::PathCollision);
             }
             if desktop_visible {
@@ -371,6 +371,9 @@ fn inventory<'a>(
                 file,
             },
         );
+    }
+    if crate::has_file_directory_collision(&live_paths) {
+        return Err(PreflightError::PathCollision);
     }
     Ok(result)
 }
@@ -512,6 +515,52 @@ mod tests {
     }
 
     #[test]
+    fn retries_preserve_inherited_and_explicit_grants_for_one_user() -> Result<(), PreflightError> {
+        let inherited = EffectiveShare {
+            grant_id: "parent",
+            audience: Audience::User("u1"),
+            ..LINK
+        };
+        let explicit = EffectiveShare {
+            grant_id: "direct",
+            role: Role::Write,
+            inherited: false,
+            ..inherited
+        };
+        let page = Page {
+            files: &[CloudFile {
+                effective_shares: &[inherited, explicit],
+                ..FILE
+            }],
+            ..EMPTY
+        };
+        let report = preflight(SCOPE, &[page, page])?;
+        let row = report.cloud.get(FILE.object_id).ok_or(Incomplete)?;
+        assert_eq!(row.file.effective_shares, [inherited, explicit]);
+
+        let changed = EffectiveShare {
+            inherited: false,
+            ..inherited
+        };
+        let retry = Page {
+            files: &[CloudFile {
+                effective_shares: &[changed, explicit],
+                ..FILE
+            }],
+            ..EMPTY
+        };
+        assert_eq!(preflight(SCOPE, &[page, retry]), Err(ChangedRetry));
+        assert_eq!(
+            scan(&[CloudFile {
+                effective_shares: &[inherited, changed],
+                ..FILE
+            }]),
+            Err(DuplicateGrant)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn desktop_and_download_state_never_imply_deletion() -> Result<(), PreflightError> {
         let files = [
             FILE,
@@ -648,6 +697,48 @@ mod tests {
             ]),
             Err(PathCollision)
         );
+    }
+
+    #[test]
+    fn live_paths_collide_across_case_variants_but_keep_original_spelling() {
+        for path in ["/Project/TEAM/Budget.xlsx", "/Project/Team"] {
+            let other = CloudFile {
+                object_id: "01B",
+                path,
+                ..FILE
+            };
+            assert_eq!(scan(&[FILE, other]), Err(PathCollision));
+            let files = [
+                CloudFile {
+                    state: SourceState::Deleted,
+                    ..FILE
+                },
+                other,
+            ];
+            let report = scan(&files).unwrap();
+            assert_eq!(report.cloud["01B"].file.path, path);
+        }
+    }
+
+    #[test]
+    fn live_file_cannot_also_be_a_directory() {
+        let parent = CloudFile {
+            object_id: "01B",
+            path: "/Project/team",
+            ..FILE
+        };
+        let sibling = CloudFile {
+            object_id: "01C",
+            path: "/Project/team.txt",
+            ..FILE
+        };
+        assert!(scan(&[parent, sibling]).is_ok());
+        assert_eq!(scan(&[parent, sibling, FILE]), Err(PathCollision));
+        let deleted = CloudFile {
+            state: SourceState::Deleted,
+            ..parent
+        };
+        assert!(scan(&[deleted, sibling, FILE]).is_ok());
     }
 
     #[test]

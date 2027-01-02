@@ -4,7 +4,7 @@
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import { SvelteSet, SvelteURLSearchParams, SvelteDate } from 'svelte/reactivity';
 	import { adminFetch } from '$lib/admin/client';
-	import { createResponseStatusError, isUnavailableError } from '$lib/admin/unavailable';
+	import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { Button, Checkbox, EmptyState, Input, ListSkeleton, Select } from '$lib/components/ui';
@@ -113,13 +113,11 @@
 	const sinceOptions = $derived(SINCE_VALUES.map((value) => ({ value, label: sinceLabel(value) })));
 
 	function providerLabel(value: string): string {
-		const key = PROVIDER_KEYS[value];
-		return key ? t(key) : value || '—';
+		return Object.hasOwn(PROVIDER_KEYS, value) ? t(PROVIDER_KEYS[value]) : value || '—';
 	}
 
 	function eventLabel(value: string): string {
-		const key = EVENT_KEYS[value];
-		return key ? t(key) : value || '—';
+		return Object.hasOwn(EVENT_KEYS, value) ? t(EVENT_KEYS[value]) : value || '—';
 	}
 
 	function sinceLabel(value: string): string {
@@ -179,8 +177,10 @@
 	function parseEntries(payload: unknown): AuthLogEntry[] | null {
 		if (!Array.isArray(payload)) return null;
 		const parsed: AuthLogEntry[] = [];
+		const ids = new SvelteSet<number>();
 		for (const item of payload) {
-			if (!isAuthLogEntry(item)) return null;
+			if (!isAuthLogEntry(item) || ids.has(item.id)) return null;
+			ids.add(item.id);
 			parsed.push(item);
 		}
 		return parsed;
@@ -228,15 +228,17 @@
 		if (!eligible) return;
 		requestSeq += 1;
 		const seq = requestSeq;
+		const generation = $authGeneration;
+		const stillCurrent = () => seq === requestSeq && eligible && generation === $authGeneration;
 		loading = true;
 		error = '';
 		unavailable = null;
 		try {
-			const res = await adminFetch(buildUrl(query));
-			if (seq !== requestSeq || !eligible) return;
+			const res = await adminFetch(buildUrl(query), { stillCurrent });
+			if (!stillCurrent()) return;
 			if (!res.ok) throw createResponseStatusError(res);
 			const payload: unknown = await res.json();
-			if (seq !== requestSeq || !eligible) return;
+			if (!stillCurrent()) return;
 			const parsed = parseEntries(payload);
 			if (!parsed) throw new Error(t('admin.logs_review.invalid_response'));
 			entries = parsed;
@@ -247,7 +249,9 @@
 			appliedLimit = query.limit;
 			expandedIds.clear();
 		} catch (cause) {
-			if (seq !== requestSeq || !eligible) return;
+			if (!stillCurrent()) return;
+			const status = getUnavailableStatus(cause);
+			if (status === 401 || status === 403) retire();
 			if (isUnavailableError(cause)) {
 				unavailable = cause;
 				error = '';

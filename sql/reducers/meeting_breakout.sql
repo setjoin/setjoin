@@ -33,6 +33,7 @@ DECLARE
     v_state text; v_i int; v_row RECORD; v_out jsonb := '[]'::jsonb;
     v_member RECORD; v_slot int := 0; v_ids bigint[] := '{}';
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
     -- E5: the meetings-row lock (B2 genre) — serializes open/assign/close per
     -- meeting. Without it two concurrent opens race the partial unique index
@@ -97,6 +98,7 @@ CREATE OR REPLACE FUNCTION meeting_breakout_assign(
 DECLARE
     v_target RECORD; v_current_room text; v_parent uuid;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
     -- E5: same meetings-row FOR UPDATE as open/close — the three serialize.
     SELECT room_name INTO v_parent FROM meetings WHERE id = p_meeting_id AND state <> 'ended'
@@ -144,6 +146,7 @@ CREATE OR REPLACE FUNCTION meeting_breakout_close(
 DECLARE
     v_out jsonb;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     PERFORM meeting_require_authority(p_meeting_id, p_user_id);
     -- E5: same meetings-row lock as open/assign — a close-all cannot race an
     -- in-flight assign for this meeting (close-all ∥ assign cannot commit an
@@ -193,6 +196,7 @@ BEGIN
         END IF;
     END IF;
 
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     SELECT id, room_name, state, scheduled_end INTO v_meeting
       FROM meetings WHERE id = p_meeting_id;
     IF NOT FOUND OR v_meeting.state = 'ended' THEN

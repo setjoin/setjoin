@@ -61,6 +61,23 @@ describe('VCardPreview', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Download requested.');
 	});
 
+	it.each(['--0229', '20000229'])('omits a private leap-day birthday %s on copy, download and reopen', async (birthday) => {
+		const source = ['BEGIN:VCARD', 'VERSION:4.0', 'FN:Lee', 'BDAY:' + birthday, 'END:VCARD', ''].join('\r\n');
+		const { onCopy, onDownload, rerender } = show({ vCardText: source });
+		const notice = 'Private, unsupported or repeated fields were left out.';
+		expect(screen.getByText(notice)).toBeVisible();
+		expect(screen.getByRole('region', { name: 'vCard preview' })).not.toHaveTextContent(birthday);
+		await fireEvent.click(button('Copy vCard'));
+		await fireEvent.click(button('Download vCard'));
+		const wire = ['BEGIN:VCARD', 'VERSION:4.0', 'FN:Lee', 'N:;;;;', 'END:VCARD', ''].join('\r\n');
+		expect(onCopy).toHaveBeenCalledExactlyOnceWith(wire);
+		expect(onDownload).toHaveBeenCalledExactlyOnceWith(wire);
+		await rerender({ vCardText: wire });
+		expect(screen.getByRole('heading', { name: 'Lee' })).toBeVisible();
+		expect(screen.queryByText(notice)).toBeNull();
+		expect(screen.getByRole('status').textContent).toBe('');
+	});
+
 	it('removes preview, map and export controls when input becomes invalid', async () => {
 		const { rerender } = show({ mapContext });
 		await fireEvent.click(button('View map'));
@@ -81,6 +98,10 @@ describe('VCardPreview', () => {
 		expect(button('Copy vCard')).toBeDisabled();
 		await rerender({ mapContext });
 		expect(button('View map')).toBeDisabled();
+		await rerender({ location: { address: 'Another street' } });
+		expect(button('Copy vCard')).toBeDisabled();
+		await fireEvent.click(button('Copy vCard'));
+		expect(onCopy).toHaveBeenCalledTimes(1);
 		expect(button('Download vCard')).toBeDisabled();
 		await fireEvent.click(button('Download vCard'));
 		expect(onDownload).not.toHaveBeenCalled();
@@ -95,6 +116,48 @@ describe('VCardPreview', () => {
 		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Please try again.'));
 		expect(screen.queryByText(/sensitive details/)).toBeNull();
 		expect(button('Download vCard')).toBeEnabled();
+	});
+
+	it('keeps a pending export across equivalent MIME types until the card becomes unsupported', async () => {
+		const { onCopy, onDownload, rerender } = show();
+		let finish!: () => void;
+		const request = new Promise<void>((resolve) => { finish = resolve; });
+		onDownload.mockReturnValueOnce(request);
+		await fireEvent.click(button('Download vCard'));
+		for (const mimeType of ['TEXT/VCARD', 'text/vcard; charset=UTF-8']) {
+			await rerender({ mimeType });
+			expect(button('Download vCard')).toBeDisabled();
+			expect(button('Copy vCard')).toBeDisabled();
+			await fireEvent.click(button('Download vCard'));
+			await fireEvent.click(button('Copy vCard'));
+		}
+		expect(onDownload).toHaveBeenCalledTimes(1);
+		expect(onCopy).not.toHaveBeenCalled();
+		await rerender({ mimeType: 'text/html' });
+		expect(screen.getByRole('alert')).toHaveTextContent('Unsupported file type.');
+		await rerender({ mimeType: 'text/vcard' });
+		expect(button('Download vCard')).toBeEnabled();
+		finish();
+		await request;
+		await tick();
+		expect(screen.getByRole('status').textContent).toBe('');
+	});
+
+	it('ignores a pending address copy after the postal selection changes', async () => {
+		let finish!: () => void;
+		const request = new Promise<void>((resolve) => { finish = resolve; });
+		const writeText = vi.fn<(text: string) => Promise<void>>().mockReturnValueOnce(request);
+		vi.stubGlobal('navigator', { clipboard: { writeText }, onLine: true });
+		const { rerender } = show();
+		await fireEvent.click(button('Copy address'));
+		expect(writeText).toHaveBeenCalledExactlyOnceWith(location.address);
+		expect(button('Copy address')).toBeDisabled();
+		await rerender({ location: { address: 'Another street' } });
+		expect(button('Copy address')).toBeEnabled();
+		finish();
+		await request;
+		await tick();
+		expect(screen.getByRole('status').textContent).toBe('');
 	});
 
 	it('offers local copy only by default and uses formal localized guidance', async () => {
@@ -136,6 +199,21 @@ describe('VCardPreview', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
+	it('keeps the same map confirmation across unrelated props and equivalent MIME types', async () => {
+		const { rerender } = show({ mapContext });
+		await fireEvent.click(button('View map'));
+		const dialog = screen.getByRole('dialog');
+		await rerender({ onCopy: vi.fn() });
+		expect(screen.getByRole('dialog')).toBe(dialog);
+		await rerender({ mimeType: 'TEXT/VCARD; charset=UTF-8' });
+		expect(screen.getByRole('dialog')).toBe(dialog);
+		expect(window.open).not.toHaveBeenCalled();
+		await fireEvent.click(button('Open map'));
+		expect(window.open).toHaveBeenCalledExactlyOnceWith(
+			'https://maps.example.test/search?q=A%26B%20%237', '_blank', 'noopener,noreferrer'
+		);
+	});
+
 	it('shares only coordinates when required and rechecks browser connectivity', async () => {
 		const template = 'https://maps.example.test/?point={lat},{lon}';
 		show({ mapContext: { ...mapContext, config: { ...config, template } } });
@@ -154,6 +232,7 @@ describe('VCardPreview', () => {
 	it.each([
 		{ location: { address: 'Another street' } },
 		{ vCardText: vCardText.replace('Lee', 'Lin') },
+		{ mimeType: 'text/html' },
 		{ mapContext: { ...mapContext, serviceAvailable: false } },
 		{ mapContext: { ...mapContext, config: { ...config, allowedHosts: [] } } },
 		{ mapContext: { ...mapContext, config: { ...config, template: 'https://maps.example.test/?q={address}' } } }
@@ -163,7 +242,7 @@ describe('VCardPreview', () => {
 		expect(button('Open map')).toBeVisible();
 		await rerender(change);
 		expect(screen.queryByRole('dialog')).toBeNull();
-		await rerender({ location, mapContext, vCardText });
+		await rerender({ location, mapContext, vCardText, mimeType: 'text/vcard' });
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(window.open).not.toHaveBeenCalled();
 	});

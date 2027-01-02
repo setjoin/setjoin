@@ -6,12 +6,12 @@ pub mod smart_rules;
 use crate::{
     actions, deadline,
     framing::{
-        clamp_list_limit, frame_smime_encrypted_placeholder, frame_untrusted_content,
-        is_executable_attachment, sanitize_plain_text, truncate_utf8, ResponseBudget,
-        MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
+        clamp_list_limit, collect_metadata, frame_smime_encrypted_placeholder,
+        frame_untrusted_content, is_executable_attachment, sanitize_plain_text, truncate_utf8,
+        ResponseBudget, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
     mailbox_envelope, map_principal_error, parse_positive_id_str, parse_reducer_json_owned,
-    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError,
+    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError, AuditTarget,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::{
@@ -31,23 +31,30 @@ use setjoin_edge_contract::generated::{
 };
 use std::collections::BTreeMap;
 
+struct MailTool<'a> {
+    name: &'a str,
+    required_scope: &'static str,
+}
+
 async fn resolve_mail_principal(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
     mailbox_id: Option<i64>,
-    required_scope: &str,
-    tool_name: &str,
+    tool: MailTool<'_>,
     client_ip: &str,
     transport: &str,
 ) -> Result<MailboxPrincipal, AgentError> {
+    let MailTool {
+        name: tool_name,
+        required_scope,
+    } = tool;
     if !agent.has_scope(required_scope) {
         let _ = record_agent_audit(
             tx,
             agent,
             tool_name,
-            Some("mailbox"),
-            &[],
+            AuditTarget(Some("mailbox"), &[]),
             "denied",
             &json!({"reason": "missing_scope", "required_scope": required_scope, "transport": transport}),
             client_ip,
@@ -71,8 +78,7 @@ async fn resolve_mail_principal(
                     tx,
                     agent,
                     tool_name,
-                    Some("mailbox"),
-                    &[raw_id.to_string()],
+                    AuditTarget(Some("mailbox"), &[raw_id.to_string()]),
                     "denied",
                     &json!({"reason": "delegated_mailboxes_disabled", "transport": transport}),
                     client_ip,
@@ -105,8 +111,10 @@ pub(crate) async fn resolve_mail_read_cap(
         admission,
         agent,
         mailbox_id,
-        "mail:read",
-        tool_name,
+        MailTool {
+            name: tool_name,
+            required_scope: "mail:read",
+        },
         client_ip,
         transport,
     )
@@ -131,8 +139,10 @@ async fn resolve_mail_collaborate_cap(
         admission,
         agent,
         mailbox_id,
-        "mail:write_local",
-        tool_name,
+        MailTool {
+            name: tool_name,
+            required_scope: "mail:write_local",
+        },
         client_ip,
         transport,
     )
@@ -157,8 +167,10 @@ async fn resolve_mail_mutate_cap(
         admission,
         agent,
         mailbox_id,
-        "mail:write_local",
-        tool_name,
+        MailTool {
+            name: tool_name,
+            required_scope: "mail:write_local",
+        },
         client_ip,
         transport,
     )
@@ -175,7 +187,7 @@ fn non_empty_opt(v: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_address_list(raw: Option<&str>) -> Vec<AgentMailAddress> {
+fn parse_address_list(raw: Option<&str>, truncated: &mut bool) -> Vec<AgentMailAddress> {
     let Some(raw) = raw else {
         return Vec::new();
     };
@@ -185,38 +197,37 @@ fn parse_address_list(raw: Option<&str>) -> Vec<AgentMailAddress> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
-    arr.iter()
-        .filter_map(|item| {
-            if let Some(email) = item.as_str() {
-                let clean_email = sanitize_plain_text(email);
-                if clean_email.is_empty() {
-                    None
-                } else {
-                    Some(AgentMailAddress {
-                        name: None,
-                        email: clean_email,
-                    })
-                }
-            } else if let Some(obj) = item.as_object() {
-                let email = obj
-                    .get("email")
-                    .and_then(Value::as_str)
-                    .map(sanitize_plain_text)
-                    .unwrap_or_default();
-                if email.is_empty() {
-                    return None;
-                }
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(sanitize_plain_text)
-                    .filter(|s| !s.is_empty());
-                Some(AgentMailAddress { name, email })
-            } else {
+    let addresses = arr.iter().filter_map(|item| {
+        if let Some(email) = item.as_str() {
+            let clean_email = sanitize_plain_text(email);
+            if clean_email.is_empty() {
                 None
+            } else {
+                Some(AgentMailAddress {
+                    name: None,
+                    email: clean_email,
+                })
             }
-        })
-        .collect()
+        } else if let Some(obj) = item.as_object() {
+            let email = obj
+                .get("email")
+                .and_then(Value::as_str)
+                .map(sanitize_plain_text)
+                .unwrap_or_default();
+            if email.is_empty() {
+                return None;
+            }
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(sanitize_plain_text)
+                .filter(|s| !s.is_empty());
+            Some(AgentMailAddress { name, email })
+        } else {
+            None
+        }
+    });
+    collect_metadata(addresses, truncated)
 }
 
 pub async fn mail_search(
@@ -274,6 +285,7 @@ pub async fn mail_search(
     let col_err = || AgentError::Unavailable("malformed mail_search row".into());
     let mut items = Vec::with_capacity(rows.len().min(MAX_LIST_ITEMS));
     let mut has_more = false;
+    let mut truncated = false;
     for (idx, r) in rows.iter().enumerate() {
         if idx >= limit as usize {
             has_more = true;
@@ -307,7 +319,7 @@ pub async fn mail_search(
                     .filter(|s| !s.is_empty()),
                 email: sanitize_plain_text(&from_addr),
             },
-            to: parse_address_list(to_addrs_raw.as_deref()),
+            to: parse_address_list(to_addrs_raw.as_deref(), &mut truncated),
             received_at,
             is_read,
             is_flagged,
@@ -315,7 +327,10 @@ pub async fn mail_search(
             has_attachment,
             smime_encrypted: crypto_type.as_deref() == Some("smime-encrypted"),
             size_bytes,
-            tags: tags.into_iter().map(|t| sanitize_plain_text(&t)).collect(),
+            tags: collect_metadata(
+                tags.into_iter().map(|t| sanitize_plain_text(&t)),
+                &mut truncated,
+            ),
         });
     }
 
@@ -323,10 +338,10 @@ pub async fn mail_search(
         mailbox_id: mb_id,
         items,
         has_more,
-        truncated: false,
+        truncated,
     };
 
-    while serde_json::to_vec(&resp).map_or(false, |b| b.len() > MAX_RESPONSE_BYTES)
+    while serde_json::to_vec(&resp).is_ok_and(|b| b.len() > MAX_RESPONSE_BYTES)
         && !resp.items.is_empty()
     {
         resp.items.pop();
@@ -339,8 +354,7 @@ pub async fn mail_search(
         tx,
         agent,
         "mail_search",
-        Some("mailbox"),
-        &target_ids,
+        AuditTarget(Some("mailbox"), &target_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -397,8 +411,7 @@ pub async fn mail_get_thread(
             tx,
             agent,
             "mail_get_thread",
-            Some("mail_thread"),
-            &[thread_owned],
+            AuditTarget(Some("mail_thread"), &[thread_owned]),
             "error",
             &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
             client_ip,
@@ -427,6 +440,7 @@ pub async fn mail_get_thread(
         .map_err(AgentError::from_failure)?;
 
     let mut attachments_by_msg: BTreeMap<i64, Vec<AgentMailAttachmentMeta>> = BTreeMap::new();
+    let mut any_truncated = has_more;
     for ar in &att_rows {
         let mid: i64 = ar.try_get(0).map_err(|_| col_err())?;
         let filename: Option<String> = ar.try_get(1).map_err(|_| col_err())?;
@@ -437,22 +451,23 @@ pub async fn mail_get_thread(
         if is_executable_attachment(filename.as_deref(), &content_type) {
             continue;
         }
-        attachments_by_msg
-            .entry(mid)
-            .or_default()
-            .push(AgentMailAttachmentMeta {
-                filename: filename
-                    .as_deref()
-                    .map(sanitize_plain_text)
-                    .filter(|s| !s.is_empty()),
-                content_type,
-                disposition,
-                size_bytes,
-            });
+        let attachments = attachments_by_msg.entry(mid).or_default();
+        if attachments.len() >= MAX_LIST_ITEMS {
+            any_truncated = true;
+            continue;
+        }
+        attachments.push(AgentMailAttachmentMeta {
+            filename: filename
+                .as_deref()
+                .map(sanitize_plain_text)
+                .filter(|s| !s.is_empty()),
+            content_type,
+            disposition,
+            size_bytes,
+        });
     }
 
     let mut budget = ResponseBudget::new(16 * 1024);
-    let mut any_truncated = has_more;
     let mut messages = Vec::with_capacity(slice_len);
 
     for r in &rows[..slice_len] {
@@ -498,8 +513,8 @@ pub async fn mail_get_thread(
                     .filter(|s| !s.is_empty()),
                 email: sanitize_plain_text(&from_addr),
             },
-            to: parse_address_list(to_addrs_raw.as_deref()),
-            cc: parse_address_list(cc_addrs_raw.as_deref()),
+            to: parse_address_list(to_addrs_raw.as_deref(), &mut any_truncated),
+            cc: parse_address_list(cc_addrs_raw.as_deref(), &mut any_truncated),
             received_at,
             is_read,
             is_flagged,
@@ -519,11 +534,7 @@ pub async fn mail_get_thread(
     };
 
     // Final hard guarantee that entire serialized response stays <= 256 KiB.
-    while let Ok(encoded) = serde_json::to_vec(&resp) {
-        if encoded.len() <= MAX_RESPONSE_BYTES {
-            break;
-        }
-        let excess = encoded.len() - MAX_RESPONSE_BYTES;
+    crate::framing::cap_response(&mut resp, |resp, excess| {
         if let Some(last) = resp.messages.last_mut() {
             if !last.body.content.is_empty() {
                 let keep = last.body.content.len().saturating_sub(excess + 32);
@@ -531,17 +542,18 @@ pub async fn mail_get_thread(
                 last.body.content = sliced.to_owned();
                 last.body.truncated = true;
                 resp.truncated = true;
-                continue;
+                return true;
             }
         }
         if resp.messages.len() > 1 {
             resp.messages.pop();
             resp.has_more = true;
             resp.truncated = true;
+            true
         } else {
-            break;
+            false
         }
-    }
+    })?;
 
     let mut audit_ids = vec![thread_owned];
     for id in msg_ids.iter().take(24) {
@@ -551,8 +563,7 @@ pub async fn mail_get_thread(
         tx,
         agent,
         "mail_get_thread",
-        Some("mail_thread"),
-        &audit_ids,
+        AuditTarget(Some("mail_thread"), &audit_ids),
         "ok",
         &json!({
             "mailbox_id": mb_id,
@@ -648,6 +659,20 @@ fn validate_organize_targets(
     Ok(())
 }
 
+fn validate_reply_headers(
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+) -> Result<(), AgentError> {
+    for (field, value) in [("inReplyTo", in_reply_to), ("references", references)] {
+        if value.is_some_and(|s| s.contains(['\r', '\n'])) {
+            return Err(AgentError::InvalidArgument(format!(
+                "{field} must not contain line breaks"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn mail_upsert_draft(
     tx: &TxFactory,
     admission: &GateAdmission,
@@ -667,15 +692,8 @@ pub async fn mail_upsert_draft(
     )
     .await?;
 
-    let draft_id_opt = match req
-        .draft_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(parse_positive_id_str(raw, "draftId")?),
-        None => None,
-    };
+    let draft_id_opt = crate::parse_optional_positive_id(req.draft_id.as_deref(), "draftId")?;
+    validate_reply_headers(req.in_reply_to.as_deref(), req.references.as_deref())?;
 
     let mut draft_obj = Map::new();
     if let Some(to) = &req.to {
@@ -759,8 +777,7 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                std::slice::from_ref(&draft_id),
+                AuditTarget(Some("mail_draft"), std::slice::from_ref(&draft_id)),
                 "ok",
                 &json!({
                     "mailbox_id": mb_id,
@@ -784,11 +801,13 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                &draft_id_opt
-                    .into_iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>(),
+                AuditTarget(
+                    Some("mail_draft"),
+                    &draft_id_opt
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>(),
+                ),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -801,11 +820,13 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                &draft_id_opt
-                    .into_iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>(),
+                AuditTarget(
+                    Some("mail_draft"),
+                    &draft_id_opt
+                        .into_iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>(),
+                ),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "not_a_draft", "transport": transport}),
                 client_ip,
@@ -826,8 +847,7 @@ pub async fn mail_upsert_draft(
                 tx,
                 agent,
                 "mail_upsert_draft",
-                Some("mail_draft"),
-                &[],
+                AuditTarget(Some("mail_draft"), &[]),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
                 client_ip,
@@ -877,8 +897,7 @@ pub async fn mail_organize(
             tx,
             agent,
             "mail_organize",
-            Some("mail_message"),
-            &audit_ids,
+            AuditTarget(Some("mail_message"), &audit_ids),
             "denied",
             &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
             client_ip,
@@ -982,8 +1001,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &updated_ids,
+                AuditTarget(Some("mail_message"), &updated_ids),
                 "ok",
                 &json!({
                     "mailbox_id": mb_id,
@@ -1009,8 +1027,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
                 client_ip,
@@ -1028,8 +1045,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -1049,8 +1065,7 @@ pub async fn mail_organize(
                 tx,
                 agent,
                 "mail_organize",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
                 client_ip,
@@ -1061,9 +1076,11 @@ pub async fn mail_organize(
     }
 }
 
-fn summarize_recipients(addrs: &[Value]) -> String {
-    let emails: Vec<&str> = addrs
+fn summarize_recipients(to: &[Value], cc: &[Value], bcc: &[Value]) -> String {
+    let emails: Vec<&str> = to
         .iter()
+        .chain(cc)
+        .chain(bcc)
         .filter_map(|v| v.get("email").and_then(Value::as_str))
         .collect();
     if emails.is_empty() {
@@ -1074,6 +1091,37 @@ fn summarize_recipients(addrs: &[Value]) -> String {
     } else {
         format!("{} (+{} more)", emails[0], emails.len() - 1)
     }
+}
+
+fn stage_subject(payload: &mut Map<String, Value>, subject: String) -> Result<String, AgentError> {
+    if subject.contains('\r') || subject.contains('\n') {
+        return Err(AgentError::InvalidArgument(
+            "subject must not contain line breaks".into(),
+        ));
+    }
+    let preview = sanitize_plain_text(&subject);
+    payload.insert("subject".into(), Value::String(subject));
+    Ok(preview)
+}
+
+fn send_draft_id(req: &AgentMailSendRequest) -> Result<Option<i64>, AgentError> {
+    let Some(raw) = req.draft_id.as_deref() else {
+        return Ok(None);
+    };
+    if req.to.is_some()
+        || req.cc.is_some()
+        || req.bcc.is_some()
+        || req.subject.is_some()
+        || req.body_text.is_some()
+        || req.from_email.is_some()
+        || req.in_reply_to.is_some()
+        || req.references.is_some()
+    {
+        return Err(AgentError::InvalidArgument(
+            "provide either draftId or inline message fields, not both".into(),
+        ));
+    }
+    parse_positive_id_str(raw, "draftId").map(Some)
 }
 
 /// Stage `mail_send` (`mail:act`) as a `PendingAgentAction` requiring human
@@ -1092,8 +1140,10 @@ pub async fn mail_send(
         admission,
         agent,
         req.mailbox_id,
-        "mail:act",
-        "mail_send",
+        MailTool {
+            name: "mail_send",
+            required_scope: "mail:act",
+        },
         client_ip,
         transport,
     )
@@ -1107,29 +1157,7 @@ pub async fn mail_send(
     let mb_id = submit_cap.mailbox().get();
     let uid = agent.user().get();
 
-    let draft_id_opt = match req
-        .draft_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(parse_positive_id_str(raw, "draftId")?),
-        None => None,
-    };
-
-    let (payload, summary) = if let Some(draft_id) = draft_id_opt {
-        if req.to.is_some()
-            || req.cc.is_some()
-            || req.bcc.is_some()
-            || req.subject.is_some()
-            || req.body_text.is_some()
-            || req.from_email.is_some()
-        {
-            return Err(AgentError::InvalidArgument(
-                "provide either draftId or inline message fields, not both".into(),
-            ));
-        }
-
+    let (payload, summary) = if let Some(draft_id) = send_draft_id(&req)? {
         let rows = tx
             .run_mailbox_read_contract(
                 &read_cap,
@@ -1146,8 +1174,7 @@ pub async fn mail_send(
                     tx,
                     agent,
                     "mail_send",
-                    Some("mail_draft"),
-                    &[draft_id.to_string()],
+                    AuditTarget(Some("mail_draft"), &[draft_id.to_string()]),
                     "error",
                     &json!({"mailbox_id": mb_id, "reason": "draft_not_found", "transport": transport}),
                     client_ip,
@@ -1160,8 +1187,7 @@ pub async fn mail_send(
                     tx,
                     agent,
                     "mail_send",
-                    Some("mail_draft"),
-                    &[draft_id.to_string()],
+                    AuditTarget(Some("mail_draft"), &[draft_id.to_string()]),
                     "denied",
                     &json!({"mailbox_id": mb_id, "reason": "spam_or_quarantined_excluded", "transport": transport}),
                     client_ip,
@@ -1201,16 +1227,12 @@ pub async fn mail_send(
                 "draft must contain at least one recipient".into(),
             ));
         }
-        let subject =
-            sanitize_plain_text(snap.get("subject").and_then(Value::as_str).unwrap_or(""));
-        let mut all_rcpts = Vec::with_capacity(to_arr.len() + cc_arr.len() + bcc_arr.len());
-        all_rcpts.extend(to_arr.iter().cloned());
-        all_rcpts.extend(cc_arr.iter().cloned());
-        all_rcpts.extend(bcc_arr.iter().cloned());
-        let rcpt_summary = summarize_recipients(&all_rcpts);
-        let summary = format!("Send draft \"{subject}\" to {rcpt_summary}");
-
         let mut obj = Map::new();
+        let subject = snap.get("subject").and_then(Value::as_str).unwrap_or("");
+        let clean_subject = stage_subject(&mut obj, subject.to_owned())?;
+        let rcpt_summary = summarize_recipients(&to_arr, &cc_arr, &bcc_arr);
+        let summary = format!("Send draft \"{clean_subject}\" to {rcpt_summary}");
+
         obj.insert("mailboxId".into(), Value::Number(mb_id.into()));
         obj.insert("draftId".into(), Value::String(draft_id.to_string()));
         obj.insert(
@@ -1228,7 +1250,6 @@ pub async fn mail_send(
         obj.insert("to".into(), Value::Array(to_arr));
         obj.insert("cc".into(), Value::Array(cc_arr));
         obj.insert("bcc".into(), Value::Array(bcc_arr));
-        obj.insert("subject".into(), Value::String(subject));
         obj.insert(
             "bodyText".into(),
             snap.get("bodyText")
@@ -1249,21 +1270,16 @@ pub async fn mail_send(
         let to_val = encode_address_inputs(req.to.as_deref().unwrap_or(&[]), "to")?;
         let cc_val = encode_address_inputs(req.cc.as_deref().unwrap_or(&[]), "cc")?;
         let bcc_val = encode_address_inputs(req.bcc.as_deref().unwrap_or(&[]), "bcc")?;
-        let to_empty = to_val.as_array().is_none_or(Vec::is_empty);
-        let cc_empty = cc_val.as_array().is_none_or(Vec::is_empty);
-        let bcc_empty = bcc_val.as_array().is_none_or(Vec::is_empty);
-        if to_empty && cc_empty && bcc_empty {
+        let [to, cc, bcc] = [&to_val, &cc_val, &bcc_val]
+            .map(|v| v.as_array().map(Vec::as_slice).unwrap_or_default());
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(AgentError::InvalidArgument(
                 "at least one recipient (to, cc, or bcc) is required".into(),
             ));
         }
 
-        let subject = req.subject.unwrap_or_default();
-        if subject.contains('\r') || subject.contains('\n') {
-            return Err(AgentError::InvalidArgument(
-                "subject must not contain line breaks".into(),
-            ));
-        }
+        let mut obj = Map::new();
+        let clean_subject = stage_subject(&mut obj, req.subject.unwrap_or_default())?;
         let body_text = req.body_text.unwrap_or_default();
         if let Some(from_email) = non_empty_opt(req.from_email.as_deref()) {
             if from_email.contains('\r') || from_email.contains('\n') || !from_email.contains('@') {
@@ -1272,18 +1288,9 @@ pub async fn mail_send(
                 ));
             }
         }
-        let clean_subject = sanitize_plain_text(&subject);
-        let rcpt_list = to_val
-            .as_array()
-            .filter(|a| !a.is_empty())
-            .or_else(|| cc_val.as_array().filter(|a| !a.is_empty()))
-            .or_else(|| bcc_val.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let rcpt_summary = summarize_recipients(&rcpt_list);
+        let rcpt_summary = summarize_recipients(to, cc, bcc);
         let summary = format!("Send email \"{clean_subject}\" to {rcpt_summary}");
 
-        let mut obj = Map::new();
         obj.insert("mailboxId".into(), Value::Number(mb_id.into()));
         if let Some(from_email) = non_empty_opt(req.from_email.as_deref()) {
             obj.insert("fromAddr".into(), Value::String(from_email));
@@ -1291,22 +1298,12 @@ pub async fn mail_send(
         obj.insert("to".into(), to_val);
         obj.insert("cc".into(), cc_val);
         obj.insert("bcc".into(), bcc_val);
-        obj.insert("subject".into(), Value::String(subject));
         obj.insert("bodyText".into(), Value::String(body_text));
+        validate_reply_headers(req.in_reply_to.as_deref(), req.references.as_deref())?;
         if let Some(in_reply_to) = non_empty_opt(req.in_reply_to.as_deref()) {
-            if in_reply_to.contains('\r') || in_reply_to.contains('\n') {
-                return Err(AgentError::InvalidArgument(
-                    "inReplyTo must not contain line breaks".into(),
-                ));
-            }
             obj.insert("inReplyTo".into(), Value::String(in_reply_to));
         }
         if let Some(references) = non_empty_opt(req.references.as_deref()) {
-            if references.contains('\r') || references.contains('\n') {
-                return Err(AgentError::InvalidArgument(
-                    "references must not contain line breaks".into(),
-                ));
-            }
             obj.insert("references".into(), Value::String(references));
         }
         (Value::Object(obj), summary)
@@ -1343,8 +1340,10 @@ pub async fn mail_trash(
         admission,
         agent,
         req.mailbox_id,
-        "mail:act",
-        "mail_trash",
+        MailTool {
+            name: "mail_trash",
+            required_scope: "mail:act",
+        },
         client_ip,
         transport,
     )
@@ -1388,8 +1387,7 @@ pub async fn mail_trash(
                 tx,
                 agent,
                 "mail_trash",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "denied",
                 &json!({"mailbox_id": mb_id, "reason": "spam_or_quarantined_excluded", "transport": transport}),
                 client_ip,
@@ -1404,8 +1402,7 @@ pub async fn mail_trash(
                 tx,
                 agent,
                 "mail_trash",
-                Some("mail_message"),
-                &audit_ids,
+                AuditTarget(Some("mail_message"), &audit_ids),
                 "error",
                 &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
                 client_ip,
@@ -1468,6 +1465,105 @@ pub async fn mail_trash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_recipients_count_only_visible_addresses_toward_the_cap() {
+        let mut recipients = vec![Value::Null];
+        recipients.extend((1..=25).map(|id| json!(format!("user{id}@example.test"))));
+        let mut truncated = false;
+        let raw = Value::Array(recipients.clone()).to_string();
+        assert_eq!(parse_address_list(Some(&raw), &mut truncated).len(), 25);
+        assert!(!truncated);
+        recipients.push(json!({"email": "extra@example.test"}));
+        let raw = Value::Array(recipients).to_string();
+        let addresses = parse_address_list(Some(&raw), &mut truncated);
+        assert_eq!(addresses.len(), 25);
+        assert_eq!(addresses[24].email, "user25@example.test");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn send_confirmation_counts_all_recipient_lists() {
+        let to = [json!({"email":"to@example.test"})];
+        let cc = [json!({"email":"cc@example.test"})];
+        let bcc = [json!({"email":"bcc@example.test"})];
+        assert_eq!(
+            summarize_recipients(&to, &cc, &bcc),
+            "to@example.test (+2 more)"
+        );
+        assert_eq!(
+            summarize_recipients(&[], &cc, &bcc),
+            "cc@example.test (+1 more)"
+        );
+        assert_eq!(summarize_recipients(&[], &[], &bcc), "bcc@example.test");
+    }
+
+    #[test]
+    fn send_preserves_the_exact_subject_but_sanitizes_the_preview() {
+        let mut payload = Map::new();
+        let raw = "  A &amp; B <b>review</b>  ";
+        let preview = stage_subject(&mut payload, raw.into());
+        assert_eq!(preview, Ok("A & B review".into()));
+        assert_eq!(payload["subject"], raw);
+        for invalid in ["one\rtwo", "one\ntwo"] {
+            assert!(matches!(
+                stage_subject(&mut payload, invalid.into()),
+                Err(AgentError::InvalidArgument(_))
+            ));
+            assert_eq!(payload["subject"], raw);
+        }
+    }
+
+    #[test]
+    fn reply_headers_reject_line_breaks_before_trimming() {
+        assert!(validate_reply_headers(None, None).is_ok());
+        assert!(validate_reply_headers(Some(""), Some("<parent@example.test>")).is_ok());
+        for bad in ["\r\n", "\n42", "42\r", "<a@example.test>\n<b@example.test>"] {
+            for (reply, references) in [(Some(bad), None), (None, Some(bad))] {
+                assert!(matches!(
+                    validate_reply_headers(reply, references),
+                    Err(AgentError::InvalidArgument(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn draft_send_rejects_inline_reply_headers() {
+        let mut req = AgentMailSendRequest {
+            draft_id: Some("42".into()),
+            mailbox_id: None,
+            from_email: None,
+            to: None,
+            cc: None,
+            bcc: None,
+            subject: None,
+            body_text: None,
+            in_reply_to: None,
+            references: None,
+            ttl_seconds: None,
+        };
+        assert_eq!(send_draft_id(&req), Ok(Some(42)));
+        req.in_reply_to = Some(String::new());
+        assert!(matches!(
+            send_draft_id(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        req.in_reply_to = None;
+        req.references = Some("<parent@example.test>".into());
+        assert!(matches!(
+            send_draft_id(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+        req.draft_id = None;
+        assert_eq!(send_draft_id(&req), Ok(None));
+        req.references = None;
+        req.draft_id = Some(" ".into());
+        assert!(matches!(
+            send_draft_id(&req),
+            Err(AgentError::InvalidArgument(_))
+        ));
+    }
 
     #[test]
     fn rejects_trash_spam_and_quarantined_targets() {

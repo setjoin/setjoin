@@ -8,7 +8,10 @@
 #![forbid(unsafe_code)]
 
 use crate::import_export::Reach;
-use crate::pst_import_manifest::{Counts, ItemState, MailboxMessage, Manifest, ResumeAction};
+use crate::pst_header::{parse_header, MAX_HEADER_BYTES};
+use crate::pst_import_manifest::{
+    Counts, ItemState, MailboxMessage, Manifest, ResumeAction, MAX_CHECKPOINT_BYTES,
+};
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
@@ -22,7 +25,6 @@ use std::{
 // Match the Stage B admin adapter without a reverse dependency.
 const MAX_BATCH_SIZE: usize = 50;
 const MAX_ITEM_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Binding {
@@ -167,7 +169,7 @@ pub fn validate_batch(
     validate(head, source, archive, saved, batch)
 }
 
-fn digest(manifest: &Manifest) -> Result<[u8; 32], Error> {
+fn source_digest(manifest: &Manifest) -> Result<[u8; 32], Error> {
     let bytes = manifest
         .canonical_bytes()
         .map_err(|_| Error::InvalidCheckpoint)?;
@@ -199,7 +201,7 @@ fn validate(
                 || row.source.content_sha256 == [0; 32]
                 || !(1..=MAX_ITEM_BYTES).contains(&row.source.size_bytes)
         })
-        || digest(source)? != head.source_manifest_sha256
+        || source_digest(source)? != head.source_manifest_sha256
     {
         return Err(Error::SourceMismatch);
     }
@@ -211,9 +213,22 @@ fn validate(
         .source_size_bytes
         .checked_add(1)
         .ok_or(Error::SourceMismatch)?;
+    let mut archive = archive.take(limit);
+    // Even ANSI archives must contain two root pages beyond the header.
+    // A matching archive digest alone cannot establish a valid PST header.
+    let mut prefix = [0; MAX_HEADER_BYTES];
+    archive
+        .read_exact(&mut prefix)
+        .map_err(|_| Error::SourceMismatch)?;
+    let parsed =
+        parse_header(&prefix, header.source_size_bytes).map_err(|_| Error::SourceMismatch)?;
+    if parsed.version != header.format_version {
+        return Err(Error::SourceMismatch);
+    }
     let mut hasher = Sha256::new();
-    let size =
-        io::copy(&mut archive.take(limit), &mut hasher).map_err(|_| Error::SourceMismatch)?;
+    hasher.update(prefix);
+    let size = MAX_HEADER_BYTES as u64
+        + io::copy(&mut archive, &mut hasher).map_err(|_| Error::SourceMismatch)?;
     let actual: [u8; 32] = hasher.finalize().into();
     if size != header.source_size_bytes || actual != header.source_archive_sha256 {
         return Err(Error::SourceMismatch);
@@ -231,6 +246,9 @@ fn validate(
     {
         return Err(Error::InvalidProgress);
     }
+    previous
+        .checkpoint_bytes(head.bad_item_limit)
+        .map_err(|_| Error::InvalidCheckpoint)?;
     let Some(batch) = batch else {
         return Ok(report(head, counts));
     };
@@ -246,8 +264,12 @@ fn validate(
         return Err(Error::InvalidProgress);
     }
     check_changes(&previous, &batch, counts.quarantined_corrupt)?;
+    let bytes = batch
+        .manifest
+        .checkpoint_bytes(head.bad_item_limit)
+        .map_err(|_| Error::InvalidCheckpoint)?;
     let head = Head {
-        checkpoint_sha256: digest(batch.manifest)?,
+        checkpoint_sha256: Sha256::digest(bytes).into(),
         settled: total
             .checked_sub(next.pending)
             .ok_or(Error::InvalidProgress)?,
@@ -327,7 +349,10 @@ fn check_changes(previous: &Manifest, batch: &Batch<'_>, mut corrupt: u64) -> Re
         .collect();
     let plan = previous
         .plan_resume(previous.header(), &existing)
-        .map_err(|_| Error::InvalidCheckpoint)?;
+        .map_err(|error| match error {
+            crate::pst_import_manifest::Error::InvalidDestination => Error::InvalidReceipt,
+            _ => Error::InvalidCheckpoint,
+        })?;
     let mut pending = 0;
     let mut stopped = false;
     for ((key, old), new) in previous.items().iter().zip(batch.manifest.items().values()) {
@@ -399,18 +424,26 @@ mod tests {
     use super::*;
     use crate::pst_import_manifest::{Header, SourceItem};
 
-    const ARCHIVE: &[u8] = b"abc";
+    fn archive() -> &'static [u8] {
+        static BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            let mut bytes = vec![0; 65_536];
+            bytes[..512].copy_from_slice(&crate::pst_header::fixtures::ansi());
+            bytes
+        });
+        &BYTES
+    }
+
     const HEADER: Header = Header {
         tenant_id: 7,
         target_mailbox_id: 11,
-        // Published SHA-256 test vector for the three archive fixture bytes.
+        // Independent SHA-256 of the ANSI fixture padded to its logical EOF.
         source_archive_sha256: [
-            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
-            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
-            0xf2, 0x00, 0x15, 0xad,
+            0x67, 0x2c, 0x02, 0xc9, 0xd0, 0xe7, 0x81, 0x8e, 0x8e, 0x0c, 0x44, 0x09, 0x31, 0x2c,
+            0x9b, 0xa2, 0x30, 0xd3, 0x1e, 0x1b, 0xcb, 0xe1, 0x27, 0x84, 0x08, 0x1b, 0xd2, 0xcd,
+            0xf7, 0x04, 0x19, 0x6a,
         ],
-        source_size_bytes: 3,
-        format_version: 23,
+        source_size_bytes: 65_536,
+        format_version: 14,
     };
 
     fn binding() -> Binding {
@@ -506,7 +539,7 @@ mod tests {
     }
 
     fn apply(source: &Manifest, old: &Manifest, batch: Batch<'_>) -> Result<Validated, Error> {
-        validate(batch.expected, source, ARCHIVE, &bytes(old), Some(batch))
+        validate(batch.expected, source, archive(), &bytes(old), Some(batch))
     }
 
     #[test]
@@ -654,9 +687,13 @@ mod tests {
         let original = source();
         let saved = bytes(&original);
         let h = head(&original);
-        for archive in [&b"ab"[..], b"abd", b"abcd"] {
+        let mut changed = archive().to_vec();
+        changed[65_535] ^= 1;
+        let mut longer = archive().to_vec();
+        longer.push(0);
+        for input in [&archive()[..65_535], &changed[..], &longer[..]] {
             assert_eq!(
-                validate(h, &original, archive, &saved, None),
+                validate(h, &original, input, &saved, None),
                 Err(Error::SourceMismatch)
             );
         }
@@ -670,13 +707,18 @@ mod tests {
             validate(h, &original, Broken, &saved, None),
             Err(Error::SourceMismatch)
         );
+        let interrupted = (&archive()[..1024]).chain(Broken);
+        assert_eq!(
+            validate(h, &original, interrupted, &saved, None),
+            Err(Error::SourceMismatch)
+        );
         let replacement = Header {
-            source_archive_sha256: Sha256::digest(b"xyz").into(),
+            source_archive_sha256: Sha256::digest(&changed).into(),
             ..HEADER
         };
-        let changed = inventory(replacement, &[1, 2, 3], 42);
+        let replacement = inventory(replacement, &[1, 2, 3], 42);
         assert_eq!(
-            validate(h, &changed, &b"xyz"[..], &saved, None),
+            validate(h, &replacement, &changed[..], &saved, None),
             Err(Error::SourceMismatch)
         );
         for altered in [
@@ -693,7 +735,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                validate(h, &altered, ARCHIVE, &saved, None),
+                validate(h, &altered, archive(), &saved, None),
                 Err(Error::SourceMismatch)
             );
             assert_eq!(
@@ -713,8 +755,47 @@ mod tests {
         ] {
             let foreign = inventory(header, &[1], 1);
             assert_eq!(
-                validate(head(&foreign), &foreign, ARCHIVE, &saved, None),
+                validate(head(&foreign), &foreign, archive(), &saved, None),
                 Err(Error::Forbidden)
+            );
+        }
+    }
+
+    #[test]
+    fn matching_checksums_cannot_resume_a_malformed_or_misidentified_archive() {
+        let mut bad_magic = archive().to_vec();
+        bad_magic[0] ^= 1;
+        let mut bad_crc = archive().to_vec();
+        bad_crc[4] ^= 1;
+        for (input, format_version) in [
+            (&bad_magic[..], 14),
+            (&bad_crc[..], 14),
+            (&archive()[..511], 14),
+            (&archive()[..65_535], 14),
+            (archive(), 23),
+        ] {
+            // Model an older job whose pins and partial checkpoint agree with
+            // the supplied bytes, even though the PST header is invalid.
+            let header = Header {
+                source_archive_sha256: Sha256::digest(input).into(),
+                source_size_bytes: input.len() as u64,
+                format_version,
+                ..HEADER
+            };
+            let original = inventory(header, &[1, 2], 42);
+            let mut partial = inventory(header, &[1, 2], 42);
+            partial
+                .record_outcome("00", ItemState::Imported { dest_message_id: 1 })
+                .unwrap();
+            let saved = bytes(&partial);
+            let resumed = Head {
+                checkpoint_sha256: partial.digest().unwrap(),
+                settled: 1,
+                ..head(&original)
+            };
+            assert_eq!(
+                validate(resumed, &original, input, &saved, None),
+                Err(Error::SourceMismatch)
             );
         }
     }
@@ -746,17 +827,199 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                validate(head(&invalid), &invalid, ARCHIVE, &bytes(&invalid), None),
+                validate(head(&invalid), &invalid, archive(), &bytes(&invalid), None),
                 Err(Error::SourceMismatch)
             );
         }
         let empty = inventory(HEADER, &[], 1);
         assert_eq!(
-            validate(head(&empty), &empty, ARCHIVE, &bytes(&empty), None)
+            validate(head(&empty), &empty, archive(), &bytes(&empty), None)
                 .unwrap()
                 .status,
             Status::Complete
         );
+    }
+
+    #[test]
+    fn insufficient_capacity_blocks_admission_but_settled_legacy_rows_keep_their_pin() {
+        // An all-corrupt job could not finish under this limit. A pre-existing
+        // checkpoint with one pending key still has room for any remaining outcome.
+        let original = inventory(HEADER, &[1; 8_000], 1);
+        let h = Head {
+            bad_item_limit: u32::MAX,
+            ..head(&original)
+        };
+        let saved = bytes(&original);
+        assert!(saved.len() < MAX_CHECKPOINT_BYTES);
+        assert_eq!(
+            validate(h, &original, archive(), &saved, None),
+            Err(Error::InvalidCheckpoint)
+        );
+        let mut legacy = Manifest::restore(&HEADER, &saved, h.checkpoint_sha256).unwrap();
+        let receipt = MailboxMessage {
+            dest_message_id: i64::MAX,
+            ..receipt(1)
+        };
+        legacy
+            .record_outcome(
+                "00",
+                ItemState::Imported {
+                    dest_message_id: i64::MAX,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            validate(
+                h,
+                &original,
+                archive(),
+                &saved,
+                Some(proposal(h, &legacy, &[receipt]))
+            ),
+            Err(Error::InvalidCheckpoint)
+        );
+        let duplicate = ItemState::SkippedDuplicate {
+            existing_dest_message_id: i64::MAX,
+        };
+        for i in 1..7_999 {
+            legacy
+                .record_outcome(&format!("{i:02}"), duplicate.clone())
+                .unwrap();
+        }
+        let saved = bytes(&legacy);
+        let resumed = Head {
+            checkpoint_sha256: legacy.digest().unwrap(),
+            settled: 7_999,
+            ..h
+        };
+        assert_eq!(
+            validate(resumed, &original, archive(), &saved, None)
+                .unwrap()
+                .status,
+            Status::Pending
+        );
+        legacy.record_outcome("7999", duplicate).unwrap();
+        let done = validate(
+            resumed,
+            &original,
+            archive(),
+            &saved,
+            Some(proposal(resumed, &legacy, &[receipt])),
+        )
+        .unwrap();
+        assert_eq!(done.status, Status::Complete);
+        assert_eq!(done.head.source_manifest_sha256, h.source_manifest_sha256);
+        assert_eq!(done.counts.imported, 1);
+        assert_eq!(done.counts.skipped_duplicate, 7_999);
+        assert_eq!(
+            validate(done.head, &original, archive(), &bytes(&legacy), None),
+            Ok(done)
+        );
+    }
+
+    #[test]
+    fn rewound_archive_resumes_a_folder_hierarchy_across_partial_checkpoints() {
+        use std::io::{Cursor, Seek};
+
+        // Only the header is parsed. The caller supplies the decoded rows separately.
+        let archive = archive();
+        let mut stream = Cursor::new(archive);
+        let mut prefix = [0; MAX_HEADER_BYTES];
+        stream.read_exact(&mut prefix).unwrap();
+        let file_len = archive.len() as u64;
+        let parsed = parse_header(&prefix, file_len).unwrap();
+        let header = Header {
+            source_size_bytes: file_len,
+            source_archive_sha256: Sha256::digest(archive).into(),
+            format_version: parsed.version,
+            ..HEADER
+        };
+        let decoded = |total: u8| {
+            let rows = (1..=total).rev().map(|n| {
+                let id = if n == 2 { 1 } else { n };
+                let month = u16::from(n) - 1;
+                let year = 2010 + month / 12;
+                let folder_path = format!(r"归档\{year}/{:02}/Reports", month % 12 + 1);
+                (
+                    format!("nid:{n:03}"),
+                    SourceItem {
+                        content_sha256: [id; 32],
+                        size_bytes: 42,
+                        folder_path,
+                    },
+                )
+            });
+            Manifest::new(header, u64::from(total), rows).unwrap()
+        };
+        let source = decoded(201);
+        let mut saved = bytes(&source);
+        let mut h = head(&source);
+        assert_eq!(
+            validate(h, &source, &mut stream, &saved, None),
+            Err(Error::SourceMismatch)
+        );
+
+        // Key 002 must wait for 001 to commit. The first 49 settlements therefore
+        // leave a hole before key 050, and the second batch has 49 new messages.
+        for (first, last, pending) in [
+            (1, 50, 152),
+            (51, 99, 102),
+            (100, 149, 52),
+            (150, 199, 2),
+            (200, 201, 0),
+        ] {
+            let mut next = Manifest::restore(&header, &saved, h.checkpoint_sha256).unwrap();
+            let mut receipts = Vec::new();
+            if first == 51 {
+                let deferred = &next.items()["nid:002"];
+                assert_eq!(deferred.state, ItemState::Pending);
+                assert_eq!(deferred.source.folder_path, r"归档\2010/02/Reports");
+                stream.rewind().unwrap();
+                assert_eq!(
+                    validate(h, &decoded(200), &mut stream, &saved, None),
+                    Err(Error::SourceMismatch)
+                );
+                stream.rewind().unwrap();
+                let partial = &saved[..saved.len() - 1];
+                assert_eq!(
+                    validate(h, &source, &mut stream, partial, None),
+                    Err(Error::InvalidCheckpoint)
+                );
+                next.record_outcome(
+                    "nid:002",
+                    ItemState::SkippedDuplicate {
+                        existing_dest_message_id: 1,
+                    },
+                )
+                .unwrap();
+                receipts.push(receipt(1));
+            }
+            for id in (first..=last).filter(|&id| id != 2) {
+                let state = ItemState::Imported {
+                    dest_message_id: i64::from(id),
+                };
+                next.record_outcome(&format!("nid:{id:03}"), state).unwrap();
+                receipts.push(receipt(id));
+            }
+            stream.rewind().unwrap();
+            let batch = proposal(h, &next, &receipts);
+            let result = validate(h, &source, &mut stream, &saved, Some(batch)).unwrap();
+            assert_eq!(result.counts.imported, u64::from(last) - 1);
+            assert_eq!(result.counts.skipped_duplicate, u64::from(last > 50));
+            assert_eq!(result.counts.pending, pending);
+            assert_eq!(result.head.settled, 201 - pending);
+            let status = if pending == 0 {
+                Status::Complete
+            } else {
+                Status::Pending
+            };
+            assert_eq!(result.status, status);
+            saved = bytes(&next);
+            h = result.head;
+            stream.rewind().unwrap();
+            assert_eq!(validate(h, &source, &mut stream, &saved, None), Ok(result));
+            assert_eq!(stream.position(), file_len);
+        }
     }
 
     #[test]
@@ -774,11 +1037,11 @@ mod tests {
         assert_ne!(first.head.checkpoint_sha256, h.checkpoint_sha256);
         let saved = bytes(&next);
         assert_eq!(
-            validate(first.head, &original, ARCHIVE, &saved, None),
+            validate(first.head, &original, archive(), &saved, None),
             Ok(first)
         );
         assert_eq!(
-            validate(first.head, &original, ARCHIVE, &bytes(&original), None),
+            validate(first.head, &original, archive(), &bytes(&original), None),
             Err(Error::InvalidCheckpoint)
         );
         next.record_outcome(
@@ -791,7 +1054,7 @@ mod tests {
         let done = validate(
             first.head,
             &original,
-            ARCHIVE,
+            archive(),
             &saved,
             Some(proposal(first.head, &next, &[receipt(1)])),
         )
@@ -837,7 +1100,7 @@ mod tests {
             validate(
                 first.head,
                 &original,
-                ARCHIVE,
+                archive(),
                 &saved,
                 Some(proposal(first.head, &next, &[higher]))
             ),
@@ -859,7 +1122,7 @@ mod tests {
         assert_eq!(held.counts.quarantined_corrupt, 1);
         let saved = bytes(&next);
         assert_eq!(
-            validate(held.head, &original, ARCHIVE, &saved, None),
+            validate(held.head, &original, archive(), &saved, None),
             Ok(held)
         );
         next.record_outcome("01", corrupt("CRC")).unwrap();
@@ -871,7 +1134,7 @@ mod tests {
             validate(
                 held.head,
                 &original,
-                ARCHIVE,
+                archive(),
                 &saved,
                 Some(proposal(held.head, &next, &[]))
             ),
@@ -946,7 +1209,7 @@ mod tests {
                 validate(
                     h,
                     &source,
-                    ARCHIVE,
+                    archive(),
                     &saved,
                     Some(proposal(stale, &source, &[]))
                 ),
@@ -955,19 +1218,19 @@ mod tests {
         }
         for settled in [1, u64::MAX] {
             assert_eq!(
-                validate(Head { settled, ..h }, &source, ARCHIVE, &saved, None),
+                validate(Head { settled, ..h }, &source, archive(), &saved, None),
                 Err(Error::InvalidProgress)
             );
         }
         assert_eq!(
-            validate(h, &source, ARCHIVE, &saved[1..], None),
+            validate(h, &source, archive(), &saved[1..], None),
             Err(Error::InvalidCheckpoint)
         );
         assert_eq!(
             validate(
                 h,
                 &source,
-                ARCHIVE,
+                archive(),
                 &vec![0; MAX_CHECKPOINT_BYTES + 1],
                 None
             ),
@@ -979,7 +1242,7 @@ mod tests {
             ..h
         };
         assert_eq!(
-            validate(forged, &source, ARCHIVE, &bytes(&different), None),
+            validate(forged, &source, archive(), &bytes(&different), None),
             Err(Error::SourceMismatch)
         );
         assert_eq!(format!("{h:?}"), "Head { settled: 0, .. }");
@@ -1045,11 +1308,39 @@ mod tests {
             dest_message_id: 1,
             ..receipt(2)
         };
+        let mut skipped = Manifest::restore(&HEADER, &saved, first.head.checkpoint_sha256).unwrap();
+        skipped
+            .record_outcome(
+                "01",
+                ItemState::SkippedDuplicate {
+                    existing_dest_message_id: 1,
+                },
+            )
+            .unwrap();
+        let legacy = Head {
+            checkpoint_sha256: skipped.digest().unwrap(),
+            settled: 2,
+            ..first.head
+        };
+        assert_eq!(
+            validate(legacy, &original, archive(), &bytes(&skipped), None),
+            Err(Error::InvalidCheckpoint)
+        );
         assert_eq!(
             validate(
                 first.head,
                 &original,
-                ARCHIVE,
+                archive(),
+                &saved,
+                Some(proposal(first.head, &skipped, &[reused]))
+            ),
+            Err(Error::InvalidReceipt)
+        );
+        assert_eq!(
+            validate(
+                first.head,
+                &original,
+                archive(),
                 &saved,
                 Some(proposal(first.head, &next, &[reused]))
             ),

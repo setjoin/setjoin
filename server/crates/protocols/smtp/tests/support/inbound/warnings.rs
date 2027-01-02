@@ -58,6 +58,57 @@ const WARN: Policy = Policy {
     ..ACCEPT
 };
 
+pub(super) const CONTACT_HISTORY: &str = "phish-contact-skips-unresolved-mailbox";
+
+pub(super) async fn seed_contact_history(owner: &mut Client, case: &Value) {
+    // Match the listener's feature flags for this synthetic delivery only.
+    // The ordinary teardown must still fail on any protected message.
+    assert!(case["mail_auth"]["feature.antiphish_contact_graph"] == true);
+    assert_ne!(case["mail_auth"]["feature.retention"], true);
+    let tx = owner.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL app.skip_retention = 'true'")
+        .await
+        .unwrap();
+    tx.batch_execute(case["setup_sql"].as_str().unwrap())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let history = owner
+        .query_one(
+            "SELECT g.message_count,
+                    current_setting('app.skip_retention', true) IS DISTINCT FROM 'true'
+             FROM messages m
+             JOIN antiphish_contact_graph g ON g.mailbox_id = m.mailbox_id
+               AND g.sender_email = m.from_addr AND g.sender_name = m.from_name
+             WHERE m.mailbox_id = 9348021 AND m.message_id = '<smtp6-trusted-history>'
+               AND m.from_addr = 'trusted@example.com' AND m.from_name = 'Alice'
+               AND m.raw_ref = 'inbound/smtp6-history'",
+            &[],
+        )
+        .await
+        .expect("trusted history and contact graph for the resolved alias");
+    assert_eq!(history.get::<_, i64>(0), 1);
+    assert!(history.get::<_, bool>(1), "fixture setting leaked");
+}
+
+pub(super) async fn refresh_after_cleanup(owner: &Client) {
+    // The oracle refreshes after deleting history, while the new message
+    // is still present. Refresh again after the shared message cleanup.
+    owner
+        .batch_execute("REFRESH MATERIALIZED VIEW antiphish_contact_graph")
+        .await
+        .unwrap();
+    let contacts = owner
+        .query_one(
+            "SELECT count(*) FROM antiphish_contact_graph WHERE mailbox_id = 9348021",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(contacts.get::<_, i64>(0), 0);
+}
+
 #[tokio::test]
 async fn policy_and_contact_evidence_follow_the_resolved_mailbox() {
     group(
@@ -78,7 +129,7 @@ async fn policy_and_contact_evidence_follow_the_resolved_mailbox() {
             ("phish-protected-exact-ok", ACCEPT),
             ("phish-lookalike-far-ok", ACCEPT),
             (
-                "phish-contact-skips-unresolved-mailbox",
+                CONTACT_HISTORY,
                 Policy {
                     warning: Some(
                         "impersonation:Alice:visitor@external.test matches trusted@example.com",

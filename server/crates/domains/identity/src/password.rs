@@ -277,6 +277,13 @@ pub async fn change(
     Err(reply(500, "internal error"))
 }
 
+fn reset_actor(token_type: &str, user: i64) -> Result<setjoin_contracts::ids::ActorId, Failure> {
+    if token_type != "password_reset" {
+        return Err(reply(401, "invalid or expired reset token"));
+    }
+    setjoin_contracts::ids::ActorId::new(user).map_err(|_| reply(500, "internal error"))
+}
+
 pub async fn reset(
     exec: &AuthDb,
     proof: &Session,
@@ -284,8 +291,7 @@ pub async fn reset(
     profile: CryptoProfile,
     operation: setjoin_contracts::ids::OperationId,
 ) -> Result<(), Failure> {
-    let actor = setjoin_contracts::ids::ActorId::new(proof.user())
-        .map_err(|_| reply(500, "internal error"))?;
+    let actor = reset_actor(proof.text("typ"), proof.user())?;
     let hash = proof
         .token_hash()
         .iter()
@@ -351,5 +357,19 @@ pub async fn reset(
         "ok" => Ok(()),
         "fence-failed" => Err(reply(503, "credential update fence unavailable")),
         _ => Err(reply(500, "internal error")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reset_actor, Failure};
+
+    #[test]
+    fn reset_requires_the_password_reset_token_type() {
+        for kind in ["", "access", "refresh", "mfa_pending", "password_reset "] {
+            assert!(matches!(reset_actor(kind, 42), Err(Failure::Reply(401, _))));
+        }
+        assert!(reset_actor("password_reset", 0).is_err());
+        assert!(reset_actor("password_reset", 42).is_ok());
     }
 }

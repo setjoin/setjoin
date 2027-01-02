@@ -1,8 +1,15 @@
 //! Portable Exchange artifact envelope, frozen Go `shared/exchangeartifact`.
 //! EK01 framing is protocol glue. AEADs, HKDF and randomness are audited crates.
-use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use ring::{aead, hkdf, rand::SecureRandom};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use setjoin_config_secret::artifact_signing::{
+    deserialize_signing_algorithm, PublicKey, SigningAlgorithm, SigningKey,
+};
+use setjoin_contracts::json::{parse_json, Object};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -75,7 +82,7 @@ pub struct Sealed {
 pub struct SealError;
 impl std::fmt::Display for SealError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("artifact encryption failed")
+        f.write_str("artifact operation failed")
     }
 }
 impl std::error::Error for SealError {}
@@ -171,11 +178,14 @@ pub fn seal(
     })
 }
 
-/// Continuity Ed25519 signer; key bytes never enter a database or a response.
+const MAX_RECEIPT_BYTES: usize = 256 * 1024;
+
 pub struct ReceiptSigner {
-    key: ring::signature::Ed25519KeyPair,
+    key: SigningKey,
     key_id: String,
 }
+
+#[derive(Clone, Copy)]
 pub struct ReceiptSubject<'a> {
     pub kind: &'a str,
     pub sha256: &'a str,
@@ -186,48 +196,64 @@ pub struct ReceiptSubject<'a> {
 }
 pub struct SignedReceipt {
     pub bytes: String,
+    pub algorithm: SigningAlgorithm,
     pub signature: Vec<u8>,
     pub key_id: String,
 }
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ReceiptClaims<'a> {
-    schema_version: &'static str,
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReceiptClaims {
+    schema_version: String,
+    #[serde(
+        rename = "signing_algorithm",
+        default,
+        deserialize_with = "deserialize_signing_algorithm",
+        skip_serializing_if = "Option::is_none"
+    )]
+    signing_algorithm: Option<SigningAlgorithm>,
     receipt_id: String,
-    kind: &'a str,
-    subject_sha256: &'a str,
-    installation_id: &'a str,
+    kind: String,
+    subject_sha256: String,
+    installation_id: String,
     tenant_id: i64,
     project_id: i64,
-    key_id: &'a str,
-    issued_at: &'a str,
-    disposition: &'a str,
+    key_id: String,
+    issued_at: String,
+    disposition: String,
 }
-#[derive(Serialize)]
-struct Receipt<'a> {
-    claims: ReceiptClaims<'a>,
-    algorithm: &'static str,
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt<T> {
+    claims: T,
+    algorithm: SigningAlgorithm,
     signature: String,
 }
-impl ReceiptSigner {
-    pub fn from_pkcs8(der: &[u8], key_id: &str) -> Result<Self, SealError> {
-        if key_id.is_empty()
-            || key_id.len() > 64
-            || !key_id.as_bytes()[0].is_ascii_alphanumeric()
-            || !key_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-        {
-            return Err(SealError);
-        }
-        Ok(Self {
-            key: ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(der)
-                .map_err(|_| SealError)?,
-            key_id: key_id.into(),
-        })
+
+fn receipt_json(value: &impl Serialize) -> Result<String, SealError> {
+    let json = artifact_json_v1(&serde_json::to_string(value).map_err(|_| SealError)?);
+    if json.len() > MAX_RECEIPT_BYTES {
+        return Err(SealError);
     }
-    /// Caller supplies its UTC clock truncated to seconds, matching continuity service.
-    pub fn sign(&self, s: ReceiptSubject<'_>, issued_at: &str) -> Result<SignedReceipt, SealError> {
+    Ok(json)
+}
+
+fn valid_key_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+impl ReceiptClaims {
+    fn new(
+        algorithm: SigningAlgorithm,
+        key_id: &str,
+        s: ReceiptSubject<'_>,
+        issued_at: &str,
+    ) -> Result<Self, SealError> {
         if s.kind.is_empty()
             || s.installation.is_empty()
             || s.tenant < 1
@@ -238,34 +264,265 @@ impl ReceiptSigner {
                 .sha256
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || issued_at.len() != 20
+            || !issued_at.ends_with('Z')
+            || setjoin_contracts::rfc3339::parse_strict(issued_at).is_none()
         {
             return Err(SealError);
         }
-        let mut claims = ReceiptClaims {
-            schema_version: "setjoin.exchange.receipt/v1",
+        let (schema_version, signing_algorithm) = match algorithm {
+            SigningAlgorithm::Ed25519 => ("setjoin.exchange.receipt/v1", None),
+            SigningAlgorithm::MlDsa65 => ("setjoin.exchange.receipt/v2", Some(algorithm)),
+        };
+        let mut claims = Self {
+            schema_version: schema_version.into(),
+            signing_algorithm,
             receipt_id: String::new(),
-            kind: s.kind,
-            subject_sha256: s.sha256,
-            installation_id: s.installation,
+            kind: s.kind.into(),
+            subject_sha256: s.sha256.into(),
+            installation_id: s.installation.into(),
             tenant_id: s.tenant,
             project_id: s.project,
-            key_id: &self.key_id,
-            issued_at,
-            disposition: s.disposition,
+            key_id: key_id.into(),
+            issued_at: issued_at.into(),
+            disposition: s.disposition.into(),
         };
-        let canonical = artifact_json_v1(&serde_json::to_string(&claims).map_err(|_| SealError)?);
+        let canonical = receipt_json(&claims)?;
         claims.receipt_id = format!("{:x}", Sha256::digest(canonical.as_bytes()));
-        let canonical = artifact_json_v1(&serde_json::to_string(&claims).map_err(|_| SealError)?);
-        let signature = self.key.sign(canonical.as_bytes()).as_ref().to_vec();
+        Ok(claims)
+    }
+}
+
+impl ReceiptSigner {
+    pub fn from_pkcs8(der: &[u8], key_id: &str) -> Result<Self, SealError> {
+        if !valid_key_id(key_id) {
+            return Err(SealError);
+        }
+        Ok(Self {
+            key: SigningKey::from_pkcs8_der(der).map_err(|_| SealError)?,
+            key_id: key_id.into(),
+        })
+    }
+
+    /// Caller supplies its UTC clock truncated to seconds, matching continuity service.
+    pub fn sign(&self, s: ReceiptSubject<'_>, issued_at: &str) -> Result<SignedReceipt, SealError> {
+        let algorithm = self.key.algorithm();
+        let claims = ReceiptClaims::new(algorithm, &self.key_id, s, issued_at)?;
+        let canonical = receipt_json(&claims)?;
+        let signature = self.key.sign(canonical.as_bytes()).map_err(|_| SealError)?;
         let receipt = Receipt {
             claims,
-            algorithm: "ed25519",
-            signature: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&signature),
+            algorithm,
+            signature: URL_SAFE_NO_PAD.encode(&signature),
         };
         Ok(SignedReceipt {
-            bytes: artifact_json_v1(&serde_json::to_string(&receipt).map_err(|_| SealError)?),
+            bytes: receipt_json(&receipt)?,
+            algorithm,
             signature,
             key_id: self.key_id.clone(),
         })
+    }
+}
+
+/// JSONB can reorder fields. Recreate the ordered claims from the expected
+/// action and an independent key pin, including the blank-ID digest step.
+pub fn verify_receipt(
+    bytes: &[u8],
+    trusted: &PublicKey,
+    key_id: &str,
+    subject: ReceiptSubject<'_>,
+    issued_at: &str,
+) -> Result<(), SealError> {
+    if bytes.len() > MAX_RECEIPT_BYTES || !valid_key_id(key_id) {
+        return Err(SealError);
+    }
+    let Object(receipt): Object<Receipt<Object<ReceiptClaims>>> =
+        parse_json(bytes).map_err(|_| SealError)?;
+    let expected = ReceiptClaims::new(trusted.algorithm(), key_id, subject, issued_at)?;
+    if receipt.algorithm != trusted.algorithm() || receipt.claims.0 != expected {
+        return Err(SealError);
+    }
+    let signature = URL_SAFE_NO_PAD
+        .decode(receipt.signature)
+        .map_err(|_| SealError)?;
+    trusted
+        .verify(receipt_json(&expected)?.as_bytes(), &signature)
+        .map_err(|_| SealError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::signature::{
+        KeyPair as _, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use SigningAlgorithm::{Ed25519, MlDsa65};
+
+    const ISSUED: &str = "2026-12-31T01:02:03Z";
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn subject() -> ReceiptSubject<'static> {
+        ReceiptSubject {
+            kind: "publication",
+            sha256: DIGEST,
+            installation: "<A&B>\u{2028}\u{2029}",
+            tenant: 42,
+            project: 9,
+            disposition: "published_evidence_snapshot",
+        }
+    }
+
+    #[test]
+    fn receipt_encryption_keeps_the_original_binding_bytes() {
+        let plain = b"receipt";
+        let digest = format!("{:x}", Sha256::digest(plain));
+        let sealed = seal(
+            plain,
+            &[0x22; 32],
+            Profile::Standard,
+            Binding {
+                installation_id: subject().installation,
+                tenant_id: 42,
+                project_id: 9,
+                kind: "exchange-assessment-receipt",
+                plain_sha256: &digest,
+            },
+        )
+        .unwrap();
+        let aad = format!(
+            r#"{{"installationId":"\u003cA\u0026B\u003e\u2028\u2029","tenantId":42,"projectId":9,"kind":"exchange-assessment-receipt","plainSha256":"{digest}"}}"#
+        );
+        assert_eq!(
+            sealed.aad_sha256,
+            format!("{:x}", Sha256::digest(aad.as_bytes()))
+        );
+    }
+
+    // Frozen Go field order and escaping, including the blank receiptId hash.
+    fn claims(version: &str, tag: &str) -> String {
+        let blank = format!(
+            r#"{{"schemaVersion":"setjoin.exchange.receipt/{version}",{tag}"receiptId":"","kind":"publication","subjectSha256":"{DIGEST}","installationId":"\u003cA\u0026B\u003e\u2028\u2029","tenantId":42,"projectId":9,"keyId":"k1","issuedAt":"{ISSUED}","disposition":"published_evidence_snapshot"}}"#
+        );
+        let id = format!("{:x}", Sha256::digest(blank.as_bytes()));
+        blank.replace(r#""receiptId":"""#, &format!(r#""receiptId":"{id}""#))
+    }
+
+    fn check_receipt(receipt: &SignedReceipt, pin: &PublicKey) {
+        let verify = |raw: &str| verify_receipt(raw.as_bytes(), pin, "k1", subject(), ISSUED);
+        let raw = &receipt.bytes;
+        verify(raw).unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(raw).unwrap();
+        verify(&persisted.to_string()).unwrap();
+        assert!(verify_receipt(raw.as_bytes(), pin, "k2", subject(), ISSUED).is_err());
+        let other = ReceiptSubject {
+            tenant: 41,
+            ..subject()
+        };
+        assert!(verify_receipt(raw.as_bytes(), pin, "k1", other, ISSUED).is_err());
+        assert!(
+            verify_receipt(raw.as_bytes(), pin, "k1", subject(), "2026-12-31T01:02:04Z").is_err()
+        );
+        let mut corrupt = receipt.signature.clone();
+        corrupt[0] ^= 1;
+        let encoded = URL_SAFE_NO_PAD.encode(&receipt.signature);
+        for bad in [
+            raw.replace(DIGEST, &"a".repeat(64)),
+            raw.replace(r#""receiptId":""#, r#""receiptId":"d"#),
+            raw.replace("publication", "deletion"),
+            raw.replace(r#""algorithm":"#, r#""algorithm":"ed25519","algorithm":"#),
+            raw.replace(
+                r#""algorithm":"#,
+                r#""signing_algorithm":"ed25519","algorithm":"#,
+            ),
+            raw.replace(&encoded, &URL_SAFE_NO_PAD.encode(&corrupt)),
+            raw.replace(&encoded, &URL_SAFE_NO_PAD.encode(&corrupt[1..])),
+            raw.replace(&encoded, &format!("{encoded}=")),
+        ] {
+            assert!(verify(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn historical_ed25519_receipt_is_byte_exact_and_requires_a_pin() {
+        let seed = [0x22; 32];
+        let mut der = vec![
+            0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
+        ];
+        der.extend_from_slice(&seed);
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pin = PublicKey::new(Ed25519, pair.public_key().as_ref()).unwrap();
+        let claims = claims("v1", "");
+        let sig = URL_SAFE_NO_PAD.encode(pair.sign(claims.as_bytes()).as_ref());
+        let old = format!(r#"{{"claims":{claims},"algorithm":"ed25519","signature":"{sig}"}}"#);
+        verify_receipt(old.as_bytes(), &pin, "k1", subject(), ISSUED).unwrap();
+        let signer = ReceiptSigner::from_pkcs8(&der, "k1").unwrap();
+        let signed = signer.sign(subject(), ISSUED).unwrap();
+        assert_eq!(signed.bytes, old);
+        assert_eq!(signed.algorithm, Ed25519);
+        assert_eq!(signed.signature.len(), 64);
+        check_receipt(&signed, &pin);
+        let other = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        let other_pin = PublicKey::new(Ed25519, other.public_key().as_ref()).unwrap();
+        assert!(verify_receipt(old.as_bytes(), &other_pin, "k1", subject(), ISSUED).is_err());
+        for added in [r#""ed25519""#, "null", r#""unknown""#] {
+            let modified = old.replace(
+                r#""receiptId":"#,
+                &format!(r#""signing_algorithm":{added},"receiptId":"#),
+            );
+            assert!(verify_receipt(modified.as_bytes(), &pin, "k1", subject(), ISSUED).is_err());
+        }
+        assert!(ReceiptSigner::from_pkcs8(&seed, "k1").is_err());
+        assert!(ReceiptSigner::from_pkcs8(&der, "-invalid").is_err());
+        assert!(signer.sign(subject(), "2026-02-29T00:00:00Z").is_err());
+    }
+
+    #[test]
+    fn ml_receipt_binds_the_literal_algorithm_and_reopens_with_the_pinned_key() {
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[23; 32]).unwrap();
+        let der = pair.to_pkcs8v1().unwrap();
+        let sign = || {
+            ReceiptSigner::from_pkcs8(der.as_ref(), "k1")
+                .unwrap()
+                .sign(subject(), ISSUED)
+                .unwrap()
+        };
+        let signed = sign();
+        assert_eq!(signed.algorithm, MlDsa65);
+        assert_eq!(signed.signature.len(), 3309);
+        let tag = r#""signing_algorithm":"ml-dsa-65","#;
+        let canonical = claims("v2", tag);
+        let public = pair.public_key().as_ref();
+        UnparsedPublicKey::new(&ML_DSA_65, public)
+            .verify(canonical.as_bytes(), &signed.signature)
+            .unwrap();
+        let pin = PublicKey::new(MlDsa65, public).unwrap();
+        check_receipt(&signed, &pin);
+        verify_receipt(sign().bytes.as_bytes(), &pin, "k1", subject(), ISSUED).unwrap();
+
+        let other = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[24; 32]).unwrap();
+        let ed = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        for wrong in [
+            PublicKey::new(MlDsa65, other.public_key().as_ref()).unwrap(),
+            PublicKey::new(Ed25519, ed.public_key().as_ref()).unwrap(),
+        ] {
+            assert!(
+                verify_receipt(signed.bytes.as_bytes(), &wrong, "k1", subject(), ISSUED).is_err()
+            );
+        }
+        let raw = &signed.bytes;
+        for bad in [
+            raw.replace(tag, ""),
+            raw.replace(tag, &tag.repeat(2)),
+            raw.replace(tag, r#""signing_algorithm":null,"#),
+            raw.replace(tag, r#""signing_algorithm":"ed25519","#),
+            raw.replace("signing_algorithm", "signingAlgorithm"),
+            raw.replace("ml-dsa-65", "unknown"),
+            raw.replace(r#""algorithm":"ml-dsa-65""#, r#""algorithm":"ed25519""#),
+            raw.replace("receipt/v2", "receipt/v1"),
+            raw.replace(tag, &" ".repeat(MAX_RECEIPT_BYTES)),
+        ] {
+            assert!(verify_receipt(bad.as_bytes(), &pin, "k1", subject(), ISSUED).is_err());
+        }
     }
 }

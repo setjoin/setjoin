@@ -88,16 +88,21 @@ element differ from the signed one.
 
 ## IdP metadata
 
-Inline XML or an https URL only; a literal private/loopback/link-local host is refused
-before any transport is asked, the shared post-DNS resolver guards names, the document is
-capped at 1 MiB for any `rp::Http`. The stored `idp_sso_url`/`sp_acs_url` still do not
-override metadata; IdP signing keys come from the pinned certificate, never from metadata.
+Metadata accepts inline XML or an HTTPS URL. The registry refuses private,
+loopback and link-local literals before transport, checks names after DNS
+resolution and caps fetched documents at 1 MiB for any `rp::Http`.
+The [SP profile](SAML.md) validates nonempty stored `idp_sso_url` and
+`sp_acs_url` overrides for the SSO destination and default ACS URL respectively.
+Supplied metadata must declare Redirect or POST. An explicit SSO URL without
+metadata uses Redirect. IdP signing keys come from the pinned certificate.
 
 ## IdP configuration
 
-Register at the IdP: SP entity ID = the AuthnRequest Issuer `{root}/saml/metadata`, ACS =
-`{root}/auth/saml/{percent-encoded IdP entity ID}/acs` (HTTP-POST), a stable NameID format
-(persistent, email or unspecified), SHA-256 signatures, assertion or response signed.
+Register the AuthnRequest Issuer `{root}/saml/metadata` as the SP entity ID and
+use HTTP-POST for the configured ACS URL, which defaults to
+`{root}/auth/saml/{percent-encoded IdP entity ID}/acs`. Select a stable NameID
+format (persistent, email or unspecified) and SHA-256 signatures on the assertion
+or response.
 
 ## Verification
 

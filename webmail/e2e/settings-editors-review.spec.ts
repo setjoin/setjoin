@@ -1207,7 +1207,7 @@ test.describe('Settings editors review at narrow widths @admin', () => {
 		await newButton.click();
 		await page.getByLabel('Name', { exact: true }).fill('Invoice triage');
 		await page.getByRole('button', { name: 'Add action' }).click();
-		await page.getByLabel('Action 2: Mark read').selectOption('move_to');
+		await page.getByLabel('Action 2: Mark read', { exact: true }).selectOption('move_to');
 		await page.getByLabel('Action 2 Folder (Move to)').fill('Archive');
 		await expectTouchTargets(page, 'quick steps editor 390');
 		await expectNoHorizontalOverflow(page, 'quick steps editor 390');

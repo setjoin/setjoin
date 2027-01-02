@@ -6,7 +6,7 @@
 
 use crate::{
     git_blob_gc_plan::BlobDigest,
-    lfs_pointer::{LfsPointer, MAX_OBJECT_BYTES},
+    lfs_pointer::{LfsPointer, EMPTY_OID, MAX_OBJECT_BYTES},
 };
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
@@ -109,14 +109,17 @@ impl MultipartUpload {
     ) -> Result<Self, UploadError> {
         let authority = access
             .current
-            .filter(|key| matches!(key.scope, ResourceScope::Drive(_)))
+            .filter(|key| key.generation.0 != 0 && matches!(key.scope, ResourceScope::Drive(_)))
             .ok_or(UploadError::AuthorityLost)?;
         if upload_id.0 == [0; 16] {
             return Err(UploadError::InvalidUploadId);
         }
         // LfsPointer::new normalizes case. Reject noncanonical input first.
         let digest = Digest::from_hex(oid).map_err(|_| UploadError::InvalidOid)?;
-        if !(1..=MAX_OBJECT_BYTES).contains(&size) {
+        if digest.0 == [0; 32] {
+            return Err(UploadError::InvalidOid);
+        }
+        if oid == EMPTY_OID || !(1..=MAX_OBJECT_BYTES).contains(&size) {
             return Err(UploadError::InvalidSize);
         }
         if !(MIN_PART_BYTES..=MAX_PART_BYTES).contains(&part_bytes) {
@@ -333,6 +336,7 @@ mod tests {
     #[test]
     fn rejects_noncanonical_oids_and_invalid_bounds_before_planning() {
         for oid in [
+            "0".repeat(64),
             ABC.to_uppercase(),
             format!("sha256:{ABC}"),
             "a".repeat(63),
@@ -341,6 +345,7 @@ mod tests {
         ] {
             assert_eq!(plan(&oid, 3, MIN_PART_BYTES).err(), Some(InvalidOid));
         }
+        assert_eq!(plan(EMPTY_OID, 1, MIN_PART_BYTES).err(), Some(InvalidSize));
         for size in [0, MAX_OBJECT_BYTES + 1, u64::MAX] {
             assert_eq!(plan(ABC, size, MIN_PART_BYTES).err(), Some(InvalidSize));
         }
@@ -488,7 +493,7 @@ mod tests {
         let mut upload = single();
         upload.record_part(access(), 1, b"abc", "ok", ABC).unwrap();
         assert_eq!(upload.complete(access(), [b"abd"]), Err(PartHashMismatch));
-        let mut wrong_oid = plan(&"0".repeat(64), 3, MIN_PART_BYTES).unwrap();
+        let mut wrong_oid = plan(&"1".repeat(64), 3, MIN_PART_BYTES).unwrap();
         wrong_oid
             .record_part(access(), 1, b"abc", "ok", ABC)
             .unwrap();
@@ -497,6 +502,16 @@ mod tests {
             Err(ObjectHashMismatch)
         );
         assert_eq!(wrong_oid.state(), UploadState::Aborted);
+    }
+
+    #[test]
+    fn zero_generation_cannot_start_multipart_staging() {
+        let mut invalid = access();
+        invalid.current.as_mut().unwrap().generation = Generation(0);
+        assert_eq!(
+            MultipartUpload::new(ID, invalid, ABC, 3, MIN_PART_BYTES, 10).err(),
+            Some(AuthorityLost)
+        );
     }
 
     #[test]

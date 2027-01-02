@@ -57,6 +57,47 @@ where
 }
 
 #[cfg(test)]
+mod settlement_fixture {
+    use setjoin_pg::{Type, WorkerPool, WorkerTx};
+    use std::io::Write;
+
+    pub(super) async fn pool(test: &str) -> Option<WorkerPool> {
+        let Some(dsn) = std::env::var("DB_WORKER_DSN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            assert_ne!(
+                std::env::var("REQUIRE_DB").as_deref(),
+                Ok("1"),
+                "{test} requires DB_WORKER_DSN"
+            );
+            writeln!(
+                std::io::stderr().lock(),
+                "SETJOIN-PG-DB-SKIP (reason=no-dsn) test={test}"
+            )
+            .unwrap();
+            return None;
+        };
+        let pool = WorkerPool::from_dsn(&dsn, 1).unwrap();
+        pool.verify_bypassrls().await.unwrap();
+        Some(pool)
+    }
+
+    pub(super) async fn assert_temp_tables(tx: &mut WorkerTx, names: &[&str]) {
+        for &name in names {
+            let rows = tx
+                .query(
+                    "SELECT $1::text::regclass = ('pg_temp.' || $1)::regclass",
+                    &[(&name, Type::TEXT)],
+                )
+                .await
+                .unwrap();
+            assert!(rows[0].get::<_, bool>(0), "{name} must resolve to pg_temp");
+        }
+    }
+}
+
+#[cfg(test)]
 mod cleanup_tests {
     use super::retry_cleanup;
     use setjoin_pg::StatementFailure;

@@ -11,7 +11,8 @@ macro_rules! approval_cols {
  'nodeId',d.node_id::text,'spaceId',d.space_id::text,'requestedCapabilities',to_jsonb(d.requested_capabilities),
  'requestedPropagation',d.requested_propagation,'requestedExpiresAt',d.requested_expires_at,'requestedMaxUses',d.requested_max_uses,
  'emergency',d.emergency,'reason',d.reason,'expectedEpoch',d.expected_epoch::text,'grantId',CASE WHEN d.grant_id IS NULL THEN NULL ELSE d.grant_id::text END)
- FROM drive_access_request_details d WHERE d.request_id=approval_requests.id),'{}'::jsonb) ELSE payload END)::text"#
+ FROM drive_access_request_details d WHERE d.request_id=approval_requests.id),
+ CASE WHEN status <> 'pending' THEN '{}'::jsonb END) ELSE payload END)::text"#
     };
 }
 
@@ -266,7 +267,7 @@ pub const AUDIT_REQUESTS: SqlContract = SqlContract {
     sql: "SELECT id,consumer_type,requester_user_id,subject,status,approver_kind,approver_ref,decided_by_user_id,decided_at::text,decision_comment,created_at::text,expires_at::text FROM approval_requests \
           WHERE ($2::bigint=0 OR domain_id=$2) \
             AND public.admin_domain_restriction($1, ARRAY['approvals.view','approvals.manage']) IN (0,domain_id) \
-           ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+           ORDER BY approval_requests.created_at DESC,id DESC LIMIT $3 OFFSET $4",
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
@@ -344,8 +345,11 @@ macro_rules! email_eligible {
 
 macro_rules! email_request {
     () => {
+        email_request!("SELECT r.subject")
+    };
+    ($projection:literal) => {
         concat!(
-            "SELECT r.subject",
+            $projection,
             email_eligible!(),
             r#"
              AND u.id=$2 AND r.revision=$3 AND r.consumer_type=$4
@@ -386,6 +390,34 @@ pub const EMAIL_WORKER_REQUEST: SqlContract = SqlContract {
     ..EMAIL_REQUEST
 };
 
+pub const EMAIL_DECIDE_DRIVE_EXPORT: SqlContract = SqlContract {
+    id: "approvals.email_decide_drive_export",
+    sql: "SELECT drive_export_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_DRIVE_EXPORT
+};
+
+pub const EMAIL_DECIDE_DRIVE_SHARE: SqlContract = SqlContract {
+    id: "approvals.email_decide_drive_share",
+    sql: "SELECT drive_share_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_DRIVE_SHARE
+};
+
+pub const EMAIL_DECIDE_MAIL_EXTERNAL: SqlContract = SqlContract {
+    id: "approvals.email_decide_mail_external",
+    sql: "SELECT mail_external_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_MAIL_EXTERNAL
+};
+
+pub const EMAIL_DECIDE_GROUP_MODERATION: SqlContract = SqlContract {
+    id: "approvals.email_decide_group_moderation",
+    sql: "SELECT group_moderation_approval_decide($1,$2,$3,NULL::text,$4)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    ..DECIDE_GROUP_MODERATION
+};
+
 pub const NOTIFY_REQUEST_LOOKUP: SqlContract = SqlContract {
     id: "approvals.notify_request_lookup",
     domain: "approvals",
@@ -414,11 +446,34 @@ pub const NOTIFY_REQUEST_LOOKUP: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+const NOTIFY_LOCK: SqlContract = SqlContract {
+    id: "approvals.notify_lock",
+    sql: concat!(email_request!("SELECT r.id"), " FOR SHARE OF r"),
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    ..EMAIL_WORKER_REQUEST
+};
+
 pub const NOTIFY_DELIVER: SqlContract = SqlContract {
     id: "approvals.notify_deliver",
     domain: "approvals",
-    sql: "SELECT deliver($1,$2,$3,'SetJoin Approvals',$4,$5::text::jsonb,'[]'::jsonb,'[]'::jsonb,$6,'','',$7,$8,$9,FALSE,clock_timestamp(),'none','none','none',0::real,'{}'::jsonb)",
+    // Check the signed deadline again after any wait for the request lock.
+    sql: concat!(
+        r#"SELECT deliver($6,$7,$8,'SetJoin Approvals',$9,$10::text::jsonb,'[]'::jsonb,'[]'::jsonb,
+                          'Approval required: '||$11,'','',$12,$13,$14,FALSE,clock_timestamp(),
+                          'none','none','none',0::real,'{}'::jsonb)
+             FROM ("#,
+        email_request!(),
+        r#"
+             AND COALESCE(m.email,u.email)=$9 AND r.subject=$11
+             LIMIT 1 FOR SHARE OF r) AS eligible
+            WHERE $5>floor(extract(epoch FROM clock_timestamp()))::bigint"#
+    ),
     params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
         Type::TEXT,
         Type::TEXT,
         Type::TEXT,
@@ -434,6 +489,8 @@ pub const NOTIFY_DELIVER: SqlContract = SqlContract {
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
+
+pub(crate) const NOTIFY_STEPS: &[SqlContract; 2] = &[NOTIFY_LOCK, NOTIFY_DELIVER];
 
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     MY_APPROVALS_PENDING,
@@ -458,6 +515,70 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     EMAIL_LOCK,
     EMAIL_WORKER_LOCK,
     EMAIL_WORKER_REQUEST,
+    EMAIL_DECIDE_DRIVE_EXPORT,
+    EMAIL_DECIDE_DRIVE_SHARE,
+    EMAIL_DECIDE_MAIL_EXTERNAL,
+    EMAIL_DECIDE_GROUP_MODERATION,
     NOTIFY_REQUEST_LOOKUP,
+    NOTIFY_LOCK,
     NOTIFY_DELIVER,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{AUDIT_REQUESTS, EMAIL_WORKER_REQUEST, NOTIFY_DELIVER, NOTIFY_STEPS};
+
+    #[test]
+    fn missing_pending_drive_details_leave_a_null_payload_in_both_lists() {
+        for query in [&super::MY_APPROVALS_PENDING, &super::MY_APPROVALS_MINE] {
+            let sql = query.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(sql.contains(
+                "FROM drive_access_request_details d WHERE d.request_id=approval_requests.id), \
+                 CASE WHEN status <> 'pending' THEN '{}'::jsonb END) ELSE payload END)::text"
+            ));
+        }
+    }
+
+    #[test]
+    fn delivery_rechecks_role_membership_in_a_new_statement_after_locking() {
+        let [lock, send] = NOTIFY_STEPS;
+        assert!(lock.sql.ends_with(" FOR SHARE OF r"));
+        assert!(!lock.sql.contains("deliver("));
+        assert_eq!(lock.params, &send.params[..5]);
+        assert_eq!(send.sql, NOTIFY_DELIVER.sql);
+        for step in [lock, send] {
+            assert!(step.sql.contains("a.expires_at>clock_timestamp()"));
+            assert!(step.sql.contains("a.activated_until>clock_timestamp()"));
+            assert!(step
+                .sql
+                .contains("u.id=$2 AND r.revision=$3 AND r.consumer_type=$4"));
+        }
+    }
+
+    #[test]
+    fn delivery_rechecks_the_bound_reviewer_and_deadline_before_sending() {
+        let sql = NOTIFY_DELIVER.sql;
+        assert_eq!(&NOTIFY_DELIVER.params[..5], EMAIL_WORKER_REQUEST.params);
+        assert_eq!(NOTIFY_DELIVER.params.len(), 14);
+        let (delivery, gate) = sql.split_once("FROM (").unwrap();
+        assert!(delivery.contains("'SetJoin Approvals',$9,"));
+        assert!(delivery.contains("'Approval required: '||$11,"));
+        let checks = gate.strip_prefix(EMAIL_WORKER_REQUEST.sql).unwrap();
+        assert!(gate.contains("r.status='pending'"));
+        assert!(gate.contains("u.id=$2 AND r.revision=$3 AND r.consumer_type=$4"));
+        assert!(gate.contains("$5<=floor(extract(epoch FROM r.expires_at))::bigint"));
+        assert_eq!(
+            checks.split_whitespace().collect::<Vec<_>>().join(" "),
+            "AND COALESCE(m.email,u.email)=$9 AND r.subject=$11 LIMIT 1 FOR SHARE OF r) AS eligible \
+             WHERE $5>floor(extract(epoch FROM clock_timestamp()))::bigint"
+        );
+    }
+
+    #[test]
+    fn audit_pages_sort_by_stored_time_then_unique_request_id() {
+        // An unqualified created_at resolves to the text projection.
+        assert!(AUDIT_REQUESTS
+            .sql
+            .ends_with("ORDER BY approval_requests.created_at DESC,id DESC LIMIT $3 OFFSET $4"));
+    }
+}

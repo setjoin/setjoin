@@ -88,6 +88,9 @@ pub(super) fn expected(id: &str, index: usize) -> Expected {
         | "session-token-invalid-quote"
         | "session-token-bearer-precedence"
         | "session-token-invalid-input" => Unauthorized,
+        "logout-repeat" | "password-repeat" | "password-connector-repeat" if index == 1 => {
+            Unauthorized
+        }
         "logout-success" | "logout-repeat" | "logout-cross-tenant" => Logout,
         "refresh-repeat" | "refresh-success" => Refresh,
         "refresh-cross-tenant"
@@ -98,7 +101,6 @@ pub(super) fn expected(id: &str, index: usize) -> Expected {
         | "change-password-invalid-input"
         | "change-password-cross-tenant"
         | "change-password-repeat" => Retired,
-        "password-connector-repeat" | "password-repeat" if index == 1 => BadCurrent,
         "password-success"
         | "password-repeat"
         | "password-connector-success"
@@ -149,7 +151,7 @@ impl Scenario<'_> {
                 if access["fam"] != refresh["fam"]
                     || access["iat"] != refresh["iat"]
                     || access["jti"] == refresh["jti"]
-                    || access["jti"] != &expected_jti[..32]
+                    || access["jti"] != expected_jti[..32]
                 {
                     return Err("inconsistent token pair".into());
                 }
@@ -250,7 +252,11 @@ impl Scenario<'_> {
                 no_store,
                 json!({"maxBytes":72,"minLength":8,"requireDigit":true,"requireLowercase":true,"requireSpecial":true,"requireUppercase":true}),
             ),
-            PolicyHead => problem(uri, 405, "Method not allowed"),
+            PolicyHead => {
+                let mut reply = problem(uri, 405, "Method not allowed");
+                reply.1["allow"] = json!("GET");
+                reply
+            }
             Jwks => (
                 200,
                 json!({"content-type":"application/json","cache-control":"public, max-age=300"}),
@@ -342,6 +348,16 @@ impl Scenario<'_> {
                 .ok_or("invalid JTI")?;
             wanted["fam"] = json!(family.to_string());
             wanted["jti"] = json!(jti);
+        }
+        if expected == Refresh {
+            let login = self
+                .presented
+                .as_deref()
+                .ok_or("missing initial access token")?;
+            let original = common::fixture_keyset()
+                .validate(login, "mailserver", now as f64)
+                .ok_or("invalid initial access token")?;
+            wanted["auth_time"] = original["iat"].clone();
         }
         if kind == "access" && expected == Login {
             wanted["acr"] = json!("aal1");

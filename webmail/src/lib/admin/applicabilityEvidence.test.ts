@@ -27,11 +27,11 @@ const columns: readonly EvidenceColumn[] = [
 ];
 
 // Synthetic fixtures exercise the contract for a future server-attested live source.
-function receipts(scope = current): ApplicabilityEvidence[] {
+function receipts(scope = current, firstId = 1): ApplicabilityEvidence[] {
 	return columns.map((column, index) => ({
 		scope,
 		column,
-		evidenceId: index + 1,
+		evidenceId: firstId + index,
 		source: 'live',
 		approval: 'approved',
 		expected: 'available',
@@ -75,6 +75,61 @@ describe('admin workflow applicability', () => {
 		});
 	});
 
+	// J04 admin_applicability::report rejects DuplicateReceipt across the entire report.
+	const ambiguous = {
+		state: 'pending', reason: 'ambiguous', evidenceId: null, expected: null, actual: null
+	};
+
+	it('holds both claims for review when one receipt backs two columns in either order', () => {
+		const evidence = receipts().map((entry) =>
+			entry.column === 'history' ? { ...entry, evidenceId: 1 } : entry
+		);
+		for (const entries of [evidence, [...evidence].reverse()]) {
+			const [row] = evaluateApplicabilityEvidence(viewer, [{ current, evidence: entries }], today);
+			expect(row.state).toBe('pending');
+			expect(row.columns.businessOutcome).toEqual(ambiguous);
+			expect(row.columns.history).toEqual(ambiguous);
+			expect(Object.isFrozen(row.columns.history)).toBe(true);
+			expect(row.columns.permissions).toMatchObject({ state: 'available', evidenceId: 4 });
+		}
+	});
+
+	it('counts a competing incomplete receipt even if its own column is already ambiguous', () => {
+		const evidence = receipts();
+		evidence.push({ ...evidence[0], evidenceId: 5, approval: 'pending', actual: null });
+		const [row] = evaluateApplicabilityEvidence(viewer, [{ current, evidence }], today);
+		expect(row.columns.businessOutcome).toEqual(ambiguous);
+		expect(row.columns.history).toEqual(ambiguous);
+	});
+
+	it.each(['businessOutcome', 'history'] as const)(
+		'checks %s across apps and clears the conflict on a fresh report',
+		(column) => {
+			const other = { ...current, appId: 'docs' };
+			const first = { current, evidence: receipts() };
+			const second = {
+				current: other,
+				evidence: receipts(other, 6).map((entry) =>
+					entry.column === column ? { ...entry, evidenceId: 1 } : entry
+				)
+			};
+			const [sheets, docs] = evaluateApplicabilityEvidence(viewer, [first, second], today);
+			expect(sheets.columns.businessOutcome).toEqual(ambiguous);
+			expect(docs.columns[column]).toEqual(ambiguous);
+			expect(evaluateApplicabilityEvidence(viewer, [first], today)[0].state).toBe('available');
+		}
+	);
+
+	it('keeps repeated invalid IDs unknown', () => {
+		const evidence = receipts().map((entry) => ({ ...entry, evidenceId: 0 }));
+		const [row] = evaluateApplicabilityEvidence(viewer, [{ current, evidence }], today);
+		for (const cell of Object.values(row.columns)) {
+			expect(cell).toEqual({
+				state: 'unknown', reason: 'invalid_receipt', evidenceId: null, expected: null, actual: null
+			});
+		}
+	});
+
 	it.each([
 		{ change: { version: '1.3.0' }, reason: 'version_changed' },
 		{ change: { buildHash: 'c'.repeat(64) }, reason: 'build_changed' },
@@ -86,7 +141,7 @@ describe('admin workflow applicability', () => {
 		const other = { ...current, appId: 'docs', featureId: 'paragraphs' };
 		const [changed, unchanged] = evaluateApplicabilityEvidence(viewer, [
 			{ current: { ...current, ...change }, evidence: receipts() },
-			{ current: other, evidence: receipts(other) }
+			{ current: other, evidence: receipts(other, 6) }
 		], today);
 		expect(changed.state).toBe('stale');
 		for (const cell of Object.values(changed.columns)) {
@@ -102,6 +157,8 @@ describe('admin workflow applicability', () => {
 			expect(row.columns.history).toMatchObject({ reason: 'missing', evidenceId: null });
 			expect(row.state).toBe('unknown');
 			expect(row.columns.permissions.state).toBe('available');
+			const overlap = withHistory({ scope: { ...current, [field]: 'other' }, evidenceId: 4 });
+			expect(overlap.columns.permissions).toMatchObject({ state: 'available', evidenceId: 4 });
 		}
 	);
 

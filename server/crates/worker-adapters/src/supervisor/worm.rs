@@ -16,7 +16,7 @@ use setjoin_workqueue::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::blob_gc::{is_bare_sha256, DEFAULT_S3_HTTP_TIMEOUT};
+use crate::blob_gc::{is_bare_sha256, DEFAULT_S3_HTTP_TIMEOUT, STAGING_INTENT_SQL};
 use crate::blob_retention::{
     self, WormArmPayload, WORK_KIND_PROMOTE_RECOVER, WORK_KIND_PROMOTE_VERIFY,
     WORK_KIND_REAP_RETRY, WORK_KIND_WORM_ARM, WORM_MAX_CONCURRENCY,
@@ -856,12 +856,7 @@ async fn staging_key_still_needed(
     let mut tx = queue.pool().begin_repeatable_read_only().await?;
     let rows = match tx
         .query(
-            "SELECT EXISTS( \
-                SELECT 1 FROM public.work_items \
-                 WHERE kind IN ($1, $2) \
-                   AND status IN ('pending', 'leased') \
-                   AND payload->>'staging_key' = $3 \
-            )",
+            STAGING_INTENT_SQL,
             &[
                 (&WORK_KIND_PROMOTE_RECOVER, Type::TEXT),
                 (&WORK_KIND_PROMOTE_VERIFY, Type::TEXT),

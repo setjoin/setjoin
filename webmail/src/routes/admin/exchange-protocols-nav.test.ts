@@ -10,10 +10,10 @@ import { resetStores } from '$lib/test-utils';
 import AdminLayout from './+layout.svelte';
 import Protocols from './(mail)/exchange-protocols/+page.svelte';
 
-vi.mock('$lib/admin/client', () => ({ adminFetch: async () => new Response(null, { status: 404 }) }));
+const readReport = vi.hoisted(() => vi.fn(async () => ({ response: new Response(null, { status: 404 }) })));
 vi.mock('$lib/edge/client', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/edge/client')>(),
-	adminEdgeClient: { GET: async () => ({ response: new Response(null, { status: 404 }) }) }
+	adminEdgeClient: { GET: readReport }
 }));
 
 const path = '/admin/exchange-protocols';
@@ -48,6 +48,7 @@ afterEach(() => {
 	sessionResolved.set(false);
 	resetStores();
 	vi.mocked(goto).mockClear();
+	readReport.mockClear();
 });
 
 describe('Exchange protocols navigation', () => {
@@ -60,6 +61,9 @@ describe('Exchange protocols navigation', () => {
 		open(permission);
 		const item = await screen.findByRole('button', { name: 'Exchange Protocols' });
 		expect(item).toHaveAttribute('aria-current', 'true');
+		expect(await screen.findByRole('heading', { level: 1, name: 'Exchange protocols' })).toBeVisible();
+		expect(readReport).toHaveBeenCalledWith('/api' + path, expect.objectContaining({ signal: expect.anything() }));
+		expect(screen.queryByRole('button', { name: /Revoke/ })).toBeNull();
 		await fireEvent.click(item);
 		expect(goto).toHaveBeenCalledWith(path);
 	});
@@ -68,6 +72,7 @@ describe('Exchange protocols navigation', () => {
 		open('queue.read');
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin'));
 		expect(screen.queryByRole('navigation')).toBeNull();
+		expect(readReport).not.toHaveBeenCalled();
 		expect(screen.queryByRole('button', { name: 'Exchange Protocols' })).toBeNull();
 	});
 

@@ -4,7 +4,7 @@ use setjoin_mail_security::{
     arc_chain_validator::{validate_arc_chain, ArcError},
     dkim_body_hash_cap_guard as dkim, dkim_canon_abuse_guard as canon,
     dmarc_align_policy_guard as dmarc, quarantine_ttl_guard as quarantine,
-    spf_include_cycle_guard as spf,
+    spf_include_cycle_guard as spf, spf_redirect_loop_guard as redirect,
 };
 
 const NOW: i64 = 1_800_000_000;
@@ -105,6 +105,43 @@ fn spf_cidr_boundary_and_all_qualifiers_drive_quarantine() {
         assert!(!decision.dkim_aligned);
         assert_eq!(decision.passed(), expected == Pass);
         assert_eq!(decision.disposition, action, "{record}");
+    }
+}
+
+#[test]
+fn spf_ptr_considers_only_the_first_ten_hosts() {
+    let names: [String; 11] = std::array::from_fn(|i| format!("mx{i}.example.org"));
+    for (index, expected) in [(9, spf::Verdict::Pass), (10, spf::Verdict::Fail)] {
+        let mut hosts = names.each_ref().map(String::as_str);
+        hosts[index] = "mail.example.com";
+        let request = || spf::Request {
+            root: "example.com",
+            record: spf::Record::Txt(b"v=spf1 ptr -all"),
+            client: [192, 0, 2, 128].into(),
+        };
+        let lookup = |query: spf::Query<'_>| match query {
+            spf::Query::Ptr => spf::Answer::Hosts(&hosts),
+            spf::Query::Address { .. } => spf::Answer::Addresses { matched: true },
+            _ => spf::Answer::Invalid,
+        };
+        let include_policy = spf::Policy {
+            strict: false,
+            ..Default::default()
+        };
+        let redirect_policy = redirect::Policy {
+            strict: false,
+            ..Default::default()
+        };
+        let include =
+            spf::SpfIncludeCycleGuard::default().evaluate(include_policy, NOW, request(), lookup);
+        let redirect = redirect::SpfRedirectLoopGuard::default().evaluate(
+            redirect_policy,
+            NOW,
+            request(),
+            lookup,
+        );
+        assert_eq!(include.map(|r| r.verdict), Ok(expected));
+        assert_eq!(redirect.map(|r| r.verdict), Ok(expected));
     }
 }
 

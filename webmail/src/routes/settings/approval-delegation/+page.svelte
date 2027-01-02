@@ -2,11 +2,13 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { logger } from '$lib/logger';
 	import { loadSession } from '$lib/jmap/client';
+	import { isIsoCalendarDate } from '$lib/mail/oofSchedule';
 	import { directorySearch, setDirectoryAccountId } from '$lib/stores/directory';
 	import type { DirectoryMember } from '$lib/stores/directory';
 	import { Card, Switch, Input, Button, showToast, Spinner } from '$lib/components/ui';
@@ -24,18 +26,23 @@
 		ends_at: string | null;
 	}
 
+	function isDelegationTime(value: unknown): boolean {
+		return value === null || (typeof value === 'string' && isIsoCalendarDate(value.slice(0, 10)) &&
+			/^T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?$/.test(value.slice(10)));
+	}
+
 	function isDelegationWire(data: unknown): data is DelegationWire {
 		if (typeof data !== 'object' || data === null || Array.isArray(data)) return false;
 		const d = data as Record<string, unknown>;
 		return (
 			typeof d.enabled === 'boolean' &&
 			typeof d.delegate_user_id === 'number' &&
-			Number.isInteger(d.delegate_user_id) &&
+			Number.isSafeInteger(d.delegate_user_id) &&
 			d.delegate_user_id >= 0 &&
+			(d.enabled || (d.delegate_user_id === 0 && d.starts_at === null && d.ends_at === null)) &&
 			typeof d.delegate_name === 'string' &&
 			typeof d.delegate_email === 'string' &&
-			(d.starts_at === null || typeof d.starts_at === 'string') &&
-			(d.ends_at === null || typeof d.ends_at === 'string')
+			isDelegationTime(d.starts_at) && isDelegationTime(d.ends_at)
 		);
 	}
 
@@ -45,6 +52,7 @@
 		return (
 			typeof m.id === 'string' &&
 			/^[1-9]\d*$/.test(m.id) &&
+			Number.isSafeInteger(Number(m.id)) &&
 			typeof m.email === 'string' &&
 			(typeof m.displayName === 'string' || m.displayName === null)
 		);
@@ -71,7 +79,9 @@
 	let loading = $state(true);
 	let loaded = $state(false);
 	let loadInFlight = false;
-	let saving = $state(false);
+	let submittedSnapshot = $state<string | null>(null);
+	const saving = $derived(submittedSnapshot !== null);
+	let revoking = $state(false);
 	let error = $state('');
 	let loadError = $state('');
 	let savedSnapshot = $state<string | null>(null);
@@ -90,7 +100,8 @@
 		return snapshotOf({ enabled, delegateId, startsAt, endsAt });
 	}
 
-	const isDirty = $derived(loaded && savedSnapshot !== null && snapshot() !== savedSnapshot);
+	const isDirty = $derived(loaded && savedSnapshot !== null &&
+		(snapshot() !== savedSnapshot || (saving && submittedSnapshot !== savedSnapshot)));
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 	const searchResultCount = $derived(
 		!searching && !searchError && results.length > 0
@@ -111,6 +122,7 @@
 		savedSnapshot = null;
 		try {
 			await loadSession();
+			if (lifecycle.signal.aborted) return;
 			setDirectoryAccountId('-1');
 			const raw = await typedFetch<unknown>('/api/user/approval-delegation', {
 				signal: lifecycle.signal
@@ -159,7 +171,8 @@
 		try {
 			const found = await directorySearch(trimmed, 8);
 			if (seq !== searchSeq) return;
-			if (!Array.isArray(found) || !found.every(isDirectoryMember)) {
+			if (!Array.isArray(found) || !found.every(isDirectoryMember) ||
+				new SvelteSet(found.map(member => member.id)).size !== found.length) {
 				throw new Error('invalid directory search response');
 			}
 			results = found;
@@ -211,9 +224,10 @@
 		endError = '';
 		if (!enabled) return true;
 		if (!delegateId) delegateError = t('approvalDelegation.pick_delegate_error');
-		if (!startsAt) startError = t('approvalDelegation.start_required');
-		if (!endsAt) endError = t('approvalDelegation.end_required');
-		else if (startsAt && startsAt >= endsAt) {
+		if (!isDelegationTime(startsAt)) startError = t('approvalDelegation.start_required');
+		if (!isDelegationTime(endsAt)) endError = t('approvalDelegation.end_required');
+		// Compare wall times at the same precision without applying the browser's time zone.
+		else if (!startError && !(Date.parse(startsAt + 'Z') < Date.parse(endsAt + 'Z'))) {
 			endError = t('approvalDelegation.date_range_error');
 		}
 		return !delegateError && !startError && !endError;
@@ -236,9 +250,8 @@
 			return;
 		}
 
-		const disabling = !enabled;
-		saving = true;
-		const submittedSnapshot = snapshot();
+		revoking = !enabled;
+		submittedSnapshot = snapshot();
 		const body: DelegationWire = {
 			enabled,
 			delegate_user_id: enabled ? delegateId : 0,
@@ -259,7 +272,7 @@
 				}
 			});
 			if (lifecycle.signal.aborted) return;
-			if (disabling) {
+			if (revoking) {
 				// The server clears the delegation row when disabled. Mirror that
 				// cleared state so re-enabling cannot reuse a revoked delegate/window.
 				savedSnapshot = snapshotOf({
@@ -288,7 +301,8 @@
 			error = parseError(e).message;
 			logger.error('settings/approval-delegation: failed to save', e);
 		} finally {
-			saving = false;
+			revoking = false;
+			submittedSnapshot = null;
 		}
 	}
 
@@ -301,10 +315,9 @@
 		document.getElementById('ad-delegate-search')?.focus();
 	}
 
-	async function retrySearch() {
-		await runSearch(query);
-		await tick();
+	function retrySearch() {
 		document.getElementById('ad-delegate-search')?.focus();
+		void runSearch(query);
 	}
 </script>
 
@@ -330,7 +343,9 @@
 					label={t('approvalDelegation.enable_label')}
 					description={t('approvalDelegation.enable_desc')}
 					checked={enabled}
+					disabled={revoking}
 					onchange={(e) => {
+						if (revoking) return;
 						enabled = e.currentTarget.checked;
 						error = '';
 						delegateError = '';
@@ -377,7 +392,7 @@
 							{:else if searchError}
 								<p class="sj-ad-error" id="ad-search-error" role="alert">{searchError}</p>
 								<div class="sj-ad-actions">
-									<Button variant="secondary" size="sm" onclick={() => void retrySearch()}>
+									<Button variant="secondary" size="sm" onclick={retrySearch}>
 										{t('common.retry')}
 									</Button>
 								</div>

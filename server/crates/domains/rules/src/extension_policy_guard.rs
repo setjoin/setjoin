@@ -234,7 +234,10 @@ impl Guard {
             (State::Approved(_), Policy::Unapproved(_)) => Denial::Unapproved,
             (_, Policy::Approved(a)) if !a.valid() => Denial::InvalidApproval,
             (State::Approved(old), Policy::Approved(a)) if *old != a => Denial::ApprovalChanged,
-            (_, Policy::Approved(_)) if invalid_clock => return Err(Denial::InvalidClock),
+            (_, Policy::Approved(a)) if invalid_clock => {
+                self.state = State::Approved(a);
+                return Err(Denial::InvalidClock);
+            }
             (_, Policy::Approved(a)) if now >= a.expires_at => Denial::Expired,
             (_, Policy::Approved(a)) => {
                 self.state = State::Approved(a);
@@ -675,11 +678,41 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_cannot_hide_the_first_approval_in_a_generation() {
+        let mut guard = guard();
+        assert_eq!(
+            guard.observe(Policy::Unavailable(scope()), NOW),
+            Err(Denial::Unavailable)
+        );
+        assert_eq!(
+            guard.observe(approved(), NOW - 1),
+            Err(Denial::InvalidClock)
+        );
+        let replacement = Policy::Approved(Approval {
+            expires_at: NOW + 11,
+            ..approval()
+        });
+        assert_eq!(
+            guard.classify(replacement, evidence(), NOW),
+            Err(Denial::ApprovalChanged)
+        );
+        assert_eq!(
+            guard.classify(approved(), evidence(), NOW),
+            Err(Denial::ApprovalChanged)
+        );
+    }
+
+    #[test]
     fn reject_invalid_clocks_and_support_the_last_valid_second() {
         for now in [i64::MIN, -1, 0, MAX_UNIX_SECONDS + 1, i64::MAX] {
+            let mut guard = guard();
             assert_eq!(
-                guard().classify(approved(), evidence(), now),
+                guard.classify(approved(), evidence(), now),
                 Err(Denial::InvalidClock)
+            );
+            assert_eq!(
+                guard.classify(approved(), evidence(), NOW),
+                Ok(Audit::ConnectorReview)
             );
         }
         let policy = Policy::Approved(Approval {

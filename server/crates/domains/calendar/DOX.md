@@ -18,10 +18,33 @@ operation-ID generation fails, before starting a command.
 ## Contract
 
 A subscription refresh replaces the last imported snapshot only for a complete
-UTF-8 calendar with balanced component boundaries. A valid empty calendar clears
-previous events. Malformed bytes, an HTML response and truncated components
-preserve existing rows and record a failed attempt. See the `subscription_sync`
-gateway target for both scheduled refresh and immediate refresh.
+UTF-8 calendar with balanced component boundaries and a complete parse. A valid
+empty calendar clears previous events. A partial parse, missing exception,
+malformed exclusion, invalid attendee role, HTML response or truncated
+component leaves the previous events and HTTP validators intact and records
+a failed attempt. The structural checks and [shared calendar parser](../../calendar-format/DOX.md)
+consume one continuation space or tab. Webcal requires an RRULE for
+detached occurrences because subscription storage cannot represent an
+RDATE-only series with overrides.
+
+The worker resolves the subscription, URL, owner, calendar and mailbox before
+fetching. Each claim advances the subscription's `updated_at` timestamp. The
+last claim wins. Only its matching row may commit a failure, a conditional
+304 result or a full replacement. A superseded or deleted claim cannot update
+events, status or validators. An immediate kick ignores old validators and
+keeps the creation-time `last_fetch_at`.
+
+[`calendar_subscription_refresh`](../../../../sql/reducers/calendar_subscription_refresh.sql)
+requires the worker credential. It locks mailbox, calendar and subscription
+in order. A UID has one master and its live moves share that UID, keyed by
+original recurrence instant. Each moved or cancelled slot joins the explicit
+EXDATEs. A cancellation has no live detached row. Removed exceptions disappear
+on the next full feed. An override-only edit rotates the master ETag. Identical
+replays preserve event IDs, tags, timestamps, calendar state and journal.
+A changed snapshot advances calendar state and emits one `events_synced`
+notification and one CalendarEvent resync marker. The worker commits the
+HTTP validators in the same transaction. See the `subscription_sync` gateway
+target and [pgTAP](../../../../sql/tests/calendar_subscription_refresh.pg).
 
 - Authenticated routes act for the verified token's user and primary mailbox only;
   request fields name targets (`id`, calendar ids) and never grant authority.
@@ -63,6 +86,9 @@ gateway target for both scheduled refresh and immediate refresh.
   JMAP enqueues once per revision after storage and rechecks shared writes.
   The writer sends as themselves with the owner as ORGANIZER and the writer
   in SENT-BY. A writer who is an attendee remains in the envelope and To header.
+  From and To quote display names containing RFC 5322 specials independently
+  of calendar CN parameters. A comma in a name stays part of one mailbox
+  when importing a REQUEST, CANCEL or COUNTER.
   Timed invitations use the named Jiff zone for human text and TZID fields
   and emit a matching `VTIMEZONE` before `VEVENT`. UTC, unrecognized and
   empty zones use UTC instants without `VTIMEZONE`. Timed `RECURRENCE-ID`
@@ -71,8 +97,11 @@ gateway target for both scheduled refresh and immediate refresh.
 - `src/ical_wire.rs` renders organizer and attendee lines for booking and
   iMIP. It strips ASCII controls from parameters and quotes empty values
   and delimiters. A delegated organizer's `SENT-BY` always quotes the
-  `mailto:` address. CalDAV and iMIP share the check for a single RRULE
-  content line starting with `FREQ`. Booking and CalDAV escape carriage
+  `mailto:` address. CalDAV and iMIP validate the single-line ASCII RRULE,
+  emit its sole supported `FREQ` first and preserve the remaining parts in
+  order. Invalid rules are omitted. Booking invitations render both timed
+  endpoints in the page's named zone, falling back to UTC for unknown or
+  empty zones. All-day dates keep their civil dates. Booking and CalDAV escape carriage
   returns and fold after 75 content bytes. iMIP drops carriage returns and
   counts the continuation space toward each line's 75-byte limit.
 - `POST /calendar/subscriptions` (#298) is ON: the detached first fetch is the
@@ -96,23 +125,36 @@ gateway target for both scheduled refresh and immediate refresh.
 
 ## Contacts slice (`contacts`, #297)
 
-- `src/http/contacts.rs` dispatches `csv-preview`, `csv-import`, `vcf-import`,
-  `csv-export` and `vcf-export` under `/api/contacts/import/*` and
-  `/api/contacts/export/*`. CSV mapping and projection live in
+- [Contacts](src/http/contacts.rs) handles CSV preview at
+  `/api/contacts/import/csv/preview`. Under `/api/contacts/`, POST to
+  `import/csv` or `import/vcf` and GET `export/csv` or `export/vcf`.
+  CSV mapping and projection live in
   `src/http/contacts_csv.rs`. The vCard parser and serializer live in
   `src/http/contacts_vcard.rs`. Statements live in `src/contacts.rs`.
   Exports use [CSV record and formula escaping](../../contracts/DOX.md#csv-records)
   on data rows and keep the header literal. vCard uses the same UTF-8
-  line folding as booking and CalDAV.
+  line folding as booking and CalDAV. Unfolding removes one leading space
+  or tab per continuation. Split N and ADR at unescaped semicolons and
+  CATEGORIES at unescaped commas before decoding text. Escape each field
+  separately on export. Imports retain all seven ADR slots. The
+  [personal CardDAV API](carddav.DOX.md#personal-addressbook-query)
+  additionally writes CATEGORIES and filters by projected vCard values.
 - The contacts entitlement gate checks every operation. Denial or a failed
   lookup produces 403 and `audit_app_blocked`. Reads verify address-book
   ownership. Each write repeats the verified mailbox predicate.
 - Validate multipart fields and uploaded CSV or vCard text as UTF-8 before
   mutation. Require unique field names and a single file. Mapping uses exact
   property names and integer indexes. Each import row runs independently.
-  A row failure produces a generic import error. Accepted rows have contact
-  journal entries. `notify_contact_state` runs once after a nonempty import
-  and bumps the address book state.
+  Accepted rows have contact journal entries. If any row succeeds, the
+  handler calls `notify_contact_state` once to advance address book state.
+- Bulk vCard import splits a file into `BEGIN:VCARD` / `END:VCARD` blocks.
+  Use a bare `BDAY:YYYYMMDD`. With `overwrite`, one unsupported `BDAY`
+  rejects the card before replacement, even if another `BDAY` is valid.
+  This includes empty, yearless, grouped and parameterized birthdays.
+  The HTTP 200 receipt lists the UID in `errors` without incrementing
+  `imported` or `skipped`. Other cards can still succeed. Omitting `BDAY`
+  allows replacement without a birthday. Other strategies ignore unsupported
+  birthdays.
 
 ## Personal address book and calendar sync
 
@@ -195,7 +237,9 @@ remain unverified.
 ## Verification
 
 Run `cargo test --locked -p setjoind --test suite_calendar_mail -- calendar::`
-and use the `contacts::` filter for import and export. Use the assigned
+and use the `contacts::` filter for import and export. The
+[overwrite case](../../../bins/setjoind/tests/contacts.rs) checks failed replacements,
+mixed results and a leap-day export by the surviving contact ID. Use the assigned
 disposable database and isolated test pools. Tests send real requests,
 including initial and repeated operations. They check responses, both
 accounts' full rows, state, journal, audit, notifications, object-store
@@ -210,7 +254,12 @@ feed. `booking_expiry_startup::` and `subscription_sync_startup::` run in
 ## CalDAV HTTP slice (#426)
 
 The [CalDAV contract](caldav.DOX.md#caldav-http-slice-426) covers request validation,
-collection changes, transaction outcomes and live-client tests.
+collection changes, locked recurrence updates, detached occurrence limits,
+transaction outcomes and mounted GET-to-PUT tests. The
+[round trips](../../../bins/setjoind/tests/caldav_oracle/roundtrip.rs) check
+moved occurrences in London across seasons and in New York during the
+repeated hour. They compare GET and REPORT with expected wire data, check
+stored UTC instants and replay the unchanged GET with its ETag.
 
 ## CardDAV HTTP slice (#427)
 

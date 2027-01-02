@@ -212,6 +212,15 @@ pub async fn remove_blob_account(
             account.mailbox
         ))
         .await?;
+    // The purge guard checks retention tags before the foreign key cascade runs.
+    owner
+        .execute(
+            "DELETE FROM message_retention_tags t USING messages m \
+             WHERE t.message_id = m.id AND t.received_at = m.received_at \
+             AND m.mailbox_id = $1",
+            &[&account.mailbox],
+        )
+        .await?;
     owner
         .execute(
             "DELETE FROM messages WHERE mailbox_id=$1",

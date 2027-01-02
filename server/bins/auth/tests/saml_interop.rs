@@ -128,7 +128,7 @@ impl Browser {
         let (mut status, mut location, mut body) = self.send(self.http.get(start)).await;
         let mut at = start.to_owned();
         for _ in 0..8 {
-            if !matches!(status, 301 | 302 | 303) {
+            if !matches!(status, 301..=303) {
                 break;
             }
             at = reqwest::Url::parse(&at)
@@ -159,7 +159,7 @@ impl Browser {
             self.send(self.http.post(action.clone()).form(&form)).await;
         let mut at = action.to_string();
         for _ in 0..8 {
-            if !matches!(status, 301 | 302 | 303) {
+            if !matches!(status, 301..=303) {
                 break;
             }
             at = reqwest::Url::parse(&at)
@@ -292,12 +292,19 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     .await
     .unwrap();
     common::signing_key(&c).await;
+    let mut toggles = Vec::new();
     for (key, value) in [
         ("feature.rate_limit", false),
         ("feature.identity_model_v2", true),
         ("feature.conditional_access", false),
         ("feature.device_trust_enforcement", false),
     ] {
+        let prior = c
+            .query_opt("SELECT enabled FROM feature_toggles WHERE key=$1", &[&key])
+            .await
+            .unwrap()
+            .map(|r| r.get::<_, bool>(0));
+        toggles.push((key, prior));
         c.execute("INSERT INTO feature_toggles(key,enabled) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET enabled=excluded.enabled", &[&key, &value]).await.unwrap();
     }
     // A failed earlier run leaves fixtures behind: clear them.
@@ -322,8 +329,20 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     .unwrap();
     let mut config = flows::config().unwrap();
     config.issuer = "mailserver".into();
+    // All steps, including the replay, share one client's threat history.
+    config.client_proxy = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let mut peer = uuid::Uuid::new_v4().into_bytes();
+    peer[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    let peer = std::net::Ipv6Addr::from(peer).to_string();
     let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
-    let auth = Arc::new(AuthServer::load(exec, config).await.unwrap());
+    let auth = Arc::new(
+        AuthServer::load(exec, config)
+            .await
+            .unwrap()
+            .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+            .await
+            .unwrap(),
+    );
     let sp_addr = sp_listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel::<()>();
     let serving = tokio::spawn(setjoin_auth::serve_until(auth, sp_listener, None, async {
@@ -352,7 +371,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     let acs_path = format!("/auth/saml/{}/acs", segment(&entity));
     let result = async {
         // 1. SP-initiated link: the signed-in user starts it; the IdP authenticates user1.
-        let begun = request(sp_addr, "POST", &link_path, String::new(), &[("cookie", &format!("access_token={token}"))]).await.map_err(|e| e.to_string())?;
+        let begun = request(sp_addr, "POST", &link_path, String::new(), &[("x-forwarded-for", &peer), ("cookie", &format!("access_token={token}"))]).await.map_err(|e| e.to_string())?;
         assert_eq!(begun.0,302,"link begin");
         let set = cookies_of(&begun);
         let flow = set.iter().find(|c| c.starts_with("identity_link_flow=")).ok_or("no link flow")?.split(';').next().unwrap().to_owned();
@@ -362,8 +381,15 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         assert_eq!(target, acs, "the IdP must post to the advertised ACS");
         assert!(target.ends_with(&acs_path));
         // A browser's POST from the IdP carries only the tracking cookie (the others are Strict).
-        let posted = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
-        assert_eq!(posted.0,200,"link held at the ACS");
+        let posted = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("x-forwarded-for", &peer), ("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
+        if posted.0 != 200 {
+            let reason = match posted.1["x-threat-reason"].as_str() {
+                Some("captcha") => "captcha",
+                Some("rate_limited") => "rate_limited",
+                _ => "unclassified",
+            };
+            return Err(format!("expected ACS link hold 200, received {} ({reason})", posted.0));
+        }
         let next = between(&posted.2, "content=\"0;url=", "\"").ok_or("no completion URL")?.to_owned();
         let continuation=next.strip_prefix(&format!("{link_path}/complete?token=")).ok_or("continuation path")?;
         use base64::Engine;
@@ -399,7 +425,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
 </html>"#);
         verify(&acs_path,posted,(200,json!({"content-type":"text/html; charset=utf-8","cache-control":"no-store",
             "referrer-policy":"no-referrer","content-security-policy":"default-src 'none'","set-cookie":[clear(&relay)]}),json!(page))).map_err(|e|e.to_string())?;
-        let done = request(sp_addr, "GET", &next, String::new(), &[("cookie", &format!("{flow}; access_token={token}"))]).await.map_err(|e| e.to_string())?;
+        let done = request(sp_addr, "GET", &next, String::new(), &[("x-forwarded-for", &peer), ("cookie", &format!("{flow}; access_token={token}"))]).await.map_err(|e| e.to_string())?;
         verify(&link_path,done,(303,json!({"location":"/settings?identity=linked","content-type":"text/html; charset=utf-8",
             "cache-control":"no-store","set-cookie":["identity_link_flow=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"]}),
             json!("<a href=\"/settings?identity=linked\">See Other</a>.\n\n"))).map_err(|e|e.to_string())?;
@@ -408,12 +434,12 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         let linked: i64 = c.query_one("SELECT count(*) FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE l.user_id=$1 AND s.kind='saml' AND l.external_subject='1' AND l.state='active'", &[&account.user]).await.map_err(|e| e.to_string())?.get(0);
         assert_eq!(linked, 1, "the NameID the IdP issued for user1 is linked");
         // 2. The same response again is a replay.
-        let replay = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
+        let replay = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("x-forwarded-for", &peer), ("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
         let (status,mut headers,body)=problem(401,&acs_path,"SAML authentication failed");
         headers["set-cookie"]=json!([clear(&relay)]);
         verify(&acs_path,replay,(status,headers,body)).map_err(|e|e.to_string())?;
         // 3. SP-initiated login as the linked user.
-        let start = request(sp_addr, "GET", &login_path, String::new(), &[]).await.map_err(|e| e.to_string())?;
+        let start = request(sp_addr, "GET", &login_path, String::new(), &[("x-forwarded-for", &peer)]).await.map_err(|e| e.to_string())?;
         assert_eq!(start.0, 302);
         let tracking = cookies_of(&start).into_iter().find(|c| c.starts_with("saml_")).unwrap().split(';').next().unwrap().to_owned();
         let location = start.1["location"].as_str().unwrap().to_owned();
@@ -421,7 +447,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         let (_, response, relay) = second.sign_in(&location, "user1", "user1pass").await;
         let before: i64 = c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1", &[&account.user]).await.map_err(|e| e.to_string())?.get(0);
         let started=jiff::Timestamp::now().as_second();
-        let login = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
+        let login = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("x-forwarded-for", &peer), ("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
         let issued=cookies_of(&login);
         let access=issued.first().and_then(|s|s.strip_prefix("access_token=")).and_then(|s|s.split(';').next()).ok_or("missing first-party token")?;
         let issuer=common::factors::SignIn{user:account.user,email:&email,agent:"IDFED3 oracle",started};
@@ -441,12 +467,12 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         let after: i64 = c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1", &[&account.user]).await.map_err(|e| e.to_string())?.get(0);
         assert_eq!(after, before + 1, "a session was minted for the linked user");
         // 4. A different IdP user (NameID 2) is not linked and is not provisioned.
-        let start = request(sp_addr, "GET", &login_path, String::new(), &[]).await.map_err(|e| e.to_string())?;
+        let start = request(sp_addr, "GET", &login_path, String::new(), &[("x-forwarded-for", &peer)]).await.map_err(|e| e.to_string())?;
         let tracking = cookies_of(&start).into_iter().find(|c| c.starts_with("saml_")).unwrap().split(';').next().unwrap().to_owned();
         let mut third = Browser::new(idp_port);
         let (_, response, relay) = third.sign_in(start.1["location"].as_str().unwrap(), "user2", "user2pass").await;
         let users: i64 = c.query_one("SELECT count(*) FROM users", &[]).await.map_err(|e| e.to_string())?.get(0);
-        let refused = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
+        let refused = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("x-forwarded-for", &peer), ("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
         let (status,mut headers,body)=problem(401,&acs_path,"user not found");
         headers["set-cookie"]=json!([clear(&relay)]);
         verify(&acs_path,refused,(status,headers,body)).map_err(|e|e.to_string())?;
@@ -456,23 +482,40 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         Ok::<(), String>(())
     }
     .await;
-    // Cleanup on every path.
     let _ = stop.send(());
-    serving.await.unwrap();
-    c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
-        .await
-        .unwrap();
-    for sql in [
-        "DELETE FROM sessions WHERE user_id=$1",
-        "DELETE FROM identity_auth_link_elevations WHERE user_id=$1",
-        "DELETE FROM oauth_tokens WHERE user_id=$1",
-    ] {
-        c.execute(sql, &[&account.user]).await.unwrap();
+    let stopped = serving.await;
+    let cleanup: Result<(), Err> = async {
+        c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
+            .await?;
+        for sql in [
+            "DELETE FROM sessions WHERE user_id=$1",
+            "DELETE FROM identity_auth_link_elevations WHERE user_id=$1",
+            "DELETE FROM oauth_tokens WHERE user_id=$1",
+        ] {
+            c.execute(sql, &[&account.user]).await?;
+        }
+        links::cleanup_identity(&c, account.user).await?;
+        c.execute(SOURCE_CLEANUP, &[&format!("saml:{REG}")]).await?;
+        setjoin_conformance::fixture::remove(&c, &account).await?;
+        Ok(())
     }
-    links::cleanup_identity(&c, account.user).await.unwrap();
-    c.execute(SOURCE_CLEANUP, &[&format!("saml:{REG}")])
-        .await
-        .unwrap();
-    let _ = setjoin_conformance::fixture::remove(&c, &account).await;
+    .await;
+    for (key, prior) in toggles {
+        match prior {
+            Some(value) => c
+                .execute(
+                    "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
+                    &[&key, &value],
+                )
+                .await
+                .unwrap(),
+            None => c
+                .execute("DELETE FROM feature_toggles WHERE key=$1", &[&key])
+                .await
+                .unwrap(),
+        };
+    }
+    stopped.unwrap();
+    cleanup.unwrap();
     result.unwrap();
 }

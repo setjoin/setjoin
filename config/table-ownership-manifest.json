@@ -193,6 +193,14 @@
       "tenant_column": "tenant_id",
       "read_contracts": []
     },
+    "address_book_list_members": {
+      "owner": "directory-sync",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "tenant_column": "tenant_id",
+      "read_contracts": []
+    },
     "addressbooks": {
       "owner": "calendar",
       "security_class": "mailbox_scoped",
@@ -4000,6 +4008,12 @@
       "owner": "mail-security",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "smtp_outbound_claims": {
+      "owner": "mail-security",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
       "read_contracts": []
     },
     "smtp_sessions": {

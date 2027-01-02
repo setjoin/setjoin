@@ -32,6 +32,7 @@ pub(super) struct Policy {
     pub report_pct: Option<u8>,
     pub external: bool,
     pub spoof: bool,
+    pub attachment_flags: &'static [(&'static str, bool, bool)],
 }
 pub(super) const ACCEPT: Policy = Policy {
     status: OK,
@@ -56,6 +57,7 @@ pub(super) const ACCEPT: Policy = Policy {
     report_pct: None,
     external: false,
     spoof: false,
+    attachment_flags: &[],
 };
 
 #[derive(Default)]
@@ -86,12 +88,14 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
     let name = case["name"].as_str().unwrap();
     eprintln!("SMTP delivery {name}");
     let db = Db::for_case("smtp-delivery").expect("test database");
-    let owner = db.connect().await.unwrap();
+    let mut owner = db.connect().await.unwrap();
     const AUTH_RESET: &str = include_str!("../../../oracle/auth-cleanup.sql");
     owner.batch_execute(AUTH_RESET).await.unwrap();
     owner.batch_execute(CLEANUP).await.unwrap();
     owner.batch_execute(SEED).await.unwrap();
-    if let Some(sql) = case["setup_sql"].as_str() {
+    if name == warnings::CONTACT_HISTORY {
+        warnings::seed_contact_history(&mut owner, case).await;
+    } else if let Some(sql) = case["setup_sql"].as_str() {
         owner.batch_execute(sql).await.unwrap();
     }
     if let Some(key) = policy.arc_key {
@@ -209,6 +213,19 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
                     }
                     "NOOP" => {
                         peer.reply(250, "OK").await;
+                        if let Some(bytes) = step.get("bytes_received") {
+                            let sql = include_str!("../../../oracle/monitor.sql");
+                            let raw: String = owner.query_one(sql, &[]).await.unwrap().get(0);
+                            let snapshot: Value = serde_json::from_str(&raw).unwrap();
+                            assert_eq!(
+                                snapshot["sessions"],
+                                json!([{
+                                    "remote_ip": "127.0.0.1",
+                                    "state": "ehlo",
+                                    "bytes_received": bytes
+                                }])
+                            );
+                        }
                         if step["observe_batch"] == true {
                             scoring::check_batch(
                                 server.spam_stats(),
@@ -229,6 +246,22 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
         assert!(quit && !reading && deliveries > 0);
         peer.closed().await;
         expected.check(&owner, &blobs).await;
+        if !policy.attachment_flags.is_empty() {
+            let rows = owner
+                .query(
+                    "SELECT m.message_id, m.has_attachments,
+                            (message_to_jmap_email(m)->'hasAttachment')::boolean
+                     FROM messages m WHERE m.mailbox_id = 9348021 ORDER BY m.message_id",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let flags: Vec<(&str, bool, bool)> = rows
+                .iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .collect();
+            assert_eq!(flags, policy.attachment_flags, "Message-ID, stored, JMAP");
+        }
         let accepted = if matches!(policy.status, Code(250, _)) {
             deliveries as i64
         } else {
@@ -262,11 +295,157 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
     }
     owner.batch_execute(AUTH_RESET).await.unwrap();
     owner.batch_execute(CLEANUP).await.unwrap();
+    if name == warnings::CONTACT_HISTORY {
+        warnings::refresh_after_cleanup(&owner).await;
+    }
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
     stopped.unwrap();
     joined.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn data_size_counts_original_octets_across_envelopes() {
+    // RFC 5321 §§4.5.2 and 4.5.3.1.6 exclude the transparency dot from
+    // the line limit. Keep CRLF and the original dots in the message size.
+    let headers = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Message-Id: <dots@remote.test>\r\nSubject: Dots\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+    );
+    let line = format!(".é{}", "x".repeat(995));
+    assert_eq!(line.len(), 998);
+    let original = format!("{headers}{line}\r\n.\r\n..end\r\n\r\n");
+    let wire = format!("{headers}.{line}\r\n..\r\n...end\r\n\r\n.\r\n");
+    let frame = setjoin_smtp::mail_auth::outbound_data_frame(original.as_bytes());
+    assert_eq!(frame, wire.as_bytes());
+    assert_eq!(unstuff(wire.as_bytes()), original.as_bytes());
+
+    let empty = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Message-Id: <empty@remote.test>\r\nSubject: Empty\r\n\r\n"
+    );
+    let noop = format!("NOOP {}\r\n", "n".repeat(4096 - "NOOP ".len()));
+    let size = original.len();
+    let case = json!({
+        "name": "data-size-and-dot-transparency",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO remote.test\r\n"},
+            {"send": format!("MAIL FROM:<sender@remote.test> BODY=8BITMIME SIZE={size}\r\n")},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": wire},
+            {"send": noop, "bytes_received": size},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{empty}.\r\n")},
+            {"send": "NOOP\r\n", "bytes_received": size + empty.len()},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    run(&case, ACCEPT, false).await;
+}
+
+#[tokio::test]
+async fn attachment_flags_distinguish_nested_winmail_dat_from_quoted_text() {
+    // RFC 2183 §2.2 applies to the MIME part's disposition header.
+    let headers = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Date: Tue, 10 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n"
+    );
+    let nested = concat!(
+        "Message-Id: <nested@remote.test>\r\nSubject: Enclosed file\r\n",
+        "Content-Type: multipart/mixed; boundary=outer\r\n\r\n",
+        "--outer\r\nContent-Type: text/plain\r\n\r\nSee enclosed file.\r\n",
+        "--outer\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n",
+        "--inner\r\nContent-Type: application/ms-tnef\r\n",
+        "content-disposition:\r\n\tAtTaChMeNt; filename=\"winmail.dat\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAEC/w==\r\n",
+        "--inner--\r\n--outer--\r\n"
+    );
+    let quoted = concat!(
+        "Message-Id: <quoted@remote.test>\r\nSubject: Header example\r\n",
+        "Content-Type: text/plain\r\n\r\n> Content-Disposition: attachment\r\n"
+    );
+    let case = json!({
+        "name": "attachment-flags",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO remote.test\r\n"},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{headers}{nested}.\r\n")},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{headers}{quoted}.\r\n")},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    let policy = Policy {
+        attachment_flags: &[
+            ("<nested@remote.test>", true, true),
+            ("<quoted@remote.test>", false, false),
+        ],
+        ..ACCEPT
+    };
+    run(&case, policy, false).await;
+}
+
+#[tokio::test]
+async fn attachment_flags_distinguish_explicit_disposition_from_container_name() {
+    let file = concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Date: Tue, 10 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n",
+        "Message-Id: <file@remote.test>\r\nSubject: Enclosed file\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Disposition: attachment;\r\n\tfilename*=ISO-8859-1''caf%E9.bin\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAEC/w==\r\n"
+    );
+    // The root plus 20 inner containers exceeds the inbound walk limit.
+    let mut deep = String::from(concat!(
+        "From: Sender <sender@remote.test>\r\nTo: Alice <alice@smtp1.test>\r\n",
+        "Date: Tue, 10 Nov 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\n",
+        "Message-Id: <deep@remote.test>\r\nSubject: Named container\r\n",
+        "Content-Type: multipart/mixed; boundary=d00; name=archive.mime\r\n\r\n--d00\r\n"
+    ));
+    for n in 1..=20 {
+        deep.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=d{n:02}\r\n\r\n--d{n:02}\r\n"
+        ));
+    }
+    deep.push_str("Content-Type: text/plain\r\n\r\n\r\n");
+    for n in (0..=20).rev() {
+        deep.push_str(&format!("--d{n:02}--\r\n"));
+    }
+    let case = json!({
+        "name": "attachment-flags-disposition-and-container",
+        "steps": [
+            {"send": ""},
+            {"send": "EHLO remote.test\r\n"},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{file}.\r\n")},
+            {"send": "MAIL FROM:<sender@remote.test>\r\n"},
+            {"send": "RCPT TO:<alice@smtp1.test>\r\n"},
+            {"send": "DATA\r\n"},
+            {"send": format!("{deep}.\r\n")},
+            {"send": "QUIT\r\n"}
+        ]
+    });
+    let policy = Policy {
+        attachment_flags: &[
+            ("<deep@remote.test>", false, false),
+            ("<file@remote.test>", true, true),
+        ],
+        ..ACCEPT
+    };
+    run(&case, policy, false).await;
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
-//! Live shared-mailbox mail-read authority, matching Go's gateRead.
+//! Live shared-mailbox content authority.
 use setjoin_pg::{AppPool, MailboxAuthContext, StatementFailure, Type};
 
-/// A verified member can read its primary account or an account with any mail
-/// delegate grant. Calendar-only grants do not admit mail. Never cache this
+/// A verified member can read its primary account or an account with a live
+/// read or full access grant. Send permissions are separate. Never cache this
 /// answer: revocation must affect the next request. The target is a selector;
 /// the actor and primary mailbox come exclusively from verified admission.
 pub async fn can_read(
@@ -28,9 +28,9 @@ pub async fn can_read(
     let rows = pool
         .run_user_read_pipelined(
             &verified,
-            "SELECT EXISTS(SELECT 1 FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2 AND permission IN ('read','send_as','send_on_behalf','full_access'))",
+            "SELECT EXISTS(SELECT 1 FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2 AND permission IN ('read','full_access'))",
             &[(&target, Type::INT8), (&user, Type::INT8)],
         )
         .await?;
-    Ok(rows.first().is_some_and(|row| row.get(0)))
+    Ok(matches!(rows.as_slice(), [row] if matches!(row.try_get::<_, bool>(0), Ok(true))))
 }

@@ -3,6 +3,7 @@ import type { CopyAudit, WorkerReply } from '$lib/pdfset/wasmViewportBridge';
 import {
 	createWasmHostAdapter, viewportKeyCommand, type WasmHostOptions, type WasmRenderContext
 } from './wasmHostAdapter';
+import { renderWorkerTile, type WasmWorkerRequest } from './wasmWorker';
 
 const options = {
 	enabled: true,
@@ -52,6 +53,17 @@ describe('PdfSet WASM host startup', () => {
 		expect(() => createWasmHostAdapter({ ...options, rendererCsp })).toThrow('InvalidCsp');
 	});
 
+	it('rejects a policy getter without letting it disable the host during the final check', () => {
+		const config = { ...options, enabled: true };
+		const read = vi.fn(() => {
+			config.enabled = false;
+			return options.rendererCsp;
+		}).mockReturnValueOnce(options.rendererCsp);
+		Object.defineProperty(config, 'rendererCsp', { get: read });
+		expect(() => createWasmHostAdapter(config)).toThrow('InvalidCsp');
+		expect(read).not.toHaveBeenCalled();
+	});
+
 	it('accepts reordered deny directives and the maximum bridge limits', () => {
 		const host = createWasmHostAdapter({
 			...options, rendererCsp: " CONNECT-SRC\t'none'; object-src 'none'; default-src 'none'; ",
@@ -78,6 +90,133 @@ describe('PdfSet WASM host startup', () => {
 		]) {
 			expect(() => createWasmHostAdapter({ ...options, document })).toThrow('Rejected');
 		}
+	});
+
+	it.each(['authorized', 'admission', 'pageCount', 'deleteProtected', 'legalHold', 'worm', 'signed', 'metadata'])(
+		'rejects a document getter for %s without invoking it during startup', field => {
+			const read = vi.fn(() => undefined);
+			const document = Object.defineProperty({ ...options.document }, field, { enumerable: true, get: read });
+			expect(() => createWasmHostAdapter({ ...options, document })).toThrow('Rejected');
+			expect(read).not.toHaveBeenCalled();
+		}
+	);
+
+	it('rejects an undefined data property replaced by a getter during budget reads', () => {
+		const document = { ...options.document, metadata: undefined };
+		const read = vi.fn(() => undefined);
+		const budget = {
+			...options.budget,
+			get timeoutMs() {
+				Object.defineProperty(document, 'metadata', { get: read });
+				return options.budget.timeoutMs;
+			}
+		};
+		expect(() => createWasmHostAdapter({ ...options, document, budget })).toThrow('Rejected');
+		expect(read).not.toHaveBeenCalled();
+	});
+
+	it.each(['ReadOnly', 'Rejected'] as const)('rejects a downgrade to %s while reading the tile', admission => {
+		const document = { ...options.document };
+		const tile = {
+			...options.tile,
+			get width() {
+				Object.assign(document, { admission });
+				return options.tile.width;
+			}
+		};
+		expect(() => createWasmHostAdapter({ ...options, document, tile })).toThrow('Rejected');
+	});
+
+	it.each([
+		{ change: { document: { ...options.document, authorized: false } }, error: 'Rejected' },
+		{ change: { enabled: false }, error: 'Disabled' },
+		{ change: { rendererCsp: "default-src 'none'; connect-src 'self'" }, error: 'InvalidCsp' }
+	])('fails with $error when the grant or policy changes during budget reads', ({ change, error }) => {
+		const config = { ...options };
+		config.budget = {
+			...options.budget,
+			get timeoutMs() {
+				Object.assign(config, change);
+				return options.budget.timeoutMs;
+			}
+		};
+		expect(() => createWasmHostAdapter(config)).toThrow(error);
+	});
+
+	it('rejects a page range expanded in place while reading the render budget', () => {
+		const document = { ...options.document };
+		const budget = {
+			...options.budget,
+			get timeoutMs() {
+				document.pageCount += 1;
+				return options.budget.timeoutMs;
+			}
+		};
+		expect(() => createWasmHostAdapter({ ...options, document, budget })).toThrow('Rejected');
+	});
+
+	it.each(['deleteProtected', 'legalHold', 'worm', 'signed'] as const)(
+		'rejects a change to %s during budget reads even when admission stays ReadOnly', field => {
+			const document = { ...options.document, admission: 'ReadOnly' as const };
+			const budget = {
+				...options.budget,
+				get timeoutMs() {
+					Object.assign(document, { [field]: true });
+					return options.budget.timeoutMs;
+				}
+			};
+			expect(() => createWasmHostAdapter({ ...options, document, budget })).toThrow('Rejected');
+		}
+	);
+
+	it.each([{ pageCount: 1 }, { authorized: false }])(
+		'rejects an in-place change to %j during the final document read', change => {
+			const document = { ...options.document };
+			let reads = 0;
+			const config = {
+				...options,
+				get document() {
+					if (++reads === 2) Object.assign(document, change);
+					return document;
+				}
+			};
+			expect(() => createWasmHostAdapter(config)).toThrow('Rejected');
+		}
+	);
+
+	it('rejects a policy relaxed during the final document read', () => {
+		let reads = 0;
+		const config = {
+			...options,
+			get document() {
+				if (++reads === 2) this.rendererCsp = "default-src 'none'; connect-src 'self'";
+				return options.document;
+			}
+		};
+		expect(() => createWasmHostAdapter(config)).toThrow('InvalidCsp');
+	});
+
+	it.each([
+		{ change: { memoryPages: 1 }, error: 'InvalidBudget' },
+		{ change: { timeoutMs: 1 }, error: 'InvalidBudget' },
+		{ change: { budget: { memoryPages: 1, timeoutMs: 1 } }, error: 'InvalidBudget' },
+		{ change: { wasmPath: '/assets/pdf/replacement.wasm' }, error: 'InvalidViewport' },
+		{ change: { integrity: '' }, error: 'InvalidViewport' }
+	])('rejects stale limits or pins after a final document read changes %j', ({ change, error }) => {
+		let reads = 0;
+		const config = {
+			...options,
+			tile: { width: 256, height: 128 },
+			budget: { ...options.budget },
+			get document() {
+				if (++reads === 2) {
+					const target = 'memoryPages' in change || 'timeoutMs' in change ? this.budget : this;
+					Object.assign(target, change);
+				}
+				return options.document;
+			}
+		};
+		expect(() => createWasmHostAdapter(config)).toThrow(error);
 	});
 
 	it('rejects missing, non-integral and out-of-range limits before dispatch', () => {
@@ -149,6 +288,294 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(second.signal.aborted).toBe(false);
 	});
 
+	it('keeps direct overlap Busy and releases a held worker immediately on close (#1521)', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), {
+			postMessage: vi.fn<(message: WasmWorkerRequest) => void>(), terminate: vi.fn()
+		});
+		const createWorker = vi.fn(() => worker);
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		await expect(renderWorkerTile(host, { input: { ...input, page: 2 }, extent, createWorker }))
+			.rejects.toThrow('Busy');
+		expect(createWorker).toHaveBeenCalledOnce();
+		expect(worker.postMessage).toHaveBeenCalledOnce();
+		expect(worker.terminate).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(1);
+		host.close();
+		host.close();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		await expect(pending).rejects.toThrow('Cancelled');
+		await expect(renderWorkerTile(host, { input, extent, createWorker })).rejects.toThrow('Closed');
+		expect(createWorker).toHaveBeenCalledOnce();
+	});
+
+	it('does not dispatch when reading the render extent revokes the channel', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		const bounds = new Proxy(extent, {
+			get(target, key) {
+				if (key === 'x') host.close();
+				return Reflect.get(target, key);
+			}
+		});
+		await expect(host.render(input, bounds, dispatch)).rejects.toThrow('Cancelled');
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Closed');
+	});
+
+	it('holds the render lock while reading the request', async () => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		let nested!: ReturnType<typeof host.render>;
+		const request = new Proxy(input, {
+			get(target, key) {
+				if (key === 'page') nested = host.render(input, extent, dispatch);
+				return Reflect.get(target, key);
+			}
+		});
+		const pending = host.render(request, extent, dispatch);
+		await expect(nested).rejects.toThrow('Busy');
+		await expect(pending).resolves.toEqual({ sequence: 1, tile });
+		expect(dispatch).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
+	});
+
+	it('rejects an interaction if the channel closes while reading its point', async () => {
+		const host = createWasmHostAdapter(options);
+		const { sequence } = await host.render(input, extent, success);
+		const point = new Proxy(extent, {
+			get(target, key) {
+				if (key === 'x') host.close();
+				return Reflect.get(target, key);
+			}
+		});
+		expect(() => host.validate({ kind: 'selectionHitTest', sequence, point })).toThrow('Closed');
+	});
+
+	it('stops a worker cancelled during startup before posting any message', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const createWorker = () => {
+			host.close();
+			return worker;
+		};
+		await expect(renderWorkerTile(host, { input, extent, createWorker })).rejects.toThrow('Cancelled');
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('withholds shared memory if worker startup reaches the deadline before the timer runs', async () => {
+		const host = createWasmHostAdapter(options);
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const createWorker = () => {
+			clock.mockReturnValue(100 + options.budget.timeoutMs);
+			return worker;
+		};
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		await expect(pending).rejects.toThrow('Timeout');
+		expect(vi.getTimerCount()).toBe(0);
+		await expect(host.render(input, extent, success)).rejects.toThrow('Closed');
+	});
+
+	it('removes listeners and skips dispatch when cancelled during listener setup', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const listen = worker.addEventListener.bind(worker);
+		vi.spyOn(worker, 'addEventListener').mockImplementationOnce((type, listener) => {
+			listen(type, listener);
+			host.close();
+		});
+		await expect(renderWorkerTile(host, { input, extent, createWorker: () => worker })).rejects.toThrow('Cancelled');
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(worker.dispatchEvent(new Event('error', { cancelable: true }))).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('rejects a tile delivered during listener setup before posting the render request', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const listen = worker.addEventListener.bind(worker);
+		vi.spyOn(worker, 'addEventListener').mockImplementation((type, listener) => {
+			listen(type, listener);
+			if (type === 'message') {
+				worker.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } }));
+			}
+		});
+		await expect(renderWorkerTile(host, { input, extent, createWorker: () => worker }))
+			.rejects.toThrow('InvalidReply');
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(worker.dispatchEvent(new Event('error', { cancelable: true }))).toBe(true);
+		expect(() => host.validate({ kind: 'imeCaret', sequence: 1, rect })).toThrow('Stale');
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
+	});
+
+	it('stops a worker if listener setup fails before dispatch', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		vi.spyOn(worker, 'addEventListener').mockImplementationOnce(() => { throw new Error('Startup'); });
+		await expect(renderWorkerTile(host, { input, extent, createWorker: () => worker })).rejects.toThrow('Trap');
+		host.close();
+		expect(worker.postMessage).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('keeps page numbers within the document and the unsigned worker field before dispatch', async () => {
+		const pageCount = 0xffff_ffff;
+		const document = { ...options.document, pageCount };
+		expect(() => createWasmHostAdapter({ ...options, document: { ...document, pageCount: pageCount + 1 } }))
+			.toThrow('InvalidPage');
+		const host = createWasmHostAdapter({ ...options, document });
+		const createWorker = vi.fn(() => { throw new Error('UnexpectedWorker'); });
+		for (const page of [pageCount + 1, pageCount + 2, Number.MAX_SAFE_INTEGER, 2 ** 53, Infinity]) {
+			await expect(renderWorkerTile(host, { input: { ...input, page }, extent, createWorker }))
+				.rejects.toThrow('InvalidPage');
+		}
+		expect(createWorker).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+		const dispatch = vi.fn(success);
+		await host.render({ ...input, page: pageCount }, extent, dispatch);
+		expect(dispatch.mock.calls[0][0].request).toEqual({ kind: 'render', ...input, page: pageCount, sequence: 1 });
+		host.close();
+	});
+
+	it('rejects a thenable envelope without reading it or accepting a substitute tile', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const pending = renderWorkerTile(host, { input, extent, createWorker: () => worker });
+		const reply = { kind: 'tile', sequence: 1, tile };
+		const read = vi.fn(() => (resolve: (value: unknown) => void) => resolve(reply));
+		const data = Object.defineProperty({ ...reply }, 'then', { get: read });
+		worker.dispatchEvent(new MessageEvent('message', { data }));
+		await expect(pending).rejects.toThrow('InvalidReply');
+		expect(read).not.toHaveBeenCalled();
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(() => host.validate({ kind: 'selectionHitTest', sequence: 1, point: extent })).toThrow('Stale');
+		host.close();
+	});
+
+	it('closes the channel if the worker holding shared memory fails to terminate', async () => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), {
+			postMessage: vi.fn(),
+			terminate: vi.fn(() => { throw new Error('Shutdown'); })
+		});
+		const createWorker = vi.fn(() => worker);
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		const reply = new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } });
+		worker.dispatchEvent(reply);
+		await expect(pending).rejects.toThrow('Trap');
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(() => host.validate({ kind: 'imeCaret', sequence: 1, rect })).toThrow('Closed');
+		await expect(renderWorkerTile(host, { input, extent, createWorker })).rejects.toThrow('Closed');
+		expect(createWorker).toHaveBeenCalledOnce();
+		expect(worker.postMessage).toHaveBeenCalledOnce();
+	});
+
+	it.each(['create', 'error', 'messageerror'])('retires a worker on %s failure', async failure => {
+		const host = createWasmHostAdapter(options);
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const createWorker = () => {
+			if (failure === 'create') throw new Error('Startup');
+			return worker;
+		};
+		const pending = renderWorkerTile(host, { input, extent, createWorker });
+		const late = new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } });
+		if (failure !== 'create') {
+			const event = new Event(failure, { cancelable: true });
+			worker.dispatchEvent(event);
+			expect(event.defaultPrevented).toBe(true);
+		}
+		worker.dispatchEvent(late);
+		await expect(pending).rejects.toThrow('Trap');
+		expect(worker.terminate).toHaveBeenCalledTimes(failure === 'create' ? 0 : 1);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(() => host.validate({ kind: 'imeCaret', sequence: 1, rect })).toThrow('Stale');
+		host.close();
+	});
+
+	it('clears failed worker output before a partial write on the next page', async () => {
+		const host = createWasmHostAdapter(options);
+		const first = Object.assign(new EventTarget(), {
+			postMessage({ memory }: WasmWorkerRequest) { new Uint8Array(memory.buffer).fill(255); },
+			terminate: vi.fn()
+		});
+		const failed = renderWorkerTile(host, { input, extent, createWorker: () => first });
+		first.dispatchEvent(new Event('error'));
+		await expect(failed).rejects.toThrow('Trap');
+
+		const second = Object.assign(new EventTarget(), {
+			postMessage({ memory }: WasmWorkerRequest) { new Uint8Array(memory.buffer)[0] = 42; },
+			terminate: vi.fn()
+		});
+		const pending = renderWorkerTile(host, { input: { ...input, page: 2 }, extent, createWorker: () => second });
+		second.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 2, tile } }));
+		const pixels = await pending;
+		expect(pixels).toHaveLength(tile.width * tile.height * 4);
+		expect(pixels[0]).toBe(42);
+		expect(pixels.subarray(1).every(value => value === 0)).toBe(true);
+		expect(first.terminate).toHaveBeenCalledOnce();
+		expect(second.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
+	});
+
+	it('keeps validated pixels when another render reuses memory before delivery', async () => {
+		const host = createWasmHostAdapter(options);
+		const overlappingHost = {
+			...host,
+			async render(...args: Parameters<typeof host.render>) {
+				const result = await host.render(...args);
+				await host.render({ ...input, page: 2 }, extent, job => {
+					new Uint8Array(job.memory.buffer).fill(2);
+					return success(job);
+				});
+				return result;
+			}
+		};
+		const worker = Object.assign(new EventTarget(), {
+			postMessage({ memory }: WasmWorkerRequest) { new Uint8Array(memory.buffer).fill(1); },
+			terminate: vi.fn()
+		});
+		const pending = renderWorkerTile(overlappingHost, { input, extent, createWorker: () => worker });
+		worker.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } }));
+		const pixels = await pending;
+		expect(pixels.every(value => value === 1)).toBe(true);
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+		host.close();
+	});
+
+	it('refuses to copy a validated tile when the channel closes before delivery', async () => {
+		const host = createWasmHostAdapter(options);
+		const closingHost = {
+			...host,
+			async render(...args: Parameters<typeof host.render>) {
+				const result = await host.render(...args);
+				host.close();
+				return result;
+			}
+		};
+		const worker = Object.assign(new EventTarget(), { postMessage: vi.fn(), terminate: vi.fn() });
+		const pending = renderWorkerTile(closingHost, { input, extent, createWorker: () => worker });
+		worker.dispatchEvent(new MessageEvent('message', { data: { kind: 'tile', sequence: 1, tile } }));
+		await expect(pending).rejects.toThrow('Cancelled');
+		expect(worker.terminate).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('aborts at the original deadline and discards a non-cooperative late reply', async () => {
 		const budget = { ...options.budget };
 		const host = createWasmHostAdapter({ ...options, budget });
@@ -189,6 +616,33 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it.each([true, false])('skips dispatch at the deadline with copyPixels=%s', async copyPixels => {
+		const host = createWasmHostAdapter(options);
+		const dispatch = vi.fn(success);
+		vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(options.budget.timeoutMs);
+		await expect(host.render(input, extent, dispatch, { copyPixels })).rejects.toThrow('Timeout');
+		expect(dispatch).not.toHaveBeenCalled();
+		await expect(host.render(input, extent, dispatch)).rejects.toThrow('Closed');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each(['returns', 'throws'])('discards the tile if the pixel copy %s at the deadline before the timer runs', async action => {
+		const host = createWasmHostAdapter(options);
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+		vi.spyOn(Uint8ClampedArray.prototype, 'slice').mockImplementationOnce(function (this: Uint8ClampedArray) {
+			clock.mockReturnValue(options.budget.timeoutMs);
+			if (action === 'throws') throw new RangeError('Copy failed');
+			return new Uint8ClampedArray(this);
+		});
+		const dispatch = vi.fn(success);
+		await expect(host.render(input, extent, dispatch, { copyPixels: true })).rejects.toThrow('Timeout');
+		const [job] = dispatch.mock.calls[0];
+		expect(job.signal.aborted).toBe(true);
+		expect(job.channelSignal.aborted).toBe(true);
+		expect(() => host.validate({ kind: 'selectionHitTest', sequence: 1, point: extent })).toThrow('Closed');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('closes immediately on revocation even with a reply already queued', async () => {
 		const host = createWasmHostAdapter(options);
 		const dispatch = vi.fn(success);
@@ -198,6 +652,19 @@ describe('PdfSet render lifecycle and P01 enforcement', () => {
 		await expect(result).rejects.toThrow('Cancelled');
 		expect(dispatch.mock.calls[0][0].signal.aborted).toBe(true);
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('handles a dispatcher rejection after cancellation has already settled', async () => {
+		const host = createWasmHostAdapter(options);
+		let crash!: (error: Error) => void;
+		const dispatch = new Promise<never>((_, reject) => { crash = reject; });
+		const pending = host.render(input, extent, () => dispatch);
+		host.close();
+		await expect(pending).rejects.toThrow('Cancelled');
+		crash(new Error('Trap'));
+		await vi.advanceTimersByTimeAsync(options.budget.timeoutMs);
+		expect(vi.getTimerCount()).toBe(0);
+		await expect(host.render(input, extent, success)).rejects.toThrow('Closed');
 	});
 
 	it('rejects invalid requests, dispatcher failures and forged replies', async () => {

@@ -11,10 +11,12 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::pagination::{LayoutError, LayoutParagraph};
+use crate::style_cascade::Visibility;
 use crate::{package, save, Limits, OpenError, ReadOnlyReason, SaveError};
 
 pub use image::{Anchor, Image, PositionBase, Wrap, WrapSide};
 pub use layout::{FlowLayout, FlowPage, Fragment, PlacedImage, TextBox};
+pub(crate) use parse::local_bindings;
 pub use rows::{CellFragment, RowFragment};
 
 pub const MAX_ROWS: usize = 16_384;
@@ -75,6 +77,8 @@ pub struct Cell {
     pub paragraphs: Vec<LayoutParagraph>,
     range: Range<usize>,
     contents: Range<usize>,
+    placeholder: bool,
+    scoped: bool,
     merge_tag: Option<Range<usize>>,
     simple: bool,
 }
@@ -127,6 +131,7 @@ struct Body {
 pub(crate) struct Package {
     bytes: Vec<u8>,
     images: BTreeSet<String>,
+    visibility: Option<Visibility>,
 }
 
 pub struct FlowDocument {
@@ -154,6 +159,7 @@ impl Package {
             Self {
                 bytes: bytes.to_vec(),
                 images,
+                visibility: Visibility::parse(inspection.styles_xml.as_deref()).ok(),
             },
             xml,
         ))
@@ -178,7 +184,7 @@ impl FlowDocument {
     }
 
     pub(crate) fn from_part(xml: String, package: Option<&Package>) -> Result<Self> {
-        let body = parse::body(&xml, package.map(|p| &p.images))?;
+        let body = parse::body(&xml, package)?;
         Ok(Self {
             xml,
             body,

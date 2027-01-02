@@ -103,14 +103,23 @@ browser_policy() {
       run && /^          bash scripts\/dev\/e2e-browser-complete.sh$/ && !always { matrix = step }
       /^        run: node webmail\/e2e\/scripts\/summarize-browser-complete.mjs --gate webmail\/test-results\/browser-complete$/ && always { summary = step }
       /^        uses: actions\/upload-artifact@/ && always { upload = step }
-      /^          if-no-files-found: error$/ && upload == step { required = 1 }
-      /^          retention-days: 14$/ && upload == step { retained = 1 }
+      # Other artifact directories can satisfy if-no-files-found on their own.
+      # Require the reports in the same upload step, under with.path.
+      upload && upload == step {
+        if (/^        [^[:space:]]/) inputs = ($0 == "        with:")
+        if (!inputs) next
+        if (/^          [^[:space:]]/) paths = ($0 == "          path: |")
+        if (paths && $0 == "            webmail/test-results/browser-complete") reports = step
+        if ($0 == "          if-no-files-found: error") required = step
+        if ($0 == "          retention-days: 14") retained = step
+      }
       /^        run: docker rm -f setjoin-e2e-pg17 / && always { cleanup = step }
       END {
         if (bad || !hosted || !head) exit 1
         if (pr) exit !(events == "  pull_request:|" && readonly && tools && !named)
         exit !(events == "  merge_group:|    types: [checks_requested]|  schedule:|    - cron: \0470 4 * * *\047|  workflow_dispatch:|" &&
-          isolated && keep && named && matrix && summary > matrix && upload > summary && required && retained && cleanup > upload)
+          isolated && keep && named && matrix && summary > matrix && upload > summary &&
+          reports == upload && required == upload && retained == upload && cleanup > upload)
       }
     ' "$file"; then
       echo "test-gate-wiring: invalid browser-complete $kind event, job or evidence steps in $file" >&2
@@ -306,6 +315,16 @@ if [[ "${1:-}" == "--self-test" ]]; then
   browser_mutant "$BROWSER_WORKFLOW" '/bash scripts\/dev\/e2e-browser-complete.sh/d'
   browser_mutant "$BROWSER_WORKFLOW" 's/--gate/--require-verdict/'
   browser_mutant "$BROWSER_WORKFLOW" 's/if-no-files-found: error/if-no-files-found: warn/'
+  # The report directory may appear anywhere in the upload list.
+  sed '/^          path: |$/a\
+            webmail/test-results/extra-artifacts' "$BROWSER_WORKFLOW" >"$tmp/browser.yml"
+  browser_policy "$PR_WORKFLOW" "$tmp/browser.yml"
+  browser_mutant "$BROWSER_WORKFLOW" '/^            webmail\/test-results\/browser-complete$/d'
+  # A matching path in step env cannot replace the upload input.
+  browser_mutant "$BROWSER_WORKFLOW" '/^          path: |$/a\
+            webmail/test-results/playwright-artifacts\
+        env:\
+          path: |'
   browser_mutant "$BROWSER_WORKFLOW" '/if: always()/d'
   for source in "$PR_WORKFLOW" "$BROWSER_WORKFLOW"; do
     browser_mutant "$source" 's/persist-credentials: false/persist-credentials: true/'

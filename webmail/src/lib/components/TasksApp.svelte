@@ -26,7 +26,7 @@
 	import { t, formatDateTime, formatNumber } from '$lib/i18n';
 	import {
 		tasks, viewMode, searchText, statusFilter, isTaskAccessLoss,
-		loadTasks, createTask, updateTask, deleteTask,
+		loadTasks, fetchTaskOrder, createTask, updateTask, deleteTask,
 		groupByStatus, priorityLabel, priorityColor, statusLabel,
 		formatDateShort, isOverdue, computeReorderSortOrder
 	} from '$lib/stores/tasks';
@@ -730,6 +730,17 @@
 		...(recurrencePreset === 'CUSTOM' ? [{ value: 'CUSTOM', label: t('tasks.recurrence_custom') }] : [])
 	]);
 
+	function retirePersonalAccess() {
+		personalAccess++;
+		if ($activeView.kind === 'personal') statusReceipt = null;
+		if (modalActionTarget?.kind === 'personal') retireTaskModal();
+		const pendingDelete = pendingDeleteTask;
+		if (pendingDelete?.target.kind === 'personal') {
+			pendingDeleteTask = null;
+			restoreFocusAfterTaskDelete(pendingDelete.returnFocus);
+		}
+	}
+
 	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false, ownsRead?: () => boolean): Promise<boolean> {
 		if (!alive || taskPrivacy.locked || verifying || signal?.aborted) return false;
 		const seq = ++tasksRefreshSeq;
@@ -746,16 +757,7 @@
 			return true;
 		} catch (e) {
 			if (!isCurrent() || (e as Error)?.name === 'AbortError') return false;
-			if (isTaskAccessLoss(e)) {
-				personalAccess++;
-				if ($activeView.kind === 'personal') statusReceipt = null;
-				if (modalActionTarget?.kind === 'personal') retireTaskModal();
-				const pendingDelete = pendingDeleteTask;
-				if (pendingDelete?.target.kind === 'personal') {
-					pendingDeleteTask = null;
-					restoreFocusAfterTaskDelete(pendingDelete.returnFocus);
-				}
-			}
+			if (isTaskAccessLoss(e)) retirePersonalAccess();
 			if (rethrowIfCurrent) throw e;
 			personalRefreshError = parseError(e).message;
 			return false;
@@ -1357,7 +1359,12 @@
 				if (ownsRead() && actionTargetEquals(target, currentActionTarget())) retireStatus(taskId);
 				if (ownsDialog()) {
 					if (JSON.stringify(form) === submitted) closeModal();
-					else modalBaseline = submitted;
+					else {
+						// A later edit must compare against the confirmed schedule, even if
+						// the board refresh failed. Keep the newer draft and store row intact.
+						editingTask = { ...editingTask, ...dates };
+						modalBaseline = submitted;
+					}
 					reportRefreshErrorIfCurrent(target, updated.refreshError, targetAccess);
 				}
 			}
@@ -1605,26 +1612,74 @@
 	// The Start/Done buttons stay the keyboard/a11y fallback.
 	let draggingId = $state<string | null>(null);
 
-	async function applyReorder(id: string, patch: Partial<Task>) {
+	type InsertBefore = { nextId: string; previousId?: string };
+
+	function dropOrder(rows: Task[], id: string, position?: InsertBefore): number {
+		if (!rows.some(row => row.id === id)) throw new Error(t('tasks.read.failed'));
+		if (!position) return rows.reduce((max, row) => Math.max(max, row.sortOrder ?? 0), 0) + 1;
+
+		const next = rows.find(row => row.id === position.nextId);
+		const prev = position.previousId ? rows.find(row => row.id === position.previousId) : undefined;
+		if (!next || (position.previousId && !prev)) throw new Error(t('tasks.read.failed'));
+
+		const lower = prev?.sortOrder;
+		const upper = next.sortOrder;
+		// A child rendered before the next parent can have a later manual key.
+		// In that case insert just after the last sibling in the child group.
+		if (lower !== undefined && upper !== undefined && lower >= upper) {
+			const following = rows.find(row => row.id !== id && row.sortOrder !== undefined && row.sortOrder > lower);
+			return computeReorderSortOrder(lower, following?.sortOrder);
+		}
+
+		// A filtered-out row or another column may already occupy the midpoint.
+		// Use the last free interval immediately before the drop target.
+		let start = lower;
+		for (const row of rows) {
+			const key = row.sortOrder;
+			if (row.id === id || key === undefined || upper === undefined || key >= upper) continue;
+			if (start === undefined || key > start) start = key;
+		}
+		return computeReorderSortOrder(start, upper);
+	}
+
+	async function applyReorder(dragged: Task, status?: Task['status'], position?: InsertBefore) {
+		const id = dragged.id;
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, id)) return;
 		const access = captureTargetAccess(target);
 		const coordinator = getWebmailSyncCoordinator('member');
 		const generation = coordinator.sessionGeneration;
 		const isCurrent = () => alive && !coordinator.disposed && coordinator.sessionGeneration === generation && isTargetAccessible(target, access);
+		const changesStatus = status !== undefined && dragged.status !== status;
+		const patchFor = (rows: Task[]): Partial<Task> => ({
+			sortOrder: dropOrder(rows, id, position),
+			...(changesStatus ? { status } : {}),
+		});
+		const filteredPatch = async () => {
+			try {
+				return patchFor(await fetchTaskOrder(isCurrent));
+			} catch (e) {
+				if (isCurrent() && isTaskAccessLoss(e)) {
+					retirePersonalAccess();
+					personalRefreshError = t('tasks.read.failed');
+				}
+				if ((e as Error)?.name === 'AbortError') throw e;
+				throw new Error(t('tasks.read.failed'), { cause: e });
+			}
+		};
+		error = '';
 		try {
+			const patch = target.kind === 'personal' && ($statusFilter || $searchText) ? filteredPatch : patchFor(boardTasks);
 			const completion = await taskActions.update(target, id, patch, 'reorder', isCurrent);
-			if (patch.status && isCurrent() && actionTargetEquals(target, currentActionTarget())) retireStatus(id);
+			if (changesStatus && isCurrent() && actionTargetEquals(target, currentActionTarget())) retireStatus(id);
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
-			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
+			if (e instanceof TasksActionConflictError || (e as Error)?.name === 'AbortError') return;
+			if (isCurrent() && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
 		}
 	}
 
-	// Drop ON a card/row → insert the dragged task immediately BEFORE `target` in
-	// `siblings` (the visible order), computing a fractional key between the
-	// target and its predecessor. `status` (kanban only) also moves the column.
+	// The rendered siblings determine which rows bracket a drop.
 	function reorderBefore(target: Task, siblings: Task[], status?: Task['status']) {
 		const id = draggingId;
 		draggingId = null;
@@ -1633,37 +1688,24 @@
 		if (!dragged) return;
 		const idx = siblings.findIndex((t) => t.id === target.id);
 		if (idx < 0) return;
-		const prev = siblings[idx - 1];
-		const prevOrder = prev && prev.id !== id ? prev.sortOrder : undefined;
-		const patch: Partial<Task> = { sortOrder: computeReorderSortOrder(prevOrder, target.sortOrder) };
-		if (status && dragged.status !== status) patch.status = status;
-		applyReorder(id, patch);
+		let prev = siblings[idx - 1];
+		// Dropping a child on the following parent means placing it last
+		// among its siblings, without changing the parent link.
+		if (!status && prev && prev.id === dragged.parentId) {
+			prev = visibleChildrenByParent[prev.id]?.at(-1) ?? prev;
+		}
+		if (prev?.id === id) return;
+		void applyReorder(dragged, status, { previousId: prev?.id, nextId: target.id });
 	}
 
-	// Drop on empty column space → move to that status, appended at the end of the
-	// global manual order.
+	// A drop on the column itself appends to the global manual order.
 	function dropOnColumn(status: Task['status']) {
 		const id = draggingId;
 		draggingId = null;
 		if (!id) return;
 		const dragged = boardTasks.find((t) => t.id === id);
-		if (!dragged) return;
-		const maxOrder = boardTasks.reduce((m, t) => Math.max(m, t.sortOrder ?? 0), 0);
-		const patch: Partial<Task> = { sortOrder: maxOrder + 1 };
-		if (dragged.status !== status) patch.status = status;
-		applyReorder(id, patch);
+		if (dragged) void applyReorder(dragged, status);
 	}
-
-	// The flat visible order for the LIST view (top-level rows with their children
-	// interleaved) — the neighbour source for a row-level reorder drop.
-	const listVisible = $derived.by(() => {
-		const out: Task[] = [];
-		for (const tk of topLevelTasks) {
-			out.push(tk);
-			for (const c of childrenByParent[tk.id] || []) out.push(c);
-		}
-		return out;
-	});
 
 	function addCategory() {
 		form.categories = [...form.categories, ''];
@@ -2181,7 +2223,7 @@
 							</tr>
 						</thead>
 						<tbody>
-							{#snippet taskRow(task: Task, isChild: boolean)}
+							{#snippet taskRow(task: Task, isChild: boolean, siblings: Task[])}
 								<tr
 									data-task-id={task.id}
 									use:trackTaskNode={task.id}
@@ -2189,7 +2231,7 @@
 									ondragstart={(e) => { if (isTaskBusy(task.id)) { e.preventDefault(); return; } draggingId = task.id; e.dataTransfer?.setData('text/plain', task.id); }}
 									ondragend={() => { draggingId = null; }}
 									ondragover={(e) => e.preventDefault()}
-									ondrop={(e) => { e.preventDefault(); reorderBefore(task, listVisible); }}
+									ondrop={(e) => { e.preventDefault(); reorderBefore(task, siblings); }}
 									class="list-row"
 									class:dragging={draggingId === task.id}
 									class:sub-row={isChild}
@@ -2258,10 +2300,12 @@
 									</td>
 								</tr>
 							{/snippet}
+							<!-- Use each visible sibling group for drops. An indented child can sort after the next parent. -->
 							{#each visibleTopLevelTasks as task (task.id)}
-								{@render taskRow(task, false)}
-								{#each visibleChildrenByParent[task.id] || [] as child (child.id)}
-									{@render taskRow(child, true)}
+								{@const subtasks = visibleChildrenByParent[task.id] ?? []}
+								{@render taskRow(task, false, visibleTopLevelTasks)}
+								{#each subtasks as child (child.id)}
+									{@render taskRow(child, true, subtasks)}
 								{/each}
 							{/each}
 						</tbody>
@@ -2279,8 +2323,8 @@
 		onClose={requestCloseModal}
 	>
 		{#snippet children()}
-			<form class="tasks-form" novalidate bind:this={taskFormElement} oninputcapture={preservePartialDate}
-				onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
+			<form id={uid} class="tasks-form" novalidate bind:this={taskFormElement} oninputcapture={preservePartialDate}
+				onsubmit={(e) => { e.preventDefault(); void saveTask(); }}>
 				{#if formServerError}
 					<div class="error-banner" role="alert" aria-live="assertive" tabindex="-1" bind:this={formServerErrorElement}>{formServerError}</div>
 				{/if}
@@ -2431,7 +2475,7 @@
 		{/snippet}
 		{#snippet footer()}
 			<div class="form-actions">
-				<Button variant="primary" type="submit" disabled={modalSaving} onclick={saveTask}>
+				<Button variant="primary" type="submit" form={uid} disabled={modalSaving}>
 					{modalSaving ? t('tasks.form.saving') : t('tasks.form.save')}
 				</Button>
 				<Button variant="secondary" onclick={requestCloseModal}>{t('common.cancel')}</Button>

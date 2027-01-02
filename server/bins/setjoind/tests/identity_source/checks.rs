@@ -70,9 +70,12 @@ fn calls(source: &Src, active: bool) -> Vec<String> {
         } else {
             source.filter
         };
-        let mark = cursor(source);
-        let usn = mark["usn"].as_str().unwrap_or("0");
-        (format!("(&{query}(uSNChanged>={usn}))"),
+        // No controller metadata in this directory. The seeded USN is unbound.
+        expected.push(
+            "search base= scope=0 sizeLimit=1 filter=(dsServiceName=*) attrs=dsServiceName page=0"
+                .to_owned(),
+        );
+        (format!("(&{query}(uSNChanged>=0))"),
          format!("{},mail,displayName,givenName,sn,sAMAccountName,userPrincipalName,userAccountControl,department,title,manager,telephoneNumber,proxyAddresses,uSNChanged",source.subject))
     } else {
         let query = if source.filter.is_empty() {
@@ -103,12 +106,7 @@ fn included(source: &Src, entry: &Entry) -> bool {
             >= cursor(source)["modifyTimestamp"].as_str().unwrap_or("")
             && (source.filter.is_empty() || !attribute(entry, "mail").is_empty())
     } else {
-        attribute(entry, "uSNChanged").parse::<u64>().unwrap()
-            >= cursor(source)["usn"]
-                .as_str()
-                .unwrap_or("0")
-                .parse::<u64>()
-                .unwrap()
+        attribute(entry, "uSNChanged").parse::<i64>().unwrap() >= 0
             && (source.filter.is_empty() || attribute(entry, "department").starts_with("Eng"))
     }
 }

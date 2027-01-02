@@ -128,6 +128,7 @@ describe('CalendarFreeBusyPolicyPanel', () => {
 		await fireEvent.click(retry);
 		expect(retry).toHaveFocus();
 		expect(retry).toHaveAttribute('aria-disabled', 'true');
+		await rerender({ onEdit: vi.fn() });
 		expect(retry).toHaveAttribute('aria-busy', 'true');
 		await fireEvent.click(retry);
 		expect(onRetry).toHaveBeenCalledTimes(1);
@@ -137,6 +138,20 @@ describe('CalendarFreeBusyPolicyPanel', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(screen.getByRole('button')).toHaveAttribute('aria-disabled', 'false');
 		expect(screen.getByRole('button')).toHaveAttribute('aria-busy', 'false');
+	});
+
+	it('keeps the pending edit and its failure when only the retry callback changes', async () => {
+		const request = Promise.withResolvers<void>();
+		const onEdit = vi.fn(() => request.promise);
+		const { rerender } = render(CalendarFreeBusyPolicyPanel, { policy, onEdit });
+		const edit = screen.getByRole('button');
+		await fireEvent.click(edit);
+		await rerender({ onRetry: vi.fn() });
+		expect(edit).toHaveAttribute('aria-busy', 'true');
+		await fireEvent.click(edit);
+		expect(onEdit).toHaveBeenCalledOnce();
+		request.reject(new Error('rejected'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('The request failed. Please try again.');
 	});
 
 	it('distinguishes failures and pending actions in both themes and forced colors', () => {

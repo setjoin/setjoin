@@ -96,6 +96,20 @@ pub fn allowed_action_names() -> Vec<&'static str> {
 pub fn allowed_operator_names() -> Vec<&'static str> {
     sorted(OPERATORS.to_vec())
 }
+/// Classify the HTTP client consistently at threat admission and confirmation.
+pub fn http_client_type(agent: &str) -> &'static str {
+    let agent = agent.to_lowercase();
+    if agent.contains("mozilla")
+        && ["mobile", "iphone", "android"]
+            .iter()
+            .any(|v| agent.contains(v))
+    {
+        "mobile"
+    } else {
+        "web"
+    }
+}
+
 /// Sorted `client_type` condition domain (Go `AllowedClientTypeValues`).
 pub fn allowed_client_type_values() -> Vec<&'static str> {
     sorted(CLIENT_TYPES.to_vec())
@@ -212,6 +226,9 @@ fn validate_kind(key: &str, kind: Kind, raw: &Value) -> Result<(), SchemaError> 
                     key,
                     format!("want an integer, got non-integral float64 {}", go_g(number)),
                 ));
+            }
+            if eval::condition_id(raw).is_none() {
+                return Err(SchemaError::new(key, "decimal ID out of safe range"));
             }
         }
         Kind::TimeRange => {
@@ -456,6 +473,18 @@ mod tests {
         assert!(check(r#"{"user_group":1e30}"#, "null")
             .unwrap_err()
             .contains("float64 1e+30"));
+    }
+
+    #[test]
+    fn condition_ids_must_be_representable_by_the_evaluator() {
+        for key in ["user_group", "location_in"] {
+            for id in ["9007199254740992.0", "-9007199254740992.0"] {
+                assert!(check(&format!(r#"{{"{key}":{id}}}"#), "null").is_err());
+            }
+            for id in ["9007199254740991.0", "9007199254740993"] {
+                assert_eq!(check(&format!(r#"{{"{key}":{id}}}"#), "null"), Ok(()));
+            }
+        }
     }
 
     #[test]

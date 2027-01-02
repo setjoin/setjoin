@@ -111,6 +111,42 @@ describe('multi-level BOM and work order consumption (#1956, #1957)', () => {
 		});
 	});
 
+	it('prices a whole steel issue from fractional requirements at different depths', () => {
+		const spoke = '500';
+		const plan = planWorkOrder({
+			...work, quantity: 1,
+			edges: [
+				{ parentId: cart, componentId: frame, quantity: 1 },
+				{ parentId: cart, componentId: wheel, quantity: 2 },
+				frameSteel,
+				{ parentId: wheel, componentId: spoke, quantity: 5 },
+				{ parentId: spoke, componentId: steel, quantity: 0.25 }
+			]
+		});
+		if (!plan.ok) throw new Error(plan.issue);
+		const [frames, wheels] = plan.root.children;
+		const [forFrames] = frames.children;
+		const [spokes] = wheels.children;
+		const [forSpokes] = spokes.children;
+		expect(spokes.required).toBe(10);
+		expect([forFrames, forSpokes]).toEqual([
+			{ id: steel, quantity: 1.5, required: 1.5, children: [] },
+			{ id: steel, quantity: 0.25, required: 2.5, children: [] }
+		]);
+
+		const consumed = String(forFrames.required + forSpokes.required);
+		const order = { ...released, materials: [{ ...sheet, available: 4n }] };
+		expect(validateConsumption(company, order, [
+			{ materialId: steel, consumed, scrap: '0', reason: '' }
+		])).toMatchObject({
+			ok: true,
+			preview: {
+				lines: [{ materialId: steel, consumed: 4n, totalMinor: 500n }],
+				productionMinor: 500n, scrapMinor: 0n, totalMinor: 500n
+			}
+		});
+	});
+
 	it('charges both steel paths once and reallocates scrap without increasing gross cost', () => {
 		const [fasteners, metal] = plannedIssue();
 		expect(validateConsumption(company, released, [fasteners, metal])).toMatchObject({

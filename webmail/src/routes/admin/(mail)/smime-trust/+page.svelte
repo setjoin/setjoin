@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
+	import { parseAdminTimestamp, validCalendarDay } from '../../adminTimestamp';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { extractSafeErrorDetails, problemDetail } from '$lib/errors';
 	import { adminFetch } from '$lib/admin/client';
@@ -46,6 +47,12 @@
 		return [body?.detail, body?.error, body?.title].find(value => typeof value === 'string' && value.trim()) || `HTTP ${res.status}`;
 	}
 
+	function validExpiry(value: unknown): boolean {
+		if (value === null) return true;
+		if (typeof value !== 'string') return false;
+		return value.length === 10 ? validCalendarDay(value) : Number.isFinite(parseAdminTimestamp(value));
+	}
+
 	async function load() {
 		loading = true;
 		error = '';
@@ -59,7 +66,7 @@
 			if (!Array.isArray(data?.anchors) || !data.anchors.every(anchor =>
 				Number.isSafeInteger(anchor?.id) && typeof anchor.label === 'string'
 				&& typeof anchor.fingerprint === 'string' && /^[a-f0-9]{64}$/i.test(anchor.fingerprint)
-				&& (anchor.notAfter === null || Number.isFinite(Date.parse(anchor.notAfter))))
+				&& validExpiry(anchor.notAfter))
 				|| new SvelteSet(data.anchors.map(anchor => anchor.id)).size !== data.anchors.length) {
 				throw new Error(t('admin.smime_trust.invalid'));
 			}
@@ -162,6 +169,7 @@
 			{:else if anchors.length === 0}
 				<EmptyState title={t('admin.smime_trust.none')} />
 			{:else}
+				<!-- Keep the trust anchors table keyboard-scrollable on narrow screens. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div class="table-scroll" role="region" tabindex="0" aria-label={t('admin.smime_trust.title')}>
 					<table class="sj-table">

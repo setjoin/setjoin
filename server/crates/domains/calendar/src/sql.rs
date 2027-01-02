@@ -487,20 +487,24 @@ pub const DAV_OVERRIDES: SqlContract = SqlContract {
 
 // A bounded REPORT matches effective occurrences, but the resource and ETag
 // belong to the master. Expand the owned calendar once, even for many series.
+// Keep the ownership CTE inside the SELECT admitted by the scoped read pool.
 pub const DAV_EVENTS: SqlContract = SqlContract {
     id: "calendar.dav.events",
     domain: "calendar",
-    sql: "WITH owned AS ( \
+    sql: "SELECT to_jsonb(resource)::text FROM ( \
+          WITH owned AS ( \
               SELECT c.id, NULLIF($3,'')::timestamptz AS range_start, \
                      NULLIF($4,'')::timestamptz AS range_end \
                 FROM calendars c JOIN mailboxes mb ON mb.id = c.mailbox_id \
                WHERE c.id = $1 AND mb.user_id = $2 \
           ) \
-          SELECT to_jsonb(ce)::text \
+          SELECT ce.* \
             FROM owned c JOIN calendar_events ce ON ce.calendar_id = c.id \
            WHERE ce.recurrence_override IS NULL \
-             AND CASE WHEN c.range_start IS NOT NULL AND c.range_end IS NOT NULL \
-                       AND ce.component_type = 'VEVENT' \
+             AND CASE WHEN c.range_start IS NULL AND c.range_end IS NULL THEN TRUE \
+                      WHEN c.range_start IS NULL OR c.range_end IS NULL \
+                        OR c.range_start >= c.range_end THEN FALSE \
+                      WHEN ce.component_type = 'VEVENT' \
                        AND (ce.rrule IS NOT NULL OR ce.rdate IS NOT NULL OR ce.exdate IS NOT NULL) \
                  THEN ce.uid IN ( \
                      SELECT COALESCE(e.parent_event_uid, e.uid) \
@@ -509,10 +513,11 @@ pub const DAV_EVENTS: SqlContract = SqlContract {
                            cal.id, cal.range_start, cal.range_end) o \
                        JOIN calendar_events e ON e.calendar_id = cal.id AND e.id = o.event_id \
                  ) \
-                 ELSE (c.range_start IS NULL OR ce.end_at > c.range_start) \
-                  AND (c.range_end IS NULL OR ce.start_at < c.range_end) \
+                 WHEN ce.component_type = 'VEVENT' AND NOT ce.all_day AND ce.end_at = ce.start_at \
+                 THEN ce.start_at >= c.range_start AND ce.start_at < c.range_end \
+                 ELSE ce.end_at > c.range_start AND ce.start_at < c.range_end \
                  END \
-           ORDER BY ce.start_at LIMIT $5",
+          ) AS resource ORDER BY resource.start_at LIMIT $5",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -537,6 +542,49 @@ pub const DAV_FREE_BUSY: SqlContract = SqlContract {
     sql: "SELECT calendar_free_busy($1,ARRAY[c.mailbox_id],$4::text::timestamptz,$5::text::timestamptz)::text FROM calendars c JOIN mailboxes mb ON mb.id=c.mailbox_id WHERE c.id=$2 AND mb.user_id=$3",
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+// Match reducer lock order with separate statements for mailbox, collection
+// and resource. At READ COMMITTED the last sees creates committed while waiting.
+pub const DAV_LOCK_MAILBOX: SqlContract = SqlContract {
+    id: "calendar.dav.lock_mailbox",
+    domain: "calendar",
+    sql: "SELECT id FROM mailboxes WHERE id = $1 AND user_id = $2 FOR KEY SHARE",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DAV_LOCK_CALENDAR: SqlContract = SqlContract {
+    id: "calendar.dav.lock_calendar",
+    domain: "calendar",
+    sql: "SELECT c.id FROM calendars c JOIN mailboxes mb ON mb.id = c.mailbox_id \
+          WHERE c.id = $1 AND mb.user_id = $2 AND c.mailbox_id = $3 \
+          FOR NO KEY UPDATE OF c",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DAV_LOCK_VERSION: SqlContract = SqlContract {
+    id: "calendar.dav.lock_version",
+    domain: "calendar",
+    sql: "SELECT ce.id, ce.etag FROM calendar_events ce \
+          JOIN calendars c ON c.id = ce.calendar_id JOIN mailboxes mb ON mb.id = c.mailbox_id \
+          WHERE ce.calendar_id = $1 AND ce.uid = $2 AND mb.user_id = $3 \
+            AND ce.recurrence_override IS NULL FOR UPDATE OF ce",
+    params: &[Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[
+        ColumnSpec::named("id", Type::INT8),
+        ColumnSpec::named("etag", Type::TEXT),
+    ],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -570,6 +618,40 @@ pub const DAV_UPDATE: SqlContract = SqlContract {
     sql: "SELECT jmap_calendar_event_set_update(c.mailbox_id,$4::text::jsonb)::text FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id WHERE c.id=$2 AND ce.id=$3 AND mb.user_id=$1 AND ce.recurrence_override IS NULL",
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+// Acknowledgement alone does not prove the reducer consumed all DAV fields.
+// Check the owned, locked master before applying any occurrence patches.
+pub const DAV_VERIFY_MASTER: SqlContract = SqlContract {
+    id: "calendar.dav.verify_master",
+    domain: "calendar",
+    sql: "SELECT ce.component_type = p.obj->>'componentType' \
+             AND (ce.component_type <> 'VTODO' OR ( \
+                 ce.start_at IS NOT DISTINCT FROM (p.obj->>'start')::timestamptz \
+                 AND ce.end_at IS NOT DISTINCT FROM (p.obj->>'end')::timestamptz \
+                 AND ce.due_at IS NOT DISTINCT FROM (p.obj->>'dueAt')::timestamptz \
+                 AND ce.completed_at IS NOT DISTINCT FROM (p.obj->>'completedAt')::timestamptz \
+                 AND ce.percent_complete IS NOT DISTINCT FROM (p.obj->>'percentComplete')::int \
+                 AND ce.priority IS NOT DISTINCT FROM (p.obj->>'priority')::int)) \
+             AND COALESCE(ce.rdate, '{}'::timestamptz[]) = ARRAY( \
+                 SELECT d::timestamptz FROM jsonb_array_elements_text(NULLIF(p.obj->'rdate','null'::jsonb)) d) \
+             AND ce.is_meeting = (ce.meeting_url IS NOT NULL OR jsonb_array_length(p.obj->'attendees') > 0) \
+             AND (SELECT jsonb_agg(jsonb_build_object( \
+                     'email', a.email, 'name', COALESCE(a.name,''), 'role', a.role, \
+                     'participationStatus', a.status, 'expectReply', a.rsvp) ORDER BY a.email) \
+                    FROM event_attendees a WHERE a.event_id = ce.id) \
+                 IS NOT DISTINCT FROM (SELECT jsonb_agg(v ORDER BY v->>'email') \
+                                         FROM jsonb_array_elements(p.obj->'attendees') v) AS matches \
+          FROM calendar_events ce JOIN calendars c ON c.id = ce.calendar_id \
+          JOIN mailboxes mb ON mb.id = c.mailbox_id \
+          CROSS JOIN jsonb_each($4::text::jsonb) p(key, obj) \
+          WHERE mb.user_id = $1 AND c.id = $2 AND ce.id = $3 \
+            AND ce.uid = p.obj->>'uid' AND ce.recurrence_override IS NULL",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::named("matches", Type::BOOL)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -635,14 +717,47 @@ pub const CARDDAV_BOOKS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// jmap_contact_set_* locks all books in the mailbox in ascending ID order.
+// Finish that step before looking up even an absent UID for conditional creation.
+pub const CARDDAV_LOCK_BOOKS: SqlContract = SqlContract {
+    id: "calendar.carddav.lock_books",
+    domain: "calendar",
+    sql: "SELECT COALESCE(bool_or(locked.id = $3), false) AS owned FROM ( \
+              SELECT ab.id FROM addressbooks ab JOIN mailboxes mb ON mb.id = ab.mailbox_id \
+              WHERE ab.mailbox_id = $1 AND mb.user_id = $2 \
+              ORDER BY ab.id FOR NO KEY UPDATE OF ab) locked",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::named("owned", Type::BOOL)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+macro_rules! contact_by_uid {
+    () => {
+        concat!(
+            "SELECT ",
+            contact_columns!(),
+            ",c.id,c.etag,c.addressbook_id FROM contacts c JOIN addressbooks ab ON ab.id=c.addressbook_id JOIN mailboxes mb ON mb.id=ab.mailbox_id WHERE c.addressbook_id=$1 AND c.vcard_uid=$2 AND mb.user_id=$3"
+        )
+    };
+}
+
+pub const CARDDAV_LOCK_CONTACT: SqlContract = SqlContract {
+    id: "calendar.carddav.lock_contact",
+    domain: "calendar",
+    sql: concat!(contact_by_uid!(), " FOR UPDATE OF c"),
+    params: &[Type::INT8, Type::TEXT, Type::INT8],
+    columns: CARDDAV_CONTACT_COLUMNS,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const CARDDAV_GET_CONTACT: SqlContract = SqlContract {
     id: "calendar.carddav.get_contact",
     domain: "calendar",
-    sql: concat!(
-        "SELECT ",
-        contact_columns!(),
-        ",c.id,c.etag,c.addressbook_id FROM contacts c JOIN addressbooks ab ON ab.id=c.addressbook_id JOIN mailboxes mb ON mb.id=ab.mailbox_id WHERE c.addressbook_id=$1 AND c.vcard_uid=$2 AND mb.user_id=$3"
-    ),
+    sql: contact_by_uid!(),
     params: &[Type::INT8, Type::TEXT, Type::INT8],
     columns: CARDDAV_CONTACT_COLUMNS,
     scope: SqlScope::UserScoped,
@@ -681,15 +796,69 @@ pub const CARDDAV_LIST_CONTACTS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Apply the complete filter to each owned contact before ordering/limiting.
+// Typed arrays use the same canonical-then-legacy preference as vCard GET.
+// Negation inverts the match across the property's values, never its presence.
 pub const CARDDAV_SEARCH_CONTACTS: SqlContract = SqlContract {
     id: "calendar.carddav.search_contacts",
     domain: "calendar",
     sql: concat!(
         "SELECT ",
         contact_columns!(),
-        ",c.id,c.etag,c.addressbook_id FROM contacts c JOIN addressbooks ab ON ab.id=c.addressbook_id JOIN mailboxes mb ON mb.id=ab.mailbox_id WHERE mb.user_id=$1 AND ($2<=0 OR c.addressbook_id=$2) AND ($3='' OR c.display_name ILIKE $4 OR c.emails::text ILIKE $4) ORDER BY c.display_name LIMIT 1000"
+        r#",c.id,c.etag,c.addressbook_id
+        FROM contacts c
+        JOIN addressbooks ab ON ab.id=c.addressbook_id
+        JOIN mailboxes mb ON mb.id=ab.mailbox_id
+        WHERE mb.user_id=$1 AND ($2=0 OR c.addressbook_id=$2)
+          AND ($3='[]' OR (
+            SELECT CASE WHEN $4 THEN bool_and(test.hit) ELSE bool_or(test.hit) END
+            FROM jsonb_to_recordset($3::text::jsonb)
+                AS f(property text, mode text, needle text, negate boolean, mapping text)
+            CROSS JOIN LATERAL (
+                SELECT CASE f.mode
+                    WHEN 'absent' THEN count(*)=0
+                    WHEN 'present' THEN count(*)>0
+                    ELSE count(*)>0 AND f.negate <> bool_or(CASE f.mode
+                        WHEN 'equals' THEN t.haystack=t.needle
+                        WHEN 'contains' THEN strpos(t.haystack,t.needle)>0
+                        WHEN 'starts-with' THEN starts_with(t.haystack,t.needle)
+                        WHEN 'ends-with' THEN right(t.haystack,length(t.needle))=t.needle
+                        ELSE false END)
+                    END AS hit
+                FROM unnest(CASE f.property
+                    WHEN 'FN' THEN ARRAY[c.display_name]
+                    WHEN 'UID' THEN ARRAY[c.vcard_uid]
+                    WHEN 'ORG' THEN ARRAY[nullif(c.company,'')]
+                    WHEN 'TITLE' THEN ARRAY[nullif(c.job_title,'')]
+                    WHEN 'ROLE' THEN ARRAY[nullif(c.department,'')]
+                    WHEN 'NOTE' THEN ARRAY[nullif(c.notes,'')]
+                    WHEN 'CATEGORIES' THEN c.categories
+                    WHEN 'EMAIL' THEN ARRAY(
+                        SELECT coalesce(nullif(item->>'address',''),item->>'value','')
+                        FROM jsonb_array_elements(nullif(c.emails,'null'::jsonb)) item)
+                    WHEN 'TEL' THEN ARRAY(
+                        SELECT coalesce(nullif(item->>'number',''),item->>'value','')
+                        FROM jsonb_array_elements(nullif(c.phones,'null'::jsonb)) item)
+                    WHEN 'URL' THEN ARRAY(
+                        SELECT coalesce(nullif(item->>'url',''),item->>'value','')
+                        FROM jsonb_array_elements(nullif(c.urls,'null'::jsonb)) item)
+                    END) AS v(content)
+                CROSS JOIN LATERAL (
+                    SELECT CASE f.mapping
+                        WHEN 'ascii' THEN lower(v.content COLLATE "C")
+                        WHEN 'octet' THEN v.content
+                        ELSE lower(normalize(v.content)) END AS haystack,
+                        CASE f.mapping
+                        WHEN 'ascii' THEN lower(f.needle COLLATE "C")
+                        WHEN 'octet' THEN f.needle
+                        ELSE lower(normalize(f.needle)) END AS needle
+                ) t
+                WHERE v.content IS NOT NULL
+            ) test
+          ))
+        ORDER BY c.display_name,c.id LIMIT LEAST(1000,$5)"#
     ),
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::BOOL, Type::INT8],
     columns: CARDDAV_CONTACT_COLUMNS,
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -883,14 +1052,20 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DAV_EVENTS,
     DAV_SYNC,
     DAV_FREE_BUSY,
+    DAV_LOCK_MAILBOX,
+    DAV_LOCK_CALENDAR,
+    DAV_LOCK_VERSION,
     DAV_CREATE,
     DAV_EVENT_ETAG,
     DAV_UPDATE,
+    DAV_VERIFY_MASTER,
     DAV_OCCURRENCE,
     DAV_DESTROY,
     DAV_BLOCKED_AUDIT,
     CARDDAV_BLOCKED_AUDIT,
     CARDDAV_BOOKS,
+    CARDDAV_LOCK_BOOKS,
+    CARDDAV_LOCK_CONTACT,
     CARDDAV_GET_CONTACT,
     CARDDAV_BOOK,
     CARDDAV_LIST_CONTACTS,
@@ -912,21 +1087,29 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::DAV_EVENTS;
+    use super::{
+        CARDDAV_LOCK_BOOKS, CARDDAV_LOCK_CONTACT, CARDDAV_SEARCH_CONTACTS, DAV_CREATE, DAV_EVENTS,
+        DAV_LOCK_CALENDAR, DAV_LOCK_MAILBOX, DAV_LOCK_VERSION, DAV_UPDATE, DAV_VERIFY_MASTER,
+    };
+    use serde_json::json;
+    use tokio_postgres::{Client, Error, Transaction};
 
-    #[tokio::test]
-    async fn dav_range_matches_effective_occurrences() -> Result<(), tokio_postgres::Error> {
+    async fn client(case: &str) -> Result<Option<Client>, Error> {
         let Some(dsn) = std::env::var("TEST_DB_DSN").ok().filter(|s| !s.is_empty()) else {
             assert!(
                 !std::env::var("REQUIRE_DB")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                 "REQUIRE_DB needs TEST_DB_DSN"
             );
-            eprintln!("SETJOIN-CALENDAR-DB-SKIP (reason=no-dsn case=dav_range)");
-            return Ok(());
+            eprintln!("SETJOIN-CALENDAR-DB-SKIP (reason=no-dsn case={case})");
+            return Ok(None);
         };
-        let (mut client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
         tokio::spawn(connection);
+        Ok(Some(client))
+    }
+
+    async fn fixture(client: &mut Client) -> Result<(Transaction<'_>, i64, i64, i64), Error> {
         let tx = client.transaction().await?;
         tx.batch_execute("SELECT set_config('app.audit_hmac_key', gen_random_uuid()::text, true)")
             .await?;
@@ -946,6 +1129,241 @@ mod tests {
             )
             .await?
             .get(0);
+        Ok((tx, user, mailbox, calendar))
+    }
+
+    #[tokio::test]
+    async fn carddav_locks_only_the_owned_book_and_resource() -> Result<(), Error> {
+        let Some(mut client) = client("carddav_write").await? else {
+            return Ok(());
+        };
+        let (tx, user, mailbox, _) = fixture(&mut client).await?;
+        let book: i64 = tx
+            .query_one(
+                "INSERT INTO addressbooks (mailbox_id, name) VALUES ($1, 'Cards') RETURNING id",
+                &[&mailbox],
+            )
+            .await?
+            .get(0);
+        let books = tx
+            .prepare_typed(CARDDAV_LOCK_BOOKS.sql, CARDDAV_LOCK_BOOKS.params)
+            .await?;
+        let contact = tx
+            .prepare_typed(CARDDAV_LOCK_CONTACT.sql, CARDDAV_LOCK_CONTACT.params)
+            .await?;
+        tx.query_one(DAV_LOCK_MAILBOX.sql, &[&mailbox, &user])
+            .await?;
+        let foreign = user + 1;
+        for (actor, expected) in [(foreign, false), (user, true)] {
+            let row = tx.query_one(&books, &[&mailbox, &actor, &book]).await?;
+            assert_eq!(row.get::<_, bool>("owned"), expected);
+        }
+        assert!(tx
+            .query(&contact, &[&book, &"card", &user])
+            .await?
+            .is_empty());
+        tx.execute(
+            "INSERT INTO contacts (addressbook_id, vcard_uid, display_name, etag) \
+             VALUES ($1, 'card', 'Owner', 'current')",
+            &[&book],
+        )
+        .await?;
+        assert!(tx
+            .query(&contact, &[&book, &"card", &foreign])
+            .await?
+            .is_empty());
+        let row = tx.query_one(&contact, &[&book, &"card", &user]).await?;
+        assert_eq!(row.get::<_, &str>("etag"), "current");
+        tx.rollback().await
+    }
+
+    #[tokio::test]
+    async fn carddav_search_binds_the_actor_even_for_home_queries() -> Result<(), Error> {
+        let Some(mut client) = client("carddav_search").await? else {
+            return Ok(());
+        };
+        let (tx, user, mailbox, _) = fixture(&mut client).await?;
+        let book: i64 = tx
+            .query_one(
+                "INSERT INTO addressbooks (mailbox_id, name) VALUES ($1, 'Scoped') RETURNING id",
+                &[&mailbox],
+            )
+            .await?
+            .get(0);
+        tx.execute(
+            "INSERT INTO contacts (addressbook_id, vcard_uid, display_name) \
+             SELECT id,'scoped-card','Scoped contact' FROM addressbooks WHERE id=$1 AND mailbox_id=$2",
+            &[&book, &mailbox]
+        ).await?;
+        let foreign: i64 = tx
+            .query_one(
+                "SELECT (a->>'user_id')::bigint FROM provision_account( \
+                 'other@dav-' || gen_random_uuid()::text || '.test') a",
+                &[],
+            )
+            .await?
+            .get(0);
+        let query = tx
+            .prepare_typed(CARDDAV_SEARCH_CONTACTS.sql, CARDDAV_SEARCH_CONTACTS.params)
+            .await?;
+        let predicate = json!([{
+            "property":"FN", "mode":"contains", "needle":"scoped", "mapping":"unicode", "negate":false
+        }]).to_string();
+        for scope in [0, book] {
+            for filters in ["[]", predicate.as_str()] {
+                let rows = tx
+                    .query(&query, &[&user, &scope, &filters, &false, &1000_i64])
+                    .await?;
+                assert!(rows
+                    .iter()
+                    .any(|row| row.get::<_, i64>("addressbook_id") == book));
+                let rows = tx
+                    .query(&query, &[&foreign, &scope, &filters, &false, &1000_i64])
+                    .await?;
+                assert!(rows.is_empty());
+            }
+        }
+        tx.rollback().await
+    }
+
+    #[tokio::test]
+    async fn dav_locks_and_verifies_only_the_owned_master() -> Result<(), Error> {
+        let Some(mut client) = client("dav_write").await? else {
+            return Ok(());
+        };
+        let (tx, user, mailbox, calendar) = fixture(&mut client).await?;
+        let parent = tx
+            .prepare_typed(DAV_LOCK_MAILBOX.sql, DAV_LOCK_MAILBOX.params)
+            .await?;
+        let lock = tx
+            .prepare_typed(DAV_LOCK_CALENDAR.sql, DAV_LOCK_CALENDAR.params)
+            .await?;
+        let version = tx
+            .prepare_typed(DAV_LOCK_VERSION.sql, DAV_LOCK_VERSION.params)
+            .await?;
+        let verify = tx
+            .prepare_typed(DAV_VERIFY_MASTER.sql, DAV_VERIFY_MASTER.params)
+            .await?;
+        let task = json!({
+            "calendarId":calendar, "start":null, "end":null, "status":"completed",
+            "uid":"item", "componentType":"VTODO", "dueAt":"2026-12-03T00:00:00Z",
+            "completedAt":"2026-12-02T13:20:00Z", "priority":2, "percentComplete":100,
+            "rdate":["2026-12-05T09:00:00Z"],
+            "attendees":[{"email":"guest@example.test", "name":"", "role":"required",
+                          "participationStatus":"needs-action", "expectReply":true}]
+        });
+        let payload = json!({"k1":task}).to_string();
+        let foreign = user + 1;
+        assert!(tx.query(&parent, &[&mailbox, &foreign]).await?.is_empty());
+        assert!(tx
+            .query(&lock, &[&calendar, &foreign, &mailbox])
+            .await?
+            .is_empty());
+        tx.query_one(&parent, &[&mailbox, &user]).await?;
+        tx.query_one(&lock, &[&calendar, &user, &mailbox]).await?;
+        let email: String = tx
+            .query_one(
+                "SELECT email FROM mailboxes WHERE id = $1 AND user_id = $2",
+                &[&mailbox, &user],
+            )
+            .await?
+            .get(0);
+        let created = tx
+            .query_one(DAV_CREATE.sql, &[&user, &calendar, &email, &payload])
+            .await?;
+        let result: serde_json::Value = serde_json::from_str(created.get(0)).unwrap();
+        assert_eq!(result["notCreated"], json!({}));
+        let id: i64 = result["created"]["k1"].as_str().unwrap().parse().unwrap();
+        assert!(tx
+            .query(&version, &[&calendar, &"item", &foreign])
+            .await?
+            .is_empty());
+        assert!(tx
+            .query(&verify, &[&foreign, &calendar, &id, &payload])
+            .await?
+            .is_empty());
+        let row = tx.query_one(&version, &[&calendar, &"item", &user]).await?;
+        assert_eq!(row.get::<_, i64>(0), id);
+        assert!(!row.get::<_, &str>(1).is_empty());
+        let saved = tx
+            .query_one(&verify, &[&user, &calendar, &id, &payload])
+            .await?;
+        assert!(saved.get::<_, bool>(0));
+        for (key, replacement) in [
+            ("componentType", json!("VEVENT")),
+            ("dueAt", json!(null)),
+            ("completedAt", json!(null)),
+            ("priority", json!(1)),
+            ("percentComplete", json!(50)),
+            ("rdate", json!([])),
+            ("attendees", json!([])),
+            ("attendees", json!([{"email":"other@example.test"}])),
+        ] {
+            let mut changed = task.clone();
+            changed[key] = replacement;
+            let payload = json!({id.to_string(): changed}).to_string();
+            let saved = tx
+                .query_one(&verify, &[&user, &calendar, &id, &payload])
+                .await?;
+            assert!(!saved.get::<_, bool>(0), "{key}");
+        }
+        let mut replacement = task;
+        replacement["attendees"] = json!([]);
+        replacement["rdate"] = json!(null);
+        replacement["priority"] = json!(null);
+        let payload = json!({id.to_string(): replacement}).to_string();
+        let updated = tx
+            .query_one(DAV_UPDATE.sql, &[&user, &calendar, &id, &payload])
+            .await?;
+        let result: serde_json::Value = serde_json::from_str(updated.get(0)).unwrap();
+        assert_eq!(result["updated"], json!([id]));
+        let saved = tx
+            .query_one(&verify, &[&user, &calendar, &id, &payload])
+            .await?;
+        assert!(saved.get::<_, bool>(0));
+        tx.rollback().await
+    }
+
+    #[test]
+    fn dav_events_is_admitted_by_the_user_read_pipeline() {
+        assert_eq!(setjoin_pg::statement::admit_select(DAV_EVENTS.sql), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn dav_range_is_half_open_for_zero_duration_events() -> Result<(), Error> {
+        let Some(mut client) = client("dav_point").await? else {
+            return Ok(());
+        };
+        let (tx, user, mailbox, calendar) = fixture(&mut client).await?;
+        tx.execute(
+            "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at) \
+             SELECT id, 'point', 'Point', '2026-12-07 09:00Z', '2026-12-07 09:00Z' \
+             FROM calendars WHERE id = $1 AND mailbox_id = $2",
+            &[&calendar, &mailbox],
+        )
+        .await?;
+        let query = tx.prepare_typed(DAV_EVENTS.sql, DAV_EVENTS.params).await?;
+        for (actor, start, end, expected) in [
+            (user, "2026-12-07T09:00Z", "2026-12-07T10:00Z", 1),
+            (user, "2026-12-07T08:00Z", "2026-12-07T10:00Z", 1),
+            (user, "2026-12-07T08:00Z", "2026-12-07T09:00Z", 0),
+            (user, "2026-12-07T09:01Z", "2026-12-07T10:00Z", 0),
+            (user + 1, "2026-12-07T09:00Z", "2026-12-07T10:00Z", 0),
+        ] {
+            let rows = tx
+                .query(&query, &[&calendar, &actor, &start, &end, &None::<i64>])
+                .await?;
+            assert_eq!(rows.len(), expected, "{actor} {start}..{end}");
+        }
+        tx.rollback().await
+    }
+
+    #[tokio::test]
+    async fn dav_range_matches_effective_occurrences() -> Result<(), Error> {
+        let Some(mut client) = client("dav_range").await? else {
+            return Ok(());
+        };
+        let (tx, user, _, calendar) = fixture(&mut client).await?;
         tx.execute(
             "INSERT INTO calendar_events \
                 (calendar_id, uid, title, start_at, end_at, rrule, exdate, recurrence_override) \
@@ -966,6 +1384,10 @@ mod tests {
             (user, "2027-01-04T00:00Z", "2027-01-05T00:00Z", 0),
             (user, "2026-12-07T00:00Z", "2027-01-01T00:00Z", 1),
             (user + 1, "2026-12-21T00:00Z", "2026-12-22T00:00Z", 0),
+            (user, "2026-12-06T00:00Z", "", 0),
+            (user, "", "2026-12-08T00:00Z", 0),
+            (user, "2026-12-07T09:30Z", "2026-12-07T09:30Z", 0),
+            (user, "2026-12-07T09:40Z", "2026-12-07T09:30Z", 0),
             (user, "", "", 1),
         ] {
             let rows = tx

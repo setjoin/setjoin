@@ -71,7 +71,7 @@ fn concurrent_writers_cannot_steal_a_case_insensitive_lock() {
     );
     let page = table.verify(writers[loser], None, 2).unwrap();
     assert!(page.ours.is_empty());
-    assert_eq!(page.theirs, [lock.clone()]);
+    assert_eq!(page.theirs, std::slice::from_ref(lock));
     assert_eq!(
         table.observe_access(writers[winner], Access::Revoked),
         Ok(1)

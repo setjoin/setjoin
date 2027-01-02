@@ -34,9 +34,16 @@ vector, identity and device binding, freshness and expiry on repeated requests.
 `users.updated_at` at microsecond resolution for state. The list includes
 personal primary and alias identities. Retired `d` selectors are missing. Delegated senders are discovered on their own enabled accounts. Respect `ids` and
 `properties`, retaining `id`. `Identity/set` uses
-`jmap_identity_set_batch`. Reducers
+`jmap_identity_set_batch` for the verified owner. Non-null `ifInState`
+returns `invalidArguments` before writing. Reducers
 enforce alias ownership, user state and per-item errors. SQL faults become
-`serverFail`.
+`serverFail`. The timestamp alone cannot identify which primary or alias
+fields changed. An exact current `sinceState` returns an empty delta. For
+any other token, including an empty or future state, return
+`cannotCalculateChanges` so the client refreshes with `Identity/get`.
+The [mounted tests](../../../bins/setjoind/tests/jmap_batch_delegate.rs)
+check alias edits, address claim generation and the unchanged account,
+recipient and delegation records on HTTP and WebSocket.
 
 Under V025, delegated `EmailSubmission/*` calls require `send_as` or
 `send_on_behalf` through `Gate::Submit`. A delegate with only `full_access`
@@ -44,9 +51,21 @@ can still edit shared drafts and participate in mail work through
 `Gate::Collaborate`. Both account resolution and writes enforce the
 [mailbox capabilities](../../authz/DOX.md).
 
+Send-only delegates retain submission metadata and Mailbox/get rights.
+Submission get, query and set still use the Email counter for their own
+state fields. This does not authorize Email/changes, Thread/changes,
+message bodies, snippets or attachment downloads. Mailbox/get reports
+its own mailbox state. The [mounted checks](../../../bins/setjoind/tests/jmap_batch_delegate.rs)
+exercise both transports and grant revocation.
+
 `EmailSubmission/get` reports missing and malformed IDs in `notFound`.
 Query applies `before`, `after`, `undoStatus`, `emailIds`, `identityIds`
-and `threadIds` filters and counts matches before paging. Cancel calls
+and `threadIds` filters and counts matches before paging. For `identityIds`,
+only the canonical `i<user>` from the selected account's owner matches the
+mailbox. Translate it once before the pinned metadata query. Pending sends
+have no alias binding. An alias alone, a raw mailbox ID, a delegate's
+personal ID or a malformed identity list matches nothing. The caller
+needs no extra content or push-state read. Cancel calls
 `message_cancel` for the authenticated mailbox. A submit-only inline undo
 returns `restore=memory` after retiring the stage. Editable sources use `restore=draft`. Set merges
 `onSuccessUpdateEmail` patches by creation ID and calls
@@ -146,5 +165,6 @@ See the [profile cases](../../../tests/conformance/jmap/push-profiles/README.md)
 The discovery branch accepts active guests using verified user proof and
 returns the minimal guest capability object before constructing a
 mailstore scope. Delegated
-reads use `setjoin_authz::mailbox::can_read` under the authenticated user
-with a current grant and per-request revocation checks.
+content reads use the verified mailbox principal and a live `read` or
+`full_access` grant. Sending alone permits staging new uploads for the
+authenticated actor. Download rechecks the exact attachment and mailbox.

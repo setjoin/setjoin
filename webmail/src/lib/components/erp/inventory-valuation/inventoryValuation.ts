@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 /** Local preview for one item in one currency, starting with no stock. */
 export type Movement = {
 	date: string;
@@ -41,35 +43,52 @@ function parseWhole(value: string | undefined): bigint | undefined {
 }
 
 function validDate(date: string): boolean {
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000')) return false;
-	const utc = new Date(date + 'T00:00:00Z');
+	if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000')) return false;
+	const utc = new SvelteDate(date + 'T00:00:00Z');
 	return Number.isFinite(utc.getTime()) && utc.toISOString().slice(0, 10) === date;
 }
 
 /** Check every movement independently. Offsetting journal errors must not cancel. */
 export function checkPostingBalance(entries: readonly JournalEntry[]) {
+	const invalid = { balanced: false, debitMinor: 0n, creditMinor: 0n, inventoryMinor: 0n };
+	if (!Array.isArray(entries)) return invalid;
 	let debitMinor = 0n;
 	let creditMinor = 0n;
 	let inventoryMinor = 0n;
-	let balanced = entries.length > 0;
-	for (const { lines } of entries) {
+	let balanced = entries[0]?.kind === 'receipt';
+	let previousDate: string | undefined;
+	for (const entry of entries) {
+		if (!Array.isArray(entry?.lines)) return invalid;
+		if (!validDate(entry.date) || (previousDate !== undefined && entry.date < previousDate)) return invalid;
+		previousDate = entry.date;
+		if (entry.kind !== 'receipt' && entry.kind !== 'issue') return invalid;
+		const debitAccount = entry.kind === 'receipt' ? 'inventory' : 'cogs';
+		const creditAccount = entry.kind === 'receipt' ? 'receiptsClearing' : 'inventory';
 		let debits = 0n;
 		let credits = 0n;
 		let hasDebit = false;
 		let hasCredit = false;
-		for (const { side, account, amountMinor } of lines) {
-			if (amountMinor < 0n) balanced = false;
+		let hasVariance = false;
+		for (const line of entry.lines) {
+			if (typeof line?.amountMinor !== 'bigint') return invalid;
+			const { side, account, amountMinor } = line;
+			if (side !== 'debit' && side !== 'credit') return invalid;
+			if (side === 'debit' && account === debitAccount && !hasDebit) hasDebit = true;
+			else if (side === 'credit' && account === creditAccount && !hasCredit) hasCredit = true;
+			else if (entry.kind === 'receipt' && account === 'priceVariance' && !hasVariance) hasVariance = true;
+			else return invalid;
+			if (account === 'priceVariance' && amountMinor === 0n) return invalid;
+			if (amountMinor < 0n) return invalid;
 			if (side === 'debit') {
-				hasDebit = true;
 				debits += amountMinor;
 				if (account === 'inventory') inventoryMinor += amountMinor;
 			} else {
-				hasCredit = true;
 				credits += amountMinor;
 				if (account === 'inventory') inventoryMinor -= amountMinor;
 			}
 		}
-		if (!hasDebit || !hasCredit || debits !== credits) balanced = false;
+		if (!hasDebit || !hasCredit) return invalid;
+		if (debits !== credits || inventoryMinor < 0n) balanced = false;
 		debitMinor += debits;
 		creditMinor += credits;
 	}
@@ -89,6 +108,7 @@ type Result =
 
 /** Process in the supplied order, including same-day movements. Never mutate the draft. */
 export function validateInventoryValuation(input: ValuationInput): Result {
+	if (!input) return { ok: false, error: 'invalidMethod' };
 	const { method, movements } = input;
 	if (method !== 'fifo' && method !== 'avco' && method !== 'standard') {
 		return { ok: false, error: 'invalidMethod' };
@@ -97,7 +117,7 @@ export function validateInventoryValuation(input: ValuationInput): Result {
 	if (method === 'standard' && standard === undefined) {
 		return { ok: false, error: 'invalidStandard' };
 	}
-	if (!movements.length) return { ok: false, error: 'empty' };
+	if (!Array.isArray(movements) || !movements.length) return { ok: false, error: 'empty' };
 
 	const layers: { remaining: bigint; cost: bigint }[] = [];
 	let head = 0;
@@ -107,6 +127,7 @@ export function validateInventoryValuation(input: ValuationInput): Result {
 	let cogsMinor = 0n;
 
 	for (const [index, move] of movements.entries()) {
+		if (!move) return { ok: false, error: 'invalidKind', index };
 		const { date, kind } = move;
 		if (!validDate(date)) return { ok: false, error: 'invalidDate', index };
 		if (index > 0 && date < movements[index - 1].date) {

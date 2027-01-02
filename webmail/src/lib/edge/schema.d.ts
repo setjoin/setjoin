@@ -3721,6 +3721,11 @@ export interface components {
             sources: components["schemas"]["Admin.EffectivePermSource"][];
             consoles: string[] | null;
         };
+        /**
+         * @description Implementation limits of the listener's built-in mailbox provider, independent of health.
+         * @enum {string}
+         */
+        "Admin.ExchangeProtocolImplementation": "discovery-only" | "discovery-with-ews" | "ews-subset" | "qualification-only" | "mapi-no-support";
         "Admin.ExchangeProtocolReport": {
             surfaces: components["schemas"]["Admin.ExchangeProtocolStatus"][];
         };
@@ -3730,6 +3735,11 @@ export interface components {
             enabled: boolean;
             /** @enum {string} */
             health: "disabled" | "unknown" | "unhealthy" | "healthy";
+            /**
+             * @description Omitted for disabled routes and custom or unknown providers.
+             *     Autodiscover also omits this field when discovery settings are missing or inconsistent.
+             */
+            implementation?: components["schemas"]["Admin.ExchangeProtocolImplementation"];
         };
         "Admin.GuestAssignProfileRequest": {
             profileId: number | null;
@@ -4699,7 +4709,7 @@ export interface components {
             refresh_token?: string;
             scope?: string;
         };
-        /** @description OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token). */
+        /** @description OAuth 2.1 issues a 15-minute ES256 or ES384 access JWT and a rotating refresh token. */
         "Agent.AgentOAuthTokenResponse": {
             access_token: string;
             token_type: string;

@@ -581,14 +581,7 @@ fn add_slide_materializes_layout_content_placeholders() {
     let new_rels =
         String::from_utf8(entries["ppt/slides/_rels/slide4.xml.rels"].clone()).expect("UTF-8");
     assert!(new_rels.contains("slideLayout1.xml"));
-    let presentation = String::from_utf8(entries[PRESENTATION_PART].clone()).expect("UTF-8");
-    assert!(presentation.contains("<p:sldId id=\"259\" r:id=\"rId8\"/>"));
-    let presentation_rels =
-        String::from_utf8(entries[PRESENTATION_RELS_PART].clone()).expect("UTF-8");
-    assert!(presentation_rels.contains("Id=\"rId8\""));
-    assert!(presentation_rels.contains("Target=\"slides/slide4.xml\""));
-    let content_types = String::from_utf8(entries[CONTENT_TYPES_PART].clone()).expect("UTF-8");
-    assert!(content_types.contains("PartName=\"/ppt/slides/slide4.xml\""));
+    super::assert_slide_link(&entries, "259", "rId8", "slide4.xml");
 
     deck.set_paragraph_text(new_id, ObjectId(2), 0, "Plan review")
         .expect("materialized title placeholder is editable");
@@ -822,6 +815,52 @@ fn placeholder_deck_duplicate_reorder_hide_and_undo_redo() {
         deck.snapshot().slides[2].shapes[1].paragraphs[1].run_texts,
         vec!["Copied ".to_owned(), "runs".to_owned()]
     );
+}
+
+#[test]
+fn hidden_placeholder_geometry_survives_editing_and_showing_a_copy() {
+    use crate::master_theme::{Geometry, ResolutionSource};
+
+    let part = "ppt/slides/slide2.xml";
+    let props = r#"<p:spPr><a:xfrm rot="1800000" flipH="1">
+        <a:off x="-90000" y="230000"/><a:ext cx="4200000" cy="840000"/>
+    </a:xfrm></p:spPr>"#;
+    let mut fixture = Fixture::placeholders();
+    fixture.replace(part, r#"name="Title 1""#, r#"name="Title 1" hidden="1""#);
+    fixture.replace(part, "<p:spPr/>", props);
+    let mut deck = editable(fixture.bytes());
+    let copy = deck.duplicate_slide(SlideId(257)).expect("copy slide");
+    deck.set_paragraph_text(copy, ObjectId(2), 0, "草稿")
+        .expect("first run in hidden title");
+    deck.set_paragraph_text(copy, ObjectId(3), 0, "Agenda")
+        .expect("first run in body");
+    deck.set_slide_hidden(copy, false).expect("show copy");
+    assert!(deck.undo());
+    assert!(deck.snapshot().slides[2].hidden);
+    assert!(deck.redo());
+
+    let reopened = editable(deck.to_bytes().expect("save copy"));
+    let snapshot = reopened.snapshot();
+    let slide = &snapshot.slides[2];
+    assert_eq!(slide.id, copy);
+    assert!(!slide.hidden);
+    assert!(slide.shapes[0].hidden);
+    assert_eq!(slide.shapes[0].placeholder, title());
+    assert_eq!(slide.shapes[0].paragraphs[0].text, "草稿");
+    let resolved = reopened.resolve_slide_element(copy, ObjectId(2)).unwrap();
+    assert!(!resolved.visible);
+    assert_eq!(resolved.geometry_source, ResolutionSource::SlideElement);
+    assert_eq!(
+        resolved.geometry,
+        Geometry::new(-90_000, 230_000, 4_200_000, 840_000)
+    );
+    let show = crate::SlideshowDeck::from_snapshot(&snapshot);
+    assert_eq!(show.slides()[2].lines, ["Agenda"]);
+
+    let entries = entries_of(&reopened);
+    assert_eq!(entries[part], fixture.entries[part]);
+    let copied_xml = std::str::from_utf8(&entries[&slide.part]).unwrap();
+    assert!(copied_xml.contains(props));
 }
 
 #[test]

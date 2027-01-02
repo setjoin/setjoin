@@ -77,9 +77,42 @@ case!(put_file_acl_mode, "put", "acl");
 case!(saved_document_streams_just_over_buffer, "put", "stream");
 case!(two_chunk_save_replays_one_version, "put", "split");
 
+#[tokio::test]
+async fn provider_reseed_after_interrupted_cleanup() -> Result<(), BoxError> {
+    let _serial = office_fixture::SERIAL.lock().await;
+    let Some(db) = Db::for_case("office-wopi") else {
+        return Ok(());
+    };
+    // Leave a complete provider, qualification and live launch for the next seed.
+    let (c, stale) = office_fixture::seed(&db).await?;
+    let observed = async {
+        let (next, fresh) = office_fixture::seed(&db).await?;
+        let prior = office_fixture::snapshot(&c, &stale).await;
+        office_fixture::cleanup(&next, &fresh).await?;
+        Ok::<_, BoxError>((prior?, fresh.qualification))
+    }
+    .await;
+    office_fixture::cleanup(&c, &stale).await?;
+    let (prior, qualification) = observed?;
+    assert_eq!(prior["sessions"], json!([]));
+    assert_eq!(prior["launches"], json!([]));
+    assert_eq!(prior["versions"][0]["id"], stale.version);
+    assert_eq!(prior["qualifications"][0]["id"], qualification);
+    assert_ne!(qualification, stale.qualification);
+    assert!(c
+        .query_opt(
+            "SELECT 1 FROM office_provider_policies WHERE provider_id='office1'",
+            &[],
+        )
+        .await?
+        .is_none());
+    Ok(())
+}
+
 // Office saves use 4 MiB chunks. Use different bytes on each side of the
 // boundary so a swapped or repeated chunk cannot pass the readback check.
 const CHUNK: usize = 4 << 20;
+const SHARED_CHUNK: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
 
 fn document(case: &str) -> Bytes {
     match case {
@@ -129,6 +162,7 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                 )
                 .await?
                 .get(0);
+            let (a, _) = victim.insert((a, space));
             let node: i64 = c
                 .query_one(
                     "SELECT drive_node_create($1,$2,NULL,'file','victim.docx')",
@@ -136,13 +170,12 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
                 )
                 .await?
                 .get(0);
-            let chunk = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
             c.query_one(
                 "SELECT drive_chunk_register($1,$2,$3,10)",
-                &[&a.user, &space, &chunk],
+                &[&a.user, &space, &SHARED_CHUNK],
             )
             .await?;
-            let manifest = json!([{"sha256":chunk,"size":10}]).to_string();
+            let manifest = json!([{"sha256":SHARED_CHUNK,"size":10}]).to_string();
             let raw: String = c
                 .query_one(
                     "SELECT drive_file_put_version($1,$2,repeat('a',64),10,'application/octet-stream',NULL,$3::text::jsonb,'victim','test')::text",
@@ -159,7 +192,6 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
             )
             .await?;
             target = node.to_string();
-            victim = Some((a, space));
         } else if case == "invalid" && route != "lock" {
             target = "invalid".into();
         }
@@ -727,24 +759,47 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
         c.batch_execute(&format!("DROP FUNCTION {name}() CASCADE"))
             .await?;
     }
-    if let Some((a, space)) = victim {
-        c.execute("DELETE FROM drive_nodes WHERE space_id=$1", &[&space])
-            .await?;
-        c.batch_execute(&format!(
-            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id={space}; COMMIT;"
-        ))
-        .await?;
-        c.execute("DELETE FROM drive_spaces WHERE id=$1", &[&space])
-            .await?;
-        common::remove_blob_account(&c, &a).await?;
-    }
     if case == "feature-off" {
         c.batch_execute(
             "UPDATE feature_toggles SET enabled=true WHERE key='feature.office_editing'",
         )
         .await?;
     }
+    // Both regular spaces reference the same chunk. Release the victim's
+    // version and any unfinished upload before the seed's only chunk sweep.
+    let victim_cleanup = async {
+        let Some((a, space)) = victim else {
+            return Ok(());
+        };
+        office_fixture::cleanup_drive_nodes(&c, a.user, space).await?;
+        c.batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id={space}; COMMIT;"
+        ))
+        .await?;
+        c.execute(
+            "DELETE FROM drive_spaces WHERE id=$1 AND owner_user_id=$2",
+            &[&space, &a.user],
+        )
+        .await?;
+        c.execute("DELETE FROM drive_upload_claims WHERE user_id=$1", &[&a.user])
+            .await?;
+        common::remove_blob_account(&c, &a).await
+    }
+    .await;
     office_fixture::cleanup(&c, &seed).await?;
+    victim_cleanup?;
+    if case == "foreign" {
+        let orphan = c
+            .query_opt(
+                "SELECT 1 FROM drive_chunks ch
+                  WHERE ch.scope_key='g' AND ch.sha256=$1 AND ch.ref_count=0
+                    AND NOT EXISTS (SELECT 1 FROM drive_upload_claims u
+                                     WHERE u.scope_key=ch.scope_key AND u.sha256=ch.sha256)",
+                &[&SHARED_CHUNK],
+            )
+            .await?;
+        assert!(orphan.is_none(), "unclaimed Office chunk survived teardown");
+    }
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
@@ -1483,18 +1538,42 @@ async fn put_file_cross_cohort_lock_blocked() -> Result<(), BoxError> {
         cohort_b_editor = Some(ed);
 
         let srv = start_handoff_server(&db, Bytes::from_static(b"0123456789")).await?;
-        let lock_req = Request::builder()
-            .method("POST")
-            .uri(format!(
-                "/api/office/wopi/files/{}?access_token={}",
-                seed.node, seed.token
-            ))
-            .header("host", "mail.test")
-            .header("x-request-id", "p02-ca-lock")
-            .header("x-wopi-override", "LOCK")
-            .header("x-wopi-lock", "p02-cohort-a-lock")
-            .body(common::full(""))?;
+        let lock_request = |token: &str, id: &str, operation: &str, value: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/office/wopi/files/{}?access_token={token}",
+                    seed.node
+                ))
+                .header("host", "mail.test")
+                .header("x-request-id", id)
+                .header("x-wopi-override", operation)
+                .header("x-wopi-lock", value)
+                .body(common::full(""))
+        };
+        let a_lock = "p02-cohort-a-lock";
+        let b_lock = "p02-cohort-b-lock";
+        let lock_req = lock_request(&seed.token, "p02-ca-lock", "LOCK", a_lock)?;
         assert_eq!(common::send(srv.address, lock_req).await.status(), 200);
+
+        // A lock string identifies a lock within a cohort. It grants no access to a peer.
+        for (id, value) in [("p02-cb-lock", b_lock), ("p02-cb-same", a_lock)] {
+            let req = lock_request(&b_token, id, "LOCK", value)?;
+            let reply = common::send(srv.address, req).await;
+            assert_eq!(reply.status(), 409);
+            check::api_headers(
+                reply.headers(),
+                id,
+                &[
+                    ("x-wopi-lock", ""),
+                    (
+                        "x-wopi-lockfailurereason",
+                        "The file is locked by another editor session",
+                    ),
+                ],
+            )?;
+            assert!(common::body_bytes(reply).await.is_empty());
+        }
 
         // Independent cohort B cannot save while cohort A holds an active WOPI lock.
         let blocked_req = Request::builder()
@@ -1524,34 +1603,57 @@ async fn put_file_cross_cohort_lock_blocked() -> Result<(), BoxError> {
         assert_eq!(head, seed.version);
 
         // Once cohort A unlocks, cohort B saves cleanly and advances Size/Version.
-        let unlock_req = Request::builder()
-            .method("POST")
-            .uri(format!(
-                "/api/office/wopi/files/{}?access_token={}",
-                seed.node, seed.token
-            ))
-            .header("host", "mail.test")
-            .header("x-request-id", "p02-ca-unlock")
-            .header("x-wopi-override", "UNLOCK")
-            .header("x-wopi-lock", "p02-cohort-a-lock")
-            .body(common::full(""))?;
+        let unlock_req = lock_request(&seed.token, "p02-ca-unlock", "UNLOCK", a_lock)?;
         assert_eq!(common::send(srv.address, unlock_req).await.status(), 200);
 
         let saved = Bytes::from_static(b"cohort-b unlocked save");
-        let ok_req = Request::builder()
-            .method("POST")
-            .uri(format!(
-                "/api/office/wopi/files/{}/contents?access_token={b_token}",
-                seed.node
-            ))
-            .header("host", "mail.test")
-            .header("x-request-id", "p02-cb-ok")
-            .header("x-setjoin-operation-key", "p02-cb-op-2")
-            .body(common::full(saved.clone()))?;
+        let save_request = |id: &str, bytes: Bytes| {
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/office/wopi/files/{}/contents?access_token={b_token}",
+                    seed.node
+                ))
+                .header("host", "mail.test")
+                .header("x-request-id", id)
+                .header("x-setjoin-operation-key", "p02-cb-op-2")
+                .body(common::full(bytes))
+        };
+        let ok_req = save_request("p02-cb-ok", saved.clone())?;
         let (status, body) = json_body(common::send(srv.address, ok_req).await).await?;
         assert_eq!(status, 200, "cohort B save after unlock failed: {body}");
         assert_eq!(body["conflict"], false);
         let v2 = body["versionId"].as_i64().ok_or("cohort B version")?;
+        let req = lock_request(&b_token, "p02-cb-acquire", "LOCK", b_lock)?;
+        assert_eq!(common::send(srv.address, req).await.status(), 200);
+        let expired = c
+            .execute(
+                "UPDATE office_wopi_locks SET expires_at=clock_timestamp()
+                 WHERE space_id=$1 AND file_node_id=$2 AND opaque_lock_value=$3",
+                &[&seed.space, &seed.node, &b_lock],
+            )
+            .await?;
+        assert_eq!(expired, 1);
+        let req = lock_request(&seed.token, "p02-ca-reacquire", "LOCK", a_lock)?;
+        assert_eq!(common::send(srv.address, req).await.status(), 200);
+
+        let retry = save_request("p02-cb-retry", saved)?;
+        let (status, body) = json_body(common::send(srv.address, retry).await).await?;
+        assert_eq!(status, 200, "receipt replay after lock handoff: {body}");
+        assert_eq!(body["replayed"], true);
+        assert_eq!(body["versionId"], v2);
+        let changed = save_request("p02-cb-changed", Bytes::from_static(b"changed bytes"))?;
+        let (status, body) = json_body(common::send(srv.address, changed).await).await?;
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "BZ326");
+        let receipts: i64 = c
+            .query_one(
+                "SELECT count(*) FROM office_save_receipts WHERE space_id=$1 AND file_node_id=$2",
+                &[&seed.space, &seed.node],
+            )
+            .await?
+            .get(0);
+        assert_eq!(receipts, 1);
         let head: i64 = c
             .query_one(
                 "SELECT head_version_id FROM drive_files WHERE node_id=$1",
@@ -1703,4 +1805,372 @@ async fn put_file_fenced_and_auth_rejections() -> Result<(), BoxError> {
     }
     office_fixture::cleanup(&c, &seed).await?;
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+// ARCH-046, P02. A same-file lock and a save must see each other's committed
+// result, including when the two launches belong to different editor cohorts.
+mod lock_races {
+    use super::{checks, digest, json, office_fixture, BoxError, Db, FutureExt, Value};
+    use office_fixture::Seed;
+    use std::{future::Future, panic::AssertUnwindSafe, time::Duration};
+    use tokio::time::{sleep, timeout};
+    use tokio_postgres::{Client, Error, IsolationLevel, Transaction};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Write {
+        Lock,
+        Save,
+    }
+
+    struct Editor {
+        launch: String,
+        session: String,
+        hash: String,
+        base: i64,
+    }
+
+    impl Editor {
+        fn new(launch: &Value, hash: String, base: i64) -> Result<Self, BoxError> {
+            Ok(Self {
+                launch: launch["launchId"].as_str().ok_or("launch")?.to_owned(),
+                session: launch["sessionId"].as_str().ok_or("session")?.to_owned(),
+                hash,
+                base,
+            })
+        }
+
+        async fn write(&self, tx: &Transaction<'_>, op: Write) -> Result<Value, Error> {
+            let row = match op {
+                Write::Lock => tx.query_one(
+                    "SELECT office_wopi_lock_apply($1::text::uuid,$2,'LOCK','same-value')::text",
+                    &[&self.launch, &self.hash],
+                ).await?,
+                Write::Save => tx.query_one(
+                    "SELECT office_save_accept($1::text::uuid,$2,'race-save',$3,$4,0,
+                        'application/octet-stream','[]'::jsonb,NULL)::text",
+                    &[&self.launch, &self.hash, &self.base, &digest(b"")],
+                ).await?,
+            };
+            Ok(serde_json::from_str(row.get(0)).expect("WOPI JSON response"))
+        }
+    }
+
+    async fn with_editors(
+        exercise: impl AsyncFnOnce(&Db, &Client, &Seed, Editor, Editor) -> Result<(), BoxError>,
+    ) -> Result<(), BoxError> {
+        let _serial = office_fixture::SERIAL.lock().await;
+        let Some(db) = Db::for_case("office-wopi") else {
+            return Ok(());
+        };
+        let (owner, seed) = office_fixture::seed(&db).await?;
+        let run = async {
+            let hash = digest(format!("office-peer-{}", seed.account.user).as_bytes());
+            let peer: String = owner
+                .query_one(
+                    "SELECT office_launch_begin($1,$2,$3,'office1','peer','peer',$4,3600)::text",
+                    &[&seed.account.user, &seed.node, &seed.version, &hash],
+                )
+                .await?
+                .try_get(0)?;
+            let a = Editor::new(&seed.launch, digest(seed.token.as_bytes()), seed.version)?;
+            let b = Editor::new(&serde_json::from_str(&peer)?, hash, seed.version)?;
+            assert_ne!(a.session, b.session);
+            exercise(&db, &owner, &seed, a, b).await
+        };
+        let result = AssertUnwindSafe(run).catch_unwind().await;
+        office_fixture::cleanup(&owner, &seed).await?;
+        let cleaned = office_fixture::snapshot(&owner, &seed).await?;
+        for table in [
+            "spaces", "sessions", "launches", "locks", "receipts", "versions",
+        ] {
+            assert!(
+                checks::rows(&cleaned, table)?.is_empty(),
+                "leftover {table}"
+            );
+        }
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    async fn begin(client: &mut Client) -> Result<(Transaction<'_>, i32), BoxError> {
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        tx.batch_execute("SET LOCAL statement_timeout='20s'")
+            .await?;
+        let pid = tx
+            .query_one(
+                "SELECT pg_backend_pid() WHERE current_user='setjoin_app'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        Ok((tx, pid))
+    }
+
+    async fn blocked(
+        observer: &Client,
+        waiter: i32,
+        blocker: i32,
+        mut request: impl Future<Output = Result<Value, Error>> + Unpin,
+    ) -> Result<(), BoxError> {
+        assert_ne!(waiter, blocker);
+        let wait = async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT $2=ANY(pg_catalog.pg_blocking_pids($1))",
+                        &[&waiter, &blocker],
+                    )
+                    .await?
+                    .try_get(0)?;
+                if waiting {
+                    return Ok::<_, BoxError>(());
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            early = &mut request => Err(format!("WOPI {waiter} finished before waiting on {blocker}: {early:?}").into()),
+            proof = timeout(Duration::from_secs(5), wait) => proof?,
+        }
+    }
+
+    fn refused(reply: Result<Value, Error>, code: &str) {
+        let err = reply.expect_err("WOPI write must fail");
+        assert_eq!(err.code().map(|c| c.code()), Some(code), "{err:?}");
+    }
+
+    fn accepted(state: &Value, writer: &Editor, reply: &Value) -> Result<i64, BoxError> {
+        let version = reply["versionId"].as_i64().ok_or("save version")?;
+        assert_ne!(version, writer.base);
+        assert_eq!(reply["conflict"], false);
+        assert_eq!(reply["replayed"], false);
+        assert_eq!(checks::rows(state, "versions")?.len(), 2);
+        assert_eq!(state["files"][0]["head_version_id"], version);
+        assert_eq!(checks::rows(state, "receipts")?.len(), 1);
+        let receipt = &state["receipts"][0];
+        assert_eq!(receipt["session_id"], writer.session);
+        assert_eq!(receipt["operation_key"], "race-save");
+        assert_eq!(receipt["result_version_id"], version);
+        assert_eq!(receipt["created_at"], state["versions"][1]["created_at"]);
+        Ok(version)
+    }
+
+    #[tokio::test]
+    async fn lock_waits_for_drive_save_commit_or_rollback() -> Result<(), BoxError> {
+        for commit in [false, true] {
+            with_editors(async |db, owner, seed, writer, peer| {
+                let before = office_fixture::snapshot(owner, seed).await?;
+                let mut gate = db.connect().await?;
+                let mut a = db.connect_command().await?;
+                let mut b = db.connect_command().await?;
+                let hold = gate.transaction().await?;
+                let gate_pid = hold
+                    .query_one(
+                        "SELECT pg_backend_pid() FROM drive_files f
+                         JOIN drive_spaces s ON s.id=f.space_id
+                         WHERE f.node_id=$1 AND f.space_id=$2 AND s.owner_user_id=$3
+                         FOR UPDATE OF f",
+                        &[&seed.node, &seed.space, &seed.account.user],
+                    )
+                    .await?
+                    .try_get(0)?;
+                let (saving, save_pid) = begin(&mut a).await?;
+                let (locking, lock_pid) = begin(&mut b).await?;
+                let (saved, start) = {
+                    let lock = peer.write(&locking, Write::Lock);
+                    tokio::pin!(lock);
+                    let saved = {
+                        let save = writer.write(&saving, Write::Save);
+                        tokio::pin!(save);
+                        blocked(owner, save_pid, gate_pid, save.as_mut()).await?;
+                        blocked(owner, lock_pid, save_pid, lock.as_mut()).await?;
+                        hold.rollback().await?;
+                        save.await?
+                    };
+                    blocked(owner, lock_pid, save_pid, lock.as_mut()).await?;
+                    assert_eq!(office_fixture::snapshot(owner, seed).await?, before);
+                    let start = checks::clock(owner).await?;
+                    if commit {
+                        saving.commit().await?;
+                    } else {
+                        saving.rollback().await?;
+                    }
+                    assert_eq!(lock.await?, json!({"ok":true,"sessionId":peer.session}));
+                    (saved, start)
+                };
+                locking.commit().await?;
+                let window = checks::Window {
+                    start,
+                    end: checks::clock(owner).await?,
+                };
+                let after = office_fixture::snapshot(owner, seed).await?;
+                assert_eq!(checks::rows(&after, "locks")?.len(), 1);
+                assert_eq!(after["locks"][0]["session_id"], peer.session);
+                let lock = &after["locks"][0];
+                let stamp = window.time(lock, "updated_at")?;
+                window.expires(lock, "expires_at", &stamp, 1800)?;
+                let (retry, _) = begin(&mut a).await?;
+                let replay = writer.write(&retry, Write::Save).await;
+                if commit {
+                    let version = accepted(&after, &writer, &saved)?;
+                    assert_eq!(
+                        replay?,
+                        json!({
+                            "versionId": version,
+                            "branchId": null,
+                            "conflict": false,
+                            "replayed": true,
+                        })
+                    );
+                    retry.commit().await?;
+                } else {
+                    refused(replay, "BZ325");
+                    retry.rollback().await?;
+                    let mut expected = before;
+                    expected["locks"] = after["locks"].clone();
+                    assert_eq!(after, expected);
+                }
+                assert_eq!(office_fixture::snapshot(owner, seed).await?, after);
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_lock_or_save_sees_lock_commit_or_rollback() -> Result<(), BoxError> {
+        for op in [Write::Lock, Write::Save] {
+            for commit in [false, true] {
+                with_editors(async |db, owner, seed, first, peer| {
+                    let mut expected = office_fixture::snapshot(owner, seed).await?;
+                    let mut a = db.connect_command().await?;
+                    let mut b = db.connect_command().await?;
+                    let (holding, holder_pid) = begin(&mut a).await?;
+                    let (waiting, waiter_pid) = begin(&mut b).await?;
+                    assert_eq!(
+                        first.write(&holding, Write::Lock).await?,
+                        json!({"ok":true,"sessionId":first.session})
+                    );
+                    let reply = {
+                        let request = peer.write(&waiting, op);
+                        tokio::pin!(request);
+                        blocked(owner, waiter_pid, holder_pid, request.as_mut()).await?;
+                        if commit {
+                            holding.commit().await?;
+                        } else {
+                            holding.rollback().await?;
+                        }
+                        request.await
+                    };
+                    match (op, commit) {
+                        (Write::Save, true) => {
+                            refused(reply, "BZ325");
+                            waiting.rollback().await?;
+                        }
+                        (Write::Lock, true) => {
+                            assert_eq!(
+                                reply?,
+                                json!({"ok":false,"conflict":true,"currentLock":""})
+                            );
+                            waiting.commit().await?;
+                        }
+                        (Write::Lock, false) => {
+                            assert_eq!(reply?, json!({"ok":true,"sessionId":peer.session}));
+                            waiting.commit().await?;
+                        }
+                        (Write::Save, false) => {
+                            let reply = reply?;
+                            waiting.commit().await?;
+                            let after = office_fixture::snapshot(owner, seed).await?;
+                            accepted(&after, &peer, &reply)?;
+                            assert_eq!(after["locks"], json!([]));
+                            return Ok(());
+                        }
+                    }
+                    let after = office_fixture::snapshot(owner, seed).await?;
+                    let winner = if commit { first } else { peer };
+                    assert_eq!(checks::rows(&after, "locks")?.len(), 1);
+                    assert_eq!(after["locks"][0]["session_id"], winner.session);
+                    expected["locks"] = after["locks"].clone();
+                    assert_eq!(after, expected);
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn launch_expires_while_waiting_for_tree() -> Result<(), BoxError> {
+        with_editors(async |db, owner, seed, first, peer| {
+            let mut gate = db.connect().await?;
+            let mut app = db.connect_command().await?;
+            for (editor, op) in [(first, Write::Lock), (peer, Write::Save)] {
+                let hold = gate.transaction().await?;
+                let holder_pid = hold
+                    .query_one(
+                        "SELECT pg_backend_pid(), drive_tree_lock(id) FROM drive_spaces
+                         WHERE id=$1 AND owner_user_id=$2",
+                        &[&seed.space, &seed.account.user],
+                    )
+                    .await?
+                    .try_get(0)?;
+                let (waiting, waiter_pid) = begin(&mut app).await?;
+                {
+                    let request = editor.write(&waiting, op);
+                    tokio::pin!(request);
+                    blocked(owner, waiter_pid, holder_pid, request.as_mut()).await?;
+                    let changed = hold
+                        .execute(
+                            "UPDATE office_editor_launches SET expires_at=clock_timestamp()
+                             WHERE id=$1::text::uuid AND actor_user_id=$2 AND space_id=$3
+                               AND file_node_id=$4 AND expires_at>clock_timestamp()",
+                            &[&editor.launch, &seed.account.user, &seed.space, &seed.node],
+                        )
+                        .await?;
+                    assert_eq!(changed, 1);
+                    hold.commit().await?;
+                    refused(request.await, "BZ321");
+                }
+                waiting.rollback().await?;
+            }
+            let after = office_fixture::snapshot(owner, seed).await?;
+            assert_eq!(after["locks"], json!([]));
+            assert_eq!(after["receipts"], json!([]));
+            assert_eq!(after["files"][0]["head_version_id"], seed.version);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn unsupported_isolation_refuses_both_writes() -> Result<(), BoxError> {
+        with_editors(async |db, owner, seed, editor, _| {
+            let before = office_fixture::snapshot(owner, seed).await?;
+            let mut app = db.connect_command().await?;
+            for level in [
+                IsolationLevel::ReadUncommitted,
+                IsolationLevel::RepeatableRead,
+                IsolationLevel::Serializable,
+            ] {
+                for op in [Write::Lock, Write::Save] {
+                    let tx = app
+                        .build_transaction()
+                        .isolation_level(level)
+                        .start()
+                        .await?;
+                    refused(editor.write(&tx, op).await, "25001");
+                    tx.rollback().await?;
+                }
+            }
+            assert_eq!(office_fixture::snapshot(owner, seed).await?, before);
+            Ok(())
+        })
+        .await
+    }
 }

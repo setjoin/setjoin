@@ -1,20 +1,20 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import Icon from '$lib/components/Icon.svelte';
 	import PdfSetPageRail from '$lib/components/pdf/PdfSetPageRail.svelte';
 	import PdfSetToolbar from '$lib/components/pdf/PdfSetToolbar.svelte';
-	import type { EnvelopeEvidence } from '$lib/components/pdfset/envelope-status/envelopeModel';
 	import PdfEnvelopeStatus from '$lib/components/pdfset/envelope-status/PdfEnvelopeStatus.svelte';
 	import PdfRedactionAuditGate from '$lib/components/pdfset/redaction-audit/PdfRedactionAuditGate.svelte';
 	import type { RedactionAudit } from '$lib/components/pdfset/redaction-audit/redactionAuditModel';
 	import PdfWasmViewport from '$lib/components/pdfset/wasm-viewport/PdfWasmViewport.svelte';
 	import type { ViewportProps } from '$lib/components/pdfset/wasm-viewport/viewportModel';
 	import { createWasmHostAdapter, type WasmHostOptions } from '$lib/components/pdfset/wasm-viewport/wasmHostAdapter';
+	import { renderWorkerTile, type WasmQualification } from '$lib/components/pdfset/wasm-viewport/wasmWorker';
 	import { Badge, Button, ListSkeleton } from '$lib/components/ui';
-	import { locale } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { visibleSuiteApps } from '$lib/nav/suiteApps';
 	import { pdfLabels } from '$lib/pdf/labels';
 	import { applyCommand, createHistory } from '$lib/pdf/operations';
@@ -27,16 +27,21 @@
 		pdfPhaseAEnabled?: boolean;
 		pdfWasmEnabled?: boolean;
 		pdf?: PdfPageContext & {
-			envelopeEvidence?: EnvelopeEvidence;
-			wasm?: Omit<WasmHostOptions, 'enabled' | 'document'> & { pageCount: number };
+			wasm?: Omit<WasmHostOptions, 'enabled' | 'document'> & {
+				pageCount: number;
+				qualification?: WasmQualification;
+			};
 		};
 	}
 
 	let { data }: { data?: PdfPageData } = $props();
-	const phaseAEnabled = $derived(data != null && Object.hasOwn(data, 'pdfPhaseAEnabled') &&
-		data.pdfPhaseAEnabled === true);
-	const wasmEnabled = $derived(data != null && Object.hasOwn(data, 'pdfWasmEnabled') &&
-		data.pdfWasmEnabled === true);
+	function hostEnabled(key: 'pdfPhaseAEnabled' | 'pdfWasmEnabled') {
+		if (!data) return false;
+		const flag = Object.getOwnPropertyDescriptor(data, key);
+		return !!flag && 'value' in flag && data[key] === true;
+	}
+	const phaseAEnabled = $derived(hostEnabled('pdfPhaseAEnabled'));
+	const wasmEnabled = $derived(hostEnabled('pdfWasmEnabled'));
 	const copy = $derived(pageLabels[$locale]);
 	const actions: PdfAction[] = ['exportCopy', 'commitCopy', 'overwrite', 'deleteVersion'];
 
@@ -50,35 +55,45 @@
 	}, data?.pdf));
 
 	const currentRevision = $derived(viewer.kind === 'document' ? data?.pdf?.version.copySha256 ?? '' : '');
-	const pendingCopies = new SvelteSet<string>();
-	const savingCopy = $derived(pendingCopies.has(currentRevision));
-	let failedRevision = $state<string>();
+	// Identical copies can belong to different Drive versions or sessions.
+	const versionKey = $derived.by(() => {
+		if (viewer.kind !== 'document' || !data?.pdf) return '';
+		const { userId, authGeneration, discoveryRevision, tenantId, versionId } = data.pdf;
+		return [userId, authGeneration, discoveryRevision, tenantId, versionId].join(':');
+	});
+	function requestKey(action: PdfAction) {
+		return [action, versionKey, action === 'deleteVersion' ? '' : currentRevision].join(':');
+	}
+	const pending = new SvelteSet<string>();
+	const failures = new SvelteMap<PdfAction, string>();
+	const savingCopy = $derived(pending.has(requestKey('commitCopy')));
 	const saveFailed = $derived({
 		en: 'Could not save the copy. Try again.',
 		zh: '无法保存副本，请重试。',
 		de: 'Die Kopie konnte nicht gespeichert werden. Versuchen Sie es erneut.'
 	}[$locale]);
+	const requestFailed = $derived({
+		en: 'The request failed.',
+		zh: '请求失败。',
+		de: 'Die Anfrage ist fehlgeschlagen.'
+	}[$locale]);
 
-	async function commitCopy(revision: string) {
-		if (!revision || revision !== currentRevision || pendingCopies.has(revision) ||
-			viewer.kind !== 'document' || typeof viewer.requests.commitCopy !== 'function') return;
-		// Both buttons can fire before the disabled state reaches the DOM.
-		pendingCopies.add(revision);
-		failedRevision = undefined;
-		try {
-			await viewer.requests.commitCopy();
-		} catch {
-			if (revision === currentRevision) failedRevision = revision;
-		} finally {
-			pendingCopies.delete(revision);
-		}
-	}
-
-	function request(action: PdfAction) {
-		if (viewer.kind !== 'document') return;
-		if (action === 'commitCopy') return void commitCopy(currentRevision);
+	async function request(action: PdfAction, revision = currentRevision) {
+		if (viewer.kind !== 'document' ||
+			(action === 'commitCopy' && (!revision || revision !== currentRevision))) return;
 		const handler = viewer.requests[action];
-		if (typeof handler === 'function') handler();
+		const key = requestKey(action);
+		if (typeof handler !== 'function' || pending.has(key)) return;
+		// Both buttons can fire before the disabled state reaches the DOM.
+		pending.add(key);
+		failures.delete(action);
+		try {
+			await handler();
+		} catch {
+			if (key === requestKey(action)) failures.set(action, key);
+		} finally {
+			pending.delete(key);
+		}
 	}
 
 	// The gate enables its button on a passing receipt. Only forward one for an admitted save.
@@ -93,7 +108,7 @@
 	}
 
 	function saveRedactedCopy(revision: string) {
-		if (phaseAEnabled) return commitCopy(revision);
+		if (phaseAEnabled) return request('commitCopy', revision);
 	}
 
 	const previewUnavailable = $derived({
@@ -101,7 +116,7 @@
 		zh: 'PDF 预览不可用。',
 		de: 'PDF-Vorschau nicht verfügbar.'
 	}[$locale]);
-	let viewport = $state.raw<ViewportProps>();
+	let viewport = $state.raw<'loading' | ViewportProps>();
 	$effect.pre(() => {
 		if (!wasmEnabled || viewer.kind !== 'document' || !data?.pdf?.wasm) return;
 		const { version, wasm } = data.pdf;
@@ -122,7 +137,7 @@
 			// Missing isolation or invalid host inputs leave the viewport unavailable.
 			return;
 		}
-		viewport = {
+		const props: ViewportProps = {
 			...preview,
 			redaction: viewer.redaction === 'verified_zero_text' && redaction?.audit ? {
 				true_burn: redaction.method === 'true_burn',
@@ -130,7 +145,26 @@
 				recoverable_text_count: redaction.audit.recoverableTextCount
 			} : undefined
 		};
+		// The projection without a worker still exercises the static DOM shell.
+		// A worker-backed preview publishes text and pixels together for this
+		// page only, even if a previous host resolved just before navigation.
+		let retired = false;
+		if (wasm.qualification === undefined) {
+			viewport = props;
+		} else {
+			viewport = 'loading';
+			const unavailable = () => {
+				if (retired) return;
+				retired = true;
+				host.close();
+				viewport = undefined;
+			};
+			void renderWorkerTile(host, wasm.qualification).then(pixels => {
+				if (!retired) viewport = { ...props, pixels, onPaintError: unavailable };
+			}).catch(unavailable);
+		}
 		return () => {
+			retired = true;
 			host.close();
 			viewport = undefined;
 		};
@@ -154,9 +188,17 @@
 	const labels = $derived(pdfLabels[$locale]);
 
 	function run(command: PdfCommand, target = index) {
-		if (!hasAppGrant || data?.pdf) return;
-		selectedId = history.present[target].id;
-		history = applyCommand(history, command, target);
+		if (!hasAppGrant || data?.pdf || !Number.isSafeInteger(target)) return;
+		const page = history.present[target];
+		if (!page) return;
+		try {
+			history = applyCommand(history, command, target);
+		} catch (error) {
+			// A queued move can reach the boundary before the toolbar disables it.
+			if (error instanceof RangeError) return;
+			throw error;
+		}
+		selectedId = page.id;
 	}
 </script>
 
@@ -167,7 +209,7 @@
 	<div class="pdf-set">
 		{#if data?.pdf}
 			<section class="summary">
-				<h1>PdfSet / <span lang="zh">版集</span></h1>
+				<h1>PdfSet / <span lang="zh">{t('suite.app.pdf.formal')}</span></h1>
 				{#if viewer.kind === 'document'}
 					<div class="checks" role="status">
 						<h2>{copy.summary}</h2>
@@ -195,22 +237,24 @@
 					<div class="actions">
 						{#each actions as action (action)}
 							<Button variant="secondary"
-								disabled={typeof viewer.requests[action] !== 'function' || (action === 'commitCopy' && savingCopy)}
-								onclick={() => request(action)}>{copy[action]}</Button>
+								disabled={typeof viewer.requests[action] !== 'function' || pending.has(requestKey(action))}
+								onclick={() => void request(action)}>{copy[action]}</Button>
 						{/each}
 					</div>
-					{#if failedRevision === currentRevision && typeof viewer.requests.commitCopy === 'function'}
-						{@render notice(saveFailed)}
-					{/if}
+					{#each actions as action (action)}
+						{#if failures.get(action) === requestKey(action) && typeof viewer.requests[action] === 'function'}
+							{@render notice(action === 'commitCopy' ? saveFailed : `${copy[action]} — ${requestFailed}`)}
+						{/if}
+					{/each}
 					{#if phaseAEnabled || wasmEnabled}
 						<div class="pdf-tools">
 							{#if phaseAEnabled}
 								{#if viewer.signed}
 									<PdfEnvelopeStatus featureEnabled={phaseAEnabled}
-										evidence={data.pdf.envelopeEvidence} />
+										evidence={viewer.envelopeEvidence} />
 								{/if}
 								<fieldset disabled={savingCopy} aria-label={copy.commitCopy}>
-									{#key currentRevision}
+									{#key requestKey('commitCopy')}
 										<PdfRedactionAuditGate
 											{currentRevision}
 											audit={saveAudit(data.pdf.version)}
@@ -219,10 +263,16 @@
 									{/key}
 								</fieldset>
 							{/if}
-							{#if wasmEnabled && viewport}
-								<PdfWasmViewport {...viewport} enabled={wasmEnabled} />
-							{:else if wasmEnabled}
-								{@render notice(previewUnavailable)}
+							{#if wasmEnabled}
+								{#if viewport === 'loading'}
+									<ListSkeleton rows={1} />
+								{:else if viewport}
+									{#key viewport}
+										<PdfWasmViewport {...viewport} enabled={wasmEnabled} />
+									{/key}
+								{:else}
+									{@render notice(previewUnavailable)}
+								{/if}
 							{/if}
 						</div>
 					{/if}

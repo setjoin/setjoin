@@ -60,7 +60,14 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
                FROM chat_polls p WHERE p.message_id = m.id)
   ) FROM chat_messages m WHERE m.id = p_message_id
 $$;
-SELECT apply_worker_ownership('chat_ediscovery_message_json(BIGINT)'::regprocedure);
+-- Keep the ownership helper's default app grant inside this statement.
+DO $worker_only$
+BEGIN
+    PERFORM public.apply_worker_ownership('public.chat_ediscovery_message_json(bigint)'::regprocedure);
+    REVOKE ALL ON FUNCTION public.chat_ediscovery_message_json(bigint) FROM PUBLIC, setjoin_app;
+    ALTER FUNCTION public.chat_ediscovery_message_json(bigint) SET search_path = pg_catalog, public, pg_temp;
+END;
+$worker_only$;
 
 CREATE OR REPLACE FUNCTION chat_ediscovery_read(
     p_actor BIGINT, p_case_id BIGINT, p_channel_id BIGINT,

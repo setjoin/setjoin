@@ -284,6 +284,16 @@ describe(path, () => {
 		expect(screen.queryByText(address)).toBeNull();
 	});
 
+	it('withdraws grants on reauthentication until fresh discovery arrives for the same member', async () => {
+		await openPage(discovery(['send_as']));
+		expect(badges()['Send as']).toBe('Granted');
+		authGeneration.update(n => n + 1);
+		await tick();
+		expect(screen.queryByText(address)).toBeNull();
+		await publish(['full_access']);
+		expect(badges()).toMatchObject({ 'Full access': 'Granted', 'Send as': 'Not granted' });
+	});
+
 	it('requires fresh discovery when the member changes under the same email', async () => {
 		await openPage(discovery(['send_as']));
 		expect(badges()['Send as']).toBe('Granted');

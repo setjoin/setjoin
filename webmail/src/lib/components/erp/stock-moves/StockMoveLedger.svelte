@@ -6,6 +6,7 @@
 	import { copy } from './copy';
 	import {
 		availableStock,
+		hasIdentifierContent,
 		moveKinds,
 		postStockMove,
 		type PostResult,
@@ -29,8 +30,8 @@
 
 	const scopedGrant = $derived(
 		enabled === true &&
-		typeof activeCompanyId === 'string' && activeCompanyId.trim() &&
-		typeof actorId === 'string' && actorId.trim() &&
+		typeof activeCompanyId === 'string' && hasIdentifierContent(activeCompanyId) &&
+		typeof actorId === 'string' && hasIdentifierContent(actorId) &&
 		grant?.companyId === activeCompanyId && grant.actorId === actorId
 			? grant : null
 	);
@@ -47,7 +48,7 @@
 	let ledger = $state.raw<StockLedger>({ balances: [], moves: [] });
 	let status = $state<PostResult['status'] | null>(null);
 
-	let form: HTMLFormElement | undefined;
+	let form = $state<HTMLFormElement>();
 	let draftOwner: string | null = null;
 
 	$effect.pre(() => {
@@ -139,8 +140,8 @@
 								<Input
 									label={labels.source}
 									bind:value={draft.source}
-									hint={draft.sku.trim() && draft.source.trim() ? labels.available + ' · ' + number.format(sourceStock) : undefined}
-									aria-invalid={status === 'invalidLocations' && !draft.source.trim()}
+									hint={hasIdentifierContent(draft.sku) && hasIdentifierContent(draft.source) ? labels.available + ' · ' + number.format(sourceStock) : undefined}
+									aria-invalid={status === 'invalidLocations' && !hasIdentifierContent(draft.source)}
 									required
 								/>
 							{/if}
@@ -148,7 +149,7 @@
 								<Input
 									label={labels.destination}
 									bind:value={draft.destination}
-									aria-invalid={status === 'sameLocation' || (status === 'invalidLocations' && !draft.destination.trim())}
+									aria-invalid={status === 'sameLocation' || (status === 'invalidLocations' && !hasIdentifierContent(draft.destination))}
 									required
 								/>
 							{/if}

@@ -1,11 +1,13 @@
-import { ProblemError, problemFromResponse, typedFetch, type HttpOptions } from '$lib/http';
+import { httpRequest, ProblemError, problemFromResponse, type HttpOptions } from '$lib/http';
 import {
 	assertErpEnabled,
 	buildCompanyHeaders,
+	isErpApiPath,
 	redactProblemDetails,
 	validateCompanyId,
 	validateIdempotencyKey,
 	validateTenantId,
+	type ErpApiPath,
 	type ErpProblemDetails
 } from './shared-types';
 
@@ -79,7 +81,7 @@ type Reducer =
 	| 'erp_journal_entry_reverse';
 
 /** The reducer catalog defines no HTTP paths. Supply the host's registered routes. */
-export type V031AccountingRoutes = Readonly<Record<Reducer, `/api/${string}`>>;
+export type V031AccountingRoutes = Readonly<Record<Reducer, ErpApiPath>>;
 
 export interface AccountingOptions extends Pick<HttpOptions, 'signal' | 'stillCurrent'> {
 	enabled?: boolean;
@@ -171,9 +173,7 @@ export function createV031AccountingClient(routes: V031AccountingRoutes) {
 		return async (input: T, options: AccountingOptions = {}): Promise<R> => {
 			assertErpEnabled(options.enabled);
 			const path = routes[reducer];
-			if (!/^\/api\/[\w-]+(?:\/[\w-]+)*$/.test(path)) {
-				throw new TypeError('Invalid accounting route');
-			}
+			if (!isErpApiPath(path)) throw new TypeError('Invalid accounting route');
 			const tenantId = text(input.tenantId);
 			validateTenantId(tenantId);
 			const companyId = text(input.companyId);
@@ -187,20 +187,30 @@ export function createV031AccountingClient(routes: V031AccountingRoutes) {
 			};
 			const body = encodeRecord(exact(input, { tenantId, companyId, ...fields(input) }));
 			const { signal, stillCurrent } = options;
-			let response: unknown;
+			const requireCurrent = () => {
+				if (signal?.aborted || (stillCurrent !== undefined && stillCurrent() !== true)) {
+					throw new DOMException('Operation expired', 'AbortError');
+				}
+			};
+			requireCurrent();
+			let data: unknown;
 			try {
-				response = await typedFetch<unknown>(path, {
+				const response = await httpRequest(path, {
 					method: 'POST', headers, body, onError: problemFromResponse,
 					signal, stillCurrent
 				});
+				requireCurrent();
+				if (response.status !== 204) {
+					if (response.status !== 200 && response.status !== 201) throw new Error('Unconfirmed ERP command');
+					data = await response.json();
+				}
 			} catch (cause) {
 				if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+				requireCurrent();
 				throw new AccountingError(cause);
 			}
-			if (stillCurrent && !stillCurrent()) {
-				throw new DOMException('Operation expired', 'AbortError');
-			}
-			return result(response);
+			requireCurrent();
+			return result(data);
 		};
 	}
 

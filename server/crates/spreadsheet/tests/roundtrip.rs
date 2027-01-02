@@ -672,6 +672,35 @@ fn generated_workbook_round_trips_values_types_formats_and_active_sheet() {
 }
 
 #[test]
+fn rounded_midnight_survives_reopen_in_both_epochs() -> setjoin_spreadsheet::Result<()> {
+    for (date1904, serial) in [(false, 45_351.999_999), (true, 43_889.999_999)] {
+        let mut book = Workbook::new();
+        book.set_date_1904(date1904)?;
+        book.set_cell_value(0, a1("A1"), CellValue::Number(serial))?;
+        book.set_number_format(0, a1("A1"), "yyyy-mm-dd hh:mm:ss")?;
+        book.set_formula(0, a1("B1"), r#"TEXT(A1,"yyyy-mm-dd hh:mm:ss")"#)?;
+
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(reopened.date1904(), date1904);
+        let CellValue::Date(date) = value_at(&reopened, 0, "A1") else {
+            panic!("expected a date-formatted numeric cell");
+        };
+        assert_eq!(date.serial(), serial);
+        assert_eq!(date.to_ymd(), Some((2024, 2, 29)));
+        assert_eq!(date.to_ymd_hms(), Some((2024, 3, 1, 0, 0, 0)));
+        assert_eq!(
+            reopened.evaluate_cell(0, a1("B1"))?,
+            CellValue::Text("2024-03-01 00:00:00".into())
+        );
+
+        reopened.set_number_format(0, a1("A1"), "0.000000")?;
+        let numeric = Workbook::from_bytes(&reopened.to_bytes()?)?;
+        assert_eq!(value_at(&numeric, 0, "A1"), CellValue::Number(serial));
+    }
+    Ok(())
+}
+
+#[test]
 fn format_edits_append_styles_and_keep_existing_formats() {
     let path = fixture("openpyxl_workbook.xlsx");
     let original = fs::read(&path).expect("fixture readable");

@@ -44,19 +44,18 @@ impl Drop for Server {
 }
 type AuthRequests = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
-
-use common::{factors,http::{timestamp,fresh_id}};
+use common::{
+    factors,
+    http::{fresh_id, timestamp},
+};
 use factors::problem;
-#[path="token_oracle/outcome.rs"]
+#[path = "token_oracle/outcome.rs"]
 mod outcome;
-#[path="token_oracle/reload.rs"]
+#[path = "token_oracle/reload.rs"]
 mod reload;
-type Expected=(u16,Value,Value);
+type Expected = (u16, Value, Value);
 
-async fn observed_auth_server(
-    server: Arc<AuthServer>,
-    observed: Option<AuthRequests>,
-) -> Server {
+async fn observed_auth_server(server: Arc<AuthServer>, observed: Option<AuthRequests>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -121,7 +120,7 @@ async fn request(
     }
     let resp = client.request(req.body(body(payload))?).await?;
 
-    common::http::receive(resp,method).await
+    common::http::receive(resp, method).await
 }
 
 struct Seed {
@@ -184,29 +183,32 @@ impl Seed {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Mount {
+    Auth,
+    Gateway,
+    Api,
+    Outer,
+}
 
-
-#[derive(Copy,Clone,PartialEq,Eq)]
-enum Mount{Auth,Gateway,Api,Outer}
-
-async fn run(route:&str,kind:&str)->Result<(),Err>{
-    let _serial=SERIAL.lock().await;
-    mounted(route,kind,Mount::Auth).await?;
-    if matches!(route,"accept"|"pending"|"webpush"|"impersonate"){
-        mounted(route,kind,Mount::Gateway).await?;
+async fn run(route: &str, kind: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    mounted(route, kind, Mount::Auth).await?;
+    if matches!(route, "accept" | "pending" | "webpush" | "impersonate") {
+        mounted(route, kind, Mount::Gateway).await?;
     }
-    if matches!(route,"impersonate"|"pending"|"accept"){
-        mounted(route,kind,Mount::Api).await?;
+    if matches!(route, "impersonate" | "pending" | "accept") {
+        mounted(route, kind, Mount::Api).await?;
     }
-    if matches!(route,"webpush"|"impersonate"){
+    if matches!(route, "webpush" | "impersonate") {
         // On /auth/... the normal gateway may select the direct registration.
         // Select the compiled outer registrations too, without changing them.
-        mounted(route,kind,Mount::Outer).await?;
+        mounted(route, kind, Mount::Outer).await?;
     }
     Ok(())
 }
 
-async fn mounted(route:&str,kind:&str,mount:Mount)->Result<(),Err>{
+async fn mounted(route: &str, kind: &str, mount: Mount) -> Result<(), Err> {
     exercise(route, kind, mount, None).await
 }
 
@@ -232,20 +234,36 @@ async fn exercise(
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
 
-    let receipts=common::receipt_ids(&c).await;
-    let mut seed=Seed::create(&c).await?;
-    let saved_rate=if route=="webpush"{
-        let old=c.query_opt("SELECT enabled FROM feature_toggles WHERE key='feature.rate_limit'",&[]).await?.map(|r|r.get::<_,bool>(0));
+    let receipts = common::receipt_ids(&c).await;
+    let mut seed = Seed::create(&c).await?;
+    let saved_rate = if route == "webpush" {
+        let old = c
+            .query_opt(
+                "SELECT enabled FROM feature_toggles WHERE key='feature.rate_limit'",
+                &[],
+            )
+            .await?
+            .map(|r| r.get::<_, bool>(0));
         c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
         Some(old)
-    }else{None};
+    } else {
+        None
+    };
 
-    let saved_jit=if route=="impersonate"&&matches!(kind,"inactive-grant"|"jit-disabled"){
-        let old=c.query_opt("SELECT enabled FROM feature_toggles WHERE key='rbac.jit'",&[]).await?.map(|r|r.get::<_,bool>(0));
+    let saved_jit = if route == "impersonate" && matches!(kind, "inactive-grant" | "jit-disabled") {
+        let old = c
+            .query_opt(
+                "SELECT enabled FROM feature_toggles WHERE key='rbac.jit'",
+                &[],
+            )
+            .await?
+            .map(|r| r.get::<_, bool>(0));
         c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('rbac.jit',$1) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
             &[&(kind=="inactive-grant")]).await?;
         Some(old)
-    }else{None};
+    } else {
+        None
+    };
     let result=async{
         if matches!(route,"pending"|"accept"){
             let s=&mut seed;
@@ -745,11 +763,16 @@ async fn exercise(
     if published {
         c.batch_execute("DROP TABLE client_versions").await?;
     }
-    if let Some(old)=saved_jit{
-        if let Some(on)=old{
-            c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='rbac.jit'",&[&on]).await?;
-        }else{
-            c.execute("DELETE FROM feature_toggles WHERE key='rbac.jit'",&[]).await?;
+    if let Some(old) = saved_jit {
+        if let Some(on) = old {
+            c.execute(
+                "UPDATE feature_toggles SET enabled=$1 WHERE key='rbac.jit'",
+                &[&on],
+            )
+            .await?;
+        } else {
+            c.execute("DELETE FROM feature_toggles WHERE key='rbac.jit'", &[])
+                .await?;
         }
     }
     if let Some(old) = saved_rate {
@@ -768,30 +791,51 @@ async fn exercise(
         }
     }
 
-        match route{
-            "webpush"=>seed.webpush_cleanup(&c).await?,
-            "bootstrap"=>seed.bootstrap_cleanup(&c).await?,
-            "impersonate"=>seed.impersonation_cleanup(&c).await?,
-            "scim"=>seed.scim_cleanup(&c).await?,
-            _=>{}
-        }
-        common::assert_receipts_unchanged(&c,&receipts).await;
-        seed.cleanup(&c).await?;
-        result
+    match route {
+        "webpush" => seed.webpush_cleanup(&c).await?,
+        "bootstrap" => seed.bootstrap_cleanup(&c).await?,
+        "impersonate" => seed.impersonation_cleanup(&c).await?,
+        "scim" => seed.scim_cleanup(&c).await?,
+        _ => {}
+    }
+    common::assert_receipts_unchanged(&c, &receipts).await;
+    seed.cleanup(&c).await?;
+    result
 }
 
-struct Scenario<'a>{
-    seed:&'a Seed,c:&'a tokio_postgres::Client,route:&'a str,kind:&'a str,mount:Mount,
-    path:&'a str,started:i64,payload:&'a str,
+struct Scenario<'a> {
+    seed: &'a Seed,
+    c: &'a tokio_postgres::Client,
+    route: &'a str,
+    kind: &'a str,
+    mount: Mount,
+    path: &'a str,
+    started: i64,
+    payload: &'a str,
 }
 
 #[derive(Default)]
-struct Notices{revoke:Vec<Value>,audit:Vec<Value>}
-impl Notices{
-    fn check(self,revoke:Vec<String>,audit:Vec<String>,foreign:Vec<String>)->Result<(),Err>{
-        for(name,wanted,actual) in [("revoke",self.revoke,revoke),("audit",self.audit,audit),("other principal",vec![],foreign)]{
-            let values:Vec<Value>=actual.iter().map(|s|serde_json::from_str(s)).collect::<Result<_,_>>()?;
-            check::same(name,&json!(wanted),&json!(values))?;
+struct Notices {
+    revoke: Vec<Value>,
+    audit: Vec<Value>,
+}
+impl Notices {
+    fn check(
+        self,
+        revoke: Vec<String>,
+        audit: Vec<String>,
+        foreign: Vec<String>,
+    ) -> Result<(), Err> {
+        for (name, wanted, actual) in [
+            ("revoke", self.revoke, revoke),
+            ("audit", self.audit, audit),
+            ("other principal", vec![], foreign),
+        ] {
+            let values: Vec<Value> = actual
+                .iter()
+                .map(|s| serde_json::from_str(s))
+                .collect::<Result<_, _>>()?;
+            check::same(name, &json!(wanted), &json!(values))?;
         }
         Ok(())
     }
@@ -842,9 +886,7 @@ async fn version_published_up_to_date() {
 }
 #[tokio::test]
 async fn version_published_update_available() {
-    run("version", "published-update-available")
-        .await
-        .unwrap();
+    run("version", "published-update-available").await.unwrap();
 }
 #[tokio::test]
 async fn version_published_malformed() {
@@ -1048,12 +1090,7 @@ async fn pending_head() {
     run("pending", "head").await.unwrap();
 }
 
-cases!(
-    "scim",
-    scim_success,
-    scim_cross_tenant,
-    scim_invalid_input
-);
+cases!("scim", scim_success, scim_cross_tenant, scim_invalid_input);
 #[tokio::test]
 async fn scim_repeat() {
     run("scim", "repeat").await.unwrap();
@@ -1094,7 +1131,6 @@ async fn scim_fault() {
     run("scim", "fault").await.unwrap();
 }
 
-
 cases!(
     "reload",
     reload_success,
@@ -1115,7 +1151,7 @@ async fn reload_rotation() {
 async fn reload_restoration_failure_does_not_poison_next_case() {
     // A rejected document during restoration leaves the published config
     // intact. A second fixture must still start cleanly.
-    run("reload","failed-restore").await.unwrap();
+    run("reload", "failed-restore").await.unwrap();
     run("reload", "success").await.unwrap();
 }
 
@@ -1147,9 +1183,7 @@ async fn impersonate_invalid_input() {
 }
 #[tokio::test]
 async fn impersonate_missing_permission() {
-    run("impersonate", "missing-permission")
-        .await
-        .unwrap();
+    run("impersonate", "missing-permission").await.unwrap();
 }
 #[tokio::test]
 async fn impersonate_domain_scope() {
@@ -1313,9 +1347,7 @@ async fn webpush_missing_endpoint() {
 }
 #[tokio::test]
 async fn webpush_subscription_trailing() {
-    run("webpush", "subscription-trailing")
-        .await
-        .unwrap();
+    run("webpush", "subscription-trailing").await.unwrap();
 }
 #[tokio::test]
 async fn webpush_subscription_limit() {
@@ -1384,21 +1416,20 @@ async fn bootstrap_unicode_surrogate() {
     run("bootstrap", "unicode-surrogate").await.unwrap();
 }
 
-
 #[tokio::test]
-async fn impersonate_eligible_grant_with_jit_disabled(){
-    run("impersonate","jit-disabled").await.unwrap();
+async fn impersonate_eligible_grant_with_jit_disabled() {
+    run("impersonate", "jit-disabled").await.unwrap();
 }
 
 #[tokio::test]
-async fn revoke_no_client_proof(){
-    run("revoke","no-client-proof").await.unwrap();
+async fn revoke_no_client_proof() {
+    run("revoke", "no-client-proof").await.unwrap();
 }
 
 async fn gateway_front_door(
     auth: std::net::SocketAddr,
     exec: setjoin_pg::AppPool,
-    mount:Mount,
+    mount: Mount,
 ) -> Server {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/identity-login/keys.json"
@@ -1417,7 +1448,11 @@ async fn gateway_front_door(
     );
     let table = RouteTable::default()
         .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate));
-    let table = if mount==Mount::Auth {RouteTable::default()}else{table};
+    let table = if mount == Mount::Auth {
+        RouteTable::default()
+    } else {
+        table
+    };
     let gw = Gateway::new(
         setjoind::Config {
             upstream_header_timeout: std::time::Duration::from_secs(30),
@@ -1431,13 +1466,14 @@ async fn gateway_front_door(
         table,
     )
     .unwrap();
-    let gw=match mount{
-        Mount::Auth=>gw.with_auth_routes(),
-        Mount::Outer=>gw.with_edge_routes(|r|r.scope.gateway()),
-        Mount::Gateway|Mount::Api=>gw,
+    let gw = match mount {
+        Mount::Auth => gw.with_auth_routes(),
+        Mount::Outer => gw.with_edge_routes(|r| r.scope.gateway()),
+        Mount::Gateway | Mount::Api => gw,
     };
-    let gw=gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-    .unwrap();
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1508,17 +1544,16 @@ async fn setup_terms_gateway_fixture(
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
     let secret = keys["secret"].as_str().unwrap().to_owned();
-    let mut cfg=Config::for_secret(secret.clone());
-    cfg.dsn=db.app_dsn().to_owned();
-    cfg.worker_dsn=Some(db.worker_dsn().to_owned());
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
+    let mut cfg = Config::for_secret(secret.clone());
+    cfg.dsn = db.app_dsn().to_owned();
+    cfg.worker_dsn = Some(db.worker_dsn().to_owned());
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
     let auth = observed_auth_server(
         Arc::new(AuthServer::load(exec.clone(), cfg).await?),
         observed,
     )
     .await;
-    let gw = gateway_front_door(auth.addr,exec,Mount::Gateway).await;
+    let gw = gateway_front_door(auth.addr, exec, Mount::Gateway).await;
     Ok((secret, seed, tou, auth, gw, receipts))
 }
 
@@ -2080,6 +2115,27 @@ async fn send_direct_dpop(
     headers: &[(&str, &str)],
     payload: &str,
 ) -> (u16, Option<String>, String) {
+    send_dpop_from(
+        server,
+        "192.0.2.10:44444",
+        tls,
+        method,
+        path,
+        headers,
+        payload,
+    )
+    .await
+}
+
+async fn send_dpop_from(
+    server: &AuthServer,
+    peer: &str,
+    tls: bool,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &str,
+) -> (u16, Option<String>, String) {
     let mut b = Request::builder().method(method).uri(path);
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
         b = b.header("host", "auth.idlogin3.test");
@@ -2096,7 +2152,7 @@ async fn send_direct_dpop(
     }
     let mut req = b.body(body(payload.to_owned())).unwrap();
     req.extensions_mut().insert(setjoin_auth::ConnectionMeta {
-        peer: "127.0.0.1:44444".parse().unwrap(),
+        peer: peer.parse().unwrap(),
         tls,
     });
     let resp = server.handle(req).await;
@@ -2162,8 +2218,9 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
     let result: Result<(), Err> = async {
         seed.impersonation_seed(&c, "success").await?;
         let mut cfg = Config::for_secret(secret.into());
-        cfg.dsn=db.app_dsn().to_owned();
-        cfg.worker_dsn=Some(db.worker_dsn().to_owned());
+        cfg.trusted_proxies.push("192.0.2.10/32".parse()?);
+        cfg.dsn = db.app_dsn().to_owned();
+        cfg.worker_dsn = Some(db.worker_dsn().to_owned());
         cfg.db_encryption_key = "22".repeat(32);
         cfg.signing_alg = "ES256".into();
         for key in [
@@ -2175,8 +2232,7 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
         ] {
             cfg.threat.overrides.insert(format!("feature.{key}"), false);
         }
-        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
-            .map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
         let srv = Arc::new(
             AuthServer::load(exec, cfg)
                 .await?
@@ -2326,6 +2382,20 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
             Some(&token),
             "j-replay-once",
         );
+        let (s, w, b) = send_direct_dpop(
+            &srv,
+            false,
+            "GET",
+            "/terms/pending",
+            &[
+                ("authorization", &auth),
+                ("dpop", &good_p),
+                ("dpop", &good_p),
+            ],
+            "",
+        )
+        .await;
+        common::dpop::assert_dpop_401(s, w.as_deref(), &b);
         let (s, _, b) = send_direct_dpop(
             &srv,
             false,
@@ -2542,20 +2612,25 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
             Some(&token),
             "j-xf",
         );
-        let (s, _, b) = send_direct_dpop(
+        let forwarded = [
+            ("authorization", auth.as_str()),
+            ("x-forwarded-proto", "HTTPS"),
+            ("x-forwarded-host", "edge.idlogin3.test:9443"),
+            ("dpop", p.as_str()),
+        ];
+        let (s, w, b) = send_dpop_from(
             &srv,
+            "192.0.2.11:44444",
             false,
             "GET",
             "/terms/pending",
-            &[
-                ("authorization", &auth),
-                ("x-forwarded-proto", "HTTPS"),
-                ("x-forwarded-host", "edge.idlogin3.test:9443"),
-                ("dpop", &p),
-            ],
+            &forwarded,
             "",
         )
         .await;
+        common::dpop::assert_dpop_401(s, w.as_deref(), &b);
+        let (s, _, b) =
+            send_direct_dpop(&srv, false, "GET", "/terms/pending", &forwarded, "").await;
         assert_eq!(s, 200, "valid x-forwarded-proto/host: {b}");
 
         let (p, _) = common::dpop::proof(

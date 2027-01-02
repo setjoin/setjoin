@@ -1,8 +1,8 @@
 //! Guest-invite acceptance on both listeners, with independent fixtures.
 //! Includes timing, lock, deadline, threat and upgrade tests.
 use crate::common;
-use common::listener::{auth_server,gateway,Server};
 use base64::Engine as _;
+use common::listener::{auth_server, gateway, Server};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
@@ -148,7 +148,8 @@ async fn request(
         .method(method)
         .uri(format!("http://{addr}{target}"))
         .header("host", "auth.guestaccept.test")
-        .header("user-agent", "GUESTACCEPT oracle").header("x-request-id","auth-contract");
+        .header("user-agent", "GUESTACCEPT oracle")
+        .header("x-request-id", "auth-contract");
     if method == "POST" {
         req = req.header("content-type", "application/json");
     }
@@ -157,8 +158,13 @@ async fn request(
     }
     let started = Instant::now();
     let resp = client.request(req.body(body(payload))?).await?;
-    let (status,headers,body)=common::http::receive(resp,method).await?;
-    Ok(Reply{status,headers,body,elapsed:started.elapsed()})
+    let (status, headers, body) = common::http::receive(resp, method).await?;
+    Ok(Reply {
+        status,
+        headers,
+        body,
+        elapsed: started.elapsed(),
+    })
 }
 
 async fn set_toggle(c: &Client, key: &str, value: Option<bool>) -> Result<(), Err> {
@@ -290,8 +296,14 @@ async fn load(ctx: &Ctx, client_proxy: bool, default_deadlines: bool) -> Result<
     if client_proxy {
         cfg.client_proxy = "127.0.0.1".into();
     }
-    let exec =
-        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().ok_or("guest request pool requires DB_APP_DSN")?, 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(
+        ctx.db
+            .app
+            .as_deref()
+            .ok_or("guest request pool requires DB_APP_DSN")?,
+        4,
+    )
+    .unwrap();
     let server = AuthServer::load(exec, cfg).await?;
     let server = if default_deadlines {
         server.with_guest_worker(
@@ -435,7 +447,7 @@ async fn seed(ctx: &Ctx, state: &str) -> Result<Fx, Err> {
 
 async fn rows(c: &Client, fx: &Fx, since: &str, password: &str) -> Result<Value, Err> {
     let mut guests = Vec::new();
-    for id in [fx.guest,fx.foreign] {
+    for id in [fx.guest, fx.foreign] {
         let r = c
             .query_one(
                 "SELECT ga.status, ga.expires_at IS NOT NULL, u.enabled, u.must_change_password, u.password_hash, gi.used_at IS NOT NULL, COALESCE(gi.used_at = gi.expires_at, false), gi.terminal_reason, gi.disclosure_version, gi.disclosure_accepted_at IS NOT NULL, gi.expires_at > now() FROM guest_accounts ga JOIN users u ON u.id = ga.user_id JOIN guest_invites gi ON gi.guest_user_id = ga.user_id WHERE ga.user_id = $1",
@@ -590,86 +602,158 @@ fn bearer(_secret: &str, uid: i64) -> String {
     )
 }
 
-
-enum ReplyKind { Disclosure, Accepted, Terminal, Invalid(&'static str), TooLarge, Refused, Limit, Failed, CrossSite }
-fn guest_result(method:&str,kind:&str)->ReplyKind {
+enum ReplyKind {
+    Disclosure,
+    Accepted,
+    Terminal,
+    Invalid(&'static str),
+    TooLarge,
+    Refused,
+    Limit,
+    Failed,
+    CrossSite,
+}
+fn guest_result(method: &str, kind: &str) -> ReplyKind {
     use ReplyKind::*;
-    match (method,kind) {
-        ("GET","success"|"repeat"|"cross-tenant"|"localized"|"ip-rule-ignored"|"gateway-guest-bearer"|"head") => Disclosure,
-        ("POST","success"|"repeat"|"cross-tenant"|"concurrent"|"password-72"|"gateway-guest-bearer"|"gateway-spoofed-xff") => Accepted,
-        (_,"rate-limited") => Limit,
-        ("POST","gateway-cross-site-origin")=>CrossSite,
-        ("POST","invalid-input" | "unknown-field" | "trailing-data") => Invalid("invalid JSON body"),
-        ("POST","disclosure-false")=>Invalid("disclosure acceptance is required"),
-        ("POST","password-empty")=>Invalid("new password is required"),
-        ("POST","password-policy")=>Invalid("Password must be at least 8 characters"),
-        ("POST","password-too-long"|"password-1mib"|"password-multibyte")=>Invalid("password exceeds the 72-byte limit"),
-        ("POST","password-nul"|"fault-users-update"|"fault-audit-write")=>Failed,
-        ("POST","oversize")=>TooLarge,
-        ("POST","ip-blocked")=>Refused,
-        ("GET","invalid-input")|(_,"expired"|"lifecycle-expired"|"used"|"revoked"|"unknown"|"federated"|
-            "missing-token"|"password-nul-used"|"password-nul-expired"|"password-nul-revoked"|"password-nul-federated"|"password-too-long-used")=>Terminal,
-        _=>panic!("missing guest expectation {method} {kind}"),
+    match (method, kind) {
+        (
+            "GET",
+            "success"
+            | "repeat"
+            | "cross-tenant"
+            | "localized"
+            | "ip-rule-ignored"
+            | "gateway-guest-bearer"
+            | "head",
+        ) => Disclosure,
+        (
+            "POST",
+            "success"
+            | "repeat"
+            | "cross-tenant"
+            | "concurrent"
+            | "password-72"
+            | "gateway-guest-bearer"
+            | "gateway-spoofed-xff",
+        ) => Accepted,
+        (_, "rate-limited") => Limit,
+        ("POST", "gateway-cross-site-origin") => CrossSite,
+        ("POST", "invalid-input" | "unknown-field" | "trailing-data") => {
+            Invalid("invalid JSON body")
+        }
+        ("POST", "disclosure-false") => Invalid("disclosure acceptance is required"),
+        ("POST", "password-empty") => Invalid("new password is required"),
+        ("POST", "password-policy") => Invalid("Password must be at least 8 characters"),
+        ("POST", "password-too-long" | "password-1mib" | "password-multibyte") => {
+            Invalid("password exceeds the 72-byte limit")
+        }
+        ("POST", "password-nul" | "fault-users-update" | "fault-audit-write") => Failed,
+        ("POST", "oversize") => TooLarge,
+        ("POST", "ip-blocked") => Refused,
+        ("GET", "invalid-input")
+        | (
+            _,
+            "expired"
+            | "lifecycle-expired"
+            | "used"
+            | "revoked"
+            | "unknown"
+            | "federated"
+            | "missing-token"
+            | "password-nul-used"
+            | "password-nul-expired"
+            | "password-nul-revoked"
+            | "password-nul-federated"
+            | "password-too-long-used",
+        ) => Terminal,
+        _ => panic!("missing guest expectation {method} {kind}"),
     }
 }
-fn disclosure(fx:&Fx,kind:&str,expires:&str)->Value{
-    let org="guestaccept-host.test";
-    let localized=kind=="localized";
-    let text=if localized {
+fn disclosure(fx: &Fx, kind: &str, expires: &str) -> Value {
+    let org = "guestaccept-host.test";
+    let localized = kind == "localized";
+    let text = if localized {
         format!("你将以外部来宾身份加入 {org}，并可访问{org} 中的以下聊天频道：GUESTACCEPT Launch。你的消息、文件和活动将依照组织的数据保留政策保存。授权管理员可以使用组织的合规工具访问、导出和审查你的内容。你的内容将在示例园区归档。继续即表示你同意此归档和监控。 Addendum & <terms>")
     } else {
         format!("You are being onboarded as an external guest user in {org} and will be able to access chat channels in {org}. Your messages, files, and activity will be retained under the organization's data retention policies. Authorized administrators may access, export, and review your content using the organization's compliance tooling. Your content is archived on-premise at your organization's location. By proceeding you consent to this archival and monitoring.")
     };
-    let channels=if localized{vec!["GUESTACCEPT Launch"]}else{vec![]};
+    let channels = if localized {
+        vec!["GUESTACCEPT Launch"]
+    } else {
+        vec![]
+    };
     json!({"org_name":org,"invited_email":fx.guest_email,"expires_at":expires,
            "disclosure_version":"v1","disclosure_text":text,"channels":channels})
 }
 
-fn check_reply(reply:&Reply, expected:&ReplyKind, fx:&Fx, kind:&str, expires:&str)->Result<(),Err>{
+fn check_reply(
+    reply: &Reply,
+    expected: &ReplyKind,
+    fx: &Fx,
+    kind: &str,
+    expires: &str,
+) -> Result<(), Err> {
     use ReplyKind::*;
-    let mut headers=json!({"content-type":"application/json","cache-control":"no-store"});
-    let (status,body)=match expected {
-        Disclosure=>{
-            headers["content-language"]=json!(if kind=="localized" {"zh"}else{"en"});
-            let doc=disclosure(fx,kind,expires);
-            if kind=="head"{headers["content-length"]=json!((doc.to_string().len()+1).to_string());}
-            (200,doc)
+    let mut headers = json!({"content-type":"application/json","cache-control":"no-store"});
+    let (status, body) = match expected {
+        Disclosure => {
+            headers["content-language"] = json!(if kind == "localized" { "zh" } else { "en" });
+            let doc = disclosure(fx, kind, expires);
+            if kind == "head" {
+                headers["content-length"] = json!((doc.to_string().len() + 1).to_string());
+            }
+            (200, doc)
         }
-        Accepted=>(200,json!({"invited_email":fx.guest_email,"message":"Account activated. You may now sign in."})),
-        Invalid(message)=>(400,json!({"error":message})),
-        Terminal=>(401,serde_json::from_str(TERMINAL)?),
-        Limit=>(429,serde_json::from_str(RATE)?),
-        Failed=>(500,serde_json::from_str(INTERNAL)?),
-        Refused=>{
-            headers=json!({"content-type":"application/json","x-threat-reason":"ip_blocked"});
-            (403,serde_json::from_str(IP_BLOCKED)?)
+        Accepted => (
+            200,
+            json!({"invited_email":fx.guest_email,"message":"Account activated. You may now sign in."}),
+        ),
+        Invalid(message) => (400, json!({"error":message})),
+        Terminal => (401, serde_json::from_str(TERMINAL)?),
+        Limit => (429, serde_json::from_str(RATE)?),
+        Failed => (500, serde_json::from_str(INTERNAL)?),
+        Refused => {
+            headers = json!({"content-type":"application/json","x-threat-reason":"ip_blocked"});
+            (403, serde_json::from_str(IP_BLOCKED)?)
         }
-        TooLarge=>{
-            headers=json!({"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff"});
-            (413,Value::Null)
+        TooLarge => {
+            headers = json!({"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff"});
+            (413, Value::Null)
         }
-        CrossSite=>{
-            let (outer,doc)=common::http::csrf(true);
-            headers=outer;
-            (403,doc)
+        CrossSite => {
+            let (outer, doc) = common::http::csrf(true);
+            headers = outer;
+            (403, doc)
         }
     };
-    if reply.status!=status { return Err(format!("expected guest status {status}, got {}",reply.status).into()); }
-    check::same("guest headers",&headers,&reply.headers)?;
-    if status==401 && reply.elapsed<DELAY {return Err("terminal refusal bypassed the delay".into())}
-    if status==429 && reply.elapsed>=DELAY {return Err("rate refusal was delayed".into())}
-    match (status,kind) {
-        (413,_) if reply.body!="request body too large\n"=>return Err("wrong oversized guest reply".into()),
-        (413,_)=>{},
-        (_,"head")=>if !reply.body.is_empty(){return Err("guest HEAD carried a body".into())},
-        _=>check::same("guest reply",&body,&serde_json::from_str(&reply.body)?)?,
+    if reply.status != status {
+        return Err(format!("expected guest status {status}, got {}", reply.status).into());
+    }
+    check::same("guest headers", &headers, &reply.headers)?;
+    if status == 401 && reply.elapsed < DELAY {
+        return Err("terminal refusal bypassed the delay".into());
+    }
+    if status == 429 && reply.elapsed >= DELAY {
+        return Err("rate refusal was delayed".into());
+    }
+    match (status, kind) {
+        (413, _) if reply.body != "request body too large\n" => {
+            return Err("wrong oversized guest reply".into())
+        }
+        (413, _) => {}
+        (_, "head") => {
+            if !reply.body.is_empty() {
+                return Err("guest HEAD carried a body".into());
+            }
+        }
+        _ => check::same("guest reply", &body, &serde_json::from_str(&reply.body)?)?,
     }
     Ok(())
 }
 
-async fn guest_state(c:&Client,fx:&Fx,since:&str,password:&str)->Result<Value,Err>{
-    let ids=vec![fx.guest,fx.foreign,fx.active,fx.member];
-    let mut doc=rows(c,fx,since,password).await?;
+async fn guest_state(c: &Client, fx: &Fx, since: &str, password: &str) -> Result<Value, Err> {
+    let ids = vec![fx.guest, fx.foreign, fx.active, fx.member];
+    let mut doc = rows(c, fx, since, password).await?;
     let raw:String=c.query_one("SELECT jsonb_build_object(
       'users',(SELECT jsonb_agg(u ORDER BY u.id) FROM users u WHERE u.id=ANY($1)),
       'accounts',(SELECT jsonb_agg(a ORDER BY a.user_id) FROM guest_accounts a WHERE a.user_id=ANY($1)),
@@ -679,88 +763,120 @@ async fn guest_state(c:&Client,fx:&Fx,since:&str,password:&str)->Result<Value,Er
       'intents',(SELECT COALESCE(jsonb_agg(i ORDER BY i.id),'[]') FROM notify_intents i),
       'receipts',(SELECT COALESCE(jsonb_agg(command ORDER BY operation_id),'[]') FROM rust_operation_receipts WHERE family='F21' AND committed_at >= $2::text::timestamptz))::text",
       &[&ids,&since]).await?.get(0);
-    doc["live"]=serde_json::from_str(&raw)?;
+    doc["live"] = serde_json::from_str(&raw)?;
     Ok(doc)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_effects(fx:&Fx, mut wanted:Value, after:&Value, expected:&ReplyKind,kind:&str, method:&str,source:&str,other:Option<&str>)->Result<(),Err>{
+fn check_effects(
+    fx: &Fx,
+    mut wanted: Value,
+    after: &Value,
+    expected: &ReplyKind,
+    kind: &str,
+    method: &str,
+    source: &str,
+    other: Option<&str>,
+) -> Result<(), Err> {
     use ReplyKind::*;
-    let user=json!(fx.guest);
-    let mut actor=wanted["guests"][0].clone();
-    let invite=&mut wanted["live"]["invites"][0];
-    if invite["guest_user_id"]!=user || invite["id"]!=fx.invite {return Err("missing guest invite".into())}
-    let expiry=method=="POST"&&matches!(kind,"expired"|"lifecycle-expired"|"password-nul-expired");
-    match expected{
-        Disclosure=>{
-            actor["invite"]["disclosure_version"]=json!("v1");
-            invite["disclosure_version"]=json!("v1");
+    let user = json!(fx.guest);
+    let mut actor = wanted["guests"][0].clone();
+    let invite = &mut wanted["live"]["invites"][0];
+    if invite["guest_user_id"] != user || invite["id"] != fx.invite {
+        return Err("missing guest invite".into());
+    }
+    let expiry = method == "POST"
+        && matches!(
+            kind,
+            "expired" | "lifecycle-expired" | "password-nul-expired"
+        );
+    match expected {
+        Disclosure => {
+            actor["invite"]["disclosure_version"] = json!("v1");
+            invite["disclosure_version"] = json!("v1");
         }
-        Accepted=>{
-            actor["status"]=json!("active");
-            actor["enabled"]=json!(true);
-            actor["must_change_password"]=json!(false);
-            actor["password"]=json!("verifies");
-            actor["invite"]["terminal_reason"]=json!("accepted");
-            actor["invite"]["used"]=json!(true);
-            actor["invite"]["disclosure_version"]=json!("v1");
-            actor["invite"]["disclosure_accepted"]=json!(true);
-            let activated=&after["live"]["invites"][0]["used_at"];
-            let at=activated.as_str().ok_or("invite not consumed")?.parse::<jiff::Timestamp>()?;
-            if (at.as_second()-jiff::Timestamp::now().as_second()).abs()>60{return Err("stale activation".into())}
-            invite["used_at"]=activated.clone();
-            invite["disclosure_accepted_at"]=activated.clone();
-            invite["disclosure_version"]=json!("v1");
-            invite["terminal_reason"]=json!("accepted");
-            let account=check::row_mut(&mut wanted["live"]["accounts"],"user_id",&user)?;
-            account["status"]=json!("active");
-            account["updated_at"]=activated.clone();
-            let local=check::row_mut(&mut wanted["live"]["users"],"id",&user)?;
-            let hash=&after["live"]["history"][0]["hash"];
-            local["enabled"]=json!(true);
-            local["password_hash"]=hash.clone();
-            local["updated_at"]=activated.clone();
-            local["must_change_password"]=json!(false);
-            wanted["live"]["history"]=json!([{"user_id":fx.guest,"hash":hash,"created_at":activated}]);
-            wanted["audit"]=json!([{"user":fx.guest,"action":"guest.invite_accept","target_type":"guest_invite","target":fx.invite,
+        Accepted => {
+            actor["status"] = json!("active");
+            actor["enabled"] = json!(true);
+            actor["must_change_password"] = json!(false);
+            actor["password"] = json!("verifies");
+            actor["invite"]["terminal_reason"] = json!("accepted");
+            actor["invite"]["used"] = json!(true);
+            actor["invite"]["disclosure_version"] = json!("v1");
+            actor["invite"]["disclosure_accepted"] = json!(true);
+            let activated = &after["live"]["invites"][0]["used_at"];
+            let at = activated
+                .as_str()
+                .ok_or("invite not consumed")?
+                .parse::<jiff::Timestamp>()?;
+            if (at.as_second() - jiff::Timestamp::now().as_second()).abs() > 60 {
+                return Err("stale activation".into());
+            }
+            invite["used_at"] = activated.clone();
+            invite["disclosure_accepted_at"] = activated.clone();
+            invite["disclosure_version"] = json!("v1");
+            invite["terminal_reason"] = json!("accepted");
+            let account = check::row_mut(&mut wanted["live"]["accounts"], "user_id", &user)?;
+            account["status"] = json!("active");
+            account["updated_at"] = activated.clone();
+            let local = check::row_mut(&mut wanted["live"]["users"], "id", &user)?;
+            let hash = &after["live"]["history"][0]["hash"];
+            local["enabled"] = json!(true);
+            local["password_hash"] = hash.clone();
+            local["updated_at"] = activated.clone();
+            local["must_change_password"] = json!(false);
+            wanted["live"]["history"] =
+                json!([{"user_id":fx.guest,"hash":hash,"created_at":activated}]);
+            wanted["audit"] = json!([{"user":fx.guest,"action":"guest.invite_accept","target_type":"guest_invite","target":fx.invite,
              "after":{"status":"active","guestUserId":fx.guest.to_string()},"ip":source,"notes":"guest invite accepted"}]);
         }
-        Terminal if expiry=>{
-            actor["invite"]["terminal_reason"]=json!("expired");
-            actor["invite"]["used"]=json!(true);
-            actor["invite"]["used_at_is_expiry"]=json!(true);
-            invite["terminal_reason"]=json!("expired");
-            invite["used_at"]=invite["expires_at"].clone();
+        Terminal if expiry => {
+            actor["invite"]["terminal_reason"] = json!("expired");
+            actor["invite"]["used"] = json!(true);
+            actor["invite"]["used_at_is_expiry"] = json!(true);
+            invite["terminal_reason"] = json!("expired");
+            invite["used_at"] = invite["expires_at"].clone();
         }
-        _=>{}
+        _ => {}
     }
-    wanted["guests"][0]=actor;
-    if method=="POST" && matches!(expected, Accepted|Invalid(_)|Terminal) {
-        let attempts=wanted["attempts"].as_array_mut().ok_or("guest attempts")?;
-        let attempt=|ip:&str,ok:bool|json!({"ip":ip,"target_username":"","protocol":"http","outcome":if ok{"success"}else{"failure"},
-            "geo_country":"","device_fingerprint":"GUESTACCEPT oracle|127.0.0.0"});
-        attempts.push(attempt(source,matches!(expected,Accepted)));
-        if let Some(ip)=other {attempts.push(attempt(ip,false));}
-        attempts.sort_by(|a,b| (a["ip"].as_str(),a["outcome"].as_str()).cmp(&(b["ip"].as_str(),b["outcome"].as_str())));
+    wanted["guests"][0] = actor;
+    if method == "POST" && matches!(expected, Accepted | Invalid(_) | Terminal) {
+        let attempts = wanted["attempts"].as_array_mut().ok_or("guest attempts")?;
+        let attempt = |ip: &str, ok: bool| {
+            json!({"ip":ip,"target_username":"","protocol":"http","outcome":if ok{"success"}else{"failure"},
+            "geo_country":"","device_fingerprint":"GUESTACCEPT oracle|127.0.0.0"})
+        };
+        attempts.push(attempt(source, matches!(expected, Accepted)));
+        if let Some(ip) = other {
+            attempts.push(attempt(ip, false));
+        }
+        attempts.sort_by(|a, b| {
+            (a["ip"].as_str(), a["outcome"].as_str())
+                .cmp(&(b["ip"].as_str(), b["outcome"].as_str()))
+        });
     }
-    check::same("guest effects",&wanted,after)?;
+    check::same("guest effects", &wanted, after)?;
     Ok(())
 }
 
-async fn run(method:&str,kind:&str)->Result<(),Err>{
-    let _serial=SERIAL.lock().await;
-    for public in [false,true] {
-        if kind=="gateway-cross-site-origin" && !public {continue;}
-        let Some(ctx)=Ctx::open("GUESTACCEPT").await? else{return Ok(())};
-        let result=run_in(&ctx,method,kind,public).await;
-        let cleanup=ctx.close().await;
-        result.map_err(|e|format!("{method} {kind} public={public}: {e}"))?;
+async fn run(method: &str, kind: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    for public in [false, true] {
+        if kind == "gateway-cross-site-origin" && !public {
+            continue;
+        }
+        let Some(ctx) = Ctx::open("GUESTACCEPT").await? else {
+            return Ok(());
+        };
+        let result = run_in(&ctx, method, kind, public).await;
+        let cleanup = ctx.close().await;
+        result.map_err(|e| format!("{method} {kind} public={public}: {e}"))?;
         cleanup?;
     }
     Ok(())
 }
 
-async fn run_in(ctx:&Ctx,method:&str,kind:&str,public:bool)->Result<(),Err>{
+async fn run_in(ctx: &Ctx, method: &str, kind: &str, public: bool) -> Result<(), Err> {
     let name = format!("guest-{}-{kind}", method.to_ascii_lowercase());
     let idx = CASES
         .iter()
@@ -793,20 +909,19 @@ async fn run_in(ctx:&Ctx,method:&str,kind:&str,public:bool)->Result<(),Err>{
         }
         _ => {}
     }
-    let server=auth_server(Arc::new(load(ctx,true,kind=="concurrent").await?)).await;
-    let gw=gateway(server.addr,public).await;
-    let outcome=exercise(ctx,&fx,from,method,kind,gw.addr).await;
-    let hops=
-        request(
-            gw.addr,
-            Ipv4Addr::LOCALHOST,
-            "GET",
-            "/_gateway/metrics",
-            Vec::new(),
-            &[],
-        )
-        .await
-        .map(|r| r.status==200 && setjoin_conformance::active_metrics(&r.body));
+    let server = auth_server(Arc::new(load(ctx, true, kind == "concurrent").await?)).await;
+    let gw = gateway(server.addr, public).await;
+    let outcome = exercise(ctx, &fx, from, method, kind, gw.addr).await;
+    let hops = request(
+        gw.addr,
+        Ipv4Addr::LOCALHOST,
+        "GET",
+        "/_gateway/metrics",
+        Vec::new(),
+        &[],
+    )
+    .await
+    .map(|r| r.status == 200 && setjoin_conformance::active_metrics(&r.body));
     gw.close().await;
     server.close().await;
     outcome?;
@@ -853,32 +968,51 @@ async fn exercise(
     let password = password_of(kind);
     let since = now_text(c).await?;
     let expires:String=c.query_one("SELECT to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM guest_invites WHERE id=$1 AND guest_user_id=$2",&[&fx.invite,&fx.guest]).await?.get(0);
-    let mut listener=ctx.db.listen("session_revoke").await?;
-    let mut before=guest_state(c,fx,&since,&password).await?;
-    let count=match kind {"rate-limited"=>11,"repeat"=>2,_=>1};
+    let mut listener = ctx.db.listen("session_revoke").await?;
+    let mut before = guest_state(c, fx, &since, &password).await?;
+    let count = match kind {
+        "rate-limited" => 11,
+        "repeat" => 2,
+        _ => 1,
+    };
     for index in 0..count {
-        let expected=match kind{
-            "rate-limited" if index<10=>ReplyKind::Terminal,
-            "repeat" if index==1 && method=="POST"=>ReplyKind::Terminal,
-            _=>guest_result(method,kind),
+        let expected = match kind {
+            "rate-limited" if index < 10 => ReplyKind::Terminal,
+            "repeat" if index == 1 && method == "POST" => ReplyKind::Terminal,
+            _ => guest_result(method, kind),
         };
-        let send=|ip|request(gw,ip,wire,&target,payload.clone(),&headers);
-        let (reply,source,other)=if kind=="concurrent" {
-            let first=Ipv4Addr::new(127,0,0,200);
-            let second=Ipv4Addr::new(127,0,0,201);
-            let (a,b)=tokio::join!(send(first),send(second));
-            let (a,b)=(a?,b?);
-            let (won,lost,success,failure)=if a.status==200{(a,b,first,second)}else{(b,a,second,first)};
-            check_reply(&lost,&ReplyKind::Terminal,fx,kind,&expires)?;
-            (won,success,Some(failure.to_string()))
+        let send = |ip| request(gw, ip, wire, &target, payload.clone(), &headers);
+        let (reply, source, other) = if kind == "concurrent" {
+            let first = Ipv4Addr::new(127, 0, 0, 200);
+            let second = Ipv4Addr::new(127, 0, 0, 201);
+            let (a, b) = tokio::join!(send(first), send(second));
+            let (a, b) = (a?, b?);
+            let (won, lost, success, failure) = if a.status == 200 {
+                (a, b, first, second)
+            } else {
+                (b, a, second, first)
+            };
+            check_reply(&lost, &ReplyKind::Terminal, fx, kind, &expires)?;
+            (won, success, Some(failure.to_string()))
         } else {
-            (send(from).await?,from,None)
+            (send(from).await?, from, None)
         };
-        check_reply(&reply,&expected,fx,kind,&expires)?;
-        let after=guest_state(c,fx,&since,&password).await?;
-        check_effects(fx,before,&after,&expected,kind,method,&source.to_string(),other.as_deref())?;
-        if !listener.drain(c).await?.is_empty(){return Err("unexpected guest session revocation".into())}
-        before=after;
+        check_reply(&reply, &expected, fx, kind, &expires)?;
+        let after = guest_state(c, fx, &since, &password).await?;
+        check_effects(
+            fx,
+            before,
+            &after,
+            &expected,
+            kind,
+            method,
+            &source.to_string(),
+            other.as_deref(),
+        )?;
+        if !listener.drain(c).await?.is_empty() {
+            return Err("unexpected guest session revocation".into());
+        }
+        before = after;
     }
     Ok(())
 }
@@ -1026,8 +1160,14 @@ async fn native_server_with_tarpit_window(ctx: &Ctx, minutes: i32) -> Result<Ser
     cfg.signing_alg = "ES256".into();
     cfg.dsn = ctx.db.dsn.clone();
     cfg.threat.tarpit_window_mins = minutes;
-    let exec =
-        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().ok_or("guest request pool requires DB_APP_DSN")?, 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(
+        ctx.db
+            .app
+            .as_deref()
+            .ok_or("guest request pool requires DB_APP_DSN")?,
+        4,
+    )
+    .unwrap();
     let server = AuthServer::load(exec, cfg)
         .await?
         .with_threat_gate(&ctx.db.dsn)
@@ -1420,9 +1560,9 @@ async fn deadline(ctx: &Ctx) -> Result<(), Err> {
     let worker =
         setjoin_pg::AdminWorkerPool::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
             .unwrap();
-    let server = auth_server(
-        Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),
-    )
+    let server = auth_server(Arc::new(
+        load(ctx, false, false).await?.with_guest_worker(worker),
+    ))
     .await;
     let receipts = common::receipt_ids(&ctx.c).await;
     let probe = ctx.db.connect().await?;
@@ -1484,7 +1624,9 @@ async fn toggles_follow_login(ctx: &Ctx) -> Result<(), Err> {
     let mut result: Result<(), Err> = Ok(());
     for (i, key) in TOGGLES.into_iter().enumerate() {
         let fx = seed(ctx, "valid").await?;
-        let from = Ipv4Addr::new(127, 0, 0, 160 + i as u8);
+        // Each failed login also increments the peer's mandatory lockout.
+        let [.., high, low] = fx.guest.to_be_bytes();
+        let from = Ipv4Addr::new(127, 160 + i as u8, high, low);
         set_toggle(&ctx.c, key, Some(true)).await?;
         // Both guest-invite POST (#349b) and /auth/login (#350/#351/#357) handle
         // all three toggles natively without forwarding to Go.
@@ -1500,7 +1642,9 @@ async fn toggles_follow_login(ctx: &Ctx) -> Result<(), Err> {
         .await?;
         let (target, payload) = shape("POST", "success", &fx.token);
         let guest = request(server.addr, from, "POST", &target, payload, &[]).await?;
-        let login_body = json!({ "email": "nobody@guestaccept.test", "password": "x" });
+        // Keep failed-login lockout keys separate across cases and repeated runs.
+        let unknown = format!("nobody-{}@guestaccept.test", fx.guest);
+        let login_body = json!({ "email": unknown, "password": "x" });
         let login = request(
             server.addr,
             from,
@@ -1512,19 +1656,16 @@ async fn toggles_follow_login(ctx: &Ctx) -> Result<(), Err> {
         .await?;
         set_toggle(&ctx.c, key, Some(false)).await?;
         server.close().await;
-        // Native admission, no Go forward: 401 for the unknown user. Only
-        // feature.rate_limit mounts /auth/login threat admission in load(ctx, false, false),
-        // so only that toggle writes a http failure row in auth_attempts.
+        // Login always records a failed attempt, even with rate limiting disabled.
         let login_rows: i64 = ctx
             .c
             .query_one(
-                "SELECT count(*) FROM auth_attempts WHERE source_ip=$1::text::inet AND target_username='nobody@guestaccept.test' AND protocol='http' AND outcome='failure' AND occurred_at >= $2::text::timestamptz",
-                &[&from.to_string(), &since],
+                "SELECT count(*) FROM auth_attempts WHERE source_ip=$1::text::inet AND target_username=$3 AND protocol='http' AND outcome='failure' AND occurred_at >= $2::text::timestamptz",
+                &[&from.to_string(), &since, &unknown],
             )
             .await?
             .get(0);
-        let want_login_rows = if key == "feature.rate_limit" { 1 } else { 0 };
-        let login_ok = login.status == 401 && login_rows == want_login_rows;
+        let login_ok = login.status == 401 && login_rows == 1;
         let guest_rows: i64 = ctx
             .c
             .query_one(
@@ -1541,7 +1682,7 @@ async fn toggles_follow_login(ctx: &Ctx) -> Result<(), Err> {
             || get.status != 200
         {
             result = Err(format!(
-                "{key}: guest {} (rows {guest_rows}, status {}) login {} get {}",
+                "{key}: guest {} (rows {guest_rows}, status {}) login {} (rows {login_rows}) get {}",
                 guest.status, state["guests"][0]["status"], login.status, get.status
             )
             .into());
@@ -1714,9 +1855,9 @@ async fn without_bypassrls(ctx: &Ctx) -> Result<(), Err> {
     let worker = setjoin_pg::AdminWorkerPool::from_dsn(&app, 2).unwrap();
     let worker_db = setjoin_pg::AuthDb::from_pools(worker_app, worker.clone());
     let ready = setjoin_identity::guest_invite::readiness(&worker_db).await;
-    let server = auth_server(
-        Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),
-    )
+    let server = auth_server(Arc::new(
+        load(ctx, false, false).await?.with_guest_worker(worker),
+    ))
     .await;
     let get = request(
         server.addr,

@@ -268,6 +268,16 @@ mod tests {
             NormalizedQuery::parse("abc\0def"),
             Err(QueryValidationError::ControlCharacter)
         );
+        for control in '\u{7f}'..='\u{9f}' {
+            assert_eq!(
+                NormalizedQuery::parse(&format!("abc{control}def")),
+                Err(QueryValidationError::ControlCharacter)
+            );
+        }
+        assert_eq!(
+            NormalizedQuery::parse("abc\tdef\n").map(|q| q.terms().to_vec()),
+            Ok(vec!["abc".to_owned(), "def".to_owned()])
+        );
     }
 
     #[test]
@@ -384,6 +394,376 @@ mod tests {
                 batch.keys
             );
         }
+    }
+
+    #[tokio::test]
+    async fn online_rebuild_accepts_live_upserts_but_rejects_superseded_staging() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let live = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let base = live.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let rebuild = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let mut staging = rebuild.begin_rebuild().expect("stage");
+        let stale = rebuild.begin_rebuild().expect("competing rebuild");
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        staging.add_batch(std::slice::from_ref(&doc)).expect("add");
+        live.upsert_batch(std::slice::from_ref(&doc))
+            .await
+            .expect("live upsert");
+        let updated = live.current_manifest().expect("updated");
+        assert_eq!(updated.epoch, base.epoch);
+        assert!(updated.generation > base.generation);
+        assert_ne!(updated.watermark_ts, base.watermark_ts);
+
+        let published = rebuild.commit_rebuild_online(staging, None).expect("swap");
+        assert!(published.epoch > updated.epoch);
+        assert!(published.generation > updated.generation);
+        assert!(matches!(
+            rebuild.commit_rebuild_online(stale, None),
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(published));
+        assert!(reopened.contains_doc_key(&doc.key).expect("staged key"));
+    }
+
+    #[tokio::test]
+    async fn read_only_reload_preserves_retained_epochs_and_refuses_writes() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let first = writer.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let reader = TantivySearchEngine::open_read_only(cfg).expect("verify");
+        let stage = writer.begin_rebuild().expect("stage");
+        let next = writer.commit_rebuild_online(stage, None).expect("publish");
+        let current = std::fs::read(writer.current_manifest_path()).expect("CURRENT");
+
+        assert!(reader.reload_if_disk_epoch_advanced().expect("reload"));
+        assert_eq!(reader.inspect_epoch().expect("inspect").epoch, next.epoch);
+        assert!(writer.epoch_dir_path(first.epoch).is_dir());
+        assert_eq!(reader.garbage_collect_stale_epochs(), 0);
+        assert!(matches!(
+            reader.begin_rebuild(),
+            Err(SearchError::Unavailable(_))
+        ));
+        assert!(matches!(
+            reader.commit_generation().await,
+            Err(SearchError::Unavailable(_))
+        ));
+        assert_eq!(reader.try_load_current().expect("read CURRENT"), next);
+        assert_eq!(
+            std::fs::read(writer.current_manifest_path()).expect("CURRENT"),
+            current
+        );
+        assert!(writer.epoch_dir_path(first.epoch).is_dir());
+    }
+
+    #[tokio::test]
+    async fn online_rebuild_cannot_restore_a_purge_after_another_writer_commits() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let live = TantivySearchEngine::open_or_degraded(cfg.clone());
+        live.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let rebuild = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        live.upsert_batch(std::slice::from_ref(&doc))
+            .await
+            .expect("index");
+        let mut staging = rebuild.begin_rebuild().expect("stage");
+        staging.add_batch(std::slice::from_ref(&doc)).expect("add");
+        live.evict_and_compact(std::slice::from_ref(&doc.key))
+            .await
+            .expect("purge");
+        let fresh = rebuild.begin_rebuild().expect("stage after purge");
+        rebuild.commit_generation().await.expect("advance");
+        let current = rebuild.current_manifest().expect("current");
+        assert!(matches!(
+            rebuild.commit_rebuild_online(staging, None),
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(current));
+        assert!(!reopened.contains_doc_key(&doc.key).expect("purged key"));
+        rebuild
+            .commit_rebuild_online(fresh, None)
+            .expect("post-purge staging used the on-disk counter");
+    }
+
+    #[tokio::test]
+    async fn queued_upserts_cannot_restore_a_purge_in_the_same_epoch() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let live = TantivySearchEngine::open_or_degraded(cfg.clone());
+        live.rebuild_epoch(&[], 1, None).expect("initial epoch");
+        let peer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        let docs = std::slice::from_ref(&doc);
+        let queued = live.upsert_batch(docs);
+        live.commit_generation().await.expect("advance");
+        assert_eq!(queued.await.expect("ordinary generation change"), 1);
+
+        let before_hydration = live.upsert_fence();
+        let local = live.upsert_batch(docs);
+        let remote = peer.upsert_batch(docs);
+        live.evict_and_compact(std::slice::from_ref(&doc.key))
+            .await
+            .expect("purge");
+        let purged = live.current_manifest().expect("purged");
+        assert!(matches!(local.await, Err(SearchError::Unavailable(_))));
+        assert!(matches!(remote.await, Err(SearchError::Unavailable(_))));
+        assert!(matches!(
+            live.upsert_batch_fenced(docs, None, before_hydration).await,
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(purged.clone()));
+        assert!(!reopened.contains_doc_key(&doc.key).expect("purged key"));
+        assert!(peer.reload_if_disk_epoch_advanced().expect("refresh"));
+        assert_eq!(peer.current_manifest(), Some(purged));
+    }
+
+    #[tokio::test]
+    async fn ingest_counts_the_full_body_before_cloning_the_batch() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let mut doc = mail_doc(4, 1, "", None, vec![], vec![], false);
+        doc.body = Some("a".repeat(MAX_INFLIGHT_BYTES + 1));
+        assert!(matches!(
+            engine.upsert_batch(&[doc]).await,
+            Err(SearchError::Unavailable(reason)) if reason.contains("MAX_INFLIGHT_BYTES")
+        ));
+        assert!(!engine.current_manifest_path().exists());
+    }
+
+    #[tokio::test]
+    async fn readers_follow_same_epoch_commits_and_reject_generation_rollback() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let base = writer.rebuild_epoch(&[], 1, None).expect("publish");
+        let reader = TantivySearchEngine::open_read_only(cfg).expect("reader");
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        writer
+            .upsert_batch(std::slice::from_ref(&doc))
+            .await
+            .expect("index");
+        let updated = writer.current_manifest().expect("updated");
+        assert_eq!(updated.epoch, base.epoch);
+        assert!(updated.generation > base.generation);
+        assert!(reader.load_snapshot().is_some());
+        assert_eq!(reader.current_manifest(), Some(updated.clone()));
+        assert!(reader.contains_doc_key(&doc.key).expect("indexed key"));
+
+        let previous = serde_json::to_vec(&base).expect("json");
+        std::fs::write(writer.current_manifest_path(), previous).expect("restore old manifest");
+        assert!(reader.load_snapshot().is_none());
+        assert!(matches!(
+            writer.try_load_current(),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert!(matches!(
+            writer.commit_generation().await,
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert_eq!(writer.current_manifest(), Some(updated));
+    }
+
+    #[tokio::test]
+    async fn readers_reject_unfinished_and_regressed_purge_manifests() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let writer = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let base = writer.rebuild_epoch(&[], 1, None).expect("publish");
+        let reader = TantivySearchEngine::open_read_only(cfg).expect("reader");
+        let write = |m: &EpochManifest| {
+            let json = serde_json::to_vec(m).expect("json");
+            std::fs::write(writer.current_manifest_path(), json).expect("write manifest");
+        };
+        let mut dirty = base.clone();
+        dirty.purge_count += 1;
+        dirty.clean_shutdown = false;
+        write(&dirty);
+        assert!(reader.load_snapshot().as_ref().is_none());
+        assert_eq!(reader.current_manifest(), Some(base.clone()));
+        let recovered = writer.try_load_current().expect("recover");
+        assert!(reader.reload_if_disk_epoch_advanced().expect("refresh"));
+        write(&base);
+        assert!(reader.load_snapshot().as_ref().is_none());
+        assert!(writer.load_snapshot().as_ref().is_none());
+        assert_eq!(writer.current_manifest(), Some(recovered));
+        assert!(matches!(
+            writer.commit_generation().await,
+            Err(SearchError::CorruptIndex(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshots_and_incremental_writes_reject_same_epoch_schema_drift() {
+        let dir = TempDir::new().expect("tempdir");
+        let engine = TantivySearchEngine::open_or_degraded(SearchConfig {
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        });
+        let mut manifest = engine.rebuild_epoch(&[], 1, None).expect("publish");
+        manifest.schema_hash.push('0');
+        let current = serde_json::to_vec(&manifest).expect("json");
+        std::fs::write(engine.current_manifest_path(), &current).expect("change schema");
+        assert!(engine.load_snapshot().as_ref().is_none());
+        assert!(matches!(
+            engine.commit_generation().await,
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert_eq!(
+            std::fs::read(engine.current_manifest_path()).expect("read"),
+            current
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_epoch_or_generation_preserves_the_published_index() {
+        let doc = mail_doc(4, 1, "invoice", None, vec![], vec![], false);
+        let docs = std::slice::from_ref(&doc);
+        for max_epoch in [false, true] {
+            let dir = TempDir::new().expect("tempdir");
+            let cfg = SearchConfig {
+                tier2_enabled: true,
+                index_dir: dir.path().to_owned(),
+                ..SearchConfig::default()
+            };
+            let engine = TantivySearchEngine::open_or_degraded(cfg.clone());
+            let manifest = if max_epoch {
+                let mut staging = engine.begin_rebuild_at_min_epoch(u64::MAX).expect("stage");
+                staging.add_batch(docs).expect("add");
+                engine.commit_rebuild(staging, None).expect("publish")
+            } else {
+                let manifest = engine.rebuild_epoch(docs, u64::MAX, None).expect("publish");
+                assert!(matches!(
+                    engine.delete_batch(std::slice::from_ref(&doc.key)).await,
+                    Err(SearchError::Unavailable(_))
+                ));
+                manifest
+            };
+            assert!(matches!(
+                engine.rebuild_epoch(&[], 0, None),
+                Err(SearchError::Unavailable(_))
+            ));
+            let staging = engine.begin_rebuild().expect("stage");
+            assert!(matches!(
+                engine.commit_rebuild(staging, None),
+                Err(SearchError::Unavailable(_))
+            ));
+            let reopened = TantivySearchEngine::open_or_degraded(cfg);
+            assert_eq!(reopened.current_manifest(), Some(manifest));
+            assert!(reopened.contains_doc_key(&doc.key).expect("original key"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unloaded_writer_cannot_skip_deletes_or_replace_a_published_epoch() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let stale = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let doc = mail_doc(1, 1, "original", None, vec![], vec![], false);
+        let published = TantivySearchEngine::open_or_degraded(cfg.clone())
+            .rebuild_epoch(std::slice::from_ref(&doc), 1, None)
+            .expect("publish");
+        assert!(matches!(
+            stale.delete_batch(std::slice::from_ref(&doc.key)).await,
+            Err(SearchError::Unavailable(_))
+        ));
+        let other = mail_doc(1, 2, "other", None, vec![], vec![], false);
+        assert!(matches!(
+            stale.upsert_batch(&[other]).await,
+            Err(SearchError::Unavailable(_))
+        ));
+        let reopened = TantivySearchEngine::open_read_only(cfg).expect("reopen");
+        assert_eq!(reopened.current_manifest(), Some(published));
+        assert!(reopened.contains_doc_key(&doc.key).expect("original key"));
+    }
+
+    #[test]
+    fn online_rebuild_rejects_staging_from_a_different_index() {
+        let dir = TempDir::new().expect("tempdir");
+        let open = |name: &str| {
+            TantivySearchEngine::open_or_degraded(SearchConfig {
+                tier2_enabled: true,
+                index_dir: dir.path().join(name),
+                ..SearchConfig::default()
+            })
+        };
+        let source = open("source");
+        let target = open("target");
+        let staging = source.begin_rebuild().expect("source stage");
+        let local = target.begin_rebuild().expect("target stage");
+        assert!(matches!(
+            target.commit_rebuild_online(staging, None),
+            Err(SearchError::Unavailable(_))
+        ));
+        assert!(!target.current_manifest_path().exists());
+        target.commit_rebuild_online(local, None).expect("publish");
+    }
+
+    #[test]
+    fn epoch_cleanup_preserves_disk_index_when_current_is_unreadable() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = SearchConfig {
+            tier2_enabled: true,
+            index_dir: dir.path().to_owned(),
+            ..SearchConfig::default()
+        };
+        let stale = TantivySearchEngine::open_or_degraded(cfg.clone());
+        let published = TantivySearchEngine::open_or_degraded(cfg)
+            .rebuild_epoch(&[], 1, None)
+            .expect("publish");
+        let staging = stale.begin_rebuild().expect("stage");
+        std::fs::write(stale.current_manifest_path(), b"{").expect("truncate manifest");
+        assert_eq!(stale.garbage_collect_stale_epochs(), 0);
+        assert!(matches!(
+            stale.commit_rebuild_online(staging, None),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert!(matches!(
+            stale.begin_rebuild(),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert!(matches!(
+            stale.rebuild_epoch(&[], 1, None),
+            Err(SearchError::CorruptIndex(_))
+        ));
+        assert_eq!(
+            std::fs::read(stale.current_manifest_path()).expect("read"),
+            b"{"
+        );
+        assert!(stale.epoch_dir_path(published.epoch).is_dir());
     }
 
     #[tokio::test]
@@ -752,6 +1132,7 @@ mod tests {
 
         // Corrupt CURRENT JSON on disk -> fresh open degrades cleanly to Tier-1!
         std::fs::write(dir.path().join("CURRENT"), b"{corrupt json").expect("corrupt CURRENT");
+        assert!(engine.load_snapshot().as_ref().is_none());
         let reopened = Arc::new(TantivySearchEngine::open_or_degraded(cfg.clone()));
         assert!(!reopened.health().is_healthy());
 
@@ -885,6 +1266,47 @@ mod tests {
         assert!(timed_out.degraded);
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 6);
         t2.set_inject_delay_ms(0);
+    }
+
+    #[tokio::test]
+    async fn overfetch_rejects_oversized_batches_and_bounds_fallback_pages() {
+        let engine = Tier1PgSearchEngine::new(
+            PgSearchCapabilities::default(),
+            Arc::new(|query: &CandidateQuery| {
+                let count = query.effective_limit() + 1;
+                Box::pin(async move {
+                    let key = DocumentKey::Mail {
+                        mailbox_id: 4,
+                        id: 1,
+                        received_at: Timestamp::UNIX_EPOCH,
+                    };
+                    Ok(CandidateBatch {
+                        keys: vec![key; count],
+                        generation: 1,
+                        continuation: None,
+                        tier: SearchTier::Tier2Tantivy,
+                        degraded: false,
+                    })
+                })
+            }),
+        );
+        let mut query = mail_query(4, "invoice");
+        for metadata_only in [false, true] {
+            query.metadata_only = metadata_only;
+            let page = execute_overfetch_page(
+                &engine,
+                &query,
+                2,
+                |_| async { Ok(vec![99]) },
+                || async { Ok(vec![1, 2, 3]) },
+            )
+            .await
+            .expect("bounded fallback");
+            assert_eq!(page.items, [1, 2]);
+            assert_eq!(page.tier, SearchTier::Tier1Pg);
+            assert_eq!(page.degraded, !metadata_only);
+            assert_eq!(page.inspected_candidates, 0);
+        }
     }
 
     #[tokio::test]
@@ -1163,6 +1585,20 @@ mod tests {
         .is_ok());
 
         // Outside ±30s replay window -> rejected
+        for (clock, timestamp) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN)] {
+            assert_eq!(
+                verify_rpc_request(
+                    secret,
+                    "POST",
+                    INTERNAL_SEARCH_CANDIDATES_PATH,
+                    Some(&timestamp.to_string()),
+                    None,
+                    body,
+                    clock,
+                ),
+                Err(RpcAuthError::TimestampOutOfWindow)
+            );
+        }
         assert_eq!(
             verify_rpc_request(
                 secret,

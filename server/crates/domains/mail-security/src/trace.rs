@@ -10,7 +10,7 @@ use super::{done, invalid, s, signed_decimal, sql};
 use setjoin_authz::principals::{AdminPermissionProof, ReadCapability, TxFactory};
 use setjoin_http_wire::input::compact_jsonb as compact;
 use setjoin_pg::{Row, StatementFailure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Trace limits outside 1 through 200 fall back to 50 rows.
 pub fn page(limit: &str, offset: &str) -> (i64, i64) {
@@ -465,10 +465,12 @@ pub async fn timeline(
     let rcpts: Vec<String> = row.try_get(4).map_err(bad)?;
     let queued: String = row.try_get(5).map_err(bad)?;
     let pk: Option<i64> = row.try_get(6).map_err(bad)?;
+    // A hold retains the original timestamp for recovery only.
+    let next = (status != "uncertain").then_some(next);
     out += &format!(
         "\"queue\":{{\"status\":{},\"attemptCount\":{attempts},\"nextAttemptAt\":{},\"lastError\":{},\"rcptAddrs\":[{}],\"queuedAt\":{}}},\"multiRecipient\":{}",
         s(&status),
-        s(&next),
+        opt_str(&next),
         opt_str(&last),
         rcpts.iter().map(|r| s(r)).collect::<Vec<_>>().join(","),
         s(&queued),
@@ -481,7 +483,7 @@ pub async fn timeline(
         let (recipients, expired) = if latest.is_empty() && is_terminal(&overall) {
             (vec![], true)
         } else {
-            let mut list = recipients(&rcpts, latest, history, None, None);
+            let mut list = recipients(&rcpts, latest, history, None, None, &overall);
             sort_problems_first(&mut list);
             (list, false)
         };
@@ -523,28 +525,45 @@ fn recipients(
     mut history: HashMap<String, Vec<Attempt>>,
     delivered: Option<&String>,
     next: Option<&String>,
+    overall: &str,
 ) -> Vec<Recipient> {
+    // History is keyed by address, while settlement retains recipient positions.
+    // Attach each diagnostic once. Only the settled queue can speak for another copy.
+    let mut seen = HashSet::new();
     emails
         .iter()
         .map(|email| {
-            let attempts = history.remove(email).unwrap_or_default();
+            let report = latest.get_mut(email);
+            let first = report.is_some() && seen.insert(email);
+            let status = match (overall, report.as_ref()) {
+                ("uncertain", _) => "uncertain",
+                ("bounced", _) => "bounced",
+                // Accepted copies have already left the retry vector. Admin
+                // retry changes deferred to pending (shown as queued).
+                ("deferred" | "queued", Some(_)) => "deferred",
+                ("delivered", Some(l)) if l.outcome == "accepted" => "delivered",
+                (_, Some(l)) if first => recipient_status(&l.outcome),
+                _ => "queued",
+            };
             let mut r = Recipient {
                 email: email.clone(),
-                status: "queued",
+                status,
                 mx_host: None,
                 delivered_at: None,
                 next_attempt_at: None,
                 code: None,
                 text: None,
-                attempts,
+                attempts: history.remove(email).unwrap_or_default(),
             };
-            if let Some(l) = latest.remove(email) {
-                r.status = recipient_status(&l.outcome);
-                r.mx_host = l.mx_host;
-                r.code = l.code;
-                r.text = l.text;
+            if let Some(l) = report {
+                // Keep an earlier ACK in the history, never as the reason for a retry or bounce.
+                if l.outcome != "accepted" || !matches!(r.status, "deferred" | "bounced") {
+                    r.mx_host = l.mx_host.take();
+                    r.code = l.code.take();
+                    r.text = l.text.take();
+                }
                 if r.status == "delivered" {
-                    r.delivered_at = delivered.cloned().or(Some(l.at));
+                    r.delivered_at = delivered.cloned().or_else(|| first.then(|| l.at.clone()));
                 }
                 if r.status == "deferred" {
                     r.next_attempt_at = next.cloned();
@@ -673,7 +692,14 @@ pub async fn outbound(
             // list is sorted below).
             latest.keys().cloned().collect()
         };
-        let mut list = recipients(&emails, latest, history, delivered.as_ref(), next.as_ref());
+        let mut list = recipients(
+            &emails,
+            latest,
+            history,
+            delivered.as_ref(),
+            next.as_ref(),
+            &overall,
+        );
         sort_problems_first(&mut list);
         list
     };
@@ -709,6 +735,147 @@ fn derive_overall(list: &[Recipient]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ATTEMPTED: &str = "2026-01-01T01:00:00Z";
+    const SETTLED: &str = "2026-01-01T01:00:01Z";
+    const RETRY: &str = "2026-01-01T01:01:00Z";
+
+    // Pick the first reply so rotating the input exercises each latest outcome.
+    // The mounted route tests check the database order for a shared attempt number.
+    fn repeated_trace(overall: &str, replies: &[(&str, i32)], user: bool) -> Vec<Recipient> {
+        let email = "same@dest.test".to_owned();
+        let attempts = replies
+            .iter()
+            .map(|&(outcome, code)| Attempt {
+                n: 1,
+                at: ATTEMPTED.to_owned(),
+                mx_host: Some("mx.dest.test".to_owned()),
+                code: (code != 0).then_some(code),
+                text: Some(outcome.to_owned()),
+                outcome: outcome.to_owned(),
+                tls: true,
+            })
+            .collect::<Vec<_>>();
+        let latest = attempts.first().map(|a| Latest {
+            mx_host: a.mx_host.clone(),
+            code: a.code,
+            text: a.text.clone(),
+            at: a.at.clone(),
+            outcome: a.outcome.clone(),
+        });
+        let terminal = matches!(overall, "delivered" | "bounced");
+        let delivered = (terminal && user).then(|| SETTLED.to_owned());
+        let next = user.then(|| RETRY.to_owned());
+        recipients(
+            &[email.clone(), email.clone()],
+            latest.into_iter().map(|l| (email.clone(), l)).collect(),
+            HashMap::from([(email, attempts)]),
+            delivered.as_ref(),
+            next.as_ref(),
+            overall,
+        )
+    }
+
+    #[test]
+    fn partial_delivery_shows_only_remaining_copies_as_retrying() {
+        // smtp_outbound_settle retains both failed positions. An admin retry
+        // switches the row to pending without erasing the recorded attempts.
+        for overall in ["deferred", "queued"] {
+            for user in [true, false] {
+                let mut replies = [("accepted", 250), ("deferred", 451), ("rejected", 550)];
+                for _ in 0..replies.len() {
+                    let rows = repeated_trace(overall, &replies, user);
+                    assert_eq!(rows.len(), 2);
+                    for row in &rows {
+                        assert_eq!(row.status, "deferred");
+                        assert_eq!(row.delivered_at, None);
+                        assert_eq!(row.next_attempt_at.as_deref(), user.then_some(RETRY));
+                        assert_ne!(row.code, Some(250));
+                    }
+                    let code = replies[0].1;
+                    assert_eq!(rows[0].code, (code != 250).then_some(code));
+                    let codes: Vec<_> = rows[0].attempts.iter().map(|a| a.code).collect();
+                    assert_eq!(codes, replies.map(|(_, code)| Some(code)));
+                    assert!(rows[1].attempts.is_empty());
+                    assert_eq!(rows[1].code, None);
+                    replies.rotate_left(1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_bounce_ends_retries_even_after_a_temporary_failure() {
+        // An admin bounce leaves the prior next_attempt_at and SMTP history intact.
+        for user in [true, false] {
+            for reply in [("accepted", 250), ("deferred", 451), ("error", 0)] {
+                let rows = repeated_trace("bounced", &[reply], user);
+                assert_eq!(rows[0].attempts[0].outcome, reply.0);
+                assert!(rows.iter().all(|r| r.status == "bounced"
+                    && r.code != Some(250)
+                    && r.delivered_at.is_none()
+                    && r.next_attempt_at.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_acceptance_requires_settlement_and_does_not_duplicate_diagnostics() {
+        let replies = [("accepted", 250), ("accepted", 250)];
+        for user in [true, false] {
+            let rows = repeated_trace("delivered", &replies, user);
+            assert_eq!(rows.len(), 2);
+            for row in &rows {
+                assert_eq!(row.status, "delivered");
+                assert_eq!(row.next_attempt_at, None);
+            }
+            assert_eq!(rows[0].attempts.len(), 2);
+            let first = if user { SETTLED } else { ATTEMPTED };
+            assert_eq!(rows[0].delivered_at.as_deref(), Some(first));
+            assert_eq!(rows[1].delivered_at.as_deref(), user.then_some(SETTLED));
+            assert!(rows[1].attempts.is_empty());
+            assert_eq!(rows[1].mx_host, None);
+        }
+        let sending = repeated_trace("sending", &replies[..1], false);
+        assert_eq!(sending[0].status, "delivered");
+        assert_eq!(sending[1].status, "queued");
+        let pending = repeated_trace("queued", &[], true);
+        for row in pending {
+            assert_eq!(row.status, "queued");
+            assert_eq!(row.next_attempt_at, None);
+        }
+    }
+
+    #[test]
+    fn uncertain_hold_never_projects_a_retry_or_a_previous_acceptance() {
+        let email = "same@dest.test".to_owned();
+        let at = "2026-01-01T01:00:00Z".to_owned();
+        for outcome in ["accepted", "error", "deferred", "rejected"] {
+            let latest = HashMap::from([(
+                email.clone(),
+                Latest {
+                    mx_host: Some("mx.dest.test".to_owned()),
+                    code: None,
+                    text: Some("previous attempt".to_owned()),
+                    at: at.clone(),
+                    outcome: outcome.to_owned(),
+                },
+            )]);
+            let held = recipients(
+                &[email.clone(), email.clone()],
+                latest,
+                HashMap::new(),
+                Some(&at),
+                Some(&at),
+                "uncertain",
+            );
+            assert_eq!(held.len(), 2);
+            assert_eq!(held[0].text.as_deref(), Some("previous attempt"));
+            assert!(held.iter().all(|r| r.status == "uncertain"
+                && r.delivered_at.is_none()
+                && r.next_attempt_at.is_none()));
+        }
+    }
 
     #[test]
     fn page_follows_parse_limit_offset() {

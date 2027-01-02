@@ -101,6 +101,37 @@ describe('SharedMailboxAccessPanel', () => {
 		expect(grant()).toBeEnabled();
 	});
 
+	it('refuses a grant when an existing address becomes invalid before permission selection', async () => {
+		const grants = mailbox.grants.map(grant => ({ ...grant }));
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'lee@example.test' } });
+		Object.assign(grants[1], { email: null });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'SendAs' } });
+		await fireEvent.click(grant());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not save');
+	});
+
+	it('refuses a duplicate permission added in place before submission', async () => {
+		const grants = mailbox.grants.slice();
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'lee@example.test' } });
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'SendAs' } });
+		expect(grant()).toBeEnabled();
+		grants.push({ userId: 9, email: 'Lee@example.test', permission: 'SendAs' });
+		await fireEvent.click(grant());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not save');
+	});
+
+	it('withholds ambiguous revoke targets for the same address and permission', () => {
+		const grants = [...mailbox.grants, { ...mailbox.grants[1], userId: 9 }];
+		mountPanel({ ...mailbox, grants });
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
 	it('names the affected grant, restores focus on Escape and revokes only on confirmation', async () => {
 		const { onChange } = mountPanel();
 		const trigger = removeSendAs();
@@ -123,6 +154,18 @@ describe('SharedMailboxAccessPanel', () => {
 		});
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(screen.getByRole('heading', { name: 'Delegate access' })).toHaveFocus();
+	});
+
+	it('refuses a revoke when the delegate changed in place after confirmation opened', async () => {
+		const grants = mailbox.grants.map(grant => ({ ...grant }));
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		await fireEvent.click(removeSendAs());
+		const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove access' });
+		grants[1].userId = 9;
+		await fireEvent.click(confirm);
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not save');
 	});
 
 	it('drops confirmation when the grant disappears or editing rights change', async () => {
@@ -204,6 +247,29 @@ describe('SharedMailboxAccessPanel', () => {
 		await rerender({ mailbox, readOnly: false, onChange: undefined });
 		expect(screen.getByRole('table')).toBeVisible();
 		for (const radio of screen.getAllByRole('radio')) expect(radio).toBeDisabled();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('withholds all sharing controls when a grant row is missing', () => {
+		const grants = mailbox.grants.slice();
+		grants.length++;
+		mountPanel({ ...mailbox, grants });
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it.each(['tag', 'sent copy'])('withdraws the %s write when a grant becomes invalid in place', async action => {
+		const grants = mailbox.grants.map(grant => ({ ...grant }));
+		const { onChange } = mountPanel({ ...mailbox, grants });
+		if (action === 'sent copy') {
+			await fireEvent.click(screen.getByRole('radio', { name: 'Shared mailbox only' }));
+		}
+		grants[1].userId = 0;
+		await fireEvent.click(action === 'tag' ? screen.getByRole('switch') : save());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('switch')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 

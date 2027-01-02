@@ -168,6 +168,80 @@ describe('GridPivotPanel', () => {
 		expect(status()).toHaveTextContent('Settings applied.');
 	});
 
+	it.each(['SUM', 'MAX'] as const)('clears a failed %s submission only when the host publishes it', async aggregation => {
+		const { onApply, rerender } = setup();
+		if (aggregation !== config.aggregation) {
+			await fireEvent.change(select('Summarize by'), { target: { value: aggregation } });
+		}
+		onApply.mockRejectedValueOnce(new Error('Apply failed'));
+		await fireEvent.click(action());
+		expect(status()).toHaveTextContent('Please try again.');
+		await rerender({ workbook: { ...workbook } });
+		expect(status()).toHaveTextContent('Please try again.');
+		await rerender({ config: { ...config, aggregation } });
+		expect(status()).toHaveTextContent('Ready to apply');
+		expect(action()).toBeEnabled();
+		expect(onApply).toHaveBeenCalledExactlyOnceWith({ ...config, aggregation });
+	});
+
+	it('keeps one apply in flight while workbook refreshes revalidate the same draft', async () => {
+		const { onApply, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onApply.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(action());
+		await rerender({ workbook: { ...workbook, dependencies: [{ output: 'Sales!B2', inputs: ['Report!C4'] }] } });
+		expect(status()).toHaveTextContent('Circular reference');
+		await rerender({ workbook: { ...workbook } });
+		expect(status()).toHaveTextContent('Applying settings');
+		expect(range('Chart values')).toBeDisabled();
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onApply).toHaveBeenCalledOnce();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(status()).toHaveTextContent('Settings applied.');
+		expect(action()).toBeDisabled();
+	});
+
+	it('preserves edits and the apply lock across equivalent configuration snapshots', async () => {
+		const { onApply, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onApply.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(range('Chart values'), { target: { value: 'Report!C2:C6' } });
+		await rerender({ config: { ...config } });
+		expect(range('Chart values')).toHaveValue('Report!C2:C6');
+		await fireEvent.click(action());
+		const { chartValues, ...rest } = config;
+		await rerender({ config: { chartValues, ...rest } });
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onApply).toHaveBeenCalledExactlyOnceWith({ ...config, chartValues: 'Report!C2:C6' });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(status()).toHaveTextContent('Settings applied.');
+	});
+
+	it('keeps Apply locked when the host publishes the submitted changes before resolving', async () => {
+		const { onApply, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onApply.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(range('Chart values'), { target: { value: 'Report!C2:C6' } });
+		await fireEvent.click(action());
+		const { chartValues, ...rest } = onApply.mock.calls[0][0];
+		await rerender({ config: { chartValues, ...rest } });
+		expect(status()).toHaveTextContent('Applying settings');
+		expect(action()).toBeDisabled();
+		await fireEvent.click(action());
+		expect(onApply).toHaveBeenCalledExactlyOnceWith({ ...config, chartValues: 'Report!C2:C6' });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(status()).toHaveTextContent('Settings applied.');
+		expect(action()).toBeDisabled();
+	});
+
 	it('ignores a late completion after the host replaces the configuration', async () => {
 		const { onApply, rerender } = setup();
 		let finish!: () => void;
@@ -175,6 +249,7 @@ describe('GridPivotPanel', () => {
 		onApply.mockReturnValueOnce(request);
 		await fireEvent.click(action());
 		await rerender({ config: { ...config, aggregation: 'MAX' } });
+		expect(action()).toBeEnabled();
 		finish();
 		await request;
 		await tick();

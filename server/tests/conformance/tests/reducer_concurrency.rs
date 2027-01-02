@@ -58,6 +58,7 @@ async fn cleanup_account(c: &Client, acct: &Account) -> Result<(), BoxError> {
         "DELETE FROM login_events WHERE user_id = $1",
         "DELETE FROM outbound_queue_hot WHERE mailbox_id = $1",
         "DELETE FROM outbound_queue WHERE mailbox_id = $1",
+        "DELETE FROM webhook_publications WHERE subject_mailbox_id = $1",
     ] {
         let param = if sql.contains("mailbox_id") {
             acct.mailbox
@@ -591,14 +592,19 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
         let ext_env = r#"["ext-sink@remote.invalid"]"#;
         let empty_json = "[]";
 
+        // Connect before entering the barrier so a failed checkout cannot
+        // strand seven other waiters. Both paths use the runtime worker role.
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            workers.push(smtp_racer(&db).await?);
+        }
         let run_send_limit = |idx: u32, use_smtp_wrapper: bool| {
-            let db = &db;
+            let client = &workers[idx as usize];
             let barrier = Arc::clone(&barrier_send);
             let sender_user = sender.user;
             let sender_mb = sender.mailbox;
             let from_addr = sender_email.clone();
             async move {
-                let client = db.connect().await?;
                 let raw_ref = format!("race/raw/{idx}");
                 let msg_id = format!("<race-send-{idx}@local.test>");
                 let subject = format!("Race Send {idx}");
@@ -657,11 +663,8 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
                 };
                 match res {
                     Ok(rows) => {
-                        let id: Option<i64> = rows
-                            .into_iter()
-                            .next()
-                            .ok_or_else(|| format!("missing {label} row"))?
-                            .get(0);
+                        assert_eq!(rows.len(),1,"{label} must return exactly one row");
+                        let id: Option<i64> = rows[0].get(0);
                         assert!(id.is_some(), "{label} must commit a message_id");
                         Ok::<Result<(), String>, BoxError>(Ok(()))
                     }
@@ -685,6 +688,7 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
             run_send_limit(7, true),
         );
         let send_results = vec![s0?, s1?, s2?, s3?, s4?, s5?, s6?, s7?];
+        drop(workers);
         let send_ok = send_results.iter().filter(|r| r.is_ok()).count();
         let send_bz004 = send_results
             .iter()
@@ -2335,4 +2339,259 @@ async fn notes_import_quota_and_source_dedup_are_serialized() {
     let cleanup = notes_cleanup(&owner, &acct).await;
     let cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
     settle(run, cleanup).expect("notes import quota and dedup");
+}
+
+// Direct wrapper calls deliberately bypass the MSA's retry loop. A first
+// attempt deadlock must remain visible even if a second attempt would succeed.
+async fn smtp_racer(db: &Db) -> Result<Client, BoxError> {
+    let (client, conn) = tokio_postgres::connect(db.worker_dsn(), tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    client
+        .batch_execute("SET statement_timeout='30s'; SET lock_timeout='3s'")
+        .await?;
+    let role = client.query_one("SELECT current_user::text", &[]).await?;
+    assert_eq!(role.get::<_, &str>(0), "setjoin_worker");
+    Ok(client)
+}
+
+async fn submit_direct(
+    client: &Client,
+    sender: &Account,
+    from: &str,
+    recipients: &[&str],
+    raw: &str,
+    barrier: &Barrier,
+) -> Result<tokio_postgres::Row, tokio_postgres::Error> {
+    let envelope = serde_json::json!(recipients).to_string();
+    let wire_id = format!("<{raw}@race.test>");
+    barrier.wait().await;
+    client
+        .query_one(
+            "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled
+           FROM public.smtp_submission_send($1,$2,$3,$4,$5,'[]','[]','[]',
+             $3,NULL,NULL,'body',NULL,4,false,NULL,$6::text::jsonb)",
+            &[
+                &sender.user,
+                &sender.mailbox,
+                &raw,
+                &wire_id,
+                &from,
+                &envelope,
+            ],
+        )
+        .await
+}
+
+async fn smtp_contention(
+    sender: &Account,
+    receiver: &Account,
+    from: &str,
+    to: &str,
+    submit: &Client,
+    blocker: &Client,
+) -> Result<(), BoxError> {
+    // Hold an actual uncommitted deletion, then the sender's cutover
+    // reservation. In each case the SMTP transaction must time out cleanly.
+    submit.batch_execute("SET lock_timeout='500ms'").await?;
+    for deleting in [true, false] {
+        blocker.batch_execute("BEGIN").await?;
+        if deleting {
+            let deleted = blocker
+                .query_one(
+                    "SELECT public.rust_admin_mailbox_delete($1,$2)",
+                    &[&receiver.mailbox, &receiver.domain],
+                )
+                .await?;
+            assert!(deleted.get::<_, bool>(0));
+        } else {
+            blocker
+                .query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('ews-cutover:' ||
+                    domain_id::text || ':' || id::text,0))
+                 FROM public.mailboxes WHERE id=$1 AND user_id=$2",
+                    &[&sender.mailbox, &sender.user],
+                )
+                .await?;
+        }
+        let result = submit_direct(
+            submit,
+            sender,
+            from,
+            &[to],
+            "smtp-race-blocked",
+            &Barrier::new(1),
+        )
+        .await;
+        blocker.batch_execute("ROLLBACK").await?;
+        let error = result.expect_err("contended send cannot publish");
+        assert_no_pg_deadlock(&error, "submission versus cutover or delete");
+        assert_eq!(pg_sqlstate(&error).as_deref(), Some("55P03"), "{error:?}");
+    }
+    submit.batch_execute("SET lock_timeout='3s'").await?;
+    Ok(())
+}
+
+async fn reciprocal_rounds(
+    db: &Db,
+    owner: &Client,
+    accounts: &mut Vec<Account>,
+) -> Result<(), BoxError> {
+    let mut addresses = Vec::<String>::new();
+    for name in [
+        "sender-a", "sender-b", "copy-c", "copy-d", "list-e", "list-f",
+    ] {
+        accounts.push(fixture::account(owner, name).await?);
+        let acct = accounts.last().unwrap();
+        addresses.push(
+            owner
+                .query_one(
+                    "SELECT email FROM public.mailboxes WHERE id=$1 AND user_id=$2",
+                    &[&acct.mailbox, &acct.user],
+                )
+                .await?
+                .get(0),
+        );
+    }
+    let [a, b, c, d, e, f] = accounts.as_slice() else {
+        unreachable!()
+    };
+    let [aa, bb, cc, dd, ee, ff] = addresses.as_slice() else {
+        unreachable!()
+    };
+    let left = smtp_racer(db).await?;
+    let right = smtp_racer(db).await?;
+    let pid = async |conn: &Client| -> Result<i32, BoxError> {
+        Ok(conn.query_one("SELECT pg_backend_pid()", &[]).await?.get(0))
+    };
+    assert_ne!(pid(&left).await?, pid(&right).await?);
+    smtp_contention(a, b, aa, bb, &left, &right).await?;
+
+    for (group, member) in [(e, b), (f, a)] {
+        owner.execute(
+                "WITH g AS (INSERT INTO public.distribution_groups(mailbox_id) VALUES ($1) RETURNING id)
+                 INSERT INTO public.distribution_group_members(group_id,mailbox_id)
+                   SELECT g.id, m.id FROM g CROSS JOIN public.mailboxes m WHERE m.id=ANY($2)",
+                &[&group.mailbox, &vec![member.mailbox,c.mailbox,d.mailbox]],
+            ).await?;
+    }
+    let boxes: Vec<_> = accounts.iter().map(|x| x.mailbox).collect();
+    let barrier = Barrier::new(2);
+    let mut copies = Vec::new();
+    let mut events = Vec::new();
+    const ROUNDS: usize = 100;
+    for round in 0..ROUNDS + 2 {
+        let (to_a, to_b): (Vec<&str>, Vec<&str>) = match round {
+            0..ROUNDS => (vec![bb], vec![aa]),
+            ROUNDS => (vec![bb, cc, dd], vec![aa, dd, cc]),
+            _ => (vec![ee], vec![ff]),
+        };
+        let a_ref = format!("smtp-race-{}-{round}", a.mailbox);
+        let b_ref = format!("smtp-race-{}-{round}", b.mailbox);
+        let (x, y) = tokio::join!(
+            submit_direct(&left, a, aa, &to_a, &a_ref, &barrier),
+            submit_direct(&right, b, bb, &to_b, &b_ref, &barrier)
+        );
+        for (out, sender, recipient, raw, rcpts) in [(x, a, b, a_ref, to_a), (y, b, a, b_ref, to_b)]
+        {
+            if let Err(err) = &out {
+                assert_no_pg_deadlock(err, &raw);
+                return Err::<(), BoxError>(format!("{raw} failed before retry: {err:?}").into());
+            }
+            let row = out?;
+            let sent: i64 = row.try_get(0)?;
+            assert_eq!(row.get::<_, i64>(1), sender.user);
+            assert_eq!(row.get::<_, i64>(2), sender.mailbox);
+            assert!(row.get::<_, bool>(3));
+            copies.push((raw.clone(), sender.mailbox, "Sent".to_owned()));
+            copies.push((raw.clone(), recipient.mailbox, "Inbox".to_owned()));
+            if round >= ROUNDS {
+                for extra in [c, d] {
+                    copies.push((raw.clone(), extra.mailbox, "Inbox".to_owned()));
+                }
+            }
+            for (i, to) in rcpts.into_iter().enumerate() {
+                events.push((
+                    sender.mailbox,
+                    format!("mail-sent-{sent}-{}", i + 1),
+                    to.to_owned(),
+                ));
+            }
+        }
+    }
+    // Compare multisets, so duplicates cannot cancel missing deliveries.
+    copies.sort();
+    let mut actual: Vec<(String, i64, String)> = owner
+        .query(
+            "SELECT m.raw_ref,m.mailbox_id,t.name FROM public.messages m
+             LEFT JOIN public.tags t ON t.id=m.folder_id AND t.mailbox_id=m.mailbox_id
+             WHERE m.mailbox_id=ANY($1) AND m.raw_ref LIKE 'smtp-race-%'",
+            &[&boxes],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    actual.sort();
+    assert_eq!(actual, copies);
+    events.sort();
+    let mut published: Vec<(i64, String, String)> = owner
+        .query(
+            "SELECT subject_mailbox_id,event_id,payload->>'to' FROM public.webhook_publications
+             WHERE subject_mailbox_id=ANY($1) AND event_type='mail.sent'",
+            &[&boxes],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    published.sort();
+    assert_eq!(published, events);
+    let queues = owner
+        .query_one(
+            "SELECT (SELECT count(*) FROM public.outbound_queue_hot WHERE mailbox_id=ANY($1))
+                  + (SELECT count(*) FROM public.outbound_queue WHERE mailbox_id=ANY($1))",
+            &[&boxes],
+        )
+        .await?;
+    assert_eq!(queues.get::<_, i64>(0), 0);
+    Ok::<(), BoxError>(())
+}
+
+#[tokio::test]
+async fn smtp_reciprocal_100_rounds_without_retry() {
+    use futures_util::FutureExt;
+    let Some(db) = Db::for_case("smtp-reciprocal-no-retry") else {
+        return;
+    };
+    let owner = db.connect().await.expect("fixture owner");
+    let mut accounts = Vec::new();
+    let outcome = std::panic::AssertUnwindSafe(reciprocal_rounds(&db, &owner, &mut accounts))
+        .catch_unwind()
+        .await;
+
+    let boxes: Vec<_> = accounts.iter().map(|x| x.mailbox).collect();
+    let mut cleanup = Ok(());
+    cleanup = settle(
+        cleanup,
+        owner
+            .execute(
+                "DELETE FROM public.distribution_groups WHERE mailbox_id=ANY($1)",
+                &[&boxes],
+            )
+            .await
+            .map(|_| ())
+            .map_err(Into::into),
+    );
+    for account in &accounts {
+        cleanup = settle(cleanup, cleanup_account(&owner, account).await);
+    }
+    match outcome {
+        Ok(run) => settle(run, cleanup).expect("SMTP reciprocal submissions"),
+        Err(payload) => {
+            cleanup.expect("cleanup after SMTP reciprocal assertion");
+            std::panic::resume_unwind(payload);
+        }
+    }
 }

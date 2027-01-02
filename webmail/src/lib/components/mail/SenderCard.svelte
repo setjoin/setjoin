@@ -1,5 +1,8 @@
 <svelte:options runes={true} />
 <script lang="ts">
+	import { onDestroy } from 'svelte';
+	import { on } from 'svelte/events';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { Avatar, Button } from '$lib/components/ui';
 	import { contactQuery, contactGet, galSearch } from '$lib/jmap/client';
 	import { createContact } from '$lib/stores/contacts';
@@ -31,6 +34,22 @@
 	let triggerEl = $state<HTMLElement | null>(null);
 
 	const lower = $derived(email.toLowerCase());
+	const login = mailLoginSignal();
+	let closed = false;
+	onDestroy(() => { closed = true; });
+	let senderRevision = 0;
+	let previousEmail: string | undefined;
+	$effect(() => {
+		if (previousEmail === email) return;
+		previousEmail = email;
+		senderRevision++;
+		open = false;
+		looked = false;
+		loading = false;
+		added = false;
+		contact = null;
+		galCard = null;
+	});
 
 	function matchesEmail(c: ContactCard): boolean {
 		if (c.email?.toLowerCase() === lower) return true;
@@ -42,37 +61,43 @@
 	// contactQuery is a substring ILIKE — exact-match the lowercased email
 	// client-side so a partial (e.g. "bob@" matching "bobby@") never dedups wrongly.
 	async function lookup() {
-		if (looked || !email) return;
+		if (looked || !email.trim() || login.aborted || closed) return;
+		const revision = senderRevision;
+		const current = () => !closed && !login.aborted && revision === senderRevision;
 		looked = true;
 		loading = true;
 		try {
 			const q = await contactQuery({ text: email }, null, 0, 20);
+			if (!current()) return;
 			if (q.ids.length) {
 				const list = await contactGet(q.ids);
+				if (!current()) return;
 				contact = list.find(matchesEmail) ?? null;
 			}
 			if (!contact) {
 				const gal = await galSearch(email);
-				galCard = gal.find(matchesEmail) ?? gal[0] ?? null;
+				if (current()) galCard = gal.find(matchesEmail) ?? null;
 			}
 		} catch {
 			// Degrade to the name/email we already have — the card is still useful.
 		} finally {
-			loading = false;
+			if (current()) loading = false;
 		}
 	}
 
 	function toggle() {
+		if (closed || login.aborted) return;
 		open = !open;
 		if (open) {
 			lookup();
-			if (!vipSenders.loaded) vipSenders.load();
+			if (email.trim() && !vipSenders.loaded) vipSenders.load();
 		}
 	}
 
 	const isVip = $derived(vipSenders.isVip(email));
 
 	async function toggleVip() {
+		if (!email.trim() || login.aborted || closed) return;
 		try {
 			await vipSenders.set(email, !isVip);
 		} catch {
@@ -89,6 +114,16 @@
 		open = false;
 	}
 
+	function dismissOnEscape(node: HTMLElement) {
+		return { destroy: on(node, 'keydown', event => {
+			if (!open || event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+			event.preventDefault();
+			event.stopPropagation();
+			open = false;
+			triggerEl?.focus();
+		}) };
+	}
+
 	const card = $derived(contact ?? galCard);
 	const displayName = $derived(card?.displayName || name || email);
 	const company = $derived(card?.company ?? '');
@@ -96,18 +131,20 @@
 	const isPersonal = $derived(!!contact || added);
 
 	async function addToContacts() {
+		if (!email.trim() || login.aborted || closed || isPersonal || loading) return;
+		const revision = senderRevision;
 		added = true; // optimistic — hide the button immediately
 		try {
 			await createContact({ displayName: name || email, emails: [{ type: 'other', address: email }] });
 		} catch {
-			added = false;
+			if (revision === senderRevision) added = false;
 		}
 	}
 </script>
 
 <svelte:window onclick={onWindowClick} />
 
-<span class="sj-sender-card">
+<span class="sj-sender-card" use:dismissOnEscape>
 	<button
 		bind:this={triggerEl}
 		type="button"
@@ -138,6 +175,7 @@
 					type="button"
 					class="sj-sender-card__vip"
 					class:sj-sender-card__vip--on={isVip}
+					disabled={!email.trim()}
 					onclick={toggleVip}
 					aria-pressed={isVip}
 					aria-label={isVip ? t('inbox.unmark_vip') : t('inbox.mark_vip')}
@@ -151,7 +189,7 @@
 					{jobTitle}{#if jobTitle && company} · {/if}{company}
 				</div>
 			{/if}
-			{#if !isPersonal && !loading}
+			{#if email.trim() && !isPersonal && !loading}
 				<Button size="sm" variant="secondary" onclick={addToContacts}>
 					{t('inbox.add_to_contacts')}
 				</Button>

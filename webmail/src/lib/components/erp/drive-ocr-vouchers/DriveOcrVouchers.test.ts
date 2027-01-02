@@ -217,6 +217,56 @@ describe('DriveSet voucher review preview', () => {
 		expect(screen.getByRole('button')).toBeDisabled();
 	});
 
+	it.each(['policy change', 'source refresh', 'revocation and restore'])(
+		'prevents overlapping previews of the same extraction after a %s',
+		async (change) => {
+			let finish!: () => void;
+			const pending = new Promise<void>((resolve) => { finish = resolve; });
+			const onDraft = vi.fn<(draft: GlDraftPreview) => Promise<void>>()
+				.mockReturnValueOnce(pending)
+				.mockResolvedValue(undefined);
+			const initial = { ...props, onDraft };
+			const { rerender } = render(DriveOcrVouchers, initial);
+			await select();
+			await fireEvent.click(screen.getByRole('checkbox'));
+			await fireEvent.click(screen.getByRole('button'));
+			expect(onDraft).toHaveBeenCalledTimes(1);
+
+			if (change === 'policy change') {
+				await rerender({ ...initial, minimumBps: 8900 });
+			} else if (change === 'source refresh') {
+				await rerender({ ...initial, vouchers: [{ ...voucher }] });
+			} else {
+				const { scopeKey, extractionId } = voucher;
+				await rerender({ ...initial, vouchers: [{ scopeKey, extractionId, access: 'revoked' }] });
+				expect(screen.queryByRole('checkbox')).toBeNull();
+				await rerender(initial);
+				expectFreshSelection();
+				await select();
+			}
+
+			const checkbox = screen.getByRole('checkbox');
+			const button = screen.getByRole('button');
+			expect(screen.getByRole('status')).toHaveTextContent('Preparing');
+			expect(checkbox).not.toBeChecked();
+			expect(checkbox).toBeDisabled();
+			expect(button).toBeDisabled();
+			await fireEvent.click(button);
+			expect(onDraft).toHaveBeenCalledTimes(1);
+			finish();
+			await pending;
+			await tick();
+			expect(screen.getByRole('status')).toHaveTextContent('Please compare');
+			expect(checkbox).toBeEnabled();
+			expect(checkbox).not.toBeChecked();
+			expect(button).toBeDisabled();
+			await fireEvent.click(checkbox);
+			await fireEvent.click(button);
+			expect(onDraft).toHaveBeenCalledTimes(2);
+			expect(await screen.findByText(/Draft preview ready/)).toBeInTheDocument();
+		},
+	);
+
 	it('discards a late completion after the active company changes', async () => {
 		let finish!: () => void;
 		const pending = new Promise<void>((resolve) => { finish = resolve; });
@@ -227,6 +277,7 @@ describe('DriveSet voucher review preview', () => {
 		await rerender({ ...props, activeScope: 'session-b', vouchers: [{ ...voucher, scopeKey: 'session-b' }] });
 		expect(screen.getByRole('status')).toHaveTextContent('Select a voucher');
 		await select();
+		expect(screen.getByRole('checkbox')).toBeEnabled();
 		finish();
 		await pending;
 		await tick();

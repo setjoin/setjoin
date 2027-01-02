@@ -70,6 +70,13 @@ describe('subscription projection', () => {
 		expect(annual).toMatchObject({ periodStart: '2031-02-28', periodEnd: '2032-02-29' });
 		expect(transition(valid({ anchor: '9999-11-01' }), 'renew')).toBeNull();
 	});
+
+	it('preserves four-digit UTC years across December and a leap February', () => {
+		const december = valid({ anchor: '0095-12-31' });
+		expect(transition(december, 'renew')).toMatchObject({
+			periodStart: '0096-01-31', periodEnd: '0096-02-29'
+		});
+	});
 });
 
 describe('lifecycle and dunning', () => {
@@ -90,6 +97,13 @@ describe('lifecycle and dunning', () => {
 		expect(actions.filter(action => transition(cancelled, action))).toEqual([]);
 	});
 
+	it('rejects a draft with a price change before activation', () => {
+		const draft = valid({ status: 'draft' });
+		const inconsistent = { ...draft, priceSince: draft.periodEnd };
+		expect(transition(inconsistent, 'activate')).toBeNull();
+		expect(transition(inconsistent, 'cancel')).toBeNull();
+	});
+
 	it('holds at the threshold, also on initial load, until settlement and explicit resume', () => {
 		const first = valid({ failedPayments: 1 });
 		expect(transition(valid(), 'fail')).toEqual(first);
@@ -100,6 +114,30 @@ describe('lifecycle and dunning', () => {
 		expect(actions.filter(action => transition(held, action))).toEqual(['cancel', 'settle']);
 		expect(prorate(held, '2000', held.periodStart)).toBeNull();
 		expect(transition(held, 'settle')).toEqual(valid({ status: 'paused' }));
+	});
+
+	it.each([
+		{ periodIndex: 1 }, { periodIndex: -1 }, { cadence: 'yearly' },
+		{ anchor: '2028-01-30' }, { periodStart: '2028-01-30' }, { periodEnd: '2028-03-01' },
+		{ priceSince: '2028-01-30' }, { priceSince: '2028-03-01' }, { priceSince: '2028-02-30' },
+		{ failedPayments: NaN }, { failedPayments: 2 }, { pauseAfter: 1.5 }, { priceMinor: -1n }
+	] satisfies Partial<Subscription>[])('rejects inconsistent billing data %o before renewal or proration', overrides => {
+		const state = { ...valid(), ...overrides };
+		expect(transition(state, 'renew')).toBeNull();
+		expect(prorate(state, '1500', '2028-02-15')).toBeNull();
+	});
+
+	it('keeps cancellation final even after a price change at the renewal boundary', () => {
+		const state = valid();
+		const change = previewPriceChange(state, '1500', state.periodEnd);
+		if (!change) throw new Error('Expected a boundary price change');
+		expect(change.proration.adjustmentMinor).toBe(0n);
+		expect(transition(change.next, 'renew')).toMatchObject({ periodStart: state.periodEnd, priceMinor: 1500n });
+		const cancelled = transition(change.next, 'cancel');
+		if (!cancelled) throw new Error('Expected cancellation');
+		expect(cancelled.status).toBe('cancelled');
+		expect(transition(cancelled, 'renew')).toBeNull();
+		expect(previewPriceChange(cancelled, '2000', state.periodEnd)).toBeNull();
 	});
 });
 
@@ -139,6 +177,14 @@ describe('UTC proration', () => {
 		for (const periodEnd of [state.periodStart, '2028-03-31', '2028-04-31']) {
 			expect(prorate({ ...state, periodEnd }, '1500', state.periodStart)).toBeNull();
 		}
+	});
+
+	it('keeps the date floor on an unchanged quote even at the renewal boundary', () => {
+		const quote = previewPriceChange(state, '1000', state.periodEnd);
+		if (!quote) throw new Error('Expected a valid unchanged quote');
+		expect(quote.proration).toMatchObject({ effectiveOn: state.periodEnd, adjustmentMinor: 0n });
+		expect(quote.next).toEqual(state);
+		expect(previewPriceChange(quote.next, '1500', '2028-04-16')?.proration.adjustmentMinor).toBe(250n);
 	});
 
 	it('prevents backdating a second change and resets the date floor on renewal', () => {

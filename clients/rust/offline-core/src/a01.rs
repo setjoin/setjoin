@@ -175,7 +175,8 @@ fn validate_host_port(rest: &str) -> Result<(), OfflineError> {
         || rest.contains('#')
         || rest.contains('@')
         || rest.contains('|')
-        || rest.chars().any(char::is_whitespace)
+        || rest.contains(['\\', '<', '>', '^', '%'])
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(OfflineError::Database(
             "A01 owner origin must be a bare canonical origin".into(),
@@ -185,7 +186,7 @@ fn validate_host_port(rest: &str) -> Result<(), OfflineError> {
         let close = inner
             .find(']')
             .ok_or_else(|| OfflineError::Database("A01 owner origin has invalid host".into()))?;
-        if close == 0 {
+        if inner[..close].parse::<std::net::Ipv6Addr>().is_err() {
             return Err(OfflineError::Database(
                 "A01 owner origin has invalid host".into(),
             ));
@@ -205,7 +206,8 @@ fn validate_host_port(rest: &str) -> Result<(), OfflineError> {
     }
     let mut parts = rest.split(':');
     let host = parts.next().unwrap_or("");
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains(['[', ']'])
+    {
         return Err(OfflineError::Database(
             "A01 owner origin has invalid host".into(),
         ));
@@ -225,23 +227,15 @@ fn validate_origin(origin: &str, allow_dev_loopback: bool) -> Result<(), Offline
     }
     if allow_dev_loopback {
         if let Some(rest) = origin.strip_prefix("http://") {
-            let mut parts = rest.splitn(2, ':');
-            let host = parts.next().unwrap_or("");
-            let port = parts.next();
-            let loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
-            if !loopback {
-                return Err(OfflineError::Database(
-                    "A01 owner origin only allows loopback http in dev mode".into(),
-                ));
+            if ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+                rest.strip_prefix(*host)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
+            }) {
+                return validate_host_port(rest);
             }
-            if let Some(port) = port {
-                if !valid_port(port) {
-                    return Err(OfflineError::Database(
-                        "A01 owner origin has invalid port".into(),
-                    ));
-                }
-            }
-            return Ok(());
+            return Err(OfflineError::Database(
+                "A01 owner origin only allows loopback http in dev mode".into(),
+            ));
         }
     }
     Err(OfflineError::Database(
@@ -676,7 +670,8 @@ impl OfflineCore {
     pub fn a01_register_owner(&self, owner: &A01OwnerRecord) -> Result<String, OfflineError> {
         let owner_id = make_owner_id(&owner.origin, owner.user_id, &owner.account_id)?;
         self.a01_with_conn(|conn| {
-            conn.execute(
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            tx.execute(
                 "INSERT INTO mail_owners
                    (owner_id, origin, user_id, account_id, email, paired_at, last_active_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -694,6 +689,7 @@ impl OfflineCore {
                     owner.last_active_at
                 ],
             )?;
+            tx.commit()?;
             Ok(owner_id.clone())
         })
     }
@@ -707,7 +703,6 @@ impl OfflineCore {
         updated_at: i64,
     ) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, owner_id, account_id)?;
             // A revoke and a new grant can both arrive between two reads.
             // Under the same lock order as read(), check continuity across
             // the update before the old license is lost.
@@ -720,6 +715,7 @@ impl OfflineCore {
                 id.as_ref() == owner_id && *state == A01AccessState::Allowed
             });
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, owner_id, account_id)?;
             let prior = if reader.is_some() {
                 evaluate_access(&tx, owner_id, account_id, true, updated_at)?
             } else {
@@ -759,13 +755,14 @@ impl OfflineCore {
 
     pub fn a01_put_mailbox(&self, mailbox: &A01MailboxRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &mailbox.owner_id, &mailbox.account_id)?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &mailbox.owner_id, &mailbox.account_id)?;
             if mailbox.id.is_empty() {
                 return Err(OfflineError::Database(
                     "mailbox id must not be empty".into(),
                 ));
             }
-            conn.execute(
+            tx.execute(
                 "INSERT INTO a01_mailboxes (owner_id, account_id, id, role, name, counts)
                  VALUES (?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(owner_id, account_id, id) DO UPDATE SET
@@ -781,13 +778,15 @@ impl OfflineCore {
                     mailbox.counts
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
 
     pub fn a01_set_sync_status(&self, status: &A01SyncStatusRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &status.owner_id, &status.account_id)?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &status.owner_id, &status.account_id)?;
             if status.mailbox_id.is_empty() || status.folder.is_empty() {
                 return Err(OfflineError::Database(
                     "sync status requires mailbox and folder".into(),
@@ -795,7 +794,7 @@ impl OfflineCore {
             }
             // A later attempt can carry an older checkpoint. Keep the successful
             // timestamp, completeness and window together as one observation.
-            conn.execute(
+            tx.execute(
                 "INSERT INTO a01_sync_status
                    (owner_id, account_id, mailbox_id, folder, last_successful_sync_at,
                     last_complete_at, window_start_at, window_days, incomplete, running,
@@ -815,14 +814,34 @@ impl OfflineCore {
                      WHEN COALESCE(excluded.last_successful_sync_at, 0) < a01_sync_status.last_successful_sync_at
                      THEN 1
                      WHEN excluded.updated_at = a01_sync_status.updated_at
-                       AND a01_sync_status.incomplete = 1
+                       AND (a01_sync_status.incomplete <> 0
+                            OR a01_sync_status.running <> 'idle'
+                            OR a01_sync_status.last_error <> '')
                      THEN 1
                      ELSE excluded.incomplete
                    END,
-                   running = excluded.running,
-                   last_error = excluded.last_error,
+                   running = CASE
+                     WHEN excluded.updated_at = a01_sync_status.updated_at
+                       AND excluded.running = 'idle' AND excluded.last_error = ''
+                     THEN a01_sync_status.running ELSE excluded.running
+                   END,
+                   last_error = CASE
+                     WHEN excluded.updated_at = a01_sync_status.updated_at
+                       AND excluded.running = 'idle' AND excluded.last_error = ''
+                     THEN a01_sync_status.last_error ELSE excluded.last_error
+                   END,
                    updated_at = excluded.updated_at
-                 WHERE excluded.updated_at >= a01_sync_status.updated_at",
+                 WHERE excluded.updated_at >= a01_sync_status.updated_at
+                   AND NOT (
+                     excluded.updated_at = a01_sync_status.updated_at
+                     AND excluded.last_successful_sync_at IS a01_sync_status.last_successful_sync_at
+                     AND excluded.last_successful_sync_at IS NOT NULL
+                     AND excluded.incomplete = 0 AND excluded.running = 'idle' AND excluded.last_error = ''
+                     AND COALESCE(excluded.last_complete_at, 0) >= excluded.last_successful_sync_at
+                     AND excluded.window_days = 0 AND excluded.window_start_at IS NULL
+                     AND (a01_sync_status.window_days <> 0 OR a01_sync_status.window_start_at IS NOT NULL
+                          OR COALESCE(a01_sync_status.last_complete_at, 0) < a01_sync_status.last_successful_sync_at)
+                   )",
                 params![
                     status.owner_id,
                     status.account_id,
@@ -838,19 +857,20 @@ impl OfflineCore {
                     status.updated_at
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
 
     pub fn a01_upsert_message(&self, msg: &A01MessageRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &msg.owner_id, &msg.account_id)?;
             if msg.id.is_empty() {
                 return Err(OfflineError::Database(
                     "message id must not be empty".into(),
                 ));
             }
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &msg.owner_id, &msg.account_id)?;
             // A delayed page must not evict a newer body or replace its tags.
             let stale: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM a01_messages
@@ -869,9 +889,13 @@ impl OfflineCore {
                 return Ok(());
             }
             if msg.cache_state == A01CacheState::BodyCached {
+                // Metadata can preserve a cached body, never promote a cleared
+                // watermark row. Empty content is valid for a real download.
                 let has_body: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM a01_bodies
-                       WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3)",
+                    "SELECT EXISTS(SELECT 1 FROM a01_messages m
+                       JOIN a01_bodies b USING (owner_id, account_id, id)
+                      WHERE m.owner_id = ?1 AND m.account_id = ?2 AND m.id = ?3
+                        AND m.cache_state = 'body_cached')",
                     params![msg.owner_id, msg.account_id, msg.id],
                     |r| r.get(0),
                 )?;
@@ -881,8 +905,10 @@ impl OfflineCore {
                     ));
                 }
             } else {
+                // Evict all payload fields in this transaction. Keep only the
+                // existing per-message download watermark until owner wipe.
                 tx.execute(
-                    "DELETE FROM a01_bodies
+                    "UPDATE a01_bodies SET html_body = '', text_body = '', inline_refs = '[]'
                        WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3",
                     params![msg.owner_id, msg.account_id, msg.id],
                 )?;
@@ -899,7 +925,7 @@ impl OfflineCore {
                    flags = excluded.flags,
                    has_attachment = excluded.has_attachment,
                    cache_state = excluded.cache_state,
-                   synced_at = excluded.synced_at,
+                   synced_at = MAX(a01_messages.synced_at, excluded.synced_at),
                    from_ = excluded.from_,
                    to_ = excluded.to_,
                    cc = excluded.cc,
@@ -951,13 +977,13 @@ impl OfflineCore {
 
     pub fn a01_store_body(&self, body: &A01BodyRecord) -> Result<(), OfflineError> {
         self.a01_with_conn(|conn| {
-            ensure_owner_account(conn, &body.owner_id, &body.account_id)?;
             let text_body = if body.text_body.trim().is_empty() {
                 html_to_text(&body.html_body)
             } else {
                 body.text_body.clone()
             };
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            ensure_owner_account(&tx, &body.owner_id, &body.account_id)?;
             let synced_at: Option<i64> = tx
                 .query_row(
                     "SELECT synced_at FROM a01_messages
@@ -971,11 +997,12 @@ impl OfflineCore {
                     "cannot cache body for unknown message".into(),
                 ));
             };
-            // Eviction removes the body row. Its metadata sync still fences replays.
+            // A download must be newer than both the sync and the previous
+            // download, even if the cached payload was cleared.
             if body.downloaded_at <= synced_at {
                 return Ok(());
             }
-            tx.execute(
+            let changed = tx.execute(
                 "INSERT INTO a01_bodies
                    (owner_id, account_id, id, html_body, text_body, inline_refs, downloaded_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -995,6 +1022,9 @@ impl OfflineCore {
                     body.downloaded_at
                 ],
             )?;
+            if changed == 0 {
+                return Ok(());
+            }
             tx.execute(
                 "UPDATE a01_messages SET cache_state = 'body_cached'
                    WHERE owner_id = ?1 AND account_id = ?2 AND id = ?3",
@@ -1856,6 +1886,10 @@ fn parse_search_query(raw: &str) -> ParsedSearch {
         has_attachment: None,
         unsupported: Vec::new(),
     };
+    if raw.contains('\0') {
+        parsed.unsupported.push("NUL".into());
+        return parsed;
+    }
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -2109,6 +2143,8 @@ fn html_to_text(html: &str) -> String {
     let chars: Vec<char> = html.chars().collect();
     let mut i = 0;
     let mut last_space = false;
+    let starts_markup = |&ch: &char| ch.is_ascii_alphabetic() || matches!(ch, '/' | '!' | '?');
+    let tag_boundary = |&ch: &char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>');
     let push_char = |out: &mut String, last_space: &mut bool, ch: char| {
         if ch.is_whitespace() {
             if !*last_space && !out.is_empty() {
@@ -2121,7 +2157,17 @@ fn html_to_text(html: &str) -> String {
         }
     };
     while i < chars.len() {
-        if chars[i] == '<' {
+        // A literal comparison such as "2 < 3" does not start markup.
+        if chars[i] == '<' && chars.get(i + 1).is_some_and(starts_markup) {
+            // Comments can contain both quotes and tag delimiters.
+            if chars[i..].starts_with(&['<', '!', '-', '-']) {
+                i += 4;
+                while i < chars.len() && !chars[i..].starts_with(&['-', '-', '>']) {
+                    i += 1;
+                }
+                i += 3;
+                continue;
+            }
             i += 1;
             // Inline formatting can split a single searchable word. Only
             // separate text across block or line boundaries.
@@ -2131,11 +2177,38 @@ fn html_to_text(html: &str) -> String {
                 .take_while(|c| c.is_ascii_alphanumeric())
                 .collect::<String>()
                 .to_ascii_lowercase();
-            while i < chars.len() && chars[i] != '>' {
+            let raw_text = start == i
+                && matches!(tag.as_str(), "style" | "script")
+                && chars.get(start + tag.len()).is_some_and(tag_boundary);
+            // A quoted attribute may contain '>' without ending the tag.
+            let mut quote = None;
+            while i < chars.len() {
+                let ch = chars[i];
                 i += 1;
+                match quote {
+                    Some(delimiter) if ch == delimiter => quote = None,
+                    None if matches!(ch, '"' | '\'') => quote = Some(ch),
+                    None if ch == '>' => break,
+                    _ => {}
+                }
             }
-            if i < chars.len() {
-                i += 1;
+            // CSS and scripts can contain '<'. Resume at the matching end
+            // tag so their contents never become search terms or snippets.
+            if raw_text {
+                while i < chars.len() {
+                    let end = i + 2 + tag.len();
+                    if chars[i..].starts_with(&['<', '/'])
+                        && chars.get(end).is_some_and(tag_boundary)
+                        && chars[i + 2..end]
+                            .iter()
+                            .map(char::to_ascii_lowercase)
+                            .eq(tag.chars())
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
             }
             if matches!(
                 tag.as_str(),
@@ -2162,16 +2235,24 @@ fn html_to_text(html: &str) -> String {
         }
         if chars[i] == '&' {
             let mut end = i + 1;
-            while end < chars.len() && end - i <= 8 && chars[end] != ';' {
+            // Keep one leading zero so malformed &#0x41; stays literal.
+            // Nine bytes fit #0 plus seven decimal digits or #x0 plus six hex digits.
+            let mut entity = String::new();
+            while let Some(&ch) = chars.get(end) {
+                if entity.len() == 9 || !(ch.is_ascii_alphanumeric() || ch == '#') {
+                    break;
+                }
+                if ch != '0' || !matches!(entity.as_str(), "#0" | "#x0" | "#X0") {
+                    entity.push(ch);
+                }
                 end += 1;
             }
             if end < chars.len() && chars[end] == ';' {
-                let entity: String = chars[i + 1..end].iter().collect();
                 let decoded = match entity.as_str() {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
+                    "amp" | "AMP" => Some('&'),
+                    "lt" | "LT" => Some('<'),
+                    "gt" | "GT" => Some('>'),
+                    "quot" | "QUOT" => Some('"'),
                     "apos" => Some('\''),
                     "nbsp" => Some(' '),
                     numeric if numeric.starts_with('#') => {
@@ -2201,6 +2282,107 @@ fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_and_sync_writes_exclude_owner_wipe_after_admission() {
+        use guard_core::GuardCore;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let guard = GuardCore::new_with_key(path("guard.db"), [7; 32]).unwrap();
+        let writer = OfflineCore::for_shell(guard.clone());
+        let other = OfflineCore::for_shell(guard);
+        for core in [&writer, &other] {
+            core.open_store("mail".into(), path("mail.db"), "standard".into())
+                .unwrap();
+        }
+        let owner = writer
+            .a01_register_owner(&A01OwnerRecord::new(
+                "https://mail.example.test",
+                3,
+                "7",
+                "a@example.test",
+                1,
+                1,
+            ))
+            .unwrap();
+        other
+            .a01_with_conn(|conn| {
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+                Ok(())
+            })
+            .unwrap();
+        // Race a second WAL writer on the first BEGIN or INSERT after admission.
+        let (send, attempts) = std::sync::mpsc::channel();
+        let competing = other.clone();
+        let target = owner.clone();
+        writer
+            .a01_with_conn(|conn| {
+                let mut admitted = false;
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    match ctx.action {
+                        AuthAction::Read {
+                            table_name: "mail_owners",
+                            column_name: "origin",
+                            ..
+                        } => admitted = true,
+                        AuthAction::Transaction { .. } | AuthAction::Insert { .. } if admitted => {
+                            admitted = false;
+                            let _ = send.send(competing.a01_wipe_owner(&target));
+                        }
+                        _ => {}
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        let mailbox = A01MailboxRecord::new(&owner, "7", "folder", "inbox");
+        let status = A01SyncStatusRecord::new(&owner, "7", "folder", "inbox", Some(2));
+        writer.a01_put_mailbox(&mailbox).unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
+        writer.a01_set_sync_status(&status).unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
+        writer
+            .a01_set_offline_license(&owner, "7", 100, false, 2)
+            .unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
+        writer
+            .a02_set_send_right(&owner, "7", "sender", true, 2)
+            .unwrap();
+        assert!(matches!(
+            attempts.try_recv(),
+            Ok(Err(OfflineError::Database(_)))
+        ));
+
+        other.a01_wipe_owner(&owner).unwrap();
+        assert!(matches!(
+            writer.a01_put_mailbox(&mailbox),
+            Err(OfflineError::Integrity(_))
+        ));
+        assert!(matches!(
+            writer.a01_set_sync_status(&status),
+            Err(OfflineError::Integrity(_))
+        ));
+        assert!(matches!(
+            writer.a01_set_offline_license(&owner, "7", 100, false, 3),
+            Err(OfflineError::Integrity(_))
+        ));
+        assert!(matches!(
+            writer.a02_set_send_right(&owner, "7", "sender", true, 3),
+            Err(OfflineError::Integrity(_))
+        ));
+    }
 
     #[test]
     fn search_uses_one_snapshot_when_another_connection_evicts_a_hit_after_count() {
@@ -2248,6 +2430,7 @@ mod tests {
         let mut body = A01BodyRecord::new(&owner, "7", "m", "");
         body.downloaded_at = 1;
         body.html_body = "<div>预<b>算</b><br/>Q&#49; &#x672C;月</div>".into();
+        body.inline_refs = r#"["cid:old"]"#.into();
         writer.a01_store_body(&body).unwrap();
         let mut session = A01Session::open(reader.clone(), &owner, "7");
         assert_eq!(session.unlock(2).unwrap(), A01AccessState::Allowed);
@@ -2289,6 +2472,19 @@ mod tests {
             (0, 0, 1)
         );
         assert_eq!(next.state, A01SearchState::NoLocalMatchWithUncached);
+        reader
+            .a01_with_conn(|conn| {
+                let cleared: bool = conn.query_row(
+                    "SELECT html_body = '' AND text_body = '' AND inline_refs = '[]'
+                            AND downloaded_at = 1
+                       FROM a01_bodies WHERE owner_id = ?1 AND account_id = '7' AND id = 'm'",
+                    [&owner],
+                    |row| row.get(0),
+                )?;
+                assert!(cleared);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -2305,15 +2501,71 @@ mod tests {
             "https://mail.example.test/path",
             "https://mail.example.test?q=1",
             "https://mail.example.test#frag",
+            "https://mail.example.test\\path",
+            "https://mail.example.test\0",
+            "https://mail%2Fexample.test",
+            "https://mail%00example.test",
+            "https://[bogus]",
+            "https://mail.example.test]",
             "http://mail.example.test",
         ] {
             assert!(make_owner_id(origin, 7, "101").is_err(), "{origin}");
+            assert!(parse_owner_id(&format!("v1|{origin}|7|101")).is_err());
         }
         for account in ["0", "01", "abc", ""] {
             assert!(make_owner_id("https://mail.example.test", 7, account).is_err());
         }
         assert!(make_owner_id("https://mail.example.test", 0, "101").is_err());
         assert!(make_owner_id_dev_loopback("http://127.0.0.1:8080", 7, "101").is_ok());
+        for origin in ["http://[::1]", "http://[::1]:8080"] {
+            assert!(make_owner_id(origin, 7, "101").is_err());
+            let dev = make_owner_id_dev_loopback(origin, 7, "101").unwrap();
+            assert_eq!(parse_owner_id(&dev).unwrap().origin, origin);
+        }
+        for origin in ["http://[::2]", "http://[::1]:0", "http://[::1]extra"] {
+            assert!(make_owner_id_dev_loopback(origin, 7, "101").is_err());
+        }
+    }
+
+    #[test]
+    fn html_search_text_decodes_uppercase_and_zero_padded_references_once() {
+        assert_eq!(
+            html_to_text("R&AMP;D &LT;&QUOT;&#00000049;&#x0000672C;&QUOT;&GT;"),
+            r#"R&D <"1本">"#
+        );
+        assert_eq!(html_to_text("&Amp; &AMP;lt; &bad&amp;"), "&Amp; &lt; &bad&");
+        assert_eq!(html_to_text("&#0x41; &#x110000;"), "&#0x41; &#x110000;");
+    }
+
+    #[test]
+    fn html_search_text_preserves_literal_less_than_and_following_words() {
+        assert_eq!(
+            html_to_text("<p>2 < 3 and <b>more</b></p>"),
+            "2 < 3 and more"
+        );
+        assert_eq!(html_to_text("cost <50 预算<"), "cost <50 预算<");
+    }
+
+    #[test]
+    fn html_search_text_skips_style_and_script_contents() {
+        assert_eq!(
+            html_to_text(
+                r#"<STYLE media="print">.hidden { color: red }</style>
+                   bud<script>if (a < b) log("</scripted>");</ScRiPt >get"#
+            ),
+            "budget"
+        );
+        assert_eq!(html_to_text("<style-note>visible</style-note>"), "visible");
+        assert_eq!(html_to_text("visible<style>hidden"), "visible");
+    }
+
+    #[test]
+    fn html_search_text_excludes_quoted_attributes_and_comments() {
+        assert_eq!(
+            html_to_text(r#"<p>预<b title="it's > hidden">算</b><br title='a " > b'>Q1</p>"#),
+            "预算 Q1"
+        );
+        assert_eq!(html_to_text("bud<!-- don't > index -->get"), "budget");
     }
 
     #[test]

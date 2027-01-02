@@ -53,6 +53,7 @@
 
 	let enabled = $state(false);
 	let duration = $state<Duration>('indefinite');
+	let durationRevision = 0;
 	let subject = $state('');
 	let bodyInternal = $state('');
 	let bodyExternal = $state('');
@@ -66,31 +67,39 @@
 	let loaded = $state(false);
 	let loadInFlight = false;
 	let loadError = $state('');
-	let saving = $state(false);
+	let submittedSnapshot = $state<string | null>(null);
+	const saving = $derived(submittedSnapshot !== null);
 	let error = $state('');
 	let showErrors = $state(false);
 	const bounds = $derived(duration === 'range' ? validateDateWindow(startDate, endDate) : null);
 	const internalIssue = $derived(enabled ? replyIssue(bodyInternal) : null);
 	const externalIssue = $derived(enabled && audience !== 'none' ? replyIssue(bodyExternal, bodyInternal) : null);
 	let savedSnapshot = $state<string | null>(null);
+	let savedReply = $state.raw<AutoReplyWire | null>(null);
+	let keepExternalHtml = $state(false);
+	const externalHtml = $derived(keepExternalHtml && enabled && audience !== 'none'
+		&& savedReply?.external_audience === audience && savedReply.body_external === bodyExternal
+		? savedReply.body_external_html : '');
 	const lifecycle = new AbortController();
 
-	function snapshot(): string {
+	function snapshot(choice: Duration = duration): string {
 		return JSON.stringify({
 			enabled,
-			duration,
+			duration: choice,
 			subject,
 			bodyInternal,
 			bodyExternal,
+			externalHtml,
 			// Dates only define the saved settings while the range mode is selected;
 			// hidden leftovers from a previous mode must not keep the form dirty.
-			startDate: duration === 'range' ? startDate : '',
-			endDate: duration === 'range' ? endDate : '',
+			startDate: choice === 'range' ? startDate : '',
+			endDate: choice === 'range' ? endDate : '',
 			audience,
 		});
 	}
 
-	const isDirty = $derived(loaded && savedSnapshot !== null && snapshot() !== savedSnapshot);
+	const isDirty = $derived(loaded && savedSnapshot !== null &&
+		(snapshot() !== savedSnapshot || (saving && submittedSnapshot !== savedSnapshot)));
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	const durationOptions = $derived([
@@ -122,7 +131,9 @@
 	});
 
 	function selectAudience(value: string) {
-		audience = externalAudience(enabled, value);
+		const next = externalAudience(enabled, value);
+		if (next !== audience) keepExternalHtml = false;
+		audience = next;
 		if (audience === 'none') bodyExternal = '';
 	}
 
@@ -158,6 +169,8 @@
 				&& replyIssue(data.body_external, bodyInternal) !== null;
 			bodyExternal = data.body_external;
 			selectAudience(needsReview ? 'none' : data.external_audience);
+			savedReply = data;
+			keepExternalHtml = audience !== 'none';
 			startDate = data.start_date ?? '';
 			endDate = data.end_date ?? '';
 			duration = startDate || endDate ? 'range' : enabled ? 'indefinite' : '';
@@ -191,17 +204,18 @@
 			return;
 		}
 
-		saving = true;
 		showErrors = false;
-		const submittedSnapshot = snapshot();
+		const revision = durationRevision;
+		const resetDuration = !enabled && duration === 'indefinite';
+		submittedSnapshot = snapshot(resetDuration ? '' : duration);
 		const target = externalAudience(enabled, audience);
 		const body: AutoReplyWire = {
 			enabled,
 			subject,
 			body_internal: bodyInternal,
-			body_internal_html: '',
+			body_internal_html: savedReply?.body_internal === bodyInternal ? savedReply.body_internal_html : '',
 			body_external: target === 'none' ? '' : bodyExternal,
-			body_external_html: '',
+			body_external_html: externalHtml,
 			// Dates only travel for the explicit range; otherwise null = indefinite.
 			start_date: duration === 'range' && startDate ? startDate : null,
 			end_date: duration === 'range' && endDate ? endDate : null,
@@ -219,6 +233,8 @@
 				}
 			});
 			if (lifecycle.signal.aborted) return;
+			if (resetDuration && revision === durationRevision) duration = '';
+			savedReply = body;
 			savedSnapshot = submittedSnapshot;
 			needsReview = false;
 			showToast(t('autoReply.saved'));
@@ -227,7 +243,7 @@
 			error = parseError(e).message;
 			logger.error('settings/automatic-replies: failed to save', e);
 		} finally {
-			saving = false;
+			submittedSnapshot = null;
 		}
 	}
 </script>
@@ -264,6 +280,7 @@
 					options={durationOptions}
 					value={duration}
 					onchange={(e) => {
+						durationRevision++;
 						duration = coerceDuration((e.currentTarget as HTMLSelectElement).value);
 						showErrors = false;
 					}}

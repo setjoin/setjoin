@@ -95,7 +95,7 @@ async function destroyTasksViaApi(
   expect(destroyed.map(String).sort()).toEqual([...ids].sort());
 }
 
-async function submitComposeAndExpect401Recovery(
+async function saveDraftAndExpect401Recovery(
   page: Page,
   to: string,
   subject: string,
@@ -137,7 +137,10 @@ async function submitComposeAndExpect401Recovery(
   };
   await page.route(isJmapUrl, handler);
 
-  await compose.getByRole('button', { name: 'Send', exact: true }).click();
+  // Recovery preserves drafts but deliberately excludes in-flight submissions.
+  await compose.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Unsaved draft' })
+    .getByRole('button', { name: 'Save and close' }).click();
   await page.waitForURL(
     (url) =>
       url.pathname === '/' &&
@@ -293,43 +296,43 @@ test.describe('Network resilience @user-parallel', () => {
       }
       await route.fallback();
     };
+    // Let the test page dispose of this route. A push can start discovery
+    // even between the last board assertion and an explicit unroute.
     await page.route(isJmapUrl, slowHandler);
 
-    // Keep the route active through the board refresh. Removing the last
-    // route at receipt time can race the page's next discovery request.
+    const ackPromise = waitForTaskSetResponse(page, 15000);
+    await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+    await inFlight;
+
+    let createdId: string;
     try {
-      const ackPromise = waitForTaskSetResponse(page, 15000);
-      await dialog.getByRole('button', { name: 'Save', exact: true }).click();
-      await inFlight;
+      const savingBtn = dialog.getByRole('button', { name: 'Saving...' });
+      await expect(savingBtn).toBeVisible();
+      await expect(savingBtn).toBeDisabled();
 
-      let createdId: string;
-      try {
-        const savingBtn = dialog.getByRole('button', { name: 'Saving...' });
-        await expect(savingBtn).toBeVisible();
-        await expect(savingBtn).toBeDisabled();
-
-        // Attempt a duplicate form submission via Enter while Task/set is in flight.
-        await dialog.getByLabel('Title').press('Enter');
-        expect(postCount).toBe(1);
-      } finally {
-        // Exclude initial reads and capture the ID for cleanup even on failure.
-        sawBoardQuery = false;
-        releaseMutation();
-        createdId = await extractCreatedTaskId(await ackPromise);
-        createdTaskIds.push(createdId);
-      }
-
-      expect(postCount).toBe(1);
-      await expect(dialog).toBeHidden({ timeout: 10000 });
-      const card = page.locator('.task-card', { hasText: title });
-      await expect(card).toHaveCount(1, { timeout: 10000 });
-      expect(sawBoardQuery).toBe(true);
-      await expect(card).toHaveAttribute('data-task-id', createdId);
-      await expect(card).toBeVisible();
+      // Attempt a duplicate form submission via Enter while Task/set is in flight.
+      await dialog.getByLabel('Title').press('Enter');
       expect(postCount).toBe(1);
     } finally {
-      await page.unroute(isJmapUrl, slowHandler);
+      // Exclude initial reads and capture the ID for cleanup even on failure.
+      sawBoardQuery = false;
+      releaseMutation();
+      createdId = await extractCreatedTaskId(await ackPromise);
+      createdTaskIds.push(createdId);
     }
+
+    expect(postCount).toBe(1);
+    await expect(dialog).toBeHidden({ timeout: 10000 });
+    const card = page.locator('.task-card', { hasText: title });
+    await expect(card).toHaveCount(1, { timeout: 10000 });
+    expect(sawBoardQuery).toBe(true);
+    await expect(card).toHaveAttribute('data-task-id', createdId);
+    // A push can leave old cards visible. Recheck the idle board on visibility.
+    const board = page.locator('.kanban[aria-busy="false"]');
+    const boardCard = board.locator(`.task-card[data-task-id="${createdId}"]`);
+    await expect(boardCard).toHaveCount(1);
+    await expect(card.and(boardCard)).toBeVisible();
+    expect(postCount).toBe(1);
   });
 
   test.describe(() => {
@@ -353,7 +356,7 @@ test.describe('Network resilience @user-parallel', () => {
       const draftBody = `Recovered body ${workerUser.index}-${ts}`;
 
       await loginAs(page, workerUser.email, workerUser.password);
-      await submitComposeAndExpect401Recovery(
+      await saveDraftAndExpect401Recovery(
         page,
         draftTo,
         draftSubject,
@@ -394,7 +397,7 @@ test.describe('Network resilience @user-parallel', () => {
       const freshTo = TEST_USERS.alice.email;
       const freshSubject = `E2E 401 cross-user ${workerUser.index}-${ts}`;
       const freshBody = `Cross-user secret draft ${workerUser.index}-${ts}`;
-      await submitComposeAndExpect401Recovery(
+      await saveDraftAndExpect401Recovery(
         page,
         freshTo,
         freshSubject,

@@ -916,9 +916,25 @@ enum RowStart {
 
 impl LineRow {
     fn required(&self, keep: bool, page: i64, at_top: bool) -> i64 {
-        if keep && self.height <= page {
-            return self.height;
+        if keep {
+            // A vertical merge can carry a paragraph gap into this row.
+            // At page top, even below repeated headers, emit_line_row drops
+            // the first gap in each cell. Only split if it still cannot fit.
+            let mut top_height = i64::from(self.minimum);
+            for cell in &self.cells {
+                if let Some((first, rest)) = cell.lines.split_first() {
+                    let tail = rest.iter().map(line_extent).sum::<i64>();
+                    top_height = top_height.max(i64::from(first.rect.height_twips) + tail);
+                }
+            }
+            if top_height <= page {
+                return if at_top { top_height } else { self.height };
+            }
         }
+        self.first_line_extent(at_top)
+    }
+
+    fn first_line_extent(&self, at_top: bool) -> i64 {
         self.cells
             .iter()
             .filter_map(|c| c.lines.first())
@@ -1078,7 +1094,13 @@ impl Composer<'_> {
             .transpose()?;
         let page = i64::from(self.body.height_twips);
         let required = first.as_ref().map_or(0, |plan| {
-            plan.required(table.rows[prefix].cant_split, page - header_height, false)
+            // Original headers leave the first body row's leading gap in
+            // place. Moving them only helps keep a row if that whole row fits.
+            if table.rows[prefix].cant_split && header_height + plan.height <= page {
+                plan.height
+            } else {
+                plan.first_line_extent(false)
+            }
         });
         if self.y != self.body.y_twips && header_height + required > i64::from(self.room()) {
             self.advance()?;
@@ -1319,7 +1341,7 @@ mod tests {
             assert_eq!(row.continued, i == 1);
             assert_eq!(row.rect.height_twips, 200);
             assert_eq!(line.rect.y_twips, 0);
-            assert_eq!(row.cells[0].lines, [line.clone()]);
+            assert_eq!(row.cells[0].lines, std::slice::from_ref(line));
         }
         Ok(())
     }

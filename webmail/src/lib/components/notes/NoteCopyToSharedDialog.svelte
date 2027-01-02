@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, Checkbox, Dialog, Select } from '$lib/components/ui';
 	import {
 		decideSharedPageCopy, previewSharedPageCopy,
@@ -29,9 +31,21 @@
 	let submitted = $state(false);
 	let failed = $state(false);
 	const locked = $derived(pending || submitted);
-	const books = $derived(destinations.filter(book => book.isShared));
+	function uniqueChoices<T>(rows: readonly T[], idOf: (row: T) => string) {
+		const seen = new SvelteSet<string>();
+		const duplicates = new SvelteSet<string>();
+		for (const row of rows) {
+			const id = idOf(row);
+			if (seen.has(id)) duplicates.add(id);
+			seen.add(id);
+		}
+		return rows.filter(row => !duplicates.has(idOf(row)));
+	}
+
+	const books = $derived(uniqueChoices(destinations, item => item.notebookId).filter(book => book.isShared));
 	const book = $derived(books.find(item => item.notebookId === notebookId));
-	const section = $derived(book?.sections.find(item => item.id === sectionId));
+	const sections = $derived(uniqueChoices(book?.sections ?? [], item => item.id));
+	const section = $derived(sections.find(item => item.id === sectionId));
 
 	function request(): SharedPageCopyInput {
 		return {
@@ -43,7 +57,7 @@
 	}
 
 	const review = $derived(previewSharedPageCopy(request()));
-	const confirmed = $derived(review.kind === 'preview' && approved === review);
+	const confirmed = $derived(review.kind === 'preview' && !!approved);
 	const problems = {
 		off: 'Copying to shared notebooks is unavailable.',
 		'source-unavailable': 'You no longer have access to this note.',
@@ -53,20 +67,32 @@
 		'stale-preview': 'The preview changed. Review the page and confirm again.'
 	};
 
+	const copyKey = $derived(review.kind === 'preview' ? JSON.stringify([
+		newPageId, notebookId, sectionId, review.sourcePageId, review.sourceRevision, review.aclVersion, review.body
+	]) : null);
+	const approvalKey = $derived(review.kind === 'preview' ? JSON.stringify([
+		newPageId, notebookId, sectionId, review, selectedIds, book?.title, section?.title,
+		book?.members.map(person => [person.userId, person.displayName, person.role])
+	]) : null);
+	let prevKey: string | null = null;
+	let prevCopyKey: string | null = null;
 	let generation = 0;
 	$effect.pre(() => {
-		// A replacement list can still contain the same selected notebook.
-		void destinations;
-		void review;
-		approved = undefined;
+		if (prevKey !== approvalKey) {
+			prevKey = approvalKey;
+			approved = undefined;
+		}
+		if (prevCopyKey === copyKey) return;
+		prevCopyKey = copyKey;
+		generation += 1;
 		pending = false;
 		submitted = false;
 		failed = false;
-		return () => { generation += 1; };
 	});
+	onDestroy(() => { generation += 1; });
 
 	async function copy() {
-		if (locked || !approved || !confirmed) return;
+		if (locked || !approved || !confirmed || prevKey !== approvalKey) return;
 		const result = decideSharedPageCopy(approved, { kind: 'confirm', current: request() });
 		if (result.kind !== 'copied') {
 			approved = undefined;
@@ -100,15 +126,19 @@
 					options={[{ value: '', label: 'Choose a notebook' },
 						...books.map(item => ({ value: item.notebookId, label: item.title }))]}
 					onchange={() => { sectionId = ''; }}/>
-				<Select label="Section" bind:value={sectionId} disabled={locked || !book?.canEdit || !book.sections.length}
+				<Select label="Section" bind:value={sectionId} disabled={locked || !book?.canEdit || !sections.length}
 					options={[{ value: '', label: 'Choose a section' },
-						...(book?.sections ?? []).map(item => ({ value: item.id, label: item.title }))]}/>
-				{#if !books.length}
+						...sections.map(item => ({ value: item.id, label: item.title }))]}/>
+				{#if !books.length && destinations.some(item => item.isShared)}
+					<p role="alert">All shared notebook IDs are duplicated. Refresh the notebook list before copying.</p>
+				{:else if !books.length}
 					<p>No shared notebooks are available.</p>
 				{:else if book && !book.canEdit}
 					<p role="alert">This notebook is read-only. Choose another notebook.</p>
 				{:else if book && !book.sections.length}
 					<p role="alert">This notebook has no sections.</p>
+				{:else if book && !sections.length}
+					<p role="alert">All section IDs are duplicated. Refresh the notebook before copying.</p>
 				{:else if review.kind === 'blocked' && sectionId}
 					<p role="alert">{problems[review.reason]}</p>
 				{:else if review.kind === 'preview' && book && section}

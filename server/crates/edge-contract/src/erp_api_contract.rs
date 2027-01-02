@@ -63,18 +63,64 @@ mod optional_id {
     }
 }
 
+// A derived struct also accepts positional arrays. Require named fields
+// before handing the original map to Serde for field and duplicate checks.
+macro_rules! reducer_object {
+    ($expected:literal, $(#[$attr:meta])* $name:ident { $($fields:tt)* }) => {
+        $(#[$attr])*
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct $name {
+            $($fields)*
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+
+                struct RequestVisitor;
+
+                impl<'de> Visitor<'de> for RequestVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str($expected)
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<$name, A::Error> {
+                        type Request = $name;
+                        #[derive(Deserialize)]
+                        #[serde(remote = "Request", rename_all = "camelCase", deny_unknown_fields)]
+                        struct Fields {
+                            $($fields)*
+                        }
+
+                        Fields::deserialize(MapAccessDeserializer::new(map))
+                    }
+                }
+
+                deserializer.deserialize_map(RequestVisitor)
+            }
+        }
+    };
+}
+
+macro_rules! reducer_request {
+    ($($request:tt)*) => {
+        reducer_object!("a reducer request object", $($request)*);
+    };
+}
+
 // CompanyTx commands always begin with the same two bigint arguments.
 macro_rules! company_request {
     ($name:ident { $($fields:tt)* }) => {
-        #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        pub struct $name {
+        reducer_request!($name {
             #[serde(with = "decimal_id")]
             pub tenant_id: i64,
             #[serde(with = "decimal_id")]
             pub company_id: i64,
             $($fields)*
-        }
+        });
     };
 }
 
@@ -84,15 +130,11 @@ fn default_jurisdiction() -> String {
 
 // V030 CompanyTx
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CurrentCompanyRolesRequest {}
+reducer_request!(CurrentCompanyRolesRequest {});
 
 company_request!(CompanyTxEnterRequest {});
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CompanyCreateRequest {
+reducer_request!(CompanyCreateRequest {
     #[serde(with = "decimal_id")]
     pub tenant_id: i64,
     pub code: String,
@@ -102,7 +144,7 @@ pub struct CompanyCreateRequest {
     pub admin_user_id: i64,
     #[serde(default = "default_jurisdiction")]
     pub jurisdiction_code: String,
-}
+});
 
 company_request!(CompanyGrantMembershipRequest {
     #[serde(with = "decimal_id")]
@@ -116,12 +158,10 @@ company_request!(CompanyRevokeMembershipRequest {
     pub role_key: String,
 });
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GroupConsolidationAssertReadonlyRequest {
+reducer_request!(GroupConsolidationAssertReadonlyRequest {
     #[serde(with = "decimal_id")]
     pub tenant_id: i64,
-}
+});
 
 // V031 Accounting
 
@@ -160,17 +200,49 @@ company_request!(FiscalPeriodTransitionRequest {
 });
 
 /// JSONB keys must match the columns read by jsonb_to_recordset in erp_book_entry.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JournalLine {
     #[serde(with = "decimal_id")]
     pub account_id: i64,
-    #[serde(default, with = "optional_id", skip_serializing_if = "Option::is_none")]
+    #[serde(with = "optional_id", skip_serializing_if = "Option::is_none")]
     pub party_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debit_minor: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit_minor: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for JournalLine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+
+        struct LineVisitor;
+
+        impl<'de> Visitor<'de> for LineVisitor {
+            type Value = JournalLine;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a journal line object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<JournalLine, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(remote = "JournalLine", deny_unknown_fields)]
+                struct Fields {
+                    #[serde(with = "decimal_id")]
+                    account_id: i64,
+                    #[serde(default, with = "optional_id")]
+                    party_id: Option<i64>,
+                    debit_minor: Option<i64>,
+                    credit_minor: Option<i64>,
+                }
+
+                Fields::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer.deserialize_map(LineVisitor)
+    }
 }
 
 company_request!(JournalEntryPostRequest {
@@ -377,14 +449,40 @@ company_request!(IntercompanyEliminationPostRequest {
     pub credit_minor: i64,
 });
 
-/// SUM(bigint) returns numeric. Decimal text preserves totals beyond i64.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ConsolidationTotal {
-    pub currency_code: String,
-    pub debit_minor: String,
-    pub credit_minor: String,
+mod decimal_total {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    fn validate(value: &str) -> Result<(), &'static str> {
+        let digits = value.strip_prefix('-').unwrap_or(value);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("expected an integer minor-unit total in decimal text");
+        }
+        Ok(())
+    }
+
+    pub fn serialize<S: Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        validate(value).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        validate(&value).map_err(serde::de::Error::custom)?;
+        Ok(value)
+    }
 }
+
+reducer_object!(
+    "a consolidation total object",
+    /// SUM(bigint) returns numeric. Decimal text preserves totals beyond i64.
+    ConsolidationTotal {
+        pub currency_code: String,
+        #[serde(with = "decimal_total")]
+        pub debit_minor: String,
+        #[serde(with = "decimal_total")]
+        pub credit_minor: String,
+    }
+);
 
 company_request!(GroupConsolidationTotalsRequest {
     #[serde(with = "decimal_id")]
@@ -605,6 +703,18 @@ mod tests {
     }
 
     #[test]
+    fn reducer_requests_reject_positional_arguments() {
+        assert!(serde_json::from_str::<CurrentCompanyRolesRequest>("[]").is_err());
+        let tenant = json!(["1"]);
+        assert!(serde_json::from_value::<GroupConsolidationAssertReadonlyRequest>(tenant).is_err());
+        assert!(serde_json::from_str::<CompanyTxEnterRequest>(r#"["1","2"]"#).is_err());
+        let grant = json!(["1", "2", "3", "viewer"]);
+        assert!(serde_json::from_value::<CompanyGrantMembershipRequest>(grant).is_err());
+        let create = json!(["1", "A", "Alpha", "CNY", "2", "CN"]);
+        assert!(serde_json::from_value::<CompanyCreateRequest>(create).is_err());
+    }
+
+    #[test]
     fn scope_rejects_duplicate_fields_and_caller_identity() {
         for wire in [
             r#"{"tenantId":"1","companyId":"2","companyId":"3"}"#,
@@ -651,6 +761,23 @@ mod tests {
     }
 
     #[test]
+    fn journal_lines_require_named_recordset_fields() {
+        for line in [
+            r#"["5",null,125,null]"#,
+            r#"{"account_id":"5","account_id":"6","debit_minor":125}"#,
+            r#"{"account_id":"5","debitMinor":125}"#,
+        ] {
+            assert!(serde_json::from_str::<JournalLine>(line).is_err(), "{line}");
+        }
+        let post = json!({
+            "tenantId":"1", "companyId":"2", "journalId":"3", "periodId":"4",
+            "postingDate":"2026-01-15", "currencyCode":"CNY",
+            "lines":[["5", null, 125, null], {"account_id":"6", "credit_minor":125}]
+        });
+        assert!(serde_json::from_value::<JournalEntryPostRequest>(post).is_err());
+    }
+
+    #[test]
     fn stock_move_requires_nullable_lot_and_allows_omitted_order() -> Result<(), serde_json::Error>
     {
         let mut wire = json!({
@@ -690,6 +817,50 @@ mod tests {
             "tenantId":"1", "companyId":"2", "batchId":"3",
             "entityKind":"party", "legacyId":"0004", "targetId":"5"
         }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn consolidation_totals_require_named_rows() -> Result<(), serde_json::Error> {
+        type Totals = <GroupConsolidationTotalsRequest as ReducerRequest>::Response;
+        for wire in [
+            r#"[["CNY","125","75"]]"#,
+            r#"[{"currencyCode":"CNY","debitMinor":"125","debitMinor":"75","creditMinor":"0"}]"#,
+            r#"[{"currencyCode":"CNY","debitMinor":"125","creditMinor":"75","extra":"0"}]"#,
+        ] {
+            assert!(serde_json::from_str::<Totals>(wire).is_err(), "{wire}");
+        }
+        let rows: Totals = serde_json::from_str(
+            r#"[{"creditMinor":"75","currencyCode":"CNY","debitMinor":"125"}]"#,
+        )?;
+        assert_eq!(rows[0].debit_minor, "125");
+        assert_eq!(rows[0].credit_minor, "75");
+        Ok(())
+    }
+
+    #[test]
+    fn consolidation_totals_require_integer_text() -> Result<(), serde_json::Error> {
+        type Totals = <GroupConsolidationTotalsRequest as ReducerRequest>::Response;
+        round_trip::<Totals>(json!([{
+            "currencyCode":"CNY", "debitMinor":"-9223372036854775809", "creditMinor":"0"
+        }]))?;
+        for invalid in ["", "-", "NaN", "1.5", "1e3", " 1", "1 ", "--1", "１２"] {
+            for (debit, credit) in [(invalid, "0"), ("0", invalid)] {
+                let wire = json!([{
+                    "currencyCode":"CNY", "debitMinor":debit, "creditMinor":credit
+                }]);
+                assert!(
+                    serde_json::from_value::<Totals>(wire).is_err(),
+                    "{invalid:?}"
+                );
+                let row = ConsolidationTotal {
+                    currency_code: "CNY".to_owned(),
+                    debit_minor: debit.to_owned(),
+                    credit_minor: credit.to_owned(),
+                };
+                assert!(serde_json::to_string(&row).is_err(), "{invalid:?}");
+            }
+        }
         Ok(())
     }
 

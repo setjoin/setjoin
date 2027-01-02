@@ -33,6 +33,25 @@ can escalate warnings to rejection. A rejection returns 550 and prevents
 every recipient write. Warning injection supports CRLF and LF and updates the
 stored message. Indexed text retains the pre-warning body.
 
+## Attachment detection
+
+[Delivery](../delivery.rs) sets `p_has_attachments` from the raw message after
+authorized rewrites. This changes which newly received messages match rules
+on `has_attachments` and JMAP filters on `hasAttachment`. Existing messages
+keep their stored flag.
+
+The [classifier](../message.rs) reads unfolded MIME headers on single-part
+messages and multipart leaves. It matches the whole `attachment` disposition
+token without regard to ASCII case, even if the filename is missing or uses
+an unsupported charset. A usable `Content-Disposition` filename or `Content-Type`
+name also counts, including on inline parts. A Content-ID alone and quoted
+headers in body text do not count. The classifier never decodes payloads.
+
+Only a complete MIME walk can establish that a multipart message has an
+attachment. Container names and dispositions never count. A missing header
+separator, invalid multipart parameters, or a failed walk yields false,
+even if an earlier leaf matched.
+
 ## Scanning and quarantine
 
 ClamAV serializes exchanges over cached TCP or Unix sockets. Dial, exchange
@@ -51,19 +70,22 @@ the configured fail-open or fail-closed setting. Suspicious and malicious
 verdicts condemn. Domain action `reject` returns 550 5.7.1. HTTP peers check
 method, path, credentials, filename and file bytes.
 
-Condemnation is applied by worker-only `rust_smtp_inbound_security` in the same
-transaction as delivery. A quarantine fault rolls every row/state/notify back.
+For condemned mail or enabled group moderation, the listener calls the
+worker-only `rust_smtp_inbound_security_v2`. When delivery proceeds, it calls
+`smtp_inbound_deliver_v2` in the same transaction. Condemnation suppresses
+vacation replies and quarantines only surviving copies identified by mailbox,
+message ID and `received_at`. A quarantine fault rolls back the envelope.
 The wrapper's ACL survives role reprovisioning. [SQL contract](../../../../../../sql/DOX.md#rust-smtp-inbound-security-transaction-526).
 
 Group moderation consults the live recipient group's settings before expansion.
 Closed groups reject external senders, moderated groups hold the verbatim reducer
 payload for approval, and condemned holds defer. Group deliveries return no single
-message ID. Every copy inserted by that transaction is quarantined before commit.
-The socket corpus observes holds, approval status, all member copies, notifications
-and raw blobs. One [inbound acceptance receipt](../../DOX.md#commit-and-side-effects)
+message ID. The socket corpus observes holds, approval status, member copies,
+notifications and raw blobs. One [inbound acceptance receipt](../../DOX.md#commit-and-side-effects)
 covers all recipients, including an accepted hold. Rejection and deferral have
-no receipt. SQL fault tests prove failed member quarantine rolls back all copies
-and both tenant states. No iMIP or received callback runs for a held/group-null result.
+no receipt. [SQL faults](../../../../../../sql/tests/rust_smtp_inbound_security.pg)
+check that failed member quarantine rolls back all copies and both tenant
+states. Held and expanded results skip iMIP and the received callback.
 
 ## S/MIME
 

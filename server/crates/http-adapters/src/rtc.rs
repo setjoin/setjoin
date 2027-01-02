@@ -26,14 +26,24 @@ pub struct RtcRoute<K: KeySource + 'static> {
 }
 
 impl<K: KeySource + 'static> RtcRoute<K> {
-    /// `configured` is Go's `meetCfg.Configured()`; `upstream` defaults to
-    /// [`SFU_SIGNAL`] unless overridden with [`Self::with_signal_upstream`].
+    /// Construct a route for a directly supplied SFU socket address.
     pub fn new(
         exec: AppPool,
         keys: Arc<K>,
         issuer: String,
         configured: bool,
         upstream: SocketAddr,
+    ) -> Self {
+        Self::from_signal_upstream(exec, keys, issuer, configured, upstream.to_string())
+    }
+
+    /// Use the resolved signal origin without applying configuration defaults again.
+    pub fn from_signal_upstream(
+        exec: AppPool,
+        keys: Arc<K>,
+        issuer: String,
+        configured: bool,
+        upstream: String,
     ) -> Self {
         let mut connector = HttpConnector::new();
         // net/http's DefaultTransport dial timeout.
@@ -47,17 +57,11 @@ impl<K: KeySource + 'static> RtcRoute<K> {
             keys,
             issuer,
             configured,
-            upstream: upstream.to_string(),
+            upstream,
             client,
             fallback: None,
             check_guest: true,
         }
-    }
-
-    /// Override the SFU signal upstream authority (e.g. derived from `LIVEKIT_URL`, #215).
-    pub fn with_signal_upstream(mut self, authority: String) -> Self {
-        self.upstream = signal_upstream_from_url(&authority);
-        self
     }
 
     /// Go's root mux, answering `/rtc` while LiveKit is unconfigured (#357).
@@ -91,7 +95,9 @@ pub fn pre_admission_check(req: &Request<Body>, c: &RequestContext) -> Option<Re
         req.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
     );
-    setjoin_meet::rtc::canonical_check(req, c.identity.proto, &id).err()
+    setjoin_meet::rtc::canonical_check(req, c.identity.proto, &id)
+        .err()
+        .map(|response| *response)
 }
 
 impl<K: KeySource + 'static> Intercept for RtcRoute<K> {
@@ -124,7 +130,7 @@ impl<K: KeySource + 'static> Intercept for RtcRoute<K> {
             );
             let decoded = match setjoin_meet::rtc::canonical_check(&req, c.identity.proto, &id) {
                 Ok(decoded) => decoded,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let is_api_mount = req
                 .uri()

@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 /** All-day Calendar intervals have an inclusive start and an exclusive end. */
 export interface CalendarLeave {
 	start: string;
@@ -30,9 +32,9 @@ function nonblank(value: string): boolean {
 
 export function summarizeDirectory(employees: readonly Employee[]) {
 	if (!Array.isArray(employees)) return null;
-	const byId = new Map<string, Employee>();
-	const departments = new Set<string>();
-	const reports = new Map<string, Employee[]>();
+	const byId = new SvelteMap<string, Employee>();
+	const departments = new SvelteSet<string>();
+	const reports = new SvelteMap<string, Employee[]>();
 
 	for (const employee of employees) {
 		if (
@@ -43,7 +45,7 @@ export function summarizeDirectory(employees: readonly Employee[]) {
 		byId.set(employee.id, employee);
 		const department = employee.department.trim();
 		if (department) departments.add(department);
-		if (employee.managerId !== null) {
+		if (employee.managerId !== null && employee.managerId !== employee.id) {
 			const team = reports.get(employee.managerId) ?? [];
 			team.push(employee);
 			reports.set(employee.managerId, team);
@@ -63,7 +65,7 @@ export type Directory = NonNullable<ReturnType<typeof summarizeDirectory>>;
 /** Root first. Never invent a top-level manager for a truncated or cyclic chain. */
 export function reportingLine(directory: Directory, employeeId: string): Employee[] | null {
 	const line: Employee[] = [];
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	let id: string | null = employeeId;
 	while (id !== null) {
 		const person: Employee | undefined = directory.byId.get(id);
@@ -91,14 +93,14 @@ const DAY = 86_400_000;
 function utcDay(value: string): number | null {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return null;
 	const ms = Date.parse(`${value}T00:00:00Z`);
-	if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== value) return null;
+	if (!Number.isFinite(ms) || new SvelteDate(ms).toISOString().slice(0, 10) !== value) return null;
 	return ms;
 }
 
 function weekdays(start: number, end: number): number {
 	const length = (end - start) / DAY;
 	let days = Math.floor(length / 7) * 5;
-	const mondayBased = (new Date(start).getUTCDay() + 6) % 7;
+	const mondayBased = (new SvelteDate(start).getUTCDay() + 6) % 7;
 	for (let i = 0; i < length % 7; i++) {
 		if ((mondayBased + i) % 7 < 5) days++;
 	}
@@ -142,7 +144,7 @@ export function validateLeave(employee: Employee, first: string, last: string): 
 		preview: {
 			employeeId: employee.id,
 			start: first,
-			endExclusive: new Date(end).toISOString().slice(0, 10),
+			endExclusive: new SvelteDate(end).toISOString().slice(0, 10),
 			days,
 			remainingDays: availableDays - days,
 		},

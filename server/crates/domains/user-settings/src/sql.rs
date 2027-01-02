@@ -20,18 +20,29 @@ pub const PROFILE_UPDATE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// RLS filters inputs, but an ungrouped aggregate still emits a row.
+// Only the verified user should receive a zero for an empty result.
+macro_rules! user_count_scope {
+    () => {
+        " HAVING $1::bigint::text = current_setting('app.current_user_id', true)"
+    };
+}
+
 pub const QUOTA_GET: SqlContract = SqlContract {
     id: "user_settings.quota_get",
     domain: "user-settings",
-    sql: "SELECT COALESCE(SUM(used_bytes), 0)::text, COALESCE(SUM(quota_bytes), 0)::text \
-          FROM mailboxes WHERE user_id = $1",
+    sql: concat!(
+        "SELECT COALESCE(SUM(used_bytes), 0)::text, COALESCE(SUM(quota_bytes), 0)::text \
+         FROM mailboxes WHERE user_id = $1",
+        user_count_scope!()
+    ),
     params: &[Type::INT8],
     columns: &[
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),
     ],
     scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
+    rls_check: RlsCheck::PrepareExplainAndRlsDenyProbe,
     audit: SqlAuditPosture::Standard,
 };
 
@@ -150,11 +161,14 @@ pub const SIGNATURE_LIST: SqlContract = SqlContract {
 pub const SIGNATURE_OTHERS: SqlContract = SqlContract {
     id: "user_settings.signature_others",
     domain: "user-settings",
-    sql: "SELECT COUNT(*)::bigint FROM user_signatures WHERE user_id = $1 AND alias_email <> $2",
+    sql: concat!(
+        "SELECT COUNT(*)::bigint FROM user_signatures WHERE user_id = $1 AND alias_email <> $2",
+        user_count_scope!()
+    ),
     params: &[Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
+    rls_check: RlsCheck::PrepareExplainAndRlsDenyProbe,
     audit: SqlAuditPosture::Standard,
 };
 
@@ -423,6 +437,12 @@ pub const DEVICES_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+macro_rules! filtered_login_events {
+    () => {
+        " FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success'))"
+    };
+}
+
 pub const LOGIN_HISTORY: SqlContract = SqlContract {
     id: "user_settings.login_history",
     domain: "user-settings",
@@ -431,9 +451,15 @@ pub const LOGIN_HISTORY: SqlContract = SqlContract {
         rfc3339_fmt!(),
         "), COALESCE(host(source_ip), ''), COALESCE(location, ''), \
          COALESCE(device_name, ''), COALESCE(platform, ''), COALESCE(client, ''), COALESCE(protocol, ''), COALESCE(auth_method, ''), \
-         success, COALESCE(fail_reason, ''), (session_id IS NOT NULL AND session_id = $4), COUNT(*) OVER () \
-         FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success')) \
-         ORDER BY occurred_at DESC LIMIT $2 OFFSET $3"
+         success, COALESCE(fail_reason, ''), (session_id IS NOT NULL AND session_id = $4), counts.total \
+         FROM (SELECT COUNT(*) AS total",
+        filtered_login_events!(),
+        user_count_scope!(),
+        ") AS counts LEFT JOIN (SELECT id, occurred_at, source_ip, location, device_name, platform, \
+         client, protocol, auth_method, success, fail_reason, session_id",
+        filtered_login_events!(),
+        " ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3) AS page ON true \
+         ORDER BY page.occurred_at DESC, page.id DESC"
     ),
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[
@@ -460,10 +486,12 @@ pub const LOGIN_HISTORY_SUMMARY: SqlContract = SqlContract {
     id: "user_settings.login_history_summary",
     domain: "user-settings",
     sql: concat!(
-        "SELECT COUNT(*)::bigint, COUNT(DISTINCT location)::bigint, COALESCE(to_char(MIN(occurred_at), ",
+        "SELECT COUNT(*)::bigint, COUNT(DISTINCT location)::bigint, \
+         CASE WHEN COUNT(*) = 0 THEN '' ELSE to_char(MIN(occurred_at) AT TIME ZONE 'UTC', ",
         rfc3339_fmt!(),
-        "), '') \
-         FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - interval '7 days'"
+        ") END \
+         FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - interval '7 days'",
+        user_count_scope!()
     ),
     params: &[Type::INT8],
     columns: &[
@@ -501,7 +529,10 @@ pub const SECURITY_SCORE_BACKUP_CODES: SqlContract = SqlContract {
 pub const SECURITY_SCORE_FAILED_LOGINS: SqlContract = SqlContract {
     id: "user_settings.security_score_failed_logins",
     domain: "user-settings",
-    sql: "SELECT COUNT(*)::bigint FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - INTERVAL '7 days'",
+    sql: concat!(
+        "SELECT COUNT(*)::bigint FROM login_events WHERE user_id = $1 AND success = false AND occurred_at > now() - INTERVAL '7 days'",
+        user_count_scope!()
+    ),
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -512,7 +543,10 @@ pub const SECURITY_SCORE_FAILED_LOGINS: SqlContract = SqlContract {
 pub const SECURITY_SCORE_DEVICE_COUNT: SqlContract = SqlContract {
     id: "user_settings.security_score_device_count",
     domain: "user-settings",
-    sql: "SELECT COUNT(*)::bigint FROM device_registry WHERE user_id = $1",
+    sql: concat!(
+        "SELECT COUNT(*)::bigint FROM device_registry WHERE user_id = $1",
+        user_count_scope!()
+    ),
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -595,12 +629,12 @@ pub const SYNC_PUT: SqlContract = SqlContract {
     id: "user_settings.sync_put",
     domain: "user-settings",
     sql: "SELECT offline_device_set_preferences($1::bigint, \
-          $2::bigint, $3::boolean, $4::int, $5::boolean, $6::text, $7::text)::text",
+          $2::bigint, $3::boolean, $4::bigint::int, $5::boolean, $6::text, $7::text)::text",
     params: &[
         Type::INT8,
         Type::INT8,
         Type::BOOL,
-        Type::INT4,
+        Type::INT8,
         Type::BOOL,
         Type::TEXT,
         Type::TEXT,
@@ -649,3 +683,67 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SYNC_CAPABILITIES,
     SYNC_PUT,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_counts_gate_the_aggregate_row_on_user_scope() {
+        for contract in [
+            QUOTA_GET,
+            SIGNATURE_OTHERS,
+            LOGIN_HISTORY_SUMMARY,
+            SECURITY_SCORE_FAILED_LOGINS,
+            SECURITY_SCORE_DEVICE_COUNT,
+        ] {
+            assert!(matches!(
+                contract.rls_check,
+                RlsCheck::PrepareExplainAndRlsDenyProbe
+            ));
+            let sql = contract.sql;
+            assert!(sql.contains("WHERE user_id = $1"));
+            assert!(!sql.contains("GROUP BY"));
+            let gate = " HAVING $1::bigint::text = current_setting('app.current_user_id', true)";
+            assert!(sql.ends_with(gate), "{}", contract.id);
+        }
+    }
+
+    #[test]
+    fn history_summary_formats_the_first_failure_in_utc() {
+        let sql = LOGIN_HISTORY_SUMMARY.sql;
+        assert!(sql.contains("to_char(MIN(occurred_at) AT TIME ZONE 'UTC', "));
+    }
+
+    #[test]
+    fn history_summary_defaults_since_only_for_zero_failures() {
+        let sql = LOGIN_HISTORY_SUMMARY.sql;
+        assert!(sql.contains("CASE WHEN COUNT(*) = 0 THEN '' ELSE to_char(MIN(occurred_at)"));
+        assert!(!sql.contains("COALESCE"));
+    }
+
+    #[test]
+    fn login_history_is_admitted_as_a_read() {
+        assert!(setjoin_pg::statement::admit_select(LOGIN_HISTORY.sql).is_ok());
+    }
+
+    #[test]
+    fn history_pages_keep_the_scoped_total_even_past_the_last_event() {
+        assert!(matches!(
+            LOGIN_HISTORY.rls_check,
+            RlsCheck::PrepareExplainAndRlsDenyProbe
+        ));
+        let sql = LOGIN_HISTORY.sql;
+        let filter =
+            "FROM login_events WHERE user_id = $1 AND ($5 = '' OR success = ($5 = 'success'))";
+        assert_eq!(sql.matches(filter).count(), 2);
+        assert!(sql.contains("FROM (SELECT COUNT(*) AS total FROM login_events"));
+        assert!(sql.contains(
+            "HAVING $1::bigint::text = current_setting('app.current_user_id', true)) AS counts LEFT JOIN"
+        ));
+        assert!(sql.ends_with(
+            "ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3) AS page ON true \
+             ORDER BY page.occurred_at DESC, page.id DESC"
+        ));
+    }
+}

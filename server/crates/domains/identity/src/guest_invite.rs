@@ -292,8 +292,10 @@ pub async fn accept(
                                     .bind(hashed, Type::TEXT)
                                     .bind(ip, Type::TEXT))
                             }
-                            ("expired", _) => Ok(ProvenContract::new(&crate::sql::ECHO_TEXT)
-                                .bind(r#"{"status":"expired"}"#.to_owned(), Type::TEXT)),
+                            ("expired", _) => {
+                                Ok(ProvenContract::new(&crate::sql::WORKER_ECHO_TEXT)
+                                    .bind(r#"{"status":"expired"}"#.to_owned(), Type::TEXT))
+                            }
                             ("invalid", _) => Err(marker(INVALID, Some(error))),
                             ("common", _) => {
                                 Err(marker(INVALID, Some(COMMON_PASSWORD_ERROR.into())))

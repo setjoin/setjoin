@@ -39,16 +39,19 @@
 	const uid = $props.id();
 	const allowed = $derived(revoked === false);
 	const validPin = $derived(Number.isSafeInteger(baseVersionId) && baseVersionId > 0);
-	const viewOnly = $derived(readOnly || (checkout !== null && !checkout.ownedByMe));
-	const connected = $derived(allowed && validPin && !offline);
+	const validFamily = $derived(typeof family === 'string' && Object.hasOwn(formats, family));
+	const available = $derived(allowed && validPin && validFamily);
+	const ownsCheckout = $derived(checkout?.ownedByMe === true);
+	const viewOnly = $derived(readOnly || (checkout !== null && !ownsCheckout));
+	const connected = $derived(available && !offline);
 	const writable = $derived(connected && !viewOnly);
 	const actions = $derived({
 		save: writable && onSave,
 		history: connected && onVersionHistory,
 		export: connected && onExport,
 		desktop: writable && onOpenDesktop,
-		release: writable && checkout?.ownedByMe && onRelease,
-		reconnect: allowed && offline && onReconnect && (() => onReconnect?.()),
+		release: writable && ownsCheckout && onRelease,
+		reconnect: available && offline && onReconnect && (() => onReconnect?.()),
 	});
 
 	const messages = {
@@ -80,7 +83,8 @@
 		state: 'pending' | 'success' | 'error';
 	}
 	let operation = $state.raw<Operation | null>(null);
-	let releaseVersion = $state<number | null>(null);
+	const editorKey = $derived(family + '-' + baseVersionId);
+	let releaseKey = $state<string | null>(null);
 	const busy = $derived(operation?.state === 'pending');
 
 	$effect.pre(() => {
@@ -89,7 +93,7 @@
 			const reconnected = operation.action === 'reconnect' && !offline;
 			if (!allowed || changed || reconnected) operation = null;
 		}
-		if (!actions.release || releaseVersion !== baseVersionId) releaseVersion = null;
+		if (!actions.release || releaseKey !== editorKey) releaseKey = null;
 	});
 
 	async function run(action: Action) {
@@ -138,9 +142,9 @@
 			<h2>Access revoked</h2>
 			<p>Contact the owner to request access.</p>
 		</div>
-	{:else if !validPin}
+	{:else if !validPin || !validFamily}
 		<div class="blocked" role="alert">
-			<h2>Missing or invalid Drive version</h2>
+			<h2>{!validPin ? 'Missing or invalid Drive version' : 'Unsupported document format'}</h2>
 			<p>Reopen the file from Drive.</p>
 		</div>
 	{:else}
@@ -164,7 +168,7 @@
 				</span>
 				<span>
 					<Icon name={checkout ? 'Lock' : 'Unlock'} size={14} aria-hidden="true" />
-					{#if checkout?.ownedByMe}
+					{#if ownsCheckout}
 						Checked out by you
 					{:else if checkout}
 						Checked out by <bdi>{checkout.holderName}</bdi>
@@ -172,10 +176,10 @@
 						No checkout
 					{/if}
 				</span>
-				{#if checkout?.ownedByMe}
+				{#if ownsCheckout}
 					<Button
 						variant="ghost" aria-haspopup="dialog" disabled={busy || !actions.release}
-						onclick={() => (releaseVersion = baseVersionId)}
+						onclick={() => (releaseKey = editorKey)}
 					>Release checkout</Button>
 				{/if}
 			</div>
@@ -199,7 +203,7 @@
 			<p class="notice error" role="alert">{messages[operation.action].error}</p>
 		{/if}
 		<section class="editor" aria-labelledby="{uid}-title">
-			{#key family + '-' + baseVersionId}
+			{#key editorKey}
 				{#if viewOnly && preview}
 					{@render preview()}
 				{:else}
@@ -210,12 +214,13 @@
 			{/key}
 		</section>
 
-		<Dialog open={releaseVersion !== null} title="Release checkout?" onClose={() => (releaseVersion = null)}>
+		<Dialog open={releaseKey !== null} title="Release checkout?" onClose={() => (releaseKey = null)}>
 			Others will be able to edit this file. Releasing the checkout does not save your changes.
 			{#snippet footer()}
-				<Button variant="ghost" onclick={() => (releaseVersion = null)}>Cancel</Button>
+				<Button variant="ghost" onclick={() => (releaseKey = null)}>Cancel</Button>
 				<Button disabled={busy || !actions.release} onclick={() => {
-					releaseVersion = null;
+					if (releaseKey !== editorKey) return;
+					releaseKey = null;
 					void run('release');
 				}}>Release checkout</Button>
 			{/snippet}

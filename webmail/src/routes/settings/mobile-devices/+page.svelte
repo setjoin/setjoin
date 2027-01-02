@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { getAbortSignal, tick } from 'svelte';
+	import { getAbortSignal, tick, untrack } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { Badge, Button, Card, Dialog, ListSkeleton } from '$lib/components/ui';
 	import { locale, t, type Locale } from '$lib/i18n';
@@ -63,29 +63,32 @@
 		}
 	} satisfies Record<Locale, typeof en>;
 	const text = $derived(copy[$locale]);
-	const allowed = $derived($authenticated && !$authInitializing && !$impersonating && $sessionResolved
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const allowed = $derived($authenticated && !$impersonating
 		&& $user?.accountType === 'member' && !$isGuestSession
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
 		&& $effectiveCaps.enabledApps.includes('mail'));
 	type RequestState = { row: PartnershipRow; status: 'sending' | 'sent' | 'failed' };
-	const owner = $derived(allowed ? {
-		user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal(),
+	const actorKey = $derived($user && JSON.stringify([$user.userId, $user.email, $user.hasMailbox]));
+	const owner = $derived(allowed && actorKey ? {
+		user: untrack(() => $user), auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal(),
 		requests: new SvelteMap<string, RequestState>()
 	} : null);
 
 	// A login can end before the session stores publish a replacement.
 	let endedLogin = $state.raw<AbortSignal>();
-	const active = $derived(!!owner && !owner.login.aborted && owner.login !== endedLogin);
+	const active = $derived(!checking && !!owner && !owner.login.aborted && owner.login !== endedLogin);
 	$effect.pre(() => {
 		const login = owner?.login;
 		if (!login || login.aborted) return;
 		login.addEventListener('abort', () => { endedLogin = login; }, { once: true, signal: getAbortSignal() });
 	});
 
-	const rows = $derived(active ? readPartnerships(data?.eas, owner, $jmapSession) : null);
+	const snapshot = $derived(data?.eas);
+	const rows = $derived(owner ? readPartnerships(snapshot, owner, $jmapSession) : null);
 	type Selection = { row: PartnershipRow; action: Action };
 	let selection = $state.raw<Selection | null>(null);
-	const selected = $derived(selection && rows?.includes(selection.row) ? selection : null);
+	const selected = $derived(active && selection && rows?.includes(selection.row) ? selection : null);
 	$effect.pre(() => {
 		if (selection && !selected) {
 			void focusDevice(selection.row.deviceId);
@@ -109,7 +112,7 @@
 	}
 
 	function review(row: PartnershipRow, action: Action) {
-		if (!selection && rows?.includes(row) && row[action] && !requestStatus(row)) {
+		if (active && !selection && rows?.includes(row) && row[action] && !requestStatus(row)) {
 			selection = { row, action };
 		}
 	}
@@ -140,9 +143,9 @@
 
 <div class="mobile-devices" lang={$locale}>
 	<h1>{text.title}</h1>
-	<p role="status" aria-atomic="true">{#if !$sessionResolved}{t('common.loading')}{/if}</p>
-	<p role="alert" aria-atomic="true">{#if $sessionResolved && !active}{text.denied}{/if}</p>
-	{#if !$sessionResolved}
+	<p role="status" aria-atomic="true">{#if checking}{t('common.loading')}{/if}</p>
+	<p role="alert" aria-atomic="true">{#if !checking && !active}{text.denied}{/if}</p>
+	{#if checking}
 		<div aria-hidden="true">
 			<ListSkeleton rows={3} label={t('common.loading')} />
 		</div>

@@ -245,16 +245,14 @@ impl Floor {
             "smtp" => false,
             _ => return Err(InvalidAddress),
         };
+        if !crate::proxy_addresses::is_plain_smtp(address) {
+            return Err(InvalidAddress);
+        }
         let canonical = lowercase(address)?;
         let (local, domain) = canonical.split_once('@').ok_or(InvalidAddress)?;
-        if local.len() > 64
-            || local.split('.').any(|part| {
-                part.is_empty()
-                    || !part.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'\'')
-                    })
-            })
-            || setjoin_http_wire::input::domain(domain).is_err()
+        if !local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'\''))
         {
             return Err(InvalidAddress);
         }
@@ -981,6 +979,44 @@ mod tests {
         };
         assert_eq!(check(&mut g, LIVE, NEW, conflict, 0), Err(Quarantined));
         assert!(g.spent.is_empty());
+    }
+
+    #[test]
+    fn reserved_imceaex_names_cannot_spend_smtp_claims() {
+        let mut g = guard();
+        for proxies in [
+            &["SMTP:IMCEAEX-bad@example.test"][..],
+            &["SMTP:a@example.test", "smtp:imceaex-bad@example.test"],
+        ] {
+            assert_eq!(submit(&mut g, proxies), Err(InvalidAddress));
+        }
+        assert!(g.spent.is_empty());
+        assert_eq!(submit(&mut g, &["SMTP:a@example.test"]), Ok(()));
+    }
+
+    #[test]
+    fn smtp_mailbox_limit_excludes_the_proxy_prefix() {
+        let label = "b".repeat(63);
+        let name = format!("{label}.{label}.{}", "c".repeat(62));
+        let domains = [VerifiedDomain {
+            name: &name,
+            sha256: Sha256::digest(name.as_bytes()).into(),
+            ..DOMAIN
+        }];
+        let floor = Floor::new(
+            BINDING.tenant_id,
+            Policy {
+                accepted_domains: &domains,
+                ..POLICY
+            },
+        )
+        .unwrap();
+        let local = "a".repeat(63);
+        assert!(floor.proxy(&format!("SMTP:{local}@{name}")).is_ok());
+        assert!(matches!(
+            floor.proxy(&format!("SMTP:{local}a@{name}")),
+            Err(InvalidAddress)
+        ));
     }
 
     #[test]

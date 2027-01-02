@@ -132,6 +132,16 @@ describe('inventory live stock moves', () => {
 		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
 	});
 
+	it.each(['actorId', 'identityId'])('withholds the prepared move for a non-string %s', key => {
+		const data = inventory();
+		Reflect.set(data, key, 42);
+		const { container } = render(Page, { props: { data } });
+		expect(container).toHaveTextContent('We could not verify your company access.');
+		expect(container).not.toHaveTextContent(request.referenceKey);
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
 	it('reads only own warehouse scope and snapshot fields for the local preview', async () => {
 		const data = {
 			enabled: true, activeCompanyId: scope.companyId, actorId: scope.actorId, warehouseScope: scope, snapshot
@@ -188,6 +198,16 @@ describe('inventory live stock moves', () => {
 		expect(screen.queryByRole('button', action)).toBeNull();
 	});
 
+	it('keeps the move unconfirmed when posting returns a blank ID', async () => {
+		const data = inventory();
+		data.liveClient.stockMovePost.mockResolvedValueOnce(' ');
+		const { container } = render(Page, { props: { data } });
+		await fireEvent.click(screen.getByRole('button', action));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm the stock move');
+		expect(container).not.toHaveTextContent('Move posted');
+		expect(screen.getByRole('button', action)).toBeEnabled();
+	});
+
 	it.each(equivalentRefreshes)('keeps a denied move unavailable on refresh with $label', async ({ amounts }) => {
 		const data = inventory();
 		const post = data.liveClient.stockMovePost.mockRejectedValueOnce(new TradeError({ status: 403 }));
@@ -232,6 +252,69 @@ describe('inventory live stock moves', () => {
 		expect(screen.getByRole('button', action)).toBeEnabled();
 	});
 
+	it.each([' ', true])('withholds the move for an invalid retry key %j', key => {
+		const data = inventory();
+		const move = { ...data.liveMove };
+		Reflect.set(move, 'idempotencyKey', key);
+		render(Page, { props: { data: { ...data, liveMove: move } } });
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it.each([{ tenantId: '9223372036854775808' }, { companyId: ' ' }])(
+		'withholds a move when matching scope IDs are invalid %j', change => {
+			const data = inventory();
+			const input = { ...request, ...change };
+			render(Page, { props: { data: {
+				...data, activeCompanyId: input.companyId, activeTenantId: input.tenantId,
+				moveGrant: { ...moveGrant, companyId: input.companyId }, liveMove: { ...liveMove, request: input }
+			} } });
+			expect(screen.queryByRole('button', action)).toBeNull();
+			expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each(['productId', 'warehouseId', 'moveKind', 'referenceKey', 'lotId', 'poId', 'orderId'])(
+		'withholds a move without coercing a malformed %s', field => {
+			const data = inventory();
+			const read = vi.fn(() => { throw new Error('Unexpected move conversion'); });
+			const input = { ...request, [field]: { [Symbol.toPrimitive]: read } };
+			render(Page, { props: { data: { ...data, liveMove: { ...liveMove, request: input } } } });
+			expect(screen.queryByRole('button', action)).toBeNull();
+			expect(read).not.toHaveBeenCalled();
+			expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+		}
+	);
+
+	it.each(['poId', 'orderId'])('does not silently drop an accessor-backed %s from a move', field => {
+		const data = inventory();
+		const read = vi.fn(() => '42');
+		const input = Object.defineProperty({ ...request }, field, { get: read, enumerable: true });
+		render(Page, { props: { data: { ...data, liveMove: { ...liveMove, request: input } } } });
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it.each(['qtyMilli', 'unitCostMinor'] as const)('withholds moves with a malformed or inexact %s', async field => {
+		const data = inventory();
+		const { container, rerender } = render(Page, { props: { data } });
+		for (const value of [
+			NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}, -9223372036854775809n, 9223372036854775808n
+		]) {
+			const input = refresh(data, {});
+			Reflect.set(input.liveMove.request, field, value);
+			await rerender({ data: input });
+			expect(screen.queryByRole('button', action)).toBeNull();
+			expect(container).not.toHaveTextContent(request.referenceKey);
+		}
+		for (const value of [9007199254740992n, -9223372036854775808n, 9223372036854775807n]) {
+			await rerender({ data: refresh(data, { [field]: value }) });
+			expect(screen.getByRole('button', action)).toBeEnabled();
+		}
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
 	it.each(['qtyMilli', 'unitCostMinor'] as const)('distinguishes adjacent large bigint values for %s', async field => {
 		const data = inventory();
 		const post = data.liveClient.stockMovePost.mockResolvedValueOnce('81234');
@@ -274,11 +357,28 @@ describe('inventory live stock moves', () => {
 		expect(post).toHaveBeenCalledTimes(1);
 	});
 
-	it('ignores a late failure after disabling and treats a current denial as lost access', async () => {
+	it('requires a fresh move grant when the tenant changes but the company and actor IDs match', async () => {
+		const data = inventory();
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		const next = {
+			...data, activeTenantId: '90', liveMove: { ...liveMove, request: { ...request, tenantId: '90' } }
+		};
+		await rerender({ data: next });
+		expect(container).not.toHaveTextContent(request.referenceKey);
+		expect(screen.queryByRole('button', action)).toBeNull();
+		await rerender({ data: { ...next, moveGrant: { ...moveGrant } } });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		expect(data.liveClient.stockMovePost).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		new TradeError({ status: 403 }), { status: 401 }, { status: 403 }
+	])('ignores a late failure after disabling and treats a current denial as lost access (%s)', async denial => {
 		const data = inventory();
 		const pending = Promise.withResolvers<string>();
 		const post = data.liveClient.stockMovePost.mockReturnValueOnce(pending.promise)
-			.mockRejectedValueOnce(new TradeError({ status: 403 }));
+			.mockRejectedValueOnce(denial);
 		const { container, rerender } = render(Page, { props: { data } });
 		await fireEvent.click(screen.getByRole('button', action));
 		await rerender({ data: { ...data, enabled: false } });
@@ -293,6 +393,15 @@ describe('inventory live stock moves', () => {
 		expect(post.mock.calls[1][1].stillCurrent()).toBe(false);
 		expect(screen.queryByRole('button', action)).toBeNull();
 		expect(container).not.toHaveTextContent('IN-42');
+		const replacement = inventory();
+		await rerender({ data: replacement });
+		expect(screen.queryByRole('button', action)).toBeNull();
+		expect(container).not.toHaveTextContent(request.referenceKey);
+		await rerender({ data: {
+			...replacement, identityId: 'session-b', liveMove: { ...liveMove, identityId: 'session-b' }
+		} });
+		expect(screen.getByRole('button', action)).toBeEnabled();
+		expect(replacement.liveClient.stockMovePost).not.toHaveBeenCalled();
 	});
 
 	it('keeps scoped warehouse records and the local ledger available without a client', async () => {
@@ -307,6 +416,10 @@ describe('inventory live stock moves', () => {
 		expect(screen.queryByRole('button', action)).toBeNull();
 		await rerender({ data: { ...data, activeTenantId: 'another-tenant' } });
 		expect(container).not.toHaveTextContent('Central');
+		await rerender({ data });
+		expect(container).not.toHaveTextContent('Central');
+		await rerender({ data: { ...data, activeTenantId: scope.tenantId } });
+		expect(container).toHaveTextContent('Central');
 		await rerender({ data: { ...data, activeCompanyId: 'another-company' } });
 		expect(container).not.toHaveTextContent('Central');
 		expect(screen.queryByRole('textbox', { name: 'Move reference' })).toBeNull();

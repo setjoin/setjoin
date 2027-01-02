@@ -2,20 +2,26 @@
 use super::*;
 use base64::Engine;
 use setjoin_identity::issuance::{self, ClientProof};
+
+pub(super) const TOKEN_FORM_FIELDS: &[&str] =
+    &["token", "token_type_hint", "client_id", "client_secret"];
+
 impl AuthServer {
     async fn token_request(
         &self,
         req: Request<Body>,
         allow_json: bool,
-    ) -> Result<(ClientProof, String), Response<Body>> {
+    ) -> AuthResult<(ClientProof, String)> {
         let path = req.uri().path().to_owned();
-        let ctype = req
+        let media_type = req
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
             .unwrap_or("")
-            .to_owned();
-        let json = allow_json && ctype.starts_with("application/json");
+            .trim();
+        let json = allow_json && media_type.eq_ignore_ascii_case("application/json");
+        let form = media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded");
         let header = req
             .headers()
             .get("authorization")
@@ -29,7 +35,7 @@ impl AuthServer {
             .clone();
         let internal = ClientProof::internal(&header, &key);
         if json && internal.is_none() {
-            return Err(Self::failure(401, "unauthorized", &path));
+            return Err(Box::new(Self::failure(401, "unauthorized", &path)));
         }
         let query = req.uri().query().unwrap_or("").to_owned();
         let raw = if json {
@@ -53,25 +59,22 @@ impl AuthServer {
         };
         if json {
             let Some(internal) = internal else {
-                return Err(Self::failure(401, "unauthorized", &path));
+                return Err(Box::new(Self::failure(401, "unauthorized", &path)));
             };
             let fields = ingress::typed_fields(&raw, &[("token", ingress::Field::Text)])
                 .map_err(|_| Self::failure(400, "token is required", &path))?;
             let token = fields.get("token").and_then(Value::as_str).unwrap_or("");
             if token.is_empty() {
-                return Err(Self::failure(400, "token is required", &path));
+                return Err(Box::new(Self::failure(400, "token is required", &path)));
             }
             return Ok((internal, token.into()));
         }
-        issuance::form(query.as_bytes())
+        let query = issuance::form(query.as_bytes())
             .map_err(|_| Self::failure(400, "invalid request body", &path))?;
-        let fields = if ctype
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        {
+        let fields = if form {
+            if TOKEN_FORM_FIELDS.iter().any(|key| query.contains_key(*key)) {
+                return Err(Box::new(Self::failure(400, "invalid request body", &path)));
+            }
             issuance::form(&raw).map_err(|_| Self::failure(400, "invalid request body", &path))?
         } else {
             Default::default()
@@ -97,14 +100,14 @@ impl AuthServer {
                 .ok_or_else(|| Self::failure(401, "unauthorized", &path))?
         };
         if get("token").is_empty() {
-            return Err(Self::failure(400, "token is required", &path));
+            return Err(Box::new(Self::failure(400, "token is required", &path)));
         }
         Ok((caller, get("token").into()))
     }
     pub(super) async fn introspect(&self, req: Request<Body>) -> Response<Body> {
         let (caller, token) = match self.token_request(req, true).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         Self::wire_json(
             200,
@@ -115,7 +118,7 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (caller, token) = match self.token_request(req, false).await {
             Ok(v) => v,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         match issuance::revoke(&self.auth_db, &caller, &token).await {
             setjoin_pg::CommandOutcome::Committed(()) => Response::new(body("")),
@@ -140,7 +143,7 @@ impl setjoin_authz::token::KeySource for VerifyKeys<'_> {
     }
 }
 impl AuthServer {
-    async fn session(&self, req: &Request<Body>) -> Result<issuance::SessionProof, Response<Body>> {
+    async fn session(&self, req: &Request<Body>) -> AuthResult<issuance::SessionProof> {
         let deny = |status, detail| {
             let mut r = Self::failure(status, detail, "");
             if status == 401 {
@@ -149,7 +152,7 @@ impl AuthServer {
                     hyper::header::HeaderValue::from_static("Bearer realm=\"authserver\""),
                 );
             }
-            r
+            Box::new(r)
         };
         let Some(token) = Self::presented_access_token(req.headers()) else {
             return Err(deny(401, "Unauthorized"));
@@ -159,7 +162,9 @@ impl AuthServer {
             .map_err(|e| match e {
                 dpop::AccessError::Unauthorized => deny(401, "Unauthorized"),
                 dpop::AccessError::WrongType => deny(403, "Invalid token type"),
-                dpop::AccessError::TokenBinding => Self::dpop_admission_denied(req.uri().path()),
+                dpop::AccessError::TokenBinding => {
+                    Box::new(Self::dpop_admission_denied(req.uri().path()))
+                }
             })?;
         issuance::SessionProof::from_session(&session).map_err(|e| match e {
             issuance::SessionError::WrongType => deny(403, "Invalid token type"),
@@ -169,7 +174,7 @@ impl AuthServer {
     pub(super) async fn pending(&self, req: Request<Body>) -> Response<Body> {
         let proof = match self.session(&req).await {
             Ok(p) => p,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         match proof.pending(&self.auth_db).await {
             Ok(raw) => {
@@ -189,36 +194,13 @@ impl AuthServer {
     }
 }
 impl AuthServer {
-    fn csrf_failure(req: &Request<Body>) -> Option<Response<Body>> {
-        if let Some(meta) = req
-            .extensions()
-            .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
-        {
-            if meta.csrf_verified {
-                return None;
-            }
-            return (!setjoin_authz::csrf::allows(req.headers(), meta.proto))
-                .then(crate::csrf_forbidden);
-        }
-        let mut headers = req.headers().clone();
-        if let Some(host) = req.headers().get("x-forwarded-host") {
-            headers.insert("host", host.clone());
-        }
-        let scheme = req
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| v.eq_ignore_ascii_case("https"))
-            .map_or("http", |_| "https");
-        (!setjoin_authz::csrf::allows(&headers, scheme)).then(crate::csrf_forbidden)
-    }
     pub(super) async fn accept(&self, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_owned();
         let proof = match self.session(&req).await {
             Ok(p) => p,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let ip = self.client_ip(&req).to_string();
@@ -258,26 +240,31 @@ impl AuthServer {
     }
 }
 impl AuthServer {
-    fn internal(&self, headers: &hyper::HeaderMap) -> Result<ClientProof, Response<Body>> {
+    fn internal(&self, headers: &hyper::HeaderMap) -> AuthResult<ClientProof> {
         let key = self
             .internal_key
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if key.is_empty() {
-            return Err(Self::failure(500, "internal API key not configured", ""));
+            return Err(Box::new(Self::failure(
+                500,
+                "internal API key not configured",
+                "",
+            )));
         }
         let header = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        ClientProof::internal(header, &key).ok_or_else(|| Self::failure(401, "unauthorized", ""))
+        ClientProof::internal(header, &key)
+            .ok_or_else(|| Box::new(Self::failure(401, "unauthorized", "")))
     }
     pub(super) async fn scim_disable(&self, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_owned();
         let caller = match self.internal(req.headers()) {
             Ok(p) => p,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
         let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
             Ok(b) => b.to_bytes(),
@@ -317,44 +304,42 @@ impl AuthServer {
     }
 
     pub(super) async fn agent_token_mint(&self, req: Request<Body>) -> Response<Body> {
+        use setjoin_http_wire::input::{parse_json, Object};
+
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Mint {
+            user_id: Option<i64>,
+            email: String,
+            grant_id: String,
+            client_id: String,
+            resource: String,
+            scopes: Vec<String>,
+            jti: String,
+        }
+
         let path = req.uri().path().to_owned();
         if let Err(r) = self.internal(req.headers()) {
-            return r;
+            return *r;
         }
         let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid agent token mint body", &path),
         };
-        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        let Ok(Object(input)) = parse_json::<Object<Mint>>(&raw) else {
             return Self::failure(400, "invalid json body", &path);
         };
-        let Some(user_id) = v.get("user_id").and_then(Value::as_i64) else {
+        let Some(user_id) = input.user_id else {
             return Self::failure(400, "user_id is required", &path);
         };
-        let str_field = |k: &str| {
-            v.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let scopes: Vec<String> = v
-            .get("scopes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
         let mint_req = setjoin_authz::auth_authority::AgentTokenMintRequest {
             user_id,
-            email: str_field("email"),
-            grant_id: str_field("grant_id"),
-            client_id: str_field("client_id"),
-            resource: str_field("resource"),
-            scopes,
-            jti: str_field("jti"),
+            email: input.email,
+            grant_id: input.grant_id,
+            client_id: input.client_id,
+            resource: input.resource,
+            scopes: input.scopes,
+            jti: input.jti,
         };
         match self.mint_agent_access_token(&mint_req) {
             Ok(resp) => Self::wire_json(
@@ -388,7 +373,7 @@ impl AuthServer {
     }
     pub(super) async fn reload_http(&self, req: Request<Body>) -> Response<Body> {
         if let Err(r) = self.internal(req.headers()) {
-            return r;
+            return *r;
         }
         let (status,raw)=match self.reload(){
             Ok(())=>(200,"{\"rearmed\":[\"internal_api_key\"],\"restart_required\":[\"threat_settings\",\"jwt_secret_derived_material\",\"sso_and_authn_boot_options\"]}".into()),
@@ -407,9 +392,9 @@ impl AuthServer {
     pub(super) async fn impersonate(&self, req: Request<Body>, target: String) -> Response<Body> {
         let proof = match self.session(&req).await {
             Ok(p) => p,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let ip = self.client_ip(&req).to_string();
@@ -439,27 +424,7 @@ impl AuthServer {
             Err(_) => return Self::failure(500, "token issue failed", req.uri().path()),
         };
         setjoin_identity::impersonation::record(&self.auth_db, &proof, &target, &ip).await;
-        let meta = req.extensions().get::<ConnectionMeta>();
-        let trusted = meta.is_some_and(|m| {
-            self.config
-                .trusted_proxies
-                .iter()
-                .any(|n| n.contains(&m.peer.ip()))
-        });
-        let secure = if let Some(auth_meta) =
-            req.extensions()
-                .get::<setjoin_authz::auth_authority::AuthRequestMeta>()
-        {
-            self.config.cookie_secure || auth_meta.tls || auth_meta.proto == "https"
-        } else {
-            self.config.cookie_secure
-                || meta.is_some_and(|m| m.tls)
-                || ((self.config.trust_proxy || trusted)
-                    && req
-                        .headers()
-                        .get("x-forwarded-proto")
-                        .is_some_and(|v| v == "https"))
-        };
+        let secure = self.secure_cookie(&req, self.client_origin(&req).scheme);
         let mut response = finish_response(
             Response::builder().header("content-type", "application/json"),
             body(format!(
@@ -489,7 +454,7 @@ impl AuthServer {
         set_header(
             r.headers_mut(),
             "www-authenticate",
-            &("Bearer realm=\"authserver\""),
+            "Bearer realm=\"authserver\"",
         );
         r
     }
@@ -505,7 +470,7 @@ impl AuthServer {
             set_header(
                 r.headers_mut(),
                 "www-authenticate",
-                &("Bearer realm=\"authserver\""),
+                "Bearer realm=\"authserver\"",
             );
             return r;
         };
@@ -533,20 +498,18 @@ impl AuthServer {
         // Owner-approved security fix 2026-11-05 (#495): a revoked token gets no
         // device secret, and a sender-constrained (cnf-bound) token needs a valid
         // DPoP proof bound to this exact token, method and URL.
-        if self.revocations.contains_claims(proof.claims()) {
+        if !self.revocations.allows(&self.app_db, proof.claims()).await {
             return Self::unauthorized_bearer();
         }
         if let Some(jkt) = proof.bound_jkt() {
             {
-                let uri = Self::dpop_client_facing_uri(&req);
+                let uri = self.dpop_client_facing_uri(&req);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
-                let presented = req
-                    .headers()
-                    .get("dpop")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
+                let Some(presented) = dpop::single_header(&req, "dpop") else {
+                    return Self::unauthorized_bearer();
+                };
                 if !setjoin_authz::dpop::verify(
                     presented,
                     req.method().as_str(),
@@ -560,7 +523,7 @@ impl AuthServer {
                 }
             }
         }
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
@@ -668,12 +631,12 @@ impl AuthServer {
         let req = Request::from_parts(parts, super::body(raw.clone()));
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
             Ok(staged) => staged,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         // #352/#458: webpush is governed by session admission + DPoP proof, never login CA/device-trust.
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
-            Err(reply) => return reply,
+            Err(reply) => return *reply,
         };
         let reply = boxed(|| self.webpush_admitted(req, &raw)).await;
         self.threat_tail(admitted, reply).await
@@ -683,9 +646,9 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let proof = match self.session(&req).await {
             Ok(p) => p,
-            Err(r) => return r,
+            Err(r) => return *r,
         };
-        if let Some(r) = Self::csrf_failure(&req) {
+        if let Some(r) = self.csrf_failure(&req) {
             return r;
         }
         let fields = match ingress::typed_fields(
@@ -774,6 +737,60 @@ mod tests {
         let server = AuthServer::new(pool);
         *server.internal_key.write().unwrap() = key.to_owned();
         server
+    }
+
+    #[tokio::test]
+    async fn token_forms_reject_body_parameters_in_the_query() {
+        let key = uuid::Uuid::new_v4().to_string();
+        let server = server_with_internal_key(&key);
+        for (path, allow_json) in [("/auth/introspect", true), ("/auth/revoke", false)] {
+            let request = |query: &str| {
+                Request::post(format!("{path}?{query}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(body("token=sample"))
+                    .unwrap()
+            };
+            for name in ["%74oken", "token_type_hint", "client_id", "client%5Fsecret"] {
+                let error = server
+                    .token_request(request(&format!("{name}=other")), allow_json)
+                    .await
+                    .err()
+                    .expect("query parameter must invalidate the form");
+                assert_eq!(error.status(), 400, "{path} {name}");
+            }
+            let (_, token) = server
+                .token_request(request("trace=other"), allow_json)
+                .await
+                .unwrap();
+            assert_eq!(token, "sample");
+        }
+    }
+
+    #[tokio::test]
+    async fn introspection_matches_the_complete_json_media_type() {
+        let key = uuid::Uuid::new_v4().to_string();
+        let server = server_with_internal_key(&key);
+        let request = |media_type: &str| {
+            Request::post("/auth/introspect")
+                .header("content-type", media_type)
+                .header("authorization", format!("Bearer {key}"))
+                .body(body(r#"{"token":"sample"}"#))
+                .unwrap()
+        };
+        let (_, token) = server
+            .token_request(request("Application/JSON \t; charset=utf-8"), true)
+            .await
+            .unwrap();
+        assert_eq!(token, "sample");
+        for media_type in ["application/jsonp", "application/json-patch+json"] {
+            let error = server
+                .token_request(request(media_type), true)
+                .await
+                .err()
+                .expect("different media type must not select JSON decoding");
+            assert_eq!(error.status(), 400);
+        }
     }
 
     #[tokio::test]

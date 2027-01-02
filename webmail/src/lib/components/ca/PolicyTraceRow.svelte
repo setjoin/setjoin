@@ -48,7 +48,7 @@
 	data-outcome={row.outcome}
 >
 	<!-- Priority mono badge -->
-	<span class="ptr__priority" aria-hidden="true">{row.priority}</span>
+	<span class="ptr__priority">{row.priority}</span>
 
 	<!-- Policy name — link when href given, else plain span -->
 	{#if policyHref}
@@ -64,7 +64,7 @@
 
 	<!-- Scope chip (inline text, not a full Badge to keep the row light) -->
 	{#if row.scope_type}
-		<span class="ptr__scope" aria-hidden="true">{row.scope_type}</span>
+		<span class="ptr__scope">{row.scope_type}</span>
 	{/if}
 
 	<!-- OutcomeChip (keyboard-reachable tooltip via Tooltip.svelte) -->

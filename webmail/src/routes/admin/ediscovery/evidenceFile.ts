@@ -1,11 +1,12 @@
 import { t } from '$lib/i18n';
+import { validCalendarDay } from '../adminTimestamp';
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
 const MAX_IDS = 500;
 const MBOX_TYPE = 'application/mbox';
 const HEADER_END = [13, 10, 13, 10] as const;
-const HEADER_DECODER = new TextDecoder('utf-8', { fatal: true });
+const HEADER_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type ExportErrorKey =
 	| 'admin.ediscovery.export.errors.aborted'
@@ -74,11 +75,8 @@ function validateCustodyHeader(bytes: Uint8Array, caseId: number, ids: readonly 
 	if (!/^X-Custody-Checksum: sha256:[0-9a-f]{64}$/.test(checksumLine)) {
 		fail('admin.ediscovery.export.errors.invalidManifest');
 	}
-	if (
-		!/^X-Custody-Requested-At: \d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\dZ$/.test(
-			requestedLine
-		)
-	) {
+	const requested = /^X-Custody-Requested-At: (\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\dZ$/.exec(requestedLine);
+	if (!requested || !validCalendarDay(requested[1])) {
 		fail('admin.ediscovery.export.errors.invalidManifest');
 	}
 	if (idsLine !== `X-Custody-Message-IDs: ${ids.join(',')}`) {
@@ -101,11 +99,8 @@ function validateHeaders(response: Response): {
 		: null;
 	if (!dispositionMatch) fail('admin.ediscovery.export.errors.invalidResponse');
 	const filename = dispositionMatch[1] ?? dispositionMatch[2] ?? '';
-	if (
-		!/^ediscovery-\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])-(?:[01]\d|2[0-3])(?:[0-5]\d)(?:[0-5]\d)\.mbox$/.test(
-			filename
-		)
-	) {
+	const stamp = /^ediscovery-(\d{4})(\d{2})(\d{2})-(?:[01]\d|2[0-3])(?:[0-5]\d)(?:[0-5]\d)\.mbox$/.exec(filename);
+	if (!stamp || !validCalendarDay([stamp[1], stamp[2], stamp[3]].join('-'))) {
 		fail('admin.ediscovery.export.errors.invalidResponse');
 	}
 	const encoding = (response.headers.get('content-encoding') ?? '').trim().toLowerCase();

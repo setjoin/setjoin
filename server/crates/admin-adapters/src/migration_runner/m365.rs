@@ -40,12 +40,25 @@ struct Scan {
     pages: HashSet<[u8; 32]>,
 }
 
+impl Scan {
+    fn check_delta_next(&mut self, current: &str, next: &str) -> Result<(), String> {
+        let candidate: [u8; 32] = Sha256::digest(next).into();
+        if next == current || self.pages.contains(&candidate) || self.pages.len() >= 100_000 {
+            return Err("invalid Graph delta continuation".into());
+        }
+        self.pages.insert(Sha256::digest(current).into());
+        Ok(())
+    }
+}
+
 impl Snapshot {
     fn begin_page(&self, scan: &mut Scan, link: &str) -> Result<(), String> {
+        // Only the initial URL is ours. Graph may switch to users('id') on a pinned nextLink.
         if link.len() > 16 * 1024
-            || !link
-                .strip_prefix(self.collection.as_str())
-                .is_some_and(|q| q.starts_with('?'))
+            || (scan.pages.is_empty()
+                && !link
+                    .strip_prefix(self.collection.as_str())
+                    .is_some_and(|q| q.starts_with('?')))
             || scan.pages.len() >= 100_000
             || !scan.pages.insert(Sha256::digest(link.as_bytes()).into())
         {
@@ -65,16 +78,16 @@ impl Snapshot {
         Ok(value)
     }
 
-    fn observe(&mut self, scan: &mut Scan, items: &[SourceItem]) {
+    fn observe(&mut self, scan: &mut Scan, items: &[SourceItem]) -> Result<(), String> {
+        if items.iter().any(|item| item.change == Change::Delete) {
+            return Err("unexpected removal in Graph listing".into());
+        }
         for item in items {
             scan.missing.remove(&item.object_id);
-            if item.change == Change::Delete {
-                self.versions.remove(&item.object_id);
-            } else {
-                self.versions
-                    .insert(item.object_id.clone(), item.version.clone());
-            }
+            self.versions
+                .insert(item.object_id.clone(), item.version.clone());
         }
+        Ok(())
     }
 
     fn confirmed_delete(&mut self, kind: ItemKind, id: String) -> Result<SourceItem, String> {
@@ -252,11 +265,7 @@ impl M365Connector {
                         .unwrap_or(e)
                 )
             })?;
-        let page: Value = parse_json(&bytes).map_err(|e| format!("graph test connection: {e}"))?;
-        if page["value"].as_array().is_none_or(Vec::is_empty) {
-            return Err("no users found in tenant — verify permissions".into());
-        }
-        Ok(())
+        check_users_page(&bytes)
     }
     async fn user(&mut self) -> Result<String, String> {
         if !self.cfg.source_user_id.trim().is_empty() {
@@ -392,6 +401,9 @@ impl M365Connector {
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return refuse("link carries userinfo");
+        }
+        if !super::delta_checkpoint::valid_graph_escapes(link) {
+            return refuse("invalid percent escape");
         }
         Ok(())
     }
@@ -682,7 +694,7 @@ impl M365Connector {
             items.push(item);
         }
         if let Some(snapshot) = self.snapshots.get_mut(&category) {
-            snapshot.observe(&mut self.scan, &items);
+            snapshot.observe(&mut self.scan, &items)?;
             let checkpoint = snapshot.checkpoint()?;
             if next.is_empty() {
                 self.links.remove(&category);
@@ -695,7 +707,12 @@ impl M365Connector {
             }
             return Ok(Some(batch(&category, items, checkpoint)));
         }
-        let checkpoint = if next.is_empty() { delta } else { next };
+        let checkpoint = if next.is_empty() {
+            delta
+        } else {
+            self.scan.check_delta_next(&link, next)?;
+            next
+        };
         if checkpoint.is_empty() {
             return Err(format!(
                 "M365 delta page {} omitted continuation",
@@ -704,7 +721,7 @@ impl M365Connector {
         }
         self.links.insert(category.clone(), checkpoint.into());
         if !delta.is_empty() {
-            self.category += 1;
+            self.finish_scan();
         }
         Ok(Some(batch(&category, items, checkpoint.into())))
     }
@@ -815,6 +832,16 @@ fn graph_page(raw: &[u8]) -> Result<Value, String> {
     Ok(page)
 }
 
+fn check_users_page(raw: &[u8]) -> Result<(), String> {
+    let page = graph_page(raw).map_err(|e| format!("graph test connection: {e}"))?;
+    let users = page["value"].as_array().ok_or("invalid Graph users page")?;
+    match users.as_slice() {
+        [] => Err("no users found in tenant — verify permissions".into()),
+        [user] => validate_id(s(user, "id")),
+        _ => Err("invalid Graph users page".into()),
+    }
+}
+
 fn add_folders(
     tree: &mut FolderTree,
     parent: Option<&Folder>,
@@ -848,6 +875,9 @@ fn graph_item(v: &Value, kind: ItemKind) -> Result<SourceItem, String> {
     item.object_id = id.into();
     item.version = optional_str(v, "changeKey")?.unwrap_or_default().into();
     if let Some(removed) = v.get("@removed") {
+        if !item.version.is_empty() {
+            validate_id(&item.version)?;
+        }
         if !matches!(s(removed, "reason"), "deleted" | "changed") {
             return Err("invalid Graph removal".into());
         }
@@ -900,7 +930,10 @@ fn graph_item(v: &Value, kind: ItemKind) -> Result<SourceItem, String> {
     };
     // The operation ledger rejects a changed payload for a previously
     // committed version. Distinguish enriched projections on old jobs.
-    if enriched {
+    if kind == ItemKind::Contact && surname_only(v) {
+        item.version = format!("graph-v3:{}", item.version);
+        validate_id(&item.version)?;
+    } else if enriched {
         item.version = format!("graph-v2:{}", item.version);
         validate_id(&item.version)?;
     }
@@ -1083,11 +1116,13 @@ fn event_lines(
     }
     let start = wall_time(&v["start"], zone)?;
     let end = wall_time(&v["end"], zone)?;
-    if end <= start {
+    let dtstart = datetime(start, zone, all_day)?;
+    let dtend = datetime(end, zone, all_day)?;
+    if end <= start || dtend == dtstart {
         return Err("invalid Graph event range".into());
     }
-    lines.push(format!("DTSTART{}", datetime(start, zone, all_day)?));
-    lines.push(format!("DTEND{}", datetime(end, zone, all_day)?));
+    lines.push(format!("DTSTART{dtstart}"));
+    lines.push(format!("DTEND{dtend}"));
     if graph_bool(v, "isCancelled")? {
         lines.push("STATUS:CANCELLED".into());
     }
@@ -1211,6 +1246,11 @@ fn event_ics(v: &Value) -> Result<String, String> {
     }
     Ok(data)
 }
+
+fn surname_only(v: &Value) -> bool {
+    v["givenName"].is_null() && !s(v, "surname").trim().is_empty()
+}
+
 fn contact_vcf(v: &Value) -> String {
     let mut lines = vec!["BEGIN:VCARD".into(), "VERSION:3.0".into()];
     let uid = s(v, "id");
@@ -1220,7 +1260,7 @@ fn contact_vcf(v: &Value) -> String {
     if !s(v, "displayName").is_empty() {
         lines.push(format!("FN:{}", escape(s(v, "displayName"))));
     }
-    if v["givenName"].is_string() {
+    if v["givenName"].is_string() || surname_only(v) {
         lines.push(format!(
             "N:{};{};;;",
             escape(s(v, "surname")),
@@ -1257,6 +1297,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connection_requires_one_graph_user_with_an_id() -> Result<(), String> {
+        check_users_page(br#"{"value":[{"id":"user-1"}]}"#)?;
+        for page in [
+            r#"{"value":[]}"#,
+            r#"{"value":[null]}"#,
+            r#"{"value":[{"id":" "}]}"#,
+            r#"{"value":[{"id":"user-1"},{"id":"user-2"}]}"#,
+            r#"{"value":[{"id":"user-1"}],"error":{}}"#,
+        ] {
+            assert!(check_users_page(page.as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_next_rejects_cycles_before_checkpointing() -> Result<(), String> {
+        let mut scan = Scan::default();
+        scan.check_delta_next("first", "second")?;
+        scan.check_delta_next("first", "second")?;
+        assert!(scan.check_delta_next("second", "first").is_err());
+        scan.check_delta_next("second", "third")?;
+        assert!(scan.check_delta_next("third", "second").is_err());
+        scan.check_delta_next("third", "fourth")?;
+        Ok(())
+    }
+
+    #[test]
+    fn listing_accepts_odata_entity_keys_after_the_initial_page() -> Result<(), String> {
+        let snapshot = Snapshot {
+            collection: "https://graph.microsoft.com/v1.0/users/source/events".into(),
+            versions: BTreeMap::new(),
+        };
+        let first = format!("{}?$top=100", snapshot.collection);
+        let next = "https://graph.microsoft.com/v1.0/users('source')/events?$skiptoken=page2";
+        let mut scan = Scan::default();
+        assert!(snapshot.begin_page(&mut scan, next).is_err());
+        snapshot.begin_page(&mut scan, &first)?;
+        snapshot.begin_page(&mut scan, next)?;
+        assert!(snapshot.begin_page(&mut scan, next).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn listings_restart_and_reconcile_earlier_pages() -> Result<(), String> {
         for (cloud, scope) in [("global", "events"), ("china", "contacts")] {
             let kind = if scope == "events" {
@@ -1284,6 +1367,10 @@ mod tests {
             assert!(source
                 .restore(&BTreeMap::from([(scope.into(), "/relative".into())]), &[])
                 .is_err());
+            let malformed = format!("{collection}?$skiptoken=page%2");
+            assert!(source
+                .restore(&BTreeMap::from([(scope.into(), malformed)]), &[])
+                .is_err());
 
             let mut snapshot = Snapshot {
                 collection,
@@ -1299,9 +1386,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             snapshot.begin_page(&mut scan, &first)?;
-            snapshot.observe(&mut scan, &items[..100]);
+            snapshot.observe(&mut scan, &items[..100])?;
             snapshot.begin_page(&mut scan, &last)?;
-            snapshot.observe(&mut scan, &items[100..]);
+            snapshot.observe(&mut scan, &items[100..])?;
             assert!(snapshot.begin_page(&mut scan, &first).is_err());
             let checkpoint = batch(scope, vec![], snapshot.checkpoint()?).checkpoint;
             let (key, _, cursor_kind, value) = checkpoint.candidate();
@@ -1313,7 +1400,7 @@ mod tests {
             snapshot.begin_page(&mut resumed, &first)?;
             items[0].version = "v2".into();
             items.remove(1);
-            snapshot.observe(&mut resumed, &items);
+            snapshot.observe(&mut resumed, &items)?;
             assert_eq!(snapshot.versions["item-0"], "v2");
             assert_eq!(resumed.missing, BTreeSet::from(["item-1".to_owned()]));
             // Retain an unconfirmed absence across another pause.
@@ -1323,6 +1410,33 @@ mod tests {
             assert_eq!(deleted.kind, kind);
             assert_eq!(deleted.version, "v1");
             assert!(!snapshot.versions.contains_key("item-1"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listings_reject_delta_removals_before_updating_inventory() -> Result<(), String> {
+        for kind in [ItemKind::Calendar, ItemKind::Contact] {
+            let mut snapshot = Snapshot {
+                collection: "collection".into(),
+                versions: BTreeMap::from([("existing".into(), "v1".into())]),
+            };
+            let mut scan = Scan::default();
+            snapshot.begin_page(&mut scan, "collection?$top=100")?;
+            let before = snapshot.checkpoint()?;
+            let mut first = empty(kind);
+            first.object_id = "new".into();
+            first.version = "v2".into();
+            for reason in ["deleted", "changed"] {
+                let row = json!({"id":"existing","@removed":{"reason":reason}});
+                let removal = graph_item(&row, kind)?;
+                assert_eq!(removal.change, Change::Delete);
+                assert!(snapshot
+                    .observe(&mut scan, &[first.clone(), removal])
+                    .is_err());
+                assert_eq!(snapshot.checkpoint()?, before);
+                assert_eq!(scan.missing, BTreeSet::from(["existing".to_owned()]));
+            }
         }
         Ok(())
     }
@@ -1362,7 +1476,10 @@ mod tests {
             assert!(EVENT_FIELDS.split(',').any(|k| k == key));
         }
         let item = graph_item(&master, ItemKind::Calendar)?;
-        let series = super::super::ews_series::parse(&item.ics)?;
+        let checkpoint = batch("events", vec![], "inventory".into()).checkpoint;
+        let series = item
+            .meeting_series(&checkpoint)?
+            .ok_or("Graph exceptions routed to single-event import")?;
         assert_eq!(
             series.master.rrule,
             "FREQ=WEEKLY;INTERVAL=1;BYDAY=MO;WKST=MO;COUNT=4"
@@ -1382,6 +1499,9 @@ mod tests {
         master["exceptionOccurrences"] = json!([]);
         master["cancelledOccurrences"] = json!([]);
         master["isCancelled"] = json!(true);
+        assert!(graph_item(&master, ItemKind::Calendar)?
+            .meeting_series(&checkpoint)?
+            .is_none());
         let event = crate::ics::parse_component(&event_ics(&master)?)?;
         let projected: Value = parse_json(crate::ics::events_to_json(&[event]).as_bytes())
             .map_err(|_| "invalid projected meeting")?;
@@ -1390,6 +1510,26 @@ mod tests {
         assert_eq!(projected[0]["recurrenceRule"], series.master.rrule);
         master["recurrence"]["pattern"]["interval"] = json!(0);
         assert!(event_ics(&master).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn surname_without_given_name_gets_a_distinct_contact_projection() -> Result<(), String> {
+        let contact = json!({"id":"contact","changeKey":"v1",
+            "displayName":"Dr Smith","surname":"Smith"});
+        let mut enriched = contact.clone();
+        enriched["givenName"] = Value::Null;
+        enriched["companyName"] = json!("Shop");
+        for input in [&contact, &enriched] {
+            let item = graph_item(input, ItemKind::Contact)?;
+            let card = crate::contacts_vcard::parse(&item.vcf)?;
+            assert_eq!(json!(crate::contacts_vcard::last_name(&card.n)), "Smith");
+            assert_eq!(item.version, "graph-v3:v1");
+        }
+        enriched["givenName"] = json!("Alex");
+        let item = graph_item(&enriched, ItemKind::Contact)?;
+        assert_eq!(item.version, "graph-v2:v1");
+        assert!(item.vcf.contains("N:Smith;Alex;;;"));
         Ok(())
     }
 
@@ -1507,6 +1647,18 @@ mod tests {
     }
 
     #[test]
+    fn event_range_must_remain_positive_at_icalendar_precision() -> Result<(), String> {
+        let mut event = json!({"id":"entry","changeKey":"v1",
+            "start":{"dateTime":"2025-03-01T12:00:00.1000000","timeZone":"UTC"},
+            "end":{"dateTime":"2025-03-01T12:00:00.9000000","timeZone":"UTC"}});
+        assert_eq!(event_ics(&event), Err("invalid Graph event range".into()));
+        event["end"]["dateTime"] = json!("2025-03-01T12:00:01.0000000");
+        let item = graph_item(&event, ItemKind::Calendar)?;
+        assert!(item.ics.contains("DTEND:20250301T120001Z"));
+        Ok(())
+    }
+
+    #[test]
     fn invalid_event_dates_cannot_be_dropped_from_the_projection() {
         let mut event = json!({"id":"entry", "changeKey":"v1",
             "start":{"dateTime":"2025-03-01T12:00:00.0000000", "timeZone":"UTC"},
@@ -1515,6 +1667,19 @@ mod tests {
         assert!(item.ics.contains("DTSTART:20250301T120000Z"));
         event["start"]["dateTime"] = json!("2025-02-29T12:00:00");
         assert!(graph_item(&event, ItemKind::Calendar).is_err());
+    }
+
+    #[test]
+    fn graph_removal_validates_supplied_change_keys() -> Result<(), String> {
+        let mut row = json!({"id":"x","@removed":{"reason":"deleted"}});
+        assert!(graph_item(&row, ItemKind::Mail)?.version.is_empty());
+        row["changeKey"] = json!("v1");
+        assert_eq!(graph_item(&row, ItemKind::Mail)?.version, "v1");
+        for key in ["", " v1", "v\n1", ".."] {
+            row["changeKey"] = json!(key);
+            assert!(graph_item(&row, ItemKind::Mail).is_err());
+        }
+        Ok(())
     }
 
     #[test]

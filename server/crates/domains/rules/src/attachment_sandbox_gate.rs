@@ -256,7 +256,7 @@ fn mime_kind(mime: &str) -> Kind {
     }
 }
 
-fn magic_kind(bytes: &[u8], truncated: bool) -> Kind {
+fn magic_kind(bytes: &[u8], remaining: usize) -> Kind {
     match bytes {
         [b'M', b'Z', ..]
         | [0x7f, b'E', b'L', b'F', ..]
@@ -271,18 +271,25 @@ fn magic_kind(bytes: &[u8], truncated: bool) -> Kind {
         [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => Kind::Png,
         [0xff, 0xd8, 0xff, ..] => Kind::Jpeg,
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Kind::Gif,
-        _ => text_kind(bytes, truncated),
+        _ => text_kind(bytes, remaining),
     }
 }
 
-fn text_kind(bytes: &[u8], truncated: bool) -> Kind {
+fn text_kind(bytes: &[u8], remaining: usize) -> Kind {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     // Only the prefix boundary may split a code point, never the end of file.
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => Some(text),
-        Err(error) if truncated && error.error_len().is_none() => bytes
-            .get(..error.valid_up_to())
-            .and_then(|prefix| std::str::from_utf8(prefix).ok()),
+        Err(error) if error.error_len().is_none() => {
+            let (prefix, partial) = bytes.split_at(error.valid_up_to());
+            let Some(lead) = partial.first() else {
+                return Kind::Unknown;
+            };
+            if partial.len() + remaining < lead.leading_ones() as usize {
+                return Kind::Unknown;
+            }
+            std::str::from_utf8(prefix).ok()
+        }
         Err(_) => None,
     };
     let Some(text) = text else {
@@ -314,7 +321,7 @@ fn checked_type(file: &Attachment<'_>) -> Result<Kind, Reason> {
         return Err(Reason::InvalidEvidence);
     }
     let mime = mime_kind(&file.mime_type.to_ascii_lowercase());
-    let magic = magic_kind(file.prefix, size > file.prefix.len());
+    let magic = magic_kind(file.prefix, size - file.prefix.len());
     // Any active signal wins, even if the two other signals agree.
     let signals = [ext, mime, magic];
     if signals.contains(&Kind::Executable) {
@@ -437,6 +444,17 @@ mod tests {
             ),
             Quarantine(UnsupportedType)
         );
+    }
+
+    #[test]
+    fn split_utf8_must_fit_in_the_measured_file() {
+        let mut prefix = [b'a'; PREFIX_BYTES];
+        prefix[PREFIX_BYTES - 2..].copy_from_slice(&[0xf0, 0x9f]);
+        let mut attachment = file("note.txt", "text/plain", &prefix);
+        attachment.size_bytes += 1;
+        assert_eq!(screen(&attachment, 0), Quarantine(UnsupportedType));
+        attachment.size_bytes += 1;
+        assert_eq!(screen(&attachment, 0), AdmitToSandbox);
     }
 
     #[test]

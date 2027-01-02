@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { tick } from 'svelte';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import BranchPanel from './BranchPanel.svelte';
 import type { DriveBranch } from '$lib/drive/api';
@@ -63,6 +64,55 @@ describe('BranchPanel', () => {
 		const toggle = screen.getByLabelText('Show closed branches');
 		await fireEvent.click(toggle);
 		await vi.waitFor(() => expect(listBranches).toHaveBeenCalledWith(5, { all: true }));
+		expect(listBranches).toHaveBeenCalledTimes(2);
+	});
+
+	it('drops stale branch lists and pending drafts on file changes', async () => {
+		const old = Promise.withResolvers<DriveBranch[]>();
+		listBranches.mockReturnValueOnce(old.promise).mockResolvedValueOnce([branch({ name: 'Current' })]);
+		const props = { nodeId: 5, fromVersionId: 10, canWrite: true, fileName: 'report.xlsx' };
+		const { rerender } = render(BranchPanel, props);
+		await fireEvent.input(screen.getByLabelText('Branch name'), { target: { value: 'private draft' } });
+		await rerender({ ...props, nodeId: 6 });
+		await screen.findByText('Current');
+		old.resolve([branch()]);
+		await tick();
+		expect(screen.queryByText('budget-redo')).toBeNull();
+		expect(screen.getByLabelText('Branch name')).toHaveValue('');
+		expect(screen.getByText('Current')).toBeTruthy();
+	});
+
+	it('requires a real base version and submits Enter once while a create is pending', async () => {
+		const pending = Promise.withResolvers<{ branchId: number }>();
+		createBranch.mockReturnValue(pending.promise);
+		listBranches.mockResolvedValue([]);
+		const props = { nodeId: 5, fromVersionId: 0, canWrite: true, fileName: 'report.xlsx', onChanged: vi.fn() };
+		const { rerender } = render(BranchPanel, props);
+		const input = screen.getByLabelText('Branch name');
+		await fireEvent.input(input, { target: { value: 'draft' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(createBranch).not.toHaveBeenCalled();
+		await rerender({ ...props, fromVersionId: 10 });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(createBranch).toHaveBeenCalledOnce();
+		expect(createBranch).toHaveBeenCalledWith(5, 'draft', 10);
+		await rerender({ ...props, nodeId: 6 });
+		pending.resolve({ branchId: 99 });
+		await tick();
+		expect(props.onChanged).not.toHaveBeenCalled();
+		expect(listBranches).toHaveBeenCalledTimes(2);
+	});
+
+	it('dismisses an open resolution when write permission is lost', async () => {
+		listBranches.mockResolvedValue([branch()]);
+		const props = { nodeId: 5, fromVersionId: 10, canWrite: true, fileName: 'report.xlsx' };
+		const { rerender } = render(BranchPanel, props);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Resolve' }));
+		expect(screen.getByRole('button', { name: 'Make this the main document' })).toBeTruthy();
+		await rerender({ ...props, canWrite: false });
+		expect(screen.queryByRole('button', { name: 'Make this the main document' })).toBeNull();
+		expect(resolveBranch).not.toHaveBeenCalled();
 	});
 
 	it('"New branch from this version" calls createBranch with the current version id', async () => {
@@ -83,6 +133,8 @@ describe('BranchPanel', () => {
 		await vi.waitFor(() => expect(screen.getByText('budget-redo')).toBeTruthy());
 		await fireEvent.click(screen.getByRole('button', { name: 'Rename branch' }));
 		const input = screen.getByDisplayValue('budget-redo');
+		expect(input).toHaveFocus();
+		expect(input).toHaveAccessibleName('Rename branch');
 		await fireEvent.input(input, { target: { value: 'budget-redo-2' } });
 		await fireEvent.keyDown(input, { key: 'Enter' });
 		await vi.waitFor(() => expect(renameBranch).toHaveBeenCalledWith(1, 'budget-redo-2'));

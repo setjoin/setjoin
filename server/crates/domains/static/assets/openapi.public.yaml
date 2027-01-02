@@ -2663,11 +2663,15 @@ paths:
     /api/assist/stream:
         post:
             responses:
-                "201":
-                    description: Created
                 "401":
                     description: Not authenticated
-            summary: Create assist stream
+                "501":
+                    content:
+                        application/problem+json:
+                            schema:
+                                $ref: '#/components/schemas/Problem'
+                    description: Streaming is not implemented. Use POST /api/assist/complete instead.
+            summary: Assist streaming (not implemented)
             tags:
                 - generated
     /api/blobs/{sha256}:

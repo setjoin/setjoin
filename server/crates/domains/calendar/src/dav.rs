@@ -138,19 +138,19 @@ pub async fn overrides(
             &[&calendar, &uid, &user_id],
         )
         .await?;
-    rows.iter()
-        .map(|row| {
-            let event = decode_event(row)?;
-            let (_, _, recurrence_id) = event["recurrence_override"]
-                .as_str()
-                .and_then(setjoin_contracts::go_time::parse_rfc3339_jiff)
-                .ok_or_else(invalid)?;
-            Ok(DetachedOccurrence {
-                event,
-                recurrence_id,
-            })
-        })
-        .collect()
+    rows.iter().map(decode_override).collect()
+}
+
+pub(crate) fn decode_override(row: &Row) -> Result<DetachedOccurrence, StatementFailure> {
+    let event = decode_event(row)?;
+    let (_, _, recurrence_id) = event["recurrence_override"]
+        .as_str()
+        .and_then(setjoin_contracts::go_time::parse_rfc3339_jiff)
+        .ok_or_else(invalid)?;
+    Ok(DetachedOccurrence {
+        event,
+        recurrence_id,
+    })
 }
 
 /// Master resources in start order with an optional PROPFIND limit.
@@ -218,6 +218,10 @@ pub struct SavedEvent {
     pub etag: String,
 }
 
+pub(crate) fn valid_etag(tag: &str) -> bool {
+    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"')
+}
+
 async fn stored_etag(
     tx: &mut UserTx<ReadWrite>,
     id: i64,
@@ -227,7 +231,7 @@ async fn stored_etag(
         .query_contract(&crate::sql::DAV_EVENT_ETAG, &[&id, &user])
         .await?;
     let etag = crate::decode_text0(&rows)?;
-    if etag.is_empty() {
+    if !valid_etag(&etag) {
         return Err(invalid());
     }
     Ok(etag)

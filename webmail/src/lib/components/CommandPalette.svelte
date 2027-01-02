@@ -1,14 +1,18 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { getAbortSignal } from 'svelte';
+	import { SvelteURLSearchParams } from 'svelte/reactivity';
 	import { migrationAccess } from '../../routes/settings/migration/migrationAccess';
 	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { t } from '$lib/i18n';
-	import { requestTour } from '$lib/onboarding/tour.svelte';
+	import { getDelegatedAccounts } from '$lib/jmap/client';
+	import { replayTour } from '$lib/onboarding/replay';
 	import { focusTrap } from '$lib/actions/focusTrap';
-	import { adminConsoles as adminConsolesStore, adminPermissions, user } from '$lib/stores/auth';
+	import { adminConsoles as adminConsolesStore, adminPermissions, scopedAgentAudit, user } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
-	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
+	import { composeStore, MAX_COMPOSE_SESSIONS, type ComposeOpts } from '$lib/stores/compose';
 	import { showToast } from '$lib/components/ui';
 	import { adminNavigation } from '$lib/admin/guard';
 	import { GUEST_APPS, RAIL_APPS, type AdminConsoleId } from '$lib/nav/navConfig';
@@ -86,12 +90,67 @@
 		guestSession ? [] : (adminConsoles ?? ($user?.isAdmin ? $adminConsolesStore : []))
 	);
 
-	function openComposeFromPalette() {
-		const id = composeStore.open();
-		if (id === null) {
-			showToast(t('compose.cap_reached', { n: String(MAX_COMPOSE_SESSIONS) }));
-		}
+	function activeMailboxId() {
+		return /^\/inbox\/?$/.test(page.url.pathname) ? page.url.searchParams.get('mbx') : null;
 	}
+
+	function folderAction(folder: 'inbox' | 'sent' | 'drafts' | 'starred') {
+		const session = $jmapSession;
+		const path = page.url.pathname;
+		const mailbox = activeMailboxId();
+		return () => {
+			if (session !== $jmapSession || path !== page.url.pathname || mailbox !== activeMailboxId() ||
+				guestSession || !resolvedEnabledApps.includes('mail') || mailbox === '') return;
+			const mounted = /^\/inbox\/?$/.test(path);
+			if (!mounted && folder === 'inbox') {
+				void goto('/inbox');
+				return;
+			}
+			const params = new SvelteURLSearchParams(mounted ? page.url.searchParams : undefined);
+			// A folder selection retires the previous thread, keeping the
+			// workspace and unrelated parameters intact.
+			params.delete('t');
+			params.set('folder', folder);
+			void goto('/inbox?' + params.toString() + (mounted ? page.url.hash : ''));
+		};
+	}
+
+	// Only an unscoped workspace can open a personal composer. Resolve shared
+	// identities from the same discovery and grants as the inbox.
+	let composeAction = $state<(() => void) | null>(null);
+	$effect(() => {
+		composeAction = null;
+		if (!open || actions || guestSession || !resolvedEnabledApps.includes('mail')) return;
+		const session = $jmapSession;
+		const mailboxId = activeMailboxId();
+		const signal = getAbortSignal();
+
+		function offerCompose(opts: ComposeOpts) {
+			if (signal.aborted) return;
+			composeAction = () => {
+				// A previous option can still receive a click before the next render.
+				if (signal.aborted || session !== $jmapSession || mailboxId !== activeMailboxId()) return;
+				if (composeStore.open(opts) === null) {
+					showToast(t('compose.cap_reached', { n: String(MAX_COMPOSE_SESSIONS) }));
+				}
+			};
+		}
+
+		if (mailboxId === null) {
+			offerCompose({});
+			return;
+		}
+		if (!mailboxId || !session) return;
+		void getDelegatedAccounts(session).catch(() => []).then((accounts) => {
+			const account = accounts.find((a) => a.id === mailboxId);
+			if (!account || typeof account.name !== 'string' || !account.name.trim()) return;
+			// Full access permits drafts. A send-only delegate can still compose.
+			const { grants } = account;
+			if (grants.includes('full_access') || grants.includes('send_as') || grants.includes('send_on_behalf')) {
+				offerCompose({ accountId: account.id, from: account.name });
+			}
+		});
+	});
 
 	function focusMailSearch() {
 		const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');
@@ -132,23 +191,26 @@
 		const list: CommandAction[] = [];
 		const hasMail = resolvedEnabledApps.includes('mail');
 
+		if (hasMail && composeAction) {
+			list.push({
+				label: t('inbox.compose'),
+				icon: 'Pencil',
+				shortcut: formatShortcutById('mail.compose', apple),
+				category: 'compose',
+				keywords: ['compose', 'new email', 'write', 'draft', '写邮件', '新建邮件', 'verfassen', 'neue nachricht'],
+				action: composeAction,
+			});
+		}
+
 		if (hasMail) {
 			list.push(
-				{
-					label: t('inbox.compose'),
-					icon: 'Pencil',
-					shortcut: formatShortcutById('mail.compose', apple),
-					category: 'compose',
-					keywords: ['compose', 'new email', 'write', 'draft', '写邮件', '新建邮件', 'verfassen', 'neue nachricht'],
-					action: openComposeFromPalette,
-				},
 				{
 					label: t('tags.Inbox'),
 					icon: 'Inbox',
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['inbox', 'mail', 'email', '收件箱', '邮件', 'posteingang', 'e-mail'],
-					action: () => void goto('/inbox'),
+					action: folderAction('inbox'),
 				},
 				{
 					label: t('tags.Sent'),
@@ -156,7 +218,7 @@
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['sent', 'outbox', '已发送', 'gesendet'],
-					action: () => void goto('/inbox?folder=sent'),
+					action: folderAction('sent'),
 				},
 				{
 					label: t('tags.Drafts'),
@@ -164,17 +226,19 @@
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['drafts', '草稿', 'entwürfe'],
-					action: () => void goto('/inbox?folder=drafts'),
+					action: folderAction('drafts'),
 				},
-				{
+			);
+			if (activeMailboxId() === null) {
+				list.push({
 					label: t('tags.Starred'),
 					icon: 'Star',
 					shortcut: '',
 					category: 'navigation',
 					keywords: ['starred', 'flagged', '星标', 'markiert'],
-					action: () => void goto('/inbox?folder=starred'),
-				}
-			);
+					action: folderAction('starred'),
+				});
+			}
 		}
 
 		for (const app of RAIL_APPS) {
@@ -190,7 +254,9 @@
 			});
 		}
 
-		if (hasMail) {
+		// Scheduled has no message search field. Recheck on each palette open.
+		const scheduled = open && typeof document !== 'undefined' && document.querySelector('[data-mail-scheduled]');
+		if (hasMail && !scheduled) {
 			list.push({
 				label: t('command_palette.search_mail'),
 				icon: 'Search',
@@ -210,7 +276,7 @@
 			action: () => onShowShortcuts?.(),
 		});
 
-		for (const admin of adminNavigation(resolvedAdminConsoles, $adminPermissions).destinations) {
+		for (const admin of adminNavigation(resolvedAdminConsoles, $adminPermissions, $scopedAgentAudit).destinations) {
 			list.push({
 				label: t(`admin.console.${admin.id}`),
 				icon: admin.icon,
@@ -249,10 +315,7 @@
 				shortcut: '',
 				category: 'settings',
 				keywords: ['tour', 'welcome', 'onboarding', 'guide', '欢迎引导', '引导', 'willkommenstour', 'tour'],
-				action: () => {
-					void goto('/inbox');
-					requestTour(true);
-				},
+				action: () => void replayTour(),
 			});
 		}
 
@@ -338,9 +401,12 @@
 	});
 
 	function handleKeydown(e: KeyboardEvent) {
-		if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+		const toggle = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k';
+		// Keep even ignored toggles away from the layout's document listener.
+		if (toggle) e.stopPropagation();
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (toggle) {
 			e.preventDefault();
-			e.stopPropagation();
 			onclose?.();
 			return;
 		}
@@ -355,7 +421,6 @@
 			return;
 		}
 		if (e.key === 'Enter' && e.target === inputEl && filtered[selectedIndex]) {
-			if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 			e.preventDefault();
 			selectAction(filtered[selectedIndex]);
 		}

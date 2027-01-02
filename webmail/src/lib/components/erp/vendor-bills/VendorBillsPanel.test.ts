@@ -124,7 +124,7 @@ describe('VendorBillsPanel', () => {
 	});
 
 	it('switches languages in place, including errors and the UTC calendar day', async () => {
-		render(VendorBillsPanel, { props: { enabled: true, access, context } });
+		const { rerender } = render(VendorBillsPanel, { props: { enabled: true, access, context } });
 		const panel = screen.getByRole('region', { name: 'Vendor bills and debit notes' });
 		const status = screen.getByRole('status');
 		expect(panel).toHaveAttribute('lang', 'en');
@@ -150,9 +150,16 @@ describe('VendorBillsPanel', () => {
 			const day = new Intl.DateTimeFormat(localeCode(), { timeZone: 'UTC', dateStyle: 'long' })
 				.format(Date.UTC(2024, 1, 29));
 			expect(screen.getByText(day)).toHaveAttribute('datetime', '2024-02-29');
+			expect(screen.getByText(language === 'de' ? '95,50 EUR' : '95.50 EUR')).toBeVisible();
 			expect(screen.getByRole('status')).toBe(status);
 			expect(screen.getByText(voucher.sha256)).toBeVisible();
 		}
+
+		await rerender({ context: {
+			...context, existing: [...context.existing, { kind: 'bill', invoiceNumber: 'INV-13' }],
+		} });
+		expect(screen.getByLabelText('Invoice number')).toHaveValue('INV-12');
+		expect(screen.getByRole('button', { name: 'Preview voucher link' })).toBeEnabled();
 	});
 
 	it('discards edits on a direct identity switch within the same company and voucher version', async () => {

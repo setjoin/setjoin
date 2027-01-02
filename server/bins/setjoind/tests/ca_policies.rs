@@ -77,6 +77,18 @@ case!(restore_conflict, "restore", "conflict");
 
 case!(promote_preview_blocked, "promote", "preview-blocked");
 case!(promote_preview_clean, "promote", "preview-clean");
+case!(impact_retargeted_mixed, "impact", "retargeted-mixed");
+case!(impact_retargeted_own, "impact", "retargeted-own");
+case!(impact_retargeted_org, "impact", "retargeted-org");
+case!(summary_retargeted_mixed, "summary", "retargeted-mixed");
+case!(promote_retargeted_mixed, "promote", "retargeted-mixed");
+case!(
+    promote_confirm_retargeted_mixed,
+    "promote",
+    "retargeted-confirm"
+);
+case!(promote_retargeted_own, "promote", "retargeted-own");
+case!(promote_retargeted_org, "promote", "retargeted-org");
 case!(promote_success, "promote", "success");
 case!(promote_foreign, "promote", "foreign");
 case!(promote_invalid, "promote", "invalid");

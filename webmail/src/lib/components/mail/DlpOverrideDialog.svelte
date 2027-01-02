@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge, Button, Dialog, Textarea } from '$lib/components/ui';
 	import {
 		evaluateDlpOverridePolicy, type DlpOverrideInput, type DlpOverrideRequest
@@ -34,16 +35,30 @@
 		critical: { label: 'Critical', variant: 'danger' }
 	} as const;
 
+	function validFindings(rows: readonly Finding[]) {
+		if (!Array.isArray(rows)) return false;
+		const ids = new SvelteSet<string>();
+		for (const row of rows) {
+			if (typeof row?.id !== 'string' || !row.id.trim() || ids.has(row.id)
+				|| typeof row.policy !== 'string' || !row.policy.trim()
+				|| typeof row.description !== 'string' || !row.description.trim()
+				|| typeof row.severity !== 'string' || !Object.hasOwn(severity, row.severity)
+				|| (row.hardBlock !== undefined && typeof row.hardBlock !== 'boolean')) return false;
+			ids.add(row.id);
+		}
+		return true;
+	}
+
 	let justification = $state('');
 	let touched = $state(false);
 	let submitState = $state<'idle' | 'pending' | 'submitted' | 'failed'>('idle');
-	const decision = $derived(evaluateDlpOverridePolicy(input));
-	const restriction = $derived.by(() => {
-		if (decision.reason === 'policy-disabled' || findings.some(finding => finding.hardBlock)) {
+	function reviewRestriction(rows: readonly Finding[]) {
+		const decision = evaluateDlpOverridePolicy(input);
+		if (decision.reason === 'policy-disabled' || rows.some(finding => finding.hardBlock)) {
 			return 'Hard block. Policy does not allow an override.';
 		}
 		if (readOnly) return 'Read-only. You cannot request an override.';
-		if (!findings.length || decision.reason === 'invalid-request') {
+		if (!rows.length || decision.reason === 'invalid-request') {
 			return 'The policy findings or submission are unavailable.';
 		}
 		if (input.review) {
@@ -61,13 +76,20 @@
 			return 'A separate authorized DLP reviewer is required.';
 		}
 		return '';
-	});
+	}
 
 	// Replacing the submission, reviewer or policy invalidates even an in-flight response.
-	const draftKey = $derived(open && !restriction ? JSON.stringify([
-		input.request.requestId, input.request.requesterId, input.request.submissionFingerprint,
-		input.policy?.revision, input.policy?.authorizedReviewerId
-	]) : null);
+	function reviewContext() {
+		const rows = validFindings(findings) ? findings : [];
+		const restriction = reviewRestriction(rows);
+		const draftKey = open && !restriction ? JSON.stringify([
+			input.request.requestId, input.request.requesterId, input.request.submissionFingerprint,
+			input.policy?.revision, input.policy?.authorizedReviewerId
+		]) : null;
+		return { rows, restriction, draftKey };
+	}
+	let context = $derived(reviewContext());
+	const { rows, restriction, draftKey } = $derived(context);
 	let previous: string | null = null;
 	let generation = 0;
 	function clearDraft() {
@@ -97,7 +119,12 @@
 	}
 
 	async function requestReview() {
-		if (locked || error || !input.policy) return;
+		if (locked || error) return;
+		const current = reviewContext();
+		if (current.draftKey !== draftKey || !input.policy) {
+			context = current;
+			return;
+		}
 		const attempt = generation;
 		submitState = 'pending';
 		try {
@@ -129,9 +156,9 @@
 					{/if}
 				</p>
 			</div>
-			{#if findings.length}
+			{#if rows.length}
 				<ul aria-label="Policy findings">
-					{#each findings as finding (finding.id)}
+					{#each rows as finding (finding.id)}
 						<li>
 							<div class="policy">
 								<strong dir="auto">{finding.policy}</strong>

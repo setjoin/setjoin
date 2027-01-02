@@ -9,11 +9,11 @@ use crate::{
     git_lfs_quota_guard::TransferAccess,
     git_pack_delta_guard::RepoScope,
     git_pack_index_guard::ByteQuota,
-    lfs_pointer::{Operation, MAX_BATCH_CONTENT_BYTES, MAX_BATCH_OBJECTS, MAX_OBJECT_BYTES},
+    lfs_pointer::{
+        Operation, EMPTY_OID, MAX_BATCH_CONTENT_BYTES, MAX_BATCH_OBJECTS, MAX_OBJECT_BYTES,
+    },
 };
 use setjoin_contracts::{authority::ResourceScope, ids::Digest};
-
-const EMPTY_OID: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Trusted repository limits and tenant-wide quota for this operation
 /// (storage for uploads, download budget for downloads). All caps are inclusive.

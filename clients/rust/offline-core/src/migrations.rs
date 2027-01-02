@@ -169,7 +169,14 @@ fn catalog(conn: &Connection) -> Result<Catalog, OfflineError> {
         "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'",
     )?;
     let entries = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(entries.collect::<rusqlite::Result<_>>()?)
+    let mut catalog = Catalog::new();
+    for entry in entries {
+        let (name, sql) = entry?;
+        if catalog.insert(name, sql).is_some() {
+            return Err(unexpected());
+        }
+    }
+    Ok(catalog)
 }
 
 fn unexpected() -> OfflineError {
@@ -311,6 +318,16 @@ pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, Offlin
     if !disk.is_empty() || current == capture || (current && blobs) {
         return Err(unexpected());
     }
+    // SQLite permits a BLOB alongside a TEXT primary key with identical bytes.
+    // Neither a hidden marker nor two competing markers are safe to replay.
+    let blob_marker: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta_mail WHERE key=CAST(?1 AS BLOB))",
+        [SCHEMA_VERSION_KEY],
+        |r| r.get(0),
+    )?;
+    if blob_marker {
+        return Err(unexpected());
+    }
     let marker: Option<String> = conn
         .query_row(
             "SELECT value FROM meta_mail WHERE key=?1",
@@ -423,13 +440,16 @@ fn migrate_cached_attachments(tx: &Transaction<'_>) -> Result<(), OfflineError> 
                        WHERE NOT EXISTS (SELECT 1 FROM oc_recovery_blobs b WHERE b.sha256=c.sha256))
              OR EXISTS(SELECT 1 FROM oc_recovery_blobs b WHERE
                  NOT EXISTS(SELECT 1 FROM attachment_transfers t
-                    WHERE t.account_id<>'' AND t.blob_sha256=b.sha256
+                    WHERE typeof(t.account_id)='text' AND t.account_id<>''
+                      AND t.blob_sha256=b.sha256
                       AND t.expected_sha256=b.sha256 AND t.expected_size=b.size
                       AND t.state='complete' AND t.committed_bytes=b.size)
                  AND NOT EXISTS(SELECT 1 FROM recovery_artifact_items i
                     JOIN recovery_artifacts a USING(artifact_identity)
-                    WHERE a.account_id<>'' AND i.role IN ('attachment','inline')
-                      AND i.item_id<>'raw' AND i.sha256=b.sha256 AND i.size=b.size))",
+                    WHERE typeof(a.account_id)='text' AND a.account_id<>''
+                      AND i.role IN ('attachment','inline')
+                      AND typeof(i.item_id)='text' AND i.item_id NOT IN ('','raw')
+                      AND i.sha256=b.sha256 AND i.size=b.size))",
         [],
         |r| r.get(0),
     )?;
@@ -491,8 +511,8 @@ pub(crate) fn open_registered(conn: &Connection, profile: &str) -> Result<(), Of
         }
     }
     migrate(&tx, "mail", MAIL_SCHEMA_VERSION)?;
-    // Cold-start crash recovery runs strictly once before publishing the
-    // connection to `OfflineCore.stores`, so it cannot race live submissions.
+    // Other connections may be live. Probe operation locks while this
+    // immediate transaction excludes new claims and concurrent recovery.
     crate::a02::recover_interrupted_submissions(&tx)?;
     if fresh {
         crate::schema::apply_generic(&tx)?;
@@ -667,6 +687,38 @@ mod tests {
         // Re-applying on a current store is a clean no-op at the same version.
         let again = apply_migrations(&c, "mail", 3).expect("idempotent reopen");
         assert_eq!(again, 3);
+    }
+
+    #[test]
+    fn ambiguous_version_refuses_upgrade_without_touching_claimed_work() {
+        let c = Connection::open_in_memory().unwrap();
+        for statement in MAIL_MANIFEST_STEPS[0].statements {
+            c.execute_batch(statement).unwrap();
+        }
+        c.execute_batch(include_str!("../tests/fixtures/legacy_capture.sql"))
+            .unwrap();
+        c.execute_batch(
+            "INSERT INTO action_queue(type,payload,status,attempts,last_error,created_at)
+             VALUES('draft','unsent','awaiting_receipt',2,'transport',100);
+             INSERT INTO meta_mail VALUES(CAST('schema_version' AS BLOB),'4');",
+        )
+        .unwrap();
+
+        for text_marker in [false, true] {
+            if text_marker {
+                c.execute("INSERT INTO meta_mail VALUES('schema_version','1')", [])
+                    .unwrap();
+            }
+            let before = catalog(&c).unwrap();
+            let changes = c.total_changes();
+            let err = apply_migrations(&c, "mail", 3).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("unknown or incomplete mail schema"));
+            assert!(c.is_autocommit());
+            assert_eq!(catalog(&c).unwrap(), before);
+            assert_eq!(c.total_changes(), changes);
+        }
     }
 
     #[test]

@@ -102,7 +102,11 @@ describe('C05 structured table and validation rules', () => {
 			.toStrictEqual({ status: 'validRule', reference: '订单[数量]' });
 	});
 
-	it.each(['', 'A1', 'TRUE', 'R1C1', 'Two words', 'a'.repeat(256)])('rejects table name "%s"', (name) => {
+	it('keeps names beyond the last R1C1 row available', () => {
+		expect(checkTable({ ...input, name: 'R1048577C' })).toStrictEqual({ status: 'validRule', reference: 'R1048577C[Units]' });
+	});
+
+	it.each(['', 'A1', 'TRUE', 'R1C1', 'RC', 'r1c', 'R1048576C', 'Two words', 'a'.repeat(256)])('rejects table name "%s"', (name) => {
 		expect(checkTable({ ...input, name })).toStrictEqual({ status: 'badName' });
 	});
 

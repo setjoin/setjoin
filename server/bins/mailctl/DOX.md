@@ -48,7 +48,10 @@ fsync, atomic publication and cleanup.
 slots. Edit it and the runtime flag declarations directly. `flags_b.json`
 defines 91 local flag sets. Keep flag type, help, exit code and stream behavior
 covered for each command. `ca_schema.rs` owns offline CA validation and
-`ca_errors.json` supplies the operator diagnostics.
+`ca_errors.json` supplies the operator diagnostics. The `ca promote` preflight
+reports blocked sign-ins. It requires `--yes` for a positive count. A zero
+count proceeds to confirmation without `--yes`. The first promotion receipt
+counts distinct blocked people.
 
 ## User commands
 
@@ -194,8 +197,9 @@ signatures, APNs HTTP/2 client certificates, connection reuse and RFC 8291
 Web Push authentication and decryption. Join peer handlers before checking
 errors and captured requests. The dev-only `test-loopback` feature routes
 APNs and Web Push to those peers. Ordinary builds ignore both fixture
-environment variables. Keep the no-override URL refusal, empty VAPID public
-key parameter and existing `mailto:` prefix behavior covered.
+environment variables. Verify that Web Push advertises the signing public key and adds `mailto:`
+exactly once for a bare contact address. Test refusal of a URL override
+without the loopback feature.
 
 ## Office copy inspection (#992)
 
@@ -257,6 +261,76 @@ explicit authenticated import. A0 raw JSON facts retain lexical order and
 explicit nulls. V1 fact hashing retains its historical binary64 conversion.
 Receipts and reports retain their byte, HTML, digest, mode and create-only
 publication contracts. Validate the UUIDv4 header-only import key.
+
+### Exchange V1A inventory checks
+
+Keep Exchange replacement OFF by default. From a private working directory,
+convert an approved local V1 collector file and inspect the resulting bundle.
+Use a new output path for each command that writes files.
+
+```bash
+mailctl exchange assess collect --input collector.json --output collection
+mailctl exchange assess inspect collection/bundle.sja --json
+mailctl exchange assess diagnose collection/bundle.sja --output diagnostics.json
+```
+
+`collect` accepts up to 16 MiB of `setjoin.exchange.collector-output/v1`,
+writes and reopens `bundle.sja`, then renders the initial report. It has no
+live collector or resume path. The initial report, `inspect` state counts and
+`diagnose` diagnostic counts all use the bundle alone.
+
+For a separate local report, copy the verified `originDigest` from `inspect`
+into an [independent inventory](src/exchange/inventory.rs). Enter only
+successful, independently measured counts for this collection. Omit unknown
+counts. Save the file as `independent-counts.json`. This example uses a
+synthetic zero.
+
+```json
+{
+  "schemaVersion": "setjoin.exchange.inventory-check/v1",
+  "originDigest": "<replace with this bundle's originDigest>",
+  "counts": {"EX-PUBLIC-FOLDERS": 0}
+}
+```
+
+```bash
+mailctl exchange assess report collection/bundle.sja --output checked --inventory independent-counts.json
+```
+
+Only `report` accepts `--inventory`. Supply one strict JSON object up to
+16 KiB with a nonempty map from observed capability IDs to unsigned integer
+counts. A stale digest, unknown ID, malformed file or unsupported schema
+fails with `COLLECT-004` before output creation.
+
+| Collector observation | Local assessment |
+| --- | --- |
+| `complete_zero`, or `complete` with `safeFacts.count` zero | `complete_zero` only when both counts are numeric zero for that ID. Otherwise `unassessed` with `COLLECT-004`. |
+| Other `complete` | A missing or invalid count or a conflicting independent count yields `partial` with `COLLECT-003`. Otherwise keep `complete`. |
+| `partial`, `failed` or `unassessed` | Keep the original state and diagnostic. |
+
+With an inventory, `report.json`, `manifest.json`, `receipt.json` and
+`report.html` include its SHA-256 digest over the exact file bytes. The
+bundle, its origin digest and import eligibility stay unchanged. Even a
+complete report across all 31 capabilities keeps `replacementReady` false.
+See [the process checks](tests/exchange.py) in the `wire` group for repeat
+reports, missing proof and conflicting counts.
+
+### Customer facts questionnaire (#2)
+
+Use the [offline questionnaire](../../../scripts/exchange-assessment/README.md)
+separately for each proposed source, client and pilot combination. Its
+`template` starts with all facts unknown. Only the customer administrator
+can confirm the source CU and build, Windows and Mac builds and channels,
+AD topology, authentication, mailbox mix and capacity, dependencies and
+maintenance window. Cite a dated administrator record for each `confirmed`
+or `not_applicable` field and give a reason for each exclusion. Keep these
+references locally. Never enter credentials, identities or mail content.
+
+`check` reads the form from stdin. Unknowns list affected issues and return
+`needs_info` (2). Invalid input returns 1. Supplying a prior `input_sha256`
+detects byte changes as `STALE` (3). A complete form including documented
+exclusions returns `review_only` (0). It cannot verify customer facts, supply
+inventory counts or authorize access. Issue #2 remains `needs-info`.
 
 ### Exchange migration previews (#1563, #1564, #1569)
 
@@ -396,6 +470,90 @@ full test schema on a disposable loopback `TEST_DB_DSN`. Run
 that checkout. The harness rebuilds the exact predecessor using the
 [numbered files and canonical reducers](tests/schema_preimage.py), checks refusal
 and rollback, then verifies one committed apply and a repeatable no-op.
+
+### V037 upgrade
+
+Run the [V037 rehearsal](tests/v037_upgrade.py) on a disposable PostgreSQL
+17 database with pgTAP and the current cluster grants. Set `REDUCERS_ROOT`
+to the absolute path of the pinned V036 tree at `52b8a38a3d`. Use the same
+app, worker and direct owner setup as for V036. The test compares the
+original message keys, rows, function identity and grants across rollback
+and retry. It exercises authenticated COPY before and after reducer reload.
+See the [operator sequence](../../../docs/guides/UPGRADE.md#imap-dates-in-v037).
+
+### V036 upgrade
+
+The [V036 rehearsal](tests/v036_upgrade.py) requires the pinned V035 tree
+in `REDUCERS_ROOT`, including `sql/` and the unmodified
+`scripts/provision-roles.sql` from `88bc6c9f`. Its digest is checked before
+fixture reset. The three V035 database-local grant passes finish the old
+installation before V036 inspects privileges. Keep the current cluster
+bootstrap. Use app, worker and direct owner logins on the same
+disposable database with [current cluster grants](../../../docs/guides/UPGRADE.md#function-settings-before-v036).
+It verifies that repeated parameter grants leave existing ACLs unchanged
+and uses the non-superuser owner for apply and repair. A historical APPEND
+fixture retains its stored identity, raw CRLF MIME, flags and UID with an
+empty projection. The rehearsal rejects a colliding column, partition
+defaults, unique expression indexes and a stale COPY body. The historical
+recovery probe keeps old Inbox locators and exact UID retirement records.
+It checks both UID modes, a later update and purge, absent evidence, a
+new Sent recovery and replay after role repair. It checks rejected
+hot rows, both sequence states, failure at ledger insert, legacy delivery
+quarantine, Webcal owner matching, stable contact pages and a durable
+in-flight checkpoint across repeated provisioning. Inspect the target
+without repairing it first. Exercise extra direct grants and grant options
+on invokers and definers. Compare the ledger, data, definitions, grants and
+queue state after rejected upgrades, standalone grants and operator retries.
+Exercise SMTP recipient case and delegated blind copies on the worker.
+
+Check that V035 DMARC rows, TLS counts and a null MX IP survive the
+upgrade. Historical TLS sessions acquire `{}` as `policy_evidence`.
+New sessions with different policies must remain separate on the same day.
+
+The [DMARC race](tests/report_settlement_race.py) waits for one worker
+to block on another. If the first publisher commits, the second cannot
+queue a duplicate. If the first rolls back, the second queues one report.
+A concurrent rewrite invalidates the snapshot and leaves the queue
+unchanged. Each case preserves a later arrival. The rehearsal also checks
+application denial and rollback on queue refusal.
+
+Verify that the journal transport key, report bytes, initial attempt
+and redacted alert survive. A renamed digest constraint or a foreign key
+that depends on it must block the upgrade. Identical reports on different
+transports create separate incidents. Reusing a transport at the same
+tenant and journal mailbox fails even if the bytes change.
+
+For conditional access, check the read-only `ca_runtime_policies` view
+and denial of direct application access to the policy and sign-in
+history tables. Verify worker promotion, sign-in logging and pruning.
+Check each policy's lockout guard on promotion and after deferred
+membership changes. Repeat the role and data checks after grant repair
+and canonical reducer reload.
+
+The [identity fixture](tests/identity_transition_race.py) exercises a
+V035 source rebind and a same-value SCIM write on a second backend. Its
+commit invalidates the review and preserves the proof. Rollback permits
+one authorized transition. The retention probe requires an observed lock
+wait before resolving a competing edit. Both historical Exchange receipt
+types survive before and after role repair. Check UTC partition bounds
+with an owner in Asia/Kathmandu and require both runtime callers to fail
+on a missing child. The [ownership guard](../../../scripts/guards/check-identity-owner-migrations.sh)
+pins V019 and V020, verifies their CREATE windows and checks the actual
+helper denial, transfer, direct grants and rollback on PostgreSQL.
+The ERP fixture demonstrates that the owner cannot see historical duplicates
+under forced RLS. The unique index build refuses both attempts and the
+fixture restores its independently verified invoice link before retrying.
+Check migration fences, scoped parties and counterparty group currency with
+CompanyTx in a separate rollback transaction. Keep ERP disabled on commit.
+The rehearsal waits for a concurrent worker acknowledgement on a shared
+Drive key and checks the restored deadline, newly pending compliance locks,
+untouched controls and rejected trigger changes. Later provisioning must
+preserve the worker's new receipt and the independent evidence for another
+revision of the same Chat file. The V035 fixture includes active, offered,
+revoked and wiped devices. It commits delivery before ACK and compares every
+partnership field across rollback, upgrade and repeated provisioning. Run
+the candidate mailctl binary before any current reducer reload. Use normal
+Python because the shared disposable database helpers refuse optimized mode.
 
 The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
 and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).

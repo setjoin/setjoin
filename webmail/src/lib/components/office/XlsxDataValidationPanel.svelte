@@ -153,7 +153,8 @@
 	// Check expression shape only. Never execute a formula in the panel.
 	function condition(value: string) {
 		if (!textWithin(value, limits.formula) || !value.startsWith('=')) return false;
-		const expression = value.slice(1).trim().replace(/"(?:[^"]|"")*"/g, 'x');
+		const expression = value.slice(1).trim().replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g,
+			token => token.startsWith('"') ? 'x' : token);
 		if (/[[\]]|#REF!/i.test(expression)) return false;
 		const body = expression.replace(/'(?:[^']|'')*'(?=!)/g, 'x');
 		if (!body || /["']|==|^[*/^&=<>:,!]|[+\-*/^&=<>:,!]\s*(?:\)|$)/.test(body)) return false;
@@ -247,7 +248,7 @@
 	const locked = $derived(!!problem || readOnly || typeof onChange !== 'function');
 	type Editor = { source: readonly Rule[]; index: number; deleting: boolean };
 	let editor = $state.raw<Editor | null>(null);
-	let request = $state.raw<Editor | null>(null);
+	let request = $state.raw<{ source: readonly Rule[]; submitted: Rule[] } | null>(null);
 	const pending = $derived(request !== null);
 	let failed = $state(false);
 	let attempted = $state(false);
@@ -270,7 +271,7 @@
 	const firstLimit = $derived(hasOperator ? limits.bound : draft.kind === 'List' ? limits.list : limits.formula);
 	const candidate = $derived<Rule>({
 		key: editor?.source[editor.index]?.key ?? '',
-		range: draft.range.trim().toUpperCase(),
+		range: draft.range.trim().replace(/[a-z]/g, letter => letter.toUpperCase()),
 		kind: draft.kind,
 		...(hasOperator && { operator: draft.operator }),
 		formula1: draft.kind === 'List' ? draft.formula1 : draft.formula1.trim(),
@@ -292,7 +293,7 @@
 	}
 
 	$effect(() => {
-		if (locked) request = null;
+		if (locked || (request && request.source !== rules && request.submitted !== rules)) request = null;
 		if (editor && (locked || editor.source !== rules)) close();
 	});
 
@@ -330,15 +331,17 @@
 			failed = true;
 			return;
 		}
-		request = session;
+		const submitted = $state(next);
+		const change = { source: rules, submitted };
+		request = change;
 		try {
-			await onChange(next);
-			if (request !== session || locked) return;
+			await onChange(submitted);
+			if (request !== change || locked || (rules !== session.source && rules !== submitted)) return;
 		} catch {
 			if (editor === session) failed = true;
 			return;
 		} finally {
-			if (request === session) request = null;
+			if (request === change) request = null;
 		}
 		// Publishing the new rules can close the dialog before onChange resolves.
 		if (editor === session) close();

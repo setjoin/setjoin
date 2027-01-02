@@ -62,6 +62,7 @@ describe('W13 T23 · files, folders and receipts', () => {
 		const a = startDriveRead({ ...folder, kind: 'versions' });
 		const b = startDriveRead({ ...folder, kind: 'versions', nodeId: '13' });
 		const old = { ...node, kind: 'versions', versionIds: [1, 2] } as const;
+		expect(finishDriveRead(a, a.target, { ...old, versionIds: new Array<number>(1) }).status).toBe('error');
 		expect(finishDriveRead(b, a.target, old)).toBe(b);
 		const error = finishDriveRead(b, b.target, failed);
 		expect(error).toMatchObject({ status: 'error', data: null, target: b.target });
@@ -84,6 +85,8 @@ describe('W13 T23 · files, folders and receipts', () => {
 		expect(read(next, failed)).toMatchObject({ status: 'error', target: next, data: null });
 		expect(submitOperation(read(next, failed), review, 'confirm')).toBeNull();
 		expect(reviewOperation(read(folder, { ...listing, writable: false }), upload, true)).toBeNull();
+		const malformed = read(folder, { ...listing, writable: 'false' as unknown as boolean });
+		expect(reviewOperation(malformed, upload, true)).toBeNull();
 		const revoked = finishDriveRead(view, required(view.target), { kind: 'revoked' });
 		expect(revoked.data).toBeNull();
 		expect(submitOperation(revoked, review, 'confirm')).toBeNull();
@@ -122,6 +125,18 @@ describe('W13 T23 · files, folders and receipts', () => {
 		expect(read({ kind: 'trash', accountId, spaceId: '7' }, empty)).toMatchObject({ status: 'ready', data: empty });
 	});
 
+	it('blocks conflicting file and folder identities before reviewing deletion or restore', () => {
+		const file = { ...item, kind: 'file', name: 'Report' } as const;
+		for (const rows of [[file, item], [item, file]]) {
+			const view = read(folder, { ...listing, rows });
+			expect(reviewOperation(view, { action: 'trash', item: firstItem(view) }, true)).toBeNull();
+			const trash = read({ kind: 'trash', accountId, spaceId: item.spaceId }, { kind: 'trash', rows });
+			for (const action of ['restore', 'permanent-delete'] as const) {
+				expect(reviewOperation(trash, { action, item: firstItem(trash) }, true)).toBeNull();
+			}
+		}
+	});
+
 	it('keeps named trash, pending restore and irreversible subtree deletion distinct', () => {
 		const view = read(folder, listing);
 		const move = required(reviewOperation(view, { action: 'trash', item: firstItem(view) }, true));
@@ -136,11 +151,21 @@ describe('W13 T23 · files, folders and receipts', () => {
 			action: 'restore', irreversible: false, status: 'pending',
 		});
 		const destroy = { action: 'permanent-delete', item: current } as const;
+		type Operation = Parameters<typeof reviewOperation>[1];
+		for (const malformed of [{ action: 'permanent-delete', name: current.name }, { action: 'permanent-delete' }]) {
+			expect(reviewOperation(view, malformed as unknown as Operation, true)).toBeNull();
+		}
+		expect(reviewOperation(trash, { action: 'upload', item: current } as unknown as Operation, true)).toBeNull();
+		const conflicting = { ...destroy, name: 'Other folder' };
+		expect(reviewOperation(trash, conflicting, true)).toBeNull();
 		expect(reviewOperation(trash, destroy, false)).toBeNull();
+		expect(reviewOperation(trash, destroy, 'false' as unknown as boolean)).toBeNull();
 		expect(reviewOperation(trash, { ...destroy, item: firstItem(view) }, true)).toBeNull();
 		const review = required(reviewOperation(trash, destroy, true));
 		expect(review).toMatchObject({ name: 'Archive', irreversible: true, includesDescendants: true });
 		expect(submitOperation(trash, review, 'cancel')).toBeNull();
+		const unexpected = 'close' as unknown as Parameters<typeof submitOperation>[2];
+		expect(submitOperation(trash, review, unexpected)).toBeNull();
 		const request = required(submitOperation(trash, review, 'confirm'));
 		expect(operationReceipt(trash, request, { request, error: 'retention' })).toMatchObject({
 			status: 'failed', name: 'Archive', nodeId: '13', error: 'retention',
@@ -172,6 +197,7 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		});
 		expect(projection.grants).toEqual([{ ...direct, canRevoke: true }, { ...inherited, canRevoke: false }]);
 		expect(nodeAccessDrawer(drawer({ grants: [inherited], capabilities: [] }))?.self).toBeNull();
+		expect(drawer({ grants: new Array<typeof direct>(1) }).status).toBe('error');
 		expect(Object.isFrozen(projection)).toBe(true);
 		expect(Object.isFrozen(projection.grants)).toBe(true);
 		expect(Object.isFrozen(projection.grants[0])).toBe(true);
@@ -192,6 +218,12 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		expect(reviewRevoke(drawer({ capabilities: ['preview'] }), '31')).toBeNull();
 		expect(nodeAccessDrawer(drawer({ nodeId: '13' }))).toBeNull();
 		expect(nodeAccessDrawer(drawer({ traverseOnly: true }))).toBeNull();
+		expect(nodeAccessDrawer(drawer({ traverseOnly: undefined }))).toBeNull();
+		for (const flag of ['canManage', 'writesEnabled'] as const) {
+			const malformed = drawer({ [flag]: 'false' as unknown as boolean });
+			expect(reviewRevoke(malformed, '31')).toBeNull();
+			expect(startGrantSearch(malformed, 'Alex')).toBeNull();
+		}
 	});
 
 	it('evicts ready drawer data, drafts, picker and review on revocation and rejects late success', () => {
@@ -221,7 +253,10 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		expect(grantPicker(view, request).status).toBe('loading');
 		expect(grantPicker(view, request, { request, candidates: [] }).status).toBe('empty');
 		expect(grantPicker(view, request, { request, candidates: null }).status).toBe('failed');
+		expect(grantPicker(view, request, { request, candidates: new Array<never>(1) }).status).toBe('failed');
 		const alex = { kind: 'user', id: '44', label: 'Alex' } as const;
+		const ambiguous = grantPicker(view, request, { request, candidates: [alex, { ...alex, label: 'Sam' }] });
+		expect(reviewGrant(view, ambiguous, required(ambiguous.candidates[0]), 'viewer', 'self')).toBeNull();
 		const reply = { request, candidates: [alex] };
 		expect(grantPicker(view, startGrantSearch(view, 'Alex'), reply).candidates).toEqual([]);
 		const picker = grantPicker(view, request, reply);
@@ -261,6 +296,7 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		expect(downloadStatus(view, draft, preview, { draft, requestId: '90', status: 'pending' })).toBe('requested');
 		expect(nodeAccessDrawer(view)?.self?.capabilities).not.toContain('download');
 		expect(downloadRequest(drawer({ governanceEnabled: false }), '12345678')).toBeNull();
+		expect(downloadRequest(drawer({ governanceEnabled: 'false' as unknown as boolean }), '12345678')).toBeNull();
 		expect(downloadRequest(drawer({ nodeKind: 'folder' }), '12345678')).toBeNull();
 	});
 
@@ -273,7 +309,10 @@ describe('W13 T24 · node access and explicit audiences', () => {
 			...node, epoch: '8', requestedBreak: true, currentBreak: false, changed: true,
 			affectedNodeCount: 5, affectedPrincipalCount: 2, currentManagerSourceCount: 1, mayRemoveOfflineContent: true,
 		};
-		for (const mismatch of [{ nodeId: '99' }, { epoch: '7' }, { requestedBreak: false }, { affectedNodeCount: -1 }]) {
+		for (const mismatch of [
+			{ nodeId: '99' }, { epoch: '7' }, { requestedBreak: false }, { affectedNodeCount: -1 },
+			{ changed: 'false' as unknown as boolean },
+		]) {
 			const stale = reviewInheritance(view, true, { ...impact, ...mismatch });
 			expect(confirmAccessChange(view, stale, 'confirm')).toBe(false);
 		}
@@ -333,7 +372,22 @@ describe('W13 T38 · space locks and sharing administration', () => {
 		const fresh = required(current.data.rows[0]);
 		expect(verifiedLock(current, selected, true, now)).toBeNull();
 		expect(verifiedLock(current, fresh, false, now)).toBeNull();
+		expect(verifiedLock(current, fresh, 'false' as unknown as boolean, now)).toBeNull();
+		expect(verifiedLock(current, fresh, true, now + 0.5)).toBeNull();
 		expect(verifiedLock(current, fresh, true, Date.parse(lock.expiresAt))).toBeNull();
+		for (const change of [{ acquiredAt: '2024-06-15T09:30:00Z' }, { holderId: 23 }]) {
+			const ambiguous = read(a.target, { ...reply, rows: [lock, { ...lock, ...change }] });
+			if (ambiguous.data?.kind !== 'locks') throw new Error('Expected lock observations');
+			for (const row of ambiguous.data.rows) expect(verifiedLock(ambiguous, row, true, now)).toBeNull();
+		}
+		for (const change of [
+			{ acquiredAt: '2024-02-30T09:00:00Z' }, { expiresAt: '2025-02-29T11:00:00Z' },
+			{ acquiredAt: '2024-06-15T10:00:00.000001Z' }, { holderId: Number.MAX_SAFE_INTEGER + 1 }
+		]) {
+			const invalid = read(a.target, { ...reply, rows: [{ ...lock, ...change }] });
+			if (invalid.data?.kind !== 'locks') throw new Error('Expected lock observations');
+			expect(verifiedLock(invalid, required(invalid.data.rows[0]), true, now)).toBeNull();
+		}
 		expect(verifiedLock(current, fresh, true, now)).toEqual({ spaceId: '8', nodeId: 12, holderId: 22 });
 	});
 
@@ -349,6 +403,9 @@ describe('W13 T38 · space locks and sharing administration', () => {
 			{ id: 1, displayName: 'Alex', email: 'one@example.test' },
 			{ id: 2, displayName: 'Alex', email: 'two@example.test' },
 		];
+		const ambiguous = read(search, { kind: 'members', rows: people.map(person => ({ ...person, id: 1 })) });
+		if (ambiguous.data?.kind !== 'members') throw new Error('Expected candidates');
+		for (const person of ambiguous.data.rows) expect(selectAuditMember(ambiguous, person)).toBeNull();
 		const matches = read(search, { kind: 'members', rows: people });
 		expect(auditStatus(matches)).toBe('choose-member');
 		if (matches.data?.kind !== 'members') throw new Error('Expected candidates');
@@ -361,6 +418,7 @@ describe('W13 T38 · space locks and sharing administration', () => {
 		expect(read(second.target, records).data).toBeNull();
 		expect(auditStatus(read(second.target, { kind: 'audit', rows: [] }))).toBe('no-records');
 		expect(auditStatus(read(first.target, records))).toBe('records');
+		expect(auditStatus(read(first.target, { ...records, rows: new Array<typeof records.rows[number]>(1) }))).toBe('error');
 	});
 
 	it('reviews the exact audience and verifies the observed fallback separately for org and user removals', () => {
@@ -372,10 +430,13 @@ describe('W13 T38 · space locks and sharing administration', () => {
 			const fallback = ownerScope === 'org' ? 'none' : 'org freebusy';
 			const view = read(rule, { kind: 'default', fallback });
 			expect(removalStatus(view, false, 'confirm')).toBeNull();
+			expect(removalStatus(view, 'false' as unknown as boolean, 'confirm')).toBeNull();
 			expect(removalStatus(view, true, 'cancel')).toBeNull();
 			expect(removalStatus(view, true, 'review')).toMatchObject({ rule, fallback, submit: false });
 			expect(removalStatus(view, true, 'confirm')).toMatchObject({ submit: true, status: 'needs-reread' });
 			const reread = { target: required(view.target), removed: true, effective: fallback };
+			const malformed = { ...reread, removed: 'false' as unknown as boolean };
+			expect(removalStatus(view, true, 'confirm', malformed)?.status).toBe('needs-reread');
 			expect(removalStatus(view, true, 'confirm', { ...reread, effective: null })?.status).toBe('needs-reread');
 			expect(removalStatus(view, true, 'confirm', { ...reread, target: rule })?.status).toBe('needs-reread');
 			expect(removalStatus(view, true, 'confirm', reread)).toMatchObject({ submit: false, status: 'verified' });

@@ -331,13 +331,14 @@ impl<'a> Batch<'a> {
     fn message(
         &mut self,
         message: &Message<'a>,
+        author_roster: Option<&Roster<'a>>,
         roster: &Roster<'a>,
         roster_complete: bool,
     ) -> Result<MessageReport<'a>, Error> {
         let author = match message.original_author {
             Some(id) => {
                 self.check(id)?;
-                if roster_complete && roster.active(id, message.sent_at).is_none() {
+                if author_roster.is_some_and(|r| r.active(id, message.sent_at).is_none()) {
                     return Err(Error::OutsideMembership);
                 }
                 Attribution::Historical(id)
@@ -394,13 +395,17 @@ impl<'a> Batch<'a> {
             };
             self.charge(channel.messages.len())?;
             let mut state = channel.history.classify(channel.messages.len())?;
+            let author_roster = match channel.kind {
+                ChannelKind::Private(_) if channel.complete => Some(roster),
+                _ => team.complete.then_some(&team_roster),
+            };
             let roster_complete = team.complete && channel.complete;
             let mut complete = roster_complete
                 && matches!(state, MessageState::Collected | MessageState::VerifiedEmpty);
             let mut messages = Vec::new();
             for message in channel.messages {
                 self.unique(&mut message_ids, message.id)?;
-                let row = self.message(message, roster, roster_complete)?;
+                let row = self.message(message, author_roster, roster, roster_complete)?;
                 if !message.fully_collected() {
                     state = MessageState::Partial;
                 }

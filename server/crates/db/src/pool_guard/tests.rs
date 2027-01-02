@@ -222,6 +222,248 @@ fn refuses_role_and_session_control_everywhere() -> Result<(), GuardError> {
 }
 
 #[test]
+fn refuses_session_random_seed_changes_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in ["SELECT setseed(0.5)", "SELECT pg_catalog.SeTsEeD($1)"] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT random()")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_sequence_mutations_on_read_only_pools() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT nextval($1::regclass)",
+            "SELECT pg_catalog.SeTvAl($1::regclass, $2)",
+            "SELECT setval($1::regclass, $2, false)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT pg_sequence_last_value($1)")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_session_local_sequence_reads_on_pooled_connections() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT currval($1::regclass)",
+            "SELECT pg_catalog.CuRrVaL($1::regclass)",
+            "SELECT lastval()",
+            "SELECT pg_catalog.LaStVaL()",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT $1::bigint AS lastval_id")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_sql_text_arguments_on_static_read_pools() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT query_to_xml($1, true, false, '')",
+            "SELECT pg_catalog.QUERY_TO_XMLSCHEMA($1, true, false, '')",
+            "SELECT query_to_xml_and_xmlschema($1, true, false, '')",
+            "SELECT * FROM pg_catalog.Ts_Stat($1)",
+            "SELECT ts_rewrite($1::tsquery, $2::text)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT xml_is_well_formed($1)")?;
+        guard.check_query(pool, &observed, "SELECT plainto_tsquery($1)")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_whole_relation_xml_exports_on_static_read_pools() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT table_to_xml($1::regclass, true, false, '')",
+            "SELECT table_to_xmlschema($1::regclass, true, false, '')",
+            "SELECT pg_catalog.TABLE_TO_XML_AND_XMLSCHEMA($1::regclass, true, false, '')",
+            "SELECT schema_to_xml($1::name, true, false, '')",
+            "SELECT pg_catalog.Schema_To_XmlSchema($1::name, true, false, '')",
+            "SELECT pg_catalog.SCHEMA_TO_XML_AND_XMLSCHEMA($1::name, true, false, '')",
+            "SELECT database_to_xml(true, false, '')",
+            "SELECT pg_catalog.DATABASE_TO_XMLSCHEMA(true, false, '')",
+            "SELECT pg_catalog.DATABASE_TO_XML_AND_XMLSCHEMA(true, false, '')",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT xmlelement(NAME item, $1::text)")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_held_cursor_exports_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT cursor_to_xml($1::refcursor, 1, true, false, '')",
+            "SELECT pg_catalog.CURSOR_TO_XMLSCHEMA($1::refcursor, true, false, '')",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT $1::text AS cursor_to_xml_label")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_session_statement_text_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT statement FROM pg_cursors",
+            "SELECT statement FROM pg_catalog.PG_CURSOR()",
+            "SELECT statement FROM pg_catalog.PG_PREPARED_STATEMENTS",
+            "SELECT statement FROM pg_prepared_statement()",
+            "SELECT query FROM pg_stat_activity",
+            "SELECT query FROM pg_catalog.PG_STAT_GET_ACTIVITY(NULL)",
+            "SELECT pg_catalog.pg_stat_get_backend_activity($1)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT $1::text AS pg_cursor_name")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_logical_wal_messages_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT pg_logical_emit_message(false, $1::text, $2::text)",
+            "SELECT pg_catalog.PG_LOGICAL_EMIT_MESSAGE(true, $1::text, $2::bytea, false)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT pg_current_wal_lsn()")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_backend_cancellation_and_termination_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT pg_cancel_backend($1)",
+            "SELECT pg_terminate_backend($1)",
+            "SELECT pg_catalog.PG_TERMINATE_BACKEND($1, $2)",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT pg_backend_pid()")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_session_advisory_lock_changes_on_pooled_reads() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    for pool in [Request, Worker] {
+        let observed = session(pool);
+        for sql in [
+            "SELECT pg_catalog.PG_ADVISORY_LOCK($1)",
+            "SELECT pg_advisory_lock_shared($1, $2)",
+            "SELECT pg_try_advisory_lock($1)",
+            "SELECT pg_try_advisory_lock_shared($1, $2)",
+            "SELECT pg_advisory_unlock($1)",
+            "SELECT pg_advisory_unlock_shared($1, $2)",
+            "SELECT pg_advisory_unlock_all()",
+        ] {
+            assert_eq!(
+                guard.check_query(pool, &observed, sql),
+                Err(GuardError::QueryRefused(pool)),
+                "{sql}"
+            );
+        }
+        guard.check_query(pool, &observed, "SELECT pg_try_advisory_xact_lock($1)")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_channel_truncation_for_quoted_and_unquoted_names() -> Result<(), GuardError> {
+    let guard = guard(LOGINS, [1, 2, 3])?;
+    let direct = session(Direct);
+    let name = "a".repeat(63);
+    for verb in ["LISTEN", "UNLISTEN", "NOTIFY"] {
+        for quote in ["", "\""] {
+            let exact = format!("{verb} {quote}{name}{quote};");
+            guard.check_query(Direct, &direct, &exact)?;
+            let overlong = format!("{verb} {quote}{name}b{quote};");
+            assert_eq!(
+                guard.check_query(Direct, &direct, &overlong),
+                Err(GuardError::QueryRefused(Direct)),
+                "{overlong}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn separates_reads_from_direct_notifications() -> Result<(), GuardError> {
     let guard = guard(LOGINS, [1, 2, 3])?;
     for sql in ["LISTEN events", "unlisten events;", "NOTIFY events"] {

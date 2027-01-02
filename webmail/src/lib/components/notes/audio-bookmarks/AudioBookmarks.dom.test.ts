@@ -170,6 +170,44 @@ describe('Protected section and page recovery', () => {
 		expect(screen.queryByRole('list')).toBeNull();
 	});
 
+	it('redacts bookmarks on schedule when the clock rolls back before expiry', async () => {
+		const { status, container } = setup(page);
+		vi.setSystemTime(page.relockAtMs - 500);
+		await fireEvent(window, new Event('pageshow'));
+		expect(screen.getByText('Agenda')).toBeVisible();
+		vi.setSystemTime(start);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(status).toHaveTextContent('Please unlock');
+		expect(container.innerHTML).not.toMatch(/Agenda|Decision|00:01:15/);
+	});
+
+	it.each(['refresh', 'click'])('reschedules expiry when a %s observes a clock advance', async action => {
+		const { status, rerender, container } = setup(page);
+		vi.setSystemTime(page.relockAtMs - 500);
+		if (action === 'refresh') await rerender({ snapshot: { ...page } });
+		else await fireEvent.click(screen.getByRole('button', { name: /Open note.*Agenda/ }));
+		vi.setSystemTime(start);
+		await vi.advanceTimersByTimeAsync(499);
+		expect(screen.getByText('Agenda')).toBeVisible();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(status).toHaveTextContent('Please unlock');
+		expect(container.innerHTML).not.toMatch(/Agenda|Decision|00:01:15/);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('keeps bookmarks redacted after a refresh observes expiry before the timer fires', async () => {
+		const { status, rerender, container } = setup(page);
+		vi.setSystemTime(page.relockAtMs);
+		await rerender({ snapshot: { ...page } });
+		expect(status).toHaveTextContent('Please unlock');
+		vi.setSystemTime(start + 1000);
+		await fireEvent(window, new Event('pageshow'));
+		await rerender({ snapshot: { ...page } });
+		expect(status).toHaveTextContent('Please unlock');
+		expect(container.innerHTML).not.toMatch(/Agenda|Decision|00:01:15/);
+		expect(screen.queryByRole('list')).toBeNull();
+	});
+
 	it('prevents duplicate requests and translates the same live status and focused control', async () => {
 		const { onRequest, status, rerender, container } = setup(locked);
 		const attempt = Promise.withResolvers<void>();

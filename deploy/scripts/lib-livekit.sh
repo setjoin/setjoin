@@ -943,6 +943,34 @@ ENV
   _append_setjoind_common_env "$outfile"
 }
 
+# Reinstall and refresh take both trust pins only from the operator file.
+# Match backup::restore::parse_pin without admitting inline signing keys.
+render_backup_trust_pins() {
+  if [ -L "$1" ] || [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    echo "backup trust settings require a regular readable file" >&2
+    return 1
+  fi
+  python3 -I -B - "$_LIB_LIVEKIT_DIR/yaml-config.py" "$1" <<'PY'
+import base64, runpy, sys
+
+parser = runpy.run_path(sys.argv[1])
+config = parser["parse_systemd_env_file"](sys.argv[2], require_file=True)
+for name in ("BACKUP_TRUSTED_PUBLIC_KEY", "BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY"):
+    if name not in config:
+        continue
+    pin = config[name]
+    try:
+        if len(pin) not in (43, 2603):
+            raise ValueError
+        raw = base64.b64decode(pin + "=", validate=True)
+        if len(raw) not in (32, 1952) or not any(raw) or base64.b64encode(raw).decode().rstrip("=") != pin:
+            raise ValueError
+    except ValueError:
+        sys.exit(f"{name} must be a nonzero 32-byte or 1952-byte public key in unpadded standard base64")
+    sys.stdout.write(parser["fmt_systemd_env_line"](name, pin))
+PY
+}
+
 # Root-owned, manager-readable private settings for the all-subsystems unit.
 # Keep credential values out of arguments and parse real EnvironmentFile quoting.
 render_setjoind_auth_env() {
@@ -968,6 +996,7 @@ render_setjoind_auth_env() {
       BACKUP_SECRET_KEY BACKUP_BUCKET BACKUP_REPLICA_PROVIDER BACKUP_REPLICA_ENDPOINT BACKUP_REPLICA_REGION \
       BACKUP_REPLICA_BUCKET BACKUP_REPLICA_ACCESS_KEY BACKUP_REPLICA_SECRET_KEY RUST_BACKUP_ENGINE_ENABLED \
       ASR_URL ASR_TOKEN MEET_EGRESS_ENABLED VALKEY_PASSWORD || exit 1
+    render_backup_trust_pins "$config" || exit 1
     python3 "$_LIB_LIVEKIT_DIR/yaml-config.py" env-copy "$credentials" DB_WORKER_DSN || exit 1
   ) > "$tmp" || { rm -f "$tmp"; return 1; }
   grep -Eq '^DB_WORKER_DSN=.+' "$tmp" || { echo "missing worker credential" >&2; rm -f "$tmp"; return 1; }
@@ -1467,7 +1496,7 @@ CONF
 }
 
 # Native TLS front door (#413). Read literal EnvironmentFile assignments; never source secrets.
-tls_front_value() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1 || true; }
+tls_front_value() { config_env_value "$1" "$2"; }
 tls_front_edge_proxy() {
   [ -f "$1" ] || return 1
   local val
@@ -1749,7 +1778,7 @@ tls_front_preserve_settings() {
 imap_front_listen() {
   local config="$1" key="$2" fallback="$3"
   if [ "${!key+x}" = x ]; then printf '%s' "${!key}"
-  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then sed -n "s/^$key=//p" "$config" | tail -1
+  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then config_env_value "$config" "$key"
   else printf '%s' "$fallback"; fi
 }
 imap_front_enabled() {
@@ -1761,7 +1790,7 @@ imap_front_enabled() {
 smtp_front_listen() {
   local config="$1" key="$2" fallback="$3"
   if [ "${!key+x}" = x ]; then printf '%s' "${!key}"
-  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then sed -n "s/^$key=//p" "$config" | tail -1
+  elif [ -f "$config" ] && grep -q "^$key=" "$config"; then config_env_value "$config" "$key"
   else printf '%s' "$fallback"; fi
 }
 smtp_front_enabled() {
@@ -1778,14 +1807,17 @@ configure_smtp_front() {
 # Require real HTTP dispatch, auth readiness and a bounded public key set.
 # Probe native TLS only when this host owns that listener.
 verify_setjoind_readiness() {
-  local config="$1" base="http://$2" tls_url
+  local config="$1" base="http://$2" tls_url response
   local -a probe=(curl --noproxy '*' --fail --silent --show-error --max-time 5 --max-filesize 65536)
-  [ "$("${probe[@]}" "$base/_gateway/healthz")" = ok ] || return 1
-  [ "$("${probe[@]}" -o /dev/null -w '%{http_code}' "$base/ready")" = 200 ] || return 1
+  response=$("${probe[@]}" "$base/_gateway/healthz") || return 1
+  [ "$response" = ok ] || return 1
+  response=$("${probe[@]}" -o /dev/null -w '%{http_code}' "$base/ready") || return 1
+  [ "$response" = 200 ] || return 1
   "${probe[@]}" "$base/.well-known/jwks.json" |
     python3 -c 'import json, sys; keys=json.load(sys.stdin).get("keys"); sys.exit(0 if isinstance(keys,list) and keys else 1)' || return 1
   if tls_front_enabled "$config"; then
     tls_url=$(tls_front_probe_url "$config") || return 1
-    [ "$("${probe[@]}" -k "$tls_url")" = ok ] || return 1
+    response=$("${probe[@]}" -k "$tls_url") || return 1
+    [ "$response" = ok ] || return 1
   fi
 }

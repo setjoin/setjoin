@@ -1,9 +1,8 @@
 --
 -- meeting_participant_event.sql: Meet B1 Task 6 — the webhook-fact ingest
 -- (C0 spike §2 finding 2: webhooks are facts, NEVER authorization). Called
--- ONLY from the LiveKit webhook receiver (Task 12 — which runs on the APP
--- pool, internal/meet/webhook.go) and the reconcile worker's lost-webhook
--- GC leg (workerPool) — no caller identity, no authority check, and it must
+-- only by the verified LiveKit webhook receiver. Worker cleanup has its
+-- own conditional reducer. There is no caller identity and this must
 -- never raise: a raise 500s a retried webhook, and LiveKit will just retry
 -- the same 500 forever.
 --
@@ -30,20 +29,26 @@ DECLARE
     v_meeting_id  bigint;
     v_state       text;
     v_breakout_id bigint;
-    v_rec_flip    RECORD;
 BEGIN
-    -- B3: resolve parent OR child room (spec §4.1 — meetings.room_name UNION
-    -- meeting_breakouts.room_name). v_breakout_id NULL ⇒ the event is about
-    -- the parent room.
-    SELECT id, state, NULL::bigint INTO v_meeting_id, v_state, v_breakout_id
-      FROM meetings WHERE room_name = p_room_name;
+    -- Resolve only the meeting key before the lock. Re-read the binding
+    -- and state afterwards, including the parent of a child-room event.
+    SELECT id INTO v_meeting_id FROM meetings WHERE room_name = p_room_name;
     IF NOT FOUND THEN
-        SELECT b.meeting_id, m.state, b.id INTO v_meeting_id, v_state, v_breakout_id
-          FROM meeting_breakouts b JOIN meetings m ON m.id = b.meeting_id
-         WHERE b.room_name = p_room_name;
+        SELECT meeting_id, id INTO v_meeting_id, v_breakout_id
+          FROM meeting_breakouts WHERE room_name = p_room_name;
         IF NOT FOUND THEN
-            RETURN; -- unknown room: webhook noise about a room we didn't create
+            RETURN;
         END IF;
+    END IF;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
+    SELECT m.state INTO v_state FROM meetings m
+     WHERE m.id = v_meeting_id
+       AND ((v_breakout_id IS NULL AND m.room_name = p_room_name)
+         OR EXISTS (SELECT 1 FROM meeting_breakouts b
+                     WHERE b.id = v_breakout_id AND b.meeting_id = m.id
+                       AND b.room_name = p_room_name));
+    IF NOT FOUND THEN
+        RETURN;
     END IF;
 
     IF p_event = 'participant_joined' THEN
@@ -94,66 +99,17 @@ BEGIN
         -- but a lost/late webhook or a stray SFU housekeeping finish must
         -- still be absorbed honestly instead of leaving the row stuck open.
         UPDATE meeting_breakouts SET state = 'closed', closed_at = p_at
-         WHERE id = v_breakout_id AND state = 'open';
+         WHERE id = v_breakout_id AND meeting_id = v_meeting_id AND state = 'open';
         IF FOUND THEN
             UPDATE meeting_participants SET breakout_id = NULL
-             WHERE breakout_id = v_breakout_id;
+             WHERE breakout_id = v_breakout_id AND meeting_id = v_meeting_id;
             PERFORM notify_meet_state(v_meeting_id, 'breakout_closed',
                                        jsonb_build_object('breakoutId', v_breakout_id));
         END IF;
         -- an already-closed child row: silent no-op (idempotent replay).
 
-    ELSIF p_event = 'room_finished' THEN
-        -- the meeting_end projection, without requiring a caller (idempotent
-        -- replay-safe: a retried room_finished re-applies to no effect once
-        -- the meeting is already 'ended').
-        IF v_state <> 'ended' THEN
-            UPDATE meetings SET state = 'ended', ended_at = COALESCE(ended_at, p_at)
-             WHERE id = v_meeting_id;
-
-            -- B3: mirror meeting_end's close-breakouts arm (same two
-            -- statements) — the parent room ending drops every child too.
-            UPDATE meeting_breakouts SET state = 'closed', closed_at = p_at
-             WHERE meeting_id = v_meeting_id AND state = 'open';
-            IF FOUND THEN
-                UPDATE meeting_participants SET breakout_id = NULL
-                 WHERE meeting_id = v_meeting_id AND breakout_id IS NOT NULL;
-                PERFORM notify_meet_state(v_meeting_id, 'breakout_closed', NULL);
-            END IF;
-
-            -- B2 law 1 mirror (the meeting_end two-branch flip, verbatim):
-            -- only a bound row may enter 'stopping' — an unbound 'requested'
-            -- row goes straight to 'failed' with its own banner-off push
-            -- (eng E-F2 / plan delta 11, the same wedge-4 fix as meeting_end).
-            FOR v_rec_flip IN
-                WITH flipped AS (
-                    UPDATE meeting_recordings
-                       SET state = CASE WHEN state = 'active' OR egress_id IS NOT NULL
-                                        THEN 'stopping' ELSE 'failed' END,
-                           stopped_at = CASE WHEN state = 'requested' AND egress_id IS NULL
-                                             THEN p_at ELSE stopped_at END,
-                           error = CASE WHEN state = 'requested' AND egress_id IS NULL
-                                        THEN 'meeting ended before egress bind' ELSE error END
-                     WHERE meeting_id = v_meeting_id AND state IN ('requested', 'active')
-                     RETURNING id, state
-                )
-                SELECT id FROM flipped WHERE state = 'failed'
-            LOOP
-                PERFORM notify_meet_state(v_meeting_id, 'recording_state',
-                    jsonb_build_object('recordingId', v_rec_flip.id, 'state', 'failed'));
-            END LOOP;
-
-            -- Emit BEFORE stamping left_at: notify_meet_state's fan-out
-            -- filters WHERE left_at IS NULL, so firing after the mass-stamp
-            -- below reaches zero recipients by construction — the terminal
-            -- push must go out while the recipient set is still live.
-            PERFORM notify_meet_state(v_meeting_id, 'meeting_state', jsonb_build_object('state', 'ended'));
-            UPDATE meeting_participants SET left_at = COALESCE(left_at, p_at)
-             WHERE meeting_id = v_meeting_id AND left_at IS NULL;
-            UPDATE meeting_join_requests SET state = 'expired'
-             WHERE meeting_id = v_meeting_id AND state = 'pending';
-        END IF;
-
+    ELSIF p_event = 'room_finished' AND v_state <> 'ended' THEN
+        PERFORM public.meeting_end_transition(v_meeting_id, NULL, COALESCE(p_at, statement_timestamp()));
     END IF;
     -- an unrecognized p_event (B2's egress_* events, or anything else the
     -- SFU ever adds): silent no-op — Go only forwards the event names it

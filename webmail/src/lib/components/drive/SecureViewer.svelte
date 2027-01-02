@@ -8,8 +8,9 @@
 	// content: the "small" path assembles a RAM Blob (revoked on close) and the
 	// "large/AV" path streams from the ticketed 127.0.0.1 loopback server —
 	// neither writes a decrypted temp file.
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Dialog, Button, EmptyState } from '$lib/components/ui';
-	import { sanitizeHTML } from '$lib/sanitize';
+	import { sanitizeHTML, RESTRICTED_FRAME_CSP } from '$lib/sanitize';
 	import { fetchVersionContent, fetchVersionPreview } from '$lib/drive/api';
 	import {
 		openViewAttempt,
@@ -29,7 +30,7 @@
 	// Office content-types the P1/P3 rendition pipeline covers (mirrors
 	// drive_preview_request.sql's CHECK constraint — duplicated here since no
 	// type crosses the Go/SQL/TS boundary).
-	const OFFICE_TYPES = new Set([
+	const OFFICE_TYPES = new SvelteSet([
 		'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 		'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 		'application/vnd.openxmlformats-officedocument.presentationml.presentation',
@@ -60,8 +61,9 @@
 	/** §8.2 — above this (or any AV in vault mode): loopback streaming, never a RAM assembly. */
 	const RAM_CAP = 512 * 1024 * 1024;
 
-	const kind = $derived(classify(version.contentType));
-	const isAudio = $derived(version.contentType?.startsWith('audio/') ?? false);
+	const mediaType = $derived(version.contentType?.split(';', 1)[0].trim().toLowerCase() ?? '');
+	const kind = $derived(classify(mediaType));
+	const isAudio = $derived(mediaType.startsWith('audio/'));
 	// /auth/me carries the independently authenticated account type. Keep the
 	// view-only posture even when JMAP capability loading is unresolved/failed;
 	// otherwise a guest briefly receives member affordances until the server
@@ -168,13 +170,6 @@
 	}
 
 	async function loadOnline(current: ViewAttempt): Promise<void> {
-		// Guest G4: never even request original bytes for a view-only guest.
-		// Office files have the separate rendition authority below; every other
-		// format stays metadata-only, matching the honest no-DRM posture.
-		if (guestViewOnly && kind !== 'office') {
-			viewOnlyUnsupported = true;
-			return;
-		}
 		// Secure/GxP originals are never a browser render source: a request
 		// header is client-controlled and cannot distinguish viewing from
 		// exfiltration. Only server-generated office renditions may render;
@@ -199,6 +194,7 @@
 				notReady = true;
 				return;
 			}
+			if (res.status !== 200) throw new Error(t('drive.viewer.loadFailed'));
 			// Acquisition + state write ride the attempt (see acquireAndCommit):
 			// cleanup landing between the acquire() resolution and the objectUrl
 			// write never reaches live state.
@@ -213,6 +209,7 @@
 			return;
 		}
 		const res = await fetchVersionContent(version.versionId);
+		if (res.status !== 200) throw new Error(t('drive.viewer.loadFailed'));
 		await registerDecoded(current, await res.blob());
 	}
 
@@ -229,6 +226,12 @@
 		sanitizedHtml = null;
 		textContent = null;
 		try {
+			// Vault sources contain originals only. A view-only guest may
+			// request a separate online Office rendition, never the original.
+			if (guestViewOnly && (source.kind === 'vault' || kind !== 'office')) {
+				viewOnlyUnsupported = true;
+				return;
+			}
 			if (source.kind === 'vault') await loadVault(current, source.manifest);
 			else await loadOnline(current);
 		} catch (e) {
@@ -271,7 +274,7 @@
 		{:else if (kind === 'pdf' || kind === 'office') && objectUrl}
 			<embed class="sv__pdf" src={objectUrl} type="application/pdf" title={version.name} />
 		{:else if (kind === 'html' || kind === 'svg') && sanitizedHtml != null}
-			<iframe class="sv__frame" title={version.name} sandbox="" srcdoc={sanitizedHtml}></iframe>
+			<iframe class="sv__frame" title={version.name} sandbox="" srcdoc={RESTRICTED_FRAME_CSP + sanitizedHtml}></iframe>
 		{:else if kind === 'text' && textContent != null}
 			<pre class="sv__text">{textContent}</pre>
 		{:else if kind === 'av' && (objectUrl || loopbackSrc)}

@@ -141,7 +141,8 @@ impl Call<'_> {
                 "payload":{"userId":self.actor,"channelId":self.fixture.channel,"body":"scheduled fixture",
                     "parentId":null,"mentions":[],"broadcast":null},
                 "status":"pending","attempts":0,"locked_until":null,"locked_by":null,"last_error":null,
-                "dedup_key":uuid,"mailbox_id":null,"created_at":created,"updated_at":created
+                "dedup_key":uuid,"mailbox_id":null,"created_at":created,"updated_at":created,
+                "send_handed_off_at":null
             }),
         )?;
         Ok(())

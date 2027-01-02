@@ -50,6 +50,11 @@ does not synchronize later state changes. See the
   before running connectors and checks the final completion transition. Each
   active job holds the session advisory lock `migration-job:<id>` so recovery
   on a peer process skips live jobs and fails only orphaned rows.
+- Run `migration::job_delete_fenced` in `suite_calendar_mail` with an idle,
+  schema-loaded `LANE_TEMPLATE_DB` and matching disposable owner, direct,
+  app and worker database URLs. Both libtest and nextest use the
+  [database wrapper](../../../../scripts/nextest-db-wrapper.sh) to drop the
+  clone with its protected job and EWS head intact.
 - Run `migration_runner::` in `suite_serial_platform` against the assigned
   PostgreSQL fixture. The tests drive the gateway, a loopback IMAP server,
   provider peers and S3. A held fetch synchronizes job controls. Every request
@@ -116,10 +121,28 @@ replay query and existing `exchange_assessment_artifact_commit` /
 A known rollback removes the new object. An unknown commit retains it. Uploads
 are bounded at 64 MiB. The caller's SHA-256 must match. Replay bypasses body
 consumption and storage. Publication signs the snapshot digest
-with the continuity Ed25519 key before encrypting a receipt artifact.
-`src/exchange_artifact.rs` preserves the EK01 envelope and ordered receipt JSON.
-Ring supplies AES-GCM, HKDF, Ed25519 and randomness. RustCrypto supplies SM4-GCM.
+with the continuity key before encrypting a receipt artifact.
+`src/exchange_artifact.rs` preserves the EK01 envelope and its associated
+data. Ring supplies AES-GCM, HKDF and randomness. RustCrypto supplies SM4-GCM.
 Hybrid uses AES. Master key input is the configured ASCII bytes.
+
+The [artifact signer](../../config-secret/DOX.md#artifact-signatures) reads
+a PKCS#8 key. Ed25519 keeps the untagged `setjoin.exchange.receipt/v1`
+claims. ML-DSA-65 signs `setjoin.exchange.receipt/v2` with a
+`signing_algorithm` claim. The outer algorithm, signer ID and independently
+trusted key must agree with the signed claims. V036 keeps stored Ed25519
+and SM2 receipts and accepts the 3309-byte ML-DSA-65 signature only for
+the matching v2 shape. Deploy verified readers and V036 before enabling
+a new signer. Keep old verification keys available through recovery.
+
+For [cutover bundles](src/cutover_receipt.rs), both independent owners sign
+one canonical claims object. Ed25519 retains the v1 `algorithm` field.
+ML-DSA-65 uses v2 `signing_algorithm`. The bundle limits are 16,384 and
+18,126 bytes respectively. For the [write fence](src/write_fence.rs), a
+tagged checkpoint binds both owner IDs and both public key digests into
+the v2 signing digest. Each role must have a distinct actor and key and
+both keys must use the declared algorithm. The EWS worker and SMTP reader
+replay the stored envelope using the same trusted owners and journal head.
 
 Gateway `src/exchange_deletion.rs` runs already-authorized deletion work globally
 on `DB_WORKER_DSN`, including when the feature is off. Select it with
@@ -167,20 +190,27 @@ supersede an active cutover even during target freeze. A successor cannot
 lower either epoch. After rollback it must supply a strictly higher authority
 epoch. Freezing the source increments the fence epoch.
 
-The owner grant path accepts only `UserMailbox` and `LinkedMailbox`. Other
-valid recipient types return `SharedMailboxUnsupported` before grant planning.
-V025 defaults both Sent-copy flags to true. Provision the target settings
-to match the reviewed manifest before freeze. `SentCopyMismatch` reports
-the required Send As and Send On Behalf values. The worker checks both
+The [property verifier](../../admin-adapters/src/migration_cutover_verify.rs)
+accepts `UserMailbox`, `LinkedMailbox` and `SharedMailbox` sources. Even a
+shared source requires an independently resolved, owned target and live
+holder. Other valid recipient types return `SharedMailboxUnsupported` before
+grant planning. Use the decimal target mailbox ID as the mapped owner in
+both inventories. Resolve each delegate independently in the same tenant.
+
+V035 defaults both Sent-copy flags to false for new mailboxes and retains
+existing values. Provision the target settings to match the reviewed manifest
+before freeze. `SentCopyMismatch` reports the required Send As and Send On
+Behalf values. The worker checks both
 before and after grants, at resume and at both signing steps. It cannot
 change those policies through the owner grant reducer.
 
-`Start::Resume` restores the freeze from an independently retained version.
-Replay trusted receipts locally through Freeze for the same batch and folder
-inventory, compare each engine checkpoint with the protected record, then
-replay any committed final pages before live polling. Supply each matching
-cursor through `ExchangeIo::cursor`. Missing records block resume. The job
-progress JSON contains no provider cursors or page history.
+Before sign-off, `Start::Resume` restores the freeze from an independently
+retained version. Replay trusted receipts locally through Freeze for the
+same batch and folder inventory. Compare each engine checkpoint with the
+protected record, then replay any committed final pages before live polling.
+Supply each matching cursor through `ExchangeIo::cursor`. Missing records
+block resume. The job progress JSON contains no provider cursors or page
+history.
 
 Each poll checks the frozen job in short worker transactions before and
 after synchronous I/O. The adapter must check the same version atomically
@@ -192,3 +222,34 @@ The v3 evidence digest orders messages by delivery ID, attachments by
 digest and size, and meetings by exact UID and original slot. It covers
 end instants and timezones. Regenerate unsigned evidence and collect fresh
 signatures for pending cutovers. Existing published fences stay protected.
+
+### Restart after signed cutover
+
+If `sign_off` committed before the runner could confirm MX, use
+[`Orchestrator::resume_ews_cutover`](../../admin-adapters/src/migration_runner/ews_cutover.rs).
+Replay trusted local page receipts through `Phase::Cutover` with the original
+final cursors. Supply the verified properties, original pre-switch source
+and target inventories, mapping and original `SignedCutover` with both
+approvers and signatures. The final engine digest must match
+`SignedCutover.evidence_sha256`. Keep subsequent deliveries out of both
+inventories.
+
+Independently pin the latest `FenceVersion` and complete ordered target write
+journal in `MailboxTarget`. Recovery and confirmation each lock the mailbox
+and job, compare the protected head and signed envelope, verify the signatures
+and journal, and recheck the live grants and Sent-copy settings. The source
+must remain frozen and the target active. A target freeze or rollback blocks
+confirmation.
+
+The recovered `SignedMigration` exposes only `confirm_mx_flip`. Call it on an
+independently observed switch. It completes the in-memory engine without
+polling EWS, changing DNS, writing mailbox data or signing again. The original
+`FrozenMigration` confirmation expects an empty journal. An append can change
+the version digest without advancing the epoch. If the journal changes before
+either confirmation, retain the original approval and resume with fresh
+version and journal evidence. A failed recheck leaves MX unconfirmed.
+
+The `resume_signed_cutover_` unit cases exercise these checks in memory.
+[Journey 7](../../admin-adapters/tests/exchange_ga_journey_7_e2e.rs) replays
+separate MX and delivery journals after repeated simulated crashes. Neither
+exercises a live restart or enables automatic recovery.

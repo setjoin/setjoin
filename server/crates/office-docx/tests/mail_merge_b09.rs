@@ -1135,6 +1135,93 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
 }
 
 #[test]
+fn xlsx_localized_clocks_survive_repeated_fields_and_docx_retry() {
+    use setjoin_office_docx::review::ReviewDocument;
+    use setjoin_office_docx::{
+        compute_data_table_content_sha256, generate_batch, retry_failed_rows,
+        BatchGenerationConfig, Document, MailMergeTemplate,
+    };
+    use std::collections::BTreeMap;
+
+    // The spreadsheet engine's built-in formats 32–35 and 55–56 show only
+    // the clock. Neighboring formats 31 and 57 still represent calendar dates.
+    let styles = styles_xml(&[0, 32, 33, 34, 35, 55, 56, 31, 57]);
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "邮箱"),
+                inline_cell("B1", "日期"),
+                inline_cell("C1", "签到"),
+                inline_cell("D1", "开始"),
+                inline_cell("E1", "结束"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "lin@example.org"),
+                r#"<c s="7"><v>45292</v></c>"#.into(),
+                r#"<c s="1"><v>0.25</v></c>"#.into(),
+                r#"<c s="2"><v>0.375</v></c>"#.into(),
+                r#"<c s="3"><f>D2+1/8</f><v>0.5</v></c>"#.into(),
+            ],
+        ),
+        row_xml(
+            3,
+            &[
+                inline_cell("A3", "mei@example.org"),
+                r#"<c s="8"><v>45293</v></c>"#.into(),
+                r#"<c s="4"><v>45293.5</v></c>"#.into(),
+                r#"<c s="5"><v>0.75</v></c>"#.into(),
+                r#"<c s="6"><f>D3+1/8</f><v>0.875</v></c>"#.into(),
+            ],
+        ),
+    ];
+    let sheets = [("日程".into(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let table = parse_xlsx(&bytes, &XlsxOptions::new("日程")).expect("schedule");
+    let body = "{{日期}} 签到 {{签到}}，{{开始}}-{{结束}}，{{开始}} 准时开始";
+    let fields = ["日期", "签到", "开始", "结束"]
+        .into_iter()
+        .map(|name| FieldMapping::new(name, name, true))
+        .collect();
+    let mapping = MergeMapping::new(body, "邮箱", fields).expect("mapping");
+    let previews = mapping.render_valid_records(&table);
+    let review = ReviewDocument::from_paragraphs([body]).expect("schedule template");
+    let template = MailMergeTemplate::from_review_document(&review).expect("template");
+    let mut config = BatchGenerationConfig::new("开始 {{开始}}", mapping);
+    config.expected_source_content_sha256 = compute_data_table_content_sha256(&table);
+    let batch = generate_batch(&template, &table, &config, &BTreeMap::new()).expect("merge");
+    let retry = retry_failed_rows(&batch, &template, &table, &config).expect("retry");
+    assert_eq!(previews.len(), 2);
+    assert_eq!(batch.generated_count(), 2);
+    assert_eq!(retry.skipped_already_succeeded_count(), 2);
+    let schedules = [
+        (
+            "lin@example.org",
+            "开始 09:00:00",
+            "2024-01-01 签到 06:00:00，09:00:00-12:00:00，09:00:00 准时开始",
+        ),
+        (
+            "mei@example.org",
+            "开始 18:00:00",
+            "2024-01-02 签到 12:00:00，18:00:00-21:00:00，18:00:00 准时开始",
+        ),
+    ];
+    for (index, (email, subject, expected)) in schedules.into_iter().enumerate() {
+        assert_eq!(previews[index].rendered, expected);
+        let item = batch.rows[index].item.as_ref().expect("recipient copy");
+        assert_eq!(item.draft.recipient_email, email);
+        assert_eq!(item.draft.subject, subject);
+        assert_eq!(item.draft.body_text, expected);
+        let doc = Document::open(&item.docx.bytes).expect("reopen schedule");
+        assert_eq!(doc.paragraphs().expect("body")[0].text(), expected);
+        assert_eq!(retry.rows[index].item.as_ref(), Some(item));
+    }
+}
+
+#[test]
 fn xlsx_shared_string_amplification_is_bounded_by_materialized_budget() {
     let shared_value = "A".repeat(1024);
     let shared = shared_strings_xml(&[shared_value.as_str()]);
@@ -1388,6 +1475,193 @@ fn same_mapping_produces_identical_preview_across_csv_and_xlsx() {
     assert_ne!(csv_preview.data_version, xlsx_preview.data_version);
     assert_eq!(csv_preview.data_version.as_str().len(), 64);
     assert_eq!(xlsx_preview.data_version.as_str().len(), 64);
+}
+
+fn dated_recipients(date1904: bool, serial: &str) -> DataTable {
+    let styles = format!(
+        r#"<styleSheet xmlns="{SPREADSHEET_NS}">
+            <numFmts count="1"><numFmt numFmtId="164" formatCode="00000"/></numFmts>
+            <cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="14"/></cellXfs>
+        </styleSheet>"#
+    );
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "id"),
+                inline_cell("C1", "date"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "ada@example.org"),
+                r#"<c r="B2" s="1"><v>7</v></c>"#.into(),
+                format!(r#"<c r="C2" s="2"><v>{serial}</v></c>"#),
+            ],
+        ),
+        row_xml(
+            3,
+            &[
+                inline_cell("A3", "ben@example.org"),
+                inline_cell("B3", "00008"),
+                inline_cell("C3", "2024-03-01"),
+                inline_cell("D3", "extra"),
+            ],
+        ),
+        row_xml(
+            4,
+            &[
+                inline_cell("A4", "cy@example.org"),
+                inline_cell("B4", "00009"),
+                r#"<c r="C4" t="d"><v>2024-03-02</v></c>"#.into(),
+            ],
+        ),
+    ];
+    let sheets = [("Guests".into(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(date1904, false, &sheets, None, Some(&styles));
+    parse_xlsx(&bytes, &XlsxOptions::new("Guests")).expect("dated recipients")
+}
+
+#[test]
+fn csv_and_xlsx_keep_padded_ids_and_dates_in_docx_and_exclude_ragged_rows() {
+    use setjoin_office_docx::review::ReviewDocument;
+    use setjoin_office_docx::{
+        compute_data_table_content_sha256, generate_batch, BatchGenerationConfig, BatchRowError,
+        BatchRowStatus, Document, MailMergeTemplate,
+    };
+    use std::collections::BTreeMap;
+
+    let csv = parse_csv(
+        b"email,id,date\nada@example.org,00007,2024-02-29\n\
+          ben@example.org,00008,2024-03-01,extra\ncy@example.org,00009,2024-03-02\n",
+        &CsvOptions::default(),
+    )
+    .expect("dated CSV");
+    let body = "Pass {{id}} on {{date}}";
+    let mapping = MergeMapping::new(
+        body,
+        "email",
+        vec![
+            FieldMapping::new("id", "id", true),
+            FieldMapping::new("date", "date", true),
+        ],
+    )
+    .expect("pass mapping");
+    let review = ReviewDocument::from_paragraphs([body]).expect("pass paragraph");
+    let template = MailMergeTemplate::from_review_document(&review).expect("pass template");
+    let mut config = BatchGenerationConfig::new("Pass {{id}}", mapping);
+    let ragged = RowDiagnostic::RaggedRow {
+        expected: 3,
+        found: 4,
+    };
+    // The same leap day has different serials in the 1900 and 1904 systems.
+    for table in [
+        csv,
+        dated_recipients(false, "45351"),
+        dated_recipients(true, "43889"),
+    ] {
+        let previews = config.body_mapping.render_valid_records(&table);
+        assert_eq!(previews.len(), 2);
+        assert_eq!(
+            config.body_mapping.preview_record(&table, &table.rows[1]),
+            PreviewOutcome::Blocked {
+                row: 3,
+                diagnostics: vec![ragged.clone()],
+            }
+        );
+        config.expected_source_content_sha256 = compute_data_table_content_sha256(&table);
+        let batch = generate_batch(&template, &table, &config, &BTreeMap::new()).expect("merge");
+        assert_eq!(batch.rows.len(), 3);
+        assert_eq!(batch.generated_count(), 2);
+        let rejected = &batch.rows[1];
+        assert_eq!(rejected.row_index, 3);
+        assert_eq!(rejected.status, BatchRowStatus::Failed);
+        assert_eq!(
+            rejected.errors,
+            [BatchRowError::PreviewDiagnostic(ragged.clone())]
+        );
+        assert!(rejected.item.is_none());
+        assert!(!batch.artifact_digests.contains_key(&3));
+
+        for (preview, row, email, id, date) in [
+            (&previews[0], 2, "ada@example.org", "00007", "2024-02-29"),
+            (&previews[1], 4, "cy@example.org", "00009", "2024-03-02"),
+        ] {
+            let expected = format!("Pass {id} on {date}");
+            assert_eq!(preview.row_index, row);
+            assert_eq!(preview.recipient, email);
+            assert_eq!(preview.fields["id"], id);
+            assert_eq!(preview.fields["date"], date);
+            assert_eq!(preview.rendered, expected);
+            let result = &batch.rows[row - 2];
+            assert_eq!(result.row_index, row);
+            let item = result.item.as_ref().expect("recipient copy");
+            assert_eq!(item.draft.recipient_email, email);
+            assert_eq!(item.draft.subject, format!("Pass {id}"));
+            assert_eq!(item.draft.body_text, expected);
+            let doc = Document::open(&item.docx.bytes).expect("reopen pass");
+            let paragraphs = doc.paragraphs().expect("pass body");
+            assert_eq!(paragraphs.len(), 1);
+            assert_eq!(paragraphs[0].text(), expected);
+        }
+    }
+}
+
+#[test]
+fn csv_and_xlsx_formula_like_literals_are_escaped_once_for_csv_export() {
+    use setjoin_office_docx::mail_merge_sanitizer::sanitize_csv_cell;
+
+    let csv = parse_csv(
+        b"email,note\na@example.org,\"=SUM(1,2)&\"\"x\"\"\"\nb@example.org, +A1\n\
+          c@example.org,-A1\nd@example.org,@A1\ne@example.org,'=A1\n",
+        &CsvOptions::default(),
+    )
+    .expect("literal CSV");
+    let note_row = |row, email: &str, note: &str| {
+        row_xml(
+            row,
+            &[
+                inline_cell(&format!("A{row}"), email),
+                inline_cell(&format!("B{row}"), note),
+            ],
+        )
+    };
+    let rows = [
+        row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "note")]),
+        note_row(2, "a@example.org", "=SUM(1,2)&amp;\"x\""),
+        note_row(3, "b@example.org", " +A1"),
+        note_row(4, "c@example.org", "-A1"),
+        note_row(5, "d@example.org", "@A1"),
+        note_row(6, "e@example.org", "'=A1"),
+    ];
+    let sheets = [("Notes".into(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, None);
+    let xlsx = parse_xlsx(&bytes, &XlsxOptions::new("Notes")).expect("literal sheet");
+    let mapping = MergeMapping::new(
+        "{{note}}",
+        "email",
+        vec![FieldMapping::new("note", "note", true)],
+    )
+    .expect("note mapping");
+    // B09 previews preserve literals. The CSV encoder neutralizes formula prefixes.
+    let cases = [
+        ("=SUM(1,2)&\"x\"", "\"'=SUM(1,2)&\"\"x\"\"\""),
+        (" +A1", "\"' +A1\""),
+        ("-A1", "\"'-A1\""),
+        ("@A1", "\"'@A1\""),
+        ("'=A1", "\"'=A1\""),
+    ];
+    for table in [csv, xlsx] {
+        let previews = mapping.render_valid_records(&table);
+        assert_eq!(previews.len(), cases.len());
+        for (preview, (literal, encoded)) in previews.iter().zip(cases) {
+            assert_eq!(preview.rendered, literal);
+            let cell = sanitize_csv_cell(&preview.rendered).expect("encode note");
+            assert_eq!(cell, encoded);
+        }
+    }
 }
 
 #[test]
@@ -3333,6 +3607,87 @@ fn xlsx_resolves_shared_strings_and_styles_via_workbook_relationships() {
     let error = parse_xlsx(&unreferenced_styles_zip, &XlsxOptions::new("Recipients"))
         .expect_err("unreferenced xl/styles.xml must not be loaded");
     assert!(matches!(error, MailMergeError::InvalidXlsx(_)));
+}
+
+#[test]
+fn xlsx_zero_padded_scientific_values_keep_exact_literals_and_formula_caches() {
+    let styles = format!(
+        r#"<styleSheet xmlns="{SPREADSHEET_NS}">
+            <numFmts count="1"><numFmt numFmtId="164" formatCode="00000"/></numFmts>
+            <cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="49"/></cellXfs>
+        </styleSheet>"#
+    );
+    let cases = [
+        ("9007199254740993E0", None),
+        ("-9007199254740993e0", None),
+        ("9.007199254740992E+15", Some("9007199254740992")),
+        ("9007199254740991.9E0", None),
+        ("1.00000000000000001E0", None),
+        ("1E-999", None),
+        ("1E-99999999999999999999999", None),
+        ("1E20", None),
+        ("+1.20e1", Some("00012")),
+        ("-12300E-2", Some("-00123")),
+        ("-0.00E-999", Some("00000")),
+        (".5e+1", Some("00005")),
+        ("001200000000000000000000e-20", Some("00012")),
+        ("9007199254740993", Some("9007199254740993")),
+    ];
+    let mut rows = vec![row_xml(
+        1,
+        &[
+            inline_cell("A1", "email"),
+            inline_cell("B1", "literal"),
+            inline_cell("C1", "cached"),
+            inline_cell("D1", "text"),
+        ],
+    )];
+    for (offset, (raw, _)) in cases.iter().enumerate() {
+        let i = offset + 2;
+        rows.push(row_xml(
+            i,
+            &[
+                inline_cell(&format!("A{i}"), &format!("row{i}@example.org")),
+                format!(r#"<c r="B{i}" s="1"><v>{raw}</v></c>"#),
+                format!(r#"<c r="C{i}" s="1" t="n"><f>B{i}</f><v>{raw}</v></c>"#),
+                format!(r#"<c r="D{i}" s="2"><v>{raw}</v></c>"#),
+            ],
+        ));
+    }
+    let sheets = [("Recipients".into(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients")).expect("numeric identifiers");
+    let mapping = MergeMapping::new(
+        "{{literal}} {{cached}} {{text}}",
+        "email",
+        ["literal", "cached", "text"]
+            .into_iter()
+            .map(|name| FieldMapping::new(name, name, true))
+            .collect(),
+    )
+    .expect("mapping");
+    assert_eq!(table.rows.len(), cases.len());
+    for (row, (raw, padded)) in table.rows.iter().zip(cases) {
+        let display = padded.unwrap_or(raw);
+        let expected = match padded {
+            Some(value) => CellValue::Text(value.into()),
+            None => CellValue::Number { raw: raw.into() },
+        };
+        assert_eq!(row.cells[1].value, expected, "{raw}");
+        assert_eq!(row.cells[2].value, expected, "{raw}");
+        assert_eq!(
+            row.cells[2].formula,
+            FormulaStatus::ConfirmedValue {
+                formula: format!("B{}", row.row_index),
+                value: display.into(),
+            }
+        );
+        assert_eq!(row.cells[3].value, CellValue::Text(raw.into()));
+        let PreviewOutcome::Preview(preview) = mapping.preview_record(&table, row) else {
+            panic!("expected an isolated preview for {raw}");
+        };
+        assert_eq!(preview.rendered, format!("{display} {display} {raw}"));
+    }
 }
 
 #[test]

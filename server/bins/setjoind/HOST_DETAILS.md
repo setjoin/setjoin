@@ -507,7 +507,13 @@ use `suite_serial_mailsec_jmap` and the startup cases in `suite_misc`.
 `exchange-assessment-deletion` requires explicit selection in `RUST_WORKERS_ON`,
 the worker credential, S3 and the Exchange evidence signing key configured by
 `CONTINUITY_SIGNING_KEY_FILE` and `CONTINUITY_SIGNING_KEY_ID`. Keep these
-settings for Exchange even after retiring client-assisted mail ingestion.
+settings for Exchange even after retiring client-assisted mail ingestion. The
+file is a clean absolute path to an unencrypted PKCS#8 PEM with LF line
+endings. Use the installer's `root:setjoin` mode 0640. Specify the independent
+key ID with the file in the service environment. An ID starts with an ASCII
+letter or digit and is at most 64 characters including `_`, `-`, `.` or `:`.
+Provision the verification key and migrate to V036 before selecting
+ML-DSA-65. Existing Ed25519 signers retain their receipt format.
 
 ## Catch-all mux and SPA (#416)
 
@@ -980,6 +986,21 @@ FTRL memory warning to stderr before spawning listener tasks. Submission alone
 does not trigger it. When `feature.ml_spam` is active, each inbound connection
 can retain up to 50 user models in its [scoring batch](../../crates/spam/DOX.md).
 Contract: [SMTP crate](../../crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501).
+
+The gateway passes `RuntimeOptions.smtp_ews_approver_keys` to both inbound
+listeners and authenticated submission. Each protected write resolves the
+customer and release approvers for the locked tenant, mailbox, migration run
+and holder. The resolver must consult a current independent snapshot and
+return no binding on revocation or stale data. The [SMTP verifier](../../crates/protocols/smtp/DOX.md#v036-submission-reservation-and-ews-evidence)
+checks the signed evidence on each transaction. An absent binding or invalid
+evidence defers DATA with `451 4.3.0`. Ordinary mail needs no resolver.
+
+The standalone binary has no provisioned approver source. Keep MX cutover
+on hold until the host supplies and verifies the independent source for
+each protected mailbox. Systemd readiness cannot certify an MX cutover.
+The [gateway test](tests/smtp_ews_tests.rs) exercises all three loopback
+listeners with synthetic evidence in `suite_misc` under `smtp_activation::ews_tests`.
+
 OIDC OP completion POST (#523, owner-approved security fix 2026-11-05):
 The native auth listener registers both `GET /auth/oidc/op/complete` and
 `POST /auth/oidc/op/complete`. The gateway forwards the CSRF-protected POST

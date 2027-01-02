@@ -213,6 +213,152 @@ fn crash_expiry_reclaims_original_short_page_and_fences_old_worker() {
 }
 
 #[test]
+fn resume_rejects_waits_beyond_the_scheduling_policy() -> Result<(), Error> {
+    let source = start(&mut Journal::default(), 1);
+    let mut db = Journal::default();
+    let mut delta = target(&mut db);
+    delta.write(&mut db, 9, Side::Target, entry(1), 104)?;
+    let mut retry = Fence::resume(&mut db, SCOPE)?;
+    let claim = retry.claim(&mut db, 109)?;
+    retry.retry(&mut db, claim, 110)?;
+
+    for fence in [source, delta, retry] {
+        let mut state = fence.state;
+        let Pending::Waiting { due_utc, .. } = &mut state.pending else {
+            return Err(Error::Incomplete);
+        };
+        *due_utc += 1;
+        let bytes = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
+        let version = Version {
+            sha256: hash(&bytes),
+            ..fence.version()
+        };
+        let mut invalid = Journal {
+            row: Some((version, bytes)),
+            ..Journal::default()
+        };
+        assert!(matches!(
+            Fence::resume(&mut invalid, SCOPE),
+            Err(Error::InvalidCheckpoint)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_rejects_impossible_cutover_lease_deadlines() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = start(&mut db, 1);
+    let claim = f.claim(&mut db, 100)?;
+    let reject = |f: &Fence, expires_utc| {
+        let mut state = f.state;
+        state.pending = Pending::Leased(Claim {
+            expires_utc,
+            ..claim
+        });
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let version = Version {
+            sha256: hash(&bytes),
+            ..f.version()
+        };
+        let mut invalid = Journal {
+            row: Some((version, bytes)),
+            ..Journal::default()
+        };
+        assert!(matches!(
+            Fence::resume(&mut invalid, SCOPE),
+            Err(Error::InvalidCheckpoint)
+        ));
+    };
+    reject(&f, 109);
+    reject(&f, 111);
+
+    f.write(&mut db, 7, Side::Source, entry(2), 105)?;
+    reject(&f, 10);
+    reject(&f, 116);
+    reject(&f, i64::MAX);
+    let mut resumed = Fence::resume(&mut db, SCOPE)?;
+    assert_eq!(resumed.schedule(109)?, Schedule::WaitUntil(110));
+    assert_eq!(resumed.claim(&mut db, 110)?.batch, claim.batch);
+    Ok(())
+}
+
+#[test]
+fn resume_rejects_impossible_receipt_deadlines_but_allows_late_replay() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = start(&mut db, 1);
+    let claim = f.claim(&mut db, 100)?;
+    let page = [entry(1)];
+    assert_eq!(f.checkpoint(&mut db, claim, &page, 101)?, Outcome::Advanced);
+    let completed = f.state;
+    f.write(&mut db, 7, Side::Source, entry(2), 110)?;
+
+    // Expired at completion, issued after completion, or issued at Unix second zero.
+    for (mut state, expires_utc) in [(completed, 101), (completed, 112), (f.state, 10)] {
+        let receipt = state.source.last.as_mut().ok_or(Error::Incomplete)?;
+        receipt.claim.expires_utc = expires_utc;
+        let bytes = serde_json::to_vec(&state).map_err(|_| Error::Storage)?;
+        let version = Version {
+            revision: state.revision,
+            sha256: hash(&bytes),
+            ..f.version()
+        };
+        let mut invalid = Journal {
+            row: Some((version, bytes)),
+            ..Journal::default()
+        };
+        assert!(matches!(
+            Fence::resume(&mut invalid, SCOPE),
+            Err(Error::InvalidCheckpoint)
+        ));
+    }
+
+    let mut resumed = Fence::resume(&mut db, SCOPE)?;
+    assert_eq!(
+        resumed.checkpoint(&mut db, claim, &page, 111)?,
+        Outcome::AlreadyCommitted
+    );
+    assert_eq!(db.applied, [claim.batch]);
+    assert_eq!(resumed.progress(Side::Source), (1, 2));
+    Ok(())
+}
+
+#[test]
+fn clock_rollback_cannot_revive_an_expired_cutover_claim() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = start(&mut db, 1);
+    let first = f.claim(&mut db, 100)?;
+    let before = db.row.clone();
+    assert_eq!(
+        f.checkpoint(&mut db, first, &[entry(1)], 110),
+        Err(Error::LeaseLost)
+    );
+    assert_eq!(
+        f.checkpoint(&mut db, first, &[entry(1)], 109),
+        Err(Error::ClockRegression)
+    );
+    assert_eq!(f.retry(&mut db, first, 109), Err(Error::ClockRegression));
+    assert_eq!(db.row, before);
+    assert!(db.applied.is_empty());
+
+    let second = f.claim(&mut db, 110)?;
+    assert_eq!(f.retry(&mut db, second, 120), Err(Error::LeaseLost));
+    assert_eq!(f.retry(&mut db, second, 119), Err(Error::ClockRegression));
+    let third = f.claim(&mut db, 120)?;
+    assert_eq!(f.schedule(130)?, Schedule::Ready(first.batch));
+    assert_eq!(f.retry(&mut db, third, 129), Err(Error::ClockRegression));
+    let fresh = f.claim(&mut db, 130)?;
+    assert_eq!(fresh.batch, first.batch);
+    assert!(fresh.generation > third.generation);
+    assert_eq!(
+        f.checkpoint(&mut db, fresh, &[entry(1)], 131)?,
+        Outcome::Advanced
+    );
+    assert_eq!(db.applied, [first.batch]);
+    Ok(())
+}
+
+#[test]
 fn bad_evidence_never_moves_the_cursor_or_releases_the_claim() {
     let mut db = Journal::default();
     let mut f = start(&mut db, 3);
@@ -555,6 +701,28 @@ fn a_due_time_must_leave_room_for_the_lease() {
     assert_eq!(c.expires_utc, i64::MAX);
     f.checkpoint(&mut db, c, &[entry(1)], i64::MAX - 1).unwrap();
     assert_eq!(f.schedule(i64::MAX), Ok(Schedule::CaughtUp));
+}
+
+#[test]
+fn a_write_behind_a_pinned_batch_must_leave_room_for_the_next_lease() -> Result<(), Error> {
+    let mut db = Journal::default();
+    let mut f = target(&mut db);
+    f.write(&mut db, 9, Side::Target, entry(1), 104)?;
+    let claim = f.claim(&mut db, i64::MAX - 10)?;
+    let before = db.row.clone();
+    assert_eq!(
+        f.write(&mut db, 9, Side::Target, entry(2), i64::MAX - 9),
+        Err(Error::Overflow)
+    );
+    assert_eq!(db.row, before);
+    assert_eq!(db.writes, [(Side::Target, entry(1))]);
+    let mut f = Fence::resume(&mut db, SCOPE)?;
+    assert_eq!(
+        f.checkpoint(&mut db, claim, &[entry(1)], i64::MAX - 1)?,
+        Outcome::Advanced
+    );
+    assert_eq!(f.schedule(i64::MAX)?, Schedule::CaughtUp);
+    Ok(())
 }
 
 #[test]

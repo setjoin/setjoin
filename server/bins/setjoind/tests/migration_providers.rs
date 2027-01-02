@@ -51,6 +51,42 @@ async fn ews_https_session_enumerates_mail_calendar_contacts_and_checkpoints(
 }
 
 #[tokio::test]
+async fn ews_expired_watermark_requires_a_fresh_session() -> Result<(), common::BoxError> {
+    let bind = format!("{}:0", std::net::Ipv4Addr::LOCALHOST);
+    for code in ["ErrorInvalidSyncStateData", "ErrorInvalidWatermark"] {
+        let peer = fake_microsoft::Peer::start(&bind, code).await?;
+        let cfg = EwsConfig {
+            server_url: format!("https://ews.mbox7.test:{}/EWS", peer.address.port()),
+            ..Default::default()
+        };
+        let mut source = EwsConnector::with_client(cfg.clone(), peer.client.clone())?;
+        let saved = ("inbox".into(), "ews_sync_state".into(), "restored".into());
+        source.restore(&Default::default(), &[saved])?;
+        for _ in 0..2 {
+            assert_eq!(
+                source.next_batch().await.err().as_deref(),
+                Some("EWS SyncState is invalid or expired; full resync required")
+            );
+        }
+        {
+            let seen = peer.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0]["operation"], "FindFolder");
+            assert_eq!(seen[1]["operation"], "SyncFolderItems");
+        }
+
+        // A separately started full sync must include the rejected folder.
+        let mut fresh = EwsConnector::with_client(cfg, peer.client.clone())?;
+        let mut ids = Vec::new();
+        while let Some(batch) = fresh.next_batch().await? {
+            ids.extend(batch.items.into_iter().map(|item| item.object_id));
+        }
+        assert_eq!(ids, ["inbox-item", "calendar-item", "contacts-item"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn m365_https_session_uses_oauth_and_resolves_one_mailbox() -> Result<(), common::BoxError> {
     use setjoin_admin_adapters::migration_runner::m365::{M365Config, M365Connector};
     let peer = fake_microsoft::Peer::start("127.0.0.1:0", "success").await?;
@@ -140,6 +176,16 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
         TlsAcceptor,
     };
 
+    const INBOX_RESPONSE: &str = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+        xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+        xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+        <s:Body><m:GetFolderResponse><m:ResponseMessages>
+        <m:GetFolderResponseMessage ResponseClass="Success">
+        <m:ResponseCode>NoError</m:ResponseCode>
+        <m:Folders><t:Folder><t:FolderId Id="inbox"/></t:Folder></m:Folders>
+        </m:GetFolderResponseMessage></m:ResponseMessages></m:GetFolderResponse></s:Body>
+        </s:Envelope>"#;
+
     for challenge_header in ["Basic realm=\"EWS\"", "Negotiate, Basic realm=\"EWS\""] {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["ews.mbox7.test".into()])?;
@@ -190,7 +236,7 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
                                         Response::builder()
                                             .status(200)
                                             .header("content-type", "text/xml")
-                                            .body(common::full("<t:FolderId Id=\"inbox\"/>"))
+                                            .body(common::full(INBOX_RESPONSE))
                                             .unwrap(),
                                     );
                                 }
@@ -260,6 +306,11 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
             .map_err(|e| format!("Basic fallback failed for {challenge_header}: {e}"))?;
         server.abort();
         let seen = auths.lock().unwrap();
+        assert!(seen.first().is_some_and(String::is_empty));
+        assert_eq!(
+            seen.iter().any(|auth| auth.starts_with("Negotiate ")),
+            challenge_header.starts_with("Negotiate")
+        );
         assert_eq!(
             seen.last().map(String::as_str),
             Some(expected_basic.as_str()),

@@ -6,6 +6,7 @@ const FROM: &str = "jmap3-sender@oracle.test";
 const REMOTE: &str = "recipient@external.test";
 const LOCAL: &str = "recipient@jmap3-recipient.test";
 const MESSAGE: &str = "<inbox-only@oracle.test>";
+const COPY_BYTES: i64 = 10;
 
 struct Delivery<'a> {
     recipient: &'static str,
@@ -103,7 +104,7 @@ impl Delivery<'_> {
             "from_tsv":"'email':4 'jmap3-sender@oracle.test':1 'recorded':3 'recorded-email':2",
             "body_tsv":"'body':2 'submission':1","body_text":"submission body","subject_tsv":"'oracle':1",
             "to_addrs":[{"email":self.recipient}],"cc_addrs":[],"bcc_addrs":[],"thread_id":"inbox-only@oracle.test",
-            "raw_ref":"raw-inbox-only","size_bytes":10,"has_attachments":false,"is_read":sent,"is_flagged":false,
+            "raw_ref":"raw-inbox-only","size_bytes":COPY_BYTES,"has_attachments":false,"is_read":sent,"is_flagged":false,
             "is_answered":false,"is_draft":false,"is_deleted":false,"categories":[],"imap_uid":uid,"imap_modseq":state+1,
             "held":false,"sent_at":self.when,"received_at":stamp,"priority":0,"read_receipt_requested":false,
             "delivery_receipt_requested":false,"is_external":false,"is_name_spoof":false,"is_first_time":true,
@@ -116,8 +117,10 @@ impl Delivery<'_> {
         } else {
             fields["spf_result"] = json!("pass");
             fields["spam_score"] = json!(0);
-            e.bump("mailboxes", account.clone(), "used_bytes", 10)?;
         }
+        // Each retained copy, including Sent, consumes its own mailbox quota
+        // (sql/tests/smtp_sender_copy.pg). The seed inserts the source uncharged.
+        e.bump("mailboxes", account.clone(), "used_bytes", COPY_BYTES)?;
         e.insert("messages", json!({"mailbox_id":m,"id":id}), fields)?;
         Membership::new(m, id, folder).add(
             e,
@@ -145,7 +148,7 @@ impl Delivery<'_> {
         e.insert(table,json!({"id":generated_id(&item)?}),json!({"mailbox_id":m,"message_pk":id,
             "message_id":MESSAGE,"from_addr":FROM,"rcpt_addrs":[self.recipient],"raw_ref":"raw-inbox-only",
             "status":status,"dkim_signed":false,"attempt_count":0,"next_attempt_at":self.when,
-            "queued_at":self.stamp,"forward_unwrap_links":false}))?;
+            "queued_at":self.stamp,"forward_unwrap_links":false,"requires_binarymime":false}))?;
         Ok(())
     }
 

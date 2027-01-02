@@ -404,6 +404,42 @@ mod tests {
     }
 
     #[test]
+    fn authentication_reasons_require_quoting_for_mime_specials() {
+        for (reason, expected) in [
+            ("<bad>", Quarantine(InvalidAuthResults)),
+            ("bad@relay.test", Quarantine(InvalidAuthResults)),
+            ("\"<bad>\"", Clear),
+            ("bad-signature", Clear),
+        ] {
+            let raw = format!(
+                "From: sender@example.test\r\nAuthentication-Results: relay.test; \
+                 spf=fail reason={reason} smtp.mailfrom=sender@example.test\r\n\r\n"
+            );
+            assert_verdict(raw.as_bytes(), Verified, Clean, expected);
+        }
+    }
+
+    #[test]
+    fn malformed_authentication_properties_cannot_clear_quarantine() {
+        for (value, expected) in [
+            ("<bad>", Quarantine(InvalidAuthResults)),
+            ("sender@@example.test", Quarantine(InvalidAuthResults)),
+            ("sender@", Quarantine(InvalidAuthResults)),
+            ("a..b@example.test", Quarantine(InvalidAuthResults)),
+            ("\"<bad>\"", Clear),
+            ("example.test", Clear),
+            ("@example.test", Clear),
+            ("first.last+tag@example.test", Clear),
+        ] {
+            let raw = format!(
+                "From: sender@example.test\r\nAuthentication-Results: relay.test; \
+                 spf=fail reason=denied smtp.mailfrom={value}\r\n\r\n"
+            );
+            assert_verdict(raw.as_bytes(), Verified, Clean, expected);
+        }
+    }
+
+    #[test]
     fn malformed_or_ambiguous_headers_are_held_verbatim() {
         for raw in [
             b"".as_slice(),

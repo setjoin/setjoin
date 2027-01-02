@@ -5,7 +5,7 @@
 -- still reported in `updated` (JMAP: the patch succeeded), but must not bump
 -- state, journal, or push. Covers every patch key the reducer handles.
 BEGIN;
-SELECT plan(51);
+SELECT plan(72);
 
 SET LOCAL app.capture_notify = 'on';
 
@@ -249,6 +249,109 @@ SELECT is(
   'patch path mailboxIds/<Trash>=true: messages.folder_id updated to Trash');
 SELECT is((SELECT count(*)::INT FROM message_tags WHERE message_id = 21903), 2,
   'patch path mailboxIds/<Trash>=true: replaces Inbox while retaining NoopLabel');
+
+-- 5c3. Webmail Archive removes only Inbox. Undo restores it as the IMAP
+-- folder even when another client labelled the archived message in between.
+INSERT INTO tags (mailbox_id, name, tag_type)
+  SELECT mb, label, 'user' FROM _acct CROSS JOIN (VALUES ('LiveLabel'), ('RetiredLabel')) AS added(label);
+CREATE TEMP VIEW _archive_memberships AS
+  SELECT t.name::TEXT AS name, mt.is_primary, mt.tag_id, mt.imap_uid
+  FROM messages m
+  JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
+  JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id
+  WHERE m.id = 21902 AND m.mailbox_id = (SELECT mb FROM _acct);
+SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('NoopLabel', (SELECT mb FROM _acct))::TEXT, true,
+  'mailboxIds/' || get_tag_id('RetiredLabel', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('Inbox', (SELECT mb FROM _acct))::TEXT, NULL)));
+SELECT is((SELECT name FROM _archive_memberships WHERE is_primary), 'NoopLabel',
+  'Archive promotes the first surviving label to primary');
+SELECT is((SELECT count(*) FROM _archive_memberships WHERE name = 'RetiredLabel'), 1::BIGINT,
+  'the label removed by another client is present when Archive completes');
+CREATE TEMP TABLE _archived AS SELECT * FROM _archive_memberships;
+SELECT pg_temp.obs('archived');
+CREATE TEMP TABLE _archive_repeat AS SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('Inbox', (SELECT mb FROM _acct))::TEXT, NULL))) AS r;
+SELECT pg_temp.obs('archived-repeat');
+SELECT is((SELECT r->>'newState' FROM _archive_repeat), (SELECT r->>'oldState' FROM _archive_repeat),
+  'an already archived message returns equal state tokens');
+SELECT set_eq('SELECT tag_id, is_primary, imap_uid FROM _archive_memberships',
+  'SELECT tag_id, is_primary, imap_uid FROM _archived', 'repeat Archive preserves primary and IMAP UIDs');
+SELECT set_eq($$SELECT tag_state, journal, pushes FROM _obs WHERE label = 'archived'$$,
+  $$SELECT tag_state, journal, pushes FROM _obs WHERE label = 'archived-repeat'$$,
+  'repeat Archive has no tag state, journal or push effect');
+SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('LiveLabel', (SELECT mb FROM _acct))::TEXT, true,
+  'mailboxIds/' || get_tag_id('RetiredLabel', (SELECT mb FROM _acct))::TEXT, NULL)));
+SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('Inbox', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT is((SELECT name FROM _archive_memberships WHERE is_primary), 'Inbox',
+  'Archive Undo makes Inbox the only primary over surviving labels');
+SELECT is((SELECT folder_id FROM messages WHERE id = 21902 AND mailbox_id = (SELECT mb FROM _acct)),
+  get_tag_id('Inbox', (SELECT mb FROM _acct)), 'Archive Undo restores messages.folder_id');
+SELECT set_eq('SELECT name FROM _archive_memberships',
+  $$VALUES ('Inbox'::TEXT), ('NoopLabel'), ('LiveLabel')$$,
+  'Undo preserves the original and added labels without reviving the removed label');
+-- Same composite join and primary predicate used by IMAP SELECT and SEARCH.
+SELECT is((SELECT count(*) FROM messages m
+  JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
+  WHERE mt.tag_id = get_tag_id('Inbox', (SELECT mb FROM _acct))
+    AND m.mailbox_id = (SELECT mb FROM _acct) AND mt.is_primary AND m.id = 21902),
+  1::BIGINT, 'a fresh IMAP Inbox selection includes the restored message once');
+SELECT pg_temp.obs('undo');
+SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('Inbox', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT pg_temp.obs('undo-repeat');
+SELECT is((SELECT email_state FROM _obs WHERE label = 'undo-repeat'),
+  (SELECT email_state FROM _obs WHERE label = 'undo'), 'a repeated Undo is a no-op');
+
+-- Older clients can archive with a whole map. That leaves an ordinary
+-- label without a primary. Repeating the removal must not promote it.
+SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object('mailboxIds',
+  jsonb_build_object(get_tag_id('NoopLabel', (SELECT mb FROM _acct))::TEXT, true))));
+CREATE TEMP TABLE _legacy_archive AS SELECT * FROM _archive_memberships;
+SELECT is((SELECT name FROM _legacy_archive WHERE NOT is_primary), 'NoopLabel',
+  'whole-map Archive retains the non-primary label');
+SELECT pg_temp.obs('legacy');
+CREATE TEMP TABLE _stale_archive AS SELECT pg_temp.upd(jsonb_build_object('21902', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('Inbox', (SELECT mb FROM _acct))::TEXT, NULL))) AS r;
+SELECT pg_temp.obs('legacy-repeat');
+SELECT is((SELECT r->'updated' FROM _stale_archive), '{"21902":null}'::JSONB,
+  'a stale single Archive still acknowledges the requested message');
+SELECT is((SELECT r->>'newState' FROM _stale_archive), (SELECT r->>'oldState' FROM _stale_archive),
+  'a stale single Archive after a whole-map Archive has equal state tokens');
+SELECT set_eq('SELECT tag_id, is_primary, imap_uid FROM _archive_memberships',
+  'SELECT tag_id, is_primary, imap_uid FROM _legacy_archive',
+  'a stale single Archive leaves the retained label and IMAP UID alone');
+SELECT set_eq($$SELECT tag_state, journal, pushes FROM _obs WHERE label = 'legacy'$$,
+  $$SELECT tag_state, journal, pushes FROM _obs WHERE label = 'legacy-repeat'$$,
+  'a stale Archive after a whole-map Archive causes no journal, tag state or push change');
+
+-- A new location on the first item must not change primary selection for
+-- another item receiving an ordinary user label in the same update.
+SELECT message_snooze(mb, 21902, now() + interval '2 hours') FROM _acct;
+SELECT pg_temp.obs('before-mixed');
+SELECT pg_temp.upd(jsonb_build_object(
+  '21902', jsonb_build_object('mailboxIds/' || get_tag_id('Inbox', (SELECT mb FROM _acct))::TEXT, true),
+  '21903', jsonb_build_object('mailboxIds/' || get_tag_id('LiveLabel', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT pg_temp.obs('after-mixed');
+SELECT set_eq('SELECT name, is_primary FROM _archive_memberships',
+  $$VALUES ('Inbox'::TEXT, true), ('NoopLabel', false), ('Snoozed', false)$$,
+  'Inbox restoration retains the snooze and ordinary label');
+SELECT is((SELECT fire_at FROM scheduled_actions WHERE mailbox_id = (SELECT mb FROM _acct)
+  AND action_kind = 'snooze' AND payload->>'message_id' = '21902'),
+  now() + interval '2 hours', 'Inbox restoration preserves the scheduled snooze deadline');
+SELECT is((SELECT mt.tag_id FROM messages m
+  JOIN message_tags mt ON (mt.message_id, mt.received_at) = (m.id, m.received_at)
+  WHERE m.mailbox_id = (SELECT mb FROM _acct) AND m.id = 21903 AND mt.is_primary),
+  get_tag_id('Trash', (SELECT mb FROM _acct)), 'a label-only sibling keeps its own primary');
+SELECT is((SELECT email_state FROM _obs WHERE label = 'after-mixed'),
+  (SELECT email_state + 1 FROM _obs WHERE label = 'before-mixed'), 'mixed label batch bumps state once');
+SELECT is((SELECT journal FROM _obs WHERE label = 'after-mixed'),
+  (SELECT journal + 2 FROM _obs WHERE label = 'before-mixed'), 'mixed label batch journals both changes');
+SELECT is((SELECT pushes FROM _obs WHERE label = 'after-mixed'),
+  (SELECT pushes + 1 FROM _obs WHERE label = 'before-mixed'), 'mixed label batch sends one push');
 
 -- 5d. mailboxIds/<foreign_id>=true enforces BZ002 ownership check.
 SELECT throws_ok(

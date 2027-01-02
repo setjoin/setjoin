@@ -600,12 +600,46 @@ impl Call<'_> {
         Expected::error(403, "Forbidden").audit(audit)
     }
 
+    fn mailbox_held_purge(&mut self) -> Result<Expected, BoxError> {
+        // V029 protects both existing messages in the first mailbox, even
+        // though only one was individually held. Only the other mailbox changes.
+        let target = Fixture {
+            a: self.f.other,
+            other: self.f.a,
+            ..*self.f
+        };
+        // Reuse the single-deletion projection for tags, journal and notifications.
+        let mut deletion = Call {
+            f: &target,
+            action: self.action,
+            label: "duplicates",
+            path: self.path,
+            before: self.before,
+            after: self.after,
+            window: self.window,
+            purged_at: self.purged_at.clone(),
+            notifications: Vec::new(),
+        };
+        deletion.content()?;
+        self.notifications = deletion.notifications;
+
+        let mut log = chat_contract::audit(Some(self.f.a.user), "content_purge", "message", None);
+        log["before_state"] = json!({
+            "admin_user":"x@test", "reason":"Compliance <purge>",
+            "deleted_ids":[self.f.other.two_labels], "deleted_count":1,
+            "held_count":2, "not_found_count":1, "mailbox_ids":[self.f.other.mailbox],
+            "purged_at":self.purged_at.as_ref().ok_or("missing purge audit timestamp")?
+        });
+        Ok(Expected::json(200, json!({"deleted":1,"held":2,"notFound":1})).audit(log))
+    }
+
     fn expected(&mut self) -> Result<Expected, BoxError> {
         match (self.action, self.label) {
             (_, "denied" | "domain-scope" | "read-only") => Ok(self.denied()),
             ("policies" | "create" | "update" | "delete", _) => self.policy(),
             (_, "foreign") => Ok(self.denied()),
             ("log_get" | "log_set" | "log_prune", _) => self.logs(),
+            ("purge", "mailbox-held") => self.mailbox_held_purge(),
             ("search" | "purge", _) => self.content(),
             ("audit_set" | "audit_policy" | "audit_csv" | "audit_list" | "audit_verify", _) => {
                 self.audit()

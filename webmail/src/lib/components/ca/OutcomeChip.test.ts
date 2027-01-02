@@ -5,6 +5,16 @@ import zh from '$lib/i18n/zh';
 import de from '$lib/i18n/de';
 import OutcomeChip from './OutcomeChip.svelte';
 import OutcomeLegend from './OutcomeLegend.svelte';
+import PolicyTraceRow from './PolicyTraceRow.svelte';
+
+it('exposes the policy priority and scope alongside its outcome to screen readers', () => {
+	render(PolicyTraceRow, { props: {
+		row: { policy_id: 1, priority: 12, policy_name: 'Review', scope_type: 'group', outcome: 'applied' }
+	} });
+	for (const text of ['12', 'group']) {
+		expect(screen.getByText(text).closest('[aria-hidden="true"]')).toBeNull();
+	}
+});
 
 // ── All 6 outcomes: icon name + i18n label + role=img + non-empty aria-label ──
 
@@ -69,13 +79,19 @@ describe('OutcomeChip', () => {
 		expect(screen.getByText('312', { exact: false })).toBeTruthy();
 	});
 
-	it('unknown/forward-compat outcome: renders HelpCircle + raw value + ca.outcome.unknown.tip (never crash)', () => {
-		const { container } = render(OutcomeChip, { props: { outcome: 'frobnicate' } });
+	it.each(['frobnicate', 'constructor', '__proto__'])('renders unknown outcome %s with its raw label', (outcome) => {
+		const { container } = render(OutcomeChip, { props: { outcome } });
 		// chip must exist and not throw
 		const chip = container.querySelector('[role="img"]');
 		expect(chip).not.toBeNull();
 		// raw value visible as label
-		expect(screen.getByText('frobnicate')).toBeTruthy();
+		expect(screen.getByText(outcome)).toBeTruthy();
+		expect(screen.getByRole('img', { name: outcome })).toBe(chip);
+	});
+
+	it('exposes the raw would_allow outcome and count together to screen readers', () => {
+		render(OutcomeChip, { props: { outcome: 'would_allow', count: 3 } });
+		expect(screen.getByRole('img', { name: 'would_allow · 3' })).toBeTruthy();
 	});
 
 	it('chip has no CSS transition/animation on mount (chips appear with their row — §1)', () => {

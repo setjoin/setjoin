@@ -37,12 +37,14 @@
 		type ChatCaseHold,
 		type ChatChannelRow,
 	} from '$lib/admin/client';
-	import { channelDisplayName, channelCache } from './channels.svelte';
+	import { channelDisplayName, type ChannelCache } from './channels.svelte';
+	import { parseAdminId } from '../../adminId';
 
 	interface Props {
 		canManage: boolean;
+		channelCache: ChannelCache;
 	}
-	let { canManage }: Props = $props();
+	let { canManage, channelCache }: Props = $props();
 
 	let error = $state('');
 
@@ -50,7 +52,7 @@
 	let cases = $state<ChatEDiscoveryCase[]>([]);
 	let casesLoading = $state(false);
 	let selectedCaseIdStr = $state('');
-	let selectedCaseId = $derived(selectedCaseIdStr ? Number(selectedCaseIdStr) : null);
+	let selectedCaseId = $derived(parseAdminId(selectedCaseIdStr));
 	let selectedCase = $derived(cases.find((c) => c.id === selectedCaseId) ?? null);
 
 	async function loadCases() {
@@ -77,10 +79,14 @@
 	let holds = $state<ChatCaseHold[]>([]);
 	let holdsLoading = $state(false);
 	let holdsError = $state('');
+	let holdsGeneration = 0;
 
 	async function loadHolds() {
+		const generation = ++holdsGeneration;
+		holdsError = '';
 		if (selectedCaseId == null) {
 			holds = [];
+			holdsLoading = false;
 			return;
 		}
 		// Stale-response guard: a holds list resolving after the operator
@@ -91,29 +97,31 @@
 		const requestCaseId = selectedCaseId;
 		holds = [];
 		holdsLoading = true;
-		holdsError = '';
 		try {
 			const res = await adminListChatCaseHolds(requestCaseId);
-			if (selectedCaseId !== requestCaseId) return;
+			if (generation !== holdsGeneration || selectedCaseId !== requestCaseId) return;
 			holds = res;
 		} catch (e) {
-			if (selectedCaseId === requestCaseId) holdsError = parseError(e).message;
+			if (generation === holdsGeneration && selectedCaseId === requestCaseId) holdsError = parseError(e).message;
 		} finally {
-			if (selectedCaseId === requestCaseId) holdsLoading = false;
+			if (generation === holdsGeneration) holdsLoading = false;
 		}
 	}
 
 	$effect(() => {
 		void selectedCaseId;
+		resetForm();
+		releaseTarget = null;
 		void loadHolds();
 	});
 
 	onMount(() => {
+		const cache = channelCache;
 		void loadCases();
 		// I1: prefetch so #ids already resolve to names on first paint instead
 		// of only after the operator opens the channel-scope search below.
 		void adminListChatChannels()
-			.then((rows) => channelCache.remember(rows))
+			.then((rows) => cache.remember(rows))
 			.catch(() => {});
 	});
 
@@ -130,8 +138,11 @@
 	let formError = $state('');
 
 	let channelSearched = $state(false);
+	let channelGeneration = 0;
 
 	function resetForm() {
+		channelGeneration++;
+		channelSearching = false;
 		custodianUserIdStr = '';
 		channelQuery = '';
 		channelResults = [];
@@ -145,6 +156,8 @@
 	// dangling in state (canSubmit would still read it if the operator flips
 	// back) — reset the channel-search half of the form on every scope flip.
 	function setScope(s: Scope) {
+		channelGeneration++;
+		channelSearching = false;
 		scope = s;
 		selectedChannel = null;
 		channelResults = [];
@@ -152,7 +165,10 @@
 	}
 
 	async function searchChannels() {
+		const generation = ++channelGeneration;
+		const cache = channelCache;
 		channelSearching = true;
+		channelSearched = false;
 		formError = '';
 		// m3: a stale pick from a PRIOR search must not silently ride a new
 		// search's results — force an explicit re-pick.
@@ -160,13 +176,14 @@
 		channelResults = [];
 		try {
 			const rows = await adminListChatChannels({ q: channelQuery || undefined });
+			if (generation !== channelGeneration) return;
 			channelResults = rows;
-			channelCache.remember(rows);
-		} catch (e) {
-			formError = parseError(e).message;
-		} finally {
-			channelSearching = false;
+			cache.remember(rows);
 			channelSearched = true;
+		} catch (e) {
+			if (generation === channelGeneration) formError = parseError(e).message;
+		} finally {
+			if (generation === channelGeneration) channelSearching = false;
 		}
 	}
 
@@ -177,29 +194,29 @@
 	// I1: echo the resolved participant name for a typed custodian user id —
 	// the numeric-id input still works standalone (no directory-lookup route
 	// exists, same posture as Drive's MembersSheet), this is best-effort only.
+	const custodianId = $derived(parseAdminId(custodianUserIdStr));
 	let custodianResolvedName = $derived.by(() => {
-		const id = Number(custodianUserIdStr);
-		if (!custodianUserIdStr.trim() || !Number.isFinite(id)) return null;
-		const p = channelCache.resolveParticipant(id);
+		if (custodianId === null) return null;
+		const p = channelCache.resolveParticipant(custodianId);
 		return p ? p.displayName || p.email : null;
 	});
 
 	let canSubmit = $derived.by(() => {
-		if (selectedCaseId == null || reason.trim() === '') return false;
+		if (selectedCase?.status !== 'active' || reason.trim() === '') return false;
 		if (scope === 'custodian') {
-			return custodianUserIdStr.trim() !== '' && Number.isFinite(Number(custodianUserIdStr));
+			return custodianId !== null;
 		}
 		return selectedChannel != null;
 	});
 
 	async function submitHold() {
-		if (selectedCaseId == null || !canSubmit) return;
+		if (!canManage || formBusy || selectedCaseId == null || !canSubmit) return;
 		formBusy = true;
 		formError = '';
 		try {
 			await adminSetChatCaseHold({
 				caseId: selectedCaseId,
-				custodianUserId: scope === 'custodian' ? Number(custodianUserIdStr) : undefined,
+				custodianUserId: scope === 'custodian' ? custodianId ?? undefined : undefined,
 				channelId: scope === 'channel' ? (selectedChannel?.id ?? undefined) : undefined,
 				reason: reason.trim(),
 			});
@@ -227,7 +244,7 @@
 	}
 
 	async function confirmRelease() {
-		if (!releaseTarget) return;
+		if (!canManage || releaseBusy || !releaseTarget || releaseTarget.caseId !== selectedCaseId) return;
 		releaseBusy = true;
 		releaseError = '';
 		try {
@@ -256,7 +273,7 @@
 	{:else}
 		<Card>
 			<div class="chp-row">
-				<Select label={t('admin.chatCompliance.holds.case')} bind:value={selectedCaseIdStr}>
+				<Select label={t('admin.chatCompliance.holds.case')} bind:value={selectedCaseIdStr} disabled={formBusy || releaseBusy}>
 					<option value="" disabled>{t('admin.chatCompliance.holds.pickCase')}</option>
 					{#each cases as c (c.id)}
 						<option value={String(c.id)} disabled={c.status !== 'active'}>
@@ -307,7 +324,8 @@
 					{#if scope === 'custodian'}
 						<div class="chp-row">
 							<Input
-								type="number"
+								inputmode="numeric"
+								aria-invalid={!!custodianUserIdStr && custodianId === null}
 								label={t('admin.chatCompliance.holds.custodianUserId_label')}
 								bind:value={custodianUserIdStr}
 								disabled={formBusy}

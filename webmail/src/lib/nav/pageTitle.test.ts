@@ -13,6 +13,33 @@ const pathFor = (file: string) =>
 describe('safe browser titles and recovery labels', () => {
 	afterEach(() => setLocale('en'));
 
+	it('uses only exact registered paths for static titles, including exceptions', () => {
+		for (const [route, key] of [
+			['/', 'login.title'],
+			['/settings', 'app.settings'],
+			['/office/word', 'drive.office.docx'],
+			['/office/excel', 'drive.office.xlsx'],
+			['/office/powerpoint', 'drive.office.pptx'],
+		] as const) {
+			expect(pageTitle(route), route).toBe(t(key) + ' · Setjoin');
+		}
+		for (const [route, key] of [
+			['/admin/updates/server', 'shell.page.admin_server_updates'],
+			['/admin/identity/sources/new', 'shell.page.admin_identity_source_new'],
+			['/admin/conditional-access/simulate', 'shell.page.admin_conditional_access_simulator'],
+			['/admin/conditional-access/why', 'shell.page.admin_conditional_access_explanation'],
+			['/admin/roles', 'admin.sidebar.roles'],
+			['/admin/my-roles', 'admin.jit.my_roles_title'],
+		] as const) {
+			expect(pageTitle(route), route).toBe(t(key) + ' · ' + t('app.admin') + ' · Setjoin');
+		}
+
+		// These spellings would match real keys if we normalized arbitrary input.
+		for (const route of ['/settings/quick/steps', '/settings/quick_steps', '/admin/conditional/access/coverage']) {
+			expect(pageTitle(route), route).toBe(t('shell.view_unknown'));
+		}
+	});
+
 	it.each(['en', 'zh', 'de'] as const)('names every registered task using the %s catalog', async (language) => {
 		await switchLocale(language);
 		expect(pages.length).toBeGreaterThan(100);

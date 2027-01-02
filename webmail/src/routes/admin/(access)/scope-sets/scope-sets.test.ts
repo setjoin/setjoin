@@ -219,7 +219,15 @@ describe('/admin/scope-sets', () => {
 		await waitFor(() => expect(editor.calls.length).toBe(4));
 	});
 
-	it('deep links ?id= to open that set only when permitted and finite', async () => {
+	it.each(['0x2', '2e0', '2.0000000000000001'])('does not coerce ?id=%s into set 2', async (raw) => {
+		grant();
+		pageMock.search = '?id=' + raw;
+		render(Page);
+		await screen.findByText('contractors');
+		expect(editor.calls).toHaveLength(0);
+	});
+
+	it('deep links ?id= to open that set only when permitted and valid', async () => {
 		grant();
 		pageMock.search = '?id=2';
 		const first = render(Page);
@@ -275,18 +283,34 @@ describe('/admin/scope-sets', () => {
 
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0]);
 		const dialog = screen.getByRole('dialog', { name: 'Delete scope-set' });
-		await fireEvent.click(within(dialog).getByRole('button', { name: /Delete/ }));
+		const confirm = within(dialog).getByRole('button', { name: /Delete/ });
+		confirm.click();
+		confirm.click();
 
 		// In-flight: confirm disabled with a spinner, dialog stays open.
 		await waitFor(() =>
 			expect(within(dialog).getByRole('button', { name: /Delete/ })).toBeDisabled()
 		);
 		expect(within(dialog).getByRole('status')).toBeTruthy();
+		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+		expect(client.adminDeleteScopeSet).toHaveBeenCalledTimes(1);
 
 		// The RESTRICT 409 problem message lands inline in the dialog.
 		rejectDelete(new Error('2 admins are scoped to this set'));
 		expect(await within(dialog).findByText('2 admins are scoped to this set')).toBeInTheDocument();
 		expect(screen.getByRole('dialog', { name: 'Delete scope-set' })).toBeInTheDocument();
+	});
+
+	it('retires the deletion confirmation if management access is lost', async () => {
+		grant();
+		render(Page);
+		await screen.findByText('engineering');
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0]);
+		const dialog = screen.getByRole('dialog');
+		jmapSession.set(null);
+		within(dialog).getByRole('button', { name: 'Delete' }).click();
+		await waitFor(() => expect(dialog).not.toBeInTheDocument());
+		expect(client.adminDeleteScopeSet).not.toHaveBeenCalled();
 	});
 
 	it('cancels deletion via Cancel and the backdrop Close button', async () => {

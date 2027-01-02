@@ -328,7 +328,8 @@ impl VersionRelay {
         confirmed: Option<Confirmation>,
     ) -> Result<Receipt, Error> {
         let writer = self.authorize(live, Some(&edit.writer))?;
-        if !self.known_main(edit.base) || !self.known_main(Version::projected(live.projection)?) {
+        let observed = Version::projected(live.projection)?;
+        if observed.id < edit.base.id || !self.known_main(edit.base) || !self.known_main(observed) {
             return Err(Error::StaleProjection);
         }
         let size = u64::try_from(bytes.len()).map_err(|_| Error::InvalidSave)?;
@@ -350,6 +351,7 @@ impl VersionRelay {
         // an existing result, never a second write or a move back to that head.
         if let Some(record) = prior {
             if record.writer != writer
+                || record.receipt.base != edit.base.id
                 || !confirmed.replayed
                 || confirmed.main_after != self.main
                 || receipt != record.receipt
@@ -376,7 +378,7 @@ impl VersionRelay {
             || receipt.branch_id.is_some() != conflict
             || receipt.branch_id.is_some_and(|id| id <= 0)
             || confirmed.main_after != next
-            || receipt.saved.id == self.initial.id
+            || receipt.saved.id <= edit.base.id
             || self.records.iter().any(|r| {
                 r.receipt.saved.id == receipt.saved.id
                     || (conflict && r.receipt.branch_id == receipt.branch_id)

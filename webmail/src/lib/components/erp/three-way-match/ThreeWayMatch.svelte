@@ -20,15 +20,31 @@
 	} = $props();
 
 	const labels = $derived(copy[$locale]);
-	const check = $derived(enabled === true ? validateThreeWayMatch(match, activeCompanyId) : null);
+	let scopeRevision = $state(0);
+	const check = $derived.by(() => {
+		void scopeRevision;
+		return enabled === true ? validateThreeWayMatch(match, activeCompanyId) : null;
+	});
 	const details = $derived(check?.rows.length && match?.revoked === false ? match : null);
-	let requested = $state(false);
+	let requestStatus = $state<'requested' | 'unconfirmed' | null>(null);
+	let renderedCheck: typeof check = null;
+	let prevKey: { snapshot: typeof match; send: typeof onRequestRelease } | null = null;
+	let hasOfferedRelease = false;
+	let releaseKey = $state(Symbol());
 
 	$effect.pre(() => {
 		// Each enabled snapshot, company and release callback owns its own request state.
-		void check;
-		void onRequestRelease;
-		requested = false;
+		renderedCheck = check;
+		const snapshot = check?.canRelease ? match : null;
+		const send = onRequestRelease;
+		if (prevKey && prevKey.snapshot === snapshot && prevKey.send === send) return;
+		if (snapshot && typeof send === 'function') {
+			// Retire the previous clickable button even after an intervening blocked render.
+			if (hasOfferedRelease) releaseKey = Symbol();
+			hasOfferedRelease = true;
+		}
+		prevKey = { snapshot, send };
+		requestStatus = null;
 	});
 
 	const columns = $derived(Object.entries(labels.columns).map(([key, label]) => ({ key, label })));
@@ -55,11 +71,34 @@
 		};
 	});
 
-	function requestRelease(): void {
+	function recheckScope({ snapshot, send }: NonNullable<typeof prevKey>): boolean {
+		if (enabled === true && snapshot?.revoked === false && snapshot.companyId === activeCompanyId &&
+			snapshot === match && snapshot === details && send === onRequestRelease) return true;
+		// A host getter can change without invalidating the rendered assessment.
+		scopeRevision++;
+		return false;
+	}
+
+	function requestRelease(event: MouseEvent): void {
+		// A synchronous render during capture can replace the button before this click bubbles.
+		if (!(event.currentTarget instanceof HTMLElement) || !event.currentTarget.isConnected) return;
+		const assessment = check;
+		const key = prevKey;
+		if (!key || !recheckScope(key) || assessment !== renderedCheck) return;
+		const send = key.send;
 		const billId = details?.vendorBill.id;
-		if (!check?.canRelease || !billId || requested || typeof onRequestRelease !== 'function') return;
-		requested = true;
-		onRequestRelease(billId);
+		if (!assessment?.canRelease || !billId || requestStatus || typeof send !== 'function') return;
+		// A throw can happen after the host accepted the intent. Never replay it here.
+		requestStatus = 'unconfirmed';
+		try {
+			send(billId);
+		} catch {
+			recheckScope(key);
+			return;
+		}
+		if (prevKey === key && recheckScope(key) && check?.canRelease) {
+			requestStatus = 'requested';
+		}
 	}
 </script>
 
@@ -112,13 +151,15 @@
 				{/if}
 
 				<footer>
-					<p role="status" aria-live="polite" aria-atomic="true" class:blocked={!check.canRelease}>
-						{requested ? labels.requested : labels.status[check.result]}
+					<p role="status" aria-live="polite" aria-atomic="true" class:blocked={!check.canRelease || requestStatus === 'unconfirmed'}>
+						{requestStatus ? labels[requestStatus] : labels.status[check.result]}
 					</p>
 					{#if check.result !== 'unavailable' && typeof onRequestRelease === 'function'}
-						<Button disabled={!check.canRelease || requested} onclick={requestRelease}>
-							{labels.request}
-						</Button>
+						{#key releaseKey}
+							<Button disabled={!check.canRelease || requestStatus !== null} onclick={requestRelease}>
+								{labels.request}
+							</Button>
+						{/key}
 					{/if}
 				</footer>
 			</div>

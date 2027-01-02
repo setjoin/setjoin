@@ -14,8 +14,9 @@ function worker() {
 function setupPage(
 	controller: ReturnType<typeof worker> | null = null,
 	waiting: ReturnType<typeof worker> | null = null,
+	installing: EventTarget | null = null,
 ) {
-	const registration = Object.assign(new EventTarget(), { waiting, installing: null });
+	const registration = Object.assign(new EventTarget(), { waiting, installing });
 	const serviceWorker = Object.assign(new EventTarget(), {
 		controller,
 		ready: Promise.resolve(registration),
@@ -24,8 +25,11 @@ function setupPage(
 	const frames: FrameRequestCallback[] = [];
 	vi.stubGlobal('navigator', { serviceWorker });
 	vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
-	vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+	const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
 	return {
+		registration,
+		getRegistration: serviceWorker.getRegistration,
+		visibility,
 		claim(next: ReturnType<typeof worker>) {
 			serviceWorker.controller = next;
 			serviceWorker.dispatchEvent(new Event('controllerchange'));
@@ -40,7 +44,27 @@ function setupPage(
 
 const mounted = { type: 'SETJOIN_SHELL_MOUNTED', protocolVersion: 1, buildId: 'build-1' };
 
+function stubCandidate() {
+	const json = vi.fn().mockResolvedValue({ protocolVersion: 1, buildId: 'build-2' });
+	vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+		ok: true, redirected: false, url: location.origin + '/critical-shell.v1.json', json,
+	}));
+	return json;
+}
+
 describe('service worker generation coordinator', () => {
+	it('stays inactive when browser policy blocks access to the service worker container', () => {
+		const read = vi.fn(() => { throw new DOMException('Access denied', 'SecurityError'); });
+		vi.stubGlobal('navigator', Object.defineProperty({}, 'serviceWorker', { get: read }));
+		vi.stubGlobal('fetch', vi.fn());
+
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		coordinator.setSafeToActivate(true);
+		coordinator.dispose();
+		expect(read).toHaveBeenCalledOnce();
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
 	it('acknowledges the mounted executable build without exposing identity', async () => {
 		const postMessage = vi.fn();
 		const registration = new EventTarget() as ServiceWorkerRegistration;
@@ -101,6 +125,220 @@ describe('service worker generation coordinator', () => {
 		page.paintFrame();
 		page.claim(controller);
 		expect(controller.postMessage).not.toHaveBeenCalled();
+	});
+
+	it.each(['hidden', 'replaced'])('rechecks the activation boundary after discovery (%s)', async (change) => {
+		const controller = worker();
+		const waiting = worker();
+		const page = setupPage(controller, waiting);
+		const json = stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await Promise.resolve();
+		if (change === 'hidden') page.visibility.mockReturnValue('hidden');
+		else page.registration.waiting = worker();
+		await vi.waitFor(() => expect(json).toHaveBeenCalledOnce());
+		page.paintFrame();
+		page.paintFrame();
+		expect(waiting.postMessage).not.toHaveBeenCalled();
+		expect(controller.postMessage.mock.calls).toEqual([[mounted]]);
+		coordinator.dispose();
+	});
+
+	it.each(['returns empty', 'rejects'])('keeps watching the ready registration when an earlier lookup %s', async (outcome) => {
+		const page = setupPage();
+		if (outcome === 'rejects') page.getRegistration.mockRejectedValueOnce(new Error('registration unavailable'));
+		else page.getRegistration.mockResolvedValueOnce(undefined);
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			coordinator.setSafeToActivate(true);
+			expect(page.getRegistration).toHaveBeenCalledOnce();
+			await Promise.resolve();
+			expect(fetch).not.toHaveBeenCalled();
+
+			const installing = new EventTarget();
+			page.registration.installing = installing;
+			page.registration.dispatchEvent(new Event('updatefound'));
+			const waiting = worker();
+			page.registration.waiting = waiting;
+			installing.dispatchEvent(new Event('statechange'));
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledWith({
+				type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2',
+			}));
+		} finally {
+			coordinator.dispose();
+		}
+	});
+
+	it('observes an installation already in progress and requests activation once across overlapping checks', async () => {
+		const installing = new EventTarget();
+		const page = setupPage(null, null, installing);
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await Promise.resolve();
+		const waiting = worker();
+		page.registration.waiting = waiting;
+		installing.dispatchEvent(new Event('statechange'));
+		expect(fetch).toHaveBeenCalledOnce();
+		coordinator.setSafeToActivate(true);
+		await vi.waitFor(() => expect(waiting.postMessage.mock.calls).toEqual([[
+			{ type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2' },
+		]]));
+		coordinator.dispose();
+	});
+
+	it('ignores a late older manifest for the same waiting worker when recording the reload', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		const setItem = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem });
+		let finishFirst!: (value: { protocolVersion: number; buildId: string }) => void;
+		const first = new Promise<{ protocolVersion: number; buildId: string }>((resolve) => { finishFirst = resolve; });
+		const json = stubCandidate().mockReturnValueOnce(first);
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(json).toHaveBeenCalledOnce());
+			coordinator.setSafeToActivate(true);
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledWith({
+				type: 'SETJOIN_ACTIVATE_CANDIDATE', protocolVersion: 1, buildId: 'build-2',
+			}));
+			finishFirst({ protocolVersion: 1, buildId: 'build-1' });
+			await first;
+			await Promise.resolve();
+			page.claim(waiting);
+			expect(waiting.postMessage).toHaveBeenCalledOnce();
+			expect(setItem.mock.calls).toEqual([['setjoin-sw-reload-v1:build-2', '1']]);
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+		}
+	});
+
+	it('does not reload for a controller other than the requested worker', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+		const other = worker();
+		page.claim(other);
+		page.paintFrame();
+		page.paintFrame();
+		expect(reload).not.toHaveBeenCalled();
+		expect(other.postMessage.mock.calls).toEqual([[mounted]]);
+		coordinator.dispose();
+	});
+
+	it('defers reload if work starts between the activation request and control change', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+		coordinator.setSafeToActivate(false);
+		page.claim(waiting);
+		expect(reload).not.toHaveBeenCalled();
+		coordinator.setSafeToActivate(true);
+		expect(reload).toHaveBeenCalledOnce();
+		expect(waiting.postMessage).toHaveBeenCalledOnce();
+		coordinator.dispose();
+	});
+
+	it.each(['getItem', 'setItem'] as const)('defers reload when session storage %s fails', async (operation) => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		const storage = { getItem: vi.fn(() => null), setItem: vi.fn() };
+		storage[operation].mockImplementationOnce(() => { throw new Error('storage unavailable'); });
+		vi.stubGlobal('sessionStorage', storage);
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+			page.claim(waiting);
+			expect(storage[operation]).toHaveBeenCalledOnce();
+			expect(reload).not.toHaveBeenCalled();
+			coordinator.setSafeToActivate(true);
+			expect(storage.setItem).toHaveBeenCalledWith('setjoin-sw-reload-v1:build-2', '1');
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+		}
+	});
+
+	it('defers reload while a shadow host contains the focused editor', async () => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const host = document.createElement('div');
+		const root = host.attachShadow({ mode: 'open' });
+		const editor = document.createElement('textarea');
+		root.append(editor);
+		document.body.append(host);
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+			editor.focus();
+			expect(document.activeElement).toBe(host);
+			expect(root.activeElement).toBe(editor);
+			page.claim(waiting);
+			expect(reload).not.toHaveBeenCalled();
+			editor.blur();
+			coordinator.setSafeToActivate(true);
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+			host.remove();
+		}
+	});
+
+	it.each([
+		['div', ''],
+		['div', 'plaintext-only'],
+		['iframe', null],
+	] as const)('waits for focus to leave editable work before reloading (%s, contenteditable=%j)', async (tag, mode) => {
+		const waiting = worker();
+		const page = setupPage(null, waiting);
+		const reload = vi.fn();
+		vi.stubGlobal('location', { origin: location.origin, reload });
+		vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
+		stubCandidate();
+		const coordinator = installServiceWorkerGenerationCoordinator('build-1');
+		try {
+			await vi.waitFor(() => expect(waiting.postMessage).toHaveBeenCalledOnce());
+			page.paintFrame();
+			page.paintFrame();
+			const editor = document.createElement(tag);
+			if (mode !== null) editor.setAttribute('contenteditable', mode);
+			const focus = vi.spyOn(document, 'activeElement', 'get').mockReturnValue(editor);
+			page.claim(waiting);
+			expect(reload).not.toHaveBeenCalled();
+
+			focus.mockReturnValue(document.body);
+			document.dispatchEvent(new Event('focusout'));
+			focus.mockReturnValue(document.createElement('textarea'));
+			page.paintFrame();
+			expect(reload).not.toHaveBeenCalled();
+
+			focus.mockReturnValue(document.body);
+			document.dispatchEvent(new Event('focusout'));
+			page.paintFrame();
+			expect(reload).toHaveBeenCalledOnce();
+		} finally {
+			coordinator.dispose();
+		}
 	});
 
 	it.each([

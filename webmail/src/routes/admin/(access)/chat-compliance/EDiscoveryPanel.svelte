@@ -21,7 +21,8 @@
 	ConfirmDestructive anywhere on this surface.
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card, Button, Spinner, Select, Input, Badge, Checkbox } from '$lib/components/ui';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
@@ -36,7 +37,10 @@
 		type ChatEDiscoveryScheduledHit,
 		type ChatEDiscoveryReadResult,
 	} from '$lib/admin/client';
-	import { channelCache } from './channels.svelte';
+	import type { ChannelCache } from './channels.svelte';
+	import { parseAdminId } from '../../adminId';
+
+	let { channelCache }: { channelCache: ChannelCache } = $props();
 
 	// m1: mirrors the server defaults (admin_chat_ediscovery.go) — the client
 	// never sends `limit`, so a page shorter than these means there is no
@@ -51,7 +55,7 @@
 	let cases = $state<ChatEDiscoveryCase[]>([]);
 	let casesLoading = $state(false);
 	let selectedCaseIdStr = $state('');
-	let selectedCaseId = $derived(selectedCaseIdStr ? Number(selectedCaseIdStr) : null);
+	let selectedCaseId = $derived(parseAdminId(selectedCaseIdStr));
 
 	async function loadCases() {
 		casesLoading = true;
@@ -69,11 +73,12 @@
 		}
 	}
 	onMount(() => {
+		const cache = channelCache;
 		void loadCases();
 		// I1: prefetch so #ids in a first search's results already resolve to
 		// names instead of only after the operator opens a hold-form search.
 		void adminListChatChannels()
-			.then((rows) => channelCache.remember(rows))
+			.then((rows) => cache.remember(rows))
 			.catch(() => {});
 	});
 
@@ -91,36 +96,50 @@
 	let scheduledHits = $state<ChatEDiscoveryScheduledHit[]>([]);
 	let hitsHasMore = $state(false);
 
-	function parseChannelIds(): number[] | undefined {
-		const ids = channelIdsStr
-			.split(',')
-			.map((s) => Number(s.trim()))
-			.filter((n) => Number.isFinite(n) && n > 0);
-		return ids.length > 0 ? ids : undefined;
-	}
-
-	let canSearch = $derived(selectedCaseId != null && terms.trim() !== '');
+	const channelIds = $derived.by(() => {
+		if (!channelIdsStr.trim()) return undefined;
+		const ids: number[] = [];
+		for (const part of channelIdsStr.split(',')) {
+			const id = parseAdminId(part.trim());
+			if (id === null) return null;
+			ids.push(id);
+		}
+		return ids;
+	});
+	const authorId = $derived(authorIdStr.trim() ? parseAdminId(authorIdStr.trim()) : undefined);
+	const canSearch = $derived(selectedCaseId != null && terms.trim() !== '' && channelIds !== null && authorId !== null);
+	let searchGeneration = 0;
+	let readerGeneration = 0;
 
 	async function runSearch(beforeId?: number) {
-		if (selectedCaseId == null || terms.trim() === '') return;
+		if (searchBusy || !canSearch || selectedCaseId == null || channelIds === null || authorId === null) return;
+		if (beforeId == null) resetResults();
+		const generation = ++searchGeneration;
 		// A search resolving after the operator switched cases must not land
 		// stale Case-A hits under Case B (the C1 contamination class, async
 		// variant): capture the case the request was issued for and drop the
 		// response if the selection moved on.
 		const requestCaseId = selectedCaseId;
+		const requestChannels = channelIds;
 		searchBusy = true;
 		searchError = '';
 		try {
 			const res = await adminChatEDiscoverySearch({
 				caseId: requestCaseId,
 				terms: terms.trim(),
-				channelIds: parseChannelIds(),
-				authorId: authorIdStr.trim() ? Number(authorIdStr.trim()) : undefined,
+				channelIds: requestChannels,
+				authorId,
 				dateFrom: dateFrom || undefined,
 				dateTo: dateTo || undefined,
 				beforeId,
 			});
-			if (selectedCaseId !== requestCaseId) return;
+			if (generation !== searchGeneration || selectedCaseId !== requestCaseId) return;
+			for (const hit of [...res.hits, ...res.scheduledHits]) {
+				if (!Number.isSafeInteger(hit.channelId) || hit.channelId <= 0 ||
+					(requestChannels && !requestChannels.includes(hit.channelId))) {
+					throw new Error(t('errors.request_failed'));
+				}
+			}
 			if (beforeId == null) {
 				hits = res.hits;
 				scheduledHits = res.scheduledHits;
@@ -130,9 +149,9 @@
 			hitsHasMore = res.hits.length >= SEARCH_PAGE_LIMIT;
 			searched = true;
 		} catch (e) {
-			if (selectedCaseId === requestCaseId) searchError = parseError(e).message;
+			if (generation === searchGeneration && selectedCaseId === requestCaseId) searchError = parseError(e).message;
 		} finally {
-			searchBusy = false;
+			if (generation === searchGeneration) searchBusy = false;
 		}
 	}
 
@@ -158,6 +177,7 @@
 	// hit clicks (final-pass F1).
 	async function openReader(channelId: number, opts: { beforeId?: number; append?: boolean } = {}) {
 		if (selectedCaseId == null) return;
+		const generation = ++readerGeneration;
 		const { beforeId, append = false } = opts;
 		// Same stale-response guard as runSearch: a window resolving after a
 		// case switch (or after the operator opened a different channel) must
@@ -176,14 +196,18 @@
 		readerError = '';
 		try {
 			const res = await adminChatEDiscoveryMessages(channelId, requestCaseId, { beforeId });
-			if (selectedCaseId !== requestCaseId || readerChannelId !== channelId) return;
+			if (generation !== readerGeneration || selectedCaseId !== requestCaseId || readerChannelId !== channelId) return;
+			if (res.channelId !== channelId || res.messages.some(message => message.channelId !== channelId) ||
+				res.scheduledRows.some(row => 'channelId' in row && row.channelId !== channelId)) {
+				throw new Error(t('errors.request_failed'));
+			}
 			reader = append ? { ...res, messages: [...(reader?.messages ?? []), ...res.messages] } : res;
 			readerHasMore = res.messages.length >= READ_PAGE_LIMIT;
 		} catch (e) {
-			if (selectedCaseId === requestCaseId && readerChannelId === channelId)
+			if (generation === readerGeneration && selectedCaseId === requestCaseId && readerChannelId === channelId)
 				readerError = parseError(e).message;
 		} finally {
-			readerLoading = false;
+			if (generation === readerGeneration) readerLoading = false;
 		}
 	}
 
@@ -220,18 +244,15 @@
 	// ── export (destroys nothing — no ConfirmDestructive, spec §8) ──────────
 	let includeAttachments = $state(false);
 	let exportChannelIds = $derived.by(() => {
-		const ids = new Set<number>();
+		const ids = new SvelteSet<number>();
 		for (const h of hits) ids.add(h.channelId);
 		for (const h of scheduledHits) ids.add(h.channelId);
 		if (readerChannelId != null) ids.add(readerChannelId);
 		return [...ids].sort((a, b) => a - b);
 	});
-	let excludedChannelIds = $state(new Set<number>());
+	const excludedChannelIds = new SvelteSet<number>();
 	function toggleExportChannel(id: number) {
-		const next = new Set(excludedChannelIds);
-		if (next.has(id)) next.delete(id);
-		else next.add(id);
-		excludedChannelIds = next;
+		if (!excludedChannelIds.delete(id)) excludedChannelIds.add(id);
 	}
 	let selectedExportChannelIds = $derived(exportChannelIds.filter((id) => !excludedChannelIds.has(id)));
 	let exportUrl = $derived(
@@ -240,12 +261,13 @@
 			: null
 	);
 
-	// C1: switching cases must not let a stale Case-A hit list, reader, or
-	// export selection survive into Case B — that's a cross-case export
-	// contamination bug, not just a stale display. Mirrors CaseHoldsPanel's
-	// case-watch effect.
-	$effect(() => {
-		void selectedCaseId;
+	function resetResults() {
+		searchGeneration++;
+		readerGeneration++;
+		searchBusy = false;
+		searchError = '';
+		readerLoading = false;
+		readerError = '';
 		hits = [];
 		scheduledHits = [];
 		hitsHasMore = false;
@@ -254,8 +276,19 @@
 		readerChannelId = null;
 		readerHasMore = false;
 		anchorMessageId = null;
-		excludedChannelIds = new Set();
+		excludedChannelIds.clear();
 		includeAttachments = false;
+	}
+
+	// Pagination, the reader and export all belong to one case and query.
+	$effect(() => {
+		void selectedCaseId;
+		void terms;
+		void channelIdsStr;
+		void authorIdStr;
+		void dateFrom;
+		void dateTo;
+		untrack(resetResults);
 	});
 </script>
 
@@ -298,8 +331,8 @@
 				}}
 			>
 				<Input label={t('admin.chatCompliance.ediscovery.terms')} bind:value={terms} disabled={searchBusy} />
-				<Input label={t('admin.chatCompliance.ediscovery.channelIds_label')} bind:value={channelIdsStr} disabled={searchBusy} />
-				<Input type="number" label={t('admin.chatCompliance.ediscovery.authorId_label')} bind:value={authorIdStr} disabled={searchBusy} />
+				<Input label={t('admin.chatCompliance.ediscovery.channelIds_label')} bind:value={channelIdsStr} aria-invalid={channelIds === null} disabled={searchBusy} />
+				<Input label={t('admin.chatCompliance.ediscovery.authorId_label')} inputmode="numeric" bind:value={authorIdStr} aria-invalid={authorId === null} disabled={searchBusy} />
 				<Input type="date" label={t('admin.chatCompliance.ediscovery.dateFrom_label')} bind:value={dateFrom} disabled={searchBusy} />
 				<Input type="date" label={t('admin.chatCompliance.ediscovery.dateTo_label')} bind:value={dateTo} disabled={searchBusy} />
 				<Button type="submit" variant="primary" size="sm" disabled={searchBusy || !canSearch}>

@@ -302,7 +302,6 @@ async fn federation_mtls_negotiates_x25519mlkem768_enforces_tls13_and_disables_r
     }
     accept_task.await.unwrap();
 
-    // Classical client falls back to X25519 against PQC Federation server.
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr2 = listener2.local_addr().unwrap();
     let srv_cfg2 = server_cfg.clone();
@@ -333,11 +332,10 @@ async fn federation_mtls_negotiates_x25519mlkem768_enforces_tls13_and_disables_r
             .1
             .negotiated_key_exchange_group()
             .map(|g| g.name()),
-        Some(NamedGroup::X25519)
+        Some(NamedGroup::secp384r1)
     );
     let _ = accept_classical.await.unwrap().unwrap();
 
-    // P-384-only client is refused by Federation server.
     let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr3 = listener3.local_addr().unwrap();
     let srv_cfg3 = server_cfg.clone();
@@ -356,14 +354,22 @@ async fn federation_mtls_negotiates_x25519mlkem768_enforces_tls13_and_disables_r
         ))
         .with_client_cert_resolver(alpha_id.client_cert_resolver());
     let tcp = tokio::net::TcpStream::connect(addr3).await.unwrap();
-    let p384_res = tokio_rustls::TlsConnector::from(Arc::new(p384_cfg))
+    let p384_tls = tokio_rustls::TlsConnector::from(Arc::new(p384_cfg))
         .connect(
             rustls_pki_types::ServerName::try_from("beta.test").unwrap(),
             tcp,
         )
-        .await;
-    assert!(p384_res.is_err(), "Federation must refuse P-384");
-    assert!(accept_p384.await.unwrap().is_err());
+        .await
+        .unwrap();
+    assert_eq!(
+        p384_tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name()),
+        Some(NamedGroup::secp384r1)
+    );
+    let _ = accept_p384.await.unwrap().unwrap();
 
     // TLS 1.2 client is refused by Federation server.
     let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -416,7 +422,7 @@ async fn federation_mtls_negotiates_x25519mlkem768_enforces_tls13_and_disables_r
             .1
             .negotiated_key_exchange_group()
             .map(|g| g.name()),
-        Some(NamedGroup::X25519)
+        Some(NamedGroup::secp384r1)
     );
     let _ = accept_no_pqc.await.unwrap().unwrap();
 

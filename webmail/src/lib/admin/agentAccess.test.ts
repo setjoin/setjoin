@@ -48,6 +48,18 @@ describe('admin/agentAccess client', () => {
 		mocks.httpRequest.mockReset();
 	});
 
+	it('preserves a Unicode export reason in the query without an invalid header', async () => {
+		const reason = '审计 & 复查 + 102';
+		mocks.httpRequest.mockResolvedValueOnce(jsonRes({ entries: [] }));
+		await expect(adminExportAgentAuditText({ format: 'json', reason })).resolves.toBe('{"entries":[]}');
+		expect(mocks.httpRequest).toHaveBeenCalledOnce();
+		const [path, options] = mocks.httpRequest.mock.calls[0];
+		const url = new URL(path, 'https://example.test');
+		expect(url.pathname).toBe('/api/admin/agent/audit/export');
+		expect(url.searchParams.getAll('reason')).toEqual([reason]);
+		expect(new Headers(options.headers).has('X-Audit-Reason')).toBe(false);
+	});
+
 	it('fetches overview and throws EdgeProblemError on error', async () => {
 		const overview = {
 			featureEnabled: true,

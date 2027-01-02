@@ -89,6 +89,30 @@ fn config_key_and_deployment_are_bound() {
 }
 
 #[test]
+fn nul_delimiters_are_rejected_in_config_bindings() -> Result<(), ConfigSecretError> {
+    let mut invalid = ring();
+    invalid.deployment_id = "dep\0marker".into();
+    assert!(matches!(
+        ConfigSecretCodec::new(invalid),
+        Err(ConfigSecretError::Keyring(message)) if !message.contains("marker")
+    ));
+
+    let codec = ConfigSecretCodec::new(ring())?;
+    let stored = codec.encrypt("tls_key", b"1")?;
+    for name in ["tls_key\0marker", "identity_source.a\0marker"] {
+        for result in [codec.encrypt(name, b"1"), codec.decrypt(name, &stored)] {
+            assert_eq!(
+                result,
+                Err(ConfigSecretError::SourceMismatch {
+                    config_key: "[REDACTED]".into(),
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn source_keys_follow_configuration_families() {
     assert_eq!(source_key("ad_sync_x"), "legacy:ad");
     assert_eq!(source_key("ldap_sync_x"), "legacy:ldap");
@@ -208,6 +232,36 @@ fn keyring_from_lookup_validates_startup_configuration() {
 }
 
 #[test]
+fn non_unicode_settings_never_select_defaults_or_expose_input() {
+    for invalid in [
+        "CRYPTO_ALGORITHM_PROFILE",
+        "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+        "IDENTITY_CONFIG_SECRET_KEY",
+        "DB_ENCRYPTION_KEY",
+        "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
+    ] {
+        let error = load_keyring("dep", |name| match name {
+            _ if name == invalid => Err(VarError::NotUnicode("input-marker".into())),
+            "DB_ENCRYPTION_KEY" => Ok(KEY.to_owned()),
+            _ => Err(VarError::NotPresent),
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ConfigSecretError::Keyring(format!("{invalid} must be valid Unicode"))
+        );
+    }
+    // A valid dedicated key does not consult the fallback.
+    let keys = load_keyring("dep", |name| match name {
+        "IDENTITY_CONFIG_SECRET_KEY" => Ok(KEY.to_owned()),
+        "DB_ENCRYPTION_KEY" => Err(VarError::NotUnicode("unused".into())),
+        _ => Err(VarError::NotPresent),
+    })
+    .unwrap();
+    ConfigSecretCodec::new(keys).unwrap();
+}
+
+#[test]
 fn duplicate_retiring_version_spellings_are_refused() {
     assert!(
         parse_retiring_keys(r#"{"1":"aaaaaaaaaaaaaaaaaaaa","01":"bbbbbbbbbbbbbbbbbbbb"}"#).is_err()
@@ -232,6 +286,34 @@ fn public_column_wrappers_round_trip_and_reject_wrong_master() {
 }
 
 #[test]
+fn gcm_payload_limit_excludes_the_tag_and_cannot_wrap() {
+    let maximum = 68_719_476_704u64;
+    for length in [0, maximum - 1, maximum] {
+        assert_eq!(envelope::check_gcm_size(length), Ok(()));
+    }
+    for length in [maximum + 1, u64::MAX] {
+        assert_eq!(
+            envelope::check_gcm_size(length),
+            Err(EnvelopeError("envelope: GCM payload too large".into()))
+        );
+    }
+}
+
+#[test]
+fn column_wrappers_reject_missing_master_before_encryption_or_authentication() {
+    let missing = EnvelopeError("cryptokey: missing master key".into());
+    for profile in [
+        CryptoProfile::Standard,
+        CryptoProfile::Hybrid,
+        CryptoProfile::Smx,
+    ] {
+        assert_eq!(seal_column(b"x", b"", profile), Err(missing.clone()));
+        let frame = seal_column(b"x", KEY.as_bytes(), profile).unwrap();
+        assert_eq!(open_column(&frame, b""), Err(missing.clone()));
+    }
+}
+
+#[test]
 fn stored_records_use_literal_json_source_names() {
     let key = "identity_source.a&b<c>\u{2028}x\u{2029}";
     let engine = codec(CryptoProfile::Standard, 1, KEY);
@@ -240,6 +322,131 @@ fn stored_records_use_literal_json_source_names() {
         .unwrap()
         .contains("a&b<c>\u{2028}x\u{2029}"));
     assert_eq!(engine.decrypt(key, &stored).unwrap(), br#"{"value":1}"#);
+}
+
+#[test]
+fn conflicting_discriminators_route_to_strict_decryption_in_either_order() {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let key = "tls_key";
+    let stored = c.encrypt(key, b"1").unwrap();
+    let raw = std::str::from_utf8(&stored).unwrap();
+    let fields = &raw[1..raw.len() - 1];
+    let nested = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    for duplicate in [
+        r#""format":"other""#,
+        r#""\u0076ersion":2"#,
+        r#""format":null"#,
+        r#""version":true"#,
+        r#""version":-1"#,
+        r#""version":1.0"#,
+        r#""version":1e400"#,
+        r#""format":1e400"#,
+        &format!(r#""format":{nested}"#),
+        &format!(r#""version":{{"ignored":{nested}}}"#),
+    ] {
+        for record in [
+            format!("{{{fields},{duplicate}}}"),
+            format!("{{{duplicate},{fields}}}"),
+        ] {
+            assert!(is_config_secret_envelope(record.as_bytes()));
+            assert!(matches!(
+                c.decrypt(key, record.as_bytes()),
+                Err(ConfigSecretError::NotEnvelope { .. })
+            ));
+        }
+    }
+    for other in [
+        r#"{"format":"setjoin-config-secret","version":2}"#,
+        r#"{"format":"other","version":1}"#,
+        r#"{"format":["setjoin-config-secret"],"version":1}"#,
+        r#"{"format":"setjoin-config-secret","version":{"version":1}}"#,
+        r#"{"format":"setjoin-config-secret","version":1.0}"#,
+        r#"{"format":"setjoin-config-secret","version":1e400}"#,
+        r#"{"format":1e400,"version":1}"#,
+        r#"{"format":"setjoin-config-secret","nested":{"version":1}}"#,
+        r#"{"format":"setjoin-config-secret","version":1} {}"#,
+    ] {
+        assert!(!is_config_secret_envelope(other.as_bytes()));
+    }
+}
+
+#[test]
+fn unpaired_surrogates_in_field_names_cannot_hide_an_envelope() -> Result<(), ConfigSecretError> {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let stored = c.encrypt("tls_key", b"1")?;
+    let record = std::str::from_utf8(&stored).unwrap();
+    let fields = &record[1..record.len() - 1];
+    for extra in [r#""\ud800":0"#, r#""other\udfff":0"#] {
+        for raw in [
+            format!("{{{extra},{fields}}}"),
+            format!("{{{fields},{extra}}}"),
+        ] {
+            assert!(is_config_secret_envelope(raw.as_bytes()));
+            assert!(matches!(
+                c.decrypt("tls_key", raw.as_bytes()),
+                Err(ConfigSecretError::NotEnvelope { .. })
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn discriminator_scan_requires_one_complete_object() {
+    let fields = r#""\u0066ormat" : "setjoin-config-\u0073ecret" , "\u0076ersion" : 1"#;
+    let record = format!(" \n{{\t{fields}\r}}\n");
+    assert!(is_config_secret_envelope(record.as_bytes()));
+    for invalid in [
+        format!("{{{fields}"),
+        format!("{{{fields},}}"),
+        format!("{{{fields} \"extra\":0}}"),
+        format!("{{{fields},\"extra\" 0}}"),
+        format!("{{{fields},true:0}}"),
+        format!(r#"{{{fields},"\uZZZZ":0}}"#),
+        format!("{{{fields}}}\x0c"),
+    ] {
+        assert!(!is_config_secret_envelope(invalid.as_bytes()));
+    }
+}
+
+#[test]
+fn deeply_nested_payload_still_routes_to_strict_decryption() {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let payload = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    let fields = r#""format":"setjoin-config-secret","version":1"#;
+    for raw in [
+        format!(r#"{{"ciphertext":{payload},{fields}}}"#),
+        format!(r#"{{{fields},"ciphertext":{payload}}}"#),
+    ] {
+        assert!(is_config_secret_envelope(raw.as_bytes()));
+        assert!(matches!(
+            c.decrypt("tls_key", raw.as_bytes()),
+            Err(ConfigSecretError::NotEnvelope { .. })
+        ));
+    }
+}
+
+#[test]
+fn invalid_base64_diagnostics_omit_input_bytes_and_offsets() {
+    let c = codec(CryptoProfile::Standard, 1, KEY);
+    let diagnostics = |ciphertext: &str| {
+        let record = json!({
+            "format": ENVELOPE_FORMAT,
+            "version": ENVELOPE_VERSION,
+            "keyVersion": 1,
+            "sourceKey": "legacy:tls",
+            "ciphertext": ciphertext,
+        });
+        let error = c
+            .decrypt("tls_key", record.to_string().as_bytes())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigSecretError::InvalidCiphertextEncoding { .. }
+        ));
+        format!("{error} {error:?} {error:#?}")
+    };
+    assert!(diagnostics("!AAA") == diagnostics("AA?A"));
 }
 
 #[test]
@@ -449,6 +656,27 @@ fn codec_checks_key_sizes_version_and_deployment_boundaries() {
     assert!(ConfigSecretCodec::new(k).is_err());
 }
 #[test]
+fn authenticated_plaintext_requires_unique_json_fields() {
+    let codec = ConfigSecretCodec::new(ring()).unwrap();
+    let key = "tls_key";
+    for plain in [
+        r#"{"value":1,"value":2}"#,
+        r#"[{"value":1,"\u0076alue":2}]"#,
+    ] {
+        let stored = codec.encrypt(key, plain.as_bytes()).unwrap();
+        assert_eq!(
+            codec.decrypt(key, &stored),
+            Err(ConfigSecretError::InvalidPlaintext {
+                config_key: key.into(),
+            })
+        );
+    }
+    let plain = br#"[{"value":1},{"value":2}]"#;
+    let stored = codec.encrypt(key, plain).unwrap();
+    assert_eq!(codec.decrypt(key, &stored).unwrap(), plain);
+}
+
+#[test]
 fn stored_value_shape_and_version_are_checked_before_use() {
     let c = ConfigSecretCodec::new(ring()).unwrap();
     let key = "assist.api_key";
@@ -571,6 +799,17 @@ fn check_decrypt_header_error(change: impl Fn(&mut [u8]), expected: &str) {
         }
         check_original();
     }
+}
+
+#[test]
+fn decrypt_rejects_aes_128_header_before_authentication() {
+    check_decrypt_header_error(
+        |header| {
+            header[4] = 0;
+            header[5..9].copy_from_slice(&16u32.to_be_bytes());
+        },
+        "envelope: cipher init failed: crypto/aes: invalid key size 16",
+    );
 }
 
 #[test]

@@ -80,6 +80,19 @@ describe('rule health evidence', () => {
 });
 
 describe('synthetic delivery order', () => {
+	it('rejects non-boolean delivery flags before reporting or confirming a shadow', () => {
+		const stop = rule(1, { stopProcessing: true });
+		const next = rule(2);
+		const finding = soleFinding(snapshot(stop, next));
+		for (const flag of ['enabled', 'stopProcessing'] as const) {
+			const malformed = { ...stop, [flag]: 'false' };
+			const input = snapshot(malformed, next);
+			expect(diagnoseRuleHealth(input)).toEqual([]);
+			expect(diagnoseRuleHealth(input, 'review')).toEqual([]);
+			expect(confirmRuleHealthAction(input, { finding, action: 'merge', confirmed: true })).toBeNull();
+		}
+	});
+
 	it('uses ascending priority and ID, skips disabled stops and preserves input order', () => {
 		const input = snapshot(
 			rule(2, { priority: 10 }),
@@ -91,6 +104,20 @@ describe('synthetic delivery order', () => {
 			ruleId: 2, kind: 'shadowed', relatedRuleIds: [1], recommendations: ['reorder', 'merge']
 		});
 		expect(input.rules.map(item => item.id)).toEqual([2, 3, 1, 4]);
+	});
+
+	it('keeps a tied stop effective for delivery but ineligible for review and confirmation', () => {
+		const input = snapshot(
+			rule(3, { priority: 10, matchClasses: ['list', 'direct'], reentersRuleId: 3 }),
+			rule(2, { priority: 10, matchClasses: ['direct'], stopProcessing: true }),
+			rule(1, { priority: 5, stopProcessing: true })
+		);
+		const finding = soleFinding(input);
+		expect(finding).toMatchObject({ kind: 'shadowed', ruleId: 3, relatedRuleIds: [1, 2] });
+		expect(diagnoseRuleHealth(input, 'review')).toEqual([]);
+		for (const action of ['reorder', 'merge', 'dismiss'] as const) {
+			expect(confirmRuleHealthAction(input, { finding, action, confirmed: true })).toBeNull();
+		}
 	});
 
 	it('keeps partial matches reachable and combines earlier stops only for full coverage', () => {
@@ -185,19 +212,21 @@ describe('review and dismissal', () => {
 		expect(confirmRuleHealthAction(changed, { finding, action: 'merge', confirmed: true })).toBeNull();
 	});
 
-	it('round-trips a dismissal by rule and kind without changing delivery reachability', () => {
+	it('dismisses all findings for one scoped rule across revisions without changing delivery reachability', () => {
 		const first = rule(1, { history: deadHistory, stopProcessing: true, reentersRuleId: 1 });
 		const input = snapshot(first, rule(2, { history: deadHistory }));
-		const finding = diagnoseRuleHealth(input).find(item => item.ruleId === 1 && item.kind === 'dead');
+		const findings = diagnoseRuleHealth(input);
+		expect(findings.filter(item => item.ruleId === 1).map(item => item.kind)).toEqual(['dead', 'looping']);
+		const finding = findings.find(item => item.ruleId === 1 && item.kind === 'dead');
 		if (!finding) throw new Error('Expected a dead rule');
 		const intent = confirmRuleHealthAction(input, { finding, action: 'dismiss', confirmed: true });
 		if (intent?.action !== 'dismiss') throw new Error('Expected a dismissal');
+		expect(intent.dismissal).toStrictEqual({ scope, ruleId: 1 });
 		expect(Object.isFrozen(intent.dismissal)).toBe(true);
 		const restored = { ...input, revision: 'v2', dismissals: [intent.dismissal] };
 		expect(diagnoseRuleHealth(restored)).toMatchObject([
 			{ ruleId: 2, kind: 'dead' },
-			{ ruleId: 2, kind: 'shadowed', relatedRuleIds: [1] },
-			{ ruleId: 1, kind: 'looping' }
+			{ ruleId: 2, kind: 'shadowed', relatedRuleIds: [1] }
 		]);
 		expect(confirmRuleHealthAction({ ...input, dismissals: [intent.dismissal] },
 			{ finding, action: 'disable', confirmed: true })).toBeNull();
@@ -215,7 +244,7 @@ describe('review and dismissal', () => {
 				rule(2, { scope: foreign, history: deadHistory }), local
 			);
 			expect(soleFinding({
-				...input, dismissals: [{ scope: foreign, ruleId: 2, kind: 'dead' }]
+				...input, dismissals: [{ scope: foreign, ruleId: 2 }]
 			})).toEqual(finding);
 			expect(confirmRuleHealthAction(input, {
 				finding: { ...finding, scope: foreign }, action: 'delete', confirmed: true

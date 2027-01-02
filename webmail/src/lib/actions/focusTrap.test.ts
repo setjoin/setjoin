@@ -102,6 +102,49 @@ describe('focusTrap action', () => {
 		action.destroy();
 	});
 
+	it('wraps only across enabled, visible tab stops in both directions', async () => {
+		const { container, buttons } = makeContainer(5);
+		const hidden = document.createElement('input');
+		hidden.type = 'hidden';
+		container.prepend(hidden);
+		buttons[0].tabIndex = -1;
+		buttons[3].disabled = true;
+		buttons[3].tabIndex = 0;
+		buttons[4].hidden = true;
+		const action = focusTrap(container);
+
+		buttons[2].focus();
+		await fireEvent.keyDown(document, { key: 'Tab' });
+		expect(document.activeElement).toBe(buttons[1]);
+		await fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+		expect(document.activeElement).toBe(buttons[2]);
+		action.destroy();
+	});
+
+	it('wraps in tab index order and preserves DOM order for ties', async () => {
+		const { container, buttons } = makeContainer(4);
+		buttons[1].tabIndex = 2;
+		buttons[2].tabIndex = 1;
+		const action = focusTrap(container);
+
+		await fireEvent.keyDown(document, { key: 'Tab' });
+		expect(document.activeElement).toBe(buttons[2]);
+		await fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+		expect(document.activeElement).toBe(buttons[3]);
+		action.destroy();
+	});
+
+	it('leaves a Tab already handled by a child control alone', async () => {
+		const { container, buttons } = makeContainer();
+		const action = focusTrap(container);
+		buttons[1].focus();
+		buttons[1].addEventListener('keydown', event => event.preventDefault(), { once: true });
+
+		await fireEvent.keyDown(buttons[1], { key: 'Tab' });
+		expect(document.activeElement).toBe(buttons[1]);
+		action.destroy();
+	});
+
 	it('update() changes onEscape handler', async () => {
 		const first = vi.fn();
 		const second = vi.fn();
@@ -137,6 +180,18 @@ describe('focusTrap action', () => {
 		outerAction.destroy();
 	});
 
+	it('falls back to the enclosing trap if its trigger became disabled', () => {
+		const outer = makeContainer();
+		const outerAction = focusTrap(outer.container);
+		outer.buttons[0].focus();
+		const innerAction = focusTrap(makeContainer().container);
+		outer.buttons[0].disabled = true;
+
+		innerAction.destroy();
+		expect(document.activeElement).toBe(outer.container);
+		outerAction.destroy();
+	});
+
 	it('lets only the topmost trap contain focus and handle Tab', async () => {
 		const outer = makeContainer();
 		const outerAction = focusTrap(outer.container);
@@ -157,6 +212,9 @@ describe('focusTrap action', () => {
 	});
 
 	it('removes traps destroyed out of order without stealing focus or leaving stale ownership', async () => {
+		const trigger = document.createElement('button');
+		document.body.appendChild(trigger);
+		trigger.focus();
 		const outerEscape = vi.fn();
 		const innerEscape = vi.fn();
 		const outer = makeContainer();
@@ -165,12 +223,14 @@ describe('focusTrap action', () => {
 		const innerAction = focusTrap(inner.container, { onEscape: innerEscape });
 
 		outerAction.destroy();
+		outer.container.remove();
 		expect(document.activeElement).toBe(inner.container);
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		expect(innerEscape).toHaveBeenCalledTimes(1);
 		expect(outerEscape).not.toHaveBeenCalled();
 
 		innerAction.destroy();
+		expect(document.activeElement).toBe(trigger);
 		const freshEscape = vi.fn();
 		const fresh = makeContainer();
 		const freshAction = focusTrap(fresh.container, { onEscape: freshEscape });

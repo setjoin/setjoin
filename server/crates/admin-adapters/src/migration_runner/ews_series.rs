@@ -251,7 +251,10 @@ mod tests {
     fn folded_properties_and_alarm_uids_use_logical_event_lines() -> Result<(), &'static str> {
         let folded = MASTER
             .replace("EXDATE:", "EXDA\r\n TE:")
-            .replace("20261203T090000Z", "20261203T090000Z,\r\n\t20261204T090000Z")
+            .replace(
+                "20261203T090000Z",
+                "20261203T090000Z,\r\n\t20261204T090000Z",
+            )
             .replace(
                 "END:VEVENT",
                 "BEGIN:VALARM\r\nUID:alarm-id\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT",

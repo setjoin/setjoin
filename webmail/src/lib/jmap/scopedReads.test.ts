@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { assistComplete, loadSession, reminderGet } from './client';
-import { emailTemplateList } from './emailTemplates';
-import { listQuickSteps } from './quicksteps';
+import {
+	assistComplete, calendarDelegateList, calendarEventQueryAvailability, calendarEventQueryFreeSlots,
+	calendarShareGet, contactFindDuplicates, emailDeletedQuery, identityGet, loadSession, reminderDismiss,
+	reminderGet, reminderSnooze, uploadBlob
+} from './client';
+import { emailTemplateDelete, emailTemplateList, emailTemplateSet } from './emailTemplates';
+import { applyQuickStep, deleteQuickStep, listQuickSteps, saveQuickStep } from './quicksteps';
+import { savedSearchDelete, savedSearchList, savedSearchSet } from './savedsearches';
 import {
 	mailCommentGet, mailWorkCollaboratorsGet, mailWorkGet, mailWorkMetricsGet,
 	mailWorkNotificationPreferencesGet, mailWorkPolicyGet
@@ -16,7 +21,17 @@ import * as recovery from '$lib/stores/draftRecovery';
 import { clearToasts, toasts } from '$lib/components/ui/toasts.svelte';
 
 const day = '2024-06-15';
+const windowBounds = { start: day + 'T09:00:00Z', end: day + 'T10:00:00Z' };
 const reads = {
+	'Identity/get': identityGet,
+	'Email/deletedQuery': () => emailDeletedQuery(),
+	'ContactCard/findDuplicates': contactFindDuplicates,
+	'Calendar/shareGet': () => calendarShareGet('1'),
+	'Calendar/delegateList': calendarDelegateList,
+	'CalendarEvent/queryFreeSlots': () => calendarEventQueryFreeSlots({ ...windowBounds, userIds: ['2'] }),
+	'CalendarEvent/queryAvailability': () => calendarEventQueryAvailability('31', {
+		windows: [windowBounds], personIds: [], durationMinutes: 30, timeZone: 'Europe/Paris'
+	}),
 	'QuickStep/get': listQuickSteps,
 	'EmailTemplate/list': emailTemplateList,
 	'Reminder/get': () => reminderGet(),
@@ -87,11 +102,44 @@ describe.each(['switch', 'sign-out'])('mail reads outliving a %s', boundary => {
 	});
 });
 
-it('does not start the follow-up read if login ends while resolving the primary account', async () => {
+it('does not upload a file if the login ends while hashing it', async () => {
+	await startLogin();
+	const file = Object.assign(new File([], 'test'), { arrayBuffer: async () => new ArrayBuffer(0) });
+	const digest = vi.fn(async () => new ArrayBuffer(32));
+	const xhr = vi.fn();
+	vi.stubGlobal('crypto', { subtle: { digest } });
+	vi.stubGlobal('XMLHttpRequest', xhr);
+	const pending = uploadBlob(file);
+	endMailLogin();
+	await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+	expect(digest).toHaveBeenCalledOnce();
+	expect(xhr).not.toHaveBeenCalled();
+});
+
+it('does not send a write when sign-out occurs during device proof', async () => {
+	await startLogin();
+	const deviceProof = vi.fn(async () => { endMailLogin(); return null; });
+	vi.stubGlobal('window', { location: window.location, setjoinNative: {
+		version: 2, capabilities: ['deviceProof'], deviceProof, secureStore: { get: async () => '7' },
+	} });
+	const fetch = vi.fn();
+	vi.stubGlobal('fetch', fetch);
+	await expect(reminderDismiss('1')).rejects.toMatchObject({ name: 'AbortError' });
+	expect(deviceProof).toHaveBeenCalledOnce();
+	expect(fetch).not.toHaveBeenCalled();
+});
+
+it('does not start a follow-up request if login ends while resolving the primary account', async () => {
 	await startLogin();
 	const fetch = vi.fn();
 	vi.stubGlobal('fetch', fetch);
-	const pending = [listQuickSteps(), emailTemplateList(), reminderGet()];
+	const pending = [
+		listQuickSteps(), saveQuickStep({ name: 'Read', icon: 'mail', actions: [] }),
+		deleteQuickStep('1'), applyQuickStep('1', '2'),
+		emailTemplateList(), emailTemplateSet('Reply', '', ''), emailTemplateDelete('1'),
+		savedSearchList(), savedSearchSet('Find', 'test'), savedSearchDelete('1'),
+		reminderGet(), reminderDismiss('1'), reminderSnooze('1', windowBounds.end)
+	];
 	endMailLogin();
 	for (const result of await Promise.allSettled(pending)) {
 		expect(result).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } });

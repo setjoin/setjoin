@@ -9,9 +9,9 @@ use tokio::{
 const COMMAND_LIMIT: usize = 4096;
 pub enum Line {
     Command(String),
-    Invalid,
+    Invalid { auth: bool },
     InvalidBdat,
-    TooLong,
+    TooLong { auth: bool },
     Eof,
 }
 
@@ -34,16 +34,22 @@ pub async fn command<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Line
         if end.is_some() {
             // A rejected BDAT can already be followed by binary octets.
             // Even a malformed command line must not resume at that payload.
-            let bdat = line
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"BDAT "));
+            let verb = line
+                .get(..4)
+                .filter(|_| matches!(line.get(4), Some(b' ' | b'\r' | b'\n')));
+            let bdat = verb.is_some_and(|s| s.eq_ignore_ascii_case(b"BDAT"));
+            let auth = verb.is_some_and(|s| s.eq_ignore_ascii_case(b"AUTH"));
             let invalid = if bdat {
                 Line::InvalidBdat
             } else {
-                Line::Invalid
+                Line::Invalid { auth }
             };
             if overflow {
-                return Ok(if bdat { invalid } else { Line::TooLong });
+                return Ok(if bdat {
+                    invalid
+                } else {
+                    Line::TooLong { auth }
+                });
             }
             if !line.ends_with(b"\r\n") {
                 return Ok(invalid);
@@ -62,6 +68,7 @@ const SPILL: usize = 1 << 20;
 #[derive(Default)]
 pub struct Body {
     pub bytes: Vec<u8>,
+    dot_framed: bool,
     large_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -228,18 +235,11 @@ impl Body {
     }
 
     pub fn line_error(&self, binary: bool) -> Option<String> {
-        if !binary {
+        if self.dot_framed {
             return long_line(&self.bytes);
         }
-        // BINARYMIME removes line limits only after the header separator.
-        let mut end = 0;
-        for line in self.bytes.split_inclusive(|b| *b == b'\n') {
-            end += line.len();
-            if line == b"\r\n" || line == b"\n" {
-                break;
-            }
-        }
-        long_line(&self.bytes[..end])
+        // Check assembled BDAT lines because CRLF can straddle chunks.
+        check_lines(&self.bytes, true, binary)
     }
 }
 
@@ -398,6 +398,7 @@ pub async fn data<R: AsyncBufRead + Unpin>(
         if end || bytes.len() > MAX_MESSAGE {
             return Ok(Body {
                 bytes,
+                dot_framed: true,
                 large_permit: permit,
             });
         }
@@ -405,13 +406,24 @@ pub async fn data<R: AsyncBufRead + Unpin>(
 }
 
 pub fn long_line(bytes: &[u8]) -> Option<String> {
-    for (i, line) in bytes.split(|&c| c == b'\n').enumerate() {
-        let len = line.strip_suffix(b"\r").unwrap_or(line).len();
+    check_lines(bytes, false, false)
+}
+
+fn check_lines(bytes: &[u8], chunked: bool, binary: bool) -> Option<String> {
+    for (i, line) in bytes.split_inclusive(|&c| c == b'\n').enumerate() {
+        if binary && line == b"\r\n" {
+            break;
+        }
+        let content = line.strip_suffix(b"\r\n").unwrap_or(line);
+        let len = content.strip_suffix(b"\n").unwrap_or(content).len();
         if len > 998 {
             return Some(format!(
                 "550 Line too long: line {} exceeds 998 characters ({len})\r\n",
                 i + 1
             ));
+        }
+        if chunked && (content.ends_with(b"\n") || content.contains(&b'\r')) {
+            return Some("554 5.6.0 Invalid BDAT line ending\r\n".to_owned());
         }
     }
     None
@@ -446,6 +458,22 @@ mod tests {
             assert_eq!(auth.next(), expected);
             assert_eq!(auth.next(), None);
         }
+    }
+
+    #[test]
+    fn bdat_counts_a_final_bare_cr_as_content() {
+        let mut body = Body::default();
+        body.bytes.extend_from_slice(b"Subject: test\r\n\r\n");
+        body.bytes.extend([b'x'; 998]);
+        assert_eq!(body.line_error(false), None);
+        body.bytes.push(b'\r');
+        assert_eq!(
+            body.line_error(false).as_deref(),
+            Some("550 Line too long: line 3 exceeds 998 characters (999)\r\n")
+        );
+        assert_eq!(body.line_error(true), None);
+        body.bytes.push(b'\n');
+        assert_eq!(body.line_error(false), None);
     }
 
     #[test]
@@ -495,6 +523,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bdat_requires_crlf_until_the_binary_body() {
+        let large = Arc::new(Semaphore::new(1));
+        for (first, last, binary, valid) in [
+            ("Subject: x\r", "\n\r\nbody\r\n", false, true),
+            ("Subject: x\r", "y\r\n\r\n", true, false),
+            ("Subject: x\r\n", "\nbody", true, false),
+            ("Subject: x\r\n\r", "\n\0\n\r", true, true),
+            ("Subject: x\r\n\r", "\nbody\n", false, false),
+            ("Subject: x\r\n\r\nbody\r", "", false, false),
+        ] {
+            let mut body = Body::default();
+            for mut chunk in [first.as_bytes(), last.as_bytes()] {
+                let len = chunk.len();
+                let Ok(next) = body.append(&mut chunk, len, large.clone()).await else {
+                    panic!("chunk read failed")
+                };
+                body = next;
+            }
+            assert_eq!(
+                body.line_error(binary).as_deref(),
+                (!valid).then_some("554 5.6.0 Invalid BDAT line ending\r\n")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn chunks_preserve_split_utf8_and_binary_octets_and_leave_next_command() {
         let mail = Envelope::mail("FROM:<> SMTPUTF8 BODY=BINARYMIME").unwrap();
         let (mut peer, stream) = duplex(4096);
@@ -536,11 +590,13 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_bdat_line_requires_closing_even_when_payload_looks_like_commands() {
-        let mut input = b"bdat 5 \xff\r\nQUIT\r\n".as_slice();
-        assert!(matches!(
-            command(&mut input).await.unwrap(),
-            Line::InvalidBdat
-        ));
+        for mut input in [
+            b"bdat 5 \xff\r\nQUIT\r\n".as_slice(),
+            b"BDAT\nQUIT\r\n",
+            b"bDaT\r\r\nQUIT\r\n",
+        ] {
+            assert!(matches!(command(&mut input).await, Ok(Line::InvalidBdat)));
+        }
     }
 
     #[tokio::test]

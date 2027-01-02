@@ -382,7 +382,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		collectDenials(bridge);
 	});
 
-	it('ordinary DDL and pragmas are refused in job batches but allowed in the authorized init seam', async () => {
+	it('refuses ordinary DDL, PRAGMA, ATTACH and raw mail initialization but allows one authorized Drive initialization', async () => {
 		const bridge = createContractBridge();
 		await bridge.open('mail');
 		await expect(executeBatch(bridge, 'mail', [
@@ -390,10 +390,19 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		], BUDGET)).rejects.toThrow(/forbidden-keyword|create/);
 		await expect(bridge.exec('mail', 'PRAGMA bogus')).rejects.toThrow(/forbidden-keyword/);
 		await expect(bridge.exec('mail', 'ATTACH DATABASE ? AS x')).rejects.toThrow(/forbidden-keyword/);
-		// The authorized one-shot init seam is the ONLY DDL path (consumed once).
-		await bridge.execSchemaInit!('mail', 'CREATE TABLE IF NOT EXISTS meta_mail (key TEXT);');
-		await expect(bridge.execSchemaInit!('mail', 'CREATE TABLE another (x);')).rejects.toThrow(/one-shot-consumed/);
+		const mailDdl = 'CREATE TABLE IF NOT EXISTS meta_mail (key TEXT)';
+		await expect(bridge.exec('mail', mailDdl)).rejects.toThrow('schema-ddl');
+		await expect(bridge.execSchemaInit!('mail', mailDdl)).rejects.toThrow(/\bmanaged-store$/);
+		expect(bridge.table('mail', '__ddl')).toEqual([]);
 		collectDenials(bridge);
+
+		const drive = createContractBridge({ authorizedAppKeys: ['drive'] });
+		await drive.open('drive');
+		const driveDdl = 'CREATE TABLE IF NOT EXISTS drive_meta (key TEXT)';
+		await expect(drive.execSchemaInit!('drive', driveDdl)).resolves.toBe(0);
+		await expect(drive.execSchemaInit!('drive', 'CREATE TABLE IF NOT EXISTS another (x)')).rejects.toThrow('one-shot-consumed');
+		expect(drive.table('drive', '__ddl')).toEqual([{ name: 'drive_meta', sql: driveDdl }]);
+		collectDenials(drive);
 	});
 
 	it('forged/untrusted migration registration is refused: only the bundled manifest binds', () => {

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
-import { readable } from 'svelte/store';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
@@ -13,7 +12,21 @@ vi.mock('$lib/admin/roles', () => ({
 	adminPermissionCatalog: api.catalog,
 }));
 vi.mock('$lib/admin/client', () => ({ adminDomainList: api.domains, getAuditPolicy: api.audit }));
-vi.mock('$app/stores', () => ({ page: readable({ url: new URL('https://setjoin.test/admin/roles') }) }));
+const links = vi.hoisted(() => ({ search: '', preview: vi.fn(), review: vi.fn() }));
+vi.mock('$app/stores', () => ({
+	page: {
+		subscribe(run: (value: unknown) => void) {
+			run({ url: new URL(`https://setjoin.test/admin/roles${links.search}`) });
+			return () => {};
+		},
+	},
+}));
+vi.mock('$lib/components/admin/AccessPreview.svelte', () => ({
+	default: (_anchor: unknown, props: { userId: number | null }) => links.preview(props.userId),
+}));
+vi.mock('$lib/components/admin/AccessReviewsPanel.svelte', () => ({
+	default: (_anchor: unknown, props: { campaignId: number | null }) => links.review(props.campaignId),
+}));
 
 import Page from './+page.svelte';
 
@@ -38,6 +51,7 @@ describe('admin roles page workflows', () => {
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
+		links.search = '';
 		api.list.mockResolvedValue(roles);
 		api.remove.mockResolvedValue(undefined);
 		api.catalog.mockResolvedValue([
@@ -50,6 +64,45 @@ describe('admin roles page workflows', () => {
 		api.audit.mockResolvedValue({ reasonRequiredAreas: [] });
 	});
 	afterEach(() => resetStores());
+
+	it.each([
+		['?tab=effective&user=9007199254740991', 'preview', Number.MAX_SAFE_INTEGER],
+		['?tab=effective&user=9007199254740993', 'preview', null],
+		['?tab=reviews&campaign=42', 'review', 42],
+		['?tab=reviews&campaign=4.2', 'review', null],
+	] as const)('passes only exact IDs from %s', async (search, panel, expected) => {
+		links.search = search;
+		await renderPage();
+		expect(links[panel]).toHaveBeenCalledWith(expected);
+	});
+
+	it('keeps a pending deletion single and shows a rejection inside the same dialog', async () => {
+		let reject!: (reason: Error) => void;
+		api.remove.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+		const dialog = screen.getByRole('dialog', { name: 'Delete role' });
+		const confirm = within(dialog).getByRole('button', { name: 'Delete' });
+		confirm.click();
+		confirm.click();
+		await waitFor(() => expect(confirm).toBeDisabled());
+		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+		expect(api.remove).toHaveBeenCalledTimes(1);
+		reject(new Error('Role is assigned'));
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent('Role is assigned');
+		expect(confirm).toBeEnabled();
+		expect(api.list).toHaveBeenCalledTimes(1);
+	});
+
+	it('retires the deletion confirmation when management access is lost', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+		const dialog = screen.getByRole('dialog');
+		jmapSession.set(null);
+		within(dialog).getByRole('button', { name: 'Delete' }).click();
+		await waitFor(() => expect(dialog).not.toBeInTheDocument());
+		expect(api.remove).not.toHaveBeenCalled();
+	});
 
 	it('shows the unmatched keyword and clears the search without another request', async () => {
 		await renderPage();

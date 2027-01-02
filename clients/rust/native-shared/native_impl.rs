@@ -7,13 +7,22 @@
 // host-linkable desktop runtime so `cargo test -p native-shared` exercises the
 // exact same implementation.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use capability_session::{CapabilitySession, SessionError};
 use guard_core::{GuardCore, MamPolicy};
 use napi::bindgen_prelude::Buffer;
 use offline_core::OfflineCore;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+// Read JS numbers as doubles. Node-API's integer conversion would truncate
+// fractions and turn non-finite offsets into zero before validation.
+const JS_MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
+fn is_safe_uint(value: f64) -> bool {
+    (0.0..=JS_MAX_SAFE_INTEGER as f64).contains(&value) && value.fract() == 0.0
+}
+
 // ── Process-global capability session ─────────────────────────────────────
 
 static SESSION: OnceLock<Mutex<CapabilitySession>> = OnceLock::new();
@@ -68,8 +77,7 @@ fn vault_open_with_store(
 /// with `DeviceUnlock` custody — no passphrase.
 #[napi]
 pub fn vault_open(db_path: String) -> napi::Result<bool> {
-    let store: &dyn guard_core::SecureStore =
-        guard_core::securestore::platform_secure_store();
+    let store: &dyn guard_core::SecureStore = guard_core::securestore::platform_secure_store();
     vault_open_with_store(db_path, store)
 }
 
@@ -280,9 +288,14 @@ pub fn db_transaction_batch(
 /// version as a `{"version":N}` JSON string, mirroring `db_query`'s
 /// JSON-string convention (the shell bridge parses before resolving).
 #[napi]
-pub fn db_migrate_store(app_key: String, target_version: i64) -> napi::Result<String> {
-    session_offline()?
-        .migrate_store(app_key, target_version)
+pub fn db_migrate_store(app_key: String, target_version: f64) -> napi::Result<String> {
+    let core = session_offline()?;
+    if !is_safe_uint(target_version) {
+        return Err(napi::Error::from_reason(
+            "migration refused: invalid target version",
+        ));
+    }
+    core.migrate_store(app_key, target_version as i64)
         .map(|version| format!(r#"{{"version":{version}}}"#))
         .map_err(|e| session_err(SessionError::Offline(e)))
 }
@@ -306,9 +319,11 @@ fn session_err(error: capability_session::SessionError) -> napi::Error {
 // Host-only attachment cache operations. The registered IPC layer supplies
 // bytes from a validated download, never from the renderer.
 #[napi]
-pub fn attachment_cache_offset(sha256: String, size: i64) -> napi::Result<Option<f64>> {
-    if size <= 0 {
-        return Err(napi::Error::from_reason("attachment size must be positive"));
+pub fn attachment_cache_offset(sha256: String, size: f64) -> napi::Result<Option<f64>> {
+    if !is_safe_uint(size) || size == 0.0 {
+        return Err(napi::Error::from_reason(
+            "attachment size must be positive and a safe integer",
+        ));
     }
     session_slot()
         .lock()
@@ -321,11 +336,11 @@ pub fn attachment_cache_offset(sha256: String, size: i64) -> napi::Result<Option
 #[napi]
 pub fn attachment_cache_append(
     sha256: String,
-    size: i64,
-    offset: i64,
+    size: f64,
+    offset: f64,
     bytes: Buffer,
 ) -> napi::Result<f64> {
-    if size <= 0 || offset < 0 {
+    if !is_safe_uint(size) || size == 0.0 || !is_safe_uint(offset) {
         return Err(napi::Error::from_reason(
             "invalid attachment size or offset",
         ));
@@ -398,8 +413,16 @@ pub fn mam_store_device_id(device_id: String) -> napi::Result<()> {
 #[napi]
 pub fn mam_store_policy(policy_json: String) -> napi::Result<()> {
     let core = session_guard()?;
-    let dto: MamPolicyDto = serde_json::from_str(&policy_json)
-        .map_err(|e| napi::Error::from_reason(format!("mam_store_policy: bad policy JSON: {e}")))?;
+    let invalid = || napi::Error::from_reason("mam_store_policy: bad policy JSON");
+    // Serde also accepts a positional sequence for a derived struct. The
+    // bridge requires named fields and a version JS can round-trip exactly.
+    if !policy_json.trim_start().starts_with('{') {
+        return Err(invalid());
+    }
+    let dto: MamPolicyDto = serde_json::from_str(&policy_json).map_err(|_| invalid())?;
+    if !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&dto.policy_version) {
+        return Err(invalid());
+    }
     core.store_mam_policy(dto.into());
     Ok(())
 }
@@ -438,24 +461,15 @@ pub fn mam_mark_wiped() -> napi::Result<()> {
         .map_err(|e| napi::Error::from_reason(e.to_string()))
 }
 
-/// Whether a remote wipe has been latched. Returns `false` when locked
-/// (mirrors `mam.rs::mam_is_wiped`).
-///
-/// State semantics (SEC-STATE-FAILOPEN, v1 shape kept — shell parity is
-/// contractual): when locked, `false` means UNKNOWN, not "verified not wiped".
-/// Consult this only after unlock (enforcement paths throw "vault locked" via
-/// `session_guard`; `mam_mark_wiped` itself throws when locked).
+/// A wiped vault reports true even though it can no longer grant access.
+/// Without an unscoped vault, false means unknown.
 #[napi]
 pub fn mam_is_wiped() -> napi::Result<bool> {
     let session = session_slot().lock().map_err(|_| poisoned())?;
-    Ok(session
-        .guard_core_if_unlocked()
-        .map(|core| core.is_wiped())
-        .unwrap_or(false))
+    Ok(session.unscoped_vault_is_wiped())
 }
 
-/// Clear the wipe latch after a successful re-enrolment (guard-core
-/// `clear_wiped`). Throws when locked.
+/// Requires an unlocked vault. This cannot re-arm a wiped session.
 #[napi]
 pub fn mam_clear_wiped() -> napi::Result<()> {
     let core = session_guard()?;
@@ -508,7 +522,36 @@ fn drive_err(e: offline_core::OfflineError) -> napi::Error {
     napi::Error::from_reason(e.to_string())
 }
 
+// Bind queued work to its vault without keeping the vault alive. Check the
+// identity at core lookup and again before returning a late result to JS.
+fn drive_session() -> Weak<GuardCore> {
+    session_guard()
+        .map(|guard| Arc::downgrade(&guard))
+        .unwrap_or_default()
+}
+
+fn with_drive_session<T>(
+    queued: &Weak<GuardCore>,
+    action: impl FnOnce(&mut CapabilitySession) -> napi::Result<T>,
+) -> napi::Result<T> {
+    let mut session = session_slot().lock().map_err(|_| poisoned())?;
+    let current = session.guard_core().map_err(|_| locked())?;
+    if !queued.ptr_eq(&Arc::downgrade(&current)) {
+        return Err(napi::Error::from_reason("stale drive session"));
+    }
+    action(&mut session)
+}
+
+fn drive_offline(queued: &Weak<GuardCore>) -> napi::Result<Arc<OfflineCore>> {
+    with_drive_session(queued, |session| {
+        session
+            .offline_core()
+            .map_err(|error| napi::Error::from_reason(error.to_string()))
+    })
+}
+
 pub struct DriveImportFileTask {
+    session: Weak<GuardCore>,
     app_key: String,
     src_path: String,
 }
@@ -516,12 +559,12 @@ impl Task for DriveImportFileTask {
     type Output = String;
     type JsValue = String;
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        session_offline()?
+        drive_offline(&self.session)?
             .drive_import_file(self.app_key.clone(), self.src_path.clone())
             .map_err(drive_err)
     }
     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(output)
+        with_drive_session(&self.session, |_| Ok(output))
     }
 }
 
@@ -529,34 +572,42 @@ impl Task for DriveImportFileTask {
 /// per-chunk SHA-256). Returns the manifest JSON. Async — see the module note.
 #[napi]
 pub fn drive_import_file(app_key: String, src_path: String) -> AsyncTask<DriveImportFileTask> {
-    AsyncTask::new(DriveImportFileTask { app_key, src_path })
+    AsyncTask::new(DriveImportFileTask {
+        session: drive_session(),
+        app_key,
+        src_path,
+    })
 }
 
 pub struct DriveFetchChunkTask {
+    session: Weak<GuardCore>,
     app_key: String,
     url: String,
-    bearer: String,
+    bearer: Zeroizing<String>,
     sha256: String,
-    size: u64,
+    size: f64,
 }
 impl Task for DriveFetchChunkTask {
     type Output = ();
     type JsValue = ();
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let result = session_offline()?
-            .drive_fetch_chunk(
-                self.app_key.clone(),
-                self.url.clone(),
-                self.bearer.clone(),
-                self.sha256.clone(),
-                self.size,
-            )
-            .map_err(drive_err);
-        self.bearer.zeroize(); // scrub the task's bearer copy after use
-        result
+        const MAX_CHUNK_BYTES: f64 = 4_194_304.0; // ARCH-017, 4 MiB per chunk
+        let bearer = std::mem::take(&mut self.bearer);
+        let core = drive_offline(&self.session)?;
+        if !is_safe_uint(self.size) || self.size > MAX_CHUNK_BYTES {
+            return Err(napi::Error::from_reason("invalid drive chunk size"));
+        }
+        core.drive_fetch_chunk(
+            self.app_key.clone(),
+            self.url.clone(),
+            (*bearer).clone(),
+            self.sha256.clone(),
+            self.size as u64,
+        )
+        .map_err(drive_err)
     }
     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(output)
+        with_drive_session(&self.session, |_| Ok(output))
     }
 }
 
@@ -571,42 +622,43 @@ pub fn drive_fetch_chunk(
     url: String,
     bearer: String,
     sha256: String,
-    size: i64,
+    size: f64,
 ) -> AsyncTask<DriveFetchChunkTask> {
     let bearer = Zeroizing::new(bearer);
     AsyncTask::new(DriveFetchChunkTask {
+        session: drive_session(),
         app_key,
         url,
-        bearer: (*bearer).clone(),
+        bearer,
         sha256,
-        size: size as u64,
+        size,
     })
 }
 
 pub struct DrivePushChunkTask {
+    session: Weak<GuardCore>,
     app_key: String,
     url: String,
-    bearer: String,
+    bearer: Zeroizing<String>,
     sha256: String,
 }
 impl Task for DrivePushChunkTask {
     type Output = u32;
     type JsValue = u32;
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let result = session_offline()?
+        let bearer = std::mem::take(&mut self.bearer);
+        drive_offline(&self.session)?
             .drive_push_chunk(
                 self.app_key.clone(),
                 self.url.clone(),
-                self.bearer.clone(),
+                (*bearer).clone(),
                 self.sha256.clone(),
             )
             .map(|status| status as u32)
-            .map_err(drive_err);
-        self.bearer.zeroize(); // scrub the task's bearer copy after use
-        result
+            .map_err(drive_err)
     }
     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(output)
+        with_drive_session(&self.session, |_| Ok(output))
     }
 }
 
@@ -625,9 +677,10 @@ pub fn drive_push_chunk(
 ) -> AsyncTask<DrivePushChunkTask> {
     let bearer = Zeroizing::new(bearer);
     AsyncTask::new(DrivePushChunkTask {
+        session: drive_session(),
         app_key,
         url,
-        bearer: (*bearer).clone(),
+        bearer,
         sha256,
     })
 }
@@ -635,7 +688,9 @@ pub fn drive_push_chunk(
 /// Whether `sha256` is already in the vault. Fast in-memory/row lookup — sync.
 #[napi]
 pub fn drive_has_chunk(app_key: String, sha256: String) -> napi::Result<bool> {
-    session_offline()?.drive_has_chunk(app_key, sha256).map_err(drive_err)
+    session_offline()?
+        .drive_has_chunk(app_key, sha256)
+        .map_err(drive_err)
 }
 
 /// Eviction primitive (LRU/pin POLICY lives in TS; deletion is native). Returns
@@ -650,17 +705,18 @@ pub fn drive_delete_chunks(app_key: String, sha256s_json: String) -> napi::Resul
 }
 
 pub struct DriveServeStartTask {
+    session: Weak<GuardCore>,
     app_key: String,
 }
 impl Task for DriveServeStartTask {
     type Output = String;
     type JsValue = String;
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let eng = session_offline()?;
+        let eng = drive_offline(&self.session)?;
         offline_core::OfflineCore::drive_serve_start(eng, self.app_key.clone()).map_err(drive_err)
     }
     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
-        Ok(output)
+        with_drive_session(&self.session, |_| Ok(output))
     }
 }
 
@@ -669,7 +725,10 @@ impl Task for DriveServeStartTask {
 /// with its siblings even though the bind itself is quick.
 #[napi]
 pub fn drive_serve_start(app_key: String) -> AsyncTask<DriveServeStartTask> {
-    AsyncTask::new(DriveServeStartTask { app_key })
+    AsyncTask::new(DriveServeStartTask {
+        session: drive_session(),
+        app_key,
+    })
 }
 
 /// Register a one-open ticket for a manifest against a running loopback
@@ -692,7 +751,9 @@ pub fn drive_serve_revoke(app_key: String, ticket: String) -> napi::Result<()> {
 /// Stop the loopback listener + revoke all its tickets. Idempotent. Sync.
 #[napi]
 pub fn drive_serve_stop(app_key: String) -> napi::Result<()> {
-    session_offline()?.drive_serve_stop(app_key).map_err(drive_err)
+    session_offline()?
+        .drive_serve_stop(app_key)
+        .map_err(drive_err)
 }
 
 #[cfg(test)]

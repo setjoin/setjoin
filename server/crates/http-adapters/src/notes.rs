@@ -403,22 +403,20 @@ fn json_response(status: u16, value: &Value, c: &RequestContext, id: String) -> 
     response
 }
 
-fn problem(
+fn notes_problem(
     status: u16,
     detail: &str,
-    kind: Option<&str>,
-    code: Option<&str>,
+    slug: &str,
     path: &str,
     c: &RequestContext,
     id: String,
     extra: Option<&Value>,
 ) -> Response<Body> {
     let mut builder = crate::problem::Problem::new(status, detail).instance(path);
-    if let Some(kind) = kind {
-        builder = builder.kind(kind);
-    }
-    if let Some(code) = code {
-        builder = builder.code(code);
+    if !slug.is_empty() {
+        builder = builder
+            .kind(&format!("https://setjoin.com/problems/notes/{slug}"))
+            .code(slug);
     }
     let mut raw = builder.body();
     if let Some(extra) = extra {
@@ -443,32 +441,6 @@ fn problem(
         hyper::header::HeaderValue::from_static(NO_STORE),
     );
     response
-}
-
-fn notes_problem(
-    status: u16,
-    detail: &str,
-    slug: &str,
-    path: &str,
-    c: &RequestContext,
-    id: String,
-    extra: Option<&Value>,
-) -> Response<Body> {
-    let kind = if slug.is_empty() {
-        "about:blank".to_owned()
-    } else {
-        format!("https://setjoin.com/problems/notes/{slug}")
-    };
-    problem(
-        status,
-        detail,
-        Some(&kind),
-        if slug.is_empty() { None } else { Some(slug) },
-        path,
-        c,
-        id,
-        extra,
-    )
 }
 
 fn conflict_extras(failure: &StatementFailure) -> Value {
@@ -845,16 +817,7 @@ impl<K: KeySource + 'static> NotesRoute<K> {
                     )
                 }
                 Err(_) => {
-                    return problem(
-                        503,
-                        "service unavailable",
-                        None,
-                        None,
-                        &path_text,
-                        &c,
-                        id,
-                        None,
-                    )
+                    return notes_problem(503, "service unavailable", "", &path_text, &c, id, None)
                 }
             }
             let client_ip = c.identity.client_ip.to_string();
@@ -865,16 +828,7 @@ impl<K: KeySource + 'static> NotesRoute<K> {
                 Ok(true) => {}
                 Ok(false) => return not_entitled(&c, &factory, &user, &path_text, id).await,
                 Err(_) => {
-                    return problem(
-                        503,
-                        "service unavailable",
-                        None,
-                        None,
-                        &path_text,
-                        &c,
-                        id,
-                        None,
-                    )
+                    return notes_problem(503, "service unavailable", "", &path_text, &c, id, None)
                 }
             }
             let request_header = setjoin_http_wire::input::header_text(&r, "x-request-id");
@@ -2719,6 +2673,7 @@ mod tests {
         let blank_body: Value =
             serde_json::from_slice(&blank.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(blank_body["type"], "about:blank");
+        assert!(blank_body.get("code").is_none());
 
         let conflict_failure = StatementFailure {
             sqlstate: Some("BZ337".into()),

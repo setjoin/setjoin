@@ -142,10 +142,16 @@ pub async fn provision_roles(args: &[String]) -> Result<i32, String> {
         &["write-dsns", "rotate-passwords", "yes", "y", "json"],
         false,
     );
+    if !fs.positional.is_empty() {
+        return Err("schema provision-roles accepts flags only".into());
+    }
+    if fs.set("config-dir") && fs.get("config-dir").is_empty() {
+        return Err("--config-dir must not be empty".into());
+    }
     let write_dsns = fs.boolean("write-dsns");
     let rotate_passwords = fs.boolean("rotate-passwords");
     let json_out = fs.boolean("json");
-    let yes = fs.boolean("yes") || fs.boolean("y");
+    let yes = fs.boolean_alias(&["yes", "y"]).unwrap_or(false);
 
     validate_provision_flags(write_dsns, rotate_passwords)?;
 

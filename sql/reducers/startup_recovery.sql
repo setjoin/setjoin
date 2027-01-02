@@ -1,44 +1,43 @@
--- startup_recovery(): called by the Go gateway before it accepts connections.
+-- startup_recovery(): called with the worker credential before accepting connections.
 -- Detects and repairs any state left in inconsistent form by a crash or power loss.
 -- Returns a JSON summary of what was fixed so the gateway can alert admins.
-CREATE OR REPLACE FUNCTION startup_recovery() RETURNS JSONB AS $$
+CREATE OR REPLACE FUNCTION public.startup_recovery() RETURNS JSONB
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_reset_queue    INT := 0;
   v_repaired_counts INT := 0;
   v_row_count      INT;
   v_summary        JSONB;
 BEGIN
-  -- 1. Reset outbound queue items stuck in 'sending' for more than 5 minutes.
-  --    These were mid-delivery when the crash happened. Reset to 'pending' so
-  --    the delivery worker retries them.
-  UPDATE outbound_queue
-  SET status = 'pending', last_error = 'reset by startup_recovery after crash'
-  WHERE status = 'sending'
-    AND queued_at < now() - interval '5 minutes';
-  GET DIAGNOSTICS v_reset_queue = ROW_COUNT;
+  -- 1. The periodic worker runs the same bounded recovery. Queue age
+  --    says nothing about who owns a delivery or whether it reached the MX.
+  v_reset_queue := public.smtp_outbound_recover(NULL, NULL, NULL, NULL);
 
   -- 2. Sessions table is unlogged so it was already cleared on restart — nothing to do.
 
   -- 3. (folder counter recompute removed in V077 — folders.*_count are dropped;
   --    the live counters are the tag counters repaired in step 3b below.)
 
-  -- 3b. Repair tag counters from message_tags junction.
+  -- 3b. Each retained membership counts, including secondary labels and
+  --     IMAP \Deleted marks. JMAP tombstones have no memberships. Quota
+  --     below counts only live messages, regardless of their labels.
   WITH tag_recount AS (
-    SELECT t0.id AS tag_id,
-           COUNT(m.id) FILTER (WHERE NOT m.is_deleted) AS total,
-           COUNT(m.id) FILTER (WHERE NOT m.is_deleted AND NOT m.is_read) AS unread,
-           COALESCE(SUM(m.size_bytes) FILTER (WHERE NOT m.is_deleted), 0) AS sz
+    SELECT t0.id AS tag_id, t0.mailbox_id,
+           COUNT(m.id) AS total,
+           COUNT(m.id) FILTER (WHERE NOT m.is_read) AS unread,
+           COALESCE(SUM(m.size_bytes), 0) AS sz
     FROM tags t0
     LEFT JOIN message_tags mt ON mt.tag_id = t0.id
-    LEFT JOIN messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
-    GROUP BY t0.id
+    LEFT JOIN messages m ON m.mailbox_id = t0.mailbox_id
+      AND m.id = mt.message_id AND m.received_at = mt.received_at
+    GROUP BY t0.id, t0.mailbox_id
   )
   UPDATE tags t
   SET total_count  = r.total,
       unread_count = r.unread,
       size_bytes   = r.sz
   FROM tag_recount r
-  WHERE t.id = r.tag_id
+  WHERE t.id = r.tag_id AND t.mailbox_id = r.mailbox_id
     AND (t.total_count != r.total OR t.unread_count != r.unread OR t.size_bytes != r.sz);
   GET DIAGNOSTICS v_row_count = ROW_COUNT;
   v_repaired_counts := v_row_count;
@@ -86,3 +85,6 @@ BEGIN
   RETURN v_summary;
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.startup_recovery() FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.startup_recovery() TO setjoin_worker;

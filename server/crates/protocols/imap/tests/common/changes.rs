@@ -68,49 +68,68 @@ impl Mailbox {
         let moving = verb == "MOVE";
         let mut replies = vec![];
         let rows = self.rows();
-        let mut active: Vec<Row> = rows
-            .iter()
-            .copied()
-            .filter(|m| !self.letters[&m.id].flags.is_deleted)
-            .collect();
-        for (i, m) in active.iter_mut().enumerate() {
-            m.seq = i as i64 + 1;
-        }
-        let targets = targets(&active, set_text, uid)?;
-        if let Some(dest) = self
-            .find(name.trim_matches('"'))
-            .filter(|_| !targets.is_empty())
-        {
-            let location = self.folders[&dest].exclusive_group.as_deref() == Some("location");
-            let duplicate = self.memberships.iter().any(|membership| {
-                membership.tag_id == dest
-                    && targets.iter().any(|row| row.id == membership.message_id)
+        // A retained deletion is addressable until EXPUNGE, including at '*'.
+        let mut targets = targets(&rows, set_text, uid)?;
+        targets.retain(|m| !self.letters[&m.id].flags.is_deleted);
+        let name = name.trim_matches('"');
+        let dest = self.find(name);
+        if !targets.is_empty() && dest.is_none() && self.known_leaf(name) {
+            return Err(if moving {
+                "NO MOVE failed"
+            } else {
+                "NO COPY failed"
             });
-            if duplicate && (!moving || source != dest) {
-                return Err(if moving {
-                    "NO MOVE failed"
-                } else {
-                    "NO [CANNOT] Destination already contains one or more messages"
-                });
+        }
+        if let Some(dest) = dest.filter(|_| !targets.is_empty()) {
+            let location = self.folders[&dest].exclusive_group.as_deref() == Some("location");
+            if moving
+                && source != dest
+                && self.memberships.iter().any(|membership| {
+                    membership.tag_id == dest
+                        && targets.iter().any(|row| row.id == membership.message_id)
+                })
+            {
+                return Err("NO MOVE failed");
             }
             let mut sources = vec![];
             let mut destinations = vec![];
             let mut expunges = vec![];
             let account = self.account();
+            if !moving {
+                let bytes: i64 = targets
+                    .iter()
+                    .map(|row| self.letters[&row.id].size_bytes)
+                    .sum();
+                if !self.folders[&dest].imap_expose
+                    || (account == 9345024 && self.accounts[&account].used_bytes + bytes > 100)
+                {
+                    return Err("NO COPY failed");
+                }
+                self.accounts.get_mut(&account).unwrap().used_bytes += bytes;
+            }
             for row in &targets {
-                if moving {
+                let id = if moving {
                     self.unlink(row.id, source);
                     let pos = rows.iter().position(|r| r.id == row.id).unwrap() + 1;
                     if source != dest {
                         expunges.push(format!("* {} EXPUNGE", pos - expunges.len()));
                     }
-                }
+                    row.id
+                } else {
+                    let mut copy = self.letters[&row.id].clone();
+                    let id = self.next_message_id;
+                    self.next_message_id -= 1;
+                    copy.id = id;
+                    copy.imap_uid = Some(self.folders[&dest].imap_uid_next);
+                    assert!(self.letters.insert(id, copy).is_none());
+                    id
+                };
                 sources.push(row.uid);
-                destinations.push(self.link(row.id, dest));
+                destinations.push(self.link(id, dest));
                 if !moving || location {
                     self.accounts.get_mut(&account).unwrap().jmap_tag_state += 1;
                 }
-                self.change(&[row.id], "updated");
+                self.change(&[id], if moving { "updated" } else { "created" });
             }
             let validity = self.folders[&dest].validity;
             replies.push(format!(
@@ -119,8 +138,13 @@ impl Mailbox {
                 set(&destinations)
             ));
             replies.extend(expunges);
+            if !moving {
+                self.audit("imap_copy");
+            }
         }
-        self.audit(if moving { "imap_move" } else { "imap_copy" });
+        if moving {
+            self.audit("imap_move");
+        }
         replies.push(success(tag, verb));
         Ok(replies)
     }
@@ -143,13 +167,17 @@ impl Mailbox {
                 }
                 purged.push(row.id);
                 let letter = self.letters.remove(&row.id).unwrap();
-                self.orphans.push(json!({"raw_ref":letter.raw_ref}));
+                if !self.letters.values().any(|other| {
+                    other.mailbox_id == letter.mailbox_id && other.raw_ref == letter.raw_ref
+                }) {
+                    self.orphans.push(json!({"raw_ref":letter.raw_ref}));
+                }
                 for m in self.memberships.iter().filter(|m| m.message_id == row.id) {
                     let f = self.folders.get_mut(&m.tag_id).unwrap();
                     f.total_count -= 1;
-                    // The cascading FK delete happens after the message row has
-                    // disappeared. V182 decrements with a floor of zero.
-                    f.unread_count = (f.unread_count - 1).max(0);
+                    if !letter.flags.is_read {
+                        f.unread_count -= 1;
+                    }
                     f.jmap_state += 1;
                 }
                 self.memberships.retain(|m| m.message_id != row.id);
@@ -198,12 +226,19 @@ impl Mailbox {
         let folder = self.folders.get_mut(&tag_id).unwrap();
         let next = folder.imap_uid_next;
         folder.imap_uid_next += 1;
-        let id = self.letters.keys().next().copied().unwrap().min(0) - 1;
+        let id = self.next_message_id;
+        self.next_message_id -= 1;
         let m = Letter {
             id,
             mailbox_id: account,
             message_id: format!("<append-{next}@setjoin.local>"),
-            subject: Some("(appended)".into()),
+            subject: Some(
+                match body {
+                    "Subject: one\r\n\r\nhello" => "one",
+                    _ => "(appended)",
+                }
+                .into(),
+            ),
             from_addr: String::new(),
             to_addrs: vec![],
             cc_addrs: vec![],
@@ -220,11 +255,11 @@ impl Mailbox {
         let state = self.accounts.get_mut(&account).unwrap();
         state.used_bytes += size;
         state.jmap_tag_state += 1;
-        self.change(&[-1], "created");
+        self.change(&[id], "created");
         let folder = &self.folders[&tag_id];
         let mut replies = vec![];
         if self.folder == Some(tag_id) {
-            replies.push(format!("* {} EXISTS", folder.total_count));
+            replies.push(format!("* {} EXISTS", self.counts(tag_id).0));
         }
         replies.push(format!(
             "{tag} OK [APPENDUID {} {uid}] APPEND completed",

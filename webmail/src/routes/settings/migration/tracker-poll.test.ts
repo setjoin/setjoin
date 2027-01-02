@@ -20,7 +20,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 const httpError = (status: number) => Object.assign(new Error('raw failure'), { status });
-async function flush() { for (let i = 0; i < 4; i += 1) await Promise.resolve(); }
+async function flush() { for (let i = 0; i < 12; i += 1) await Promise.resolve(); }
 const tick = async () => { await vi.advanceTimersByTimeAsync(2000); await flush(); };
 let trackers: Tracker[] = [];
 function makeTracker() {
@@ -62,6 +62,84 @@ describe('receipt tracker polling', () => {
     expect(tracker.job?.status).toBe('completed'); expect(vi.getTimerCount()).toBe(0);
     await tick();
     expect(read).toHaveBeenCalledTimes(2);
+  });
+  it.each(['completed', 'failed', 'cancelled'] as const)('rejects a paused refresh of a %s job', async status => {
+    const tracker = makeTracker();
+    const terminal = job(status);
+    await attachWith(tracker, terminal);
+    read.mockResolvedValue(job('paused'));
+    await tracker.check();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(tracker.job).toEqual(terminal);
+    expect(vi.getTimerCount()).toBe(0);
+    await tracker.control('resume');
+    expect(control).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(2);
+    read.mockResolvedValueOnce(terminal);
+    await tracker.check();
+    expect(tracker.step).toBe('job');
+    expect(tracker.stale).toBe(false);
+    expect(tracker.job).toEqual(terminal);
+  });
+  it('does not fall back to legacy resume when a poll loses the job review', async () => {
+    const tracker = makeTracker();
+    const paused: Job = { ...job('paused'), sources: ['ews'] };
+    const checkpoint = { watermark: 9, resumable: false, finished: false, errors: 0, skipped: 0 };
+    const reviewed = { ...paused, progress: { review: { checkpoint } } };
+    await attachWith(tracker, reviewed);
+    read.mockResolvedValue(paused);
+    await tick();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(tracker.job).toEqual(reviewed);
+    await tracker.check();
+    await tracker.control('resume');
+    expect(control).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(3);
+
+    const ready = { ...paused, progress: { review: { checkpoint: { ...checkpoint, resumable: true } } } };
+    read.mockResolvedValueOnce(ready).mockResolvedValueOnce(ready)
+      .mockResolvedValueOnce({ ...ready, status: 'importing' });
+    await tracker.check();
+    await tracker.control('resume');
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(tracker.job?.status).toBe('importing');
+  });
+  it('remembers a terminal receipt seen while checking whether a pause is still legal', async () => {
+    const tracker = makeTracker();
+    await attachWith(tracker, job('fetching'));
+    read.mockResolvedValueOnce(job('completed')).mockResolvedValue(job('paused'));
+    await tracker.control('pause');
+    expect(tracker.step).toBe('blocked');
+    await tracker.check();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await tracker.control('resume');
+    expect(control).not.toHaveBeenCalled();
+    read.mockResolvedValueOnce(job('completed'));
+    await tracker.check();
+    expect(tracker.step).toBe('job');
+    expect(tracker.job?.status).toBe('completed');
+    expect(tracker.stale).toBe(false);
+  });
+  it('keeps the last receipt locked until a manual check confirms a missing job', async () => {
+    const tracker = makeTracker();
+    const previous = job('fetching');
+    await attachWith(tracker, previous);
+    read.mockResolvedValue({ projection: 'latest', status: 'none' });
+    await tick();
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(tracker.job).toEqual(previous);
+    expect(vi.getTimerCount()).toBe(0);
+    await tracker.control('pause');
+    expect(control).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(2);
+    await tracker.check();
+    expect(tracker.step).toBe('setup');
+    expect(tracker.job).toBeNull();
   });
   it('stops polling when a poll errors', async () => {
     const tracker = makeTracker();

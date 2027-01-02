@@ -46,7 +46,7 @@
 		const sheet = match[1]?.replaceAll("''", "'") ?? match[2];
 		if (!sheet) return true;
 		if (sheet.length > 31 || /^'|'$|[\\/?*:[\]]|\p{Cc}/u.test(sheet) || !sheet.trim()) return false;
-		return !sheets || sheets.some((s) => s.toLowerCase() === sheet.toLowerCase());
+		return !sheets || sheets.filter((s) => s.toLowerCase() === sheet.toLowerCase()).length === 1;
 	}
 
 	function validDate(value: string) {
@@ -67,9 +67,10 @@
 			return 'Start with = and enter a formula, for example =A1>0.';
 		}
 		if (value.length > 8193) return 'Use at most 8,192 characters after =.';
-		const expression = value.slice(1).replace(/"(?:[^"]|"")*"/g, 'x');
+		const expression = value.slice(1).replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g,
+			token => token.startsWith('"') ? 'x' : token);
 		if (/[[\]]|#REF!/i.test(expression)) return 'Use valid A1 references in this workbook.';
-		const body = expression.replace(/'(?:[^']|'')*'/g, 'x');
+		const body = expression.replace(/'(?:[^']|'')*'(?=!)/g, 'x');
 		if (/["']/.test(body)) return 'Close the quotation marks in the formula.';
 		let depth = 0;
 		for (const token of body) {
@@ -77,7 +78,7 @@
 			if (token === ')' && --depth < 0) break;
 		}
 		if (depth !== 0) return 'Match each opening parenthesis with a closing parenthesis.';
-		if (/^\s*[*/^&=<>:,!]|[+\-*/^&=<>:,!]\s*(?:\)|$)/.test(body)) return 'Complete the formula after the operator.';
+		if (/==|^\s*[*/^&=<>:,!]|[+\-*/^&=<>:,!]\s*(?:\)|$)/.test(body)) return 'Complete the formula after the operator.';
 	}
 
 	function title(entry: XlsxEntry) {
@@ -172,38 +173,43 @@
 
 	let { entries = [], sheetNames, readOnly = false, revoked = false, onSave, onCancel }: Props = $props();
 	const uid = $props.id();
-	let rows = $derived(entries);
+	const snapshotEntries = $derived(entries);
+	let rows = $derived(snapshotEntries);
 	let active = $state(0);
 	const tab = $derived(tabs[active]);
 	const visible = $derived(rows.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.kind === tab.kind));
 	let editor = $state.raw<{ index: number; source: readonly XlsxEntry[] } | null>(null);
 	let draft = $state(draftFor());
 	let deleting = $state(false);
-	let pending = $state(false);
+	let submitted = $state<XlsxEntry[] | null>(null);
+	const pending = $derived(submitted !== null);
 	let attempted = $state(false);
 	let failure = $state('');
-	let notice = $state('');
+	let notice = $state.raw<{ entries: readonly XlsxEntry[]; text: string }>();
+	const statusText = $derived(revoked ? 'Workbook access revoked.' : readOnly ? 'Read-only workbook.' : notice?.text ?? '');
 	const locked = $derived(readOnly || revoked);
 	const creating = $derived(editor?.index === -1);
 	const dialogTitle = $derived(deleting ? 'Delete ' + tab.noun : creating ? tab.add : 'Edit ' + tab.noun);
 
 	$effect(() => {
+		if (notice && notice.entries !== entries) notice = undefined;
 		// A controlled parent may publish the submitted rows before onSave resolves.
-		if (locked || (editor && !pending && editor.source !== rows)) {
+		if (locked || (editor && editor.source !== rows && submitted !== rows)) {
 			editor = null;
-			pending = false;
+			submitted = null;
 			draft = draftFor();
-			notice = '';
+			notice = undefined;
 		}
 	});
 
 	function selectTab(index: number) {
 		if (editor) return;
 		active = index;
-		notice = '';
+		notice = undefined;
 	}
 
 	function navigate(event: KeyboardEvent, index: number) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		let next: number;
 		switch (event.key) {
 			case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
@@ -224,7 +230,7 @@
 		deleting = remove;
 		attempted = false;
 		failure = '';
-		notice = '';
+		notice = undefined;
 	}
 
 	function cancel() {
@@ -306,21 +312,22 @@
 			if (creating) next.push(result);
 			else next[session.index] = result;
 		}
-		pending = true;
+		submitted = next;
+		const snapshot = submitted;
 		failure = '';
 		try {
-			await onSave(next);
+			await onSave(snapshot);
 		} catch {
 			if (session === editor) failure = 'Could not save changes. Check the workbook and try again.';
 			return;
 		} finally {
-			if (session === editor) pending = false;
+			if (session === editor) submitted = null;
 		}
-		if (editor !== session || locked) return;
-		notice = deleting ? 'Deleted ' + title(session.source[session.index]) + '.' : 'Changes saved.';
+		if (editor !== session || locked || (rows !== session.source && rows !== snapshot)) return;
+		notice = { entries, text: deleting ? 'Deleted ' + title(session.source[session.index]) + '.' : 'Changes saved.' };
 		editor = null;
 		draft = draftFor();
-		if (rows === session.source) rows = next;
+		if (rows === session.source) rows = snapshot;
 		if (deleting) {
 			await tick();
 			document.getElementById(uid + '-add')?.focus();
@@ -329,9 +336,7 @@
 </script>
 
 <section class="panel" aria-label="Workbook structure">
-	<p role="status" aria-live="polite" aria-atomic="true">
-		{revoked ? 'Workbook access revoked.' : readOnly ? 'Read-only workbook.' : notice}
-	</p>
+	<p role="status" aria-live="polite" aria-atomic="true">{#if statusText}{statusText}{/if}</p>
 	{#if !revoked}
 		<div class="tabs" role="tablist" aria-label="Workbook tools">
 			{#each tabs as item, index (item.kind)}

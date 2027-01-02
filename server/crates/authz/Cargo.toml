@@ -11,7 +11,7 @@ setjoin-pg-mint = { path = "../pg-mint" }
 maxminddb = "=0.32.0"
 jiff = { version = "=0.2.39", features = ["tzdb-bundle-always"] }
 
-setjoin-contracts = { path = "../contracts" }
+setjoin-contracts = { path = "../contracts", features = ["json"] }
 mailparse = "=0.16.1"
 icu_casemap = "=2.4.0"
 bcrypt = "=0.17.1"
@@ -36,6 +36,7 @@ sm2 = { version = "=0.14.0", default-features = false, features = ["dsa", "pkcs8
 
 setjoin-config-secret = { path = "../config-secret" }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 
 url = "=2.5.9"
 ipnet = "=2.12.2"

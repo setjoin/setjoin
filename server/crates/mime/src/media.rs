@@ -235,9 +235,12 @@ fn q_decode(s: &[u8]) -> Result<Vec<u8>, WordError> {
 }
 
 /// Decode a single RFC 2047 word in UTF-8, ISO-8859-1 or US-ASCII.
+/// Bound codec allocation by the field limit. Header readers also enforce
+/// the 75-octet wire limit before decoding.
 pub fn decode_word(word: &[u8]) -> Result<Vec<u8>, WordError> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     if word.len() < 8
+        || word.len() > crate::header_folding_abuse_guard::MAX_FIELD_BYTES
         || !word.starts_with(b"=?")
         || !word.ends_with(b"?=")
         || word.iter().filter(|c| **c == b'?').count() != 4
@@ -250,7 +253,7 @@ pub fn decode_word(word: &[u8]) -> Result<Vec<u8>, WordError> {
         .position(|c| *c == b'?')
         .ok_or(WordError::Invalid)?;
     let (charset, text) = (&word[..q], &word[q + 1..]);
-    if charset.is_empty() {
+    if charset.is_empty() || !charset.iter().copied().all(is_token_char) {
         return Err(WordError::Invalid);
     }
     let q = text
@@ -266,6 +269,9 @@ pub fn decode_word(word: &[u8]) -> Result<Vec<u8>, WordError> {
         b'Q' | b'q' => q_decode(text)?,
         _ => return Err(WordError::Invalid),
     };
+    if content.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+        return Err(WordError::Invalid);
+    }
     let lower = charset.to_ascii_lowercase();
     match lower.as_slice() {
         b"utf-8" if std::str::from_utf8(&content).is_ok() => Ok(content),

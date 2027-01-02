@@ -1,9 +1,9 @@
 //! Live provider discovery, browser consent and token lifecycle contracts.
-#[path="oidc_oracle/harness.rs"]
+#[path = "oidc_oracle/harness.rs"]
 mod provider;
 use provider::*;
-use serde_json::{json,Value};
-#[path="oidc_oracle/documents.rs"]
+use serde_json::{json, Value};
+#[path = "oidc_oracle/documents.rs"]
 mod documents;
 use documents::public;
 
@@ -65,7 +65,6 @@ async fn keys_cors_denied() {
 async fn keys_preflight() {
     public("keys", "preflight").await.unwrap();
 }
-
 
 macro_rules! authorize_case {
     ($name:ident,$kind:literal) => {
@@ -134,6 +133,9 @@ macro_rules! token_case {
 token_case!(token_cross_tenant, "cross-tenant");
 token_case!(token_invalid_input, "invalid-input");
 token_case!(token_repeat, "repeat");
+token_case!(token_and_refresh_without_openid, "oauth-only");
+token_case!(token_empty_scope_has_no_id_token, "empty-scope");
+token_case!(token_openid_only_has_subject_without_profile, "openid-only");
 token_case!(token_pkce_wrong, "pkce-wrong");
 token_case!(token_pkce_missing, "pkce-missing");
 token_case!(token_redirect_mismatch, "redirect-mismatch");
@@ -158,6 +160,10 @@ refresh_case!(refresh_invalid_input, "invalid-input");
 refresh_case!(refresh_repeat, "repeat");
 refresh_case!(refresh_scope_widen, "scope-widen");
 refresh_case!(refresh_scope_narrow, "scope-narrow");
+refresh_case!(
+    refresh_dropping_openid_still_rotates_and_detects_reuse,
+    "drop-openid"
+);
 macro_rules! consumer_case {
     ($name:ident,$route:literal,$kind:literal) => {
         #[tokio::test]
@@ -190,15 +196,11 @@ async fn well_known_mux_success() {
 }
 #[tokio::test]
 async fn well_known_mux_cross_tenant() {
-    mux::run("well_known_mux", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("well_known_mux", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn well_known_mux_invalid_input() {
-    mux::run("well_known_mux", "invalid-input")
-        .await
-        .unwrap();
+    mux::run("well_known_mux", "invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn authorize_mux_success() {
@@ -206,15 +208,11 @@ async fn authorize_mux_success() {
 }
 #[tokio::test]
 async fn authorize_mux_cross_tenant() {
-    mux::run("authorize_mux", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("authorize_mux", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn authorize_mux_invalid_input() {
-    mux::run("authorize_mux", "invalid-input")
-        .await
-        .unwrap();
+    mux::run("authorize_mux", "invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn oauth_mux_success() {
@@ -234,15 +232,11 @@ async fn oauth_namespace_success() {
 }
 #[tokio::test]
 async fn oauth_namespace_cross_tenant() {
-    mux::run("oauth_namespace", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("oauth_namespace", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn oauth_namespace_invalid_input() {
-    mux::run("oauth_namespace", "invalid-input")
-        .await
-        .unwrap();
+    mux::run("oauth_namespace", "invalid-input").await.unwrap();
 }
 authorize_case!(authorize_duplicate_client, "duplicate-client");
 authorize_case!(authorize_prompt_mixed, "prompt-mixed");
@@ -250,6 +244,7 @@ authorize_case!(authorize_prompt_none, "prompt-none");
 authorize_case!(authorize_max_age_invalid, "max-age-invalid");
 authorize_case!(authorize_invalid_hint, "invalid-hint");
 authorize_case!(authorize_request_object, "request-object");
+authorize_case!(authorize_request_uri, "request-uri");
 authorize_case!(authorize_loopback, "loopback");
 
 consumer_case!(userinfo_legacy, "userinfo", "legacy");
@@ -270,15 +265,11 @@ async fn metadata_head() {
 }
 #[tokio::test]
 async fn gateway_oauth_mux_success() {
-    mux::run("gateway_oauth_mux", "success")
-        .await
-        .unwrap();
+    mux::run("gateway_oauth_mux", "success").await.unwrap();
 }
 #[tokio::test]
 async fn gateway_oauth_mux_cross_tenant() {
-    mux::run("gateway_oauth_mux", "cross-tenant")
-        .await
-        .unwrap();
+    mux::run("gateway_oauth_mux", "cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn gateway_oauth_mux_invalid_input() {
@@ -342,40 +333,139 @@ fn signed_vectors_verify_with_the_unchanged_op_key() {
 
 #[tokio::test]
 async fn bundled_inventory_serves_the_provider_lifecycle() {
-    let _serial=SERIAL.lock().await;
-    let mut env=grants::Env::start(true).await.unwrap();
-    let result=async{
-        let issued=tokens::fresh(&env).await?;
-        for route in ["discovery","metadata","keys"]{
-            documents::check(&env,route,"success").await?;
+    let _serial = SERIAL.lock().await;
+    let mut env = grants::Env::start(true).await.unwrap();
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        for route in ["discovery", "metadata", "keys"] {
+            documents::check(&env, route, "success").await?;
         }
-        tokens::profile(&env,&issued,true).await?;
-        for route in ["oauth_namespace","gateway_oauth_mux","authorize_mux"]{
-            mux::check(&env,route,"success").await?;
+        tokens::profile(&env, &issued, true).await?;
+        for route in ["oauth_namespace", "gateway_oauth_mux", "authorize_mux"] {
+            mux::check(&env, route, "success").await?;
         }
-        tokens::revoke(&env,&issued).await?;
-        tokens::profile(&env,&issued,false).await?;
+        tokens::revoke(&env, &issued).await?;
+        tokens::profile(&env, &issued, false).await?;
         env.restart().await?;
-        tokens::profile(&env,&issued,false).await?;
-        Ok::<(),Err>(())
-    }.await;
+        tokens::profile(&env, &issued, false).await?;
+        Ok::<(), Err>(())
+    }
+    .await;
     env.close().await.unwrap();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn userinfo_rejects_multiple_bearer_token_methods() -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let env = grants::Env::start(false).await?;
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        let bearer = format!("Bearer {}", issued.access);
+        let headers = [
+            ("authorization", bearer.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ];
+        for (method, path, payload) in [
+            ("GET", "/userinfo?access%5Ftoken=other", ""),
+            ("POST", "/userinfo", "access_token=other"),
+        ] {
+            let mut expected = grants::plain(400, "multiple access token methods");
+            expected.1["www-authenticate"] =
+                json!(r#"Bearer realm="authserver", error="invalid_request""#);
+            env.send(method, path, payload.into(), &headers)
+                .await?
+                .verify(expected)?;
+        }
+        tokens::profile(&env, &issued, true).await
+    }
+    .await;
+    env.close().await?;
+    result
+}
+
+#[tokio::test]
+async fn provider_rejects_query_tokens_before_rotation_or_revocation() -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let env = grants::Env::start(false).await?;
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        let form = ("content-type", "application/x-www-form-urlencoded");
+        let client = format!("client_id={}", grants::CLIENT);
+        env.send(
+            "POST",
+            &format!("/oauth/token?refresh%5Ftoken={}", issued.refresh),
+            format!("grant_type=refresh_token&{client}"),
+            &[form],
+        )
+        .await?
+        .verify(tokens::oauth_error(
+            true,
+            "invalid_request",
+            "error parsing form",
+        ))?;
+        env.send(
+            "POST",
+            &format!("/oauth/introspect?token={}", issued.access),
+            String::new(),
+            &[form],
+        )
+        .await?
+        .verify(tokens::challenge(
+            "Basic",
+            "ErrorType=invalid_request Description=cannot parse form Parent=invalid request body",
+        ))?;
+        env.send(
+            "POST",
+            &format!("/revoke?token={}", issued.access),
+            client,
+            &[form],
+        )
+        .await?
+        .verify(tokens::oauth_error(
+            false,
+            "invalid_request",
+            "unable to parse request",
+        ))?;
+        tokens::profile(&env, &issued, true).await?;
+        tokens::revoke(&env, &issued).await
+    }
+    .await;
+    env.close().await?;
+    result
 }
 
 #[tokio::test]
 async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), Err> {
     use crate::common::factors;
     use grants::plain;
+    use tokens::challenge;
 
     let _serial = SERIAL.lock().await;
     let env = grants::Env::start(false).await?;
     let result = async {
         let session = grants::session(&env,false).await?;
         let form = ("content-type","application/x-www-form-urlencoded");
+        for path in ["/oauth/token", "/oauth/introspect", "/revoke"] {
+            for method in ["GET", "HEAD", "PUT", "PATCH"] {
+                let target = format!("{path}?field=%GG");
+                let reply = request(env.auth.addr, method, &target, String::new(), &[form]).await?;
+                let mut expected = plain(405, "Method Not Allowed");
+                expected.1["allow"] = json!("POST");
+                if path == "/oauth/token" {
+                    expected.1["cache-control"] = json!("no-store");
+                    expected.1["pragma"] = json!("no-cache");
+                }
+                if method == "HEAD" {
+                    expected.1["content-length"] = json!("19");
+                    expected.2 = json!("");
+                }
+                factors::verify(path, reply, expected)?;
+            }
+        }
         for (path, expected) in [
-            ("/userinfo", plain(401,"access token missing")),
-            ("/oauth/introspect", plain(401,"ErrorType=invalid_request Description=cannot parse form Parent=invalid request body")),
+            ("/userinfo", challenge("Bearer","access token missing")),
+            ("/oauth/introspect", challenge("Basic","ErrorType=invalid_request Description=cannot parse form Parent=invalid request body")),
             ("/end_session", plain(500,"ErrorType=invalid_request Description=error parsing form Parent=invalid request body")),
             ("/revoke", tokens::oauth_error(false,"invalid_request","unable to parse request")),
             ("/oauth/token", tokens::oauth_error(true,"invalid_request","error parsing form")),
@@ -383,14 +473,23 @@ async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), 
             env.send("POST",path,"field=%GG".into(),&[form]).await?.verify(expected)?;
         }
         env.send("POST","/oauth/introspect?token=query","token=form".into(),&[form]).await?
-            .verify(plain(401,"ErrorType=invalid_request Description=cannot parse form Parent=duplicate parameter"))?;
+            .verify(challenge("Basic","ErrorType=invalid_request Description=cannot parse form Parent=duplicate parameter"))?;
         // The HTTP admission limit runs before the form decoder and attempt recorder.
         let large = env.send("POST","/oauth/introspect","x".repeat((1<<20)+1),&[form]).await?;
         factors::verify("/oauth/introspect",large.reply,factors::oversized())?;
         setjoin_conformance::check::same("oversized form stores",&large.wanted,&large.after)?;
         for value in ["Bearer", "Bearer session"] {
             env.send("POST","/oauth/introspect","token=fixture".into(),&[form,("authorization",value)]).await?
-                .verify(plain(401,"ErrorType=invalid_client Parent=no client credentials provided"))?;
+                .verify(challenge("Basic","ErrorType=invalid_client Parent=no client credentials provided"))?;
+        }
+        for (path, expected) in [
+            ("/oauth/token", tokens::oauth_error(true, "invalid_client", "invalid basic auth header")),
+            ("/revoke", tokens::oauth_error(false, "invalid_client", "invalid basic auth header")),
+            ("/oauth/introspect", challenge("Basic", "ErrorType=invalid_client Parent=invalid basic auth header")),
+        ] {
+            env.send("POST", path, "grant_type=refresh_token".into(), &[form, ("authorization", "Basic !")])
+                .await?
+                .verify(expected)?;
         }
         let auth=("authorization",session.as_str());
         for (query,reason) in [("id=%GG","invalid authorization callback"),("id=absent","auth request not found")] {

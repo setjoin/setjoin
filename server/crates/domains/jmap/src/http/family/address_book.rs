@@ -169,7 +169,7 @@ fn contact_group_query<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 }
 
 struct MembersPatch {
-    group_id: String,
+    group_id: i64,
     add: String,
     remove: String,
 }
@@ -185,7 +185,10 @@ fn raw_list_to_json(raw: Option<&str>) -> Option<String> {
     serde_json::to_string(&items).ok()
 }
 
-fn parse_members_patch(raw: &str) -> Option<MembersPatch> {
+fn parse_members_patch(raw: Option<&str>) -> Result<Option<MembersPatch>, MethodError> {
+    let Some(raw) = raw.filter(|text| *text != "null") else {
+        return Ok(None);
+    };
     let args = args::decode(
         raw,
         &[
@@ -193,19 +196,17 @@ fn parse_members_patch(raw: &str) -> Option<MembersPatch> {
             ("add", Kind::Raw),
             ("remove", Kind::Raw),
         ],
-    )
-    .ok()?;
-    let group_id = args.str("groupId");
-    if group_id.is_empty() {
-        return None;
-    }
-    let add = raw_list_to_json(args.raw("add"))?;
-    let remove = raw_list_to_json(args.raw("remove"))?;
-    Some(MembersPatch {
-        group_id: group_id.to_owned(),
+    )?;
+    let group_id = parse_arg(args.str("groupId"), "members.groupId")?;
+    let add = raw_list_to_json(args.raw("add"))
+        .ok_or_else(|| MethodError::new("invalidArguments", "members.add must be an array"))?;
+    let remove = raw_list_to_json(args.raw("remove"))
+        .ok_or_else(|| MethodError::new("invalidArguments", "members.remove must be an array"))?;
+    Ok(Some(MembersPatch {
+        group_id,
         add,
         remove,
-    })
+    }))
 }
 
 fn merge_members_result(set_result: &str, members_result: String) -> Result<String, MethodError> {
@@ -232,6 +233,7 @@ fn contact_group_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
+        let members = parse_members_patch(args.raw("members"))?;
         let mut raw = set_batch(
             cx,
             &scope,
@@ -241,22 +243,19 @@ fn contact_group_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             args.strings("destroy"),
         )
         .await?;
-        if let Some(members_raw) = args.raw("members").filter(|text| *text != "null") {
-            if let Some(patch) = parse_members_patch(members_raw) {
-                let group_id = parse_arg(&patch.group_id, "members.groupId")?;
-                let members_result = write(
-                    cx,
-                    &scope,
-                    write_sql!(FAMILY_CONTACT_GROUP_MEMBERS_SET),
-                    &[
-                        (&group_id, Type::INT8),
-                        (&patch.add, Type::TEXT),
-                        (&patch.remove, Type::TEXT),
-                    ],
-                )
-                .await?;
-                raw = merge_members_result(&raw, members_result)?;
-            }
+        if let Some(patch) = members {
+            let members_result = write(
+                cx,
+                &scope,
+                write_sql!(FAMILY_CONTACT_GROUP_MEMBERS_SET),
+                &[
+                    (&patch.group_id, Type::INT8),
+                    (&patch.add, Type::TEXT),
+                    (&patch.remove, Type::TEXT),
+                ],
+            )
+            .await?;
+            raw = merge_members_result(&raw, members_result)?;
         }
         Ok(Answer {
             name: "ContactGroup/set",
@@ -297,4 +296,34 @@ fn contact_group_expand<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             args: raw,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_group_members_are_validated_before_set_batch() -> Result<(), MethodError> {
+        for raw in [
+            r#"{}"#,
+            r#"{"groupId":"0"}"#,
+            r#"{"groupId":"9223372036854775808"}"#,
+            r#"{"groupId":7}"#,
+            r#"{"groupId":"7","add":{}}"#,
+            r#"{"groupId":"7","remove":"8"}"#,
+        ] {
+            assert!(matches!(
+                parse_members_patch(Some(raw)),
+                Err(error) if error.kind == "invalidArguments"
+            ));
+        }
+        assert!(parse_members_patch(None)?.is_none());
+        assert!(parse_members_patch(Some("null"))?.is_none());
+        let patch = parse_members_patch(Some(r#"{"groupId":"7","add":["8"],"remove":null}"#))?;
+        assert!(matches!(
+            patch,
+            Some(p) if p.group_id == 7 && p.add == r#"["8"]"# && p.remove == "[]"
+        ));
+        Ok(())
+    }
 }

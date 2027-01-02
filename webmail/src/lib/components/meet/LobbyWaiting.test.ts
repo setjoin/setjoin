@@ -4,7 +4,8 @@
 // backoff/network-error/ask-again suite lands there.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import LobbyWaiting from './LobbyWaiting.svelte';
 import { MeetError } from '$lib/meet/api';
 
@@ -30,6 +31,22 @@ describe('LobbyWaiting', () => {
 		render(LobbyWaiting, { slug: 's1', requestId: 7, secret: 'sec', onAdmitted });
 		await vi.waitFor(() => expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('admitted'));
 		expect(onAdmitted).toHaveBeenCalledWith({ token: 'tok', wsPath: '/rtc', expiresAt: 'later' }, false, false, '');
+	});
+
+	it('never polls or delivers an admission again if the admission callback throws', async () => {
+		vi.useFakeTimers();
+		try {
+			guestPoll.mockResolvedValue({ state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' });
+			const onAdmitted = vi.fn(() => { throw new Error('Connection failed'); });
+			render(LobbyWaiting, { slug: 'sample', requestId: 1, secret: String(1), onAdmitted });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('admitted');
+			await vi.advanceTimersByTimeAsync(11000);
+			expect(guestPoll).toHaveBeenCalledOnce();
+			expect(onAdmitted).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	// Meet B2 Task 10, D5's flicker-window belt.
@@ -129,6 +146,52 @@ describe('LobbyWaiting', () => {
 			expired: createRawSnippet(() => ({ render: () => `<button>ask-again-marker</button>` })),
 		});
 		await vi.waitFor(() => expect(screen.getByText('ask-again-marker')).toBeTruthy());
+	});
+
+	it('preserves backoff and delivers admission once across refreshes of the same meeting', async () => {
+		const meeting = fromStore(writable({ slug: 'sample' }));
+		const onAdmitted = vi.fn();
+		guestPoll.mockRejectedValueOnce(new MeetError({ status: 429, code: '', detail: 'rate limited' }))
+			.mockResolvedValue({ state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' });
+		vi.useFakeTimers();
+		try {
+			const panel = mount(LobbyWaiting, {
+				target: document.body,
+				props: { get slug() { return meeting.current.slug; }, requestId: 1, secret: String(1), onAdmitted },
+			});
+			try {
+				await tick();
+				await vi.advanceTimersByTimeAsync(5000);
+				meeting.current = { slug: 'sample' };
+				await tick();
+				expect(guestPoll).toHaveBeenCalledOnce();
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(onAdmitted).toHaveBeenCalledOnce();
+				meeting.current = { slug: 'sample' };
+				await tick();
+				expect(guestPoll).toHaveBeenCalledTimes(2);
+				expect(onAdmitted).toHaveBeenCalledOnce();
+			} finally {
+				await unmount(panel);
+			}
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('polls replacement credentials immediately and ignores a late admission from the old knock', async () => {
+		const previous = Promise.withResolvers<unknown>();
+		const current = Promise.withResolvers<unknown>();
+		guestPoll.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+		const onAdmitted = vi.fn();
+		const { rerender } = render(LobbyWaiting, { slug: 'sample', requestId: 1, secret: String(1), onAdmitted });
+		await rerender({ slug: 'sample', requestId: 2, secret: String(2), onAdmitted });
+		expect(guestPoll.mock.calls).toEqual([['sample', 1, String(1)], ['sample', 2, String(2)]]);
+		previous.resolve({ state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' });
+		await previous.promise;
+		expect(onAdmitted).not.toHaveBeenCalled();
+		current.resolve({ state: 'denied' });
+		await vi.waitFor(() => expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('denied'));
 	});
 
 	it('ignores an already pending admission when the waiting component is no longer mounted', async () => {

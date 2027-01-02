@@ -1,7 +1,19 @@
 -- pgTAP: ca_coverage_report.pg — CA-1 C7: gap check + shadowed-rule detector.
--- Read-only: no audit/notify. plan(6).
+-- Read-only: no audit/notify. plan(8).
 BEGIN;
-SELECT plan(6);
+SELECT plan(8);
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$ SELECT ca_coverage_report() $$,
+    '42501', NULL, 'the app cannot inspect policy coverage');
+RESET ROLE;
+GRANT EXECUTE ON FUNCTION public.ca_coverage_report() TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$ SELECT ca_coverage_report() $$,
+    '42501', 'insufficient privilege for worker-only reducer', 'stale grant cannot expose policy coverage');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_worker;
 
 -- ── Setup: clean slate using isolated IDs ─────────────────────────────────────
 -- All seeds live inside the transaction → ROLLBACK cleans up.
@@ -114,5 +126,6 @@ SELECT ok(
     'coverage shadow projection matches canonical, schema-v1, and dual discriminators'
 );
 
+RESET ROLE;
 SELECT finish();
 ROLLBACK;

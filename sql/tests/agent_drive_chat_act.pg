@@ -9,6 +9,9 @@
 --   - Dual-layer audit (agent_audit_log + drive_audit_log / chat_audit_log with agent_grant_id
 --     and intact verify_drive_audit_chain / verify_chat_audit_chain checksums)
 BEGIN;
+-- audit_row_hash_v hashes occurred_at::text. Match agent_pending_action_claim_and_execute
+-- for both fixture writes and full-chain verification.
+SET LOCAL TIME ZONE 'UTC';
 SELECT plan(30);
 
 CREATE TEMP TABLE _act725_fx (

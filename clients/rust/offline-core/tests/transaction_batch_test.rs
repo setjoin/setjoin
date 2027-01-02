@@ -80,6 +80,25 @@ fn batch_commits_atomically_and_counts_changed_rows() {
 }
 
 #[test]
+fn batch_counts_returning_writes_once_and_ignores_interleaved_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = opened_core(&dir);
+    seed_table(&c);
+    let statements = r#"[
+        {"sql": "INSERT INTO ledger (amount) VALUES (10), (20) RETURNING id"},
+        {"sql": "SELECT id FROM ledger"},
+        {"sql": "UPDATE ledger SET amount = 30 WHERE amount = 10 RETURNING amount"},
+        {"sql": "VALUES (1), (2)"},
+        {"sql": "DELETE FROM ledger WHERE amount = 10 RETURNING id"}
+    ]"#;
+    let changed = c
+        .transaction_batch("mail".into(), statements.into(), BUDGET.into())
+        .unwrap();
+    assert_eq!(changed, 3);
+    assert_eq!(ledger_count(&c), 2);
+}
+
+#[test]
 fn batch_runs_through_the_migrated_mail_schema() {
     let dir = tempfile::tempdir().unwrap();
     let c = opened_core(&dir);

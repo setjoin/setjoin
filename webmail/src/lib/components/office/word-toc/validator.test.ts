@@ -27,7 +27,7 @@ describe('Word outline', () => {
 	it.each([
 		{ level: 0 }, { level: 10 }, { level: 1.5 }, { paragraph: 0 }, { paragraph: -1 },
 		{ text: ' \t' }, { page_number: 0 }, { page_number: Number.NaN },
-	])('rejects unsafe navigation data %o', change => {
+	])('rejects invalid navigation data %o', change => {
 		expect(buildOutline([first, { ...second, ...change }])).toBeNull();
 	});
 
@@ -105,6 +105,13 @@ describe('caption cross-references', () => {
 			{ state: 'broken', reason: 'ambiguous' },
 			{ state: 'broken', reason: 'missing' },
 		]);
+	});
+
+	it('rejects unsupported field kinds even when the cache matches a caption property', () => {
+		const invalid = { ...ref, kind: 'target' as CrossReference['kind'], cached: figure.target };
+		const { results, counts } = validateReferences([figure], [invalid, ref]);
+		expect(results[0].check).toEqual({ state: 'broken', reason: 'mismatch' });
+		expect(counts).toEqual({ current: 1, stale: 0, broken: 1, pending: 0 });
 	});
 
 	it('distinguishes missing layout from a missing or outdated page field', () => {

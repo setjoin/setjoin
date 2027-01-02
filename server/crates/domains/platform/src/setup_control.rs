@@ -297,6 +297,7 @@ impl<'a> SetupControlRunner<'a> {
         .map_err(|_| "finish timed out".to_string())
         {
             eprintln!("setjoin-gateway: restore: finish job failed: {e} job_id={job}");
+            hard = Some(e);
         }
         let (status, label) = if hard.is_some() {
             (500, "failed")

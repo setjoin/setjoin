@@ -3,11 +3,13 @@ import { render } from '@testing-library/svelte/svelte5';
 import { fireEvent, waitFor } from '@testing-library/svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { page } from '$app/state';
+import { SvelteURLSearchParams } from 'svelte/reactivity';
 
 import ChatCompliancePage from './+page.svelte';
 import ConfirmDestructive from '$lib/components/ui/ConfirmDestructive.svelte';
 import { computeChatVerdict } from './verdict';
-import { channelDisplayName, retentionLabel, channelCache } from './channels.svelte';
+import { channelDisplayName, retentionLabel } from './channels.svelte';
 import type {
 	ChatChannelRow,
 	ChatRetentionPolicy,
@@ -258,7 +260,6 @@ async function renderPage(manage: boolean, ediscovery = false) {
 describe('chat compliance admin page', () => {
 	beforeEach(() => {
 		resetStores();
-		channelCache.reset();
 	});
 	afterEach(() => {
 		vi.unstubAllGlobals();
@@ -318,6 +319,26 @@ describe('chat compliance admin page', () => {
 		expect(await view.findByText(en['admin.chatCompliance.policy.empty_title'])).toBeTruthy();
 	});
 
+	it.each(['broken', '9007199254740993', '1.5', ''])('never widens an invalid userId=%s into a channel listing', async (userId) => {
+		const { fn } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const url = page.url as { searchParams: URLSearchParams };
+		const previous = url.searchParams;
+		url.searchParams = new SvelteURLSearchParams({ userId });
+		try {
+			const view = await renderPage(true);
+			await fireEvent.click(view.getByText('Channels'));
+			expect(await view.findByRole('alert')).toHaveTextContent('userId');
+			await fireEvent.click(view.getByText('Retry'));
+			expect(fn.mock.calls.some(([input]) =>
+				(input instanceof Request ? input.url : String(input)).includes('/admin/chat-channels')
+			)).toBe(false);
+			expect(view.queryByText('Alice ↔ Bob')).toBeNull();
+		} finally {
+			url.searchParams = previous;
+		}
+	});
+
 	it('a DM row renders participant names, not an empty cell', async () => {
 		const { fn } = makeFetchMock({ channels: [DM_CHANNEL] });
 		vi.stubGlobal('fetch', fn);
@@ -327,6 +348,33 @@ describe('chat compliance admin page', () => {
 		const trigger = getByText('Alice ↔ Bob');
 		expect(trigger.tagName).toBe('BUTTON');
 		expect(trigger.closest('tr')).not.toHaveAttribute('role');
+	});
+
+	it('keeps Save locked after a late preview from a closed editor or a failed refresh', async () => {
+		const { fn, state } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Retention policies'));
+		await fireEvent.click(await view.findByLabelText('Edit'));
+		const pending = Promise.withResolvers<ReturnType<typeof jsonRes>>();
+		fn.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(view.getByText('Preview impact'));
+		await fireEvent.click(view.getByText('Cancel'));
+		await fireEvent.click(view.getByLabelText('Edit'));
+		const save = view.getByRole('button', { name: 'Save' });
+		const preview = view.getByRole('button', { name: 'Preview impact' });
+		expect(preview).toBeEnabled();
+		pending.resolve(jsonRes({ channels: [], totalMessages: 100, totalChannels: 2 }));
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(save).toBeDisabled();
+		await fireEvent.click(preview);
+		await waitFor(() => expect(save).toBeEnabled());
+		fn.mockResolvedValueOnce(jsonRes({}, 500));
+		await fireEvent.click(preview);
+		await waitFor(() => expect(preview).toBeEnabled());
+		expect(save).toBeDisabled();
+		expect(view.queryByText(/500 messages across 3 channels/)).toBeNull();
+		expect(state.updateBodies).toEqual([]);
 	});
 
 	it('a policy edit that shortens retention shows the re-arm warning and re-renders effectiveAt from the response', async () => {
@@ -419,7 +467,6 @@ describe('chat compliance admin page', () => {
 describe('hold toggle posts the right body, including the matter on release', () => {
 	beforeEach(() => {
 		resetStores();
-		channelCache.reset();
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
@@ -507,7 +554,6 @@ describe('hold toggle posts the right body, including the matter on release', ()
 describe('Holds tab — case picker + durable case/custodian hold CRUD (A4b Task 9)', () => {
 	beforeEach(() => {
 		resetStores();
-		channelCache.reset();
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
@@ -520,7 +566,86 @@ describe('Holds tab — case picker + durable case/custodian hold CRUD (A4b Task
 		expect(getByText('Case Beta', { exact: false })).toBeTruthy();
 	});
 
-	it('submitting a custodian hold posts {caseId, custodianUserId, reason}', async () => {
+	it('drops participant names and pending confirmations on session replacement', async () => {
+		const { fn, state } = makeFetchMock({ caseHolds: [{
+			id: 9, caseId: 1, custodianUserId: 2, reason: 'active matter',
+			createdBy: 1, createdAt: '2026-01-01T00:00:00Z', channels: 2,
+		}] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Holds'));
+		await view.findByText(/Bob \(#2\)/);
+		await fireEvent.click(view.getByText('Release', { selector: 'button' }));
+		expect(view.getByRole('dialog')).toBeInTheDocument();
+		state.channels = [];
+		setPerms(true);
+		await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+		expect(await view.findByText(/: #2$/)).toBeTruthy();
+		expect(view.queryByText(/Bob/)).toBeNull();
+		expect(state.releasePosts).toEqual([]);
+	});
+
+	it('requires a positive exact custodian ID and keeps drafts with their case', async () => {
+		const { fn, state } = makeFetchMock({ cases: [...CASES, { id: 3, name: 'Case Gamma', status: 'active' }] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Holds'));
+		const custodian = await view.findByLabelText('Custodian user ID');
+		const reason = view.getByLabelText('Reason');
+		const submit = view.getByText('Place hold', { selector: 'button' });
+		await fireEvent.input(reason, { target: { value: 'Case Alpha only' } });
+		for (const value of ['0', '-1', '1.5', '1e2', '9007199254740993']) {
+			await fireEvent.input(custodian, { target: { value } });
+			expect(submit).toBeDisabled();
+			await fireEvent.submit(submit.closest('form')!);
+		}
+		expect(state.holdPosts).toEqual([]);
+		await fireEvent.input(custodian, { target: { value: '42' } });
+		expect(submit).toBeEnabled();
+		await fireEvent.change(view.getByLabelText('Case'), { target: { value: '3' } });
+		expect(view.getByLabelText('Reason')).toHaveValue('');
+		expect(view.getByLabelText('Custodian user ID')).toHaveValue('');
+		expect(view.getByText('Place hold', { selector: 'button' })).toBeDisabled();
+	});
+
+	it('does not report a failed channel lookup as an empty result', async () => {
+		const { fn } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Holds'));
+		await fireEvent.click(await view.findByLabelText('Channel'));
+		fn.mockResolvedValueOnce(jsonRes({}, 500));
+		await fireEvent.click(view.getByText('Search', { selector: 'button' }));
+		expect(await view.findByRole('alert')).toBeTruthy();
+		expect(view.queryByText(en['admin.chatCompliance.channels.empty'])).toBeNull();
+		fn.mockResolvedValueOnce(jsonRes([]));
+		await fireEvent.click(view.getByText('Search', { selector: 'button' }));
+		expect(await view.findByText(en['admin.chatCompliance.channels.empty'])).toBeTruthy();
+		expect(view.queryByRole('alert')).toBeNull();
+	});
+
+	it('ignores an older holds list after leaving and returning to the same case', async () => {
+		const { fn } = makeFetchMock({ cases: [...CASES, { id: 3, name: 'Case Gamma', status: 'active' }] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Holds'));
+		await view.findByText(en['admin.chatCompliance.holds.empty']);
+		const picker = view.getByLabelText('Case');
+		let finish!: () => void;
+		fn.mockImplementationOnce(() => new Promise(resolve => {
+			finish = () => resolve(jsonRes([], 500));
+		}));
+		await fireEvent.change(picker, { target: { value: '3' } });
+		await fireEvent.change(picker, { target: { value: '1' } });
+		await fireEvent.change(picker, { target: { value: '3' } });
+		await view.findByText(en['admin.chatCompliance.holds.empty']);
+		finish();
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(view.queryByRole('alert')).toBeNull();
+		expect(view.getByText(en['admin.chatCompliance.holds.empty'])).toBeTruthy();
+	});
+
+	it('submitting a custodian hold twice in one tick posts {caseId, custodianUserId, reason} once', async () => {
 		const { fn, state } = makeFetchMock();
 		vi.stubGlobal('fetch', fn);
 		const { getByText, getByLabelText } = await renderPage(true);
@@ -529,13 +654,12 @@ describe('Holds tab — case picker + durable case/custodian hold CRUD (A4b Task
 
 		await fireEvent.input(getByLabelText('Custodian user ID'), { target: { value: '42' } });
 		await fireEvent.input(getByLabelText('Reason'), { target: { value: 'litigation hold' } });
-		await fireEvent.click(getByText('Place hold', { selector: 'button' }));
-
-		await waitFor(() =>
-			expect(
-				state.holdPosts.some((c) => c.caseId === 1 && c.custodianUserId === 42 && c.reason === 'litigation hold')
-			).toBe(true)
-		);
+		const submit = getByText('Place hold', { selector: 'button' });
+		submit.click();
+		submit.click();
+		await waitFor(() => expect(state.holdPosts).toEqual([
+			{ caseId: 1, custodianUserId: 42, reason: 'litigation hold' },
+		]));
 	});
 
 	it('a channel-scoped hold posts {caseId, channelId, reason}', async () => {
@@ -592,7 +716,6 @@ describe('Holds tab — case picker + durable case/custodian hold CRUD (A4b Task
 describe('eDiscovery tab — search → reader → export (A4b Task 10)', () => {
 	beforeEach(() => {
 		resetStores();
-		channelCache.reset();
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
@@ -603,12 +726,110 @@ describe('eDiscovery tab — search → reader → export (A4b Task 10)', () => 
 		expect(queryByText('eDiscovery')).toBeNull();
 	});
 
+	it('returns to Overview when the selected eDiscovery tab loses its grant', async () => {
+		const { fn } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true, true);
+		await fireEvent.click(view.getByText('eDiscovery'));
+		await view.findByText('Case Alpha');
+		setPerms(true);
+		await view.findByText(en['admin.chatCompliance.overview.lastPurgeNone']);
+		expect(view.queryByText('eDiscovery')).toBeNull();
+		expect(view.queryByText('Case Alpha')).toBeNull();
+		setPerms(true, true);
+		await view.findByText('eDiscovery');
+		expect(view.getByText(en['admin.chatCompliance.overview.lastPurgeNone'])).toBeTruthy();
+		expect(fn.mock.calls.filter(([input]) =>
+			/\/chat-ediscovery\/cases/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(1);
+	});
+
 	it('shows the tab and case picker when chat.ediscovery is granted', async () => {
 		const { fn } = makeFetchMock();
 		vi.stubGlobal('fetch', fn);
 		const { getByText } = await renderPage(true, true);
 		await fireEvent.click(getByText('eDiscovery'));
 		await waitFor(() => expect(getByText('Case Alpha')).toBeTruthy());
+	});
+
+	it('rejects a malformed filter as a whole and sends all corrected IDs', async () => {
+		const { fn, state } = makeFetchMock();
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true, true);
+		await fireEvent.click(view.getByText('eDiscovery'));
+		await view.findByText('Case Alpha');
+		await fireEvent.input(view.getByLabelText('Terms'), { target: { value: 'forecast' } });
+		const channels = view.getByLabelText(en['admin.chatCompliance.ediscovery.channelIds_label']);
+		const author = view.getByLabelText(en['admin.chatCompliance.ediscovery.authorId_label']);
+		const search = view.getByText('Search', { selector: 'button' });
+		for (const value of ['bad', '20,bad', '20,,10', '9007199254740993']) {
+			await fireEvent.input(channels, { target: { value } });
+			expect(search).toBeDisabled();
+			await fireEvent.submit(search.closest('form')!);
+		}
+		await fireEvent.input(channels, { target: { value: '20, 10' } });
+		await fireEvent.input(author, { target: { value: '1.5' } });
+		expect(search).toBeDisabled();
+		expect(state.searchPosts).toEqual([]);
+		await fireEvent.input(author, { target: { value: '42' } });
+		await fireEvent.click(search);
+		await waitFor(() => expect(state.searchPosts).toEqual([
+			expect.objectContaining({ caseId: 1, terms: 'forecast', channelIds: [20, 10], authorId: 42 }),
+		]));
+	});
+
+	it('rejects the whole search before an unrequested channel can enter the export', async () => {
+		const { fn } = makeFetchMock({
+			searchResult: {
+				searchId: 1, resultCount: 2,
+				hits: [{
+					messageId: 100, channelId: 20, authorId: 2, createdAt: '2026-01-01T00:00:00Z',
+					deleted: false, matchedIn: ['body'], excerpt: 'requested forecast',
+				}],
+				scheduledHits: [{
+					scheduledActionId: 'sa-1', channelId: 10, authorId: 2, status: 'failed',
+					fireAt: '2026-01-03T00:00:00Z', excerpt: 'unrequested forecast',
+				}],
+			},
+		});
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true, true);
+		await fireEvent.click(view.getByText('eDiscovery'));
+		await view.findByText('Case Alpha');
+		await fireEvent.input(view.getByLabelText('Terms'), { target: { value: 'forecast' } });
+		await fireEvent.input(view.getByLabelText(en['admin.chatCompliance.ediscovery.channelIds_label']), { target: { value: '20' } });
+		await fireEvent.click(view.getByText('Search', { selector: 'button' }));
+		expect(await view.findByRole('alert')).toBeTruthy();
+		expect(view.queryByText(/requested forecast/)).toBeNull();
+		expect(view.queryByText('Export', { selector: 'button' })).toBeNull();
+	});
+
+	it.each([[10, 20], [20, 10]])('rejects reader channel %i and message channel %i for a channel 20 hit', async (channelId, messageChannel) => {
+		const { fn } = makeFetchMock({
+			searchResult: {
+				searchId: 1, resultCount: 1, scheduledHits: [],
+				hits: [{
+					messageId: 100, channelId: 20, authorId: 2, createdAt: '2026-01-01T00:00:00Z',
+					deleted: false, matchedIn: ['body'], excerpt: 'selected forecast',
+				}],
+			},
+			readerResult: {
+				channelId, lastPurgedSeq: 0, purgeActs: [], scheduledRows: [],
+				messages: [{
+					messageId: 100, channelId: messageChannel, authorId: 2, seq: 5, createdAt: '2026-01-01T00:00:00Z',
+					msgType: 'text', body: 'other channel body', revisions: [], reactions: [], attachments: [], poll: null,
+				}],
+			},
+		});
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true, true);
+		await fireEvent.click(view.getByText('eDiscovery'));
+		await view.findByText('Case Alpha');
+		await fireEvent.input(view.getByLabelText('Terms'), { target: { value: 'forecast' } });
+		await fireEvent.click(view.getByText('Search', { selector: 'button' }));
+		await fireEvent.click(await view.findByText('selected forecast'));
+		expect(await view.findByRole('alert')).toBeTruthy();
+		expect(view.queryByText('other channel body')).toBeNull();
 	});
 
 	it('search posts the named fields {caseId, terms, ...}', async () => {
@@ -677,11 +898,20 @@ describe('eDiscovery tab — search → reader → export (A4b Task 10)', () => 
 		expect(getByText(/Scheduled \(Failed\)/)).toBeTruthy();
 	});
 
-	it('opening a hit loads the reader panel', async () => {
+	it('keeps the latest hit in the same channel and retires its reader and export on query edits', async () => {
 		const { fn, state } = makeFetchMock({
 			searchResult: {
 				searchId: 1,
 				hits: [
+					{
+						messageId: 101,
+						channelId: 20,
+						authorId: 2,
+						createdAt: '2026-01-02T00:00:00Z',
+						deleted: false,
+						matchedIn: ['body'],
+						excerpt: 'annual forecast',
+					},
 					{
 						messageId: 100,
 						channelId: 20,
@@ -693,7 +923,7 @@ describe('eDiscovery tab — search → reader → export (A4b Task 10)', () => 
 					},
 				],
 				scheduledHits: [],
-				resultCount: 1,
+				resultCount: 2,
 			},
 			readerResult: {
 				channelId: 20,
@@ -725,9 +955,21 @@ describe('eDiscovery tab — search → reader → export (A4b Task 10)', () => 
 		await fireEvent.click(getByText('Search', { selector: 'button' }));
 		await waitFor(() => expect(getByText(/quarterly forecast/)).toBeTruthy());
 
+		let finish!: () => void;
+		fn.mockImplementationOnce(() => new Promise(resolve => {
+			finish = () => resolve(jsonRes({}, 500));
+		}));
+		await fireEvent.click(getByText('annual forecast'));
 		await fireEvent.click(getByText(/quarterly forecast$/));
 		await waitFor(() => expect(state.readerCalls.length).toBeGreaterThan(0));
 		await waitFor(() => expect(getByText('quarterly forecast body')).toBeTruthy());
+		finish();
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(getByText('quarterly forecast body')).toBeTruthy();
+		expect(getByText('Export', { selector: 'button' })).toBeEnabled();
+		await fireEvent.input(getByLabelText('Terms'), { target: { value: 'another search' } });
+		expect(document.body).not.toHaveTextContent('quarterly forecast');
+		expect(document.body).not.toHaveTextContent(en['admin.chatCompliance.ediscovery.export']);
 	});
 
 	it('a reader response with purgeActs renders the record-floor banner verbatim from i18n', async () => {
@@ -1083,7 +1325,6 @@ describe('computeChatVerdict — the three verdict outcomes, no fourth ⚠ state
 describe('the verdict card renders all three outcomes end to end', () => {
 	beforeEach(() => {
 		resetStores();
-		channelCache.reset();
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
@@ -1111,6 +1352,49 @@ describe('the verdict card renders all three outcomes end to end', () => {
 		truncationDetected: false,
 		anchors: [],
 	};
+
+	it.each(['Alice ↔ Bob', 'general'])('ignores a closed sheet’s late verification after opening %s', async (nextChannel) => {
+		const { fn } = makeFetchMock({ channels: [HELD_CHANNEL, DM_CHANNEL] });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Channels'));
+		await fireEvent.click(await view.findByText('general'));
+		const verify = await view.findByText('Verify chain');
+		let finish!: () => void;
+		fn.mockImplementationOnce(() => new Promise(resolve => {
+			finish = () => resolve(jsonRes(base));
+		}));
+		verify.click();
+		verify.click();
+		await waitFor(() => expect(fn.mock.calls.filter(([input]) =>
+			/\/audit\/verify/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(1));
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+		await fireEvent.click(view.getByText(nextChannel));
+		await view.findByText('Verify chain');
+		await waitFor(() => expect(fn.mock.calls.filter(([input]) =>
+			/\/chat-channels\/\d+\/audit(?:\?|$)/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(2));
+		finish();
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(view.queryByText(/PASS/)).toBeNull();
+		expect(view.queryByRole('alert')).toBeNull();
+	});
+
+	it('withdraws PASS when a retry returns a different channel', async () => {
+		const { fn, state } = makeFetchMock({ channels: [HELD_CHANNEL], verifyResult: base });
+		vi.stubGlobal('fetch', fn);
+		const view = await renderPage(true);
+		await fireEvent.click(view.getByText('Channels'));
+		await fireEvent.click(await view.findByText('general'));
+		await fireEvent.click(await view.findByText('Verify chain'));
+		await view.findByText(/PASS/);
+		state.verifyResult = { ...base, channelId: DM_CHANNEL.id };
+		await fireEvent.click(view.getByText('Verify chain'));
+		expect(await view.findByRole('alert')).toBeTruthy();
+		expect(view.queryByText(/PASS/)).toBeNull();
+	});
 
 	it('PASS renders ✓ PASS and the reconciled neutral sub-line', async () => {
 		const getByText = await openSheetAndVerify({
@@ -1156,7 +1440,6 @@ describe('the verdict card renders all three outcomes end to end', () => {
 describe('a shortening per-channel retention override opens ConfirmDestructive; a lengthening one does not', () => {
 	beforeEach(() => {
 		resetStores();
-		channelCache.reset();
 	});
 	afterEach(() => vi.unstubAllGlobals());
 
@@ -1176,8 +1459,8 @@ describe('a shortening per-channel retention override opens ConfirmDestructive; 
 		await waitFor(() => expect(queryByText(/no grace on a per-channel override/)).toBeTruthy());
 	});
 
-	it('lengthening does not open a confirm — it saves directly', async () => {
-		const { fn, state: _state } = makeFetchMock({ channels: [DM_CHANNEL] });
+	it('saves a longer override directly and requires confirmation to shorten it again', async () => {
+		const { fn, state } = makeFetchMock({ channels: [DM_CHANNEL] });
 		vi.stubGlobal('fetch', fn);
 		const { getByText, getAllByLabelText, queryByText } = await renderPage(true);
 		await fireEvent.click(getByText('Channels'));
@@ -1187,10 +1470,22 @@ describe('a shortening per-channel retention override opens ConfirmDestructive; 
 
 		const input = getAllByLabelText('Retention override (days)')[0] as HTMLInputElement;
 		await fireEvent.input(input, { target: { value: '200' } }); // 200 > 90 -> lengthening
+		state.channels = [{ ...DM_CHANNEL, retentionDays: 200, effectiveRetentionDays: 200 }];
 		await fireEvent.click(getByText('Save override'));
 
 		// No confirm dialog copy should appear.
 		expect(queryByText(/no grace on a per-channel override/)).toBeNull();
+		await waitFor(() => expect(queryByText('Save override')).toBeNull());
+		await waitFor(() => expect(getByText('Alice ↔ Bob')).toBeTruthy());
+		await fireEvent.click(getByText('Alice ↔ Bob'));
+		const reopened = getAllByLabelText('Retention override (days)')[0] as HTMLInputElement;
+		expect(reopened.value).toBe('200');
+		await fireEvent.input(reopened, { target: { value: '120' } });
+		await fireEvent.click(getByText('Save override'));
+		await waitFor(() => expect(queryByText(/no grace on a per-channel override/)).toBeTruthy());
+		expect(fn.mock.calls.filter(([input]) =>
+			/\/chat-channels\/10\/retention/.test(input instanceof Request ? input.url : String(input))
+		)).toHaveLength(1);
 	});
 });
 
@@ -1211,7 +1506,6 @@ describe('pure helpers', () => {
 describe('unavailable 404/503 handling', () => {
 	beforeEach(() => {
 		resetStores();
-		channelCache.reset();
 	});
 	afterEach(() => {
 		setLocale('en');

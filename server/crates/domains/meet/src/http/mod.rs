@@ -11,8 +11,8 @@ pub use c::registry;
 use crate::livekit::{parse_uuid, parse_webhook, GrantSpec, LiveKit, WEBHOOK_MAX_BODY};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
-use setjoin_pg::StatementFailure;
-use std::collections::{BTreeMap, HashMap};
+use setjoin_pg::{AuthDb, StatementFailure, Type};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -60,23 +60,78 @@ pub trait PublicMeetExecutor: Send + Sync {
 /// Go's `admittedMintFence`: the first admitted mint per join request opens a
 /// 15 minute window; a full store of live windows refuses new first mints.
 #[derive(Default)]
-pub struct MintFence(Mutex<HashMap<i64, Instant>>);
+pub struct MintFence(Mutex<MintWindows>);
+
+#[derive(Default)]
+struct MintWindows {
+    first: BTreeMap<i64, Instant>,
+    retired_through: i64,
+}
 
 impl MintFence {
     pub fn allow(&self, request: i64) -> bool {
-        let at = Instant::now();
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(first) = open.get(&request) {
-            return at.duration_since(*first) <= ADMITTED_WINDOW;
-        }
-        if open.len() >= MAX_WINDOWS {
-            open.retain(|_, first| at.duration_since(*first) <= ADMITTED_WINDOW);
-            if open.len() >= MAX_WINDOWS {
-                return false;
+        Self::allow_at(&mut open, request, Instant::now())
+    }
+
+    fn mint(
+        &self,
+        request: i64,
+        livekit: &LiveKit,
+        spec: &GrantSpec,
+    ) -> Result<Option<(String, String)>, ()> {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        open.issue_at(request, Instant::now(), || {
+            livekit.mint(spec).map_err(|_| ())
+        })
+    }
+
+    fn allow_at(open: &mut MintWindows, request: i64, at: Instant) -> bool {
+        matches!(open.issue_at(request, at, || Ok(())), Ok(Some(())))
+    }
+}
+
+impl MintWindows {
+    fn issue_at<T>(
+        &mut self,
+        request: i64,
+        at: Instant,
+        issue: impl FnOnce() -> Result<T, ()>,
+    ) -> Result<Option<T>, ()> {
+        if let Some(&first) = self.first.get(&request) {
+            if at
+                .checked_duration_since(first)
+                .is_none_or(|age| age >= ADMITTED_WINDOW)
+            {
+                return Ok(None);
             }
+            return issue().map(Some);
         }
-        open.insert(request, at);
-        true
+        if request <= self.retired_through {
+            return Ok(None);
+        }
+        // Reclaim only the lowest expired ID under pressure. Unknown IDs at or
+        // below that floor must fail closed, but live windows remain usable.
+        let retire = if self.first.len() >= MAX_WINDOWS {
+            let expired = self.first.iter().find_map(|(&id, &first)| {
+                at.checked_duration_since(first)
+                    .filter(|age| *age >= ADMITTED_WINDOW)
+                    .map(|_| id)
+            });
+            let Some(id) = expired else {
+                return Ok(None);
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let result = issue()?;
+        if let Some(id) = retire {
+            self.first.remove(&id);
+            self.retired_through = self.retired_through.max(id);
+        }
+        self.first.insert(request, at);
+        Ok(Some(result))
     }
 }
 
@@ -475,6 +530,12 @@ pub(crate) fn number_field(fields: &Fields, key: &str) -> Result<i64, ()> {
     Ok(value)
 }
 
+fn breakout_count(fields: &Fields) -> Result<i64, ()> {
+    let count = number_field(fields, "count")?;
+    // Keep the reducer's checks in order even when the int4 cast would overflow.
+    Ok(i64::from(i32::try_from(count).unwrap_or(-1)))
+}
+
 pub(crate) fn optional_field<T: serde::de::DeserializeOwned>(
     fields: &Fields,
     key: &str,
@@ -552,9 +613,10 @@ fn new_meeting(fields: &Fields) -> Result<crate::NewMeeting, ()> {
             let b = text.as_bytes();
             let strict =
                 b.get(10) == Some(&b'T') && !text.contains(['t', 'z']) && !text.contains(":60");
-            if !strict || text.parse::<jiff::Timestamp>().is_err() {
+            if !strict {
                 return Err(());
             }
+            setjoin_contracts::rfc3339::parse_strict(text).map_or(Err(()), |_| Ok(()))?;
         }
         Ok(value)
     };
@@ -646,20 +708,19 @@ pub(crate) fn failure(
         "BZ283" => (422, Some("local-capture-invalid"), "unprocessable"),
         "BZ284" => (403, Some("local-package-not-admitted"), "forbidden"),
         // Class-only projection: no slug table entry, so no type or code.
-        "BZ215" => (403, None, "forbidden"),
+        "BZ215" | "BZ219" | "BZ234" => (403, None, "forbidden"),
         _ => return problem(500, "request failed", path, scheme, id, language),
     };
     match slug {
-        Some(slug) => meet_problem(status, detail, slug, code, path, scheme, id, language),
+        Some(slug) => meet_problem(status, detail, (slug, code), path, scheme, id, language),
         None => problem(status, detail, path, scheme, id, language),
     }
 }
 
-pub(crate) fn meet_problem(
+fn meet_problem(
     status: u16,
     detail: &str,
-    slug: &str,
-    code: &str,
+    (slug, code): (&str, &str),
     path: &str,
     scheme: &'static str,
     id: String,
@@ -676,31 +737,7 @@ pub(crate) fn meet_problem(
     response
 }
 
-fn committed<T>(
-    outcome: setjoin_pg::CommandOutcome<T, StatementFailure>,
-    path: &str,
-    scheme: &'static str,
-    id: String,
-    language: &str,
-) -> Result<T, Response<Body>> {
-    match outcome {
-        setjoin_pg::CommandOutcome::Committed(v) => Ok(v),
-        setjoin_pg::CommandOutcome::Unknown { .. } => Err(problem(
-            503,
-            "meet command outcome unknown",
-            path,
-            scheme,
-            id,
-            language,
-        )),
-        setjoin_pg::CommandOutcome::RolledBack(error) => Err(match &error {
-            setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => {
-                failure(e, path, scheme, id, language)
-            }
-            _ => problem(500, "request failed", path, scheme, id, language),
-        }),
-    }
-}
+type RouteResult<T> = Result<T, Box<Response<Body>>>;
 
 /// An authenticated, entitled, LiveKit-configured request for the routes that
 /// call the room controller. The verified user is the only identity.
@@ -720,15 +757,17 @@ pub(crate) struct Authed<'a> {
 struct Envelope {
     #[serde(rename = "roomName")]
     room_name: String,
+    #[serde(rename = "myBreakoutId")]
+    my_breakout_id: Option<i64>,
 }
 
-async fn evict_ended_rooms<'a, F>(
+async fn evict_ended_rooms<'a, F, E>(
     parent: &'a str,
     children: &'a Result<Vec<String>, StatementFailure>,
     mut delete: impl FnMut(&'a str) -> F,
 ) -> Result<(), ()>
 where
-    F: std::future::Future<Output = Result<(), ()>> + Send,
+    F: std::future::Future<Output = Result<(), E>> + Send,
 {
     let mut result = Ok(());
     match children {
@@ -746,62 +785,104 @@ where
         }
     }
     // Always attempt the parent, even when child cleanup was incomplete.
-    delete(parent).await.and(result)
+    delete(parent).await.map_err(|_| ()).and(result)
 }
 
 impl Authed<'_> {
-    pub(crate) fn problem(&self, status: u16, detail: &str) -> Response<Body> {
-        problem(
+    fn problem(&self, status: u16, detail: &str) -> Box<Response<Body>> {
+        Box::new(problem(
             status,
             detail,
             self.path,
             self.scheme,
             self.id.clone(),
             self.language,
-        )
+        ))
     }
 
-    pub(crate) fn plain(&self, status: u16, detail: &str) -> Response<Body> {
-        plain(status, detail, self.scheme, self.id.clone())
-    }
-
-    pub(crate) fn commit<T>(
+    fn meet_problem(
         &self,
-        outcome: setjoin_pg::CommandOutcome<T, StatementFailure>,
-    ) -> Result<T, Response<Body>> {
-        committed(
-            outcome,
+        status: u16,
+        detail: &str,
+        slug: &str,
+        code: &str,
+    ) -> Box<Response<Body>> {
+        Box::new(meet_problem(
+            status,
+            detail,
+            (slug, code),
             self.path,
             self.scheme,
             self.id.clone(),
             self.language,
-        )
+        ))
+    }
+
+    fn plain(&self, status: u16, detail: &str) -> Box<Response<Body>> {
+        Box::new(plain(status, detail, self.scheme, self.id.clone()))
+    }
+
+    fn failure(&self, error: &StatementFailure) -> Box<Response<Body>> {
+        Box::new(failure(
+            error,
+            self.path,
+            self.scheme,
+            self.id.clone(),
+            self.language,
+        ))
+    }
+
+    fn commit<T>(
+        &self,
+        outcome: setjoin_pg::CommandOutcome<T, StatementFailure>,
+    ) -> RouteResult<T> {
+        match outcome {
+            setjoin_pg::CommandOutcome::Committed(v) => Ok(v),
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Err(self.problem(503, "meet command outcome unknown"))
+            }
+            setjoin_pg::CommandOutcome::RolledBack(error) => Err(match &error {
+                setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => {
+                    self.failure(e)
+                }
+                _ => self.problem(500, "request failed"),
+            }),
+        }
+    }
+
+    fn operation(&self) -> RouteResult<[u8; 16]> {
+        random_16().ok_or_else(|| self.problem(500, "request failed"))
+    }
+
+    fn id_of(&self, text: &str, what: &str) -> RouteResult<i64> {
+        text.parse::<i64>()
+            .map_err(|_| self.problem(400, &format!("invalid {what} id")))
     }
 
     /// A raw reducer JSON value in Go's compact form with a trailing newline.
     pub(crate) fn json(&self, status: u16, raw: &str) -> Response<Body> {
         match setjoin_http_wire::input::compact_json(raw) {
             Some(body) => json_reply(status, body + "\n", self.scheme, self.id.clone()),
-            None => self.problem(500, "request failed"),
+            None => *self.problem(500, "request failed"),
         }
     }
 
-    pub(crate) fn grant(&self, text: &str) -> Result<GrantSpec, Response<Body>> {
+    pub(crate) fn grant(&self, text: &str) -> RouteResult<GrantSpec> {
         serde_json::from_str::<Option<GrantSpec>>(text)
             .map(Option::unwrap_or_default)
             .map_err(|_| self.plain(500, "internal error"))
     }
 
-    pub(crate) fn mint(&self, spec: &GrantSpec) -> Result<(String, String), Response<Body>> {
-        self.livekit
-            .mint(spec)
-            .map_err(|()| self.plain(500, "internal error"))
-    }
-
-    pub(crate) async fn fields(&self, r: &mut Request<Body>) -> Result<Fields, Response<Body>> {
-        body_fields(r)
-            .await
-            .map_err(|err| body_error(err, self.path, self.scheme, self.id.clone(), self.language))
+    pub(crate) async fn fields(&self, r: &mut Request<Body>) -> RouteResult<Fields> {
+        body_fields(r).await.map_err(|err| {
+            Box::new(body_error(
+                err,
+                self.path,
+                self.scheme,
+                self.id.clone(),
+                self.language,
+            ))
+        })
     }
 
     async fn run(
@@ -812,7 +893,8 @@ impl Authed<'_> {
         mut r: Request<Body>,
     ) -> Response<Body> {
         match self.dispatch(kind, meeting, request, &mut r).await {
-            Ok(reply) | Err(reply) => reply,
+            Ok(reply) => reply,
+            Err(reply) => *reply,
         }
     }
 
@@ -822,14 +904,10 @@ impl Authed<'_> {
         meeting: &str,
         request: Option<&str>,
         r: &mut Request<Body>,
-    ) -> Result<Response<Body>, Response<Body>> {
+    ) -> RouteResult<Response<Body>> {
         let (factory, user, livekit) = (self.factory, self.user, self.livekit);
-        let operation = || random_16().ok_or_else(|| self.problem(500, "request failed"));
-        let meeting_id = || {
-            meeting
-                .parse::<i64>()
-                .map_err(|_| self.problem(400, "invalid meeting id"))
-        };
+        let operation = || self.operation();
+        let meeting_id = || self.id_of(meeting, "meeting");
         let compact = |raw: &str| {
             setjoin_http_wire::input::compact_json(raw)
                 .ok_or_else(|| self.problem(500, "request failed"))
@@ -853,7 +931,18 @@ impl Authed<'_> {
                 if created.is_err() {
                     return Err(self.plain(502, "could not prepare the meeting room"));
                 }
-                let (token, expires) = self.mint(&spec)?;
+                let (token, expires) = self.commit(
+                    crate::mint_join(
+                        factory,
+                        user,
+                        meeting,
+                        crate::MintTarget::Assigned(parsed.my_breakout_id),
+                        &spec,
+                        livekit,
+                        operation()?,
+                    )
+                    .await,
+                )?;
                 Ok(json_reply(
                     200,
                     format!(
@@ -905,18 +994,8 @@ impl Authed<'_> {
             }
             Kind::Knock => {
                 let meeting = meeting_id()?;
-                let not_found = || {
-                    meet_problem(
-                        404,
-                        "meeting not found",
-                        "not-found",
-                        "BZ185",
-                        self.path,
-                        self.scheme,
-                        self.id.clone(),
-                        self.language,
-                    )
-                };
+                let not_found =
+                    || self.meet_problem(404, "meeting not found", "not-found", "BZ185");
                 let (slug, name) = match crate::knock_lookup(factory, user, meeting).await {
                     Ok(Some(found)) => found,
                     Ok(None) => return Err(not_found()),
@@ -957,7 +1036,7 @@ impl Authed<'_> {
                 let meeting = meeting_id()?;
                 let fields = self.fields(r).await?;
                 let invalid = |()| self.problem(400, "invalid JSON");
-                let count = number_field(&fields, "count").map_err(invalid)?;
+                let count = breakout_count(&fields).map_err(invalid)?;
                 let titles = strings_field(&fields, "titles").map_err(invalid)?;
                 let auto = bool_field(&fields, "autoAssign").map_err(invalid)?;
                 let out = self.commit(
@@ -1050,7 +1129,18 @@ impl Authed<'_> {
                 {
                     return Err(self.plain(502, "could not prepare the breakout room"));
                 }
-                let (token, expires) = self.mint(&spec)?;
+                let (token, expires) = self.commit(
+                    crate::mint_join(
+                        factory,
+                        user,
+                        meeting,
+                        crate::MintTarget::Breakout(breakout),
+                        &spec,
+                        livekit,
+                        operation()?,
+                    )
+                    .await,
+                )?;
                 Ok(json_reply(
                     200,
                     format!(
@@ -1367,13 +1457,35 @@ pub async fn handle_public(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let out = match exec.public_lobby_poll(&slug, request, &secret).await {
-        Ok(out) => out,
-        Err(e) => return failure(&e, &path, scheme, id, language),
-    };
-    match strip_and_mint(livekit, mints, request, &out) {
+    // The executor's autocommit poll would release meeting_activity_lock
+    // before signing. Decode and sign inside one request-credential transaction.
+    let poll = AuthDb::app_only(factory.app_pool().clone())
+        .run_protocol_tx_contract(
+            &crate::sql::PUBLIC_POLL,
+            &[
+                (&slug, Type::TEXT),
+                (&request, Type::INT8),
+                (&secret, Type::TEXT),
+            ],
+            |rows| {
+                let out = crate::decode_text0(rows)?;
+                strip_and_mint(livekit, mints, request, &out).map_err(|()| crate::invalid_result())
+            },
+        )
+        .await;
+    poll_reply(poll, &path, scheme, id, language)
+}
+
+fn poll_reply(
+    poll: Result<String, StatementFailure>,
+    path: &str,
+    scheme: &'static str,
+    id: String,
+    language: &str,
+) -> Response<Body> {
+    match poll {
         Ok(body) => json_reply(200, body, scheme, id),
-        Err(()) => plain(500, "internal error", scheme, id),
+        Err(e) => failure(&e, path, scheme, id, language),
     }
 }
 
@@ -1386,18 +1498,32 @@ pub(crate) fn strip_and_mint(
     out: &str,
 ) -> Result<String, ()> {
     use serde_json::value::RawValue;
-    let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str::<Option<_>>(out)
-        .map_err(|_| ())?
-        .unwrap_or_default();
+    use setjoin_http_wire::input::{parse_json, Object};
+    let mut fields: BTreeMap<String, Box<RawValue>> = parse_json(out.as_bytes()).map_err(|_| ())?;
+    let state: String =
+        serde_json::from_str(fields.get("state").ok_or(())?.get()).map_err(|_| ())?;
+    // Only this handler may supply media credentials, and only for an admitted poll.
+    if fields.contains_key("token") || (state == "admitted") != fields.contains_key("grant") {
+        return Err(());
+    }
     let mut extra: BTreeMap<&str, String> = BTreeMap::new();
     if let Some(grant) = fields.remove("grant") {
-        if !mints.allow(request) {
-            return Ok("{\"state\":\"expired\"}\n".into());
+        let Object(spec): Object<GrantSpec> = serde_json::from_str(grant.get()).map_err(|_| ())?;
+        let member = spec
+            .identity
+            .strip_prefix("u:")
+            .and_then(|id| id.parse::<i64>().ok())
+            .is_some_and(|id| id > 0 && spec.identity == format!("u:{id}"));
+        if request <= 0
+            || (!member && spec.identity != format!("g:{request}"))
+            || spec.room_admin
+            || spec.hidden
+        {
+            return Err(());
         }
-        let spec: GrantSpec = serde_json::from_str::<Option<GrantSpec>>(grant.get())
-            .map_err(|_| ())?
-            .unwrap_or_default();
-        let (token, expires) = livekit.mint(&spec)?;
+        let Some((token, expires)) = mints.mint(request, livekit, &spec)? else {
+            return Ok("{\"state\":\"expired\"}\n".into());
+        };
         extra.insert("token", serde_json::Value::String(token).to_string());
         extra.insert("wsPath", "\"/rtc\"".into());
         extra.insert("expiresAt", serde_json::Value::String(expires).to_string());
@@ -1472,9 +1598,202 @@ pub async fn handle_authorized(
 
 #[cfg(test)]
 mod tests {
-    use super::{api_mount_rejected, evict_ended_rooms, failure, StatementFailure};
+    use super::{
+        api_mount_rejected, evict_ended_rooms, failure, strip_and_mint, LiveKit, MintFence,
+        StatementFailure, ADMITTED_WINDOW,
+    };
     use http_body_util::BodyExt;
-    use serde_json::Value;
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn meeting_schedule_rejects_temporal_extensions_and_preserves_rfc3339_offsets() {
+        let decode = |body: Value| {
+            let fields = super::decode_fields(body.to_string().as_bytes())?;
+            super::new_meeting(&fields)
+        };
+        for time in [
+            "2026-01-02T03:04:05Z[UTC]",
+            "2026-01-02T03:04:05+01",
+            "2026-01-02T03:04:05+01:30:15",
+        ] {
+            assert!(decode(json!({"scheduledStart": time})).is_err(), "{time}");
+            assert!(decode(json!({"scheduledEnd": time})).is_err(), "{time}");
+        }
+        let start = "2026-01-02T03:04:05.125+01:30";
+        let end = "2026-01-02T04:04:05Z";
+        let meeting = decode(json!({"scheduledStart": start, "scheduledEnd": end})).unwrap();
+        assert_eq!(meeting.start.as_deref(), Some(start));
+        assert_eq!(meeting.end.as_deref(), Some(end));
+    }
+
+    #[test]
+    fn breakout_count_preserves_int4_values_and_rejects_overflow_without_wrapping() {
+        let count = |value: i64| {
+            let fields = super::decode_fields(json!({"count": value}).to_string().as_bytes())?;
+            super::breakout_count(&fields)
+        };
+        let (min, max) = (i64::from(i32::MIN), i64::from(i32::MAX));
+        for value in [min, 0, 2, 20, max] {
+            assert_eq!(count(value), Ok(value));
+        }
+        for value in [i64::MIN, min - 1, max + 1, (1_i64 << 32) + 2, i64::MAX] {
+            assert_eq!(count(value), Ok(-1));
+        }
+    }
+
+    #[test]
+    fn refreshed_grant_must_match_the_prepared_room_and_actor() {
+        let grant = || super::GrantSpec {
+            identity: "u:7".into(),
+            room: "child".into(),
+            room_admin: true,
+            ttl_seconds: 60,
+            ..Default::default()
+        };
+        let prepared = grant();
+        let check = |current| crate::checked_grant(7, &prepared, &current, true);
+        assert!(check(grant()).is_ok());
+        assert!(crate::checked_grant(7, &prepared, &grant(), false).is_err());
+        for room in ["main", "another-child"] {
+            let mut moved = grant();
+            moved.room = room.into();
+            assert!(check(moved).is_err());
+        }
+        let mut demoted = grant();
+        demoted.room_admin = false;
+        assert!(check(demoted).is_err());
+        let mut other = grant();
+        other.identity = "u:8".into();
+        assert!(check(other).is_err());
+    }
+
+    #[tokio::test]
+    async fn revoked_lobby_repoll_returns_bare_state_with_http_200() {
+        let key = format!("{:x}", u128::from_be_bytes(super::random_16().unwrap()));
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mints = MintFence::default();
+        let admitted = json!({
+            "state": "admitted",
+            "grant": {"room": "main", "identity": "g:7", "ttlSeconds": 900}
+        });
+        strip_and_mint(&livekit, &mints, 7, &admitted.to_string()).unwrap();
+        for state in ["expired", "denied"] {
+            let bare = json!({"state": state});
+            let poll = strip_and_mint(&livekit, &mints, 7, &bare.to_string())
+                .map_err(|()| crate::invalid_result());
+            let reply = super::poll_reply(poll, "/meet", "https", "meet".into(), "en");
+            assert_eq!(reply.status(), 200);
+            let raw = reply.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(raw.as_ref(), format!("{bare}\n").as_bytes());
+        }
+    }
+
+    #[test]
+    fn failed_lobby_mint_neither_opens_nor_resets_the_window() {
+        let key = format!("{:x}", u128::from_be_bytes(super::random_16().unwrap()));
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mints = MintFence::default();
+        let poll = |ttl: i64| {
+            let body = json!({
+                "state": "admitted",
+                "grant": {"room": "main", "identity": "g:7", "ttlSeconds": ttl}
+            });
+            strip_and_mint(&livekit, &mints, 7, &body.to_string())
+        };
+        for ttl in [0, i64::MAX / 2, i64::MAX] {
+            assert!(poll(ttl).is_err());
+            assert!(mints.0.lock().unwrap().first.is_empty());
+        }
+        assert!(poll(900).is_ok());
+        let first = mints.0.lock().unwrap().first[&7];
+        assert!(poll(0).is_err());
+        assert_eq!(mints.0.lock().unwrap().first[&7], first);
+    }
+
+    #[test]
+    fn lobby_repoll_never_extends_the_first_mint_or_includes_the_deadline() {
+        let mut open = Default::default();
+        let first = Instant::now();
+        let deadline = first + ADMITTED_WINDOW;
+        assert!(MintFence::allow_at(&mut open, 7, first));
+        assert!(MintFence::allow_at(
+            &mut open,
+            7,
+            deadline - Duration::from_nanos(1)
+        ));
+        assert!(!MintFence::allow_at(&mut open, 7, deadline));
+        assert!(MintFence::allow_at(&mut open, 8, deadline));
+        assert_eq!(open.first[&7], first);
+    }
+
+    #[test]
+    fn lobby_capacity_reuse_cannot_reopen_an_expired_window() {
+        let mut open = super::MintWindows::default();
+        let first = Instant::now();
+        let deadline = first + ADMITTED_WINDOW;
+        let last = i64::try_from(super::MAX_WINDOWS).unwrap() + 1;
+        for request in 3..=last {
+            assert!(MintFence::allow_at(&mut open, request, first));
+        }
+        let later = first + Duration::from_secs(1);
+        assert!(MintFence::allow_at(&mut open, 1, later));
+        assert!(!MintFence::allow_at(&mut open, 2, later));
+        assert_eq!(open.issue_at(2, deadline, || Err::<(), _>(())), Err(()));
+        assert_eq!(open.retired_through, 0);
+        assert_eq!(open.first[&3], first);
+        assert!(MintFence::allow_at(&mut open, 2, deadline));
+        assert_eq!(open.first.len(), super::MAX_WINDOWS);
+        assert!(!MintFence::allow_at(&mut open, 3, deadline));
+        assert!(MintFence::allow_at(&mut open, 1, deadline));
+        assert_eq!(open.first[&1], later);
+        let later_deadline = later + ADMITTED_WINDOW;
+        assert!(!MintFence::allow_at(&mut open, 1, later_deadline));
+        assert!(MintFence::allow_at(&mut open, last + 1, later_deadline));
+        assert!(!MintFence::allow_at(&mut open, 3, later_deadline));
+    }
+
+    #[test]
+    fn lobby_only_mints_for_an_admitted_poll_with_a_bound_identity() {
+        let key = format!("{:x}", u128::from_be_bytes(super::random_16().unwrap()));
+        let livekit = LiveKit::new("test", &key, "", false, false);
+        let mints = MintFence::default();
+        let poll = |body: Value| strip_and_mint(&livekit, &mints, 7, &body.to_string());
+        let mut grant = json!({
+            "room": "00000000-0000-4000-8000-000000000001",
+            "identity": "g:7",
+            "ttlSeconds": 900
+        });
+        for state in ["pending", "denied", "expired"] {
+            let bare = json!({"state": state});
+            assert_eq!(poll(bare.clone()).unwrap(), format!("{bare}\n"));
+            assert!(poll(json!({"state": state, "grant": grant})).is_err());
+            assert!(poll(json!({"state": state, "token": "stale"})).is_err());
+        }
+        assert!(poll(json!({"state": "admitted"})).is_err());
+        let ambiguous = format!(r#"{{"state":"denied","state":"admitted","grant":{grant}}}"#);
+        assert!(strip_and_mint(&livekit, &mints, 7, &ambiguous).is_err());
+        for flag in ["roomAdmin", "hidden"] {
+            let mut privileged = grant.clone();
+            privileged[flag] = json!(true);
+            assert!(poll(json!({"state": "admitted", "grant": privileged})).is_err());
+        }
+        for identity in ["g:8", "u:0", "cc:7", ""] {
+            grant["identity"] = json!(identity);
+            assert!(poll(json!({"state": "admitted", "grant": grant})).is_err());
+        }
+        assert!(mints.0.lock().unwrap().first.is_empty());
+        for (request, identity) in [(7, "g:7"), (8, "u:42")] {
+            grant["identity"] = json!(identity);
+            let admitted = json!({"state": "admitted", "grant": grant});
+            let body = strip_and_mint(&livekit, &mints, request, &admitted.to_string()).unwrap();
+            let reply: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["state"], "admitted");
+            assert!(reply.get("grant").is_none());
+            assert!(!reply["token"].as_str().unwrap().is_empty());
+            assert_eq!(reply["wsPath"], "/rtc");
+        }
+    }
 
     #[tokio::test]
     async fn meeting_end_attempts_every_room_and_retains_any_failure() {
@@ -1500,7 +1819,7 @@ mod tests {
         let mut calls = Vec::new();
         let result = evict_ended_rooms("main", &Err(crate::invalid_result()), |room| {
             calls.push(room.to_owned());
-            std::future::ready(Ok(()))
+            std::future::ready(Ok::<(), ()>(()))
         })
         .await;
         assert_eq!(calls, ["main"]);
@@ -1559,6 +1878,8 @@ mod tests {
     async fn unclassified_meet_errors_do_not_expose_database_messages() {
         for (code, status, detail) in [
             (Some("BZ215"), 403, "forbidden"),
+            (Some("BZ219"), 403, "forbidden"),
+            (Some("BZ234"), 403, "forbidden"),
             (Some("XX000"), 500, "request failed"),
             (None, 500, "request failed"),
         ] {

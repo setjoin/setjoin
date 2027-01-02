@@ -2,10 +2,10 @@
 
 <script lang="ts">
 	import { Button } from '$lib/components/ui';
-	import ErrorDetailsDisclosure from '$lib/components/ErrorDetailsDisclosure.svelte';
+	import { loadErrorDetails } from './deferredViews';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
-	import { extractSafeErrorDetails } from '$lib/errors';
+	import { extractSafeErrorDetails, formatSafeErrorDetails } from '$lib/errors';
 
 	let {
 		error = null,
@@ -73,11 +73,28 @@
 			{/if}
 		</div>
 
-		<ErrorDetailsDisclosure {details} />
+		{#if details.requestId || details.status !== undefined || details.code}
+			{#await loadErrorDetails()}
+				<span aria-busy="true">{t('common.loading')}</span>
+			{:then Disclosure}
+				<Disclosure.default {details} />
+			{:catch}
+				<!-- The recovery controls and safe reference still work offline. -->
+				<details>
+					<summary>{t('errors.details.toggle')}</summary>
+					<code>{formatSafeErrorDetails(details)}</code>
+				</details>
+			{/await}
+		{/if}
 	</div>
 </div>
 
 <style>
+	.sj-error-fallback code {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
 	.sj-error-fallback {
 		display: flex;
 		align-items: center;

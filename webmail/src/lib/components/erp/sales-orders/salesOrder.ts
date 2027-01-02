@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 interface CompanyScope {
 	readonly tenantId: string;
 	readonly companyId: string;
@@ -46,76 +48,103 @@ export interface SalesOrderInput {
 export type ConfirmationRequest = Pick<FulfillmentLink, 'orderId' | 'deliveryId' | 'invoiceId'>;
 
 function validId(value: string): boolean {
-	return typeof value === 'string' && value.length > 0 && value.trim() === value;
+	return typeof value === 'string' && value.trim() === value &&
+		/[^\s\p{Default_Ignorable_Code_Point}]/u.test(value) &&
+		!/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(value);
 }
 
-function inScope(access: SalesAccess, record: CompanyScope): boolean {
-	return record.tenantId === access.tenantId && record.companyId === access.companyId;
+function inScope(tenantId: string, companyId: string, record: CompanyScope): boolean {
+	return record.tenantId === tenantId && record.companyId === companyId;
 }
 
 function validDate(day: string): boolean {
-	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
-	const date = new Date(day + 'T00:00:00Z');
+	if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0000')) return false;
+	const date = new SvelteDate(day + 'T00:00:00Z');
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
 }
 
 function blocked(state: 'off' | 'unavailable' | 'notDraft' | 'unlinked' | 'invalid') {
-	return { state, review: null, request: null };
+	return { result: { state, review: null, request: null }, confirmationKey: null };
+}
+
+export function validateSalesOrder(input: SalesOrderInput) {
+	return reviewSalesOrder(input).result;
 }
 
 /** A profitable line cannot offset a loss on another line for the cost-floor check. */
-export function validateSalesOrder({ enabled, access, order, fulfillment }: SalesOrderInput) {
+export function reviewSalesOrder({ enabled, access, order, fulfillment }: SalesOrderInput) {
 	if (enabled !== true) return blocked('off');
+	if (access?.canConfirm !== true || access.revoked !== false) return blocked('unavailable');
+	const { tenantId, companyId, identityKey, sessionGeneration } = access;
 	if (
-		access?.canConfirm !== true || access.revoked !== false ||
-		!validId(access.tenantId) || !validId(access.companyId) || !validId(access.identityKey) ||
-		!Number.isSafeInteger(access.sessionGeneration) || access.sessionGeneration < 0 ||
-		!order || order.revoked !== false || !inScope(access, order) || !validId(order.orderId) ||
-		(fulfillment && fulfillment.revoked !== false)
+		!validId(tenantId) || !validId(companyId) || !validId(identityKey) ||
+		!Number.isSafeInteger(sessionGeneration) || sessionGeneration < 0 ||
+		!order || order.revoked !== false || !inScope(tenantId, companyId, order)
 	) return blocked('unavailable');
+	const { orderId } = order;
+	if (!validId(orderId)) return blocked('unavailable');
+	const linked = !!fulfillment && inScope(tenantId, companyId, fulfillment) && fulfillment.orderId === orderId;
+	if (linked && fulfillment.revoked !== false) return blocked('unavailable');
 	if (order.status !== 'draft') return blocked('notDraft');
+	if (!linked) return blocked('unlinked');
+	const { deliveryId, deliveryDate, invoiceId } = fulfillment;
 	if (
-		!fulfillment || !inScope(access, fulfillment) || fulfillment.orderId !== order.orderId ||
-		!validId(fulfillment.deliveryId) || !validDate(fulfillment.deliveryDate) ||
-		(fulfillment.invoiceId !== undefined && !validId(fulfillment.invoiceId))
+		!validId(deliveryId) || !validDate(deliveryDate) ||
+		(invoiceId !== undefined && !validId(invoiceId))
 	) return blocked('unlinked');
 
+	const { currency, lines } = order;
+	const lineCount = Array.isArray(lines) ? lines.length : 0;
 	if (
-		typeof order.currency !== 'string' || !/^[A-Z]{3}$/.test(order.currency) ||
-		!Array.isArray(order.lines) || order.lines.length === 0
+		typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency) ||
+		!Number.isSafeInteger(lineCount) || lineCount <= 0
 	) return blocked('invalid');
 
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
+	const lineRefs: SalesOrderLine[] = [];
+	const checkedLines: [string, number, number, number][] = [];
 	const belowCostLines: string[] = [];
 	let revenueMinor = 0n;
 	let costMinor = 0n;
-	for (const line of order.lines) {
+	for (let index = 0; index < lineCount; index++) {
+		const line = lines[index];
+		if (!line) return blocked('invalid');
+		const { lineId, quantity, unitPriceMinor, unitCostMinor } = line;
 		if (
-			!line || !validId(line.lineId) || seen.has(line.lineId) ||
-			!Number.isSafeInteger(line.quantity) || line.quantity <= 0 ||
-			!Number.isSafeInteger(line.unitPriceMinor) || line.unitPriceMinor < 0 ||
-			!Number.isSafeInteger(line.unitCostMinor) || line.unitCostMinor < 0
+			!validId(lineId) || seen.has(lineId) ||
+			!Number.isSafeInteger(quantity) || quantity <= 0 ||
+			!Number.isSafeInteger(unitPriceMinor) || unitPriceMinor < 0 ||
+			!Number.isSafeInteger(unitCostMinor) || unitCostMinor < 0
 		) return blocked('invalid');
 
-		seen.add(line.lineId);
-		const quantity = BigInt(line.quantity);
-		const price = BigInt(line.unitPriceMinor);
-		const cost = BigInt(line.unitCostMinor);
-		revenueMinor += quantity * price;
-		costMinor += quantity * cost;
-		if (price < cost) belowCostLines.push(line.lineId);
+		seen.add(lineId);
+		lineRefs.push(line);
+		checkedLines.push([lineId, quantity, unitPriceMinor, unitCostMinor]);
+		const units = BigInt(quantity);
+		revenueMinor += units * BigInt(unitPriceMinor);
+		costMinor += units * BigInt(unitCostMinor);
+		if (unitPriceMinor < unitCostMinor) belowCostLines.push(lineId);
+	}
+	const canConfirmBelowCost = access.canConfirmBelowCost === true;
+	if (lineRefs.some((line, index) => lines[index] !== line) || lines.length !== lineCount) {
+		return blocked('invalid');
 	}
 
-	const { orderId, deliveryId, deliveryDate, invoiceId } = fulfillment;
 	const review = {
-		orderId, deliveryId, deliveryDate, invoiceId, currency: order.currency,
+		orderId, deliveryId, deliveryDate, invoiceId, currency,
 		revenueMinor, costMinor, marginMinor: revenueMinor - costMinor, belowCostLines
 	};
-	if (belowCostLines.length && access.canConfirmBelowCost !== true) {
-		return { state: 'belowCost', review, request: null } as const;
+	if (belowCostLines.length && !canConfirmBelowCost) {
+		return { result: { state: 'belowCost', review, request: null }, confirmationKey: null } as const;
 	}
 	const request: ConfirmationRequest = invoiceId
 		? { orderId, deliveryId, invoiceId }
 		: { orderId, deliveryId };
-	return { state: belowCostLines.length ? 'override' : 'ready', review, request } as const;
+	// Bind the submission to the exact values reviewed, independent of presentation order.
+	checkedLines.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+	const confirmationKey = JSON.stringify([
+		tenantId, companyId, identityKey, sessionGeneration, canConfirmBelowCost,
+		orderId, deliveryId, deliveryDate, invoiceId, currency, checkedLines
+	]);
+	return { result: { state: belowCostLines.length ? 'override' : 'ready', review, request }, confirmationKey } as const;
 }

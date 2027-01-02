@@ -11,21 +11,14 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { Room, LocalVideoTrack } from 'livekit-client';
 	import { pickVideoCodec, type MeetCodec } from '$lib/meet/codecProbe';
+	import type { PreJoinChoice } from '$lib/meet/room.svelte';
+	import { attachMedia } from '$lib/meet/playback';
 	import { isBlurAvailable, loadBlurPref, saveBlurPref, setBlur } from '$lib/meet/blur';
 	import { Button, Select, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 
-	interface JoinChoice {
-		micOn: boolean;
-		camOn: boolean;
-		codec: MeetCodec;
-		audioDeviceId: string | null;
-		videoDeviceId: string | null;
-		blurEnabled: boolean;
-	}
-
-	let { onJoin, joining = false }: { onJoin: (choice: JoinChoice) => void; joining?: boolean } = $props();
+	let { onJoin, joining = false }: { onJoin: (choice: PreJoinChoice) => void; joining?: boolean } = $props();
 
 	const PREFS_KEY = 'meet.devicePrefs';
 	interface StoredPrefs {
@@ -37,7 +30,15 @@
 	function loadPrefs(): StoredPrefs {
 		try {
 			const raw = localStorage.getItem(PREFS_KEY);
-			if (raw) return JSON.parse(raw) as StoredPrefs;
+			if (raw) {
+				const saved: Partial<StoredPrefs> | null = JSON.parse(raw);
+				if (saved && typeof saved.micOn === 'boolean' && typeof saved.camOn === 'boolean'
+					&& (saved.audioDeviceId === null || typeof saved.audioDeviceId === 'string')
+					&& (saved.videoDeviceId === null || typeof saved.videoDeviceId === 'string')) {
+					const { micOn, camOn, audioDeviceId, videoDeviceId } = saved;
+					return { micOn, camOn, audioDeviceId, videoDeviceId };
+				}
+			}
 		} catch {
 			/* ignore corrupt/absent storage — defaults below */
 		}
@@ -60,6 +61,7 @@
 
 	type DeviceState = 'checking' | 'granted' | 'denied' | 'nodevice';
 	let deviceState = $state<DeviceState>('checking');
+	const controlsDisabled = $derived(joining || deviceState !== 'granted');
 	let audioInputs = $state<MediaDeviceInfo[]>([]);
 	let videoInputs = $state<MediaDeviceInfo[]>([]);
 	let previewStream = $state<MediaStream | null>(null);
@@ -83,18 +85,20 @@
 	let blurOn = $state(loadBlurPref());
 	let blurSupported = $derived(isBlurAvailable(codec));
 	let localVideoTrack = $state<LocalVideoTrack | null>(null);
+	let pendingBlur = $state.raw<LocalVideoTrack | null>(null);
+	const joinDisabled = $derived(joining || pendingBlur !== null);
 	let previewGeneration = 0;
 	let blurGeneration = 0;
 	let disposed = false;
 
 	function releaseBlur(track: LocalVideoTrack | null) {
 		if (!track) return;
-		track.detach();
 		void setBlur(track, false);
 	}
 
 	async function refreshBlurPreview(): Promise<void> {
 		const generation = ++blurGeneration;
+		pendingBlur = null;
 		releaseBlur(localVideoTrack);
 		localVideoTrack = null;
 		if (!blurSupported) return;
@@ -102,11 +106,13 @@
 			const rawTrack = previewStream?.getVideoTracks()[0];
 			if (!rawTrack) return;
 			const lvt = new LocalVideoTrack(rawTrack);
-			if (blurOn) await setBlur(lvt, true);
+			if (blurOn) pendingBlur = lvt;
+			const applied = !blurOn || await setBlur(lvt, true);
 			if (generation !== blurGeneration) {
 				releaseBlur(lvt);
 				return;
 			}
+			if (!applied) blurOn = false;
 			localVideoTrack = lvt;
 		} catch {
 			// Blur wrapping must never regress the core device-permission flow
@@ -115,22 +121,28 @@
 			// mistaken for a camera/mic permission failure). The plain
 			// srcObject path (videoEl's $effect, when localVideoTrack is null)
 			// keeps the preview working regardless.
-			if (generation === blurGeneration) localVideoTrack = null;
+			if (generation === blurGeneration) blurOn = false;
+		} finally {
+			if (generation === blurGeneration) pendingBlur = null;
 		}
 	}
 
 	async function toggleBlur(): Promise<void> {
-		blurOn = !blurOn;
-		if (localVideoTrack) {
-			const track = localVideoTrack;
-			const ok = await setBlur(track, blurOn);
+		const track = localVideoTrack;
+		if (controlsDisabled || !track || pendingBlur === track) return;
+		const requested = !blurOn;
+		pendingBlur = track;
+		try {
+			const ok = await setBlur(track, requested).catch(() => false);
 			if (track !== localVideoTrack) {
 				releaseBlur(track);
 				return;
 			}
-			if (!ok) blurOn = !blurOn; // revert — never claim a state the processor didn't reach
+			if (ok) blurOn = requested;
+			saveBlurPref(blurOn);
+		} finally {
+			if (pendingBlur === track) pendingBlur = null;
 		}
-		saveBlurPref(blurOn);
 	}
 
 	function applyTrackEnabled(): void {
@@ -149,7 +161,7 @@
 	$effect(() => {
 		if (!videoEl) return;
 		if (camOn && localVideoTrack) {
-			localVideoTrack.attach(videoEl);
+			return attachMedia(videoEl, localVideoTrack);
 		} else if (camOn && previewStream) {
 			videoEl.srcObject = previewStream;
 		} else {
@@ -160,6 +172,7 @@
 	function stopPreview(): void {
 		previewGeneration++;
 		blurGeneration++;
+		pendingBlur = null;
 		releaseBlur(localVideoTrack);
 		localVideoTrack = null;
 		previewStream?.getTracks().forEach((tr) => tr.stop());
@@ -197,11 +210,11 @@
 	}
 
 	async function loadDevices(generation: number): Promise<void> {
-		if (generation !== previewGeneration) return;
+		if (generation !== previewGeneration || deviceState !== 'granted') return;
 		try {
-			const audio = await Room.getLocalDevices('audioinput');
+			const audio = await Room.getLocalDevices('audioinput', false);
 			if (generation !== previewGeneration) return;
-			const video = await Room.getLocalDevices('videoinput');
+			const video = await Room.getLocalDevices('videoinput', false);
 			if (generation !== previewGeneration) return;
 			audioInputs = audio;
 			videoInputs = video;
@@ -241,6 +254,7 @@
 	}
 
 	function join(): void {
+		if (joinDisabled) return;
 		savePrefs({ micOn, camOn, audioDeviceId, videoDeviceId });
 		stopPreview();
 		onJoin({ micOn, camOn, codec, audioDeviceId, videoDeviceId, blurEnabled: blurOn });
@@ -252,7 +266,7 @@
 		camOn = false;
 		savePrefs({ micOn, camOn, audioDeviceId, videoDeviceId });
 		stopPreview();
-		onJoin({ micOn: false, camOn: false, codec, audioDeviceId, videoDeviceId, blurEnabled: blurOn });
+		onJoin({ micOn: false, camOn: false, codec, audioDeviceId: null, videoDeviceId: null, blurEnabled: blurOn });
 	}
 </script>
 
@@ -271,12 +285,12 @@
 		<div class="prejoin__notice" role="alert">
 			<p>{t('meet.prejoin.deniedTitle')}</p>
 			<p class="prejoin__notice-hint">{t('meet.prejoin.deniedHint')}</p>
-			<Button variant="secondary" onclick={joinReceiveOnly}>{t('meet.prejoin.joinReceiveOnly')}</Button>
+			<Button variant="secondary" onclick={joinReceiveOnly} disabled={joining}>{t('meet.prejoin.joinReceiveOnly')}</Button>
 		</div>
 	{:else if deviceState === 'nodevice'}
 		<div class="prejoin__notice" role="alert">
 			<p>{t('meet.prejoin.nodeviceTitle')}</p>
-			<Button variant="secondary" onclick={joinReceiveOnly}>{t('meet.prejoin.joinReceiveOnly')}</Button>
+			<Button variant="secondary" onclick={joinReceiveOnly} disabled={joining}>{t('meet.prejoin.joinReceiveOnly')}</Button>
 		</div>
 	{/if}
 
@@ -285,7 +299,7 @@
 			variant={micOn ? 'secondary' : 'ghost'}
 			aria-pressed={micOn}
 			onclick={toggleMic}
-			disabled={deviceState !== 'granted'}
+			disabled={controlsDisabled}
 		>
 			<Icon name={micOn ? 'Mic' : 'MicOff'} size={16} />
 			{micOn ? t('meet.controls.micOn') : t('meet.controls.micOff')}
@@ -294,7 +308,7 @@
 			variant={camOn ? 'secondary' : 'ghost'}
 			aria-pressed={camOn}
 			onclick={toggleCam}
-			disabled={deviceState !== 'granted'}
+			disabled={controlsDisabled}
 		>
 			<Icon name={camOn ? 'Video' : 'VideoOff'} size={16} />
 			{camOn ? t('meet.controls.camOn') : t('meet.controls.camOff')}
@@ -304,7 +318,7 @@
 				variant={blurOn ? 'secondary' : 'ghost'}
 				aria-pressed={blurOn}
 				onclick={toggleBlur}
-				disabled={deviceState !== 'granted'}
+				disabled={controlsDisabled || !localVideoTrack || pendingBlur === localVideoTrack}
 			>
 				<Icon name="Sparkles" size={16} />
 				{blurOn ? t('meet.prejoin.blurOn') : t('meet.prejoin.blurOff')}
@@ -317,9 +331,11 @@
 			{#if audioInputs.length > 1}
 				<Select
 					label={t('meet.prejoin.microphone')}
+					disabled={joining}
 					value={audioDeviceId ?? ''}
 					options={audioInputs.map((d, i) => ({ value: d.deviceId, label: d.label || `Microphone ${i + 1}` }))}
 					onchange={(e) => {
+						if (joining) return;
 						audioDeviceId = (e.currentTarget as HTMLSelectElement).value || null;
 						void acquirePreview();
 					}}
@@ -328,9 +344,11 @@
 			{#if videoInputs.length > 1}
 				<Select
 					label={t('meet.prejoin.camera')}
+					disabled={joining}
 					value={videoDeviceId ?? ''}
 					options={videoInputs.map((d, i) => ({ value: d.deviceId, label: d.label || `Camera ${i + 1}` }))}
 					onchange={(e) => {
+						if (joining) return;
 						videoDeviceId = (e.currentTarget as HTMLSelectElement).value || null;
 						void acquirePreview();
 					}}
@@ -344,7 +362,7 @@
 		<span>{codecLabel}</span>
 	</div>
 
-	<Button variant="primary" size="lg" onclick={join} disabled={joining}>
+	<Button variant="primary" size="lg" onclick={join} disabled={joinDisabled}>
 		{joining ? t('common.loading') : t('meet.prejoin.join')}
 	</Button>
 </div>

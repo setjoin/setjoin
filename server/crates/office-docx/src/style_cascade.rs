@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -45,6 +45,15 @@ impl StyleCascade {
     /// Parse UTF-8 XML, allowing forward references. Each chain may contain
     /// at most 32 styles including the requested style and its root.
     pub fn parse(xml: &str) -> Result<Self, Error> {
+        let sheet = Self::definitions(xml, false)?;
+        // Validate every component, even styles that no paragraph references.
+        for (id, style) in &sheet.definitions {
+            sheet.chain(style.kind, Some(id))?;
+        }
+        Ok(Self(sheet))
+    }
+
+    fn definitions(xml: &str, check_visibility: bool) -> Result<Styles, Error> {
         if xml.len() > crate::Limits::default().max_document_xml_bytes {
             return Err(Error::Limit("styles.xml"));
         }
@@ -72,6 +81,37 @@ impl StyleCascade {
         if !root.has_tag_name((W, "styles")) {
             return Err(Error::Invalid("styles"));
         }
+        if check_visibility {
+            // Do not flatten unsupported conditional rules into a visible
+            // result. Paragraph marks and historical properties are inert.
+            for field in root.descendants().filter(Node::is_element) {
+                if field.has_tag_name((W, "basedOn"))
+                    && field
+                        .parent_element()
+                        .is_none_or(|p| !p.has_tag_name((W, "style")) || p.parent() != Some(root))
+                {
+                    return Err(Error::Invalid("visibility inheritance"));
+                }
+                if !field.has_tag_name((W, "vanish")) {
+                    continue;
+                }
+                let owner = field
+                    .parent_element()
+                    .filter(|p| p.has_tag_name((W, "rPr")))
+                    .and_then(|p| p.parent_element())
+                    .ok_or(Error::Invalid("visibility context"))?;
+                if !(owner.has_tag_name((W, "rPrChange"))
+                    || owner.has_tag_name((W, "pPr"))
+                    || (owner.has_tag_name((W, "style")) && owner.parent() == Some(root))
+                    || (owner.has_tag_name((W, "rPrDefault"))
+                        && owner.parent_element().is_some_and(|p| {
+                            p.has_tag_name((W, "docDefaults")) && p.parent() == Some(root)
+                        })))
+                {
+                    return Err(Error::Invalid("visibility context"));
+                }
+            }
+        }
         let mut sheet = Styles::default();
         if let Some(defaults) = child(root, "docDefaults")? {
             for (wrapper, group) in [("pPrDefault", "pPr"), ("rPrDefault", "rPr")] {
@@ -88,12 +128,7 @@ impl StyleCascade {
             }
             read_style(node, &mut sheet)?;
         }
-        // Use the template editor's iterative, cycle-checked walk for every
-        // component, even styles that no paragraph currently references.
-        for (id, style) in &sheet.definitions {
-            sheet.chain(style.kind, Some(id))?;
-        }
-        Ok(Self(sheet))
+        Ok(sheet)
     }
 
     /// Apply document defaults, then ancestors in root-to-child order.
@@ -122,6 +157,85 @@ impl StyleCascade {
             }
         }
         Ok(result)
+    }
+}
+
+/// A style's visibility contribution is the parity of enabled toggles in
+/// its basedOn chain. The last-declaration API above cannot represent it.
+/// Store one bit per style, never a copy of the inherited property set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Visibility {
+    document: bool,
+    defaults: BTreeMap<Kind, String>,
+    toggles: BTreeMap<String, (Kind, bool)>,
+}
+
+impl Visibility {
+    pub(crate) fn parse(bytes: Option<&[u8]>) -> Result<Self, &'static str> {
+        let Some(bytes) = bytes else {
+            return Ok(Self::default());
+        };
+        let xml = std::str::from_utf8(bytes).map_err(|_| "style encoding")?;
+        if xml.contains('\0') {
+            return Err("style encoding");
+        }
+        // An XML local name cannot be escaped. Leave unrelated styles opaque
+        // in editors which do not otherwise interpret formatting.
+        if !xml.contains("vanish") {
+            return Ok(Self::default());
+        }
+        let sheet =
+            StyleCascade::definitions(xml, true).map_err(|_| "invalid visibility styles")?;
+        let enabled =
+            |properties: &Formatting| properties.get("rPr.vanish").is_some_and(|v| v == "1");
+        let mut toggles = BTreeMap::new();
+        for (id, style) in &sheet.definitions {
+            let mut toggle = false;
+            let mut current = Some(style);
+            let mut depth = 0;
+            while let Some(ancestor) = current {
+                depth += 1;
+                if depth > crate::style_cascade_guard::MAX_DEPTH || ancestor.kind != style.kind {
+                    return Err("invalid visibility inheritance");
+                }
+                toggle ^= enabled(&ancestor.properties);
+                // A package may omit a base such as Normal. Stop there,
+                // retaining every declared toggle and the document defaults.
+                current = ancestor
+                    .based_on
+                    .as_ref()
+                    .and_then(|key| sheet.definitions.get(key));
+            }
+            toggles.insert(id.clone(), (style.kind, toggle));
+        }
+        Ok(Self {
+            document: enabled(&sheet.document_defaults),
+            defaults: sheet.defaults,
+            toggles,
+        })
+    }
+
+    pub(crate) fn toggle(&self, kind: Kind, id: Option<&str>) -> Result<bool, &'static str> {
+        let selected = id.or_else(|| self.defaults.get(&kind).map(String::as_str));
+        match selected.and_then(|key| self.toggles.get(key)) {
+            None => Ok(false),
+            Some((actual, toggle)) if *actual == kind => Ok(*toggle),
+            Some(_) => Err("invalid visibility style kind"),
+        }
+    }
+
+    pub(crate) fn hidden(
+        &self,
+        paragraph: Option<&str>,
+        character: Option<&str>,
+        direct: Option<bool>,
+        table_toggle: bool,
+    ) -> Result<bool, &'static str> {
+        let inherited = self.document
+            ^ table_toggle
+            ^ self.toggle(Kind::Paragraph, paragraph)?
+            ^ self.toggle(Kind::Character, character)?;
+        Ok(direct.unwrap_or(inherited))
     }
 }
 
@@ -191,23 +305,40 @@ fn read_style(node: Node<'_, '_>, sheet: &mut Styles) -> Result<(), Error> {
 
 fn read_group(node: Node<'_, '_>, out: &mut Formatting) -> Result<(), Error> {
     let group = node.tag_name().name();
+    let mut seen = BTreeSet::new();
     for field in node
         .children()
         .filter(|n| n.tag_name().namespace() == Some(W))
     {
         let name = field.tag_name().name();
+        if group == "rPr"
+            && name == "vanish"
+            && (field.has_children()
+                || field
+                    .attributes()
+                    .any(|a| a.namespace() != Some(W) || a.name() != "val"))
+        {
+            return Err(Error::Invalid("vanish"));
+        }
         if matches!(name, "pStyle" | "rStyle" | "tblStyle" | "sectPr" | "rPr") {
             continue;
+        }
+        if !seen.insert(name) {
+            return Err(Error::Invalid("duplicate property"));
         }
         if matches!(
             name,
             "numPr" | "pBdr" | "tblBorders" | "tcBorders" | "tblCellMar" | "tcMar"
         ) {
             let prefix = format!("{group}.{name}");
+            let mut parts = BTreeSet::new();
             for part in field
                 .children()
                 .filter(|n| n.tag_name().namespace() == Some(W))
             {
+                if !parts.insert(part.tag_name().name()) {
+                    return Err(Error::Invalid("duplicate property"));
+                }
                 read_leaf(part, &prefix, out)?;
             }
         } else if !field.children().any(|n| n.is_element()) {
@@ -547,6 +678,8 @@ mod tests {
             "<w:style w:styleId='A'><w:basedOn w:val='A'/><w:basedOn w:val='B'/></w:style>",
             "<w:style w:styleId='A'><w:rPr><w:b w:val='invalid'/></w:rPr></w:style>",
             "<w:style w:styleId='A'><w:rPr><w:b/><w:b/></w:rPr></w:style>",
+            "<w:style w:styleId='A'><w:pPr><w:spacing w:before='40'/><w:spacing w:after='60'/></w:pPr></w:style>",
+            "<w:style w:styleId='A'><w:pPr><w:pBdr><w:top w:val='single'/><w:top w:sz='4'/></w:pBdr></w:pPr></w:style>",
             "<w:docDefaults/><w:docDefaults/>",
         ] {
             assert!(parse(body).is_err(), "{body}");

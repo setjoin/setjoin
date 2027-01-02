@@ -1,6 +1,9 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
 	isRecord, readSimulateEvidence, readTraceRows, safePositiveInt
 } from '../components/ca/trace-evidence';
+import { hasMissingEntry } from './evidenceBounds';
+import { instant } from './evidenceTime';
 
 /** Synthetic observations only. Nothing here grants permission or sends a command. */
 export const webmail19 = Object.freeze({
@@ -15,10 +18,10 @@ type Receipt = RiskTarget & Readonly<{ kind: ResetKind; status: number | null }>
 
 /** Snapshot the reviewed selection before the first request. Never expand a filter to new IDs. */
 export function reviewRiskBatch(selection: readonly RiskTarget[], canWrite: boolean) {
-	const ids = new Set(selection.map(row => row.user_id));
-	if (canWrite !== true || !selection.length || ids.size !== selection.length ||
-		selection.some(row => !safePositiveInt(row.user_id) || !row.updated_at.trim() ||
-			!['low', 'medium', 'high'].includes(row.level))) return null;
+	if (canWrite !== true || !selection.length ||
+		[...selection].some(row => !row || !safePositiveInt(row.user_id) || !Number.isFinite(instant(row.updated_at)) ||
+			!['low', 'medium', 'high'].includes(row.level)) ||
+		new SvelteSet(selection.map(row => row.user_id)).size !== selection.length) return null;
 	const targets = selection.map(({ user_id, updated_at, level }) =>
 		Object.freeze({ user_id, updated_at, level }));
 	return Object.freeze({ targets: Object.freeze(targets) });
@@ -28,7 +31,7 @@ function resetKind(status: number | null): ResetKind {
 	if (status === 204) return 'success';
 	if (status === 401 || status === 403) return 'denied';
 	if (status === 404) return 'not_found';
-	if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 425) {
+	if (status !== null && Number.isInteger(status) && status >= 400 && status < 500 && status !== 408 && status !== 425) {
 		return 'failed';
 	}
 	return 'unknown';
@@ -58,7 +61,8 @@ export function riskDisposition(
 		succeeded: ids('success'),
 		failed: ids('failed', 'not_found', 'denied'),
 		unconfirmed: ids('unknown', 'skipped'),
-		accessLost: receipts.some(row => row.kind === 'denied')
+		// A misplaced denial still retires the batch, even when it cannot identify a receipt.
+		accessLost: attempts.some(attempt => resetKind(attempt?.status ?? null) === 'denied')
 	});
 }
 
@@ -67,7 +71,7 @@ export function riskRetrySelection(
 	run: ReturnType<typeof riskDisposition>,
 	refreshed: readonly RiskCheck[] | null
 ): readonly number[] {
-	if (run.accessLost !== false || !refreshed) return Object.freeze([]);
+	if (run.accessLost !== false || !refreshed || hasMissingEntry(refreshed)) return Object.freeze([]);
 	return Object.freeze(run.receipts.flatMap(receipt => {
 		if (receipt.kind !== 'failed' && receipt.kind !== 'unknown' && receipt.kind !== 'skipped') return [];
 		const matches = refreshed.filter(row => row.user_id === receipt.user_id);
@@ -86,18 +90,19 @@ export function deviceLookup(
 	const query = input.trim();
 	if (!query && submitted === null) return 'initial';
 	if (!query || query !== submitted) return 'unsubmitted';
-	if (typeof result === 'string') return result;
-	if (!/^[1-9]\d*$/.test(query) || result.some(row => String(row.user_id) !== query)) return 'failed';
+	if (typeof result === 'string') return result === 'loading' ? 'loading' : 'failed';
+	if (!/^[1-9]\d*$/.test(query) || !safePositiveInt(Number(query)) ||
+		hasMissingEntry(result) || result.some(row => !safePositiveInt(row.id) || row.user_id !== Number(query))) return 'failed';
 	return result.length ? 'results' : 'empty';
 }
 
 export function queueCount(matches: number, limit: number, filtered: boolean, total?: number) {
 	const validMatches = isCount(matches);
-	if (!validMatches || !isCount(limit)) {
+	if (!validMatches || !isCount(limit) || (total !== undefined && (!isCount(total) || total < matches))) {
 		return Object.freeze({ matches: validMatches ? matches : null, possiblyTruncated: true, queueTotal: null });
 	}
-	const known = isCount(total) && total >= matches;
-	const truncated = matches >= limit && (!known || total > matches);
+	const known = total !== undefined;
+	const truncated = known ? total > matches && (!filtered || matches >= limit) : matches >= limit;
 	return Object.freeze({
 		matches, possiblyTruncated: truncated,
 		queueTotal: known ? total : !filtered && !truncated ? matches : null
@@ -109,8 +114,8 @@ export function deviceRevocation(
 	target: Device, byUser: readonly Device[], waiting: readonly Device[], status: number, body: unknown
 ) {
 	const confirmed = status === 200 && safePositiveInt(target.id) !== undefined &&
-		isRecord(body) && body.device_id === target.id &&
-		body.state === 'revoked';
+		safePositiveInt(target.user_id) !== undefined && isRecord(body) &&
+		body.device_id === target.id && body.state === 'revoked';
 	const matches = (row: Device) => row.id === target.id && row.user_id === target.user_id;
 	const snapshot = (row: Device) => Object.freeze({
 		id: row.id, user_id: row.user_id,
@@ -144,9 +149,9 @@ export function coverageDestination(link: CoverageLink, activeIds: readonly numb
 }
 
 export function templateState(templates: readonly unknown[] | null, canWrite: boolean) {
+	const phase = templates === null || hasMissingEntry(templates) ? 'retry' : templates.length ? 'results' : 'empty';
 	return Object.freeze({
-		phase: templates === null ? 'retry' : templates.length ? 'results' : 'empty',
-		manualCreate: templates?.length === 0 && canWrite === true
+		phase, manualCreate: phase === 'empty' && canWrite === true
 	} as const);
 }
 
@@ -164,15 +169,15 @@ function isCount(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function impactIds(users: readonly unknown[]): readonly number[] | null {
-	const ids = new Set<number>();
+function impactAddresses(users: readonly unknown[]) {
+	const addresses = new SvelteMap<number, string>();
 	for (const user of users) {
 		if (!isRecord(user) || typeof user.address !== 'string' || !user.address.trim()) return null;
 		const id = safePositiveInt(user.id);
-		if (!id || ids.has(id)) return null;
-		ids.add(id);
+		if (!id || addresses.has(id)) return null;
+		addresses.set(id, user.address);
 	}
-	return Object.freeze([...ids]);
+	return addresses;
 }
 
 /** The remaining-admin check is separate evidence. A zero-impact preview cannot prove reachability. */
@@ -183,19 +188,20 @@ export function promotionReview(check: ImpactCheck, status: number, body: unknow
 		!isCount(body.would_block_users) || !isCount(body.would_block_admins) ||
 		!Array.isArray(body.blocked_users) || !Array.isArray(body.admin_users)) return 'incomplete';
 	const { would_block_users: users, would_block_admins: admins } = body;
-	const blocked = impactIds(body.blocked_users);
-	const privileged = impactIds(body.admin_users);
-	if (!blocked || !privileged || body.total !== users || body.shown !== blocked.length ||
-		privileged.length !== admins || admins > users || blocked.length > users ||
-		new Set([...blocked, ...privileged]).size > users ||
+	const blocked = impactAddresses(body.blocked_users);
+	const privileged = impactAddresses(body.admin_users);
+	if (!blocked || !privileged || body.total !== users || body.shown !== blocked.size ||
+		privileged.size !== admins || admins > users || blocked.size > users ||
+		new SvelteSet([...blocked.keys(), ...privileged.keys()]).size > users ||
 		('status' in body && body.status !== status) ||
-		(users > 0 ? status !== 409 || body.code !== 'policy_impact' || !blocked.length
+		(users > 0 ? status !== 409 || body.code !== 'policy_impact' || !blocked.size
 			: status !== 200 || 'code' in body)) return 'incomplete';
 	for (const row of body.blocked_users as readonly unknown[]) {
 		if (!isRecord(row) || typeof row.id !== 'number' ||
-			row.is_admin !== privileged.includes(row.id)) return 'incomplete';
+			row.is_admin !== privileged.has(row.id) ||
+			(row.is_admin && row.address !== privileged.get(row.id))) return 'incomplete';
 	}
-	if (body.self_locked_out || blocked.includes(check.actorId) || privileged.includes(check.actorId) ||
+	if (body.self_locked_out || blocked.has(check.actorId) || privileged.has(check.actorId) ||
 		!safePositiveInt(check.remainingAdmins)) return 'lockout';
 	if (users > 0 && check.acknowledged !== true) return 'acknowledge';
 	if (admins > 0 && check.typedName !== check.policyName) return 'type-name';
@@ -226,11 +232,21 @@ export function resourceReceipt(
 	if (!committed) return Object.freeze({
 		...identity, phase: 'failed', dialogOpen: true, reason: reply.reason, status: reply.status
 	} as const);
-	if (!refreshed) return Object.freeze({ ...identity, phase: 'refresh-failed', committed } as const);
+	if (!safePositiveInt(target.id)) return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
+	if (!refreshed || hasMissingEntry(refreshed) || refreshed.some(row => !safePositiveInt(row.id))) {
+		return Object.freeze({ ...identity, phase: 'refresh-failed', committed } as const);
+	}
+	if (action === 'restore-policy' && new SvelteSet(refreshed.map(row => row.id)).size !== refreshed.length) {
+		return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
+	}
 	const rows = refreshed.filter(row => row.id === target.id);
 	const [row] = rows;
+	if (row?.deleted_at != null && !Number.isFinite(instant(row.deleted_at))) {
+		return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
+	}
 	if (action === 'restore-policy' || action === 'restore-location') {
-		if (rows.length === 1 && !row.deleted_at && (action !== 'restore-policy' || row.state)) {
+		if (rows.length === 1 && !row.deleted_at && (action !== 'restore-policy'
+			|| row.state === 'off' || row.state === 'report_only' || row.state === 'on')) {
 			return Object.freeze({ ...identity, phase: 'restored', name: row.name, state: row.state } as const);
 		}
 		return Object.freeze({ ...identity, phase: 'unconfirmed' } as const);
@@ -282,8 +298,9 @@ function traceSnapshot(rows: readonly TraceStep[]) {
 }
 
 function signIn(raw: unknown) {
-	if (!isRecord(raw) || typeof raw.occurred_at !== 'string' || !raw.occurred_at ||
-		typeof raw.decision !== 'string' || !raw.decision.trim() || !Array.isArray(raw.evaluated)) return null;
+	if (!isRecord(raw) || typeof raw.occurred_at !== 'string' || !Number.isFinite(instant(raw.occurred_at)) ||
+		typeof raw.decision !== 'string' || !raw.decision.trim() || typeof raw.report_only !== 'boolean' ||
+		!Array.isArray(raw.evaluated)) return null;
 	const id = safePositiveInt(raw.id);
 	const user_id = safePositiveInt(raw.user_id);
 	const matched = raw.matched_policy_id === null ? null : safePositiveInt(raw.matched_policy_id);
@@ -303,7 +320,7 @@ function signIn(raw: unknown) {
 	});
 	return Object.freeze({
 		id, user_id, correlation_id: text(raw.correlation_id), occurred_at: raw.occurred_at,
-		decision: raw.decision, matched_policy_id: matched, report_only: raw.report_only === true,
+		decision: raw.decision, matched_policy_id: matched, report_only: raw.report_only,
 		would_decision: text(raw.would_decision), trace: traceSnapshot(trace), seed
 	});
 }

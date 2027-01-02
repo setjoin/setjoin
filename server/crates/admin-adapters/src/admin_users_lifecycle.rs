@@ -268,6 +268,18 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     };
                     let remediation = "Complete the required authorization, approval, or recovery step before retrying.";
                     let (status, class, remediation) = match e.sqlstate.as_deref() {
+                        // A hold can include a message ID in the database error.
+                        Some("BZ015") if what == Action::Delete => {
+                            return reducer(
+                                403,
+                                "BZ015",
+                                "mail retention or a hold prevents user deletion",
+                                remediation,
+                                go_path,
+                                c,
+                                id,
+                            )
+                        }
                         Some("BZ064") => (
                             409,
                             "BZ064",
@@ -281,7 +293,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                         Some("BZ221") => return problem(409, GUEST_REFUSED, go_path, c, id),
                         _ => return database(),
                     };
-                    setjoin_admin_identity::roles::protection_denied(
+                    let audit = setjoin_admin_identity::roles::protection_denied(
                         factory,
                         user_principal,
                         target,
@@ -290,7 +302,9 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                         operation,
                     )
                     .await;
-                    reducer(status, class, &e.message, remediation, go_path, c, id)
+                    crate::admin_identity::protection_response(audit, c, id, || {
+                        reducer(status, class, &e.message, remediation, go_path, c, id)
+                    })
                 }
             };
             // Go's `strconv.ParseInt` on a path value.

@@ -5,6 +5,7 @@
 use crate::Type;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use tokio_postgres::types::Kind;
 
 /// A single tenant's catalog for one owner at one generation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub enum ParameterMode {
     In,
     InOut,
     Out,
+    /// Last input, declared as an array, "any", anyarray or anycompatiblearray.
     Variadic,
 }
 
@@ -81,6 +83,7 @@ pub enum Violation {
     RetiredAccountId,
     InvalidIdentityType,
     UnsupportedType,
+    InvalidVariadic,
     TooManyInputs,
     InvalidSearchPath,
     DuplicateSignature,
@@ -171,6 +174,7 @@ impl Reducer<'_> {
 
         let mut names = BTreeSet::new();
         let mut inputs = Vec::new();
+        let mut seen_variadic = false;
         for parameter in self.parameters {
             if parameter.name.eq_ignore_ascii_case("p_account_id") {
                 return Err(Violation::RetiredAccountId);
@@ -190,6 +194,20 @@ impl Reducer<'_> {
                 return Err(Violation::InvalidIdentityType);
             }
             if parameter.mode != ParameterMode::Out {
+                // PostgreSQL allows only OUT parameters after a VARIADIC input.
+                if seen_variadic {
+                    return Err(Violation::InvalidVariadic);
+                }
+                if parameter.mode == ParameterMode::Variadic {
+                    if !matches!(parameter.ty.kind(), Kind::Array(_))
+                        && parameter.ty != Type::ANY
+                        && parameter.ty != Type::ANYARRAY
+                        && parameter.ty != Type::ANYCOMPATIBLEARRAY
+                    {
+                        return Err(Violation::InvalidVariadic);
+                    }
+                    seen_variadic = true;
+                }
                 inputs.push(oid);
                 if inputs.len() > 100 {
                     return Err(Violation::TooManyInputs);

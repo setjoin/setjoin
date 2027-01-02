@@ -370,13 +370,16 @@ impl SharedSendOnBehalfGuard {
         delegate: impl FnOnce() -> Delegate<'a>,
     ) -> Result<(), Denial> {
         let (_, expires_at) = self.preflight(live, now)?;
-        if self.approved_until.is_none() || submission.mode != self.mode {
+        if self.approved_until.is_none() {
+            return Err(Denial::Forbidden);
+        }
+        // A rejected submission cannot undo a shorter live grant lifetime.
+        self.approved_until = Some(expires_at);
+        if submission.mode != self.mode {
             return Err(Denial::Forbidden);
         }
         delegate().authorize(self.binding, self.mode)?;
         submission.check_originators(live)?;
-        // An older snapshot cannot undo a shorter accepted lifetime.
-        self.approved_until = Some(expires_at);
         self.last_now = now;
         Ok(())
     }
@@ -1127,6 +1130,28 @@ mod tests {
         assert_eq!(send(&mut guard, &original, req, 21), Err(InvalidPolicy));
         assert_eq!(send(&mut guard, &shorter, req, 19), Ok(()));
         assert_eq!(send(&mut guard, &shorter, req, 20), Err(Expired));
+    }
+
+    #[test]
+    fn rejected_submission_still_pins_shorter_grant_expiry() {
+        for mode in [SendAs, SendOnBehalf] {
+            let mut guard = approved(mode);
+            let original = live(mode);
+            let mut shorter = original;
+            shorter.policy = Some(Policy {
+                binding: binding(),
+                mode,
+                expires_at: 20,
+            });
+            let req = submission(mode);
+            let invalid = Submission { from: &[], ..req };
+            assert_eq!(
+                send(&mut guard, &shorter, invalid, 10),
+                Err(InvalidOriginator)
+            );
+            assert_eq!(send(&mut guard, &original, req, 20), Err(InvalidPolicy));
+            assert_eq!(send(&mut guard, &shorter, req, 20), Err(Expired));
+        }
     }
 
     #[test]

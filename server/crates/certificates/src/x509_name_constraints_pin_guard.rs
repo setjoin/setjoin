@@ -372,6 +372,14 @@ impl Rules {
                 }
             }
             for base in &left.excluded {
+                // A broader rule may arrive after the table reaches capacity.
+                if right
+                    .excluded
+                    .iter()
+                    .any(|r| r.covers(base) && !base.covers(r))
+                {
+                    continue;
+                }
                 insert(&mut result.excluded, base.try_copy()?)?;
             }
         }
@@ -652,10 +660,11 @@ fn check_path(chain: &[&[u8]], anchor: &Pin, floor: &Floor, now: i64) -> Result<
             })?,
             None => (None, None),
         };
-        let usage = cert.key_usage().map_err(|_| InvalidCertificate)?;
+        let signing =
+            crate::ca_chain_depth_guard::key_cert_sign(&cert).map_err(|_| InvalidCertificate)?;
         if (leaf && (ca.is_some() || depth.is_some()))
             || (!leaf && (ca != Some(true) || !basic.is_some_and(|b| b.critical)))
-            || usage.is_some_and(|u| u.value.key_cert_sign() == leaf)
+            || signing == Some(leaf)
         {
             return Err(InvalidIssuer);
         }
@@ -1167,6 +1176,17 @@ mod tests {
     }
 
     #[test]
+    fn matching_san_cannot_mask_trailing_issuer_key_usage_data() {
+        let names = [dns("mail.example.org")];
+        let usage = [3, 2, 2, 4];
+        assert_eq!(check(&names, &ext("2.5.29.15", &usage)), Ok(()));
+        assert_eq!(
+            check(&names, &ext("2.5.29.15", &usage.repeat(2))),
+            Err(InvalidCertificate)
+        );
+    }
+
+    #[test]
     fn disjoint_live_permits_and_bad_clocks_do_not_poison_state() {
         let b = binding();
         let mut g = guard();
@@ -1232,6 +1252,42 @@ mod tests {
         assert_eq!(g.evaluate(record, req, 2, direct), Err(NotPermitted));
         assert_eq!(g.evaluate(live(&b), req, 3, direct), Err(NotPermitted));
         assert_eq!(guard().evaluate(live(&b), req, 0, direct), Ok(()));
+    }
+
+    #[test]
+    fn broader_exclusions_free_capacity_regardless_of_rule_order() {
+        let names: Vec<_> = (0..MAX_CONSTRAINTS)
+            .map(|i| format!("n{i}.example.org"))
+            .collect();
+        let excluded: Vec<_> = names.iter().map(|s| rule(Dns(s))).collect();
+        let held = Floor::parse(Policy {
+            permitted: &[],
+            excluded: &excluded,
+            ..POLICY
+        })
+        .unwrap();
+        let parent = rule(Dns("example.org"));
+        let other = rule(Dns("other.example.net"));
+        for rules in [[other, parent], [parent, other]] {
+            let live = Floor::parse(Policy {
+                permitted: &[],
+                excluded: &rules,
+                ..POLICY
+            })
+            .unwrap();
+            let merged = held.tighten(live).unwrap();
+            assert_eq!(merged.rules.excluded.len(), 2);
+            let mut not_permitted = false;
+            for (name, expected) in [
+                ("new.example.org", Err(Excluded)),
+                ("other.example.net", Err(Excluded)),
+                ("mail.example.net", Ok(())),
+            ] {
+                let san = text_name(name, false, false).unwrap();
+                assert_eq!(merged.rules.check(san, &mut not_permitted), expected);
+            }
+            assert!(!not_permitted);
+        }
     }
 
     #[test]

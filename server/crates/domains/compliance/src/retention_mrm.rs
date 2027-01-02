@@ -37,6 +37,13 @@ pub struct PolicyTags {
 }
 
 impl PolicyTags {
+    pub(crate) fn conflicts_with(self, tag: RetentionPolicyTag) -> bool {
+        [self.personal, self.folder, self.default]
+            .into_iter()
+            .flatten()
+            .any(|other| other.id == tag.id && other != tag)
+    }
+
     fn resolve(self) -> Option<(TagSource, RetentionPolicyTag)> {
         self.personal
             .map(|tag| (TagSource::Personal, tag))
@@ -74,12 +81,16 @@ pub struct ActionReport {
 pub enum EvaluationError {
     FutureStart,
     AgeOverflow,
+    InvalidTagId,
     NonPositiveRetentionDays,
     RetentionOverflow,
 }
 
 impl RetentionPolicyTag {
     fn decide(self, age_seconds: i64, holds: Holds) -> Result<Decision, EvaluationError> {
+        if self.id <= 0 {
+            return Err(EvaluationError::InvalidTagId);
+        }
         let Some(days) = self.retention_days else {
             return Ok(Decision::Disabled);
         };
@@ -119,7 +130,13 @@ pub fn evaluate(
     let selected = tags.resolve();
     let decision = match selected {
         None => Decision::NoTag,
-        Some((_, tag)) => tag.decide(age, holds)?,
+        Some((_, tag)) => {
+            let decision = tag.decide(age, holds)?;
+            if tags.conflicts_with(tag) {
+                return Err(EvaluationError::InvalidTagId);
+            }
+            decision
+        }
     };
     Ok(ActionReport {
         age_days: age / SECONDS_PER_DAY,
@@ -205,6 +222,43 @@ mod tests {
                 evaluate(tags, CLEAR, 0, i64::MAX).map(|r| r.decision),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn conflicting_definition_of_winning_tag_cannot_trigger_purge() -> Result<(), EvaluationError> {
+        let mut tags = policy(PURGE);
+        tags.personal = Some(PURGE);
+        assert_eq!(
+            evaluate(tags, CLEAR, 0, SECONDS_PER_DAY)?.decision,
+            Decision::Apply(PermanentlyDelete)
+        );
+        tags.default = Some(RetentionPolicyTag {
+            retention_days: Some(30),
+            ..PURGE
+        });
+        assert_eq!(
+            evaluate(tags, CLEAR, 0, SECONDS_PER_DAY),
+            Err(EvaluationError::InvalidTagId)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_winning_tag_cannot_authorize_or_inherit_a_purge() {
+        for id in [0, -1, i64::MIN] {
+            for retention_days in [Some(1), None] {
+                let mut tags = policy(PURGE);
+                tags.personal = Some(RetentionPolicyTag {
+                    id,
+                    retention_days,
+                    ..PURGE
+                });
+                assert_eq!(
+                    evaluate(tags, CLEAR, 0, 86_400),
+                    Err(EvaluationError::InvalidTagId)
+                );
+            }
         }
     }
 

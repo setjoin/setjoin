@@ -1,3 +1,4 @@
+import { SvelteSet, SvelteURL } from 'svelte/reactivity';
 import {
 	parseVCard,
 	serializeVCard,
@@ -15,7 +16,11 @@ export type CardResult =
 	| { kind: 'unsupported' | 'invalid' | 'oversized' };
 
 const cardMime = /^text\/(?:x-)?vcard(?: *; *charset *= *(?:utf-8|"utf-8"))?$/i;
-const unsafeText = /[\p{Bidi_Control}\uFFFD]/u;
+const disallowedText = /[\p{Bidi_Control}\p{Cs}\uFFFD]/u;
+
+export function hasVisibleText(text: unknown): boolean {
+	return typeof text === 'string' && /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(text);
+}
 
 function externalHost(host: string): boolean {
 	return host.length <= 253 && /\.[a-z]{2,63}$/i.test(host) &&
@@ -37,11 +42,11 @@ function validPhoto(input: string, url: string): boolean {
 	if (!photos.length) return !url;
 	if (photos.length !== 1 || !httpsReference(url)) return false;
 	const extension = /^https:\/\/[a-z0-9.-]+\/[\w./~-]+\.(png|jpe?g)$/i.exec(url)?.[1];
-	if (!extension || new URL(url).href.toLowerCase() !== url.toLowerCase()) return false;
+	if (!extension || new SvelteURL(url).href.toLowerCase() !== url.toLowerCase()) return false;
 	const format = extension.toLowerCase() === 'png' ? 'png' : 'jpeg';
 	const header = photos[0].slice(0, photos[0].indexOf(':')).toLowerCase();
 	const params = header.split(';').slice(1);
-	return new Set(params).size === params.length && params.every((param) =>
+	return new SvelteSet(params).size === params.length && params.every((param) =>
 		param === 'value=uri' || param === 'type=' + format || param === 'mediatype=image/' + format
 	);
 }
@@ -55,7 +60,7 @@ export function sanitizeVCard(input: string, mimeType: string): CardResult {
 		// Enforces the wire, unfolded line, property and list limits before extra scans.
 		const preview = parseVCard(input);
 		const { fields } = preview;
-		if (!fields.displayName.trim() || unsafeText.test(input) ||
+		if (!hasVisibleText(fields.displayName) || disallowedText.test(input) ||
 			!validPhoto(input, fields.photoUrl) || !fields.urls.every(httpsReference)) {
 			return { kind: 'invalid' };
 		}
@@ -68,14 +73,18 @@ export function sanitizeVCard(input: string, mimeType: string): CardResult {
 
 const unavailable: MapContext = { online: false, serviceAvailable: false };
 
+export function isValidPostalAddress(address: unknown): address is string {
+	// Check for lone surrogates before stripping line breaks can join two invalid halves.
+	return typeof address === 'string' && address.length <= 1024 && hasVisibleText(address) &&
+		!disallowedText.test(address) && !/\p{Cc}/u.test(address.replace(/\r?\n/g, ''));
+}
+
 /** Only a separate postal selection may reach the organization provider. */
 export function reviewAddressMap(
 	location: MapLocation,
 	context?: MapContext | null
 ): AddressMapReview | null {
-	const { address } = location;
-	if (typeof address !== 'string' || address.length > 1024 || !address.trim() ||
-		unsafeText.test(address) || /[\p{Cc}\p{Cs}]/u.test(address.replace(/\r?\n/g, ''))) return null;
+	if (!isValidPostalAddress(location.address)) return null;
 
 	const review = reviewOrgAddressMap(location, context ?? unavailable);
 	if (review.kind === 'confirm' && !externalHost(review.notice.destinationHost)) {

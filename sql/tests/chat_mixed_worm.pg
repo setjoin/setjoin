@@ -1,0 +1,194 @@
+-- A later Chat upgrade must supersede an earlier Drive governance ACK.
+BEGIN;
+SELECT plan(31);
+SELECT mk_account('mixed-worm') AS mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id=:mb \gset
+INSERT INTO admin_role_groups(name,permissions)
+VALUES ('mixed-worm-grant',ARRAY['chat.compliance_manage']) RETURNING id AS grant_id \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id) VALUES (:actor,:grant_id);
+UPDATE feature_toggles SET enabled=true WHERE key='feature.chat_compliance';
+INSERT INTO chat_channels(kind,name,created_by)
+VALUES ('channel','mixed-worm',:actor) RETURNING id AS ch \gset
+INSERT INTO chat_channels(kind,name,created_by)
+VALUES ('channel','other-worm',:actor) RETURNING id AS other \gset
+INSERT INTO chat_messages(channel_id,seq,author_id,body)
+VALUES (:ch,1,:actor,'carrier') RETURNING id AS msg \gset
+INSERT INTO chat_messages(channel_id,seq,author_id,body)
+VALUES (:other,1,:actor,'other') RETURNING id AS other_msg \gset
+INSERT INTO drive_spaces(name,owner_user_id,classification,retention_days,worm_mode)
+VALUES ('Drive 90',:actor,'gxp',90,'governance') RETURNING id AS governed \gset
+INSERT INTO drive_spaces(name,owner_user_id,chat_channel_id)
+VALUES ('Regular Chat',:actor,:ch) RETURNING id AS room \gset
+INSERT INTO drive_nodes(space_id,kind,name,created_by) VALUES (:governed,'file','drive',:actor)
+RETURNING id AS drive_node \gset
+INSERT INTO drive_nodes(space_id,kind,name,created_by) VALUES (:room,'file','chat',:actor)
+RETURNING id AS chat_node \gset
+INSERT INTO drive_nodes(space_id,kind,name,created_by) VALUES (:room,'file','other',:actor)
+RETURNING id AS other_node \gset
+INSERT INTO drive_files(node_id,space_id) VALUES (:drive_node,:governed),(:chat_node,:room),(:other_node,:room);
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+VALUES (:governed,:drive_node,repeat('a',64),12582912,:actor) RETURNING id AS dv \gset
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+VALUES (:room,:chat_node,repeat('b',64),12582922,:actor) RETURNING id AS cv \gset
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+VALUES (:room,:chat_node,repeat('c',64),10,:actor) RETURNING id AS old_cv \gset
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+VALUES (:room,:other_node,repeat('d',64),10,:actor) RETURNING id AS other_cv \gset
+INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref)
+SELECT 'g',repeat(n::text,64),CASE WHEN n<=3 THEN 4194304 ELSE 10 END,
+       'drive/g/'||repeat(n::text,64) FROM generate_series(1,7) n;
+INSERT INTO drive_chunks(scope_key,sha256,size_bytes,storage_ref)
+VALUES ('s'||:governed,repeat('1',64),4194304,'drive/s'||:governed||'/'||repeat('1',64));
+INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256) VALUES
+  (:dv,'content',0,'g',repeat('1',64)),(:dv,'content',1,'g',repeat('2',64)),
+  (:dv,'content',2,'g',repeat('3',64)),
+  (:cv,'content',0,'g',repeat('3',64)),(:cv,'content',1,'g',repeat('2',64)),
+  (:cv,'content',2,'g',repeat('1',64)),(:cv,'content',3,'g',repeat('4',64)),
+  (:cv,'preview',0,'g',repeat('5',64)),(:old_cv,'content',0,'g',repeat('6',64)),
+  (:other_cv,'content',0,'g',repeat('7',64));
+INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes,ordinal) VALUES
+  (:ch,:msg,:chat_node,:cv,'one',12582922,0),(:ch,:msg,:chat_node,:cv,'again',12582922,1),
+  (:other,:other_msg,:other_node,:other_cv,'other',10,0),
+  (:other,:msg,:other_node,:other_cv,'wrong channel',10,2),
+  (:ch,:other_msg,:other_node,:other_cv,'wrong message',10,3),
+  (:ch,:msg,:chat_node,:other_cv,'wrong file',10,4);
+-- Exercise a finite ACK just beyond the stored window, a longer stored
+-- promise and an old undersized deadline superseded by the Drive version.
+UPDATE drive_chunks
+   SET retain_until=now()+CASE left(sha256,1) WHEN '1' THEN interval '90 days'
+                         WHEN '2' THEN interval '100 days' ELSE interval '20 days' END,
+       worm_applied_until=now()+CASE left(sha256,1) WHEN '1' THEN interval '90 days 1 microsecond'
+                         WHEN '2' THEN interval '100 days' ELSE interval '20 days' END
+ WHERE scope_key='g' AND sha256 IN (repeat('1',64),repeat('2',64),repeat('3',64));
+SELECT ok(NOT has_function_privilege('setjoin_app',
+   'public.chat_channel_set_classification(bigint,bigint,text)','EXECUTE'),
+   'lower-level transition is not executable by the request role');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:'actor',true);
+SELECT throws_ok(format('SELECT chat_channel_set_classification(%s,%s,''gxp'')',:actor,:ch),
+   '42501',NULL,'even an authorized user cannot invoke the worker step directly');
+RESET ROLE;
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('1',64))),'governance',
+   'a regular channel adds no compliance obligation');
+CREATE TEMP TABLE stamps(seq bigint GENERATED ALWAYS AS IDENTITY, digest text) ON COMMIT DROP;
+CREATE FUNCTION pg_temp.observe_mixed_stamp() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN
+  INSERT INTO pg_temp.stamps(digest) VALUES(NEW.sha256);
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER observe_mixed AFTER UPDATE OF retain_until ON drive_chunks
+FOR EACH ROW EXECUTE FUNCTION pg_temp.observe_mixed_stamp();
+CREATE FUNCTION pg_temp.reject_mixed_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'late stamp failed' USING ERRCODE='23514';
+END;
+$$;
+CREATE TRIGGER reject_last AFTER UPDATE OF retain_until ON drive_chunks
+FOR EACH ROW WHEN (NEW.scope_key='g' AND NEW.sha256=repeat('4',64))
+EXECUTE FUNCTION pg_temp.reject_mixed_stamp();
+SELECT format('SELECT rust_chat_classify_channel(%s,%s,''gxp'',60,''compliance'')',:actor,:ch) AS classify \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(:'classify','23514','late stamp failed','failure after the first keys aborts the change');
+RESET ROLE;
+SELECT ok((SELECT classification='regular' AND worm_mode IS NULL AND retention_days IS NULL
+   FROM chat_channels WHERE id=:ch),'failure rolls back the channel and presets');
+SELECT is((SELECT count(*) FROM chat_audit_log WHERE channel_id=:ch),0::bigint,'no failed audit survives');
+SELECT is((SELECT count(*) FROM drive_chunks WHERE scope_key='g' AND NOT worm_pending
+   AND worm_applied_until IS NOT NULL AND sha256 IN (repeat('1',64),repeat('2',64),repeat('3',64))),
+   3::bigint,'late failure restores earlier evidence');
+SELECT is((SELECT count(*) FROM pg_temp.stamps),0::bigint,'the failed write set is empty');
+DROP TRIGGER reject_last ON drive_chunks;
+
+SAVEPOINT duration;
+SET LOCAL ROLE setjoin_worker;
+SELECT rust_chat_classify_channel(:actor,:ch,'gxp',120,'compliance');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM drive_chunks WHERE scope_key='g' AND worm_pending
+   AND retain_until=now()+interval '120 days' AND sha256 IN (repeat('1',64),repeat('2',64),repeat('3',64))),
+   3::bigint,'a longer Chat window wins in the opposite deadline order');
+ROLLBACK TO duration;
+SET LOCAL ROLE setjoin_worker;
+SELECT rust_chat_classify_channel(:actor,:ch,'gxp',60,'governance');
+RESET ROLE;
+SELECT ok((SELECT NOT worm_pending AND worm_applied_until=now()+interval '90 days 1 microsecond'
+   FROM drive_chunks WHERE scope_key='g' AND sha256=repeat('1',64)),
+   'a shorter governance window preserves sufficient evidence');
+ROLLBACK TO duration;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is(rust_chat_classify_channel(:actor,:ch,'gxp',60,'compliance'),:ch::bigint,'worker upgrades Chat');
+RESET ROLE;
+SELECT is((SELECT array_agg(left(digest,1) ORDER BY seq) FROM pg_temp.stamps),
+   ARRAY['1','2','3','4'],'repeated attachments stamp each key exactly once in digest order');
+SELECT is((SELECT retain_until FROM drive_chunks WHERE scope_key='g' AND sha256=repeat('1',64)),
+   now()+interval '90 days 1 microsecond','never shorten an applied deadline by even a microsecond');
+SELECT is((SELECT retain_until FROM drive_chunks WHERE scope_key='g' AND sha256=repeat('2',64)),
+   now()+interval '100 days','preserve the longest stored promise');
+SELECT is((SELECT retain_until FROM drive_chunks WHERE scope_key='g' AND sha256=repeat('3',64)),
+   now()+interval '90 days','recover the full authorized Drive window from history');
+SELECT is((SELECT count(*) FROM drive_chunks WHERE scope_key='g' AND worm_pending
+   AND worm_applied_until IS NULL AND sha256 IN (repeat('1',64),repeat('2',64),repeat('3',64))),
+   3::bigint,'a shorter compliance window invalidates governance ACKs');
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('1',64))),'compliance',
+   'the retry policy selects the stronger mode');
+SELECT is((SELECT count(*) FROM drive_worm_policy('g',repeat('4',64))),0::bigint,
+   'a Chat-only global row grants no Drive worker authority');
+SELECT is((SELECT retain_until FROM drive_chunks WHERE scope_key='g' AND sha256=repeat('4',64)),
+   now()+interval '60 days','Chat-only metadata retention still applies');
+SELECT is((SELECT count(*) FROM drive_chunks WHERE scope_key='g' AND retain_until IS NULL
+   AND sha256 IN (repeat('5',64),repeat('6',64),repeat('7',64))),3::bigint,
+   'previews, old versions and unrelated channel or file bindings remain untouched');
+SELECT is((SELECT retain_until FROM drive_chunks WHERE scope_key='s'||:governed AND sha256=repeat('1',64)),
+   NULL::timestamptz,'the same digest in another object scope is untouched');
+UPDATE drive_chunks SET worm_applied_until=retain_until WHERE scope_key='g' AND sha256=repeat('1',64);
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(:'classify','BZ195',NULL,'a repeat cannot reopen the completed transition');
+RESET ROLE;
+SELECT is((SELECT worm_pending FROM drive_chunks WHERE scope_key='g' AND sha256=repeat('1',64)),
+   false,'a repeated request leaves fresh evidence in place');
+SELECT is((SELECT array_agg(user_id) FROM chat_audit_log WHERE channel_id=:ch AND action='classification.change'),
+   ARRAY[:actor::bigint],'one classification event belongs to the verified actor');
+
+-- Give every negative key an independent GXP content owner. An empty
+-- policy would otherwise hide a bad Chat join behind the Drive gate.
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+SELECT :governed,:drive_node,repeat(n::text,64),10,:actor FROM generate_series(5,7) n;
+INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256)
+SELECT v.id,'content',0,'g',v.content_sha256 FROM drive_file_versions v
+ WHERE v.space_id=:governed AND v.file_node_id=:drive_node AND v.author_user_id=:actor
+   AND v.content_sha256 IN (repeat('5',64),repeat('6',64),repeat('7',64));
+INSERT INTO drive_file_versions(space_id,file_node_id,content_sha256,size_bytes,author_user_id)
+VALUES (:governed,:drive_node,repeat('1',64),4194304,:actor) RETURNING id AS scoped_v \gset
+INSERT INTO drive_version_chunks(version_id,stream,ordinal,scope_key,chunk_sha256)
+VALUES (:scoped_v,'content',0,'s'||:governed,repeat('1',64));
+UPDATE drive_chunks SET worm_applied_until=now()+interval '110 days 1 microsecond'
+ WHERE scope_key='g' AND sha256=repeat('6',64);
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('5',64))),'governance',
+   'a preview in the attached version cannot strengthen independent Drive content');
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('6',64))),'governance',
+   'an unattached revision of the same file keeps its own mode');
+SELECT is((SELECT deadline FROM drive_worm_policy('g',repeat('6',64))),
+   now()+interval '110 days 1 microsecond','a different revision cannot shorten the finite prior ACK');
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('7',64))),'governance',
+   'a foreign channel, mismatched message or mismatched file cannot strengthen a Drive lock');
+SELECT is((SELECT mode FROM drive_worm_policy('s'||:governed,repeat('1',64))),'governance',
+   'the same digest in a different object scope keeps the Drive mode');
+RESET ROLE;
+
+SAVEPOINT historical_attachment;
+UPDATE drive_spaces SET chat_channel_id=NULL WHERE id=:room AND owner_user_id=:actor AND chat_channel_id=:ch;
+INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes,ordinal)
+VALUES (:ch,:msg,:chat_node,:old_cv,'historical',10,5);
+SET LOCAL ROLE setjoin_worker;
+SELECT ok((SELECT mode='compliance' AND deadline=now()+interval '110 days 1 microsecond'
+             FROM drive_worm_policy('g',repeat('6',64))),
+   'a matching historical attachment in an unbound regular space contributes compliance');
+ROLLBACK TO historical_attachment;
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT mode FROM drive_worm_policy('g',repeat('6',64))),'governance',
+   'rolling back the matching attachment leaves no policy contribution');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

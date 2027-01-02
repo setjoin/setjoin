@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 // J03 Stage 0. Slots identify the frozen population, never the order of submissions.
 export const rollingAuditSize = 68;
 
@@ -42,8 +44,8 @@ function present(value: string): boolean {
 }
 
 function calendarDay(value: string): boolean {
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-	const day = new Date(value + 'T00:00:00Z');
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+	const day = new SvelteDate(value + 'T00:00:00Z');
 	return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
 }
 
@@ -51,9 +53,9 @@ function identity(value: string): string {
 	return value.normalize('NFKC').trim().toLowerCase();
 }
 
-// Separate release channels and version pairs even when they mention the same change.
+// Within a release channel, a version and a service change can describe the same update.
 function sameChange(a: RollingCandidate, b: RollingCandidate): boolean {
-	return a.source === b.source && a.kind === b.kind &&
+	return a.source === b.source &&
 		identity(a.product) === identity(b.product) && identity(a.scope) === identity(b.scope) &&
 		identity(a.changeId) === identity(b.changeId) &&
 		a.fromVersion.trim() === b.fromVersion.trim() && a.toVersion.trim() === b.toVersion.trim();
@@ -78,7 +80,7 @@ function checkEvidence(row: RollingCandidate, window: AuditWindow): string[] {
 		issues.push('invalid-source-dates');
 	}
 	if (!present(row.fromVersion) || !present(row.toVersion) ||
-		(row.kind === 'version' && row.fromVersion.trim() === row.toVersion.trim())) {
+		row.fromVersion.trim() === row.toVersion.trim()) {
 		issues.push('missing-version-delta');
 	}
 	if (![row.basis, row.expected, row.actual, row.difference].every(present)) {
@@ -143,6 +145,7 @@ export function adjudicateRollingAudit(candidates: readonly RollingCandidate[], 
 	const slots = Array.from({ length: rollingAuditSize }, (): RollingCandidate[] => []);
 	const outsideScope: RollingCandidate[] = [];
 	for (const candidate of candidates) {
+		if (candidate == null) continue;
 		const { slot } = candidate;
 		const bucket = Number.isInteger(slot) && slot >= 1 && slot <= rollingAuditSize
 			? slots[slot - 1] : outsideScope;
@@ -160,7 +163,7 @@ export function adjudicateRollingAudit(candidates: readonly RollingCandidate[], 
 		} else {
 			issues.push(...checkEvidence(row, window));
 			if (present(row.sourceRef) && submissions.some((other) =>
-				other.source !== row.source && other.sourceRef?.trim() === row.sourceRef.trim()
+				other.source !== row.source && present(other.sourceRef) && other.sourceRef.trim() === row.sourceRef.trim()
 			)) {
 				issues.push('conflicting-source');
 			}

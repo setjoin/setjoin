@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { Button } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { createDeadlineClock } from '../deadlineClock';
 	import {
 		formatTimestamp, validateAudioBookmarks, type AudioBookmarkSnapshot, type BookmarkRequest
 	} from './audioBookmarks';
@@ -16,16 +17,15 @@
 
 	const uid = $props.id();
 	const text = $derived(copy[$locale]);
-	const start = Date.now();
-	const origin = performance.now();
-	let now = $state(start);
+	const readTime = createDeadlineClock();
+	let now = $state(readTime());
 	let heading: HTMLHeadingElement;
 	let panel: HTMLElement;
 	let pending = $state.raw<BookmarkRequest | null>(null);
 	let result = $state.raw<BookmarkRequest | 'failed' | null>(null);
 
 	function currentTime() {
-		return Math.max(now, Date.now(), start + Math.floor(performance.now() - origin));
+		return Math.max(now, readTime());
 	}
 
 	function refreshTime() {
@@ -33,11 +33,18 @@
 	}
 
 	const index = $derived(validateAudioBookmarks(snapshot, currentTime()));
+	// A snapshot refresh can observe expiry before the timer advances now.
+	$effect.pre(() => {
+		if (index?.access === 'locked' && snapshot?.access === 'unlocked' && now < snapshot.relockAtMs) {
+			now = snapshot.relockAtMs;
+		}
+	});
 	const deadline = $derived(index?.access === 'locked' ? index.retryAtMs
 		: index?.access === 'unlocked' ? index.relockAtMs : undefined);
 
 	$effect(() => {
-		if (deadline === undefined) return;
+		// A fresh index can observe a clock advance with the same absolute deadline.
+		if (!index || deadline === undefined) return;
 		const timer = setTimeout(refreshTime, Math.max(0, deadline - currentTime()));
 		return () => clearTimeout(timer);
 	});
@@ -79,9 +86,10 @@
 
 	function activate(action: BookmarkRequest['action'], blockId?: string) {
 		// Background tabs may deliver the expiry timer after a click.
-		if (deadline !== undefined && currentTime() >= deadline) {
+		const limit = deadline;
+		if (limit !== undefined) {
 			refreshTime();
-			return;
+			if (now >= limit) return;
 		}
 		if (!index || pending) return;
 		const { sectionId } = index;

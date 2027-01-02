@@ -9,7 +9,8 @@ use setjoin_office_docx::export_pdf::{
 };
 use setjoin_office_docx::ltsc_2024_roundtrip::{relay_review_fixture, verify_roundtrip};
 use setjoin_office_docx::pagination::{
-    HeaderFooterBinding, HeaderFooterContent, LayoutDocument, LayoutParagraph, Margins, Section,
+    HeaderFooterBinding, HeaderFooterContent, LayoutDocument, LayoutParagraph, LayoutRun, Margins,
+    Section,
 };
 
 // This ASCII fixture emits one uncompressed content stream per page.
@@ -38,7 +39,9 @@ fn assert_page_two_selection(expected: &str) {
         .with_footers(story("Internal draft"));
     let mut layout = LayoutDocument::new(section);
     layout.append_paragraph(LayoutParagraph::text("Review delivery on Friday"));
-    layout.append_paragraph(LayoutParagraph::text("Handoff").with_page_break_before(true));
+    let mut heading = LayoutRun::plain("Handoff");
+    heading.style.bold = true;
+    layout.append_paragraph(LayoutParagraph::new(vec![heading]).with_page_break_before(true));
     layout.append_paragraph(LayoutParagraph::text("Owner | Day"));
     layout.append_paragraph(LayoutParagraph::text("Alex | Friday"));
 

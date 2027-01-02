@@ -37,9 +37,7 @@ V001__baseline.sql	SOD	sod_exclusion_guard	SoD trigger scans eligible or active 
 V001__baseline.sql	POTENTIAL	protect_last_super_admin	dormant-eligible administrator counts for lockout prevention
 V001__baseline.sql	POTENTIAL	protect_last_super_admin_suspend	dormant-eligible administrator counts for lockout prevention
 
-# ── SQL Reducers — INCLUDES-ELIGIBLE (CA lockout/impact; classified 2026-07-02, guard-manifest rollout) ──
-# Lockout-prevention + impact counts deliberately count dormant-eligible admins: an eligible
-# admin can sign in and self-activate, so they remain a recoverable administrator; excluding
-# them would over-trigger the lockout refusal / understate who a block would strand.
-ca_lockout_guard.sql	INCLUDES-ELIGIBLE	ca_lockout_guard	reachable-admin lockout count: dormant-eligible admin is recoverable (can self-activate); counting it is the safe direction
-ca_policy_impact.sql	INCLUDES-ELIGIBLE	ca_policy_impact	read-only impact count/display mirroring ca_lockout_guard; no privilege granted
+# Impact warnings include dormant eligible administrators. Only a permanent
+# non-JIT administrator counts as an escape in ca_lockout_guard.
+ca_policy_impact.sql	INCLUDES-ELIGIBLE	ca_policy_impact	read-only impact warns about unexpired eligible administrators without granting authority
+V036__smtp_submission_fence_durable_queue_imap_copy_approval_gc.sql	INCLUDES-ELIGIBLE	ca_policy_impact	read-only impact warns about unexpired eligible administrators without granting authority

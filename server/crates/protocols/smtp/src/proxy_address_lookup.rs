@@ -79,13 +79,14 @@ macro_rules! smtp_proxy_lookup {
 }
 
 type Owner = Result<Option<i64>, LookupError>;
+type ReplyResolver<'a> = dyn Fn(i64, &str) -> Owner + Send + Sync + 'a;
 
 /// Construct with `smtp_proxy_lookup!(authenticated_tenant, &rows)`.
 pub struct ProxyAddressLookup<'a> {
     pub(super) tenant_id: i64,
     smtp: HashMap<String, i64>,
     primaries: HashMap<i64, Option<&'a str>>,
-    reply: Box<dyn Fn(i64, &str) -> Owner + Send + Sync + 'a>,
+    reply: Box<ReplyResolver<'a>>,
 }
 
 fn encapsulated(value: &str) -> bool {

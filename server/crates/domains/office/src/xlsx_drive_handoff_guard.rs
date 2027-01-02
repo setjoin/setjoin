@@ -2,7 +2,7 @@
 //! Drive head. The host supplies live write authority and allocates version IDs.
 #![forbid(unsafe_code)]
 
-use crate::xlsx_handoff::CONTENT_TYPE;
+use crate::xlsx_handoff::{valid_filename, CONTENT_TYPE};
 use setjoin_contracts::ids::{ActorId, Digest, NodeId, SpaceId, VersionId};
 use sha2::{Digest as _, Sha256};
 
@@ -111,13 +111,7 @@ impl DriveHead {
         if new_version_id <= self.version_id {
             return Err(Refusal::NonIncreasingVersion);
         }
-        let name = handoff.filename;
-        if handoff.content_type != CONTENT_TYPE
-            || name.contains(['/', '\\', '\0'])
-            || !name.rsplit_once('.').is_some_and(|(stem, ext)| {
-                !stem.trim().is_empty() && ext.eq_ignore_ascii_case("xlsx")
-            })
-        {
+        if handoff.content_type != CONTENT_TYPE || !valid_filename(handoff.filename) {
             return Err(Refusal::WrongFormat);
         }
         if bytes.is_empty() || bytes.len() != handoff.byte_len {

@@ -10,7 +10,8 @@
 -->
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { adminDeptTree } from '$lib/admin/client';
 	import type { TreeNode } from '$lib/admin/client';
 	import { Button, Input, Tooltip } from '$lib/components/ui';
@@ -26,6 +27,7 @@
 
 	interface Props {
 		value?: OuScope | null;
+		radio?: 'whole' | 'ou';
 		/**
 		 * Embedded mode: skip the "Whole domain / Limit to a department" radio and
 		 * show the tree directly. The host owns the "whole vs. scoped" choice (e.g.
@@ -35,12 +37,11 @@
 		embedded?: boolean;
 	}
 
-	let { value = $bindable(null), embedded = false }: Props = $props();
+	let { value = $bindable(null), radio = $bindable('whole'), embedded = false }: Props = $props();
 
 	// ── State ──────────────────────────────────────────────────────────────────
 
 	// 'whole' = no OU restriction; 'ou' = limit to a department.
-	let radio = $state<'whole' | 'ou'>('whole');
 	// In embedded mode there is no radio — the tree is always shown (host owns
 	// the whole-vs-scoped choice; the tree loads on mount regardless of `radio`).
 	let showTree = $derived(embedded || radio === 'ou');
@@ -59,7 +60,7 @@
 	let rovingIdx = $state(0);
 
 	// which node ids are expanded
-	let expanded = $state<Set<number>>(new Set());
+	let expanded = $state.raw(new SvelteSet<number>());
 
 	// search filter (shown when total nodes > SEARCH_THRESHOLD)
 	const SEARCH_THRESHOLD = 50;
@@ -92,7 +93,7 @@
 
 	// All descendant ids of a node
 	function descendantIds(node: TreeNode): Set<number> {
-		const ids = new Set<number>();
+		const ids = new SvelteSet<number>();
 		function walk(n: TreeNode) {
 			for (const c of n.children) {
 				ids.add(c.id);
@@ -104,7 +105,7 @@
 	}
 
 	// Set of ids tinted (descendants of selected)
-	let tintedIds = $derived(selectedNode ? descendantIds(selectedNode) : new Set<number>());
+	let tintedIds = $derived(selectedNode ? descendantIds(selectedNode) : new SvelteSet<number>());
 
 	// Confirmation chip text — uses the node name, not path manipulation
 	let chipText = $derived(
@@ -167,26 +168,31 @@
 
 	// ── Load ───────────────────────────────────────────────────────────────────
 
+	let loadGeneration = 0;
+	onDestroy(() => { loadGeneration++; });
+
 	async function load() {
+		const generation = ++loadGeneration;
 		loading = true;
 		fetchError = '';
 		try {
-			tree = await adminDeptTree();
+			const result = await adminDeptTree();
+			if (generation !== loadGeneration) return;
+			tree = result;
 			// Expand top-level and depth-1 by default
-			const toExpand = new Set<number>();
+			const toExpand = new SvelteSet<number>();
 			for (const n of tree) {
 				toExpand.add(n.id);
 				for (const c of n.children) toExpand.add(c.id);
 			}
 			expanded = toExpand;
 		} catch {
+			if (generation !== loadGeneration) return;
 			fetchError = "Couldn't load departments";
-			// Ensure value stays null so the form is still submittable
-			// (radio UI stays in 'ou' panel showing the error card; effective scope is null)
 			selectedId = null;
 			value = null;
 		} finally {
-			loading = false;
+			if (generation === loadGeneration) loading = false;
 		}
 	}
 
@@ -237,7 +243,7 @@
 			case 'ArrowRight':
 				e.preventDefault();
 				if (node.children.length > 0 && !expanded.has(node.id)) {
-					expanded = new Set([...expanded, node.id]);
+					expanded = new SvelteSet([...expanded, node.id]);
 				} else if (node.children.length > 0 && expanded.has(node.id)) {
 					// already expanded → move to first child
 					rovingIdx = Math.min(cur + 1, flat.length - 1);
@@ -246,7 +252,7 @@
 			case 'ArrowLeft':
 				e.preventDefault();
 				if (node.children.length > 0 && expanded.has(node.id)) {
-					const next = new Set(expanded);
+					const next = new SvelteSet(expanded);
 					next.delete(node.id);
 					expanded = next;
 				} else {
@@ -405,7 +411,7 @@
 										aria-label={isExpanded ? 'Collapse' : 'Expand'}
 										onclick={(e) => {
 											e.stopPropagation();
-											const next = new Set(expanded);
+											const next = new SvelteSet(expanded);
 											if (isExpanded) next.delete(node.id);
 											else next.add(node.id);
 											expanded = next;

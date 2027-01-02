@@ -17,7 +17,8 @@
 		label?: string;
 	} = $props();
 
-	let rowCount = $derived(Math.max(1, Math.floor(rows)));
+	const maxPlaceholderRows = 1000;
+	let rowCount = $derived(Number.isFinite(rows) && rows <= maxPlaceholderRows ? Math.max(1, Math.floor(rows)) : 5);
 	let rowIndices = $derived(Array.from({ length: rowCount }, (_, i) => i));
 	let effectiveLabel = $derived(label ?? t('loading.list'));
 </script>

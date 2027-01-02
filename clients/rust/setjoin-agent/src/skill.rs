@@ -27,7 +27,7 @@ pub fn handle_skill(args: &[String], json_mode: bool) -> Result<i32, CliError> {
         while i < args.len() {
             match args[i].as_str() {
                 "--dir" | "--target" => {
-                    let val = args.get(i + 1).ok_or_else(|| {
+                    let val = crate::cli::flag_value(args.get(i + 1)).ok_or_else(|| {
                         CliError::InvalidArgs("--dir requires a directory path".into())
                     })?;
                     dir = Some(PathBuf::from(val));

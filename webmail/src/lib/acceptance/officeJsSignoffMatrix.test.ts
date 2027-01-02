@@ -59,6 +59,26 @@ describe('Office.js original add-in sign-off', () => {
 		expect(review({ reference: undefined }).gaps).toContain('reference-mismatch');
 	});
 
+	it('treats matching all-zero package or sample digests as missing evidence', () => {
+		// office_js_sample::Run rejects the empty digest even when both copies agree.
+		for (const key of ['packageSha256', 'sampleSha256'] as const) {
+			const compare = (hash: string) => review({
+				reference: { ...reference, [key]: hash },
+				candidate: { ...candidate, [key]: hash }
+			}, { ...target, [key]: hash });
+			const missing = compare('0'.repeat(64));
+			expect(missing.gaps).toEqual(['incomplete-target']);
+			expect(missing.checks).toHaveLength(9);
+			expect(missing.checks.every(check => check.finding === 'pending')).toBe(true);
+
+			const valid = compare('0'.repeat(63) + 'A');
+			expect(valid.gaps).toEqual([]);
+			expect(valid.checks).toHaveLength(9);
+			expect(valid.checks.every(check => check.finding === 'matched')).toBe(true);
+			expect(valid.status).toBe('pending');
+		}
+	});
+
 	it('keeps synthetic checks, rewrites and retained environments distinct from original runs', () => {
 		for (const basis of ['synthetic', 'rewritten-equivalent', 'retain-original-environment'] as const) {
 			const row = review({ basis });
@@ -92,6 +112,17 @@ describe('Office.js original add-in sign-off', () => {
 		expect(matrix.status).toBe('pending');
 	});
 
+	it('withholds credit when both copies repeat an unknown host or scope', () => {
+		for (const change of [{ host: 'Unknown' }, { scope: 'other' }]) {
+			const invalid = change as unknown as Partial<typeof context>;
+			const row = review({
+				reference: { ...reference, ...invalid }, candidate: { ...candidate, ...invalid }
+			}, { ...target, ...invalid });
+			expect(row.gaps).toEqual(['incomplete-target']);
+			expect(row.checks.every(check => check.finding === 'pending')).toBe(true);
+		}
+	});
+
 	it('pins both runs to the exact package, context, builds, operations and independent input copies', () => {
 		for (const change of [
 			{ host: 'Word' }, { addInId: 'another' }, { packageVersion: '1.2.1' }, { packageSha256: 'c'.repeat(64) },
@@ -121,6 +152,17 @@ describe('Office.js original add-in sign-off', () => {
 		expect(complete.gaps).toEqual([]);
 		expect(review({ missingCalls: undefined }).gaps).toEqual(['unknown-calls']);
 		expect(review({ missingCalls: [' '] }).gaps).toEqual(['unknown-calls']);
+		for (const value of ['Range.load', {}]) {
+			const row = review({ missingCalls: value as unknown as readonly string[] });
+			expect(row.gaps).toEqual(['unknown-calls']);
+			expect(row.checks.every(check => check.finding === 'pending')).toBe(true);
+		}
+	});
+
+	it('does not erase a reported difference containing a control character', () => {
+		const rollback = { ...observations.rollback, difference: 'Stale\nvalue' };
+		const row = review({ observations: { rollback } });
+		expect(row.checks.find(check => check.criterion === 'rollback')?.finding).toBe('unexplained-difference');
 	});
 
 	it('requires a described intentional difference and its own approved decision', () => {
@@ -143,6 +185,38 @@ describe('Office.js original add-in sign-off', () => {
 		]);
 		expect(row.evidence?.observations?.data?.approvedDecisionRef).toBe('decision-2');
 		expect(row.status).toBe('pending');
+	});
+
+	it.each(['decision-1', ' decision-1 '])('keeps conflicting offline and rollback decisions unresolved (%s)', ref => {
+		const rollback: OfficeJsObservation = {
+			...observations.rollback, actual: 'C1 = 0', conclusion: 'intentional',
+			difference: 'Undo writes zero', approvedDecisionRef: 'decision-1'
+		};
+		const offline: OfficeJsObservation = {
+			...observations.offline, actual: 'Retry queued', conclusion: 'intentional',
+			difference: 'Retry waits for reconnect', approvedDecisionRef: ref
+		};
+		const data: OfficeJsObservation = {
+			...observations.data, actual: 'C1 = 6', conclusion: 'failed', approvedDecisionRef: 'decision-1'
+		};
+		const [conflict, corrected] = buildOfficeJsSignoffMatrix([
+			{ target, evidence: { ...evidence, observations: { data, rollback, offline } } },
+			{ target, evidence: { ...evidence, observations: {
+				data, rollback, offline: { ...offline, approvedDecisionRef: 'decision-2' }
+			} } }
+		]).rows;
+		expect(conflict.checks.filter(check => check.finding !== 'pending')).toEqual([
+			{ criterion: 'data', finding: 'failed' },
+			{ criterion: 'rollback', finding: 'unexplained-difference' },
+			{ criterion: 'offline', finding: 'unexplained-difference' }
+		]);
+		expect(conflict.evidence?.observations?.offline?.approvedDecisionRef).toBe(ref);
+		expect(corrected.checks.filter(check => check.finding !== 'pending')).toEqual([
+			{ criterion: 'data', finding: 'failed' },
+			{ criterion: 'rollback', finding: 'approved-difference' },
+			{ criterion: 'offline', finding: 'approved-difference' }
+		]);
+		expect(corrected.status).toBe('pending');
 	});
 
 	it('freezes detached snapshots and excludes unrelated input fields', () => {

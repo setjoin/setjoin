@@ -3,15 +3,15 @@
 <script lang="ts">
 	import { onMount, onDestroy, getContext, untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-	import { goto } from '$app/navigation';
+	import { goto, replaceState } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { user } from '$lib/stores/auth';
-	import { jmapSession } from '$lib/stores/session';
+	import { discoveryRevision, jmapSession } from '$lib/stores/session';
 	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
 	import {
 		loadSession,
 		emailGet,
-		getAccountId,
+		FULL_EMAIL_PROPS,
 		getDelegatedAccounts,
 		isJmapMethodError,
 	} from '$lib/jmap/client';
@@ -20,9 +20,9 @@
 	import { createTask } from '$lib/stores/tasks';
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
-	import { selectionFromUrl, taskFromEmail, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
+	import { selectionFromUrl, resolveViewMailbox, taskFromEmail, replyRecipients, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
 	import { isCiphertext } from '$lib/mail/protectedMail';
-	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
+	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withKnownSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
@@ -33,7 +33,8 @@
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
-	import { tomorrowMorning } from '$lib/stores/tagHelpers';
+	import { tagChangeConfirmed, type TagChange } from './tagReceipt';
+	import { isSystemLocation, tomorrowMorning } from '$lib/stores/tagHelpers';
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
@@ -42,13 +43,14 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import SearchIntentRail from '$lib/components/mail/SearchIntentRail.svelte';
 	import { mailIdentity } from '$lib/mail/identity';
-	import { buildSearchIntentPreview } from '$lib/search/searchIntent';
+	import { buildSearchIntentPreview, tokenizeSearch } from '$lib/search/searchIntent';
+	import { parseSearch, type SearchFilter } from '$lib/stores/searchQuery';
 	import OfflineStatus from '$lib/components/OfflineStatus.svelte';
 	import BiometricUnlock from '$lib/components/BiometricUnlock.svelte';
 	import { rememberInbox } from '$lib/offline/readpath';
 	import { offline } from '$lib/offline/state.svelte';
 	import { installIdleRelock, lockMail } from '$lib/offline/biometric';
-	import MailSidebar, { SHARED_VIEW_IDS, VIEWS, viewLabel } from '$lib/components/mail/MailSidebar.svelte';
+	import MailSidebar, { SHARED_VIEW_IDS, VIEWS, tagLabel, viewLabel } from '$lib/components/mail/MailSidebar.svelte';
 	import ResponsiveComposeAction from '$lib/components/mail/ResponsiveComposeAction.svelte';
 	import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 	import MessageList, { type MessageListActions } from '$lib/components/mail/MessageList.svelte';
@@ -87,6 +89,7 @@
 	// info-strip, and (in ComposeScreen) the From Select.
 	let sharedAccounts = $state<DelegatedAccount[]>([]);
 	let mbxParam = $derived($page?.url?.searchParams?.get('mbx') || null);
+	const folderParam = $derived($page?.url?.searchParams?.get('folder'));
 	let currentShared = $derived(mbxParam ? sharedAccounts.find((a) => a.id === mbxParam) ?? null : null);
 	/** True whenever the URL carries ?mbx=, even before sharedAccounts resolves
 	 *  (the read path must not wait — accountOverride is set immediately). */
@@ -147,11 +150,9 @@
 	const activeSaved = $derived(!inSharedContext && store.view === 'all' && !store.tagFilter
 		? store.savedSearches.find((search) => search.id === selectedSearch && search.query === store.rawSearch)
 		: undefined);
-	const currentFolderName = $derived(
-		activeSaved?.name ?? store.mailboxes.find((mailbox) => mailbox.id === store.tagFilter)?.name
-		?? t('inbox.view.' + store.view),
-	);
-	let searchInputWrap: HTMLDivElement;
+	const activeTag = $derived(store.mailboxes.find((mailbox) => mailbox.id === store.tagFilter));
+	const currentFolderName = $derived(activeSaved?.name ?? (activeTag ? tagLabel(activeTag.name) : t('inbox.view.' + store.view)));
+	let searchInputWrap = $state<HTMLDivElement>();
 	let workFiltersRow = $state<HTMLDivElement>();
 	const searchId = $props.id();
 
@@ -159,7 +160,7 @@
 		selectedSearch = null;
 		store.rawSearch = '';
 		handleSearch();
-		searchInputWrap.querySelector('input')?.focus();
+		searchInputWrap?.querySelector('input')?.focus();
 	}
 
 	function clearWorkFilter() {
@@ -201,25 +202,35 @@
 	}
 
 
-	async function loadMailWorkList(): Promise<void> {
+	// Folder and sort changes also reload the list directly through the store.
+	const workListKey = $derived(mbxParam && store.accountOverride === mbxParam &&
+		!store.loading && store.listConfirmed && (!store.listIssue || store.listIssue === 'more') && !store.accessRevoked
+		? JSON.stringify([mbxParam, store.threadList.map(thread => thread.id)]) : null);
+	$effect(() => {
+		const key = workListKey;
+		if (key !== null) untrack(() => { void loadMailWorkList(key); });
+	});
+
+	async function loadMailWorkList(key: string): Promise<void> {
 		const epoch = ++mailWorkLoadEpoch;
 		const accountId = mbxParam;
-		if (!inSharedContext || !accountId) {
-			mailWorkByThread = {};
-			mailWorkFilter = 'all';
-			return;
-		}
-		const ids = store.threadList.map((thread) => thread.id).slice(0, 256);
-		if (ids.length === 0) {
-			mailWorkByThread = {};
-			return;
-		}
+		if (!accountId) return;
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && !signal.aborted && !store.accessRevoked &&
+			epoch === mailWorkLoadEpoch && key === workListKey && accountId === mbxParam && accountId === store.accountOverride;
+		if (!current()) return;
+		const ids = store.threadList.map((thread) => thread.id);
+		const items: MailWorkItem[] = [];
+		const batchSize = 256;
 		try {
-			const projection = await mailWorkGet(accountId, ids);
-			if (!mountedLogin() || epoch !== mailWorkLoadEpoch || accountId !== mbxParam) return;
-			mailWorkByThread = Object.fromEntries(projection.list.map((item) => [item.threadId, item]));
+			for (let offset = 0; offset < ids.length; offset += batchSize) {
+				const projection = await mailWorkGet(accountId, ids.slice(offset, offset + batchSize));
+				if (!current()) return;
+				items.push(...projection.list);
+			}
+			mailWorkByThread = Object.fromEntries(items.map((item) => [item.threadId, item]));
 		} catch {
-			if (mountedLogin() && epoch === mailWorkLoadEpoch && accountId === mbxParam) mailWorkByThread = {};
+			if (current()) mailWorkByThread = {};
 		}
 	}
 
@@ -273,15 +284,16 @@
 	 *  the shared 4 (Inbox/Drafts/Sent/Trash) collapse to Inbox — the personal-only
 	 *  views (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail) don't exist
 	 *  in shared context. */
-	async function switchContext(mbx: string | null, initial = false) {
+	async function switchContext(mbx: string | null) {
 		if (!mountedLogin()) return;
+		foldersReady = false;
 		workspaceEpoch++;
 		mailWorkLoadEpoch++;
 		mailWorkByThread = {};
 		const route = routeCurrent();
 		const attempt = readEpoch;
 		const current = () => attempt === readEpoch && route() && store.accountOverride === mbx && mbxParam === mbx;
-		paneEpoch++;
+		const initialPane = ++paneEpoch;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
 		leaveFilters();
@@ -305,28 +317,48 @@
 			await store.refreshMailboxes();
 			if (!current() || store.accessRevoked) return;
 			store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
-			if (initial) consumeFolderParam();
+			// A newer command may have arrived during discovery or a retry.
+			// Set the destination before issuing this workspace's first query.
+			foldersReady = true;
+			const view = consumeFolderParam();
+			if (view) {
+				leaveFilters();
+				store.tagFilter = null;
+				store.view = view;
+			}
 			if (!mbx) {
 				void loadBundles();
 				const savedSearchCurrent = () => current() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
 				if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
 			}
 			await loadEmails();
+			if (current() && initialPane === paneEpoch && !store.accessRevoked && store.listConfirmed) restoreDeepLink();
 		} catch {
 			if (!current()) return;
+			foldersReady = false;
 			store.loading = false;
 			store.listIssue = 'folders';
 		}
 	}
 
-	// React to URL ?mbx= changes AFTER the initial mount (a sidebar click, the
-	// back-to-my-mail X, or a direct deep link navigation) — the first run is a
-	// no-op (startInbox handles the initial context) so context isn't
-	// loaded twice on page load.
+	// Only an account change requires fresh folders. The mounted palette
+	// follows exactly the same filter and selection path as the sidebar.
 	let mbxInitialized = false;
+	let foldersReady = $state(false);
+	const listReady = $derived(localInbox || (foldersReady && store.accountOverride === mbxParam));
 	$effect(() => {
 		const mbx = mbxParam;
-		if (mbxInitialized) untrack(() => { void switchContext(mbx); });
+		const folder = folderParam;
+		untrack(() => {
+			if (!mbxInitialized || !mountedLogin()) return;
+			if (mbx !== store.accountOverride) {
+				initialLoad = false;
+				void switchContext(mbx);
+			} else if (folder && foldersReady && !store.accessRevoked) {
+				const view = consumeFolderParam();
+				if (view) selectView(view);
+			}
+		});
 	});
 
 	// Wave 2.8 (#555): attach the active mailbox scope (personal or shared ?mbx=)
@@ -346,6 +378,15 @@
 
 	const selectedSource = $derived(store.selectedEmail && composeSource(store.selectedEmail.id, store));
 	const selectedPolicy = $derived(selectedSource && messagePolicy(selectedSource));
+	const readingRole = $derived.by(() => {
+		if (!store.appliedSearch && !store.tagFilter) return store.selectedRole;
+		const email = store.selectedEmail;
+		if (!email) return null;
+		const locations = store.mailboxes.filter(
+			(mailbox) => email.mailboxIds?.[mailbox.id] === true && isSystemLocation(mailbox),
+		);
+		return locations.length === 1 ? locations[0]?.role ?? null : null;
+	});
 
 	// The SINGLE compose-open gate: every compose entry point (Compose button,
 	// reply/reply-all/forward/resend/schedule-reply/vote, the 'c'/'r'/'a'/'f'
@@ -353,14 +394,15 @@
 	// STATE (compose/reply/forward disabled) is enforced once here rather than
 	// re-checked at every call site (and covers the keyboard shortcuts, which
 	// bypass a merely-disabled toolbar button).
-	function openComposeInContext(opts: ComposeOpts = {}) {
-		if (sharedReadOnly) return;
-		const source = opts.replyTo && composeSource(opts.replyTo, store);
+	function openComposeInContext(opts: ComposeOpts = {}, projection?: Email) {
+		if (!mountedLogin() || !memberMailbox || store.accessRevoked || sharedReadOnly || store.accountOverride !== mbxParam) return null;
+		const known = opts.replyTo ? composeSource(opts.replyTo, store) : undefined;
+		const source = projection ? withKnownSensitivity(projection, known) : known;
 		if (source && isCiphertext(source)) {
 			showToast(t('protection.reply'));
-			return;
+			return null;
 		}
-		opts = withReplySensitivity(opts, store);
+		opts = withReplySensitivity(opts, { selectedEmail: source ?? null, threadEmails: store.threadEmails, emails: store.emails });
 		// Multi-compose cap (QoL #18): open() returns null when 3 windows are already
 		// open — toast and ask the user to close one rather than silently no-op.
 		const id =
@@ -370,6 +412,7 @@
 		if (id === null) {
 			showToast(t('compose.cap_reached', { n: String(MAX_COMPOSE_SESSIONS) }));
 		}
+		return id;
 	}
 
 	function backToMyMail() {
@@ -392,7 +435,7 @@
 	// loadEmails surfaces store errors onto the page error banner (the store
 	// rethrows non-abort failures so the page owns the user-facing message).
 	async function loadEmails(reset = true) {
-		if (cacheUnavailable) return;
+		if (cacheUnavailable || !listReady) return;
 		const epoch = workspaceEpoch;
 		const login = captureMailLogin();
 		const current = () => login() && epoch === workspaceEpoch && !store.accessRevoked;
@@ -400,7 +443,6 @@
 		try {
 			await store.loadEmails(reset);
 			if (!current() || store.listIssue || !store.listConfirmed) return;
-			await loadMailWorkList();
 			if (current() && reset && store.listConfirmed) {
 				tourHost?.setInboxReadiness(store.emails.length > 0 ? 'loaded-populated' : 'loaded-empty');
 				markProductReady('inbox-list-visible');
@@ -417,9 +459,15 @@
 	/** Retry a failed list read/folder load; a confirmed retry restores ?t= like
 	 *  a first load or a WS reload does. */
 	async function retryList(reset = true) {
-		if (store.listIssue === 'folders') await switchContext(mbxParam, true);
-		else await loadEmails(reset);
-		if (reset && !store.listIssue && store.listConfirmed) restoreDeepLink();
+		if (!mbxInitialized && !localInbox) {
+			if (!initialLoad && mountedLogin()) await startInbox();
+			return;
+		}
+		if (store.listIssue === 'folders') return switchContext(mbxParam);
+		const current = routeCurrent();
+		const epoch = paneEpoch;
+		await loadEmails(reset);
+		if (current() && epoch === paneEpoch && reset && !store.accessRevoked && !store.listIssue && store.listConfirmed) restoreDeepLink();
 	}
 
 	async function loadQuarantineCount() {
@@ -450,58 +498,62 @@
 
 	// Relay the recipient's read-receipt consent to the server. The reducer is the hard
 	// privacy gate: 'never' suppresses regardless of consent, 'ask' needs consent=true.
-	async function sendReadReceipt(consent: boolean) {
-		if (!sharedCanSend || !guardMutate()) return;
-
-		if (!store.selectedEmail) return;
-		try {
-			await httpRequest('/auth/me/read-receipt', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ messageId: store.selectedEmail.id, consent }),
-			});
-		} catch (e) {
-			logger.error('inbox: read-receipt send failed', e);
-		}
+	function readReceiptAction() {
+		const messageId = store.selectedEmail?.id;
+		const owner = workspace(true);
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && owner() && sharedCanMutate && !signal.aborted;
+		return async (consent: boolean) => {
+			if (!messageId || !current() || store.selectedEmail?.id !== messageId) return;
+			try {
+				await httpRequest('/auth/me/read-receipt', {
+					method: 'POST', signal, stillCurrent: current,
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ messageId, consent }),
+				});
+			} catch (e) {
+				if (current()) logger.error('inbox: read-receipt send failed', e);
+			}
+		};
 	}
 
 	// ── View / tag selection ──
 	function selectView(v: ViewId) {
+		if (!listReady) return;
 		// An explicit destination replaces the previous query (#947): keeping an old
 		// `in:` scope would silently override the chosen view (and hide Trash's
 		// /recover link). Searches typed while in All Mail still keep its scope
 		// because they stay in the same view.
 		leaveFilters();
+		resetListSelection();
 		store.selectView(v);
 		if (v === 'inbox') loadBundles();
 	}
 
 	function selectTag(tagId: string) {
+		if (!listReady) return;
 		// Choosing a label is an explicit range choice; an old `in:` search must not
 		// override it. Typing a label (or text/date) from the All Mail search box
 		// keeps All Mail's scope.
 		leaveFilters();
-		if (store.view === 'trash') store.view = 'all';
+		resetListSelection();
+		if (store.view === 'trash' || store.isScheduled) store.view = 'all';
 		store.selectTag(tagId);
 	}
 
 	// ── Email selection + deep links ──
 	// ── B5 Newsletter bundles ──
 	// #13: bundles/Focused-Other are personal-only features — hidden in shared context.
-	let showBundles = $derived(
-		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
-	);
+	const unfiltered = $derived(!store.tagFilter && !store.rawSearch && !store.appliedSearch);
+	const plainInbox = $derived(!inSharedContext && store.view === 'inbox' && unfiltered);
+	let showBundles = $derived(!localInbox && plainInbox);
 
 	// #13 nudges: personal Inbox only (no tag/search) — the same personal-context gate as bundles.
-	let showNudges = $derived(
-		!localInbox && !inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
-	);
+	let showNudges = $derived(!localInbox && plainInbox);
 
 	// Focused/Other split tabs (V078): plain Inbox view only (no tag/search), and only
 	// once the account actually has an Other tag (absent on e.g. journal mailboxes).
-	let showFocusTabs = $derived(
-		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch && !!store.otherTagId,
-	);
+	let showFocusTabs = $derived(plainInbox && !!store.otherTagId);
 
 	let newsletterSenders = $derived(
 		store.bundles.map(
@@ -521,47 +573,66 @@
 
 	async function handleUnsubscribe(detail: { senderAddr: string }) {
 		const bundle = store.bundles.find((b) => b.listId === detail.senderAddr);
-		if (!bundle) return;
+		const owner = workspace();
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && owner() && !signal.aborted;
+		if (!bundle || !showBundles || !current()) return;
 		try {
 			await httpRequest(`/api/messages/${bundle.latestEmailId}/unsubscribe`, {
-				method: 'POST',
+				method: 'POST', signal, stillCurrent: current,
 			});
+			if (!current()) return;
 			showToast(`Unsubscribed from ${detail.senderAddr}`);
 			await loadBundles();
 		} catch {
-			showToast('Failed to unsubscribe. Try again from the email detail.');
+			if (current()) showToast('Failed to unsubscribe. Try again from the email detail.');
 		}
 	}
 
+	let bundleEpoch = 0;
+
 	async function handleBundleSelect(messageId: string) {
 		const signal = store.workspaceSignal;
-		const current = routeCurrent();
-		if (!current() || signal.aborted || inSharedContext) return;
+		const route = routeCurrent();
+		const pane = paneEpoch;
+		const request = ++bundleEpoch;
+		const current = () => route() && !signal.aborted && showBundles && pane === paneEpoch && request === bundleEpoch;
+		if (!current() || !accountIdVal) return;
 		// Try the in-memory emails first (fast path).
 		let email = store.emails.find((e) => e.id === messageId);
 		if (!email) {
 			// The bundle's latestEmailId may not be in the current page;
 			// fetch it explicitly so the click does not silently fail.
 			try {
-				const fetched = await emailGet([messageId], undefined, signal);
-				if (!current() || signal.aborted) return;
-				email = fetched[0] ?? null;
+				const fetched = await emailGet([messageId], undefined, signal, {
+					accountId: accountIdVal, errorPolicy: 'throw', stillCurrent: current,
+				});
+				if (!current()) return;
+				if (fetched.length === 1 && fetched[0]?.id === messageId) email = fetched[0];
 			} catch {
-				if (!current() || signal.aborted) return;
-				showToast('Could not open this newsletter email.');
-				return;
+				if (!current()) return;
 			}
 		}
-		if (email) openEmail(email);
+		if (email) await openEmail(email);
+		else showToast('Could not open this newsletter email.');
+	}
+
+	let detailRead: { epoch: number; read: Promise<void> } | undefined;
+
+	function inTrash(email: Email) {
+		return (!store.appliedSearch && store.view === 'trash') || store.mailboxes.some(
+			(mailbox) => mailbox.role === 'trash' && isSystemLocation(mailbox) && email.mailboxIds?.[mailbox.id] === true,
+		);
 	}
 
 	async function openEmail(email: Email) {
 		if (cacheUnavailable || !mountedLogin() || store.accessRevoked || store.accountOverride !== mbxParam) return;
+		bundleEpoch++;
 		// A search or tag can override the sidebar view. Check the row itself.
 		const isDraft = email.keywords?.['$draft'] === true || store.mailboxes.some(
-			(mailbox) => mailbox.role === 'drafts' && email.mailboxIds?.[mailbox.id] === true,
+			(mailbox) => mailbox.role === 'drafts' && isSystemLocation(mailbox) && email.mailboxIds?.[mailbox.id] === true,
 		);
-		if (isDraft && sharedCanMutate && !localInbox && store.view !== 'scheduled' && store.view !== 'trash') {
+		if (isDraft && sharedCanMutate && !localInbox && !store.isScheduled && !inTrash(email)) {
 			const source = composeSource(email.id, store) ?? email;
 			if (!isCiphertext(source) && messagePolicy(source).kind === 'advisory') {
 				// A minimized editor may have unsaved changes and a new ID after autosave.
@@ -574,63 +645,97 @@
 		}
 		const epoch = ++paneEpoch;
 		const login = captureMailLogin();
-		const current = () => login() && epoch === paneEpoch && !store.accessRevoked && store.selectedEmail?.id === email.id;
+		const current = () => login() && epoch === paneEpoch && !store.accessRevoked &&
+			store.accountOverride === mbxParam && store.selectedEmail?.id === email.id;
 		store.selectedEmail = email; // instant: list item carries metadata + preview
 		store.threadEmails = []; // clear the previous conversation; pane falls back to [selectedEmail] until loadThread
 		if (localInbox) return;
 		try {
 			const threadId = email.threadId || email.id;
+			dismissPreviousLink(threadId);
 			goto(inboxUrl(threadId), { replaceState: false, keepFocus: true, noScroll: true });
 		} catch { /* navigation may not be available in test */ }
 		// The list projection omits bodyHTML/bodyText/inlineImages, so fetch the full
 		// message on open — otherwise the reading pane falls back to the 256-char preview
 		// and HTML mail never renders. Merge so the pane doesn't flash empty.
+		const read = store.loadSelectedEmail(email, current, accountIdVal);
+		detailRead = { epoch, read };
 		try {
-			await store.loadSelectedEmail(email, current);
-		} catch { /* keep the list item on fetch failure */ }
+			await read;
+		} catch (error) {
+			// Keep the row on an ordinary read failure. A denial retires it.
+			if (current() && mbxParam && sharedWriteDenied(error)) store.revokeSharedMailbox(mbxParam);
+		} finally {
+			if (detailRead?.read === read) detailRead = undefined;
+		}
 		// Conversation-view depth: stack the whole thread as collapsible cards.
-		if (current()) store.loadThread(email);
+		if (current()) store.loadThread(email, accountIdVal);
 	}
 
-	function closeReadingPane() {
+	// A push can still see the previous URL while navigation is pending.
+	let dismissedLink: { url: URL; thread: string } | undefined;
+
+	function dismissPreviousLink(nextThread?: string) {
+		const thread = $page?.url?.searchParams?.get('t');
+		dismissedLink = thread && thread !== nextThread ? { url: $page.url, thread } : undefined;
+		return dismissedLink;
+	}
+
+	function dismissReadingPane() {
 		paneEpoch++;
 		store.selectedEmail = null;
 		store.threadEmails = [];
+		return dismissPreviousLink();
+	}
+
+	function closeReadingPane() {
+		dismissReadingPane();
 		try {
 			goto(inboxUrl(), { replaceState: false, keepFocus: true, noScroll: true });
 		} catch { /* navigation may not be available in test */ }
 	}
 
-	// Consume a ?folder=<view> deep link (CommandPalette G S / G D / G T
-	// shortcuts navigate to /inbox?folder=sent|drafts|starred). Select the view,
-	// then strip the param — mirroring the ?t= deep-link cleanup — so a refresh
-	// doesn't re-trigger it. Only known sidebar views are honoured.
-	function consumeFolderParam() {
-		try {
-			const folder = $page?.url?.searchParams?.get('folder');
-			if (!folder || !VIEWS.some((v) => v.id === folder)) return;
-			const view = folder as ViewId;
-			if (!inSharedContext || SHARED_VIEW_IDS.includes(view)) store.view = view;
-			const url = new URL($page.url);
-			url.searchParams.delete('folder');
-			goto(url.pathname + url.search, { replaceState: true, keepFocus: true, noScroll: true });
-		} catch { /* $page/navigation may not be available in test */ }
+	function resetListSelection() {
+		const link = dismissReadingPane();
+		if (!link) return;
+		const url = new URL(link.url);
+		url.searchParams.delete('t');
+		replaceState(url, $page.state);
+	}
+
+	// Shallow replacement preserves the mailbox, thread, hash and router state.
+	function consumeFolderParam(): ViewId | undefined {
+		const view = VIEWS.find(item => item.id === folderParam)?.id;
+		if (!view) return;
+		const url = new URL($page.url);
+		url.searchParams.delete('folder');
+		replaceState(url, $page.state);
+		if (inSharedContext && !SHARED_VIEW_IDS.includes(view)) return;
+		// A missing role must not turn a scoped command into an unfiltered query.
+		if (['inbox', 'sent', 'drafts', 'trash', 'snoozed'].includes(view) && !resolveViewMailbox(view, store.mailboxes)) return;
+		return view;
 	}
 
 	function restoreDeepLink() {
 		try {
 			const t = $page?.url?.searchParams?.get('t');
-			if (!t) return;
-			const match = selectionFromUrl(
+			if (!t || (dismissedLink?.url === $page.url && dismissedLink.thread === t)) return;
+			const selectedId = store.selectedEmail?.id;
+			const member = store.threadList.find((th) => th.id === t)?.emails.find((email) => email.id === selectedId);
+			const match = member ?? selectionFromUrl(
 				store.threadList.map((th) => ({ id: th.id, emails: th.emails, expanded: th.expanded, muted: th.muted })),
 				t,
 			);
 			if (match) {
 				const found = store.emails.find((e) => e.id === match.id);
 				if (found) {
+					if (store.selectedEmail?.id !== found.id) {
+						paneEpoch++;
+						store.threadEmails = [];
+					}
 					store.selectedEmail = found;
 					if (localInbox) return;
-					store.loadThread(found); // rebuild the conversation-view stack for the deep-linked thread
+					store.loadThread(found, accountIdVal); // rebuild the conversation-view stack for the deep-linked thread
 
 					// Push-action bridge (QoL #9): a native-shell "Archive" notification tap
 					// stashed the intent (installPushActionHandler in +layout.svelte); apply
@@ -683,7 +788,7 @@
 		return t('mail.trash_review.invalid_target');
 	}
 
-	async function mutate(action: EmailAction, accepted?: (result: DispatchResult, current: Current) => void) {
+	async function mutate(action: EmailAction, accepted?: (result: DispatchResult) => void) {
 		if (!guardMutate()) return;
 		const current = workspace();
 		if (!current()) return;
@@ -694,7 +799,7 @@
 				showToast(t('mail.write_queued'));
 				return;
 			}
-			accepted?.(result, current);
+			accepted?.(result);
 		} catch (error) {
 			if (!current() || silentWrite(error)) return;
 			if (error instanceof TrashReviewError) {
@@ -721,7 +826,7 @@
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
 		if (!guardMutate()) return;
-		if (store.selectedRole === 'trash') {
+		if (inTrash(target)) {
 			store.error = trashReviewMessage('already_in_trash');
 			return;
 		}
@@ -751,9 +856,6 @@
 	}
 
 	async function createTag(name: string, color?: string) {
-		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
-		if (!guardMutate()) return;
-
 		if (!name.trim()) return;
 		const create: { name: string; color?: string } = { name: name.trim() };
 		if (color) create.color = color;
@@ -771,44 +873,133 @@
 		await mailboxSet({ destroy: [id] });
 	}
 
-	// Shared Mailbox/set caller (create/update/destroy of user tags), then reload.
-	async function mailboxSet(args: Record<string, unknown>) {
+	// User tags belong to the personal mailbox that supplied the folder list.
+	async function mailboxSet(args: TagChange) {
+		if (inSharedContext || !foldersReady || !guardMutate()) return;
+		const accountId = accountIdVal;
+		const owner = workspace();
+		const signal = store.workspaceSignal;
+		const current = () => mountedLogin() && owner() && !signal.aborted &&
+			accountId === onlineMailPrimary($jmapSession);
+		if (!accountId || !current()) return;
 		try {
-			await loadSession();
-			await httpRequest('/jmap', {
+			const response = await typedFetch<unknown>('/jmap', {
 				method: 'POST',
+				signal, stillCurrent: current,
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					using: ['urn:ietf:params:jmap:mail'],
-					methodCalls: [['Mailbox/set', { accountId: await getAccountId(), ...args }, 't1']],
+					methodCalls: [['Mailbox/set', { accountId, ...args }, 't1']],
 				}),
 			});
+			if (!current()) return;
+			if (!tagChangeConfirmed(response, accountId, args)) {
+				store.error = t('mail.write_failed');
+				return;
+			}
 			await store.refreshMailboxes();
 		} catch (e) {
-			store.error = parseError(e).message;
+			if (current()) store.error = parseError(e).message;
 		}
 	}
 
 	// ── Scheduled-send cancel (B2) ──
 	async function cancelScheduledEmail(emailId: string) {
-		if (store.mutating.has(emailId)) return;
-		await mutate({ type: 'cancelScheduled', emailId }, (_, current) => {
-			showToast('Scheduled send cancelled', {
-				actionLabel: 'Undo',
-				onAction: async () => { if (current()) await loadEmails(); },
-			});
-		});
+		if (!store.isScheduled || store.mutating.has(emailId)) return;
+		await mutate({ type: 'cancelScheduled', emailId },
+			() => showToast('Scheduled send cancelled'));
 	}
 
 	// ── Compose actions ──
+	let pendingReply: Current | undefined;
+
+	async function prepareReply(nudge?: EmailNudge) {
+		const selected = store.selectedEmail;
+		const id = nudge?.emailId ?? selected?.id;
+		if (!id || sharedReadOnly || !mountedLogin() || pendingReply?.()) return;
+		const owner = workspace(sharedCanSend);
+		const epoch = paneEpoch;
+		const signal = store.workspaceSignal;
+		const accountId = store.accountOverride ?? accountIdVal;
+		const revision = $discoveryRevision;
+		const actor = $user;
+		const self = actor?.email;
+		const current = () => owner() && !signal.aborted && epoch === paneEpoch &&
+			store.selectedEmail?.id === selected?.id && (!nudge || showNudges) &&
+			revision === $discoveryRevision && !!memberMailbox && $user === actor && $user?.email === self &&
+			onlineMailPrimary($jmapSession) === accountIdVal;
+		if (!self || !accountId || !current()) return;
+		const known = composeSource(id, store);
+		if (known && isCiphertext(known)) {
+			showToast(t('protection.reply'));
+			return;
+		}
+
+		pendingReply = current;
+		try {
+			let full = store.replyProjection;
+			if (!full || full.id !== id) {
+				if (!store.online || offline.effectiveOffline || offline.needsUnlock) {
+					showToast(t('compose.replyContextUnavailable'));
+					return;
+				}
+				if (nudge) {
+					const rows = await emailGet([id], FULL_EMAIL_PROPS, signal, { accountId, errorPolicy: 'throw', stillCurrent: current });
+					if (rows.length === 1 && rows[0]?.threadId === nudge.threadId) full = rows[0];
+				} else if (selected) {
+					// A click can arrive before the ordinary pane read finishes.
+					// Share that read, or hydrate a list-only deep link on demand.
+					await (detailRead?.epoch === epoch ? detailRead.read : store.loadSelectedEmail(selected, current, accountIdVal));
+					full = store.replyProjection;
+				}
+			}
+			if (!current()) return;
+			if (full?.id !== id || (nudge && nudge.threadId !== full.threadId)) {
+				showToast(t('compose.replyContextUnavailable'));
+				return;
+			}
+			const email = withKnownSensitivity(full, composeSource(id, store));
+			if (isCiphertext(email)) {
+				showToast(t('protection.reply'));
+				return;
+			}
+			return { email, self, current, accountId };
+		} catch (error) {
+			if (!current()) return;
+			if (mbxParam && sharedWriteDenied(error)) store.revokeSharedMailbox(mbxParam);
+			else showToast(t('compose.replyContextUnavailable'));
+		} finally {
+			if (pendingReply === current) pendingReply = undefined;
+		}
+	}
+
+	async function openReply(options: { all?: boolean; body?: string; voteResponse?: string; nudge?: EmailNudge } = {}) {
+		const { all, body, voteResponse, nudge } = options;
+		const reply = await prepareReply(nudge);
+		if (!reply?.current()) return null;
+		const { email, self } = reply;
+		const aliases = currentShared ? [currentShared.name, ...currentShared.sendAsAliases] : [];
+		// A follow-up to our own sent message goes to the nudge's counterpart.
+		const destination = nudge?.kind === 'no_reply_sent' ? { ...email, replyTo: [{ email: nudge.counterpart }] } : email;
+		const { to, cc } = (all ? replyAllRecipients : replyRecipients)(destination, self, aliases);
+		if (!to.length) {
+			showToast(t('compose.replyContextUnavailable'));
+			return null;
+		}
+		return openComposeInContext({
+			to: to.join(', '),
+			...(all && { cc: cc.join(', ') }),
+			subject: 'Re: ' + (email.subject || ''),
+			replyTo: email.id,
+			// Only the projection that supplied the local Email ID knows its mailbox.
+			...(!inSharedContext && { replyAccountId: reply.accountId }),
+			...(body !== undefined && { body, expanded: true }),
+			...(voteResponse !== undefined && { voteResponse }),
+		}, email);
+	}
+
 	function replyTo() {
-		if (!store.selectedEmail) return;
-		const from = store.selectedEmail.from?.[0]?.email || '';
-		openComposeInContext({
-			to: from,
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-		});
+		void openReply();
 	}
 
 	function forwardEmail() {
@@ -827,30 +1018,21 @@
 	// Resend after NDR/bounce: a FRESH compose seeded with the original
 	// recipients/subject/body (resendPrefill carries no id — brand-new submission,
 	// never a reuse of the immutable bounced queue row / its Message-ID).
-	function resendEmail() {
-		if (!selectedSource || isCiphertext(selectedSource) || selectedPolicy?.kind !== 'advisory') return;
-		openComposeInContext(resendPrefill(selectedSource));
+	function resendEmail(): boolean {
+		if (!selectedSource || isCiphertext(selectedSource) || selectedPolicy?.kind !== 'advisory') return false;
+		return openComposeInContext(resendPrefill(selectedSource)) !== null;
 	}
 
-	// Reply All (A2): original sender → To; all other to+cc → Cc; self removed.
 	function replyAllTo() {
-		if (!store.selectedEmail) return;
-		const { to, cc } = replyAllRecipients(store.selectedEmail, $user?.email ?? '');
-		openComposeInContext({
-			to: to.join(', '),
-			cc: cc.join(', '),
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-		});
+		void openReply({ all: true });
 	}
 
-	// Mark read / unread (A2). Optimistic via the action store; refreshes counts.
+	// The action store updates the reactive copies. Keep the selected object
+	// so an overlapping read or flag edit can still roll back its own fields.
 	async function setRead(read: boolean, email?: Email) {
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
-		await mutate({ type: 'setRead', email: target, read }, () => {
-			if (store.selectedEmail === target) store.selectedEmail = { ...target };
-		});
+		await mutate({ type: 'setRead', email: target, read });
 	}
 
 	async function setFollowUp(sel: FollowUpSelection) {
@@ -859,7 +1041,6 @@
 		await mutate({
 			type: 'followUp', email: target, dueAt: sel.dueAt, reminderAt: sel.reminderAt,
 		}, () => {
-			if (store.selectedEmail === target) store.selectedEmail = { ...target };
 			showToast(t('triage.followup.flagged_due', { date: sel.dueAt.toLocaleString() }));
 		});
 	}
@@ -906,19 +1087,12 @@
 		if (target) await mutate({ type: 'blockSender', email: target }, undoable(t('triage.sender_blocked')));
 	}
 
-	// One-click "Create rule from this message" (#4): deep-link into the rules
-	// editor with the sender + subject pre-filled. The rules page consumes the
-	// prefill* query params and seeds a new draft rule.
-	// Reply / follow-up from a stale-thread nudge (#13): open compose to the
-	// thread counterpart, seeded as a reply to the nudge's latest message.
 	function nudgeReply(nudge: EmailNudge) {
-		openComposeInContext({
-			to: nudge.counterpart,
-			subject: 'Re: ' + (nudge.subject || ''),
-			replyTo: nudge.emailId,
-		});
+		void openReply({ nudge });
 	}
 
+	// One-click "Create rule from this message" (#4): deep-link into the rules
+	// editor with the sender + subject pre-filled.
 	function createRuleFromMessage(email?: Email) {
 		const target = email ?? store.selectedEmail;
 		if (!target) return;
@@ -957,7 +1131,7 @@
 	// ── Thread actions ──
 	function toggleThread(threadId: string) {
 		const t = store.threads.get(threadId);
-		if (t) { t.expanded = !t.expanded; store.threads = new Map(store.threads); }
+		if (t) { t.expanded = !t.expanded; store.threads = new SvelteMap(store.threads); }
 	}
 
 	async function muteThread(threadId: string) {
@@ -972,15 +1146,21 @@
 	}
 
 	async function sendReply(text: string): Promise<ReplyOutcome> {
-		const email = selectedSource;
-		const epoch = paneEpoch;
+		if (!text.trim() || inSharedContext) return 'failed';
 		const owner = workspace(true);
-		const paneCurrent = () => epoch === paneEpoch && store.selectedEmail?.id === email?.id;
+		const prepared = await prepareReply();
+		if (!prepared?.current()) return 'failed';
+		const { email, self } = prepared;
+		const paneCurrent = () => prepared.current() && !!selectedSource && !isCiphertext(selectedSource);
 		const visible = () => owner() && paneCurrent();
-		if (!email || isCiphertext(email) || !text.trim() || !visible()) return 'failed';
+		if (!visible()) return 'failed';
+		if (!replyRecipients(email, self).to.length) {
+			showToast(t('compose.replyContextUnavailable'));
+			return 'failed';
+		}
 		try {
 			const result = await actionStore.dispatch({
-				type: 'sendReply', email, text, selfEmail: $user?.email || '', paneCurrent,
+				type: 'sendReply', email, text, selfEmail: self, sourceAccount: prepared.accountId, paneCurrent,
 			}, owner);
 			if (!result || !('reply' in result)) return 'failed';
 			const reply = result.reply;
@@ -996,20 +1176,29 @@
 				if (visible()) showToast(t('compose.messageHeld'));
 				return 'held';
 			}
-			const submissionId = reply.submissionId;
-			if (!submissionId) return 'failed';
 			if (!visible()) return 'accepted';
+			const { submissionId, undoUntil } = reply;
+			const now = Date.now();
+			const deadline = Math.min(undoUntil ?? 0, now + 5000);
+			const remaining = deadline - now;
+			if (!submissionId || remaining <= 0) {
+				showToast(t('compose.sent'));
+				return 'accepted';
+			}
 
-			// The Cancel action follows this accepted submission, not the row
-			// selected later. Releasing the toast also releases its closure.
+			// The action belongs to this reply even after another row is selected.
+			// Pausing the toast cannot extend the accepted deadline.
+			const account = prepared.accountId;
+			const current = () => owner() && onlineMailPrimary($jmapSession) === account;
 			let used = false;
-			showToast('Sending in 5s…', {
-				actionLabel: 'Cancel',
-				durationMs: 5000,
+			showToast(t('compose.sendingIn', { n: String(Math.ceil(remaining / 1000)) }), {
+				actionLabel: t('compose.cancel'),
+				durationMs: remaining,
 				onAction: async () => {
-					if (used || !owner()) return;
+					if (used || !current()) return;
 					used = true;
-					await actionStore.cancelReply(submissionId, owner);
+					const cancelled = Date.now() < deadline && await actionStore.cancelReply(submissionId, current, account);
+					if (!cancelled && current()) showToast(t('mail.cancel_failed'), { variant: 'danger' });
 				},
 			});
 			return 'accepted';
@@ -1027,17 +1216,7 @@
 	}
 
 	function scheduleReply(text: string) {
-		if (!store.selectedEmail) return;
-		const from = store.selectedEmail.from?.[0]?.email || '';
-		// Open the full composer prefilled as a reply; the Delivery section lets
-		// the user pick the schedule (the inline footer cannot host a date picker).
-		openComposeInContext({
-			to: from,
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-			body: text,
-			expanded: true,
-		});
+		return openReply({ body: text });
 	}
 
 	// Move a row between the Focused and Other piles (V078). Optimistic + reload lives
@@ -1060,14 +1239,7 @@
 		// Shared-context mutate gate (S20): no Email/set without the mutate grant.
 		if (!guardMutate()) return;
 
-		if (!store.selectedEmail) return;
-		const from = store.selectedEmail.from?.[0]?.email || '';
-		openComposeInContext({
-			to: from,
-			subject: 'Re: ' + (store.selectedEmail.subject || ''),
-			replyTo: store.selectedEmail.id,
-			voteResponse: option,
-		});
+		void openReply({ voteResponse: option });
 	}
 
 	// ── MessageList action facade (candidate 7) ──
@@ -1083,10 +1255,10 @@
 		onMuteThread: muteThread,
 		onArchiveThread: archiveThread,
 		onLoadMore: () => loadEmails(false),
-		onCancelScheduled: store.view === 'scheduled' ? cancelScheduledEmail : undefined,
+		onCancelScheduled: store.isScheduled ? cancelScheduledEmail : undefined,
 		// Move-to-Focused/Other is an Inbox-view action (covers both tabs); other views
 		// (sent/trash/archive/search) have no focus split, so it's omitted there.
-		onMoveFocus: store.view === 'inbox' ? moveFocus : undefined,
+		onMoveFocus: plainInbox ? moveFocus : undefined,
 		// Swipe-tray Snooze (QoL #2) — same snoozeEmail the reading pane uses,
 		// just given the swiped row's own email instead of the selected one.
 		onSnooze: (email, date) => snoozeEmail(date, email),
@@ -1109,7 +1281,7 @@
 		onFollowUp: setFollowUp,
 		onCreateTask: inSharedContext ? undefined : createTaskFromEmail,
 		onBlockSender:
-			store.selectedRole !== 'spam' && store.selectedRole !== 'junk'
+			readingRole !== 'spam' && readingRole !== 'junk'
 				? () => blockSender()
 				: undefined,
 		onCreateRule: inSharedContext ? undefined : () => createRuleFromMessage(),
@@ -1123,7 +1295,7 @@
 		onRecall: recallEmail,
 		onNotSpam: notSpam,
 		onVoteResponse: castVote,
-		onReadReceipt: sendReadReceipt,
+		onReadReceipt: readReceiptAction(),
 		// Read-on-expand (WAVE-5 #6): the pane fires this for an UNREAD message
 		// whose card becomes visible (auto-expanded newest on open, or a collapsed
 		// card the user expands). Collapsed older messages stay unread.
@@ -1134,12 +1306,13 @@
 
 	// ── Search ──
 	function handleSearch() {
-		store.selectedEmail = null;
+		if (store.isScheduled) return;
+		resetListSelection();
 		loadEmails();
 	}
 
 	let searchIntentState = $derived.by(() => {
-		if (!store.rawSearch.trim()) return { preview: null, error: '' };
+		if (store.isScheduled || !store.rawSearch.trim()) return { preview: null, error: '' };
 		try {
 			return { preview: buildSearchIntentPreview(store.rawSearch, store.mailboxes, $locale), error: '' };
 		} catch {
@@ -1158,26 +1331,46 @@
 	}
 
 	// ── Quick-filter chips (#15) ──
-	// A no-typing toolbar for the handful of filters people reach for constantly.
-	// Each chip toggles an exact search-operator token in/out of the raw query and
-	// re-runs the existing parseSearch→loadEmails pipeline. Active state is DERIVED
-	// from rawSearch (single source of truth), so hand-typing the same operator
-	// lights the chip too. `to:me` resolves to the caller's own address.
-	let searchTokens = $derived(store.rawSearch.trim().split(/\s+/).filter(Boolean));
-	let quickChips = $derived([
-		{ token: 'is:unread', label: t('inbox.filter_chip.unread') },
-		{ token: 'is:flagged', label: t('inbox.filter_chip.flagged') },
-		{ token: 'has:attachment', label: t('inbox.filter_chip.attachments') },
-		...($user?.email ? [{ token: `to:${$user.email}`, label: t('inbox.filter_chip.to_me') }] : []),
-	]);
-	function toggleChip(token: string) {
-		const toks = store.rawSearch.trim().split(/\s+/).filter(Boolean);
-		const i = toks.indexOf(token);
-		if (i >= 0) toks.splice(i, 1);
-		else toks.push(token);
-		store.rawSearch = toks.join(' ');
-		handleSearch();
+	// The parser can skip punctuation such as the apostrophe in O'Reilly.
+	// Keep source offsets so toggling a chip only edits the matching operators.
+	const searchTerms = $derived.by(() => {
+		const query = store.rawSearch;
+		let cursor = 0;
+		return tokenizeSearch(query).map(raw => {
+			const start = query.indexOf(raw, cursor);
+			cursor = start + raw.length;
+			const filter: SearchFilter = /^(?:is|has|to):/i.test(raw) ? parseSearch(raw, []) : {};
+			return { start, end: cursor, filter };
+		});
+	});
+
+	function quickChip(token: string, label: string, key: 'hasKeyword' | 'hasAttachment' | 'to') {
+		const value = parseSearch(token, [])[key];
+		const active = searchTerms.findLast(term => term.filter[key] !== undefined)?.filter[key] === value;
+		function toggle() {
+			const query = store.rawSearch;
+			let cursor = 0;
+			let next = '';
+			for (const { start, end, filter } of searchTerms) {
+				if (filter[key] !== value) continue;
+				// Remove each equivalent spelling and just one adjacent separator.
+				const preceding = start > cursor && /\s/.test(query[start - 1]);
+				next += query.slice(cursor, preceding ? start - 1 : start);
+				cursor = !preceding && /\s/.test(query[end] ?? '') ? end + 1 : end;
+			}
+			next += query.slice(cursor);
+			if (!active) next += (next ? ' ' : '') + token;
+			applySearchIntent(next);
+		}
+		return { token, label, active, toggle };
 	}
+
+	const quickChips = $derived([
+		quickChip('is:unread', t('inbox.filter_chip.unread'), 'hasKeyword'),
+		quickChip('is:flagged', t('inbox.filter_chip.flagged'), 'hasKeyword'),
+		quickChip('has:attachment', t('inbox.filter_chip.attachments'), 'hasAttachment'),
+		...($user?.email ? [quickChip(`to:${$user.email}`, t('inbox.filter_chip.to_me'), 'to')] : []),
+	]);
 
 	// ── VIP filter chip ──
 	// ponytail: v1 composes a single `from:` search term (the parser AND-merges
@@ -1216,7 +1409,7 @@
 	}
 
 	function nameSearch() {
-		if (inSharedContext || !store.rawSearch.trim()) return;
+		if (store.isScheduled || inSharedContext || !store.rawSearch.trim()) return;
 		const current = workspace();
 		if (current()) saveSearchDraft = { query: store.rawSearch, current };
 	}
@@ -1332,7 +1525,7 @@
 			}
 			// A transition may have interrupted the very first folder request.
 			initialLoad = false;
-			if (mode === 'online' && !store.primaryFolders) void switchContext(null, true);
+			if (mode === 'online' && (!store.primaryFolders || !foldersReady)) void switchContext(null);
 			else void loadEmails();
 		});
 	});
@@ -1345,6 +1538,8 @@
 			goto('/apps');
 			return;
 		}
+		initialLoad = true;
+		store.listIssue = null;
 		try {
 			if (localInbox) {
 				await loadEmails();
@@ -1357,8 +1552,7 @@
 			accountIdVal = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
 			void loadSharedAccounts(discovery);
 			mbxInitialized = true;
-			const initial = switchContext(mbxParam, true);
-			const firstWorkspace = workspaceEpoch;
+			const initial = switchContext(mbxParam);
 			// SyncCoordinator drives Email/Mailbox wakeups + reconnect resync; the
 			// deep-link hook must exist even when the first read fails, so a later
 			// retry or WS reload can still restore ?t=.
@@ -1368,13 +1562,9 @@
 			loadQuickSteps();
 
 			await initial;
-			if (!login() || attempt !== readEpoch || workspaceEpoch !== firstWorkspace) return;
-			if (!store.listConfirmed) return;
-
-			// Deep link restore on initial load
-			restoreDeepLink();
-		} catch (e) {
-			if (login() && workspaceEpoch === 0 && attempt === readEpoch) store.error = parseError(e).message;
+		} catch {
+			// Discovery must finish before Retry can select a mailbox or query its list.
+			if (login() && workspaceEpoch === 0 && attempt === readEpoch) store.listIssue = 'folders';
 		} finally {
 			if (attempt === readEpoch) initialLoad = false;
 		}
@@ -1382,6 +1572,7 @@
 
 	onDestroy(() => {
 		workspaceEpoch++;
+		mailWorkLoadEpoch++;
 		store.onAfterPushReload = null;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
@@ -1403,23 +1594,21 @@
 	});
 
 	// ── Keyboard shortcuts ──
+	function openAdjacentConversation(step: 1 | -1) {
+		// A refresh or work filter can leave the open message outside the grid.
+		// Treat that as no selection so j starts at the first visible conversation.
+		const id = store.selectedEmail?.id;
+		const index = id
+			? visibleThreadList.findIndex(thread => thread.emails.some(email => email.id === id))
+			: -1;
+		const target = visibleThreadList[index + step]?.emails[0];
+		if (target) void openEmail(target);
+	}
+
 	onMount(() => {
 		const cleanups: Array<() => void> = [];
-		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.nextMessage, () => {
-			if (!store.selectedEmail) {
-				if (store.threadList.length > 0) openEmail(store.threadList[0].emails[0]);
-				return;
-			}
-			const idx = store.threadList.findIndex((t) => t.emails.some((e) => e.id === store.selectedEmail?.id));
-			if (idx >= 0 && idx < store.threadList.length - 1) {
-				openEmail(store.threadList[idx + 1].emails[0]);
-			}
-		}));
-		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.prevMessage, () => {
-			if (!store.selectedEmail) return;
-			const idx = store.threadList.findIndex((t) => t.emails.some((e) => e.id === store.selectedEmail?.id));
-			if (idx > 0) openEmail(store.threadList[idx - 1].emails[0]);
-		}));
+		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.nextMessage, () => openAdjacentConversation(1)));
+		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.prevMessage, () => openAdjacentConversation(-1)));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.reply, () => { if (store.selectedEmail) replyTo(); }));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.replyAll, () => { if (store.selectedEmail) replyAllTo(); }));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.forward, () => { if (store.selectedEmail) forwardEmail(); }));
@@ -1434,11 +1623,15 @@
 			if (!store.selectedEmail) return;
 			snoozeEmail(tomorrowMorning());
 		}));
-		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.search, () => {
-			const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');
-			if (el) { el.focus(); el.select(); }
-		}));
 		return () => cleanups.forEach((c) => c());
+	});
+
+	$effect(() => {
+		if (store.isScheduled) return;
+		return registerShortcut(EMAIL_SHORTCUTS.search, () => {
+			const el = searchInputWrap?.querySelector('input');
+			if (el) { el.focus(); el.select(); }
+		});
 	});
 </script>
 
@@ -1461,7 +1654,7 @@
 	{/if}
 {/snippet}
 
-{#if saveSearchDraft && !store.accessRevoked && !inSharedContext}
+{#if saveSearchDraft && !store.accessRevoked && !inSharedContext && !store.isScheduled}
 	<Dialog open title={t('inbox.save_search')} onClose={saveSearchPending ? undefined : resetSearchDraft}>
 		<p class="sj-inbox__saved-query">{saveSearchDraft.query}</p>
 		<Input
@@ -1519,7 +1712,7 @@
 		{inDrawer}
 	/>
 {/snippet}
-<div class="sj-inbox">
+<div class="sj-inbox" data-mail-scheduled={store.isScheduled ? '' : undefined}>
 	{#if !store.selectedEmail}
 		{@render inboxError()}
 	{/if}
@@ -1546,67 +1739,73 @@
 			disabled={sharedReadOnly}
 			disabledReason={t('inbox.shared.read_only_tooltip')}
 		/>
-		<div class="sj-inbox__search-row">
-			<div class="sj-inbox__search-wrap" data-tour="search" bind:this={searchInputWrap}>
-				<div class="sj-inbox__search-caption">
-					<label for={searchId}>{t('inbox.search_label')}</label>
-					<span id={searchId + '-hint'} class="sj-inbox__search-hint">{t('inbox.search_examples')}</span>
+		{#if !store.isScheduled}
+			<div class="sj-inbox__search-row">
+				<div class="sj-inbox__search-wrap" data-tour="search" bind:this={searchInputWrap}>
+					<div class="sj-inbox__search-caption">
+						<label for={searchId}>{t('inbox.search_label')}</label>
+						<span id={searchId + '-hint'} class="sj-inbox__search-hint">{t('inbox.search_examples')}</span>
+					</div>
+					<div class="sj-inbox__search-field">
+						<span class="sj-inbox__search-icon" aria-hidden="true">
+							<Icon name="Search" size={15} strokeWidth={1.75} />
+						</span>
+						<Input
+							id={searchId}
+							aria-describedby={searchId + '-hint'}
+							class="sj-inbox__search-input"
+							data-mail-search=""
+							placeholder={t('inbox.search_placeholder')}
+							bind:value={store.rawSearch}
+							onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing) handleSearchEnter(); }}
+						/>
+					</div>
 				</div>
-				<div class="sj-inbox__search-field">
-					<span class="sj-inbox__search-icon" aria-hidden="true">
-						<Icon name="Search" size={15} strokeWidth={1.75} />
-					</span>
-					<Input
-						id={searchId}
-						aria-describedby={searchId + '-hint'}
-						class="sj-inbox__search-input"
-						data-mail-search=""
-						placeholder={t('inbox.search_placeholder')}
-						bind:value={store.rawSearch}
-						onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing) handleSearchEnter(); }}
-					/>
-				</div>
+				{#if store.rawSearch.trim() && !inSharedContext}
+					<IconButton label={t('inbox.save_search')} size="md" onclick={nameSearch}>
+						<Icon name="FileSearch" size={16} strokeWidth={1.75} />
+					</IconButton>
+				{/if}
 			</div>
-			{#if store.rawSearch.trim() && !inSharedContext}
-				<IconButton label={t('inbox.save_search')} size="md" onclick={nameSearch}>
-					<Icon name="FileSearch" size={16} strokeWidth={1.75} />
-				</IconButton>
+			{#if vipSenders.senders.length > 0}
+				<button
+					type="button"
+					class="sj-inbox__vip-chip"
+					class:sj-inbox__vip-chip--active={vipFilterActive}
+					aria-pressed={vipFilterActive}
+					onclick={toggleVipFilter}
+				>
+					{t('inbox.vip_filter')}
+				</button>
 			{/if}
-		</div>
-		{#if vipSenders.senders.length > 0}
-			<button
-				type="button"
-				class="sj-inbox__vip-chip"
-				class:sj-inbox__vip-chip--active={vipFilterActive}
-				aria-pressed={vipFilterActive}
-				onclick={toggleVipFilter}
-			>
-				{t('inbox.vip_filter')}
-			</button>
 		{/if}
 		<div class="sj-inbox__topbar-actions">
-			<Select
-				class="sj-inbox__sort"
-				aria-label={t('inbox.sort_by')}
-				value={store.sortProperty}
-				options={[
-					{ value: 'receivedAt', label: t('inbox.sort_date_received') },
-					{ value: 'sentAt', label: t('inbox.sort_date_sent') },
-					{ value: 'size', label: t('inbox.sort_size') },
-					{ value: 'subject', label: t('inbox.sort_subject') },
-					{ value: 'from', label: t('inbox.sort_from') },
-				]}
-				onchange={(e: Event & { currentTarget: HTMLSelectElement }) =>
-					store.setSort(e.currentTarget.value, store.sortAsc)}
-			/>
-			<IconButton
-				class="sj-inbox__sort-direction"
-				label={store.sortAsc ? t('inbox.sort_ascending') : t('inbox.sort_descending')}
-				size="md"
-				onclick={() => store.setSort(store.sortProperty, !store.sortAsc)}
-			>
-				<Icon name={store.sortAsc ? 'ChevronUp' : 'ChevronDown'} size={16} strokeWidth={1.75} />
-			</IconButton>
+			{#if !store.isScheduled}
+				<Select
+					class="sj-inbox__sort"
+					aria-label={t('inbox.sort_by')}
+					disabled={!listReady}
+					value={store.sortProperty}
+					options={[
+						{ value: 'receivedAt', label: t('inbox.sort_date_received') },
+						{ value: 'sentAt', label: t('inbox.sort_date_sent') },
+						{ value: 'size', label: t('inbox.sort_size') },
+						{ value: 'subject', label: t('inbox.sort_subject') },
+						{ value: 'from', label: t('inbox.sort_from') },
+					]}
+					onchange={(e: Event & { currentTarget: HTMLSelectElement }) =>
+						store.setSort(e.currentTarget.value, store.sortAsc)}
+				/>
+				<IconButton
+					class="sj-inbox__sort-direction"
+					disabled={!listReady}
+					label={store.sortAsc ? t('inbox.sort_ascending') : t('inbox.sort_descending')}
+					size="md"
+					onclick={() => store.setSort(store.sortProperty, !store.sortAsc)}
+				>
+					<Icon name={store.sortAsc ? 'ChevronUp' : 'ChevronDown'} size={16} strokeWidth={1.75} />
+				</IconButton>
+			{/if}
 			<div class="sj-inbox__view-tabs">
 				<Tabs
 					items={[
@@ -1617,7 +1816,7 @@
 					disabled={store.flatForView}
 					onChange={(id: string) => {
 						store.viewMode = id === 'flat' ? 'flat' : 'threaded';
-						store.selectedEmail = null;
+						resetListSelection();
 					}}
 				/>
 			</div>
@@ -1632,7 +1831,8 @@
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
-			zeroResults={!localInbox && store.listConfirmed && !initialLoad && !store.loading && !store.listIssue && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
+			zeroResults={!localInbox && store.listConfirmed && !initialLoad && !store.loading && !store.listIssue &&
+				store.totalEmails === 0 && store.currentPosition === 0 && store.rawSearch.trim() === store.appliedSearch}
 			onEdit={(raw) => (store.rawSearch = raw)}
 			onApply={applySearchIntent}
 		/>
@@ -1642,15 +1842,15 @@
 
 	<!-- Quick-filter chips (#15): persistent no-typing filter toggles. Personal
 	     context only (to:me resolves the caller's own address). -->
-	{#if !inSharedContext}
+	{#if !inSharedContext && !store.isScheduled}
 		<div class="sj-inbox__chips" role="group" aria-label={t('inbox.filter_chip.group')}>
 			{#each quickChips as chip (chip.token)}
 				<button
 					type="button"
 					class="sj-inbox__chip"
-					class:is-active={searchTokens.includes(chip.token)}
-					aria-pressed={searchTokens.includes(chip.token)}
-					onclick={() => toggleChip(chip.token)}
+					class:is-active={chip.active}
+					aria-pressed={chip.active}
+					onclick={chip.toggle}
 				>
 					{chip.label}
 				</button>
@@ -1725,7 +1925,7 @@
 					{/if}
 				</div>
 			{/if}
-			{#if !inSharedContext && store.view === 'trash' && !store.tagFilter && !store.rawSearch && $user?.hasMailbox && $user.accountType !== 'guest'}
+			{#if !inSharedContext && store.view === 'trash' && unfiltered && $user?.hasMailbox && $user.accountType !== 'guest'}
 				<a class="sj-inbox__recover" href="/recover">{t('deletedMail.title')}</a>
 			{/if}
 			{#if inSharedContext}
@@ -1737,7 +1937,7 @@
 					<span class="sj-inbox__shared-strip-text">
 						{t('inbox.shared.strip', { name: sharedScope.label, level: sharedPermissionLabel })}
 					</span>
-					<IconButton label={t('inbox.shared.refresh')} size="sm" onclick={() => loadEmails()}>
+					<IconButton label={t('inbox.shared.refresh')} size="sm" disabled={!listReady} onclick={() => loadEmails()}>
 						<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 					</IconButton>
 				</div>
@@ -1771,11 +1971,14 @@
 				loadingMore={store.loadingMore}
 				hasMore={store.hasMore && !store.listIssue}
 				remaining={store.totalEmails - store.currentPosition}
-				scheduledTimes={store.view === 'scheduled' ? store.scheduledMap : undefined}
+				scheduledTimes={store.isScheduled ? store.scheduledMap : undefined}
 				otherTagId={store.otherTagId}
 				focusTab={store.focusTab}
 				otherUnread={store.otherUnread}
-				onFocusTab={showFocusTabs ? (tab) => store.setFocusTab(tab) : undefined}
+				onFocusTab={showFocusTabs ? (tab) => {
+					if (tab !== store.focusTab) resetListSelection();
+					store.setFocusTab(tab);
+				} : undefined}
 				actions={messageListActions}
 				workByThread={inSharedContext ? mailWorkByThread : undefined}
 				emptyTitle={emptyList.title}
@@ -1784,8 +1987,8 @@
 			{/if}
 		</section>
 
-		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail}>
-			{#if store.selectedEmail}
+		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail && store.accountOverride === mbxParam}>
+			{#if store.selectedEmail && store.accountOverride === mbxParam}
 				{@render inboxError()}
 				{#key JSON.stringify([mbxParam ?? accountIdVal, store.selectedEmail.id])}
 					<svelte:boundary>
@@ -1793,7 +1996,7 @@
 							email={selectedSource ?? store.selectedEmail}
 							emails={threadWithListSensitivity(store.threadEmails, store.emails)}
 							mailboxes={store.mailboxes}
-							currentRole={store.selectedRole}
+							currentRole={readingRole}
 							quickSteps={inSharedContext ? [] : store.quickSteps}
 							applyingQuickStep={store.applyingQuickStep}
 							readReceiptPolicy={sharedCanSend && sharedCanMutate ? store.readReceiptPolicy : 'never'}

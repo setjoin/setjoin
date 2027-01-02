@@ -2,8 +2,8 @@
 //! Called by `ChatBRoute` after its feature, entitlement and authentication
 //! chain, which is the chain Go's chat mount applies before the handler.
 //! Mirrors `mailserver/internal/chat/translate.go`.
-use crate::assist::{feature_on, typed_problem};
-use crate::{Body, RequestContext};
+use crate::assist::{feature_on, AssistReply};
+use crate::Body;
 use hyper::{Request, Response};
 use setjoin_authz::Authorized;
 use setjoin_http_wire::{input, json_string};
@@ -15,13 +15,13 @@ pub(crate) async fn serve(
     factory: &setjoin_authz::principals::TxFactory,
     auth: &Authorized,
     mut r: Request<Body>,
-    instance: &str,
-    language: &str,
-    c: &RequestContext,
+    reply: AssistReply<'_>,
     id: String,
     nonce: [u8; 16],
 ) -> Response<Body> {
-    let path = instance;
+    let path = reply.instance;
+    let language = reply.language;
+    let c = reply.context;
     let message = r
         .uri()
         .path()
@@ -42,14 +42,11 @@ pub(crate) async fn serve(
         return crate::chat::problem(400, "invalid JSON", path, c, id);
     };
     if locale.is_empty() {
-        return typed_problem(
+        return reply.typed_problem(
             422,
             "validation-failed",
             "Validation Failed",
             "targetLocale is required.",
-            path,
-            language,
-            c,
             id,
         );
     }
@@ -86,17 +83,14 @@ pub(crate) async fn serve(
     let Some((body, channel)) = found else {
         return crate::chat::problem(404, "message not found", path, c, id);
     };
-    let config = match logic::load_config(&factory).await {
+    let config = match logic::load_config(factory).await {
         Ok(config) => config,
         Err(_) => {
-            return typed_problem(
+            return reply.typed_problem(
                 503,
                 "service-unavailable",
                 "Service Unavailable",
                 "AI assist is not configured.",
-                path,
-                language,
-                c,
                 id,
             )
         }
@@ -111,7 +105,7 @@ pub(crate) async fn serve(
                 json_string(&locale)
             );
             match setjoin_chat::members::translate_egress(
-                &factory, &user, channel, message, &after, nonce,
+                factory, &user, channel, message, &after, nonce,
             )
             .await
             {
@@ -129,14 +123,11 @@ pub(crate) async fn serve(
             }
         }
         None => {
-            return typed_problem(
+            return reply.typed_problem(
                 503,
                 "service-unavailable",
                 "Service Unavailable",
                 "Chat compliance status is unavailable.",
-                path,
-                language,
-                c,
                 id,
             )
         }

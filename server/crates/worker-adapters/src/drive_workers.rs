@@ -26,6 +26,7 @@ const GC_BATCH: i64 = 200;
 // can outlive the shared claim when the same user saves another target.
 const GC_DELETE_CHUNK: &str = "DELETE FROM drive_chunks c
     WHERE c.scope_key=$1 AND c.sha256=$2 AND c.ref_count=0
+      AND (c.retain_until IS NULL OR c.retain_until <= now())
       AND EXISTS (SELECT 1 FROM drive_chunk_gc_queue q
                    WHERE q.scope_key=c.scope_key AND q.sha256=c.sha256)
       AND NOT EXISTS (SELECT 1 FROM drive_upload_claims cl
@@ -34,6 +35,11 @@ const GC_DELETE_CHUNK: &str = "DELETE FROM drive_chunks c
       AND NOT EXISTS (SELECT 1 FROM drive_upload_authorizations a
                        WHERE a.scope_key=c.scope_key AND a.sha256=c.sha256
                          AND a.expires_at > now())";
+const GC_DEQUEUE: &str = "DELETE FROM drive_chunk_gc_queue q
+    WHERE q.scope_key=$1 AND q.sha256=$2
+      AND NOT EXISTS (SELECT 1 FROM drive_chunks c
+                       WHERE c.scope_key=q.scope_key AND c.sha256=q.sha256
+                         AND c.ref_count=0 AND c.retain_until > now())";
 const WORM_RETRY_BATCH: i64 = 200;
 const CANONICAL_BATCH: usize = 200;
 const PREVIEW_BATCH: i64 = 5;
@@ -64,10 +70,9 @@ pub fn parse_canonical_chunk_key(key: &str) -> Option<(&str, &str)> {
         return Some((scope, sha));
     }
     let bytes = scope.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b's' || bytes[1] == b'0' {
+    if bytes.len() < 2 || bytes[0] != b's' || !matches!(bytes[1], b'1'..=b'9') {
         return None;
     }
-    // Go's strconv.ParseInt also accepts a leading sign; non-positive is refused.
     match scope[1..].parse::<i64>() {
         Ok(space) if space > 0 => Some((scope, sha)),
         _ => None,
@@ -101,6 +106,7 @@ pub struct DriveMaintenance {
     /// Go's nil-safe `SetRetention` handle: `false` leaves WORM chunks pending.
     retention: bool,
     scan_after: tokio::sync::Mutex<String>,
+    worm_after: tokio::sync::Mutex<(String, String)>,
 }
 
 struct GcRow {
@@ -118,6 +124,7 @@ impl DriveMaintenance {
             store,
             retention,
             scan_after: tokio::sync::Mutex::new(String::new()),
+            worm_after: tokio::sync::Mutex::new((String::new(), String::new())),
         }
     }
 
@@ -223,10 +230,7 @@ impl DriveMaintenance {
                 match self.pool.begin_read_write().await {
                     Ok(mut tx) => {
                         match tx
-                            .execute(
-                                "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
-                                &[(&r.scope, Type::TEXT), (&r.sha, Type::TEXT)],
-                            )
+                            .execute(GC_DEQUEUE, &[(&r.scope, Type::TEXT), (&r.sha, Type::TEXT)])
                             .await
                         {
                             Ok(_) => {
@@ -254,7 +258,7 @@ impl DriveMaintenance {
         Ok(())
     }
 
-    /// Recheck references, queue membership and upload proofs in the locked
+    /// Recheck retention, references, queue membership and upload proofs in the locked
     /// DELETE. Only a committed row deletion permits removing the object.
     async fn gc_delete_one(&self, r: &GcRow) {
         let (scope, sha) = (&r.scope, &r.sha);
@@ -281,13 +285,7 @@ impl DriveMaintenance {
         };
         // Discard stale queue entries as registration does. The sweep queues
         // unreferenced chunks again once their upload proofs expire.
-        if let Err(e) = tx
-            .execute(
-                "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
-                &params(),
-            )
-            .await
-        {
+        if let Err(e) = tx.execute(GC_DEQUEUE, &params()).await {
             eprintln!("drive worker: gc dequeue failed: {}", e.message);
             let _ = tx.rollback().await;
             return;
@@ -473,85 +471,141 @@ impl DriveMaintenance {
         }
     }
 
-    /// Re-applies Object-Lock for chunks whose apply failed (`worm_pending` is
-    /// a stored generated column, so nothing is queued and nothing is lost on
-    /// a crash). Without a retention handle every GXP chunk stays pending.
+    /// Scan eligible physical keys, not manifest rows. A failed key remains
+    /// pending, but cannot starve everything behind the first page forever.
     async fn retry_pending_worm_locks(&self) {
         if !self.retention {
             return;
         }
-        let mut tx = match self.pool.begin_repeatable_read_only().await {
-            Ok(tx) => tx,
+        let keys = match self.worm_candidates().await {
+            Ok(keys) => keys,
             Err(e) => {
-                eprintln!("drive worker: worm-pending query failed: {}", e.message);
+                eprintln!("drive worker: worm-pending query failed: {e}");
                 return;
             }
         };
-        let rows = match tx
+        for (scope, sha) in keys {
+            if let Err(e) = self.retry_worm_chunk(&scope, &sha).await {
+                eprintln!("drive worker: worm retry failed, keeping pending: {e}");
+            }
+        }
+    }
+
+    async fn worm_candidates(&self) -> Result<Vec<(String, String)>, String> {
+        let mut cursor = self.worm_after.lock().await;
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = tx.query(
+            "SELECT c.scope_key,c.sha256 FROM public.drive_chunks c
+               WHERE c.worm_pending AND c.retain_until>now()
+                 AND (c.scope_key,c.sha256)>($2,$3)
+                 AND c.storage_ref='drive/'||c.scope_key||'/'||c.sha256
+                 AND (c.scope_key ~ '^s[1-9][0-9]{0,18}$' OR (c.scope_key='g' AND EXISTS (
+                   SELECT 1 FROM public.drive_version_chunks vc
+                   JOIN public.drive_file_versions v ON v.id=vc.version_id
+                   JOIN public.drive_spaces s ON s.id=v.space_id AND s.classification='gxp'
+                   WHERE vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256 AND vc.stream='content'
+                 )))
+               ORDER BY c.scope_key,c.sha256 LIMIT $1",
+            &[(&WORM_RETRY_BATCH,Type::INT8),(&cursor.0,Type::TEXT),(&cursor.1,Type::TEXT)],
+        ).await.map_err(|e| e.message)?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            let scope: String = row.try_get(0).map_err(|_| "invalid WORM scope")?;
+            let sha: String = row.try_get(1).map_err(|_| "invalid WORM digest")?;
+            keys.push((scope, sha));
+        }
+        tx.commit().await.map_err(|e| e.message)?;
+        *cursor = if keys.len() as i64 == WORM_RETRY_BATCH {
+            keys.last().cloned().unwrap_or_default()
+        } else {
+            (String::new(), String::new())
+        };
+        Ok(keys)
+    }
+
+    async fn retry_worm_chunk(&self, scope: &str, sha: &str) -> Result<(), String> {
+        let key = format!("drive/{scope}/{sha}");
+        if parse_canonical_chunk_key(&key) != Some((scope, sha)) {
+            return Err("invalid retention key".into());
+        }
+        let mut tx = begin_bounded_chunk_tx(&self.pool).await?;
+        let result = self.apply_locked_worm(&mut tx, scope, sha, &key).await;
+        if let Err(e) = result {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+        tx.commit().await.map_err(|e| e.message)
+    }
+
+    async fn apply_locked_worm(
+        &self,
+        tx: &mut WorkerTx,
+        scope: &str,
+        sha: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        lock_chunk(tx, scope, sha).await?;
+        let params =
+            || -> [setjoin_pg::Param<'_>; 2] { [(&scope, Type::TEXT), (&sha, Type::TEXT)] };
+        let locked = tx
             .query(
-                "SELECT c.scope_key, c.sha256,
-		        to_char(c.retain_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), s.worm_mode
-		  FROM drive_chunks c
-		  JOIN drive_spaces s ON s.id = substring(c.scope_key from 2)::bigint
-		 WHERE c.scope_key LIKE 's%' AND c.worm_pending
-		 LIMIT $1",
-                &[(&WORM_RETRY_BATCH, Type::INT8)],
+                "SELECT true FROM public.drive_chunks c WHERE c.scope_key=$1 AND c.sha256=$2
+             AND c.storage_ref='drive/'||c.scope_key||'/'||c.sha256 AND c.worm_pending
+             FOR UPDATE OF c",
+                &params(),
             )
             .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                eprintln!("drive worker: worm-pending query failed: {}", e.message);
-                return;
-            }
-        };
-        if let Err(e) = tx.commit().await {
-            eprintln!(
-                "drive worker: worm-pending query commit failed: {}",
-                e.message
-            );
-            return;
+            .map_err(|e| e.message)?;
+        if locked.is_empty() {
+            return Ok(());
         }
-        for row in &rows {
-            let scope: String = row.get(0);
-            let sha: String = row.get(1);
-            let until: String = row.get(2);
-            let mode: Option<String> = row.get(3);
-            // RFC 3339 with trimmed fractional zeros, as Go's time formatting.
-            let until = format!("{}Z", until.trim_end_matches('0').trim_end_matches('.'));
-            let mode = mode
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| "governance".into());
-            let key = format!("drive/{scope}/{sha}");
-            if let Err(e) = self.store.retain(&key, &mode, &until).await {
-                eprintln!("drive worker: worm retry apply failed, will retry next tick: {e}");
-                continue;
-            }
-            match self.pool.begin_read_write().await {
-                Ok(mut tx) => {
-                    match tx
-                        .execute(
-                            "UPDATE drive_chunks
-			   SET worm_applied_until = GREATEST(coalesce(worm_applied_until, '-infinity'), $3::text::timestamptz)
-			 WHERE scope_key = $1 AND sha256 = $2",
-                            &[(&scope, Type::TEXT), (&sha, Type::TEXT), (&until, Type::TEXT)],
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            if let Err(e) = tx.commit().await {
-                                eprintln!("drive worker: worm mark-applied commit failed: {}", e.message);
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.rollback().await;
-                            eprintln!("drive worker: worm mark-applied failed: {}", e.message);
-                        }
-                    }
-                }
-                Err(e) => eprintln!("drive worker: worm mark-applied failed: {}", e.message),
-            }
+        // Another writer may have committed a stronger mode while we waited.
+        // Take a fresh READ COMMITTED snapshot. Never lock a tree or space here.
+        let policy = tx
+            .query(
+                r#"SELECT p.mode,to_char(p.deadline AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US')
+               FROM public.drive_worm_policy($1,$2) p
+               WHERE isfinite(p.deadline) AND p.deadline>now()"#,
+                &params(),
+            )
+            .await
+            .map_err(|e| e.message)?;
+        let [row] = policy.as_slice() else {
+            return Err("missing retention policy".into());
+        };
+        let mode: &str = row.try_get(0).map_err(|_| "invalid retention mode")?;
+        let raw: &str = row.try_get(1).map_err(|_| "invalid retention deadline")?;
+        let until = format!("{}Z", raw.trim_end_matches('0').trim_end_matches('.'));
+        if !matches!(mode, "governance" | "compliance") || until.parse::<jiff::Timestamp>().is_err()
+        {
+            return Err("invalid retention policy".into());
+        }
+        self.store.retain(key, mode, &until).await?;
+        let rows = tx
+            .query(
+                "UPDATE public.drive_chunks c
+                SET retain_until=$3::text::timestamptz,worm_applied_until=$3::text::timestamptz
+              WHERE c.scope_key=$1 AND c.sha256=$2 AND c.worm_pending
+                AND c.retain_until<=$3::text::timestamptz
+                AND EXISTS (SELECT 1 FROM public.drive_worm_policy($1,$2) p
+                             WHERE p.deadline=$3::text::timestamptz AND p.mode=$4)
+              RETURNING NOT c.worm_pending AND c.worm_applied_until=$3::text::timestamptz",
+                &[
+                    (&scope, Type::TEXT),
+                    (&sha, Type::TEXT),
+                    (&until, Type::TEXT),
+                    (&mode, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|e| e.message)?;
+        match rows.as_slice() {
+            [row] if row.try_get::<_, bool>(0).ok() == Some(true) => Ok(()),
+            _ => Err("retention acknowledgement rejected".into()),
         }
     }
 }
@@ -734,23 +788,16 @@ impl DrivePreview {
         }
         std::fs::write(&work.source, &source).map_err(|e| format!("write temp source: {e}"))?;
         drop(source);
+        // Pin the intended root before the converter can replace the directory.
+        let root = work
+            .out
+            .canonicalize()
+            .map_err(|e| format!("resolve outdir: {e}"))?;
         run_preview_cmd(&self.cmd, &work.source, &work.out)
             .await
             .map_err(|e| format!("sidecar: {e}"))?;
         let pdf = find_produced_pdf(&work.out)?;
-        let size = std::fs::metadata(&pdf)
-            .map_err(|e| format!("stat produced PDF: {e}"))?
-            .len();
-        if size > self.bounds.output {
-            return Err(format!(
-                "produced PDF exceeds the {} byte output admission bound",
-                self.bounds.output
-            ));
-        }
-        let bytes = std::fs::read(&pdf).map_err(|e| format!("read produced PDF: {e}"))?;
-        if bytes.is_empty() {
-            return Err("sidecar produced an empty PDF".into());
-        }
+        let bytes = read_produced_pdf(&root, &pdf, self.bounds.output)?;
         let whole = hex(&Sha256::digest(&bytes));
         let mut out = Vec::new();
         for chunk in bytes.chunks(CHUNK_SIZE) {
@@ -833,19 +880,32 @@ impl Drop for TempWork {
     }
 }
 
-/// Substitutes `{in}`/`{outdir}` into the admin-set template and runs it through
-/// the shell (neither value is request input), capped at two minutes.
+/// Only the admin template is shell code. Pass both paths verbatim in argv.
 async fn run_preview_cmd(
     template: &str,
     source: &std::path::Path,
     out: &std::path::Path,
 ) -> Result<(), String> {
+    // An existing double-quoted argument can cancel the quotes around a
+    // placeholder. Disable field splitting and globbing in the template too.
     let line = template
-        .replace("{in}", &source.display().to_string())
-        .replace("{outdir}", &out.display().to_string());
-    let child = tokio::process::Command::new("sh")
+        .replace("'{in}'", "{in}")
+        .replace("'{outdir}'", "{outdir}")
+        .replace("{in}", r#""${1}""#)
+        .replace("{outdir}", r#""${2}""#);
+    let mut command = tokio::process::Command::new("sh");
+    command.env_clear();
+    for key in ["PATH", "HOME", "LANG", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let child = command
         .arg("-c")
-        .arg(line)
+        .arg(format!("set -f; IFS=; {line}"))
+        .arg("drive-preview")
+        .arg(source)
+        .arg(out)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -861,25 +921,86 @@ async fn run_preview_cmd(
     }
 }
 
-/// The first `*.pdf` (case-insensitive) in name order, like `os.ReadDir`.
+/// The first regular `*.pdf` (case-insensitive) in name order.
 fn find_produced_pdf(out: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let mut names: Vec<_> = std::fs::read_dir(out)
+    if !std::fs::symlink_metadata(out)
+        .map_err(|e| format!("stat outdir: {e}"))?
+        .file_type()
+        .is_dir()
+    {
+        return Err("sidecar replaced the output directory".into());
+    }
+    std::fs::read_dir(out)
         .map_err(|e| format!("read outdir: {e}"))?
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-        .into_iter()
-        .find(|n| n.to_lowercase().ends_with(".pdf"))
-        .map(|n| out.join(n))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        })
+        .min()
         .ok_or_else(|| "sidecar produced no .pdf in outdir".into())
+}
+
+fn read_produced_pdf(
+    root: &std::path::Path,
+    pdf: &std::path::Path,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+
+    let metadata = std::fs::symlink_metadata(pdf).map_err(|e| format!("stat produced PDF: {e}"))?;
+    if !metadata.file_type().is_file() {
+        return Err("sidecar output is not a regular file".into());
+    }
+    let path = pdf
+        .canonicalize()
+        .map_err(|e| format!("resolve produced PDF: {e}"))?;
+    if !path.starts_with(root) {
+        return Err("sidecar output is outside the output directory".into());
+    }
+    // Read from the checked handle even if a descendant replaces the path.
+    let file = std::fs::File::open(path).map_err(|e| format!("open produced PDF: {e}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("stat opened PDF: {e}"))?;
+    if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+        return Err("sidecar output changed before read".into());
+    }
+    let too_large = || format!("produced PDF exceeds the {limit} byte output admission bound");
+    if opened.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read produced PDF: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    if bytes.is_empty() {
+        return Err("sidecar produced an empty PDF".into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphan_reaper_requires_canonical_space_ids() {
+        let sha = "a".repeat(64);
+        for scope in ["s+1", "s+01", "s01", "s0", "s-1", "s9223372036854775808"] {
+            let key = format!("drive/{scope}/{sha}");
+            assert_eq!(parse_canonical_chunk_key(&key), None, "{scope}");
+        }
+        for scope in ["g", "s1", "s9223372036854775807"] {
+            let key = format!("drive/{scope}/{sha}");
+            assert_eq!(parse_canonical_chunk_key(&key), Some((scope, sha.as_str())));
+        }
+    }
 
     #[tokio::test]
     async fn queued_zero_ref_chunk_survives_live_upload_proofs() {
@@ -900,8 +1021,9 @@ mod tests {
         // made before the last manifest release queues the shared chunk.
         for sql in [
             "CREATE TEMP TABLE drive_chunks ON COMMIT DROP AS
-             SELECT 'g'::text AS scope_key, sha256, 1::bigint AS ref_count
-               FROM (VALUES ('fresh'), ('boundary'), ('bound'), ('expired')) v(sha256)",
+             SELECT 'g'::text AS scope_key, sha256, 1::bigint AS ref_count,
+                    NULL::timestamptz AS retain_until
+               FROM (VALUES ('fresh'), ('boundary'), ('bound'), ('expired'), ('retained')) v(sha256)",
             "CREATE TEMP TABLE drive_upload_claims ON COMMIT DROP AS
              SELECT * FROM (VALUES ('g','fresh',now()),
                                    ('g','boundary',now() - interval '7 days'),
@@ -913,17 +1035,98 @@ mod tests {
             "UPDATE pg_temp.drive_chunks SET ref_count=0",
             "CREATE TEMP TABLE drive_chunk_gc_queue ON COMMIT DROP AS
              SELECT scope_key, sha256 FROM pg_temp.drive_chunks",
+            "UPDATE pg_temp.drive_chunks SET retain_until=now() + interval '1 hour'
+              WHERE sha256='retained'",
+            "UPDATE pg_temp.drive_chunks SET retain_until=now() WHERE sha256='expired'",
         ] {
             tx.execute(sql, &[]).await.unwrap();
         }
-        for (sha, expected) in [("fresh", 0), ("boundary", 0), ("bound", 0), ("expired", 1)] {
+        for (sha, expected) in [
+            ("fresh", 0),
+            ("boundary", 0),
+            ("bound", 0),
+            ("retained", 0),
+            ("expired", 1),
+        ] {
             let deleted = tx
                 .execute(GC_DELETE_CHUNK, &[(&"g", Type::TEXT), (&sha, Type::TEXT)])
                 .await
                 .unwrap();
             assert_eq!(deleted, expected, "{sha}");
+            let dequeued = tx
+                .execute(GC_DEQUEUE, &[(&"g", Type::TEXT), (&sha, Type::TEXT)])
+                .await
+                .unwrap();
+            assert_eq!(dequeued, if sha == "retained" { 0 } else { 1 }, "{sha}");
         }
         tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_cmd_inherits_only_converter_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        // The shell can set its own working directory, nesting level and last argument.
+        run_preview_cmd(
+            r#"test -n "$PATH" && command -v env >/dev/null || exit 1
+               env | while IFS='=' read -r key value; do
+                   case "$key" in
+                       PATH|HOME|LANG|TMPDIR|PWD|OLDPWD|SHLVL|_) ;;
+                       *) exit 1 ;;
+                   esac
+               done"#,
+            &dir.path().join("source"),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_cmd_passes_paths_as_literal_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input \"$(printf x)\" {outdir}.docx");
+        let out = dir.path().join("out ' $HOME *");
+        std::fs::write(&src, b"data").unwrap();
+        std::fs::create_dir(&out).unwrap();
+        run_preview_cmd(
+            r#"test -f {in} && test -d {outdir} && test -f '{in}' &&
+               cat "{in}" > "{outdir}/result.pdf""#,
+            &src,
+            &out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(out.join("result.pdf")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn preview_pdf_rejects_symlinks_and_escaped_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let root = out.canonicalize().unwrap();
+        let pdf = out.join("result.PDF");
+        std::fs::write(&pdf, b"pdf").unwrap();
+        let picked = find_produced_pdf(&out).unwrap();
+        assert_eq!(read_produced_pdf(&root, &picked, 3).unwrap(), b"pdf");
+        assert!(read_produced_pdf(&root, &picked, 2).is_err());
+
+        // Replace the selected file with a link whose target is still inside the root.
+        std::fs::rename(&pdf, out.join("data")).unwrap();
+        symlink("data", &pdf).unwrap();
+        assert!(find_produced_pdf(&out).is_err());
+        assert!(read_produced_pdf(&root, &picked, 3).is_err());
+
+        // A regular leaf below a redirected output directory must also fail.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("result.PDF"), b"pdf").unwrap();
+        std::fs::rename(&out, dir.path().join("original")).unwrap();
+        symlink(&outside, &out).unwrap();
+        assert!(find_produced_pdf(&out).is_err());
+        assert!(read_produced_pdf(&root, &picked, 3).is_err());
     }
 
     #[tokio::test]

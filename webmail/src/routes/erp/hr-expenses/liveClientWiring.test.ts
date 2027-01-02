@@ -144,6 +144,57 @@ describe('HR expenses live client', () => {
 		expect(prepare).not.toHaveBeenCalled();
 	});
 
+	it.each(['tenantId', 'companyId'])('withholds payroll when matching %s values exceed signed i64', key => {
+		const input = { ...request, [key]: '9223372036854775808' };
+		const { tenantId, companyId } = input;
+		render(Page, { props: { data: {
+			...data, context: { ...data.context, tenantId, companyId }, scope: { ...data.scope, companyId },
+			payroll: { ...data.payroll, request: input }
+		} } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each(['periodStart', 'periodEnd'])('withholds payroll without coercing a malformed %s', key => {
+		const read = vi.fn(() => { throw new Error('Unexpected date conversion'); });
+		const input = { ...request, [key]: { [Symbol.toPrimitive]: read } };
+		render(Page, { props: { data: { ...data, payroll: { ...data.payroll, request: input } } } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each(['periodStart', 'netMinor'])('withholds payroll without reading an accessor for %s', key => {
+		const read = vi.fn(() => { throw new Error('unexpected request read'); });
+		const input = Object.defineProperty({ ...request }, key, { enumerable: true, get: read });
+		render(Page, { props: { data: { ...data, payroll: { ...data.payroll, request: input } } } });
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(read).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each([{ scopeKey: 1 }, { capabilityKey: false }, { idempotencyKey: ' ' }])(
+		'withholds payroll for malformed grant or retry keys %j', change => {
+			const payroll = Object.assign({ ...data.payroll }, change);
+			render(Page, { props: { data: { ...data, payroll } } });
+			expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+			expect(panel().queryByRole('button')).toBeNull();
+			expect(prepare).not.toHaveBeenCalled();
+		}
+	);
+
+	it('sends only payroll fields without reading unrelated request properties', async () => {
+		prepare.mockResolvedValueOnce('709');
+		const read = vi.fn(() => { throw new Error('unexpected request read'); });
+		const input = Object.defineProperty({ ...request, extra: 'ignored' }, 'other', { enumerable: true, get: read });
+		render(Page, { props: { data: { ...data, payroll: { ...data.payroll, request: input } } } });
+		await fireEvent.click(button());
+		expect(read).not.toHaveBeenCalled();
+		expect(prepare).toHaveBeenCalledTimes(1);
+		expect(prepare.mock.calls[0][0]).toStrictEqual(request);
+	});
+
 	it('sends only the scoped request on click, prevents duplicates and clears the receipt on revocation', async () => {
 		const response = Promise.withResolvers<string>();
 		prepare.mockReturnValueOnce(response.promise);
@@ -151,6 +202,10 @@ describe('HR expenses live client', () => {
 		expect(prepare).not.toHaveBeenCalled();
 		await fireEvent.click(button());
 		expect(panel().getByRole('status')).toHaveTextContent('Preparing payroll');
+		await rerender({ data: {
+			...data, liveClient: { ...data.liveClient }, context: { ...data.context }, scope: { ...data.scope },
+			payroll: { ...data.payroll, request: { ...request } }
+		} });
 		expect(button()).toBeDisabled();
 		await fireEvent.click(button());
 		expect(prepare).toHaveBeenCalledExactlyOnceWith(request, {
@@ -161,6 +216,7 @@ describe('HR expenses live client', () => {
 		response.resolve('709');
 		await response.promise;
 		await tick();
+		await rerender({ data });
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 709');
 		expect(button()).toBeDisabled();
 
@@ -172,10 +228,79 @@ describe('HR expenses live client', () => {
 		expect(panel().queryByText(/709|2026-01/)).toBeNull();
 	});
 
-	it('redacts errors, reuses the request key on retry and withdraws the action on denial', async () => {
-		prepare.mockRejectedValueOnce(new Error('internal detail'))
-			.mockRejectedValueOnce(new V034RequestError({ cause: { status: 403 } }));
+	it('keeps the pending and prepared run locked across equivalent monetary representations', async () => {
+		const response = Promise.withResolvers<string>();
+		prepare.mockReturnValueOnce(response.promise);
+		const { rerender } = render(Page, { props: { data } });
+		await fireEvent.click(button());
+		const options = prepare.mock.calls[0][1];
+		const equivalent = { ...request, grossMinor: 10000, socialMinor: 1000n, taxMinor: 500n, netMinor: 8500 };
+		await rerender({ data: { ...data, payroll: { ...data.payroll, request: equivalent } } });
+		expect(options?.signal?.aborted).toBe(false);
+		expect(options?.stillCurrent?.()).toBe(true);
+		expect(button()).toBeDisabled();
+		await fireEvent.click(button());
+		expect(prepare).toHaveBeenCalledOnce();
+		response.resolve('709');
+		await response.promise;
+		await tick();
+		await rerender({ data });
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 709');
+		expect(button()).toBeDisabled();
+	});
+
+	it.each(['grossMinor', 'socialMinor', 'taxMinor', 'netMinor'] as const)(
+		'withholds payroll for a malformed or inexact %s', async field => {
+			const { rerender } = render(Page, { props: { data } });
+			expect(button()).toBeEnabled();
+			for (const value of [
+				NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, null, false, {}, -9223372036854775809n, 9223372036854775808n
+			]) {
+				const input = { ...request };
+				Reflect.set(input, field, value);
+				await rerender({ data: { ...data, payroll: { ...data.payroll, request: input } } });
+				expect(panel().queryByRole('button')).toBeNull();
+				expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+			}
+			for (const value of [-9223372036854775808n, 9223372036854775807n]) {
+				const input = { ...request, [field]: value };
+				await rerender({ data: { ...data, payroll: { ...data.payroll, request: input } } });
+				expect(button()).toBeEnabled();
+			}
+			expect(prepare).not.toHaveBeenCalled();
+		}
+	);
+
+	it('retires a prepared run when large amounts change by one minor unit', async () => {
+		const payroll = (grossMinor: bigint) => ({
+			...data.payroll, request: { ...request, grossMinor, netMinor: grossMinor - 1500n }
+		});
+		prepare.mockResolvedValueOnce('709');
+		const { rerender } = render(Page, { props: { data: { ...data, payroll: payroll(9007199254742492n) } } });
+		await fireEvent.click(button());
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll run prepared · 709');
+		expect(button()).toBeDisabled();
+		await rerender({ data: { ...data, payroll: payroll(9007199254742493n) } });
+		expect(prepare.mock.calls[0][1]?.signal?.aborted).toBe(true);
+		expect(panel().queryByText(/709/)).toBeNull();
+		expect(button()).toBeEnabled();
+	});
+
+	it('keeps payroll unconfirmed when the run ID is blank', async () => {
+		prepare.mockResolvedValueOnce(' ');
 		render(Page, { props: { data } });
+		await fireEvent.click(button());
+		expect(panel().getByRole('alert')).toHaveTextContent('Payroll preparation could not be confirmed');
+		expect(panel().queryByText(/Payroll run prepared/)).toBeNull();
+		expect(button()).toBeEnabled();
+	});
+
+	it.each([
+		new V034RequestError({ cause: { status: 403 } }), { status: 401 }, { status: 403 }
+	])('redacts errors, reuses the request key on retry and withdraws the action on denial (%s)', async denial => {
+		prepare.mockRejectedValueOnce(new Error('internal detail'))
+			.mockRejectedValueOnce(denial);
+		const { rerender } = render(Page, { props: { data } });
 		await fireEvent.click(button());
 		expect(panel().getByRole('alert')).toHaveTextContent('Payroll preparation could not be confirmed');
 		expect(screen.queryByText(/internal detail/)).toBeNull();
@@ -185,6 +310,23 @@ describe('HR expenses live client', () => {
 		expect(panel().queryByRole('alert')).toBeNull();
 		expect(panel().queryByRole('button')).toBeNull();
 		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		await rerender({ data: { ...data, liveClient: { ...data.liveClient } } });
+		expect(panel().queryByRole('button')).toBeNull();
+		await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request } } } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		await rerender({ data: { ...data, payroll: { ...data.payroll, request: { ...request, netMinor: 8500 } } } });
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(panel().getByRole('status')).toHaveTextContent('Payroll is unavailable');
+		const liveClient = { payrollRunPrepare: vi.fn<Prepare>() };
+		await rerender({ data: { ...data, liveClient } });
+		expect(panel().queryByRole('button')).toBeNull();
+		await rerender({ data: {
+			...data, liveClient, scope: { ...data.scope, capabilityKey: 'renewed' },
+			payroll: { ...data.payroll, capabilityKey: 'renewed' }
+		} });
+		expect(button()).toBeEnabled();
+		expect(liveClient.payrollRunPrepare).not.toHaveBeenCalled();
 	});
 
 	it('clears retained employees, leave and payroll on company switch and ignores a late success', async () => {
@@ -260,6 +402,93 @@ describe('HR expenses live client', () => {
 		expect(prepare).not.toHaveBeenCalled();
 	});
 
+	it.each(['scopeKey', 'capabilityKey'] as const)('drops the expense draft when %s rotates for the same member', async key => {
+		const { rerender } = render(Page, { props: { data } });
+		const purpose = () => screen.getByLabelText('Business purpose');
+		await fireEvent.input(purpose(), { target: { value: 'Travel' } });
+		await rerender({ data: { ...data, scope: { ...data.scope } } });
+		expect(purpose()).toHaveValue('Travel');
+		await rerender({ data: {
+			...data, scope: { ...data.scope, [key]: 'next' }, payroll: { ...data.payroll, [key]: 'next' }
+		} });
+		expect(purpose()).toHaveValue('');
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it.each(['tenantId', 'companyId'] as const)('withdraws retained project and task records on a matching %s switch', async key => {
+		const task = { available: true, id: 'review', projectId: 'project', title: 'Review plan' } as const;
+		const project = { id: 'project', name: 'Planning', tasks: [task] };
+		const local = { enabled: true, scope: data.scope, context: data.context, project };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(screen.getByText(project.name)).toBeVisible();
+		await fireEvent.change(screen.getByLabelText('NoteSet task'), { target: { value: task.id } });
+		await fireEvent.input(screen.getByLabelText('Hours worked'), { target: { value: '7.5' } });
+		expect(screen.getByLabelText('Hours worked')).toHaveValue('7.5');
+		const context = { ...data.context, [key]: '23' };
+		const next = { ...local, context, scope: { ...local.scope, companyId: context.companyId } };
+		await rerender({ data: next });
+		expect(screen.queryByText(project.name)).toBeNull();
+		expect(screen.queryByLabelText('Hours worked')).toBeNull();
+		await rerender({ data: { ...next, project: { ...project, tasks: [task] } } });
+		expect(screen.queryByText(project.name)).toBeNull();
+		await rerender({ data: { ...next, project: { ...project, tasks: [{ ...task }] } } });
+		expect(screen.getByText(project.name)).toBeVisible();
+		expect(screen.getByLabelText('Hours worked')).toHaveValue('');
+	});
+
+	it('does not bind tasks added to a retained project while another company is active', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		const task = { available: true, id: 'review', projectId: 'project', title: 'Review plan' } as const;
+		const project = proxy({ id: 'project', name: 'Planning', tasks: [] as (typeof task)[] });
+		const local = { enabled: true, scope: data.scope, context: data.context, project };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(screen.getByText(project.name)).toBeVisible();
+
+		const switched = {
+			...local, scope: { ...local.scope, companyId: '23' }, context: { ...local.context, companyId: '23' }
+		};
+		await rerender({ data: switched });
+		project.tasks.push(task);
+		await tick();
+		expect(screen.queryByText(project.name)).toBeNull();
+
+		await rerender({ data: local });
+		await fireEvent.change(screen.getByLabelText('NoteSet task'), { target: { value: task.id } });
+		expect(screen.getByLabelText('NoteSet task')).toHaveValue(task.id);
+		await rerender({ data: { ...switched, project: { ...project, tasks: [task] } } });
+		expect(screen.queryByText(project.name)).toBeNull();
+	});
+
+	it('leaves a fresh project and unseen task unbound when a later task belongs to another tenant', async () => {
+		const task = { available: true, id: 'review', projectId: 'project', title: 'Review plan' } as const;
+		const project = { id: 'project', name: 'Planning', tasks: [task] };
+		const local = { enabled: true, scope: data.scope, context: data.context, project };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(screen.getByText(project.name)).toBeVisible();
+
+		const unseen = { ...task, id: 'draft', title: 'Draft plan' };
+		const mixed = { ...project, tasks: [unseen, task] };
+		const next = { ...local, context: { ...local.context, tenantId: '23' } };
+		await rerender({ data: { ...next, project: mixed } });
+		expect(screen.queryByText(project.name)).toBeNull();
+
+		await rerender({ data: { ...local, project: mixed } });
+		await fireEvent.change(screen.getByLabelText('NoteSet task'), { target: { value: unseen.id } });
+		expect(screen.getByLabelText('NoteSet task')).toHaveValue(unseen.id);
+		await rerender({ data: { ...next, project: { ...project, tasks: [unseen] } } });
+		expect(screen.queryByText(project.name)).toBeNull();
+	});
+
+	it('withholds directory and timesheet data when a grant key cannot be serialized', () => {
+		const scope = { ...data.scope };
+		Reflect.set(scope, 'scopeKey', 42n);
+		render(Page, { props: { data: { ...data, scope, project: { id: 'project', name: 'Planning', tasks: [] } } } });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(screen.getByText('No project is available.')).toBeVisible();
+		expect(panel().queryByRole('button')).toBeNull();
+		expect(prepare).not.toHaveBeenCalled();
+	});
+
 	it('rejects a copied directory in local preview until the new company supplies a fresh key', async () => {
 		const snapshot = { scopeKey: 'directory-a', employees: [employee] };
 		const local = { enabled: true, context: data.context, snapshot };
@@ -277,6 +506,57 @@ describe('HR expenses live client', () => {
 		expect(directory().getByRole('option', { name: /Kai Hart/ })).toBeInTheDocument();
 		expect(directory().queryByText(/Toni Lin/)).toBeNull();
 		expect(prepare).not.toHaveBeenCalled();
+	});
+
+	it('does not bind unseen employees from a stale directory to the new company', async () => {
+		const local = { enabled: true, context: data.context, snapshot: { scopeKey: 'directory-a', employees: [] } };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(directory().getByText('There are no employees to display.')).toBeVisible();
+
+		const snapshot = { ...local.snapshot, employees: [employee] };
+		const switched = { ...local, context: { ...local.context, companyId: '23' }, snapshot };
+		await rerender({ data: switched });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+
+		await rerender({ data: { ...local, snapshot } });
+		expect(directory().getByRole('option', { name: /Toni Lin/ })).toBeInTheDocument();
+		await rerender({ data: { ...switched, snapshot: { ...snapshot, scopeKey: 'directory-b' } } });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(directory().queryByText(/Toni Lin/)).toBeNull();
+	});
+
+	it('leaves a fresh directory key and unseen employee unbound when a later row belongs to another company', async () => {
+		const local = { enabled: true, context: data.context, snapshot: { scopeKey: 'directory-a', employees: [employee] } };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(directory().getByRole('option', { name: /Toni Lin/ })).toBeInTheDocument();
+
+		const unseen = { ...employee, id: 'designer', name: 'Kai Hart' };
+		const snapshot = { scopeKey: 'new-directory', employees: [unseen, employee] };
+		const next = { ...local, context: { ...local.context, companyId: '23' } };
+		await rerender({ data: { ...next, snapshot } });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+
+		await rerender({ data: { ...local, snapshot } });
+		expect(directory().getByRole('option', { name: /Kai Hart/ })).toBeInTheDocument();
+		await rerender({ data: { ...next, snapshot: { scopeKey: 'directory-b', employees: [unseen] } } });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+	});
+
+	it.each(['tenantId', 'companyId'] as const)('rejects retained employees under a fresh directory key after a %s switch', async key => {
+		const local = { enabled: true, context: data.context, snapshot: { scopeKey: 'directory-a', employees: [employee] } };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(directory().getByRole('option', { name: /Toni Lin/ })).toBeInTheDocument();
+		const next = {
+			...local, context: { ...data.context, [key]: '23' },
+			snapshot: { scopeKey: 'directory-b', employees: [...local.snapshot.employees] }
+		};
+		await rerender({ data: next });
+		expect(directory().getByRole('status')).toHaveTextContent('The directory is unavailable');
+		expect(directory().queryByText(/Toni Lin/)).toBeNull();
+		await rerender({ data: {
+			...next, snapshot: { ...next.snapshot, employees: [{ ...employee, name: 'Kai Hart' }] }
+		} });
+		expect(directory().getByRole('option', { name: /Kai Hart/ })).toBeInTheDocument();
 	});
 
 	it.each(['identityId', 'scopeKey', 'capabilityKey'] as const)(

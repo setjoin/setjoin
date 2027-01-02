@@ -124,8 +124,9 @@ pub const ADMIN_SHARING_AUDIT: SqlContract = SqlContract {
       || CASE WHEN al.after_state IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('afterState',al.after_state) END AS item
       FROM admin_audit_log al LEFT JOIN users u ON u.id=al.user_id
       WHERE al.action=ANY(ARRAY['mailbox_delegate_granted','mailbox_delegate_revoked','sharing_default_set','sharing_default_cleared']) AND ($1::bigint IS NULL OR al.user_id=$1)
+        AND ($4::bigint IS NULL OR u.domain_id=$4)
       ORDER BY al.occurred_at DESC LIMIT $2 OFFSET $3) t ORDER BY occurred_at DESC"#,
-    params: &[Type::INT8, Type::INT8, Type::INT8],
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -244,10 +245,17 @@ pub const ACTOR_DOMAIN: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Both reducers need FOR UPDATE on the mailbox. Lock the actor first, then
+// take the full mailbox lock to avoid a deadlock between two lock upgrades.
 pub const DELEGATE_GRANT: SqlContract = SqlContract {
     id: "drive.delegate_grant",
     domain: "drive",
-    sql: "SELECT mailbox_delegate_grant($1,$2,$3,$4) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1)",
+    sql: r#"WITH actor AS MATERIALIZED (
+        SELECT id FROM users WHERE id=$1 AND enabled FOR SHARE
+    )
+    SELECT mailbox_delegate_grant($1,$2,$3,$4) FROM actor
+    WHERE EXISTS (SELECT 1 FROM mailboxes
+                  WHERE id=$2 AND user_id=actor.id AND is_primary FOR UPDATE)"#,
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,
@@ -258,7 +266,12 @@ pub const DELEGATE_GRANT: SqlContract = SqlContract {
 pub const DELEGATE_REVOKE: SqlContract = SqlContract {
     id: "drive.delegate_revoke",
     domain: "drive",
-    sql: "SELECT mailbox_delegate_revoke($1,$2,$3) WHERE EXISTS(SELECT 1 FROM mailboxes WHERE id=$2 AND user_id=$1)",
+    sql: r#"WITH actor AS MATERIALIZED (
+        SELECT id FROM users WHERE id=$1 AND enabled FOR SHARE
+    )
+    SELECT mailbox_delegate_revoke($1,$2,$3) FROM actor
+    WHERE EXISTS (SELECT 1 FROM mailboxes
+                  WHERE id=$2 AND user_id=actor.id AND is_primary FOR UPDATE)"#,
     params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,
@@ -387,7 +400,7 @@ pub const PATCH_POLICY: SqlContract = SqlContract {
 pub const SPACE_MEMBERS: SqlContract = SqlContract {
     id: "drive.space_members",
     domain: "drive",
-    sql: r#"SELECT coalesce(jsonb_agg(jsonb_build_object('userId',m.user_id,'role',m.role,'email',u.email,'displayName',u.display_name,'grantedAt',to_char(m.granted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')) ORDER BY m.role,u.display_name),'[]'::jsonb)::text FROM drive_space_members m JOIN users u ON u.id=m.user_id WHERE m.space_id=$2 AND drive_runtime_has_space_root_capability($1,$2,'manage_acl')"#,
+    sql: "SELECT drive_space_members_list($1,$2)::text",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -735,7 +748,15 @@ pub const PREVIEW_QUERY: SqlContract = SqlContract {
 pub const PREVIEW_MANIFEST: SqlContract = SqlContract {
     id: "drive.preview_manifest",
     domain: "drive",
-    sql: "SELECT coalesce(jsonb_agg(jsonb_build_object('storageRef',c.storage_ref,'size',c.size_bytes) ORDER BY vc.ordinal),'[]'::jsonb)::text FROM drive_version_chunks vc JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256 JOIN drive_file_versions v ON v.id=vc.version_id WHERE vc.version_id=$1 AND vc.stream='preview' AND (drive_runtime_has_node_capability($2,v.file_node_id,'preview') OR drive_runtime_has_node_capability($2,v.file_node_id,'download'))",
+    sql: r#"SELECT coalesce(jsonb_agg(jsonb_build_object('storageRef',c.storage_ref,'size',c.size_bytes) ORDER BY vc.ordinal),'[]'::jsonb)::text
+ FROM drive_version_chunks vc JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+ JOIN drive_file_versions v ON v.id=vc.version_id JOIN drive_spaces s ON s.id=v.space_id
+ WHERE vc.version_id=$1 AND vc.stream='preview' AND drive_runtime_has_node_capability($2,v.file_node_id,'preview')
+ AND (s.chat_channel_id IS NULL OR EXISTS (
+   SELECT 1 FROM chat_message_attachments cma JOIN chat_messages msg ON msg.id=cma.message_id
+   JOIN chat_channel_members hcm ON hcm.channel_id=msg.channel_id AND hcm.user_id=$2
+   WHERE cma.version_id=v.id AND msg.deleted_at IS NULL AND msg.seq>coalesce(hcm.history_floor_seq,0)
+     AND (hcm.history_floor_seq IS NULL OR msg.created_at>=hcm.joined_at)))"#,
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -812,8 +833,10 @@ pub const ADMIN_READ_PERMISSION: SqlContract = SqlContract {
 pub const ADMIN_SPACES: SqlContract = SqlContract {
     id: "drive.admin_spaces",
     domain: "drive",
-    sql: "SELECT (jsonb_build_object('id',s.id,'name',s.name,'isPersonal',s.is_personal,'classification',s.classification,'role','admin','usedBytes',s.used_bytes,'changeSeq',s.change_seq,'aclMode',s.acl_mode,'aclEpoch',g.epoch,'rootCapabilities','[]'::jsonb,'accessGovernanceEnabled',false) || CASE WHEN s.quota_bytes IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('quotaBytes',s.quota_bytes) END)::text FROM drive_spaces s JOIN drive_acl_generations g ON g.space_id=s.id WHERE s.chat_channel_id IS NULL AND s.meeting_id IS NULL ORDER BY s.is_personal DESC,s.name",
-    params: &[],
+    sql: "SELECT (jsonb_build_object('id',s.id,'name',s.name,'isPersonal',s.is_personal,'classification',s.classification,'role','admin','usedBytes',s.used_bytes,'changeSeq',s.change_seq,'aclMode',s.acl_mode,'aclEpoch',g.epoch,'rootCapabilities','[]'::jsonb,'accessGovernanceEnabled',false) || CASE WHEN s.quota_bytes IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('quotaBytes',s.quota_bytes) END)::text FROM drive_spaces s JOIN drive_acl_generations g ON g.space_id=s.id WHERE s.chat_channel_id IS NULL AND s.meeting_id IS NULL \
+          AND ($1::bigint IS NULL OR EXISTS (SELECT 1 FROM users u WHERE u.id=s.owner_user_id AND u.domain_id=$1)) \
+          ORDER BY s.is_personal DESC,s.name",
+    params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1110,6 +1133,19 @@ pub const RESTORE_VERSION: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const RESTORE_PREPARE: SqlContract = SqlContract {
+    id: "drive.restore_prepare",
+    sql: "SELECT public.drive_file_restore_prepare($1,$2,$3::text::jsonb)::text",
+    ..RESTORE_VERSION
+};
+
+pub const RESTORE_SOURCE: SqlContract = SqlContract {
+    id: "drive.restore_source",
+    sql: "SELECT public.drive_file_restore_source($1,$2,$3)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    ..RESTORE_VERSION
+};
+
 pub const OFFICE_LAUNCH: SqlContract = SqlContract {
     id: "drive.office_launch",
     domain: "drive",
@@ -1229,20 +1265,79 @@ pub const AUDIT_VIEW: SqlContract = SqlContract {
 pub const WORM_CONFIG: SqlContract = SqlContract {
     id: "drive.worm_config",
     domain: "drive",
-    sql: "SELECT jsonb_build_object('scope','s'||s.id,'mode',coalesce(s.worm_mode,'governance'),'days',coalesce(s.retention_days,0))::text FROM drive_nodes n JOIN drive_spaces s ON s.id=n.space_id WHERE n.id=$2 AND s.classification='gxp' AND drive_runtime_has_node_capability($1,n.id,'read_metadata')",
-    params: &[Type::INT8, Type::INT8],
+    sql: r#"SELECT jsonb_build_object('classification',s.classification,'spaceId',s.id,
+ 'versionId',v.id,'size',v.size_bytes,'active',v.created_at+make_interval(days=>s.retention_days)>now(),
+ 'manifest',CASE WHEN s.classification='gxp' THEN coalesce((
+ SELECT jsonb_agg(jsonb_build_object('scope',vc.scope_key,'sha256',vc.chunk_sha256,
+   'ordinal',vc.ordinal,'size',c.size_bytes,'pending',c.worm_pending,
+   'retained',c.retain_until IS NOT NULL) ORDER BY vc.ordinal)
+ FROM drive_version_chunks vc LEFT JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256
+ WHERE vc.version_id=v.id AND vc.stream='content'), '[]'::jsonb) END)::text
+ FROM drive_file_versions v JOIN drive_spaces s ON s.id=v.space_id
+ WHERE v.id=$3 AND v.file_node_id=$2 AND v.author_user_id=$1
+ AND drive_runtime_has_node_capability($1,v.file_node_id,'read_metadata')"#,
+    params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
 
+pub const WORM_KEY_LOCK: SqlContract = SqlContract {
+    id: "drive.worm_key_lock",
+    scope: SqlScope::WorkerBypass,
+    ..CHUNK_ADVISORY_LOCK
+};
+
+pub const WORM_CHUNK_LOCK: SqlContract = SqlContract {
+    id: "drive.worm_chunk_lock",
+    sql: r#"SELECT c.worm_pending FROM drive_chunks c
+ WHERE c.scope_key=$4 AND c.sha256=$5 AND c.retain_until IS NOT NULL
+ AND c.storage_ref='drive/'||c.scope_key||'/'||c.sha256
+ AND EXISTS (SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id
+ WHERE v.author_user_id=$1 AND v.file_node_id=$2 AND v.id=$3 AND vc.stream='content'
+ AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256)
+ FOR UPDATE OF c"#,
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::WorkerBypass,
+    ..WORM_CONFIG
+};
+
+pub const WORM_POLICY: SqlContract = SqlContract {
+    id: "drive.worm_policy",
+    sql: r#"SELECT p.mode,to_char(p.deadline AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+ FROM public.drive_worm_policy($1,$2) p WHERE isfinite(p.deadline) AND p.deadline>now()"#,
+    params: &[Type::TEXT, Type::TEXT],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::WorkerBypass,
+    ..WORM_CONFIG
+};
+
 pub const WORM_APPLIED: SqlContract = SqlContract {
     id: "drive.worm_applied",
     domain: "drive",
-    sql: "UPDATE drive_chunks c SET worm_applied_until=greatest(coalesce(c.worm_applied_until,'-infinity'),$5::text::timestamptz) WHERE c.scope_key=$3 AND c.sha256=$4 AND EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id WHERE v.file_node_id=$2 AND v.author_user_id=$1 AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256)",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
-    columns: &[],
+    sql: r#"UPDATE drive_chunks c SET retain_until=$7::text::timestamptz,worm_applied_until=$7::text::timestamptz
+ WHERE c.scope_key=$4 AND c.sha256=$5 AND c.worm_pending AND c.retain_until<=$7::text::timestamptz
+ AND EXISTS(SELECT 1 FROM public.drive_worm_policy($4,$5) p
+            WHERE p.mode=$6 AND p.deadline=$7::text::timestamptz)
+ AND EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id
+ WHERE v.author_user_id=$1 AND v.file_node_id=$2 AND v.id=$3 AND vc.stream='content'
+ AND vc.scope_key=c.scope_key AND vc.chunk_sha256=c.sha256)
+ RETURNING NOT c.worm_pending AND c.worm_applied_until=$7::text::timestamptz"#,
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -1566,7 +1661,7 @@ pub const FOLDER_ADMINS: SqlContract = SqlContract {
 pub const WATCHES_LIST: SqlContract = SqlContract {
     id: "drive.watches_list",
     domain: "drive",
-    sql: "SELECT w.node_id,n.name,n.kind,w.ops FROM drive_watches w JOIN drive_nodes n ON n.id=w.node_id WHERE w.user_id=$1 ORDER BY w.created_at DESC",
+    sql: "SELECT w.node_id,n.name,n.kind,w.ops FROM drive_watches w JOIN drive_nodes n ON n.id=w.node_id WHERE w.user_id=$1 AND drive_runtime_has_node_capability($1,n.id,'read_metadata') ORDER BY w.created_at DESC",
     params: &[Type::INT8],
     columns: &[
         ColumnSpec::named("node_id", Type::INT8),
@@ -1603,9 +1698,9 @@ pub const WATCH_MATCHING_USERS: SqlContract = SqlContract {
     sql: "SELECT DISTINCT wa.user_id FROM drive_nodes n \
           JOIN drive_node_closure c ON c.space_id = n.space_id AND c.descendant_id = n.id \
           JOIN drive_watches wa ON wa.node_id = c.ancestor_id \
-          WHERE n.id = $1 AND (wa.ops IS NULL OR $2 = ANY(wa.ops)) \
+          WHERE n.id = $1 AND n.space_id = $3 AND (wa.ops IS NULL OR $2 = ANY(wa.ops)) \
           AND public.drive_runtime_has_node_capability(wa.user_id, n.id, 'read_metadata')",
-    params: &[Type::INT8, Type::TEXT],
+    params: &[Type::INT8, Type::TEXT, Type::INT8],
     columns: &[ColumnSpec::named("user_id", Type::INT8)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1615,8 +1710,14 @@ pub const WATCH_MATCHING_USERS: SqlContract = SqlContract {
 pub const WATCH_PG_NOTIFY: SqlContract = SqlContract {
     id: "drive.watch_pg_notify",
     domain: "drive",
-    sql: "SELECT pg_notify($1, $2)",
-    params: &[Type::TEXT, Type::TEXT],
+    sql: r#"SELECT pg_notify('drive-watch:' || $1::bigint::text, $2) WHERE EXISTS (
+        SELECT 1 FROM drive_nodes n
+        JOIN drive_node_closure c ON c.space_id = n.space_id AND c.descendant_id = n.id
+        JOIN drive_watches wa ON wa.node_id = c.ancestor_id
+        WHERE wa.user_id = $1 AND n.id = $3 AND n.space_id = $4
+          AND (wa.ops IS NULL OR $5 = ANY(wa.ops))
+          AND public.drive_runtime_has_node_capability(wa.user_id, n.id, 'read_metadata'))"#,
+    params: &[Type::INT8, Type::TEXT, Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1709,6 +1810,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     OFFICE_REVOKE,
     PUT_VERSION,
     RESTORE_VERSION,
+    RESTORE_PREPARE,
+    RESTORE_SOURCE,
     OFFICE_LAUNCH,
     REQUEST_EXPORT,
     CONSUME_EXPORT,
@@ -1718,6 +1821,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     EXPORT_NAME,
     AUDIT_VIEW,
     WORM_CONFIG,
+    WORM_KEY_LOCK,
+    WORM_CHUNK_LOCK,
+    WORM_POLICY,
     WORM_APPLIED,
     ACL_RATE,
     ACL_NODE_DETAIL,

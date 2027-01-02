@@ -197,6 +197,113 @@ impl Fixture {
 const LIST: &str = r#"{"jsonrpc":"2.0","id":"list","method":"tools/list"}"#;
 
 #[test]
+fn invalid_mcp_envelopes_are_rejected_before_http_and_do_not_lose_the_next_request() {
+    let f = Fixture::new();
+    let token = random_state();
+    let invalid = [
+        "null",
+        "[]",
+        r#"{"jsonrpc":"1.0","method":"ping","id":1}"#,
+        r#"{"jsonrpc":"2.0","method":true,"id":1}"#,
+        r#"{"jsonrpc":"2.0","method":"ping","id":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"ping","id":1.5}"#,
+        r#"{"jsonrpc":"2.0","method":"ping","params":42,"id":1}"#,
+        r#"{"jsonrpc":"2.0","method":"ping","id":1,"result":{}}"#,
+    ];
+    let result = json!({"jsonrpc":"2.0","id":"list","result":{"tools":[]}});
+    let run = f.run(
+        f.direct(&["mcp-stdio"], &token),
+        &format!("{}\n{LIST}\n", invalid.join("\n")),
+        vec![reply(200, result.to_string())],
+    );
+    run.assert_hidden(&token);
+    run.calls[0].assert_mcp(&token, LIST);
+    let error = json!({
+        "jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}
+    });
+    let mut expected = vec![error; invalid.len()];
+    expected.push(result);
+    assert_eq!(run.frames(), expected);
+    assert!(run.stderr.is_empty());
+}
+
+#[test]
+fn only_requests_receive_replies_and_missing_results_are_correlated() {
+    let f = Fixture::new();
+    let token = random_state();
+    let notify = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let response = r#"{"jsonrpc":"2.0","id":17,"result":{}}"#;
+    let ping = r#"{"jsonrpc":"2.0","method":"ping","id":0}"#;
+    let result = json!({"jsonrpc":"2.0","id":0,"result":{}});
+    let run = f.run(
+        f.direct(&["mcp-stdio"], &token),
+        &format!("{notify}\n{response}\n{LIST}\n{ping}\n{ping}\n"),
+        vec![
+            reply(200, response),
+            reply(200, response),
+            reply(202, ""),
+            reply(200, ""),
+            sse(&format!("\u{feff}data: {notify}\r\rdata: {result}\r\r")),
+        ],
+    );
+    run.assert_hidden(&token);
+    for (call, input) in run.calls.iter().zip([notify, response, LIST, ping, ping]) {
+        call.assert_mcp(&token, input);
+    }
+    let error = json!({"code":-32000,"message":"Missing MCP response"});
+    assert_eq!(
+        run.frames(),
+        [
+            json!({"jsonrpc":"2.0","id":"list","error":error}),
+            json!({"jsonrpc":"2.0","id":0,"error":error}),
+            serde_json::from_str::<Value>(notify).unwrap(),
+            result,
+        ]
+    );
+    assert!(run.stderr.is_empty());
+}
+
+#[test]
+fn invalid_or_duplicate_mcp_results_never_emit_partial_frames() {
+    let f = Fixture::new();
+    let token = random_state();
+    let result = r#"{"jsonrpc":"2.0","id":"list","result":{}}"#;
+    for response in [
+        reply(200, r#"{"jsonrpc":"2.0","id":"wrong","result":{}}"#),
+        reply(
+            200,
+            r#"{"jsonrpc":"2.0","id":"list","result":{},"error":{}}"#,
+        ),
+        sse(&format!("data: {result}\n\ndata: {result}\n\n")),
+    ] {
+        let run = f.run(f.direct(&["mcp-stdio"], &token), LIST, vec![response]);
+        run.assert_hidden(&token);
+        run.assert_failure("invalid MCP response");
+    }
+}
+
+#[test]
+fn mcp_frame_limit_counts_bytes_without_crlf_and_never_forwards_a_prefix() {
+    let f = Fixture::new();
+    let token = random_state();
+    let frame = format!("{LIST}{}", " ".repeat(8 * 1024 * 1024 - LIST.len()));
+    let result = json!({"jsonrpc":"2.0","id":"list","result":{"tools":[]}});
+    let run = f.run(
+        f.direct(&["mcp-stdio"], &token),
+        &format!("{frame}\r\n"),
+        vec![reply(200, result.to_string())],
+    );
+    run.calls[0].assert_mcp(&token, LIST);
+    assert_eq!(run.frames(), [result]);
+    let run = f.run(
+        f.direct(&["mcp-stdio"], &token),
+        &format!("{frame} \n"),
+        vec![],
+    );
+    run.assert_failure("MCP frame exceeds 8 MiB");
+}
+
+#[test]
 fn excessive_json_nesting_is_rejected_locally_without_losing_the_next_line() {
     let f = Fixture::new();
     let token = random_state();
@@ -288,9 +395,21 @@ fn mcp_response_read_limit_accepts_exactly_eight_mib_and_rejects_truncated_json(
             assert_eq!(frames[0], result);
             assert!(run.stderr.is_empty());
         } else {
-            run.assert_failure("JSON error: EOF");
+            run.assert_failure("HTTP response exceeds 8 MiB");
         }
     }
+    // A complete JSON prefix at the limit must not hide trailing data.
+    let mut body = encoded;
+    body.push_str(&" ".repeat(LIMIT - body.len()));
+    body.push('!');
+    let run = f.run(
+        f.direct(&["mcp-stdio"], &token),
+        LIST,
+        vec![reply(200, body)],
+    );
+    run.assert_hidden(&token);
+    run.calls[0].assert_mcp(&token, LIST);
+    run.assert_failure("HTTP response exceeds 8 MiB");
 }
 
 #[test]
@@ -363,6 +482,7 @@ fn personal_login_trims_the_token_and_failed_replacement_preserves_the_session()
         (redirect, "API error (HTTP 307)"),
         (reply(401, "denied"), "API error (HTTP 401)"),
         (reply(200, "{"), "JSON error:"),
+        (reply(200, "null"), "invalid identity response"),
     ] {
         let failed = f.run(f.direct(&["login"], &replacement), "", vec![response]);
         failed.assert_hidden(&token);
@@ -379,6 +499,104 @@ fn personal_login_trims_the_token_and_failed_replacement_preserves_the_session()
     logout.assert_hidden(&token);
     assert_eq!(logout.code, Some(0));
     assert!(!f.config().exists());
+}
+
+#[test]
+fn discovery_rejects_resource_and_issuer_mismatch_before_browser_login() {
+    let f = Fixture::new();
+    let metadata = |path: &str| {
+        reply(
+            200,
+            json!({
+                "resource":format!("{}{path}", f.base),
+                "authorization_servers":[f.base]
+            })
+            .to_string(),
+        )
+    };
+    let login = || f.cli(&["login", "--no-browser", "--server", &f.base]);
+    let wrong_resource = f.run(login(), "", vec![metadata("/other")]);
+    wrong_resource.assert_failure("OAuth resource mismatch");
+    let issuer = json!({
+        "issuer":format!("{}/other", f.base),
+        "authorization_endpoint":format!("{}/authorize", f.base),
+        "token_endpoint":format!("{}/token", f.base)
+    });
+    let wrong_issuer = f.run(
+        login(),
+        "",
+        vec![metadata("/mcp"), reply(200, issuer.to_string())],
+    );
+    wrong_issuer.assert_failure("OAuth issuer mismatch");
+    assert!(!wrong_issuer.stderr.contains("AUTHORIZE_URL="));
+    assert!(!f.config().exists());
+}
+
+#[test]
+fn proactive_refresh_fails_closed_and_does_not_reuse_an_old_expiry() {
+    let f = Fixture::new();
+    let session = SessionConfig {
+        server_url: f.base.clone(),
+        auth_kind: AuthKind::Oauth,
+        access_token: random_state(),
+        refresh_token: Some(random_state()),
+        client_id: None,
+        resource: None,
+        token_endpoint: Some(format!("{}/rotate", f.base)),
+        expires_at_epoch_secs: Some(1),
+        scopes: vec!["mail:read".into()],
+    };
+    save_session(&f.config(), &session).unwrap();
+    let new_access = random_state();
+    for (status, body, reason) in [
+        (
+            400,
+            json!({"error":"invalid_grant"}),
+            "API error (HTTP 400)",
+        ),
+        (
+            200,
+            json!({"access_token":" "}),
+            "invalid OAuth token response",
+        ),
+        (
+            200,
+            json!({"access_token":new_access,"refresh_token":""}),
+            "invalid OAuth token response",
+        ),
+        (
+            200,
+            json!({"access_token":new_access,"token_type":"unsupported"}),
+            "invalid OAuth token response",
+        ),
+    ] {
+        let run = f.run(
+            f.cli(&["whoami"]),
+            "",
+            vec![reply(status, body.to_string())],
+        );
+        run.assert_hidden(&new_access);
+        run.assert_failure(reason);
+        assert_eq!(run.calls[0].path, "/rotate");
+        assert!(load_session(&f.config()).unwrap() == session);
+    }
+
+    let rotated = json!({"access_token":new_access,"token_type":"bearer"});
+    let run = f.run(
+        f.cli(&["whoami"]),
+        "",
+        vec![reply(200, rotated.to_string()), reply(200, "{}")],
+    );
+    assert_eq!(run.code, Some(0));
+    run.calls[1].assert_bearer(&new_access);
+    let saved = load_session(&f.config()).unwrap();
+    assert_eq!(saved.expires_at_epoch_secs, None);
+    assert!(saved.refresh_token == session.refresh_token);
+    assert_eq!(saved.scopes, session.scopes);
+    let again = f.run(f.cli(&["whoami"]), "", vec![reply(200, "{}")]);
+    assert_eq!(again.code, Some(0));
+    again.calls[0].assert_bearer(&new_access);
+    assert_eq!(again.calls[0].path, "/api/v1/agent/me");
 }
 
 #[test]
@@ -475,10 +693,130 @@ fn invalid_login_and_incomplete_auth_fail_before_any_request_or_session_write() 
 }
 
 #[test]
+fn valid_pagination_endpoints_and_opaque_path_segments_reach_the_server_intact() {
+    let f = Fixture::new();
+    let token = random_state();
+    let search = f.run(
+        f.direct(&["drive", "search", "--limit=1", "--offset=0"], &token),
+        "",
+        vec![reply(200, "{}")],
+    );
+    assert_eq!(search.code, Some(0));
+    assert_eq!(
+        serde_json::from_str::<Value>(&search.calls[0].body).unwrap(),
+        json!({"limit":1,"offset":0})
+    );
+    let messages = f.run(
+        f.direct(&["chat", "messages", "a b+c/d", "--limit=25"], &token),
+        "",
+        vec![reply(200, "{}")],
+    );
+    assert_eq!(messages.code, Some(0));
+    assert_eq!(
+        messages.calls[0].path,
+        "/api/v1/agent/chat/channels/a%20b%2Bc%2Fd/messages?limit=25"
+    );
+}
+
+#[test]
+fn malformed_or_contradictory_confirmation_cannot_report_success() {
+    let f = Fixture::new();
+    let token = random_state();
+    let url = format!("{}/agent/confirm/review", f.base);
+    for body in [
+        json!({}),
+        json!({"actionId":" ", "confirmUrl":url, "summary":"Review"}),
+        json!({"actionId":"review", "confirmUrl":[], "summary":"Review"}),
+        json!({"actionId":"review", "confirmUrl":url, "summary":{"debug":token}}),
+        json!({"status":"executed", "actionId":"review", "confirmUrl":url, "summary":"Review"}),
+    ] {
+        let run = f.run(
+            f.direct(&["drive", "delete", "item"], &token),
+            "",
+            vec![reply(202, body.to_string())],
+        );
+        run.assert_hidden(&token);
+        run.assert_failure("invalid confirmation response");
+    }
+}
+
+#[test]
 fn cli_rejects_invalid_flags_and_domain_arguments_before_dispatch() {
     let f = Fixture::new();
     let token = format!("sja_{}", random_state());
     let cases: &[(&[&str], &str)] = &[
+        (&["whoami", "extra"], "unexpected whoami argument"),
+        (&["refresh", "--force"], "unexpected refresh argument"),
+        (&["whoami", "--token", "--json"], "--token requires a value"),
+        (&["whoami", "--server", "--json"], "--server requires a URL"),
+        (
+            &["logout", "--config", "--json"],
+            "--config requires a path",
+        ),
+        (
+            &["login", "--scope", "--no-browser"],
+            "--scope requires a value",
+        ),
+        (
+            &["login", "--client-id", ""],
+            "--client-id requires a value",
+        ),
+        (
+            &["login", "--scope", "mail:read"],
+            "personal token login cannot use OAuth flags",
+        ),
+        (&["mail", "search", "--limit=0"], "--limit must be 1..25"),
+        (&["calendar", "list", "--limit=26"], "--limit must be 1..25"),
+        (&["drive", "search", "--limit=-1"], "--limit must be 1..25"),
+        (&["chat", "channels", "--limit=26"], "--limit must be 1..25"),
+        (
+            &["chat", "messages", "room", "--limit=0"],
+            "--limit must be 1..25",
+        ),
+        (
+            &["mail", "search", "--offset=-1"],
+            "--offset cannot be negative",
+        ),
+        (
+            &["mail", "search", "-q=a", "--query=b"],
+            "duplicate flag '--query'",
+        ),
+        (
+            &[
+                "drive",
+                "delete",
+                "item",
+                "--permanent=no",
+                "--permanent=yes",
+            ],
+            "duplicate flag '--permanent'",
+        ),
+        (&["drive", "delete", "--node-id="], "nodeId is required"),
+        (&["action-status", ".."], "actionId is required"),
+        (&["mail", "thread", " "], "threadId is required"),
+        (
+            &["calendar", "propose-mutate", "--action=remove"],
+            "invalid --action value",
+        ),
+        (
+            &["chat", "post-message", "--action=send"],
+            "invalid --action value",
+        ),
+        (
+            &["drive", "share", "--space-id=1", "--role=owner"],
+            "invalid --role value",
+        ),
+        (
+            &[
+                "drive",
+                "share",
+                "--space-id=1",
+                "--role=viewer",
+                "--grantee-email=a@example.com",
+                "--grantee-user-id=2",
+            ],
+            "pass either --grantee-email or --grantee-user-id",
+        ),
         (
             &["mcp-stdio", "extra"],
             "unexpected mcp-stdio argument 'extra'",

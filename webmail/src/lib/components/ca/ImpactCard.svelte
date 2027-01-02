@@ -20,6 +20,15 @@
 		would_block_admins: number;
 	}
 
+	function validImpact(data: ImpactSummary): boolean {
+		if (typeof data.window !== 'string' || !data.window.trim()) return false;
+		if (data.window_has_data === false) return true;
+		return data.window_has_data === true &&
+			[data.matched, data.would_block, data.would_step_up, data.distinct_users, data.would_block_admins]
+				.every((count) => Number.isSafeInteger(count) && count >= 0) &&
+			data.would_block_admins <= data.would_block;
+	}
+
 	interface Props {
 		policyId: number;
 		/** Optional: pre-loaded data (skip fetch if provided). */
@@ -54,14 +63,15 @@
 		liveLoading = true;
 		liveError = '';
 		try {
+			if (!Number.isSafeInteger(policyId) || policyId <= 0) throw new Error('invalid policy id');
 			const res = await adminFetch(`/admin/conditional-access/policies/${policyId}/impact?window=7d`);
+			if (res.status !== 200) throw new Error(String(res.status));
 			const body: unknown = await res.json();
 			// Guard the evidence surface: an unvalidated body must not render as
 			// authoritative numbers (same class of bug as the promote-gate input).
 			if (
 				typeof body !== 'object' || body === null ||
-				typeof (body as ImpactSummary).window_has_data !== 'boolean' ||
-				typeof (body as ImpactSummary).window !== 'string'
+				(body as ImpactSummary).window !== '7d' || !validImpact(body as ImpactSummary)
 			) {
 				throw new Error('impact read returned an unexpected body shape');
 			}
@@ -77,9 +87,15 @@
 	}
 
 	// Fetch on mount / whenever the target policy changes (opt-in only).
+	let prevKey: number | null = null;
 	$effect(() => {
-		if (!fetchData) return;
-		void policyId;
+		if (!fetchData) {
+			prevKey = null;
+			fetchSeq++;
+			return;
+		}
+		if (prevKey !== null && Object.is(policyId, prevKey)) return;
+		prevKey = policyId;
 		loadImpact();
 	});
 
@@ -87,7 +103,9 @@
 	// otherwise the caller-provided props drive the card exactly as before.
 	const effectiveData = $derived(fetchData ? liveData : (data ?? null));
 	const effectiveLoading = $derived(fetchData ? liveLoading || loading : loading);
-	const effectiveError = $derived(fetchData ? liveError || (error ?? '') : (error ?? ''));
+	const effectiveError = $derived(
+		(fetchData && liveError) || error || (!fetchData && data !== null && !validImpact(data))
+	);
 	const retry = $derived(fetchData ? loadImpact : (onRetry ?? undefined));
 
 	// Derive the no-data vs zero distinction.
@@ -99,7 +117,7 @@
 
 	// aria-live announce text — polite, fires on every data change.
 	const announceText = $derived(
-		effectiveData && effectiveData.window_has_data
+		!effectiveLoading && !effectiveError && effectiveData && effectiveData.window_has_data
 			? t('admin.ca.impact.announce', {
 					matched: formatNumber(effectiveData.matched),
 					would_block: formatNumber(effectiveData.would_block),

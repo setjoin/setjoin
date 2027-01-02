@@ -112,9 +112,14 @@
 	const locked = $derived(phase === 'pending' || phase === 'sent');
 	let panel: HTMLElement;
 	let heading: HTMLHeadingElement;
+	let prevDomain: string | undefined;
 
 	$effect.pre(() => {
-		if (selection && selection !== action) {
+		const domain = action?.domain;
+		const samePendingTarget = phase === 'pending' && domain === prevDomain && selection?.domain === domain
+			&& selection?.run === action?.run;
+		prevDomain = domain;
+		if (selection && selection !== action && !samePendingTarget) {
 			selection = null;
 			phase = 'idle';
 		}
@@ -142,11 +147,16 @@
 		const target = selection;
 		if (!target || target !== action || phase !== 'confirm') return;
 		phase = 'pending';
+		let result: 'sent' | 'failed';
 		try {
 			await target.run(target.domain);
-			if (selection === target && action === target) phase = 'sent';
+			result = 'sent';
 		} catch {
-			if (selection === target && action === target) phase = 'failed';
+			result = 'failed';
+		}
+		if (selection === target && action?.domain === target.domain && action.run === target.run) {
+			selection = action;
+			phase = result;
 		}
 	}
 </script>

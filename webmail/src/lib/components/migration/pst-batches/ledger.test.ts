@@ -96,7 +96,7 @@ describe('PST batch accounting', () => {
 		}
 	});
 
-	it('rejects empty and oversized writes and unsafe sums of individually safe values', () => {
+	it('rejects empty and oversized writes and out-of-range sums of individually safe values', () => {
 		for (const imported of [0, 51, Number.MAX_SAFE_INTEGER]) {
 			const skippedDuplicate = imported > 51 ? 1 : 0;
 			const row = { ...first, imported, skippedDuplicate, quarantinedCorrupt: 0 };
@@ -119,6 +119,34 @@ describe('PST batch accounting', () => {
 			badItemLimit: 0, batches: [first], checkpointSha256: first.checkpointSha256,
 			settled: 9, pending: 7
 		})).toMatchObject({ status: 'limitExceeded', command: null });
+	});
+
+	it('rejects dry runs in the saved chain and applied deltas in a preview even when counts reconcile', () => {
+		const committed = { ...first, dryRun: false };
+		const report = inspect({ batches: [committed, second] });
+		if (!('totals' in report)) throw new Error(report.status);
+		for (const dryRun of [true, 'false', null]) {
+			const snapshot = { ...ledger, dryRun };
+			expect(inspectLedger(snapshot, pin)).toEqual({ status: 'invalidCheckpoint' });
+			const row = { ...first, dryRun };
+			expect(inspect({ batches: [row, second] })).toEqual({ status: 'invalidCheckpoint' });
+		}
+
+		const preview = { imported: 2, skippedDuplicate: 1, quarantinedCorrupt: 0, dryRun: true };
+		expect(reviewPreview(report, preview)?.exceedsLimit).toBe(false);
+		for (const dryRun of [false, 'true', null]) {
+			const response = { ...preview, dryRun };
+			expect(reviewPreview(report, response)).toBeNull();
+		}
+	});
+
+	it('rejects unmarked saved batches and history rows as previews even when their counts fit', () => {
+		const report = inspect({ badItemLimit: 3 });
+		if (!('totals' in report)) throw new Error(report.status);
+		const { imported, skippedDuplicate, quarantinedCorrupt } = second;
+		expect(reviewPreview(report, { imported, skippedDuplicate, quarantinedCorrupt })?.exceedsLimit).toBe(false);
+		expect(reviewPreview(report, second)).toBeNull();
+		expect(reviewPreview(report, report.rows[1])).toBeNull();
 	});
 
 	it('does not settle a preview or let it exceed the pending window', () => {

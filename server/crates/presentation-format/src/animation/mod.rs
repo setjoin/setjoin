@@ -127,7 +127,7 @@ impl AnimationStep {
         Ok(())
     }
 
-    fn span(&self) -> u64 {
+    pub(crate) fn span(&self) -> u64 {
         u64::from(self.duration_ms) * u64::from(self.repeat_count)
     }
 

@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Select, Switch, Button, Spinner, showToast } from '$lib/components/ui';
 	import {
 		adminGetActivationPolicy,
@@ -14,10 +15,12 @@
 
 	let { roleId }: { roleId: number } = $props();
 
-	let loading = $state(true);
+	let loading = $state(false);
+	let loadedRole = $state<number>();
 	let saving = $state(false);
 	let error = $state('');
 	let maxMinutes = $state(480);
+	let maxStr = $state('480');
 	let requireJustification = $state(false);
 	let defaultMax = $state(480);
 	let defaultRequire = $state(false);
@@ -27,33 +30,56 @@
 		return t(w.unit === 'hr' ? 'admin.jit.dur_hr' : 'admin.jit.dur_min', { n: String(w.n) });
 	}
 
-	onMount(async () => {
+	const activeRoleId = $derived(roleId);
+	let generation = 0;
+	$effect(() => {
+		const id = activeRoleId;
+		untrack(() => { void load(id); });
+		return () => {
+			generation++;
+			loadedRole = undefined;
+			loading = false;
+			saving = false;
+		};
+	});
+
+	async function load(id: number) {
+		if (loading) return;
+		const request = generation;
+		loading = true;
+		error = '';
 		try {
 			const [policy, defaults] = await Promise.all([
-				adminGetActivationPolicy(roleId),
+				adminGetActivationPolicy(id),
 				adminGetJitDefaults(),
 			]);
+			if (request !== generation) return;
+			if (!Number.isSafeInteger(policy.maxDurationMinutes) || policy.maxDurationMinutes < 1 ||
+				typeof policy.requireJustification !== 'boolean' ||
+				!Number.isSafeInteger(defaults.defaultMaxDurationMinutes) || defaults.defaultMaxDurationMinutes < 1 ||
+				typeof defaults.defaultRequireJustification !== 'boolean') {
+				error = t('admin.unavailable.service_unavailable.title');
+				return;
+			}
 			maxMinutes = policy.maxDurationMinutes;
+			maxStr = String(maxMinutes);
 			requireJustification = policy.requireJustification;
 			defaultMax = defaults.defaultMaxDurationMinutes;
 			defaultRequire = defaults.defaultRequireJustification;
+			loadedRole = id;
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === generation) loading = false;
 		}
-	});
+	}
 
 	// Preset options, with the current value folded in if it isn't a standard preset.
 	let options = $derived(
-		[...new Set<number>([...DURATION_PRESETS, maxMinutes])]
+		[...new SvelteSet<number>([...DURATION_PRESETS, maxMinutes])]
 			.sort((a, b) => a - b)
 			.map((m) => ({ value: String(m), label: fmt(m) }))
 	);
-	let maxStr = $state('480');
-	$effect(() => {
-		maxStr = String(maxMinutes);
-	});
 
 	let inheritLine = $derived(
 		t('admin.jit.policy_inherits', {
@@ -63,6 +89,8 @@
 	);
 
 	async function save() {
+		if (loading || saving || loadedRole !== roleId) return;
+		const request = generation;
 		saving = true;
 		error = '';
 		try {
@@ -70,11 +98,11 @@
 				maxDurationMinutes: Number(maxStr),
 				requireJustification,
 			});
-			showToast(t('admin.jit.policy_saved'));
+			if (request === generation) showToast(t('admin.jit.policy_saved'));
 		} catch (e) {
-			error = parseError(e).message;
+			if (request === generation) error = parseError(e).message;
 		} finally {
-			saving = false;
+			if (request === generation) saving = false;
 		}
 	}
 </script>
@@ -82,15 +110,18 @@
 <div class="jit-policy">
 	<div class="jit-policy-head">
 		<strong>{t('admin.jit.policy_title')}</strong>
-		<span class="jit-policy-inherit">{inheritLine}</span>
+		{#if loadedRole === roleId}<span class="jit-policy-inherit">{inheritLine}</span>{/if}
 	</div>
 	{#if error}<div class="sj-alert-danger" role="alert">{error}</div>{/if}
-	{#if loading}
+	{#if loading || (loadedRole === undefined && !error)}
 		<Spinner size={16} label={t('common.loading')} />
+	{:else if loadedRole !== roleId}
+		<Button size="sm" onclick={() => load(roleId)}>{t('common.retry')}</Button>
 	{:else}
-		<Select label={t('admin.jit.policy_max_window')} {options} bind:value={maxStr} />
+		<Select label={t('admin.jit.policy_max_window')} {options} bind:value={maxStr} disabled={saving} />
 		<Switch
 			checked={requireJustification}
+			disabled={saving}
 			label={t('admin.jit.policy_require_justif')}
 			onchange={(e) => (requireJustification = e.currentTarget.checked)}
 		/>

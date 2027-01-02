@@ -9,7 +9,7 @@ use hyper::{Response, StatusCode};
 use setjoin_http_wire::{
     mapi_nspi::DirectoryPrincipal,
     oab_binpatch::{Digest as WireDigest, Scope},
-    oab_manifest_verifier::{verify_manifest, MAX_MANIFEST_BYTES},
+    oab_manifest_verifier::{verify_manifest, CachedBook, MAX_MANIFEST_BYTES},
 };
 use setjoin_mailboxes::oab_v4::{self, AddressList, Download};
 use sha2::{Digest, Sha256};
@@ -75,6 +75,7 @@ impl<'a> Book<'a> {
     fn publish(
         list: &'a AddressList<'a>,
         scope: Option<Scope>,
+        parent: Option<CachedBook<'_>>,
         expires: Option<SystemTime>,
     ) -> Option<Self> {
         if list.diffs.len() > oab_v4::MAX_DIFFS
@@ -96,7 +97,13 @@ impl<'a> Book<'a> {
         };
         // A Diff can pass the domain envelope checks but exceed the wire
         // expansion limit. Retry without deltas only if Full validates alone.
-        let prepared = match oab_v4::build_manifest(list.abp_id, list) {
+        let candidate = match parent {
+            Some(base) => {
+                oab_v4::build_manifest_from(DirectoryPrincipal::Active(scope?), list, base)
+            }
+            None => oab_v4::build_manifest(list.abp_id, list),
+        };
+        let prepared = match candidate {
             Ok(xml) => prepare(xml, scope),
             Err(
                 oab_v4::Error::WrongPolicy
@@ -194,20 +201,26 @@ impl<'a> OabHandler<'a> {
             return Self::default();
         }
         Self {
-            book: Book::publish(list, None, None),
+            book: Book::publish(list, None, None, None),
         }
     }
 
     pub(crate) fn scoped(
         scope: Scope,
         list: &'a AddressList<'a>,
+        parent: Option<CachedBook<'_>>,
         expires: Option<SystemTime>,
     ) -> Self {
-        if scope.tenant_id <= 0 || scope.abp_id != list.abp_id {
+        // Reject a foreign cache even if a broken sequence would otherwise
+        // trigger Full fallback before the domain replay checks its parent.
+        if scope.tenant_id <= 0
+            || scope.abp_id != list.abp_id
+            || parent.is_some_and(|base| base.scope != scope || base.oal_id != list.id)
+        {
             return Self::default();
         }
         Self {
-            book: Book::publish(list, Some(scope), expires),
+            book: Book::publish(list, Some(scope), parent, expires),
         }
     }
 
@@ -290,7 +303,6 @@ fn response(status: StatusCode, bytes: Bytes) -> Response<Body> {
 #[cfg(test)]
 pub(crate) mod fixture {
     use super::*;
-    use setjoin_http_wire::oab_manifest_verifier::CachedBook;
 
     pub(crate) const SCOPE: Scope = Scope {
         tenant_id: 2,
@@ -397,7 +409,7 @@ mod tests {
             tenant_id: 2,
             abp_id: 7,
         };
-        let mut handler = OabHandler::scoped(scope, &list, None);
+        let mut handler = OabHandler::scoped(scope, &list, None, None);
         assert_hidden(handler.get(Some(7), "full.lzx")).await;
         handler.book.as_mut().ok_or("missing book")?.full.bytes = &changed;
         assert_hidden(handler.get_live(|| DirectoryPrincipal::Active(scope), None, "full.lzx"))
@@ -416,7 +428,7 @@ mod tests {
             abp_id: 7,
         };
         for list in [list(&bytes, &diffs), list(&expanded, &[])] {
-            let handler = OabHandler::scoped(scope, &list, None);
+            let handler = OabHandler::scoped(scope, &list, None, None);
             assert_hidden(handler.get_live(|| DirectoryPrincipal::Active(scope), None, MANIFEST))
                 .await;
         }
@@ -453,7 +465,7 @@ mod tests {
             Err(oab_v4::Error::BrokenChain)
         );
 
-        let handler = OabHandler::scoped(scope, &book, None);
+        let handler = OabHandler::scoped(scope, &book, None, None);
         let active = || DirectoryPrincipal::Active(scope);
         let reply = handler.get_live(active, None, MANIFEST);
         assert_eq!(reply.status(), StatusCode::OK);
@@ -498,7 +510,7 @@ mod tests {
             (&[][..], None),
         ] {
             let list = list(&bytes, diffs);
-            let handler = OabHandler::scoped(scope, &list, expiry);
+            let handler = OabHandler::scoped(scope, &list, None, expiry);
             let reply = handler.get_live(active, None, MANIFEST);
             assert_eq!(reply.status(), StatusCode::OK);
             let xml = reply.into_body().collect().await?.to_bytes();
@@ -546,6 +558,43 @@ mod tests {
             for name in ["oab.xml", "full.lzx", "3.binpatch"] {
                 assert_hidden(handler.get(Some(7), name)).await;
                 assert_hidden(handler.get(Some(8), name)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_stored_crc_or_invalid_diff_filename_cannot_publish_full() {
+        let (bytes, patch) = files();
+        let mut corrupt = bytes.clone();
+        corrupt[28] ^= 1; // Stored block CRC. The payload and framing are intact.
+        let diff = download("3.binpatch", &patch);
+        let valid = [diff];
+        let reserved = [Download {
+            filename: "Com9.binpatch",
+            ..diff
+        }];
+        let duplicate = [Download {
+            filename: "FULL.LZX",
+            ..diff
+        }];
+        for book in [
+            list(&corrupt, &[]),
+            list(&corrupt, &valid),
+            list(&bytes, &reserved),
+            list(&bytes, &duplicate),
+        ] {
+            let handler = OabHandler::scoped(SCOPE, &book, None, None);
+            let legacy = OabHandler::new(true, &book);
+            for file in [
+                "oab.xml",
+                "full.lzx",
+                "3.binpatch",
+                "Com9.binpatch",
+                "FULL.LZX",
+            ] {
+                assert_hidden(handler.get_live(|| DirectoryPrincipal::Active(SCOPE), None, file))
+                    .await;
+                assert_hidden(legacy.get(Some(7), file)).await;
             }
         }
     }

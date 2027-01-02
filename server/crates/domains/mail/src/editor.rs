@@ -239,7 +239,7 @@ impl<'a> Editor<'a> {
             }
             // Recreation evidence covers only the exact snapshot that was read.
             // A changed program needs a fresh verified read before offering undo.
-            if existing != Some(row) {
+            if existing != Some(row) || (self.draft.is_some() && existing != self.baseline) {
                 if let Item::Rule(ref mut rule) = row.item {
                     rule.restore_verified = false;
                 }
@@ -352,7 +352,12 @@ impl<'a> Editor<'a> {
         let request = ticket.request;
         let id = request.id.ok_or(Error::Stale)?;
         self.requests.consume(ticket)?;
-        self.requests.scope.write(access)?;
+        if let Err(error) = self.requests.scope.write(access) {
+            if success {
+                self.phase = Phase::Failed;
+            }
+            return Err(error);
+        }
         let row = match request.operation {
             Operation::Save => self.draft,
             Operation::Delete => self.find(id),

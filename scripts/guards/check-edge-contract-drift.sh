@@ -36,6 +36,7 @@ if command -v node >/dev/null 2>&1 && [ -x "$EDGE_DIR/node_modules/.bin/tsp" ] &
 
   (
     cd "$EDGE_DIR"
+    node --test scripts/gen-rust-dtos.test.mjs
     ./node_modules/.bin/tsp compile main.tsp \
       --option "@typespec/openapi3.emitter-output-dir=$tmp/openapi" \
       --option "@typespec/openapi3.output-file=edge.v1.yaml" >/dev/null

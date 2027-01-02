@@ -270,6 +270,88 @@ fn psql_connection_parameters_are_environment_only() {
 }
 
 #[test]
+fn identity_config_keys_require_literal_separators() -> std::io::Result<()> {
+    let Some(db) = Db::for_case("identity_config_keys_require_literal_separators") else {
+        return Ok(());
+    };
+    let script = format!(
+        r#"
+WITH system_config(key, value) AS (
+    VALUES ('oidc_provider_team_a_config', 'null'::jsonb),
+           ('oidc-provider_team_a_config', 'null'::jsonb),
+           ('oidc_provider-team_a_config', 'null'::jsonb),
+           ('oidc_provider_team_a-config', 'null'::jsonb),
+           ('ad-sync_test_enc', 'true'::jsonb),
+           ('ad_sync-test_enc', 'true'::jsonb),
+           ('ldap-sync_test_enc', 'true'::jsonb),
+           ('ldap_sync-test_enc', 'true'::jsonb)
+), providers AS ({providers}), inventory(ad, ldap) AS ({inventory}),
+controls(ad, ldap) AS (
+    WITH system_config(key, value) AS (
+        VALUES ('ad_sync_test_enc', 'true'::jsonb), ('ldap_sync_test_enc', 'true'::jsonb)
+    )
+    {inventory}
+)
+SELECT (SELECT key FROM providers), i.ad, i.ldap, c.ad, c.ldap
+FROM inventory i CROSS JOIN controls c;
+"#,
+        providers = sql::IDV2_GROUP_MAPPINGS_OIDC.sql,
+        inventory = sql::IDV2_INVENTORY_SECRETS
+            .sql
+            .replace("public.system_config", "system_config"),
+    );
+    let output = psql(&db.0)
+        .expect("invalid or unsupported TEST_DB_DSN")
+        .args(["-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", &script])
+        .output()?;
+    assert!(output.status.success(), "identity config query failed");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "oidc_provider_team_a_config|unset|unset|attention_required|attention_required"
+    );
+    Ok(())
+}
+
+#[test]
+fn inventory_requires_nonblank_string_ciphertext() -> std::io::Result<()> {
+    let Some(db) = Db::for_case("inventory_requires_nonblank_string_ciphertext") else {
+        return Ok(());
+    };
+    let script = format!(
+        r#"
+WITH samples(fields) AS (
+    SELECT '{{}}'::jsonb
+    UNION ALL
+    SELECT jsonb_build_object('ciphertext', payload)
+    FROM jsonb_array_elements('[null, false, 1, [], {{}}, "", " \t\n "]'::jsonb) AS s(payload)
+), envelopes AS (
+    SELECT jsonb_build_object('format', 'setjoin-config-secret', 'version', 1) || fields AS bad,
+           jsonb_build_object('format', 'setjoin-config-secret', 'version', 1,
+                              'ciphertext', 'YWJj') AS good
+    FROM samples
+)
+SELECT count(*) FILTER (WHERE ad = 'attention_required' AND ldap = 'encrypted')
+FROM envelopes CROSS JOIN LATERAL (
+    WITH system_config(key, value) AS (
+        VALUES ('ad_sync_test_enc', bad), ('ad_sync_other_enc', good), ('ldap_sync_test_enc', good)
+    )
+    {inventory}
+) AS result(ad, ldap);
+"#,
+        inventory = sql::IDV2_INVENTORY_SECRETS
+            .sql
+            .replace("public.system_config", "system_config"),
+    );
+    let output = psql(&db.0)
+        .expect("invalid or unsupported TEST_DB_DSN")
+        .args(["-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", &script])
+        .output()?;
+    assert!(output.status.success(), "inventory query failed");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "8");
+    Ok(())
+}
+
+#[test]
 fn scoped_roles_and_directory_transition_preconditions() -> std::io::Result<()> {
     let Some(db) = Db::for_case("admin_identity_e2e") else {
         return Ok(());

@@ -23,9 +23,14 @@
 		describedById
 	}: Props = $props();
 
+	const unavailable = $derived(disabled || stops.length === 0);
+	const last = $derived(Math.max(0, stops.length - 1));
+	const index = $derived(Number.isFinite(value) ? Math.min(last, Math.max(0, Math.round(value))) : 0);
+
 	function handleInput(e: Event) {
-		if (disabled) return;
+		if (unavailable) return;
 		const idx = Number((e.currentTarget as HTMLInputElement).value);
+		if (!Number.isInteger(idx) || idx < 0 || idx > last) return;
 		value = idx;
 		oninput?.(idx);
 	}
@@ -34,25 +39,25 @@
 <div
 	class="sj-slider"
 	class:sj-slider--danger={tone === 'danger'}
-	class:sj-slider--disabled={disabled}
+	class:sj-slider--disabled={unavailable}
 	data-tone={tone}
 >
 	<input
 		type="range"
 		min="0"
-		max={stops.length - 1}
+		max={last}
 		step="1"
-		{value}
-		{disabled}
+		value={index}
+		disabled={unavailable}
 		aria-label={label}
-		aria-valuetext={stops[value]}
-		aria-disabled={disabled}
+		aria-valuetext={stops[index]}
+		aria-disabled={unavailable}
 		aria-describedby={describedById}
 		oninput={handleInput}
 	/>
 	<div class="sj-slider-stops" aria-hidden="true">
 		{#each stops as stop, i}
-			<span class="sj-slider-stop" class:sj-slider-stop-active={i === value}>{stop}</span>
+			<span class="sj-slider-stop" class:sj-slider-stop-active={i === index}>{stop}</span>
 		{/each}
 	</div>
 </div>

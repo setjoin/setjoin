@@ -13,6 +13,7 @@ use sha2::{digest::CtOutput, Digest, Sha256};
 pub const MAX_TTL_SECS: i64 = 7 * 86_400;
 pub const MAX_DOMAINS_PER_LIST: usize = 256;
 pub const MAX_PENDING_PER_TENANT: usize = 4_096;
+const MAX_UTC_SECS: i64 = 253_402_300_799;
 
 /// All failures have the same public representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +42,16 @@ pub struct LiveInvite<'a> {
     pub email: &'a str,
     pub guest_expires_at: Option<i64>,
     pub revoked: bool,
+}
+
+impl LiveInvite<'_> {
+    fn expiry_limit(self) -> Result<i64, Denied> {
+        match self.guest_expires_at {
+            None => Ok(MAX_UTC_SECS),
+            Some(end @ 0..=MAX_UTC_SECS) => Ok(end),
+            Some(_) => Err(Denied),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -139,12 +150,28 @@ fn valid_domain(name: &str) -> bool {
 type Hash = CtOutput<Sha256>;
 
 impl TenantPolicy<'_> {
-    fn mailbox(&self, email: &str) -> Result<Hash, Denied> {
+    fn validate(&self) -> Result<(), Denied> {
         if !(1..=MAX_TTL_SECS).contains(&self.max_ttl_secs)
-            || !(1..=MAX_DOMAINS_PER_LIST).contains(&self.allowed_domains.len())
+            || self.allowed_domains.len() > MAX_DOMAINS_PER_LIST
             || self.blocked_domains.len() > MAX_DOMAINS_PER_LIST
-            || email.len() > 254
+            || !self
+                .allowed_domains
+                .iter()
+                .chain(self.blocked_domains)
+                .all(|d| valid_domain(d))
         {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+
+    fn mailbox(&self, email: &str) -> Result<Hash, Denied> {
+        self.validate()?;
+        self.allowed_mailbox(email)
+    }
+
+    fn allowed_mailbox(&self, email: &str) -> Result<Hash, Denied> {
+        if email.len() > 254 {
             return Err(Denied);
         }
         let (local, domain) = email.split_once('@').ok_or(Denied)?;
@@ -156,11 +183,6 @@ impl TenantPolicy<'_> {
                         .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
             })
             || !valid_domain(domain)
-            || !self
-                .allowed_domains
-                .iter()
-                .chain(self.blocked_domains)
-                .all(|d| valid_domain(d))
             || !self
                 .allowed_domains
                 .iter()
@@ -213,6 +235,19 @@ struct Pending {
     token: Hash,
     ttl_secs: i64,
     expires_at: i64,
+}
+
+impl Pending {
+    fn expired(
+        &self,
+        now: i64,
+        policy: Result<&TenantPolicy<'_>, Denied>,
+        guest_limit: Result<i64, Denied>,
+    ) -> bool {
+        now >= self.expires_at
+            || policy.is_ok_and(|p| self.ttl_secs > p.max_ttl_secs)
+            || guest_limit.is_ok_and(|end| self.expires_at > end)
+    }
 }
 
 pub struct GuestInviteExpiryGuard {
@@ -270,7 +305,7 @@ impl GuestInviteExpiryGuard {
             self.retire(binding);
             return Err(Denied);
         }
-        if policy.tenant_id != self.tenant_id || now < 0 || now < self.last_seen {
+        if policy.tenant_id != self.tenant_id || !(self.last_seen..=MAX_UTC_SECS).contains(&now) {
             return Err(Denied);
         }
         Ok(())
@@ -296,18 +331,24 @@ impl GuestInviteExpiryGuard {
             return Err(Denied);
         }
         self.check_live(live, policy, now)?;
+        if live.binding.invite_id <= self.last_issued {
+            // A rejected retry can still carry expiry evidence for the original invite.
+            let validated = policy.validate().map(|()| policy);
+            let guest_limit = live.expiry_limit();
+            self.pending.retain(|entry| {
+                entry.binding != live.binding || !entry.expired(now, validated, guest_limit)
+            });
+            return Err(Denied);
+        }
         if !(1..=policy.max_ttl_secs).contains(&ttl_secs) {
             return Err(Denied);
         }
         let expires_at = now.checked_add(ttl_secs).ok_or(Denied)?;
-        if live.guest_expires_at.is_some_and(|end| expires_at > end) {
+        if expires_at > live.expiry_limit()? {
             return Err(Denied);
         }
         let mailbox = policy.mailbox(live.email)?;
         let token = token_hash(token)?;
-        if live.binding.invite_id <= self.last_issued {
-            return Err(Denied);
-        }
         self.advance(now);
         if self.pending.len() >= self.capacity {
             return Err(Denied);
@@ -343,22 +384,27 @@ impl GuestInviteExpiryGuard {
         now: i64,
     ) -> Result<(), Denied> {
         self.check_live(live, policy, now)?;
-        let mailbox = policy.mailbox(live.email)?;
-        let token = token_hash(token)?;
-        self.advance(now);
+        let guest_limit = live.expiry_limit();
+        let validated = policy.validate().map(|()| policy);
+        let mailbox = validated.and_then(|p| p.allowed_mailbox(live.email));
+        let token = token_hash(token);
+        let mut known_binding = false;
         let mut redeemed = false;
         // Compare both hashes for every slot, even for an unknown binding.
         // A shorter live ceiling retires only the affected invitation.
         self.pending.retain(|entry| {
             let bound = entry.binding == live.binding;
-            let credentials = (entry.token == token) & (entry.mailbox == mailbox);
-            let within_limits = entry.ttl_secs <= policy.max_ttl_secs
-                && live
-                    .guest_expires_at
-                    .is_none_or(|end| entry.expires_at <= end);
-            redeemed |= bound & credentials & within_limits;
-            !(bound && (credentials || !within_limits))
+            known_binding |= bound;
+            let token_matches = token.as_ref().is_ok_and(|hash| entry.token == *hash);
+            let mailbox_matches = mailbox.as_ref().is_ok_and(|hash| entry.mailbox == *hash);
+            let credentials = token_matches & mailbox_matches & guest_limit.is_ok();
+            let expired = entry.expired(now, validated, guest_limit);
+            redeemed |= bound & credentials & !expired;
+            !(bound && (credentials || expired))
         });
+        if known_binding && guest_limit.is_ok() && mailbox.is_ok() && token.is_ok() {
+            self.advance(now);
+        }
         redeemed.then_some(()).ok_or(Denied)
     }
 }
@@ -593,6 +639,70 @@ mod tests {
     }
 
     #[test]
+    fn invite_deadline_must_fit_the_redemption_utc_range() {
+        let mut guard = GuestInviteExpiryGuard::new(1, 1).unwrap();
+        let start = MAX_UTC_SECS - 60;
+        assert_eq!(
+            guard.issue(Inviter(BINDING), LIVE, &POLICY, 60, &token(), start + 1),
+            Err(Denied)
+        );
+        assert_eq!(
+            guard.issue(Inviter(BINDING), LIVE, &POLICY, 60, &token(), start),
+            Ok(MAX_UTC_SECS)
+        );
+    }
+
+    #[test]
+    fn invalid_utc_times_do_not_consume_or_expire_a_pending_invite() {
+        let mut guard = issued();
+        let invalid = LiveInvite {
+            guest_expires_at: Some(MAX_UTC_SECS + 1),
+            ..LIVE
+        };
+        assert_eq!(guard.redeem(invalid, &POLICY, &token(), 11), Err(Denied));
+        assert_eq!(
+            guard.redeem(LIVE, &POLICY, &token(), MAX_UTC_SECS + 1),
+            Err(Denied)
+        );
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 10), Ok(()));
+    }
+
+    #[test]
+    fn invalid_guest_deadline_cannot_mask_invite_expiry_or_a_tighter_policy() {
+        for (end, now, max_ttl_secs) in [(-1, 70, 60), (MAX_UTC_SECS + 1, 11, 59)] {
+            let mut guard = issued();
+            let live = LiveInvite {
+                guest_expires_at: Some(end),
+                ..LIVE
+            };
+            let policy = TenantPolicy {
+                max_ttl_secs,
+                ..POLICY
+            };
+            assert_eq!(guard.redeem(live, &policy, &token(), now), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
+    }
+
+    #[test]
+    fn negative_guest_deadline_is_invalid_but_epoch_is_expired() {
+        for end in [i64::MIN, -1, 0] {
+            let mut guard = issued();
+            let live = LiveInvite {
+                guest_expires_at: Some(end),
+                ..LIVE
+            };
+            assert_eq!(guard.redeem(live, &POLICY, &token(), 11), Err(Denied));
+            if end < 0 {
+                assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 10), Ok(()));
+            } else {
+                assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Err(Denied));
+            }
+        }
+    }
+
+    #[test]
     fn malformed_or_wrong_tokens_never_consume_or_disclose() {
         let mut guard = issued();
         for bad in [
@@ -687,6 +797,141 @@ mod tests {
     }
 
     #[test]
+    fn malformed_token_cannot_hide_a_shorter_invite_ceiling() {
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        let stricter = TenantPolicy {
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        for (live, policy) in [(shortened, POLICY), (LIVE, stricter)] {
+            let mut guard = issued();
+            assert_eq!(guard.redeem(live, &policy, "", 11), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Err(Denied));
+        }
+    }
+
+    #[test]
+    fn domain_denial_cannot_hide_a_shorter_ceiling() {
+        let blocked = TenantPolicy {
+            blocked_domains: &["partner.example"],
+            ..POLICY
+        };
+        let stricter = TenantPolicy {
+            max_ttl_secs: 59,
+            ..blocked
+        };
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        for (live, policy) in [(shortened, blocked), (LIVE, stricter)] {
+            let mut guard = issued();
+            assert_eq!(guard.redeem(live, &policy, &token(), 11), Err(Denied));
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Err(Denied));
+        }
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &blocked, &token(), 11), Err(Denied));
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
+    }
+
+    #[test]
+    fn empty_allowlist_cannot_hide_expiry_or_a_shorter_ceiling() {
+        let empty = TenantPolicy {
+            allowed_domains: &[],
+            ..POLICY
+        };
+        for (max_ttl_secs, now) in [(60, 70), (59, 11)] {
+            let mut guard = issued();
+            let policy = TenantPolicy {
+                max_ttl_secs,
+                ..empty
+            };
+            assert_eq!(guard.redeem(LIVE, &policy, &token(), now), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &empty, &token(), 11), Err(Denied));
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
+    }
+
+    #[test]
+    fn malformed_policy_cannot_mask_invite_expiry_or_a_shorter_guest_deadline() {
+        let malformed = TenantPolicy {
+            allowed_domains: &["partner.example", "bad..example"],
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        for (live, now) in [(LIVE, 70), (shortened, 11)] {
+            let mut guard = issued();
+            assert_eq!(guard.redeem(live, &malformed, &token(), now), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &malformed, &token(), 11), Err(Denied));
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 12), Ok(()));
+    }
+
+    #[test]
+    fn malformed_token_at_expiry_cannot_reopen_the_invite_on_clock_rollback() {
+        let mut guard = issued();
+        assert_eq!(guard.redeem(LIVE, &POLICY, "", 70), Err(Denied));
+        assert_eq!(guard.last_seen, 10);
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+    }
+
+    #[test]
+    fn rejected_issue_retry_cannot_hide_expiry_or_a_shorter_ceiling() {
+        let shortened = LiveInvite {
+            guest_expires_at: Some(69),
+            ..LIVE
+        };
+        let stricter = TenantPolicy {
+            max_ttl_secs: 59,
+            ..POLICY
+        };
+        for (live, policy, now) in [
+            (LIVE, POLICY, 70),
+            (shortened, POLICY, 11),
+            (LIVE, stricter, 11),
+        ] {
+            let mut guard = issued();
+            assert_eq!(
+                guard.issue(Inviter(BINDING), live, &policy, 1, &"M".repeat(43), now),
+                Err(Denied)
+            );
+            assert_eq!(guard.last_seen, 10);
+            assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Err(Denied));
+        }
+    }
+
+    #[test]
+    fn rejected_issue_retry_only_retires_an_expired_exact_binding() {
+        let mut guard = issued();
+        let foreign = Binding {
+            guest_id: 4,
+            ..BINDING
+        };
+        for (binding, now) in [(foreign, 70), (BINDING, 69)] {
+            let live = LiveInvite { binding, ..LIVE };
+            assert_eq!(
+                guard.issue(Inviter(binding), live, &POLICY, 1, &"M".repeat(43), now),
+                Err(Denied)
+            );
+        }
+        assert_eq!(guard.redeem(LIVE, &POLICY, &token(), 69), Ok(()));
+    }
+
+    #[test]
     fn matching_revocation_always_wins_and_cannot_be_reissued() {
         let revoked = LiveInvite {
             revoked: true,
@@ -747,6 +992,9 @@ mod tests {
                 ..BINDING
             },
         ] {
+            let other = LiveInvite { binding, ..LIVE };
+            assert_eq!(guard.redeem(other, &POLICY, &token(), 70), Err(Denied));
+            assert_eq!(guard.last_seen, 10);
             let revoked = LiveInvite {
                 binding,
                 revoked: true,

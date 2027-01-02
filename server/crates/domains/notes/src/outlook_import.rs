@@ -13,6 +13,8 @@ use sha2::{Digest as _, Sha256};
 
 pub const IMPORT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_ITEMS: usize = 500;
+const MAX_JSON_DEPTH: usize = 16;
+const CONTENT_DEPTH: usize = 4;
 const MAX_RECORD_BYTES: usize = 262_144;
 const MAX_RUN_CHUNK: i32 = 50;
 
@@ -50,7 +52,7 @@ pub(super) fn check_json(value: &Value, depth: usize) -> Result<(), NotesError> 
 
 fn check_value(value: &Value, depth: usize, part: Part) -> Result<(), NotesError> {
     use Part::*;
-    if depth > 16 {
+    if depth > MAX_JSON_DEPTH {
         return Err(NotesError::InvalidDocument);
     }
     let next = depth.checked_add(1).ok_or(NotesError::InvalidDocument)?;
@@ -80,15 +82,15 @@ fn check_value(value: &Value, depth: usize, part: Part) -> Result<(), NotesError
                 check_value(item, next, child)?;
             }
         }
-        Value::String(s) => {
+        Value::String(s)
             if s.chars().any(|c| match part {
                 // Unsupported body controls are quarantined by prepare_record.
                 Text { staging: true } => c == '\0',
                 Text { staging: false } => c.is_control() && !matches!(c, '\r' | '\n' | '\t'),
                 _ => c.is_control(),
-            }) {
-                return Err(NotesError::InvalidDocument);
-            }
+            }) =>
+        {
+            return Err(NotesError::InvalidDocument);
         }
         _ => {}
     }
@@ -119,20 +121,38 @@ fn charge_record(item: &Value, remaining: &mut usize) -> Result<(), NotesError> 
 
 // V021 rejects controls even in text leaves. Use the editor's paragraph
 // representation, retaining marks on each run and empty lines between runs.
-fn split_paragraph(
+fn format_runs(
     leaves: &[Value],
+    mut as_paragraphs: bool,
+    next: Option<&Value>,
     blocks: &mut Vec<Value>,
     budget: &mut usize,
 ) -> Result<(), NotesError> {
     let mut line = Vec::new();
+    let mut previous_cr = false;
+    let last_text = leaves.iter().rposition(|leaf| leaf["text"] != "");
     for (i, leaf) in leaves.iter().enumerate() {
         let text = leaf["text"].as_str().ok_or(NotesError::InvalidDocument)?;
         if !text.chars().any(char::is_control) {
+            if !text.is_empty() {
+                previous_cr = false;
+            }
             line.push(leaf.clone());
             continue;
         }
-        // plainDocument already split on LF and left the CR on the last run.
-        let text = if i + 1 == leaves.len() {
+        // A real line break always requires paragraph boundaries.
+        as_paragraphs |= text.contains(['\r', '\n']);
+        // The preceding run already emitted the CR break. Consume exactly
+        // one adjacent LF, keeping the remaining text under this run's marks.
+        let text = if previous_cr {
+            text.strip_prefix('\n').unwrap_or(text)
+        } else {
+            text
+        };
+        previous_cr = text.ends_with('\r');
+        // A following paragraph can already represent the LF of a split
+        // CRLF. At the end of the document a trailing CR is itself a break.
+        let text = if Some(i) == last_text && next.is_some_and(|n| n["type"] == "paragraph") {
             text.strip_suffix('\r').unwrap_or(text)
         } else {
             text
@@ -167,30 +187,53 @@ fn split_paragraph(
             }
         }
     }
-    blocks.push(json!({"type":"paragraph","content":line}));
+    if as_paragraphs {
+        blocks.push(json!({"type":"paragraph","content":line}));
+    } else {
+        blocks.extend(line);
+    }
     Ok(())
 }
 
-fn format_blocks(node: &mut Value, budget: &mut usize) -> Result<(), NotesError> {
+fn format_blocks(node: &mut Value, depth: usize, budget: &mut usize) -> Result<(), NotesError> {
     let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    for mut child in std::mem::take(children) {
+    let mut source = std::mem::take(children).into_iter().peekable();
+    while let Some(mut child) = source.next() {
         if child["type"] == "paragraph" {
             let Some(leaves) = child["content"].as_array() else {
                 children.push(child);
                 continue;
             };
-            split_paragraph(leaves, children, budget)?;
-        } else if child["type"] == "text"
-            && child["text"]
-                .as_str()
-                .is_some_and(|s| s.chars().any(char::is_control))
-        {
-            // List items may also contain text directly.
-            split_paragraph(std::slice::from_ref(&child), children, budget)?;
+            format_runs(leaves, true, source.peek(), children, budget)?;
+        } else if child["type"] == "text" {
+            // Direct list/task text can also split a CRLF across runs.
+            // A structural child ends the run, even if its text starts with LF.
+            let mut runs = vec![child];
+            while let Some(run) = source.next_if(|run| run["type"] == "text") {
+                runs.push(run);
+            }
+            if runs.iter().any(|run| {
+                run["text"]
+                    .as_str()
+                    .is_some_and(|s| s.chars().any(char::is_control))
+            }) {
+                // Preserve the historical paragraph for duplicate detection and search.
+                // Wrapping adds content / paragraph / content / text / value below this
+                // item. At the depth limit, only keep direct runs when the item end
+                // or an empty paragraph already supplies the trailing search break.
+                let keep_direct = depth + 5 > MAX_JSON_DEPTH
+                    && source.peek().is_none_or(|next| {
+                        next["type"] == "paragraph"
+                            && next["content"].as_array().is_none_or(Vec::is_empty)
+                    });
+                format_runs(&runs, !keep_direct, source.peek(), children, budget)?;
+            } else {
+                children.extend(runs);
+            }
         } else {
-            format_blocks(&mut child, budget)?;
+            format_blocks(&mut child, depth + 2, budget)?;
             children.push(child);
         }
     }
@@ -221,9 +264,9 @@ pub(super) fn prepare_record(record: &mut Value, staging: bool) -> Result<(), No
     let mut formatted = content.clone();
     let mut budget = MAX_RECORD_BYTES;
     let result = canonical::validate_content(content)
-        .and_then(|()| format_blocks(&mut formatted, &mut budget))
+        .and_then(|()| format_blocks(&mut formatted, CONTENT_DEPTH, &mut budget))
         .and_then(|()| canonical::validate_content(&formatted))
-        .and_then(|()| check_value(&formatted, 4, Part::Other));
+        .and_then(|()| check_value(&formatted, CONTENT_DEPTH, Part::Other));
     match result {
         Ok(()) => *content = formatted,
         // Keep an invalid document recoverable as escaped source JSON. A
@@ -250,7 +293,7 @@ fn check_correction(record: &Value) -> Result<(), NotesError> {
     Ok(())
 }
 
-fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
+pub(super) fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
     use Action::*;
     if raw.len() > IMPORT_BODY_LIMIT {
         return Err(NotesError::DocumentTooLarge);
@@ -260,16 +303,22 @@ fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
     check_json(&body, 1)?;
     let keys: &[&str] = match action {
         BatchCreate => {
-            let items = body
+            let mut items = body
                 .get_mut("items")
                 .and_then(Value::as_array_mut)
+                .map(std::mem::take)
                 .ok_or(NotesError::InvalidRequest)?;
-            check_records(items)?;
-            let mut remaining = IMPORT_BODY_LIMIT;
-            for item in items {
+            check_records(&items)?;
+            // Charge the empty array's envelope and separators before formatting can expand records.
+            let mut remaining = IMPORT_BODY_LIMIT
+                .checked_sub(body.to_string().len())
+                .and_then(|n| n.checked_sub(items.len() - 1))
+                .ok_or(NotesError::DocumentTooLarge)?;
+            for item in &mut items {
                 prepare_record(item, true)?;
                 charge_record(item, &mut remaining)?;
             }
+            body["items"] = Value::Array(items);
             let standard = match body.get("targetMode").and_then(Value::as_str) {
                 Some("quick_notes") => false,
                 Some("section") => true,
@@ -523,6 +572,70 @@ mod tests {
     }
 
     #[test]
+    fn split_crlf_keeps_marks_empty_lines_and_structural_breaks_on_correction() {
+        let mut record = note("");
+        let bold = json!([{"type":"bold"}]);
+        let italic = json!([{"type":"italic"}]);
+        let link = json!([{"type":"link","attrs":{"href":"https://example.test/"}}]);
+        record["content"]["content"] = json!([
+            {"type":"paragraph","content":[
+                {"type":"text","text":"First\r","marks":bold},
+                {"type":"text","text":"\nMiddle\r","marks":italic},
+                {"type":"text","text":"\n\r","marks":bold},
+                {"type":"text","text":"\n\tLast","marks":link}
+            ]},
+            {"type":"paragraph","content":[{"type":"text","text":"Next\r"}]},
+            {"type":"paragraph","content":[{"type":"text","text":"\nSeparate"}]}
+        ]);
+        let raw = json!({"targetMode":"quick_notes","items":[record]}).to_string();
+        let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+        assert_eq!(
+            staged["items"][0]["content"]["content"],
+            json!([
+                {"type":"paragraph","content":[{"type":"text","text":"First","marks":bold}]},
+                {"type":"paragraph","content":[{"type":"text","text":"Middle","marks":italic}]},
+                {"type":"paragraph","content":[]},
+                {"type":"paragraph","content":[{"type":"text","text":"    Last","marks":link}]},
+                {"type":"paragraph","content":[{"type":"text","text":"Next"}]},
+                {"type":"paragraph","content":[]},
+                {"type":"paragraph","content":[{"type":"text","text":"Separate"}]}
+            ])
+        );
+        let correction = json!({"expectedRevision":2,"record":record}).to_string();
+        let corrected = validate(Action::ItemCorrect, correction.as_bytes()).unwrap();
+        assert_eq!(corrected["record"], staged["items"][0]);
+        let retry = validate(Action::ItemCorrect, corrected.to_string().as_bytes()).unwrap();
+        assert_eq!(retry, corrected);
+    }
+
+    #[test]
+    fn direct_list_runs_pair_only_adjacent_crlf() {
+        for (list, item) in [("bulletList", "listItem"), ("taskList", "taskItem")] {
+            let mut record = note("");
+            record["content"]["content"] = json!([{"type":list,"content":[{"type":item,"content":[
+                {"type":"paragraph","content":[]},
+                {"type":"text","text":"a\r","marks":[{"type":"bold"}]},
+                {"type":"text","text":"\n\nb\r","marks":[{"type":"italic"}]},
+                {"type":"text","text":"c"},
+                {"type":"text","text":"\nd"}
+            ]}]}]);
+            let raw = json!({"targetMode":"quick_notes","items":[record]}).to_string();
+            let staged = validate(Action::BatchCreate, raw.as_bytes()).unwrap();
+            assert_eq!(
+                staged["items"][0]["content"]["content"][0]["content"][0]["content"],
+                json!([
+                    {"type":"paragraph","content":[]},
+                    {"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"bold"}]}]},
+                    {"type":"paragraph","content":[]},
+                    {"type":"paragraph","content":[{"type":"text","text":"b","marks":[{"type":"italic"}]}]},
+                    {"type":"paragraph","content":[{"type":"text","text":"c"}]},
+                    {"type":"paragraph","content":[{"type":"text","text":"d"}]}
+                ])
+            );
+        }
+    }
+
+    #[test]
     fn already_split_crlf_does_not_add_blank_paragraphs() {
         let mut record = note("First\r");
         record["content"]["content"]
@@ -535,6 +648,30 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["content"][0]["text"], "First");
         assert_eq!(lines[1]["content"][0]["text"], "Second");
+    }
+
+    #[test]
+    fn empty_marked_runs_preserve_existing_and_terminal_breaks() -> Result<(), NotesError> {
+        let mut record = note("");
+        let empty = json!({"type":"text","text":"","marks":[{"type":"italic"}]});
+        record["content"]["content"] = json!([
+            {"type":"paragraph","content":[{"type":"text","text":"First\r"},empty]},
+            {"type":"paragraph","content":[{"type":"text","text":"Second\r"},empty]}
+        ]);
+        let raw = json!({"targetMode":"quick_notes","items":[record]}).to_string();
+        let staged = validate(Action::BatchCreate, raw.as_bytes())?;
+        assert_eq!(
+            staged["items"][0]["content"]["content"],
+            json!([
+                {"type":"paragraph","content":[{"type":"text","text":"First"},empty]},
+                {"type":"paragraph","content":[{"type":"text","text":"Second"}]},
+                {"type":"paragraph","content":[empty]}
+            ])
+        );
+        let patch = json!({"expectedRevision":2,"record":record}).to_string();
+        let corrected = validate(Action::ItemCorrect, patch.as_bytes())?;
+        assert_eq!(corrected["record"], staged["items"][0]);
+        Ok(())
     }
 
     #[test]
@@ -568,10 +705,36 @@ mod tests {
             let raw = json!({"targetMode":"quick_notes","items":items}).to_string();
             assert!(raw.len() <= IMPORT_BODY_LIMIT);
             assert_eq!(
+                NotesWorkspace::preflight_outlook(raw.as_bytes()),
+                Err(NotesError::DocumentTooLarge)
+            );
+            assert_eq!(
                 validate(Action::BatchCreate, raw.as_bytes()),
                 Err(NotesError::DocumentTooLarge)
             );
         }
+    }
+
+    #[test]
+    fn staged_package_limit_includes_envelope_and_record_separators() -> Result<(), NotesError> {
+        let mut items = vec![json!("x".repeat(MAX_RECORD_BYTES - 2)); 7];
+        items.push(note("    "));
+        items.push(json!(""));
+        let mut body = json!({"targetMode":"quick_notes","items":items});
+        let padding = IMPORT_BODY_LIMIT - body.to_string().len();
+        body["items"][7] = note("\t");
+        body["items"][8] = json!("x".repeat(padding));
+        let staged = validate(Action::BatchCreate, body.to_string().as_bytes())?;
+        assert_eq!(staged.to_string().len(), IMPORT_BODY_LIMIT);
+
+        body["items"][8] = json!("x".repeat(padding + 1));
+        let raw = body.to_string();
+        assert!(raw.len() < IMPORT_BODY_LIMIT);
+        assert_eq!(
+            validate(Action::BatchCreate, raw.as_bytes()),
+            Err(NotesError::DocumentTooLarge)
+        );
+        Ok(())
     }
 
     #[test]

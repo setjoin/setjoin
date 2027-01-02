@@ -301,7 +301,7 @@ impl DirSyncSoftDeleteCapGuard {
         let plan = batch.inspect(live.policy)?;
         // A protected target must not hide a mass deletion. An unsafe plan
         // cannot be released by acknowledgment, even after reclassification.
-        if acknowledge.is_none() && plan.exceeded {
+        if acknowledge.is_none() && (plan.exceeded || plan.protected) {
             self.halted = Some(plan.fingerprint);
             self.last_now = now;
             return Err(if plan.protected {
@@ -593,6 +593,21 @@ mod tests {
             Err(NoMatchingHalt)
         );
         assert_eq!(g.observe(LIVE), Err(CircuitOpen));
+        assert_eq!(g.last_sequence, 0);
+    }
+
+    #[test]
+    fn protected_delete_below_both_caps_stays_halted_after_reclassification() {
+        let mut g = guard();
+        let mut rows = [row(1, true), row(2, false), row(3, false)];
+        rows[0].kind = AccountKind::LastAdmin;
+        assert_eq!(g.check_batch(LIVE, batch(&rows), 1), Err(ProtectedAccount));
+        rows[0].kind = AccountKind::Ordinary;
+        assert_eq!(g.check_batch(LIVE, batch(&rows), 2), Err(CircuitOpen));
+        assert_eq!(
+            g.evaluate(LIVE, batch(&rows), 2, Some(&approve)),
+            Err(NoMatchingHalt)
+        );
         assert_eq!(g.last_sequence, 0);
     }
 

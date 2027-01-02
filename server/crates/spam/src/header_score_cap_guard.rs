@@ -113,15 +113,19 @@ impl HeaderScoreCapGuard {
             if !weight.is_finite() || !(0.0..=self.policy.max_rule_weight).contains(&weight) {
                 return Err(Denial::InvalidWeight);
             }
-            // Compensate for rounding so repeated fractional weights (e.g.
-            // ten 0.1 signals) don't fall just below an inclusive threshold.
-            let adjusted = weight - correction;
-            let next = score + adjusted;
-            if !next.is_finite() {
-                return Err(Denial::InvalidScore);
-            }
-            correction = (next - score) - adjusted;
+            // Neumaier summation recovers the low bits even when the new
+            // weight is larger than the running score.
+            let next = score + weight;
+            correction += if score >= weight {
+                (score - next) + weight
+            } else {
+                (weight - next) + score
+            };
             score = next;
+        }
+        score += correction;
+        if !score.is_finite() {
+            return Err(Denial::InvalidScore);
         }
 
         let disposition = match floors.dmarc.max(floors.dkim).max(floors.malware) {
@@ -324,6 +328,34 @@ mod tests {
                 Err(Denial::InvalidHeaderName)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_weights_reach_the_exact_quarantine_threshold_in_either_order() -> Result<(), Denial> {
+        let threshold = 10.0_f64.next_up();
+        let half_step = (threshold - 10.0) / 2.0;
+        let guard = HeaderScoreCapGuard::new(Policy {
+            quarantine_threshold: threshold,
+            ..POLICY
+        })?;
+        for (a, b) in [(1.0 + half_step, 9.0), (9.0, 1.0 + half_step)] {
+            let signals = [a, b, half_step].map(Signal::Detector);
+            assert_eq!(
+                guard.evaluate(&signals, CLEAR, true)?,
+                Verdict {
+                    score: threshold,
+                    disposition: Disposition::Quarantine,
+                }
+            );
+        }
+        assert_eq!(
+            guard.evaluate(&[Signal::Detector(10.0)], CLEAR, true)?,
+            Verdict {
+                score: 10.0,
+                disposition: Disposition::Deliver,
+            }
+        );
         Ok(())
     }
 

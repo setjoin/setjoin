@@ -79,6 +79,7 @@ describe('G24 synthetic meeting recap and search', () => {
 			{ syntheticEnabled: undefined },
 			{ syntheticEnabled: false },
 			{ approvedMemberIds: [8] },
+			{ approvedMemberIds: '17' as unknown as number[] },
 			{ consent: { ...context.consent, ai: false } },
 			{ nowMs: Number.NaN },
 			{ organizationApproval: null },
@@ -121,6 +122,7 @@ describe('G24 synthetic meeting recap and search', () => {
 	it('does not read excluded content or expose its references in the index', () => {
 		const excluded: readonly MeetingRecapSource[] = [
 			{ ...recording, readableBy: [8] },
+			{ ...recording, readableBy: '17' as unknown as number[] },
 			{ ...recording, meetingId: 25 },
 			{ ...recording, organizationId: 2 },
 			{ ...recording, retainUntilMs: Number.NaN },
@@ -135,6 +137,17 @@ describe('G24 synthetic meeting recap and search', () => {
 			expect(indexMeetingRecapSources(context, current)?.sources).toEqual([]);
 			expect(readMeetingRecap(context, current, index, 'launch')).toBeNull();
 		}
+	});
+
+	it('clears both views for incomplete source or citation lists', () => {
+		if (!index) throw new Error('Expected the approved fixture');
+		const incomplete = [...sources];
+		const citations = [...index.sources];
+		incomplete.length += 1;
+		citations.length += 1;
+		expect(indexMeetingRecapSources(context, incomplete)?.sources).toStrictEqual([]);
+		expect(readMeetingRecap(context, incomplete, index, 'launch')).toBeNull();
+		expect(readMeetingRecap(context, sources, { ...index, sources: citations }, 'launch')).toBeNull();
 	});
 
 	it('drops revoked, replaced, missing or ambiguous sources from both views together', () => {

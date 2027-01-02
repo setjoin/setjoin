@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	_resetForTest,
-	configureAllowedOrigins,
+	bindIpcSender,
+	disposeIpc,
 	registerHandlers,
 	registeredChannelList,
 } from "../ipc";
@@ -13,6 +13,7 @@ type Invoke = (event: unknown, ...args: unknown[]) => Promise<unknown>;
 const registered = new Map<string, Invoke>();
 vi.mock("electron", () => ({
 	ipcMain: {
+		removeHandler: (channel: string) => registered.delete(channel),
 		handle(channel: string, invoke: Invoke) {
 			registered.set(channel, invoke);
 		},
@@ -20,7 +21,8 @@ vi.mock("electron", () => ({
 }));
 
 const origin = "https://app.example";
-const trusted = { senderFrame: { url: origin } };
+const sender = { mainFrame: { url: origin, detached: false }, getURL: () => origin, isDestroyed: () => false };
+const trusted = { sender, senderFrame: sender.mainFrame };
 const id = "abcdef01-2345-4678-9012-000000000001";
 const channels = [
 	"offline_mail_cancel",
@@ -49,8 +51,8 @@ function fixture() {
 
 beforeEach(() => {
 	registered.clear();
-	_resetForTest();
-	configureAllowedOrigins([origin]);
+	disposeIpc();
+	bindIpcSender(sender, origin);
 });
 
 describe("offline IPC registration", () => {
@@ -74,7 +76,7 @@ describe("offline IPC registration", () => {
 		}
 		for (const handler of Object.values(session.handlers)) expect(handler).not.toHaveBeenCalled();
 		const enqueue = registered.get("offline_mail_enqueue")!;
-		await expect(enqueue(trusted, trusted, id, "body")).rejects.toThrow(/Invalid offline/);
+		await expect(enqueue(trusted, trusted, id, "body")).rejects.toThrow(/invalid arguments for channel offline_mail_enqueue/);
 		await expect(enqueue(trusted, id, "body")).resolves.toBe(true);
 		expect(session.handlers.offline_mail_enqueue.mock.calls).toEqual([[id, "body"]]);
 		expect(() => registerHandlers(map)).toThrow(/duplicate IPC channel/);

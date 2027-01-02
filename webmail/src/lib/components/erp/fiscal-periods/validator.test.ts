@@ -25,6 +25,19 @@ const reopen: Transition = {
 };
 
 describe('company access', () => {
+	it('denies transitions before reading inaccessible period details', () => {
+		const restricted = {
+			...period,
+			get state(): FiscalPeriod['state'] { throw new Error('Period details are unavailable'); }
+		};
+		expect(transitionPeriod({ ...change, period: restricted, enabled: false }))
+			.toEqual({ ok: false, issue: { code: 'disabled' } });
+		expect(transitionPeriod({ ...change, period: restricted, membership: { ...membership, revoked: true } }))
+			.toEqual({ ok: false, issue: { code: 'unavailable' } });
+		expect(transitionPeriod({ ...change, period: restricted, fx: { ...fx, companyId: 'company-b' } }))
+			.toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+
 	it('does not treat enablement as membership', () => {
 		expect(canPost(period, euro.quotedAt, true)).toBe(false);
 		expect(transitionPeriod({ enabled: true, period, to: 'closing', actorId, at: asOf }))
@@ -50,6 +63,18 @@ describe('company access', () => {
 			expect(validateTransition(denied)).toEqual({ code: 'unavailable' });
 			expect(transitionPeriod(denied)).toEqual({ ok: false, issue: { code: 'unavailable' } });
 		}
+	});
+
+	it.each(['\u200b', '\u0000'])('rejects matching but blank actor and company IDs %j', (id) => {
+		const actor = { ...scope, actorId: id, membership: { ...membership, actorId: id } };
+		expect(canPost(period, euro.quotedAt, true, actor)).toBe(false);
+		expect(transitionPeriod({ ...change, ...actor })).toEqual({ ok: false, issue: { code: 'unavailable' } });
+
+		const company = { ...scope, activeCompanyId: id, membership: { ...membership, companyId: id } };
+		const scopedPeriod = { ...period, companyId: id };
+		expect(canPost(scopedPeriod, euro.quotedAt, true, company)).toBe(false);
+		expect(transitionPeriod({ ...change, ...company, period: scopedPeriod, fx: { ...fx, companyId: id } }))
+			.toEqual({ ok: false, issue: { code: 'unavailable' } });
 	});
 
 	it.each(['', ' ', 'company-b'])('rejects a period or snapshot scoped to "%s"', (other) => {
@@ -80,6 +105,15 @@ describe('UTC posting boundaries', () => {
 		expect(canPost(reopen.period, euro.quotedAt, true, scope)).toBe(false);
 	});
 
+	it('does not admit a closed period if a later state read returns open', () => {
+		function changingPeriod(): FiscalPeriod {
+			let reads = 0;
+			return { ...period, get state(): FiscalPeriod['state'] { return reads++ === 0 ? 'closed' : 'open'; } };
+		}
+		expect(canPost(changingPeriod(), euro.quotedAt, true, scope)).toBe(false);
+		expect(validateTransition({ ...change, period: changingPeriod() })).toEqual({ code: 'invalidTransition' });
+	});
+
 	it.each(['2024-02-30', '2023-02-29', '2024-2-1', '2024-02-01T00:00:00Z', '0000-01-01'])(
 		'rejects invalid calendar boundary %s', (end) => {
 			expect(validPeriod({ ...period, start: end, end })).toBe(false);
@@ -94,6 +128,14 @@ describe('UTC posting boundaries', () => {
 });
 
 describe('period transitions and audit', () => {
+	it('blocks posting and audit entries for a visually blank period ID', () => {
+		const blank = { ...period, id: ' \u200b\u2060 ' };
+		expect(canPost(blank, euro.quotedAt, true, scope)).toBe(false);
+		expect(transitionPeriod({ ...change, period: blank })).toEqual({
+			ok: false, issue: { code: 'invalidPeriod' }
+		});
+	});
+
 	it('fails closed without enablement and rejects a reversed range', () => {
 		expect(transitionPeriod({ ...change, enabled: undefined })).toEqual({
 			ok: false, issue: { code: 'disabled' }
@@ -112,6 +154,40 @@ describe('period transitions and audit', () => {
 		expect(period.state).toBe('open');
 		expect(transitionPeriod({ ...change, period: start.period, to: 'closed' })).toMatchObject({
 			ok: true, period: { state: 'closed' }, audit: { from: 'closing', to: 'closed' }
+		});
+	});
+
+	it('preserves inherited company and posting boundaries when reopening', () => {
+		const model = Object.create(reopen.period) as FiscalPeriod;
+		const opened = transitionPeriod({ ...reopen, period: model });
+		if (!opened.ok) throw new Error(opened.issue.code);
+		expect(opened.period).toEqual(period);
+		expect(opened.audit).toMatchObject({ companyId, periodId: period.id, to: 'open' });
+		expect(canPost(opened.period, '2024-02-29T23:59:59.999Z', true, scope)).toBe(true);
+		expect(canPost(opened.period, asOf, true, scope)).toBe(false);
+	});
+
+	it('rejects a foreign period even if a later read would match the active company', () => {
+		const foreign = { ...period, companyId: 'company-b' };
+		let reads = 0;
+		expect(transitionPeriod({
+			...change, get period() { return reads++ === 0 ? foreign : period; }
+		})).toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+
+	it('records the same period and reopening reason that passed validation', () => {
+		let companyReads = 0;
+		let reasonReads = 0;
+		const result = transitionPeriod({
+			...reopen,
+			period: {
+				...reopen.period,
+				get companyId() { return companyReads++ === 0 ? companyId : 'company-b'; }
+			},
+			get reason() { return reasonReads++ === 0 ? '  Correct accrual  ' : ''; }
+		});
+		expect(result).toMatchObject({
+			ok: true, period, audit: { companyId, reason: 'Correct accrual' }
 		});
 	});
 
@@ -134,16 +210,49 @@ describe('period transitions and audit', () => {
 		})).toEqual({ ok: false, issue: { code: 'staleRate', currency: 'EUR' } });
 	});
 
+	it('applies the validated age limit even if a later read would allow stale quotes', () => {
+		let reads = 0;
+		expect(transitionPeriod({
+			...change, period: { ...period, state: 'closing' }, to: 'closed',
+			fx: { ...fx, get maxAgeMs() { return reads++ === 0 ? 1 : fx.maxAgeMs; } }
+		})).toEqual({ ok: false, issue: { code: 'staleRate', currency: 'EUR' } });
+	});
+
+	it('checks quote age on the same snapshot used for company access', () => {
+		const stale = { ...fx, maxAgeMs: 1 };
+		const foreign = { ...fx, companyId: 'company-b' };
+		let reads = 0;
+		expect(validateTransition({
+			...change, period: { ...period, state: 'closing' }, to: 'closed',
+			get fx() { return reads++ === 0 ? stale : foreign; }
+		})).toEqual({ code: 'staleRate', currency: 'EUR' });
+	});
+
+	it('rejects final close if the FX company changes before quote validation', () => {
+		let reads = 0;
+		expect(transitionPeriod({
+			...change, period: { ...period, state: 'closing' }, to: 'closed',
+			fx: { ...fx, get companyId() { return reads++ === 0 ? companyId : 'company-b'; } }
+		})).toEqual({ ok: false, issue: { code: 'unavailable' } });
+	});
+
 	it.each([
 		{ patch: { canReopen: undefined }, code: 'reopenDenied' },
 		{ patch: { canReopen: false }, code: 'reopenDenied' },
 		{ patch: { reason: undefined }, code: 'reasonRequired' },
 		{ patch: { reason: '   ' }, code: 'reasonRequired' },
+		{ patch: { reason: ' \u200b\u200d\u2060 ' }, code: 'reasonRequired' },
+		{ patch: { reason: '\u0000' }, code: 'reasonRequired' },
 		{ patch: { actorId: ' ' }, code: 'unavailable' },
 		{ patch: { at: '2024-02-30T12:00:00Z' }, code: 'invalidAuditTime' }
 	])('leaves the closed period untouched on $code', ({ patch, code }) => {
 		expect(transitionPeriod({ ...reopen, ...patch })).toEqual({ ok: false, issue: { code } });
 		expect(reopen.period.state).toBe('closed');
+	});
+
+	it('preserves joiners within a nonblank reopening reason', () => {
+		const reason = 'اصلاح هزینه\u200cها';
+		expect(transitionPeriod({ ...reopen, reason })).toMatchObject({ ok: true, audit: { reason } });
 	});
 
 	it('returns reopening and the immutable audit entry together', () => {
@@ -161,6 +270,17 @@ describe('period transitions and audit', () => {
 });
 
 describe('multi-currency FX snapshot', () => {
+	it('checks coverage against the original required list and rejects a changing base quote', () => {
+		let listReads = 0;
+		expect(validateFxRates({
+			...fx, rates: [yen], get requiredCurrencies() { return listReads++ === 0 ? fx.requiredCurrencies : []; }
+		})).toEqual({ code: 'missingRate', currency: 'EUR' });
+
+		let codeReads = 0;
+		const quote = { ...euro, get currency() { return codeReads++ === 0 ? fx.baseCurrency : euro.currency; } };
+		expect(validateFxRates({ ...fx, rates: [quote, yen] })).toEqual({ code: 'invalidCurrency' });
+	});
+
 	it('accepts a quote exactly at the age limit and a simultaneous quote', () => {
 		expect(validateFxRates(fx)).toBeNull();
 		expect(validateFxRates({ ...fx, maxAgeMs: 0, requiredCurrencies: ['JPY'], rates: [yen] })).toBeNull();

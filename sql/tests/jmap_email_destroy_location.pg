@@ -1,0 +1,69 @@
+-- Email/set destroy follows the location even when a label is primary.
+BEGIN;
+SELECT plan(14);
+
+SELECT mk_account('destroy') AS mb, mk_account('other') AS other_mb \gset
+SELECT get_tag_id('Trash', :mb) AS trash, get_tag_id('Muted', :mb) AS muted \gset
+INSERT INTO tags (mailbox_id, name, tag_type)
+VALUES (:mb, 'Work', 'user') RETURNING id AS label \gset
+
+-- Archive and mute leave only a non-location primary. The third message
+-- represents existing data with Trash present but a different primary.
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref, received_at)
+SELECT id, :mb, tag_id, '<' || id || '@destroy.test>', 'sender@destroy.test',
+       'thread-' || id, 'raw-' || id, now()
+FROM (VALUES (144001, :label), (144002, :muted), (144003, :muted)) AS v(id, tag_id);
+SELECT tag_message(144001, now(), 'Work', :mb, 'user', TRUE);
+SELECT tag_message(144002, now(), 'Muted', :mb, 'rule', TRUE);
+SELECT tag_message(144003, now(), 'Muted', :mb, 'rule', TRUE);
+SELECT tag_message(144003, now(), 'Trash', :mb, 'user', FALSE);
+
+SELECT is(jmap_email_set_destroy(:other_mb, ARRAY[144001::BIGINT])->'notDestroyed',
+          '{"144001":{"type":"notFound"}}'::JSONB, 'another mailbox cannot destroy the message');
+SELECT throws_ok(
+  format('SELECT set_message_location(144001, now(), ''Trash'', %s)', :other_mb),
+  'BZ019', NULL, 'another mailbox cannot attach its own Trash to the message');
+SELECT is((SELECT array_agg(tag_id) FROM message_tags
+           WHERE message_id = 144001 AND received_at = now() AND is_primary),
+          ARRAY[:label]::BIGINT[], 'wrong-owner calls leave the original primary intact');
+
+SELECT jmap_email_set_destroy(:mb, ARRAY[144001,144002,144003]::BIGINT[]) AS first_pass \gset
+SELECT is(:'first_pass'::JSONB->'destroyed', '["144001","144002","144003"]'::JSONB,
+          'first batch reports all three messages');
+SELECT is((SELECT array_agg(id ORDER BY id) FROM messages
+           WHERE mailbox_id = :mb AND received_at = now() AND NOT is_deleted AND folder_id = :trash),
+          ARRAY[144001,144002]::BIGINT[], 'archived and muted messages are live in Trash after one destroy');
+SELECT is((SELECT array_agg(tag_id ORDER BY message_id) FROM message_tags
+           WHERE message_id IN (144001,144002) AND received_at = now() AND is_primary),
+          ARRAY[:trash,:trash]::BIGINT[], 'set_message_location makes Trash the sole primary on each message');
+SELECT is((SELECT array_agg(tag_id ORDER BY message_id) FROM message_tags
+           WHERE message_id IN (144001,144002) AND received_at = now() AND NOT is_primary),
+          ARRAY[:label,:muted]::BIGINT[], 'both labels survive the move as secondary memberships');
+SELECT is((SELECT is_deleted FROM messages
+           WHERE mailbox_id = :mb AND id = 144003 AND received_at = now()),
+          TRUE, 'a non-primary Trash membership already qualifies for soft deletion');
+SELECT is((SELECT count(*) FROM jmap_changes_journal
+           WHERE mailbox_id = :mb AND datatype = 'email' AND op = 'destroyed'
+             AND state_seq = (:'first_pass'::JSONB->>'newState')::BIGINT
+             AND entity_id IN (144001,144002,144003) AND collection_id = :trash),
+          3::BIGINT, 'journal uses existing Trash or the folder fallback for no location, never a label');
+SELECT is(jmap_mailbox_set_destroy(:mb, ARRAY[:label]::BIGINT[])->'notDestroyed'->(:label::TEXT)->>'type',
+          'mailboxHasEmail', 'the archived label is still in use after the first destroy');
+
+SELECT jmap_email_set_destroy(:mb, ARRAY[144001,144002]::BIGINT[]) AS second_pass \gset
+SELECT is((SELECT array_agg(id ORDER BY id) FROM messages
+           WHERE mailbox_id = :mb AND received_at = now() AND is_deleted AND deleted_at IS NOT NULL),
+          ARRAY[144001,144002,144003]::BIGINT[], 'second destroy tombstones both archived and muted messages');
+SELECT is((SELECT count(*) FROM message_tags
+           WHERE message_id IN (144001,144002,144003) AND received_at = now()),
+          0::BIGINT, 'soft deletion removes every membership');
+SELECT is((SELECT count(*) FROM jmap_changes_journal
+           WHERE mailbox_id = :mb AND datatype = 'email' AND op = 'destroyed'
+             AND state_seq = (:'second_pass'::JSONB->>'newState')::BIGINT
+             AND entity_id IN (144001,144002) AND collection_id = :trash),
+          2::BIGINT, 'both soft deletes journal the pre-destroy Trash location');
+SELECT is(jmap_mailbox_set_destroy(:mb, ARRAY[:label]::BIGINT[])->'destroyed',
+          jsonb_build_array(:label::TEXT), 'Mailbox/set can now destroy the empty label');
+
+SELECT * FROM finish();
+ROLLBACK;

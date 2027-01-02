@@ -70,3 +70,51 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     COMPLETE_PROMOTE_RECOVER,
     ATTACHMENT_METADATA,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_contracts_exclude_retired_gc_dependencies() {
+        for required in [
+            BLOB_OWNED,
+            ACCOUNT_UPLOAD,
+            COMPLETE_PROMOTE_RECOVER,
+            ATTACHMENT_METADATA,
+        ] {
+            assert!(SQL_CONTRACTS.contains(&required), "{}", required.id);
+        }
+        for contract in SQL_CONTRACTS {
+            let sql = contract.sql.to_ascii_lowercase();
+            for retired in [
+                "ref_count",
+                "blob_cleanup_queue",
+                "blob_gc_shadow_reconcile",
+            ] {
+                assert!(!sql.contains(retired), "{} uses {retired}", contract.id);
+            }
+        }
+    }
+
+    #[test]
+    fn upload_and_recovery_bind_the_staging_key() {
+        for (contract, statement, arity) in [
+            (
+                ACCOUNT_UPLOAD,
+                "SELECT blob_upload_account($1,$2,$3,$4,$5,$6,$7,$8)::text",
+                8,
+            ),
+            (
+                COMPLETE_PROMOTE_RECOVER,
+                "SELECT public.blob_promote_recover_complete($1,$2,$3)",
+                3,
+            ),
+        ] {
+            assert_eq!(contract.scope, SqlScope::UserScoped);
+            assert_eq!(contract.sql, statement);
+            assert_eq!(contract.params.len(), arity);
+            assert_eq!(contract.params.last(), Some(&Type::TEXT));
+        }
+    }
+}

@@ -37,7 +37,7 @@
 	}
 
 	function validEndpoint(value: string): boolean {
-		const match = /^([^:]+|\[[a-f0-9:.]+\]):([0-9]{1,5})$/i.exec(value);
+		const match = /^([a-z0-9.-]+|\[[a-f0-9:.]+\]):([0-9]{1,5})$/i.exec(value);
 		if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) return false;
 		const host = match[1];
 		if (host.startsWith('[')) return URL.canParse(`http://${host}`);
@@ -50,6 +50,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { on } from 'svelte/events';
+	import { SvelteSet } from 'svelte/reactivity';
 
 	let {
 		connector = {
@@ -88,8 +89,11 @@
 		clearFeedback();
 	}
 
+	let prevKey = untrack(() => saved);
 	$effect(() => {
 		const incoming = copy(connector);
+		if (sameConnector(incoming, prevKey)) return;
+		prevKey = incoming;
 		// A controlled parent can echo the submitted value before or after onsave resolves.
 		if (untrack(() => sameConnector(incoming, saving ?? saved))) return;
 		saved = incoming;
@@ -97,8 +101,11 @@
 		reset(incoming);
 	});
 
+	let prevReadOnly = false;
 	$effect(() => {
-		if (readOnly) reset(saved);
+		if (readOnly === prevReadOnly) return;
+		prevReadOnly = readOnly;
+		if (readOnly) reset(untrack(() => saved));
 	});
 
 	function focusField(field: string) {
@@ -174,7 +181,7 @@
 		if (pendingSpace.trim()) return invalid('space', 'Add or clear the address space before saving.');
 		value.addressSpaces = value.addressSpaces.map((space) => space.trim().toLowerCase());
 		if (!value.addressSpaces.length) return invalid('space', 'Add at least one address space.');
-		if (!value.addressSpaces.every(validSpace) || new Set(value.addressSpaces).size !== value.addressSpaces.length) {
+		if (!value.addressSpaces.every(validSpace) || new SvelteSet(value.addressSpaces).size !== value.addressSpaces.length) {
 			return invalid('space', 'Remove invalid or duplicate address spaces before saving.');
 		}
 		value.smartHost = value.routingMode === 'smart_host' ? value.smartHost.trim().toLowerCase() : '';

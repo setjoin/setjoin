@@ -45,6 +45,16 @@ describe('pivot source and layout', () => {
 		expect(validate({ [field]: input })).toMatchObject({ ok: false, field, code });
 	});
 
+	it('rejects non-text optional fields instead of treating them as empty or throwing', () => {
+		for (const field of ['column', 'filter', 'chartCategories'] as const) {
+			const draft = { ...config, grouping: 'none' as const };
+			Reflect.set(draft, field, null);
+			expect(validate(draft)).toMatchObject({
+				ok: false, field, code: field === 'chartCategories' ? 'broken' : 'missingField'
+			});
+		}
+	});
+
 	it('requires a column for month grouping and a supported aggregation', () => {
 		expect(validate({ column: '' })).toMatchObject({ ok: false, field: 'grouping', code: 'invalidGrouping' });
 		expect(validate({ aggregation: 'MEDIAN' as GridPivotConfig['aggregation'] }))
@@ -61,6 +71,15 @@ describe('pivot source and layout', () => {
 		const fields = ['Dept', 'When', 'Sales', 'Region'];
 		expect(validate({}, { sources: [{ range: config.source, fields }] }))
 			.toMatchObject({ ok: false, field: 'value', code: 'missingField' });
+	});
+
+	it('rejects a missing or non-text header even when the column is unused', () => {
+		const fields = [...workbook.sources[0].fields];
+		Reflect.deleteProperty(fields, 3);
+		const sources = [{ range: config.source, fields }];
+		expect(validate({ filter: '' }, { sources })).toMatchObject({ ok: false, code: 'headers' });
+		Reflect.set(fields, 3, null);
+		expect(validate({ filter: '' }, { sources })).toMatchObject({ ok: false, code: 'headers' });
 	});
 
 	it('charges only body rows and checks source limits before looking up headers', () => {
@@ -92,6 +111,15 @@ describe('circular and broken precedents', () => {
 				.toMatchObject({ ok: false, code: 'circular' });
 		}
 	);
+
+	it('rejects a missing dependency or missing inputs without throwing', () => {
+		const dependencies = [viaRates];
+		Reflect.deleteProperty(dependencies, 0);
+		expect(validate({}, { dependencies })).toMatchObject({ ok: false, field: 'source', code: 'precedent' });
+		const link = { ...viaRates };
+		Reflect.deleteProperty(link, 'inputs');
+		expect(validate({}, { dependencies: [link] })).toMatchObject({ ok: false, field: 'source', code: 'precedent' });
+	});
 
 	it('rejects broken reachable links without treating shared precedents or unrelated cycles as circular', () => {
 		const shared = { output: 'Rates!B2', inputs: ['Rates!F3'] };

@@ -1,5 +1,7 @@
 /** W14 (#904). Synthetic Stage-0 observations and transitions only. */
+import { SvelteSet } from 'svelte/reactivity';
 import type { OfflineWindow } from '../offline/window';
+import { hasMissingEntry } from './evidenceBounds';
 
 export const webmail14Enabled = false;
 
@@ -86,8 +88,8 @@ function localMinute(value: string): boolean {
 }
 
 function validDelegate(row: Delegate): boolean {
-	return /^[1-9]\d*$/.test(row.id) && Number.isSafeInteger(Number(row.id))
-		&& !!row.name.trim() && !!row.email.trim();
+	return typeof row.id === 'string' && /^[1-9]\d*$/.test(row.id) && Number.isSafeInteger(Number(row.id))
+		&& typeof row.name === 'string' && !!row.name.trim() && typeof row.email === 'string' && !!row.email.trim();
 }
 
 type Field = 'delegate' | 'duration' | 'start' | 'end' | 'dndDays' | 'dndStart' | 'dndEnd';
@@ -109,7 +111,7 @@ export function invalidFields(value: Preference): readonly Field[] {
 		}
 	}
 	if (value.kind === 'reply') {
-		if (value.duration === null && value.enabled) errors.push('duration');
+		if (value.enabled && value.duration !== 'range' && value.duration !== 'indefinite') errors.push('duration');
 		if (value.duration === 'range') {
 			if (!calendarDay(value.start)) errors.push('start');
 			if (!calendarDay(value.end) || (calendarDay(value.start) && value.end < value.start)) {
@@ -189,7 +191,8 @@ export function finishSearch(
 ): PreferenceForm {
 	const current = form.directory;
 	if (!current || current !== request.directory || current.status !== 'loading') return form;
-	const rows = results !== 'failed' && results.every(validDelegate)
+	const rows = results !== 'failed' && !hasMissingEntry(results) && results.every(validDelegate)
+		&& new SvelteSet(results.map(row => row.id)).size === results.length
 		? results.map(row => Object.freeze({ ...row })) : null;
 	const directory: Lookup = Object.freeze({
 		query: current.query, status: !rows ? 'failed' : rows.length ? 'found' : 'empty',
@@ -202,8 +205,16 @@ export function finishSearch(
 export function review(form: PreferenceForm): Preference | null {
 	const { draft } = form;
 	if (!draft || form.restriction || form.pending || invalidFields(draft).length) return null;
-	if (draft.kind === 'reply' && draft.duration === 'indefinite') {
-		return Object.freeze({ ...draft, start: '', end: '' });
+	if (draft.kind === 'reply') {
+		const reply = draft.duration === 'indefinite' ? Object.freeze({ ...draft, start: '', end: '' }) : draft;
+		if (reply.enabled === false) return Object.freeze({ ...reply, audience: 'none' as const, external: '' });
+		if (reply.enabled !== true || typeof reply.internal !== 'string' || !reply.internal.trim()) return null;
+		if (reply.audience === 'none') return Object.freeze({ ...reply, external: '' });
+		if (reply.audience !== 'contacts' && reply.audience !== 'all') return null;
+		const normalize = (message: string) => message.trim().replace(/\r\n?/g, '\n');
+		if (typeof reply.external !== 'string' || !reply.external.trim()
+			|| normalize(reply.external) === normalize(reply.internal)) return null;
+		return reply;
 	}
 	if (draft.kind === 'delegation' && !draft.enabled) {
 		return Object.freeze({ ...draft, delegate: null, start: '', end: '' });
@@ -268,7 +279,7 @@ export function finishTrusted(
 	list: TrustedList, request: TrustedList, result: readonly string[] | 'failed'
 ): TrustedList {
 	if (list !== request || list.status !== 'loading') return list;
-	if (!list.mailboxId.trim() || result === 'failed') {
+	if (!list.mailboxId.trim() || result === 'failed' || hasMissingEntry(result)) {
 		return Object.freeze({ ...list, status: 'failed', focusAfterRetry: 'retry' });
 	}
 	return Object.freeze({ ...list, status: 'ready', focusAfterRetry: 'list', senders: Object.freeze([...result]) });
@@ -365,7 +376,7 @@ export function settingsNavigation(
 	function guidance(action: Help) {
 		const access = help[action];
 		if (access === 'managed') return 'contact-organization';
-		return access.allowed && access.destinationAction === action ? 'manage' : 'hidden';
+		return access.allowed === true && access.destinationAction === action ? 'manage' : 'hidden';
 	}
 	return Object.freeze({
 		home, commands, replay: mail ? '/inbox' : '/apps',
@@ -399,12 +410,12 @@ export function accessFindings(
 	if (![view.lightContrast, view.darkContrast].every(ratio =>
 		Number.isFinite(ratio) && ratio >= 4.5 && ratio <= 21)) issues.push('contrast');
 	const full = new Intl.DateTimeFormat(regions[active], { weekday: 'long', timeZone: 'UTC' });
-	// Monday is bit zero. January 1, 2024 was a Monday.
+	// January 1, 2024 was a Monday. PostgreSQL DOW starts at Sunday.
 	if (!view.groupLabel.trim() || view.weekdays.length !== 7
 		|| !Number.isInteger(dndDays) || dndDays < 0 || dndDays > 127
-		|| view.weekdays.some((day, index) => !day.keyboard
+		|| [...view.weekdays].some((day, index) => day?.keyboard !== true
 			|| day.name !== full.format(Date.UTC(2024, 0, index + 1))
-			|| day.pressed !== Boolean(dndDays & (1 << index)))) issues.push('weekdays');
+			|| day.pressed !== Boolean(dndDays & (1 << ((index + 1) % 7))))) issues.push('weekdays');
 	if (view.soundLocale !== active || view.mailLocale !== active) issues.push('option-language');
 	return Object.freeze(issues);
 }

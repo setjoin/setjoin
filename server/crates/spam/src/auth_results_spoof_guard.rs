@@ -109,14 +109,7 @@ impl<'a> AuthResultsSpoofGuard<'a> {
         let mut methods_left = self.policy.max_methods;
         for (local, fields) in [(true, headers.local), (false, headers.before_ingress)] {
             for &body in fields {
-                // Validate even ignored comments, quoted pairs and stripped fields.
-                if !body.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
-                    return Err(Denial::InvalidHeader);
-                }
-                let mut parser = Parser {
-                    rest: body,
-                    max_depth: self.policy.max_comment_depth,
-                };
+                let mut parser = Parser::new(body, self.policy.max_comment_depth)?;
                 let id = parser.service()?;
                 if seen.iter().any(|other| id.eq_ignore_ascii_case(other)) {
                     return Err(Denial::DuplicateAuthservId);
@@ -158,12 +151,29 @@ fn valid_id(id: &str) -> bool {
             .is_some_and(|last| last.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
+/// Report a top-level SPF pass in the RFC 8601 payload after the ARC
+/// instance tag. Only the independent verifier can attest to alignment.
+pub(super) fn validate_arc_payload(body: &str) -> Result<bool, Denial> {
+    let mut parser = Parser::new(body, MAX_COMMENT_DEPTH)?;
+    parser.service()?;
+    let mut methods_left = MAX_METHODS;
+    parser.results(&mut methods_left, true)
+}
+
 struct Parser<'a> {
     rest: &'a str,
     max_depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn new(rest: &'a str, max_depth: usize) -> Result<Self, Denial> {
+        // Validate even ignored comments, quoted pairs and stripped fields.
+        if !rest.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
+            return Err(Denial::InvalidHeader);
+        }
+        Ok(Self { rest, max_depth })
+    }
+
     fn consume(&mut self, ch: char) -> bool {
         if let Some(tail) = self.rest.strip_prefix(ch) {
             self.rest = tail;
@@ -256,14 +266,15 @@ impl<'a> Parser<'a> {
         Ok(id)
     }
 
-    fn results(&mut self, methods_left: &mut usize, local: bool) -> Result<(), Denial> {
+    fn results(&mut self, methods_left: &mut usize, allow_pass: bool) -> Result<bool, Denial> {
         let mut first = true;
+        let mut spf_pass = false;
         loop {
             let method = self.keyword()?;
             self.cfws()?;
             if method.eq_ignore_ascii_case("none") {
                 return if first && self.rest.is_empty() {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(Denial::InvalidHeader)
                 };
@@ -280,8 +291,10 @@ impl<'a> Parser<'a> {
             }
             self.required('=')?;
             let result = self.keyword()?;
-            if !local
-                && result.eq_ignore_ascii_case("pass")
+            let pass = result.eq_ignore_ascii_case("pass");
+            spf_pass |= pass && method.eq_ignore_ascii_case("spf");
+            if !allow_pass
+                && pass
                 && ["dmarc", "spf", "dkim", "arc"]
                     .iter()
                     .any(|m| method.eq_ignore_ascii_case(m))
@@ -290,7 +303,7 @@ impl<'a> Parser<'a> {
             }
             self.properties()?;
             if self.rest.is_empty() {
-                return Ok(());
+                return Ok(spf_pass);
             }
             self.required(';')?;
         }
@@ -310,7 +323,8 @@ impl<'a> Parser<'a> {
             }
             let name = self.keyword()?;
             self.cfws()?;
-            if !first || !name.eq_ignore_ascii_case("reason") {
+            let reason = first && name.eq_ignore_ascii_case("reason");
+            if !reason {
                 self.required('.')?;
                 self.keyword()?;
                 self.cfws()?;
@@ -320,12 +334,30 @@ impl<'a> Parser<'a> {
             if self.consume('"') {
                 self.delimited('"')?;
             } else {
-                self.token(|c| {
-                    c.is_ascii_graphic() && !matches!(c, '(' | ')' | '"' | '\\' | ';' | '=' | ',')
-                })?;
+                let value = self.token(|c| c.is_ascii_graphic() && !matches!(c, '(' | ';'))?;
+                if !valid_unquoted(value, reason) {
+                    return Err(Denial::InvalidHeader);
+                }
             }
         }
     }
+}
+
+// RFC 8601 permits an address in a typed property only. Other unquoted
+// values, including reasons, must be RFC 2045 tokens.
+fn valid_unquoted(value: &str, reason: bool) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return !value.chars().any(|c| "()<>@,;:\\\"/[]?=".contains(c));
+    };
+    !reason
+        && valid_id(domain)
+        && (local.is_empty()
+            || local.split('.').all(|atom| {
+                !atom.is_empty()
+                    && atom
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/?^_`{|}~".contains(&b))
+            }))
 }
 
 #[cfg(test)]

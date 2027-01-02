@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ROOMS: usize = 256;
 const MAX_SEATS: usize = 256;
@@ -240,18 +241,32 @@ impl Room {
     }
 }
 
-#[derive(Default)]
 pub struct RtcSessionPolicy {
     rooms: BTreeMap<RoomId, Room>,
     revoked: BTreeSet<Identity>,
     admission_closed: bool,
-    serial: u64,
+    serial: &'static AtomicU64,
+}
+
+impl Default for RtcSessionPolicy {
+    fn default() -> Self {
+        // Delayed departures and stop confirmations can outlive a policy rebuild.
+        static LAST_SERIAL: AtomicU64 = AtomicU64::new(0);
+        Self {
+            rooms: BTreeMap::new(),
+            revoked: BTreeSet::new(),
+            admission_closed: false,
+            serial: &LAST_SERIAL,
+        }
+    }
 }
 
 impl RtcSessionPolicy {
-    fn next_serial(&mut self) -> Result<u64, Refusal> {
-        self.serial = self.serial.checked_add(1).ok_or(Refusal::Capacity)?;
-        Ok(self.serial)
+    fn next_serial(&self) -> Result<u64, Refusal> {
+        self.serial
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map(|previous| previous + 1)
+            .map_err(|_| Refusal::Capacity)
     }
 
     fn room(&self, session: Session) -> Result<&Room, Refusal> {
@@ -876,6 +891,51 @@ mod tests {
     }
 
     #[test]
+    fn rebuilt_policy_rejects_old_sessions_votes_and_stop_confirmations() -> Result<(), Refusal> {
+        let mut old = RtcSessionPolicy::default();
+        let (host, departed) = pair(&mut old)?;
+        let previous = record(&mut old, host, departed)?;
+        assert_eq!(
+            old.stop_recording(host, previous)?,
+            Some(Action::StopEgress {
+                room: 1,
+                round: previous
+            })
+        );
+        old.confirm_stopped(1, previous)?;
+
+        let mut current = RtcSessionPolicy::default();
+        let (host, peer) = pair(&mut current)?;
+        let round = current.request_recording(host)?;
+        assert_eq!(current.leave(departed), Err(Refusal::Inactive));
+        assert_eq!(
+            current.consent(departed, round, Consent::Granted),
+            Err(Refusal::Inactive)
+        );
+        assert_eq!(
+            current.consent(peer, previous, Consent::Granted),
+            Err(Refusal::StaleRound)
+        );
+        assert_eq!(current.consent(host, round, Consent::Granted)?, None);
+        assert_eq!(
+            current.start_recording(host, round, ACCESS),
+            Err(Refusal::ConsentRequired)
+        );
+        assert_eq!(current.consent(peer, round, Consent::Granted)?, None);
+        current.start_recording(host, round, ACCESS)?;
+        assert_eq!(
+            current.stop_recording(host, round)?,
+            Some(Action::StopEgress { room: 1, round })
+        );
+        assert_eq!(
+            current.confirm_stopped(1, previous),
+            Err(Refusal::StaleRound)
+        );
+        assert_eq!(current.recording(1), Some(Recording::Stopping(round)));
+        current.confirm_stopped(1, round)
+    }
+
+    #[test]
     fn global_revocation_evicts_active_and_connecting_seats() -> Result<(), Refusal> {
         let mut p = RtcSessionPolicy::default();
         let (host, peer) = pair(&mut p)?;
@@ -988,7 +1048,8 @@ mod tests {
         assert_eq!(p.admit(member(0), 0), Err(Refusal::Invalid));
         assert_eq!(p.revoke_global(Identity::Guest(-1)), Err(Refusal::Invalid));
         let (host, peer) = pair(&mut p)?;
-        p.serial = u64::MAX;
+        static EXHAUSTED: AtomicU64 = AtomicU64::new(u64::MAX);
+        p.serial = &EXHAUSTED;
         assert_eq!(p.request_recording(host), Err(Refusal::Capacity));
         assert_eq!(p.admit(member(3), 100), Err(Refusal::Capacity));
         for id in (10..).take(MAX_REVOCATIONS) {

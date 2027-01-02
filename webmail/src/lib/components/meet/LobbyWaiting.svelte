@@ -33,7 +33,7 @@
 	// used before its declaration" on the FIRST call, purely from having a
 	// second `$state()` present). `data-state`/`WaitingState` are unchanged —
 	// only the local variable's name moved.
-	import { onMount, onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type MeetToken } from '$lib/meet/api';
@@ -88,20 +88,21 @@
 	// only (D-7: denied/expired have no consent decision left to make).
 	let pendingRecordingActive = $state(false);
 	let timer: ReturnType<typeof setTimeout> | null = null;
-	let stopped = false;
+	type Attempt = { slug: string; requestId: number; secret: string; stopped: boolean };
 
-	function scheduleNext(delayMs: number): void {
-		if (stopped) return;
-		timer = setTimeout(() => void poll(), delayMs);
+	function scheduleNext(attempt: Attempt, delayMs: number): void {
+		if (attempt.stopped) return;
+		timer = setTimeout(() => void poll(attempt), delayMs);
 	}
 
-	async function poll(): Promise<void> {
-		if (stopped) return;
+	async function poll(attempt: Attempt): Promise<void> {
+		if (attempt.stopped) return;
 		try {
-			const res = await meetApi.guestPoll(slug, requestId, secret);
+			const res = await meetApi.guestPoll(attempt.slug, attempt.requestId, attempt.secret);
 			// Clearing the timer cannot cancel an already dispatched poll.
-			if (stopped) return;
+			if (attempt.stopped) return;
 			if (res.state === 'admitted') {
+				attempt.stopped = true;
 				phase = 'admitted';
 				onAdmitted(
 					{ token: res.token, wsPath: res.wsPath, expiresAt: res.expiresAt },
@@ -120,23 +121,34 @@
 				return;
 			}
 			pendingRecordingActive = !!res.recordingActive;
-			scheduleNext(BASE_INTERVAL_MS + Math.random() * JITTER_MS);
+			scheduleNext(attempt, BASE_INTERVAL_MS + Math.random() * JITTER_MS);
 		} catch (err) {
 			// design #16: a 429 backs off to 10s but shows the SAME pending copy —
 			// never an error flash for a rate-limited poll. Any other transport
 			// error (offline blip) also just retries at the base cadence.
 			const rateLimited = err instanceof MeetError && err.status === 429;
-			scheduleNext(rateLimited ? RATE_LIMITED_INTERVAL_MS : BASE_INTERVAL_MS + Math.random() * JITTER_MS);
+			scheduleNext(attempt, rateLimited ? RATE_LIMITED_INTERVAL_MS : BASE_INTERVAL_MS + Math.random() * JITTER_MS);
 		}
 	}
 
-	onMount(() => {
-		void poll();
+	let prevKey: Attempt | undefined;
+	function stopPolling(): void {
+		if (prevKey) prevKey.stopped = true;
+		if (timer !== null) clearTimeout(timer);
+		timer = null;
+	}
+
+	$effect(() => {
+		// A new knock can replace this one without unmounting the waiting UI.
+		if (prevKey && prevKey.slug === slug && prevKey.requestId === requestId && prevKey.secret === secret) return;
+		stopPolling();
+		const attempt = { slug, requestId, secret, stopped: false };
+		prevKey = attempt;
+		phase = 'pending';
+		pendingRecordingActive = false;
+		untrack(() => void poll(attempt));
 	});
-	onDestroy(() => {
-		stopped = true;
-		if (timer) clearTimeout(timer);
-	});
+	onDestroy(stopPolling);
 </script>
 
 <div class="lobby-waiting" data-testid="lobby-waiting" data-state={phase}>

@@ -298,6 +298,16 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         std::env::set_var("FEDERATION_LOCAL_DOMAIN", "self.test");
     }
     let group = group(action);
+    let org_wide = match group {
+        Group::Domains => action == "domains-create",
+        Group::Dns | Group::Setup => false,
+        Group::Terms
+        | Group::Alerts
+        | Group::Apps
+        | Group::Branding
+        | Group::Federation
+        | Group::Monitor => true,
+    };
     let zone = if group == Group::Dns {
         Some(super::dns::Zone::start().await?)
     } else {
@@ -489,7 +499,7 @@ let response = async {
                     reply: &reply,
                     after: &after,
                 };
-                if label == "denied" {
+                if label == "denied" || (org_wide && scope.is_some()) {
                     reply.problem(&check::problem(403, "", "Forbidden"))?;
                     let permission = match action {
                         "reports-summary" | "monitor-live" | "dns-records" | "dns-verify"
@@ -499,7 +509,7 @@ let response = async {
                         "apps-list" => "apps.view|apps.manage",
                         _ => case.perm,
                     };
-                    expected.denied(&concrete, permission);
+                    expected.admission_denied(&concrete, permission, scope);
                 } else if case.query.contains("%zz") {
                     check.fail(400, "invalid URL encoding")?;
                 } else {
@@ -507,7 +517,7 @@ let response = async {
                         Group::Terms => check.terms(&mut state, &mut expected).await?,
                         Group::Domains => check.domains(&mut state).await?,
                         Group::Apps => check.apps(&mut state, &mut expected).await?,
-                        Group::Alerts => check.alerts(&mut state, &mut expected).await?,
+                        Group::Alerts => check.alerts(&mut state).await?,
                         Group::Branding => {
                             check
                                 .branding(&mut state, &mut wanted_uploads)

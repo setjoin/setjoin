@@ -26,6 +26,8 @@ export interface ComposeOpts {
 	subject?: string;
 	body?: string;
 	replyTo?: string;
+	/** Verified source mailbox for this reply. A personal ID does not select a delegate. */
+	replyAccountId?: string;
 	/** Preserve the source restriction even if a fresh reply fetch lacks metadata. */
 	omitReplyQuote?: boolean;
 	expanded?: boolean;
@@ -40,6 +42,8 @@ export interface ComposeOpts {
 	voteOptions?: string[];
 	voteResponse?: string;
 	draftId?: string;
+	/** The original pending operation can belong to a different mailbox after a From change. */
+	recoveryDraftAccountId?: string | null;
 	/** True when the draft is being silently restored (undo-send / reopen),
 	 * not opened for intentional editing — drives the "restored" toast. */
 	restored?: boolean;
@@ -56,6 +60,8 @@ export interface ComposeLiveSnapshot {
 	delegateMode?: ComposeOpts['delegateMode'];
 	accountId: string | null;
 	replyToAddr: string;
+	replyTo?: string;
+	replyAccountId?: string;
 	subject: string;
 	body: string;
 	priority: 'high' | 'normal' | 'low';
@@ -68,6 +74,16 @@ export interface ComposeLiveSnapshot {
 	voteOptions: string[];
 	voteResponse: string;
 	editingDraftId: string | null;
+	/** Only for checking pending writes. Never use this reference for replacement or deletion. */
+	recoveryDraft?: { id: string; accountId: string | null };
+}
+
+export function recoveryDraftFor(opts: ComposeOpts): ComposeLiveSnapshot['recoveryDraft'] {
+	if (!opts.isRecoveredSnapshot || !opts.draftId) return undefined;
+	return {
+		id: opts.draftId,
+		accountId: opts.recoveryDraftAccountId === undefined ? opts.accountId ?? null : opts.recoveryDraftAccountId,
+	};
 }
 
 // A mounted editor can suppress recovery while an accepted send awaits Undo.
@@ -114,6 +130,7 @@ function createComposeStore() {
 			delegateMode: opts.delegateMode,
 			accountId: opts.accountId ?? null,
 			replyToAddr: opts.replyToAddr ?? '',
+			...(opts.replyTo ? { replyTo: opts.replyTo, replyAccountId: opts.replyAccountId } : {}),
 			subject: opts.subject ?? '',
 			body: opts.body ?? '',
 			priority: opts.priority ?? 'normal',
@@ -125,7 +142,8 @@ function createComposeStore() {
 			useVoting: (opts.voteOptions?.length ?? 0) > 0,
 			voteOptions: opts.voteOptions ? [...opts.voteOptions] : [''],
 			voteResponse: opts.voteResponse ?? '',
-			editingDraftId: opts.draftId ?? null
+			editingDraftId: opts.isRecoveredSnapshot ? null : opts.draftId ?? null,
+			recoveryDraft: recoveryDraftFor(opts)
 		};
 	}
 
@@ -217,20 +235,16 @@ function createComposeStore() {
 			});
 		},
 		restore,
-		/** Merge dock-bar display metadata pushed by a mounted ComposeScreen. Returns
-		 *  the SAME array reference when nothing changed, so a no-op push does not
-		 *  churn subscribers (prevents the meta-effect ↔ store-update feedback loop). */
+		/** Skip no-op writes. Svelte notifies object subscribers even for the same reference. */
 		setMeta(id: number, patch: Partial<Pick<ComposeSession, 'subject' | 'recipient' | 'saveError'>>) {
-			update((s) => {
-				const cur = s.sessions.find((x) => x.id === id);
-				if (!cur) return s;
-				const changed =
-					(patch.subject !== undefined && patch.subject !== cur.subject) ||
-					(patch.recipient !== undefined && patch.recipient !== cur.recipient) ||
-					(patch.saveError !== undefined && patch.saveError !== cur.saveError);
-				if (!changed) return s;
-				return { sessions: s.sessions.map((x) => (x.id === id ? { ...x, ...patch } : x)) };
-			});
+			const { sessions } = get(store);
+			const cur = sessions.find((x) => x.id === id);
+			if (!cur) return;
+			const changed =
+				(patch.subject !== undefined && patch.subject !== cur.subject) ||
+				(patch.recipient !== undefined && patch.recipient !== cur.recipient) ||
+				(patch.saveError !== undefined && patch.saveError !== cur.saveError);
+			if (changed) set({ sessions: sessions.map((x) => (x.id === id ? { ...x, ...patch } : x)) });
 		},
 		/** Close every session (test teardown / hard reset). */
 		reset() {

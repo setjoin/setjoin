@@ -280,6 +280,79 @@ fn boundary_two_rows_shift_anchor_and_reopen_editable_package() {
 }
 
 #[test]
+fn inserted_row_moves_the_float_with_its_page_break_paragraph() -> Result<(), FlowError> {
+    let grid = table(&(row(HEAD, "H") + &row("", "A") + &row("", "B") + &row("", "C")));
+    for forced in [false, true] {
+        let mut anchor = paragraph(SQUARE, "Key");
+        if forced {
+            anchor = anchor.replacen("<w:p>", "<w:p><w:pPr><w:pageBreakBefore/></w:pPr>", 1);
+        }
+        let input = package(&format!("{grid}{anchor}"), REL);
+        let mut doc = FlowDocument::open(&input)?;
+        let before = layout(&doc, 4);
+        assert_eq!(before.pages.len(), 2);
+        assert_eq!(images(&before)[0].0, 1);
+
+        doc.insert_row(0, 3, &["X", "", ""])?;
+        let after = layout(&doc, 4);
+        let reopened = FlowDocument::open(&doc.save()?)?;
+        assert_eq!(reopened.xml().matches(HEAD).count(), 1);
+        assert_eq!(reopened.xml().matches("<wp:anchor ").count(), 1);
+        assert_eq!(layout(&reopened, 4), after);
+        // The repeated header and C leave exactly enough room for the
+        // 420-twip float. Only pageBreakBefore should move it again.
+        let page = if forced { 2 } else { 1 };
+        assert_eq!(after.pages.len(), page + 1);
+        let second = rows(&after.pages[1]);
+        assert_eq!(second.len(), 2);
+        assert_eq!((second[0].row, second[0].repeated), (0, true));
+        assert_eq!((second[1].row, second[1].repeated), (4, false));
+        assert_eq!(second[1].cells[0].lines[0].text, "C");
+        assert_eq!(images(&after).len(), 1);
+        let [.., Fragment::Image { block: 1, image }, Fragment::Text { block: 1, line }] =
+            after.pages[page].fragments.as_slice()
+        else {
+            return Err(FlowError::Invalid("expected float and anchor together"));
+        };
+        assert_eq!((image.id, image.wrap), (7, Some(Wrap::Square)));
+        assert_eq!(image.offset, 0);
+        let top = after.body.y_twips + if forced { 0 } else { 420 };
+        assert_eq!(image.rect.y_twips, top);
+        assert_eq!(image.rect.height_twips, 420);
+        assert_eq!(line.rect.y_twips, image.rect.y_twips);
+        assert_eq!(line.text, "Key");
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_grid_edits_preserve_package_bytes_and_layout() -> Result<(), FlowError> {
+    let grid = table(&(row(HEAD, "H") + &merged(START, "A") + &merged(CONT, "B")));
+    let body = grid + &paragraph(SQUARE, "Key");
+    let input = package(&body, REL);
+    let mut doc = FlowDocument::open(&input)?;
+    let before = layout(&doc, 4);
+    assert!(matches!(
+        doc.insert_row(0, 2, &["", "X"]),
+        Err(FlowError::Invalid("row index or width"))
+    ));
+    assert_eq!(doc.save()?, input);
+    assert!(matches!(
+        doc.insert_row(0, 2, &["", "lost", "X"]),
+        Err(FlowError::Invalid("covered cell value"))
+    ));
+    assert_eq!(doc.save()?, input);
+    assert_eq!(layout(&doc, 4), before);
+
+    let malformed = body.replace(r#"w:gridSpan w:val="3""#, r#"w:gridSpan w:val="2""#);
+    assert!(matches!(
+        FlowDocument::open(&package(&malformed, REL)),
+        Err(FlowError::Invalid("incomplete grid"))
+    ));
+    Ok(())
+}
+
+#[test]
 fn prefix_headers_only_when_there_is_overflow() {
     let mut d = fixture(&table(
         &(row(HEAD, "A") + &row(HEAD, "B") + &row("", "C") + &row("", "D")),
@@ -345,6 +418,45 @@ fn split_kept_and_oversized_rows_preserve_every_line_once() {
     let l = layout(&fixture(&impossible), 1);
     assert_eq!(l.pages.len(), 2);
     assert_eq!(rows(&l.pages[1])[0].row, 1);
+}
+
+#[test]
+fn promoting_an_inserted_continuation_keeps_only_the_label() -> Result<(), FlowError> {
+    let grid = table(&(merged(START, "a") + &merged(CONT, "b")));
+    let mut doc = FlowDocument::open(&package(&grid, REL))?;
+    doc.insert_row(0, 1, &["", "", "new"])?;
+    let mut inserted = FlowDocument::open(&doc.save()?)?;
+    inserted.delete_row(0, 0)?;
+    let reopened = FlowDocument::open(&inserted.save()?)?;
+    let label = &reopened.table(0)?.rows[0].cells[0];
+    assert_eq!(label.merge, Some(VerticalMerge::Restart));
+    assert_eq!(label.paragraphs.len(), 1);
+    assert_eq!(label.paragraphs[0].runs[0].text, "group");
+    Ok(())
+}
+
+#[test]
+fn moving_cell_paragraphs_cannot_drop_inherited_space_preservation() -> Result<(), FlowError> {
+    let start = merged(START, "A")
+        .replacen("<w:tc>", "<w:tc xml:space='preserve'>", 1)
+        .replace("group", " group ");
+    let input = support::package_with_body(&table(&(start + &merged(CONT, "B"))));
+    let mut doc = FlowDocument::open(&input)?;
+    assert!(matches!(
+        doc.delete_row(0, 0),
+        Err(FlowError::Invalid("row promotion would change XML scope"))
+    ));
+    assert_eq!(doc.save()?, input);
+
+    let lower = row("", " label ").replace("<w:tr>", "<w:tr xml:space='preserve'>");
+    let input = support::package_with_body(&table(&(row("", "top") + &lower)));
+    let mut doc = FlowDocument::open(&input)?;
+    assert!(matches!(
+        doc.merge_vertical(0, 0..2, 0),
+        Err(FlowError::Invalid(_))
+    ));
+    assert_eq!(doc.save()?, input);
+    Ok(())
 }
 
 #[test]
@@ -496,6 +608,27 @@ fn inline_images_take_run_space_and_move_with_surrounding_paragraphs() {
 }
 
 #[test]
+fn moving_a_picture_cannot_rebind_its_transform() -> Result<(), FlowError> {
+    let drawing = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let source = paragraph(SQUARE, "A")
+        .replace("<w:r>", &format!("<w:r xmlns:x='{drawing}'>"))
+        .replace("a:xfrm", "x:xfrm");
+    let body = format!("{source}<w:p xmlns:x='urn:other'/><w:p xmlns:x='{drawing}'/>");
+    let original = package(&body, REL);
+    let mut document = FlowDocument::open(&original)?;
+    assert!(matches!(
+        document.move_image(7, 1),
+        Err(FlowError::Invalid("drawing move would change XML scope"))
+    ));
+    assert_eq!(document.xml(), doc(&body));
+    assert_eq!(document.save()?, original);
+    document.move_image(7, 2)?;
+    let reopened = FlowDocument::open(&document.save()?)?;
+    assert_eq!(reopened.paragraph(2)?.images[0].id, 7);
+    Ok(())
+}
+
+#[test]
 fn mixed_drawing_run_respects_source_order_even_with_shared_offset() {
     let floating = picture("<wp:wrapNone/>");
     let inline = picture("").replace("id=\"7\"", "id=\"8\"");
@@ -549,12 +682,50 @@ fn anchor_reflow_clears_tables_and_preserves_optional_properties() {
 }
 
 #[test]
+fn splitting_a_span_cannot_discard_cell_metadata() -> Result<(), FlowError> {
+    for tag in ["w:tcPr", "w:gridSpan"] {
+        let body = table(&row("", "A")).replace(
+            &format!("<{tag}"),
+            &format!("<{tag} xmlns:x='urn:extra' x:marker='keep'"),
+        );
+        let input = package(&body, REL);
+        let mut doc = FlowDocument::open(&input)?;
+        assert!(matches!(
+            doc.split_cell(0, 0, 0),
+            Err(FlowError::Invalid(_))
+        ));
+        assert_eq!(doc.save()?, input);
+        doc.set_cell_text(0, 0, 0, "B")?;
+        let reopened = FlowDocument::open(&doc.save()?)?;
+        assert!(reopened.xml().contains("x:marker='keep'"));
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_tables_and_adversarial_sizes_fail_closed() {
     let base = table(&row(HEAD, "x"));
     for body in [
         table(&merged(CONT, "bad")),
+        table(&(merged(START, "a") + &merged("<w:vMerge val='restart'/>", "b"))),
+        table(&format!(
+            "<w:tr>{}{}{}</w:tr>",
+            cell(1, "<w:hMerge w:val='restart'/>", "A"),
+            cell(1, "<w:hMerge/>", ""),
+            cell(1, "", "B"),
+        )),
+        base.replace(HEAD, "<w:gridBefore w:val='1'/>"),
+        base.replace(HEAD, "<w:gridAfter w:val='1'/>"),
+        base.replace("<w:tblGrid>", &format!("{}<w:tblGrid>", row("", "early"))),
+        base.replace("<w:tblPr>", &format!("{}<w:tblPr>", row("", "early"))),
+        base.replace("<w:trPr>", "<w:tc><w:p/></w:tc><w:trPr>")
+            .replace("w:val=\"3\"", "w:val=\"2\""),
+        base.replace("<w:tcPr>", "<w:p/><w:tcPr>"),
         table(&(merged(START, "a") + &row("", "x").replace("</w:tcPr>", "<w:vMerge/></w:tcPr>"))),
         base.replace(HEAD, "<w:tblHeader w:val=\"maybe\"/>"),
+        base.replace(HEAD, "<w:tblHeader val='0'/>"),
+        base.replace(HEAD, "<w:cantSplit xmlns:x='urn:other' x:val='off'/>"),
+        base.replace(HEAD, "<w:tblHeader><w:val>0</w:val></w:tblHeader>"),
         base.replace(HEAD, "<w:tblHeader/><w:tblHeader/>"),
         base.replace("w:val=\"3\"", "w:val=\"0\""),
         base.replace("w:val=\"3\"", "w:val=\"2\""),
@@ -697,6 +868,75 @@ fn narrow_gap_uses_next_clear_line_and_huge_images_are_scaled_in_layout_only() {
         .replace("paragraph", "margin");
     let l = layout(&fixture(&page), 4);
     assert_eq!(lines(&l.pages[0])[0].rect.y_twips, 620);
+}
+
+#[test]
+fn hidden_runs_do_not_shift_picture_offsets_or_source_text_indices() {
+    let hidden = "<w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t><w:tab/><w:br/></w:r>";
+    let body = format!(
+        "<w:p><w:r><w:t>甲</w:t></w:r>{hidden}<w:r>{}<w:t>end</w:t></w:r></w:p>",
+        picture("")
+    );
+    let input = package(&body, REL);
+    let mut doc = FlowDocument::open(&input).expect("picture package");
+    let expected = layout(&fixture(&body.replace(hidden, "")), 5);
+    assert_eq!(layout(&doc, 5), expected);
+    assert_eq!(images(&expected)[0].1.offset, "甲".len());
+    doc.set_text(0, 1, "longer hidden text")
+        .expect("physical index");
+    assert_eq!(layout(&doc, 5), expected);
+    doc.set_text(0, 2, "tail").expect("following text");
+    let saved = doc.save().expect("save");
+    let reopened = FlowDocument::open(&saved).expect("reopen");
+    assert!(reopened.xml().contains("longer hidden text"));
+    assert!(reopened.xml().contains("tail"));
+    assert_eq!(layout(&doc, 5), layout(&reopened, 5));
+    let concealed = body.replace(
+        "<w:r><w:drawing>",
+        "<w:r><w:rPr><w:vanish/></w:rPr><w:drawing>",
+    );
+    assert!(FlowDocument::open(&package(&concealed, REL)).is_err());
+}
+
+#[test]
+fn raw_copy_rejects_overlapping_media_entries() -> Result<(), FlowError> {
+    use setjoin_office_docx::OpenError;
+
+    let outer = "word/media/outer.png";
+    let inner = ("word/media/inner.png".to_owned(), vec![1, 2, 3]);
+    let name_len = inner.0.len();
+    let mut payload = support::raw_stored_zip(std::slice::from_ref(&inner));
+    payload.truncate(30 + name_len + inner.1.len());
+    let mut parts = support::base_parts();
+    parts.insert(0, (outer.into(), payload));
+    parts.push(("word/document.xml".into(), doc("<w:p/>").into_bytes()));
+    parts.push(inner);
+    let mut bytes = support::raw_stored_zip(&parts);
+    assert_eq!(FlowDocument::open(&bytes)?.save()?, bytes);
+
+    // Point the last central record at the identical local record inside
+    // the first payload. Both names, sizes and CRCs still match.
+    let offset = bytes.len() - 22 - name_len - 4;
+    bytes[offset..offset + 4].copy_from_slice(&(30 + outer.len() as u32).to_le_bytes());
+    assert!(matches!(
+        FlowDocument::open(&bytes),
+        Err(FlowError::Open(OpenError::InvalidZip(detail))) if detail == "overlapping entries"
+    ));
+    Ok(())
+}
+
+#[test]
+fn media_part_names_cannot_differ_only_by_ascii_case() {
+    use setjoin_office_docx::OpenError;
+
+    let bytes = support::package_with_parts(
+        "<w:p/>",
+        &[("word/media/logo.png", b"a"), ("word/media/Logo.PNG", b"b")],
+    );
+    assert!(matches!(
+        FlowDocument::open(&bytes),
+        Err(FlowError::Open(OpenError::DuplicateEntry(_)))
+    ));
 }
 
 #[test]

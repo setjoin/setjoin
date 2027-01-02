@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import PdfRedactionAuditGate from './PdfRedactionAuditGate.svelte';
@@ -178,6 +178,30 @@ describe('PdfRedactionAuditGate', () => {
 		await tick();
 		expect(button).toBeDisabled();
 		expect(screen.getByRole('alert')).toHaveTextContent('copy has changed');
+	});
+
+	it('keeps a newly audited revision waiting without announcing the previous save as its own', async () => {
+		const { button, onSave, rerender } = setup(clean);
+		let fail!: (error: Error) => void;
+		onSave.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+		await fireEvent.click(button);
+		expect(onSave).toHaveBeenCalledExactlyOnceWith(currentRevision);
+		expect(button).toHaveAccessibleDescription(/Saving the redacted copy/);
+
+		const revision = 'copy-8';
+		await rerender({ currentRevision: revision, audit: { ...clean, revision } });
+		expect(button).toBeDisabled();
+		expect(button).toHaveAccessibleDescription(/Waiting for the previous save/);
+		expect(screen.getByRole('status')).not.toHaveTextContent('Saving the redacted copy');
+		await fireEvent.click(button);
+		expect(onSave).toHaveBeenCalledOnce();
+
+		fail(new Error('Previous save failed'));
+		await waitFor(() => expect(button).toBeEnabled());
+		expect(screen.getByRole('alert')).toHaveTextContent(/^$/);
+		expect(button).not.toHaveAccessibleDescription(/Waiting/);
+		await fireEvent.click(button);
+		expect(onSave).toHaveBeenNthCalledWith(2, revision);
 	});
 
 	it('announces save failures without exposing details and permits a verified retry', async () => {

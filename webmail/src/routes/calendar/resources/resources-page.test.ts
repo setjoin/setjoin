@@ -8,10 +8,13 @@ import ResourcesPage from './+page.svelte';
 
 const mocks = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
-	type Account = { userId: number; accountType: 'member' | 'guest' };
-	type Discovery = Pick<import('$lib/types/jmap').JmapSession, 'primaryAccounts' | 'accounts'>;
+	type Account = { userId: number; accountType?: 'member' | 'guest' };
+	type Discovery = Pick<import('$lib/types/jmap').JmapSession, 'primaryAccounts' | 'accounts' | 'effectiveCapabilities'>;
 	return {
 		user: writable<Account | null>(null),
+		authenticated: writable(true),
+		authInitializing: writable(false),
+		impersonating: writable(false),
 		authGeneration: writable(0),
 		discoveryRevision: writable(0),
 		jmapSession: writable<Discovery | null>(null),
@@ -28,7 +31,11 @@ vi.mock('$lib/jmap/client', () => ({ jmapCall: mocks.jmapCall }));
 
 const calendar = 'urn:ietf:params:jmap:calendars';
 const account = { name: 'Personal', isPersonal: true, accountCapabilities: { [calendar]: {} } };
-const discovery = { primaryAccounts: { [calendar]: '42' }, accounts: { '42': account } };
+const discovery = {
+	primaryAccounts: { [calendar]: '42' },
+	accounts: { '42': account },
+	effectiveCapabilities: { apps: { calendar: true }, features: {} }
+};
 const room = {
 	id: '10', name: 'Cedar', resourceType: 'room', capacity: 8, bookingPolicy: 'manual',
 	email: 'cedar@example.test'
@@ -39,8 +46,18 @@ function reply(list: unknown[], accountId = '42'): JmapResponse {
 	return { methodResponses: [['CalendarEvent/resourceList', { accountId, list }, '0']] };
 }
 
+function withInheritedEntry(values: readonly unknown[], index: number): unknown[] {
+	const sparse = values.slice();
+	Reflect.deleteProperty(sparse, index);
+	Object.setPrototypeOf(sparse, values);
+	return sparse;
+}
+
 beforeEach(() => {
 	mocks.user.set({ userId: 1, accountType: 'member' });
+	mocks.authenticated.set(true);
+	mocks.authInitializing.set(false);
+	mocks.impersonating.set(false);
 	mocks.sessionResolved.set(true);
 	mocks.isGuestSession.set(false);
 	mocks.effectiveCaps.set({ enabledApps: ['calendar'] });
@@ -88,8 +105,10 @@ describe('/calendar/resources', () => {
 	it('withdraws a rendered directory when only the login signal changes', async () => {
 		render(ResourcesPage);
 		await screen.findByRole('region', { name: 'Cedar' });
+		screen.getByRole('link').focus();
 		login.rotateLoginActivity()(2);
 		await tick();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
 		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
 		expect(screen.queryByRole('region')).toBeNull();
 		expect(screen.queryByRole('link')).toBeNull();
@@ -117,9 +136,11 @@ describe('/calendar/resources', () => {
 		render(ResourcesPage);
 		const card = await screen.findByRole('region', { name: 'Cedar' });
 		const back = screen.getByRole('link');
+		back.focus();
 		const finishOldLogin = login.rotateLoginActivity();
 		replace();
 		await tick();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
 		finishOldLogin(3);
 		expect(await screen.findByRole('region', { name: 'Cedar' })).not.toBe(card);
 		expect(screen.getByRole('link')).not.toBe(back);
@@ -134,17 +155,34 @@ describe('/calendar/resources', () => {
 		expect(within(region).getByRole('heading').textContent).toBe('غرفة A');
 	});
 
+	it('preserves paired surrogates in a resource name', async () => {
+		const name = 'Room \u{20000}';
+		mocks.jmapCall.mockResolvedValueOnce(reply([{ ...room, name }]));
+		render(ResourcesPage);
+		expect(await screen.findByRole('region', { name })).toBeVisible();
+	});
+
+	it('preserves a braille blank between visible braille characters', async () => {
+		const name = '\u2801\u2800\u2803';
+		mocks.jmapCall.mockResolvedValueOnce(reply([{ ...room, name }]));
+		render(ResourcesPage);
+		expect(await screen.findByRole('region', { name })).toBeVisible();
+	});
+
 	it('waits for discovery and removes the directory immediately on revocation', async () => {
 		mocks.sessionResolved.set(false);
-		render(ResourcesPage);
+		const { container } = render(ResourcesPage);
 		const heading = screen.getByRole('heading', { level: 1, name: 'Calendar resources' });
 		expect(heading).toHaveClass('sr-only');
 		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
 		expect(mocks.jmapCall).not.toHaveBeenCalled();
 		mocks.sessionResolved.set(true);
 		expect(await screen.findByRole('region', { name: 'Cedar' })).toBeVisible();
+		const outside = container.appendChild(document.createElement('button'));
+		outside.focus();
 		mocks.effectiveCaps.set({ enabledApps: [] });
 		await tick();
+		expect(outside).toHaveFocus();
 		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
 		expect(screen.getByRole('alert')).toBeVisible();
 		expect(screen.queryByRole('region')).toBeNull();
@@ -152,9 +190,91 @@ describe('/calendar/resources', () => {
 		expect(mocks.jmapCall).toHaveBeenCalledTimes(1);
 	});
 
-	it.each(['signed out', 'guest account', 'guest session', 'calendar off', 'missing account', 'delegated', 'no grant'])(
+	it('waits for authentication even when discovery is already available', async () => {
+		mocks.authInitializing.set(true);
+		render(ResourcesPage);
+		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		mocks.authInitializing.set(false);
+		expect(await screen.findByRole('region', { name: 'Cedar' })).toBeVisible();
+		expect(mocks.jmapCall).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		['sign-out before user teardown', () => mocks.authenticated.set(false)],
+		['reauthentication', () => mocks.authInitializing.set(true)],
+		['impersonation', () => mocks.impersonating.set(true)],
+		['array-shaped discovery', () => mocks.jmapSession.set(Object.assign([], discovery))],
+		['calendar revocation in discovery', () => mocks.jmapSession.set({
+			...discovery, effectiveCapabilities: { apps: { calendar: false }, features: {} }
+		})]
+	] as const)('retires a pending read on %s while the enabled-app list is unchanged', async (_, change) => {
+		const pending = Promise.withResolvers<JmapResponse>();
+		mocks.jmapCall.mockReturnValueOnce(pending.promise);
+		render(ResourcesPage);
+		const [, , signal, current] = mocks.jmapCall.mock.calls[0];
+		change();
+		await tick();
+		expect(signal?.aborted).toBe(true);
+		expect(current?.()).toBe(false);
+		pending.resolve(reply([room]));
+		await pending.promise;
+		await tick();
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(mocks.jmapCall).toHaveBeenCalledOnce();
+	});
+
+	it('does not read the directory with an inherited member type', () => {
+		mocks.user.set(Object.assign(Object.create({ accountType: 'member' }), { userId: 1 }));
+		render(ResourcesPage);
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+	});
+
+	it('does not read the directory when an array carries its own valid discovery fields', () => {
+		mocks.jmapSession.set(Object.assign([], discovery));
+		render(ResourcesPage);
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('link')).toBeNull();
+	});
+
+	it.each(['primaryAccounts', 'accounts', 'effectiveCapabilities'] as const)('does not read the directory with inherited %s', field => {
+		const { [field]: inherited, ...own } = discovery;
+		mocks.jmapSession.set(Object.assign(Object.create({ [field]: inherited }), own));
+		render(ResourcesPage);
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('link')).toBeNull();
+	});
+
+	it.each([
+		['invalid guest flag', { isGuest: null }],
+		['missing capabilities', { effectiveCapabilities: undefined }],
+		['inherited apps', { effectiveCapabilities: Object.create(discovery.effectiveCapabilities) }],
+		['inherited calendar app', { effectiveCapabilities: { apps: Object.create({ calendar: true }) } }],
+		['non-boolean calendar app', { effectiveCapabilities: { apps: { calendar: 'true' } } }],
+		['inherited primary', { primaryAccounts: Object.create(discovery.primaryAccounts) }],
+		['inherited account', { accounts: Object.create(discovery.accounts) }],
+		['array of accounts', { primaryAccounts: { [calendar]: '1' }, accounts: [null, account] }],
+		['inherited account fields', { accounts: { '42': Object.create(account) } }],
+		['null grant', { accounts: { '42': { ...account, accountCapabilities: { [calendar]: null } } } }],
+		['array grant', { accounts: { '42': { ...account, accountCapabilities: { [calendar]: [] } } } }],
+		['boolean grant', { accounts: { '42': { ...account, accountCapabilities: { [calendar]: true } } } }]
+	] as const)('denies malformed discovery before reading the directory (%s)', (_, invalid) => {
+		mocks.jmapSession.set({ ...discovery, ...invalid } as unknown as typeof discovery);
+		render(ResourcesPage);
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+	});
+
+	it.each(['signed out', 'unknown account type', 'guest account', 'guest session', 'calendar off', 'missing account', 'delegated', 'no grant'])(
 		'does not request or display resources for %s', mode => {
 			if (mode === 'signed out') mocks.user.set(null);
+			if (mode === 'unknown account type') mocks.user.set({ userId: 1 });
 			if (mode === 'guest account') mocks.user.set({ userId: 2, accountType: 'guest' });
 			if (mode === 'guest session') mocks.isGuestSession.set(true);
 			if (mode === 'calendar off') mocks.effectiveCaps.set({ enabledApps: [] });
@@ -192,6 +312,8 @@ describe('/calendar/resources', () => {
 	it('switches the heading, preview and cards in place without fetching again', async () => {
 		render(ResourcesPage);
 		const card = await screen.findByRole('region', { name: 'Cedar' });
+		const back = screen.getByRole('link');
+		back.focus();
 		setLocale('zh');
 		await tick();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('日历资源');
@@ -202,14 +324,35 @@ describe('/calendar/resources', () => {
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Kalenderressourcen');
 		expect(screen.getByText(/Nur Vorschau/)).toBeVisible();
 		expect(card).toHaveTextContent('Arbeitszeiten Unbekannt (Zeitzone unbekannt)');
+		expect(back).toHaveFocus();
 		expect(mocks.jmapCall).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(['id', 'name', 'resourceType', 'bookingPolicy', 'capacity'] as const)(
+		'rejects the entire directory when a resource inherits %s', async field => {
+			const { [field]: inherited, ...own } = room;
+			const invalid = Object.assign(Object.create({ [field]: inherited }), own);
+			mocks.jmapCall.mockResolvedValueOnce(reply([device, invalid]));
+			render(ResourcesPage);
+			expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
+			expect(screen.queryByRole('region')).toBeNull();
+		}
+	);
+
 	it.each([
 		reply([room], '99'), reply([room, room]), reply([room, null]),
+		reply(Object.assign([room], { length: 2 })),
+		reply(withInheritedEntry([device, room], 1)),
+		reply([device, { ...room, name: 'Room \ud800' }]),
+		reply([device, { ...room, name: '\udc00' }]),
+		reply([device, { ...room, name: '\ud840\u202e\udc00' }]),
 		reply([{ ...room, name: ' \u2066 \u2069 ' }]),
+		reply([device, { ...room, name: '\u200b \u200d' }]),
+		reply([device, { ...room, name: '\u2800\u2800' }]),
+		reply([device, { ...room, name: '\ufff9\ufffa\ufffb' }]),
 		reply([{ ...room, bookingPolicy: 'unknown' }]), reply([{ ...room, capacity: -1 }]),
 		{ methodResponses: [] },
+		Object.create(reply([room])) as JmapResponse,
 		{ methodResponses: [['CalendarEvent/resourceList', { accountId: '42' }, '0']] },
 		{ methodResponses: [['CalendarEvent/resourceList', { accountId: '42', list: [room] }, '1']] }
 	] satisfies JmapResponse[])('rejects an unverified reply %# without partial results', async response => {
@@ -217,6 +360,52 @@ describe('/calendar/resources', () => {
 		render(ResourcesPage);
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
 		expect(screen.queryByRole('region')).toBeNull();
+	});
+
+	it('rejects a top-level array even with its own valid methodResponses', async () => {
+		mocks.jmapCall.mockResolvedValueOnce(Object.assign([], reply([room])));
+		render(ResourcesPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByText('No rooms or equipment listed.')).toBeNull();
+	});
+
+	it.each([
+		['array-like object', { 0: reply([room]).methodResponses[0], length: 1 }],
+		['inherited invocation', withInheritedEntry(reply([room]).methodResponses, 0)],
+		['inherited method', [withInheritedEntry(reply([room]).methodResponses[0], 0)]],
+		['inherited result', [withInheritedEntry(reply([room]).methodResponses[0], 1)]],
+		['inherited call ID', [withInheritedEntry(reply([room]).methodResponses[0], 2)]],
+		['inherited account ID', [['CalendarEvent/resourceList', Object.assign(Object.create({ accountId: '42' }), { list: [room] }), '0']]],
+		['inherited list', [['CalendarEvent/resourceList', Object.assign(Object.create({ list: [room] }), { accountId: '42' }), '0']]],
+		['array result', [['CalendarEvent/resourceList', Object.assign([], { accountId: '42', list: [room] }), '0']]],
+		['oversized invocation', [[...reply([]).methodResponses[0], 'extra']]]
+	] as const)('rejects a malformed response envelope (%s)', async (_, methodResponses) => {
+		mocks.jmapCall.mockResolvedValueOnce({ methodResponses } as unknown as JmapResponse);
+		render(ResourcesPage);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load calendar resources.');
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByText('No rooms or equipment listed.')).toBeNull();
+	});
+
+	it('moves focus before removing Retry and leaves the return link focused when the read finishes', async () => {
+		const pending = Promise.withResolvers<JmapResponse>();
+		mocks.jmapCall.mockRejectedValueOnce(new Error()).mockReturnValueOnce(pending.promise);
+		render(ResourcesPage);
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		const connected: boolean[] = [];
+		retry.addEventListener('blur', () => connected.push(retry.isConnected));
+		retry.focus();
+		await fireEvent.click(retry);
+		expect(connected).toEqual([true]);
+		expect(screen.getByRole('heading', { level: 1 })).toHaveFocus();
+		const back = screen.getByRole('link');
+		back.focus();
+		pending.resolve(reply([room]));
+		await screen.findByRole('region', { name: 'Cedar' });
+		expect(back).toHaveFocus();
 	});
 
 	it('offers retry on failure and distinguishes a verified empty directory', async () => {

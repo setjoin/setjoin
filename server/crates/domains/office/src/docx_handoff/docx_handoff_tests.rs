@@ -1,10 +1,7 @@
 //! P09-W01 and V013 wire shapes from sql/tests/office_version_handoff.pg.
 use super::*;
+use crate::docx_fixture::{self as support, package, package_xml, BODY, WML};
 use sha2::{Digest, Sha256};
-
-#[path = "../../tests/support/mod.rs"]
-mod support;
-use support::{package, package_xml, BODY, WML};
 
 fn launch(bytes: &[u8], actor: i64) -> Launch {
     Launch(json!({
@@ -79,27 +76,41 @@ fn prepare_rejects_output_that_would_fail_reopen_preflight() {
     let bytes = package(BODY, None);
     let p = launch(&bytes, 1);
     let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+    let base = session.expected_base_version_id();
+    assert_eq!(base.get(), 65);
+    let source_sha = format!("{:x}", Sha256::digest(&bytes));
+    session.set_text(1, None, "retained").unwrap();
+    let baseline = session.prepare("baseline").unwrap();
+    let baseline_bytes = baseline.bytes().to_vec();
+
     session.set_text(0, None, &"a".repeat(128 * 1024)).unwrap();
     let candidate = session.document().save().unwrap();
     assert!(editable(&candidate).is_ok());
+    let reason = AdmissionReason::ZipCompressionRatioExceeded;
     for result in [
         DocxHandoff::open(&launch(&candidate, 1), &candidate).map(|_| ()),
         session.prepare("compressed").map(|_| ()),
     ] {
-        assert!(matches!(
-            result,
-            Err(DocxError::Preflight(reasons)) if reasons.contains(&AdmissionReason::ZipCompressionRatioExceeded)
-        ));
+        assert_eq!(result, Err(DocxError::Preflight(vec![reason])));
     }
+    assert_eq!(session.expected_base_version_id(), base);
+    assert_eq!(session.source_content_sha256(), source_sha);
+    assert_eq!(baseline.base, base);
+    assert_eq!(baseline.bytes(), baseline_bytes.as_slice());
+    assert_eq!(
+        baseline.content_sha256(),
+        format!("{:x}", Sha256::digest(&baseline_bytes))
+    );
 
     session.set_text(0, None, "revised").unwrap();
-    let saved = session.prepare("revised").unwrap();
+    let saved = session.prepare("compressed").unwrap();
+    assert_eq!(saved.base, base);
+    assert_ne!(saved.content_sha256(), baseline.content_sha256());
     let next = launch(saved.bytes(), 1);
     let reopened = DocxHandoff::open(&next, saved.bytes()).unwrap();
-    assert_eq!(
-        reopened.document().paragraphs().unwrap()[0].text(),
-        "revised"
-    );
+    let paragraphs = reopened.document().paragraphs().unwrap();
+    assert_eq!(paragraphs[0].text(), "revised");
+    assert_eq!(paragraphs[1].text(), "retained");
 }
 
 #[test]
@@ -324,6 +335,7 @@ fn lost_rollback_acknowledgement_cannot_turn_into_a_success() {
     let replay = DocxReceipt::decode(
         &json!({"versionId":12,"branchId":41,"replayed":true,"conflict":true}),
         ActorId::new(17).unwrap(),
+        VersionId::new(10).unwrap(),
     )
     .unwrap();
     let operation = OperationId([9; 16]);
@@ -340,7 +352,7 @@ fn lost_rollback_acknowledgement_cannot_turn_into_a_success() {
     ));
     let abort = || CommandOutcome::RolledBack(Rejection::Body(invalid()));
     assert!(matches!(
-        finish_save(abort(), None),
+        finish_save(abort(), None::<DocxReceipt>),
         CommandOutcome::RolledBack(_)
     ));
     assert!(matches!(
@@ -352,19 +364,36 @@ fn lost_rollback_acknowledgement_cannot_turn_into_a_success() {
 #[test]
 fn actual_v013_receipt_shapes_and_malformed_results() {
     let actor = ActorId::new(17).unwrap();
+    let base = VersionId::new(10).unwrap();
     for (class, conflict, branch) in [("accepted", false, None), ("branched", true, Some(41))] {
         let mut result = json!({"versionId":12,"branchId":branch,"replayed":false,"conflict":conflict,"responseClass":class});
-        let receipt = DocxReceipt::decode(&result, actor).unwrap();
+        let receipt = DocxReceipt::decode(&result, actor, base).unwrap();
+        for id in [9, 10] {
+            let mut stale = result.clone();
+            stale["versionId"] = json!(id);
+            assert!(DocxReceipt::decode(&stale, actor, base).is_err());
+            stale["replayed"] = json!(true);
+            assert!(DocxReceipt::decode(&stale, actor, base).is_err());
+        }
         assert_eq!(receipt.author_user_id, actor);
         assert_eq!(receipt.version_id.get(), 12);
         assert_eq!(receipt.response_class, class);
         assert_eq!(receipt.branch_id, branch);
         assert!(!receipt.replayed);
+        let mut inconsistent = result.clone();
+        inconsistent["branchId"] = if conflict { Value::Null } else { json!(41) };
+        assert!(DocxReceipt::decode(&inconsistent, actor, base).is_err());
+        inconsistent["replayed"] = json!(true);
+        inconsistent
+            .as_object_mut()
+            .unwrap()
+            .remove("responseClass");
+        assert!(DocxReceipt::decode(&inconsistent, actor, base).is_err());
         result.as_object_mut().unwrap().remove("responseClass");
-        assert!(DocxReceipt::decode(&result, actor).is_err());
+        assert!(DocxReceipt::decode(&result, actor, base).is_err());
         result["replayed"] = json!(true);
         assert_eq!(
-            DocxReceipt::decode(&result, actor).unwrap(),
+            DocxReceipt::decode(&result, actor, base).unwrap(),
             DocxReceipt {
                 replayed: true,
                 ..receipt
@@ -379,17 +408,19 @@ fn actual_v013_receipt_shapes_and_malformed_results() {
         ] {
             let mut bad = result.clone();
             bad[field] = value;
-            assert!(DocxReceipt::decode(&bad, actor).is_err());
+            assert!(DocxReceipt::decode(&bad, actor, base).is_err());
         }
     }
     assert!(DocxReceipt::decode(
-        &json!({"versionId":1,"branchId":null,"replayed":true,"conflict":true}),
-        actor
+        &json!({"versionId":12,"branchId":null,"replayed":true,"conflict":true}),
+        actor,
+        base
     )
     .is_err());
     assert!(DocxReceipt::decode(
-        &json!({"versionId":1,"replayed":true,"conflict":false}),
-        actor
+        &json!({"versionId":12,"replayed":true,"conflict":false}),
+        actor,
+        base
     )
     .is_err());
 }

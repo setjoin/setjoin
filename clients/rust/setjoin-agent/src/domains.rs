@@ -68,7 +68,7 @@ fn execute_api_json(
 
     if resp.status == 202 {
         let raw: Value = serde_json::from_slice(&resp.body)?;
-        return Ok(normalize_confirmation_required(&raw));
+        return normalize_confirmation_required(&raw);
     }
     if !(200..300).contains(&resp.status) {
         return Err(CliError::Api {
@@ -82,23 +82,34 @@ fn execute_api_json(
     Ok(serde_json::from_slice(&resp.body)?)
 }
 
-fn normalize_confirmation_required(raw: &Value) -> Value {
+fn normalize_confirmation_required(raw: &Value) -> Result<Value, CliError> {
     let pick = |snake: &str, camel: &str| -> Value {
         raw.get(snake)
             .or_else(|| raw.get(camel))
             .cloned()
             .unwrap_or(Value::Null)
     };
-    json!({
-        "status": raw.get("status").and_then(Value::as_str).unwrap_or("confirmation_required"),
-        "action_id": pick("action_id", "actionId"),
-        "confirm_url": pick("confirm_url", "confirmUrl"),
+    let action_id = pick("action_id", "actionId");
+    let confirm_url = pick("confirm_url", "confirmUrl");
+    if raw
+        .get("status")
+        .is_some_and(|s| s != "confirmation_required")
+        || [&action_id, &confirm_url, &raw["summary"]]
+            .iter()
+            .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err(CliError::Http("invalid confirmation response".into()));
+    }
+    Ok(json!({
+        "status": "confirmation_required",
+        "action_id": action_id,
+        "confirm_url": confirm_url,
         "expires_at": pick("expires_at", "expiresAt"),
         "summary": raw.get("summary").cloned().unwrap_or(Value::Null),
         "tool_name": pick("tool_name", "toolName"),
         "required_scope": pick("required_scope", "requiredScope"),
         "payload_sha256": pick("payload_sha256", "payloadSha256"),
-    })
+    }))
 }
 
 fn cmd_mail_search(client: &mut AuthedClient, args: &[String]) -> Result<Value, CliError> {
@@ -117,8 +128,8 @@ fn cmd_mail_search(client: &mut AuthedClient, args: &[String]) -> Result<Value, 
     insert_opt_str(&mut obj, "after", p.take_str(&["--after"]));
     insert_opt_str(&mut obj, "before", p.take_str(&["--before"]));
     insert_opt_i64(&mut obj, "mailboxId", p.take_i64(&["--mailbox-id"])?);
-    insert_opt_i32(&mut obj, "limit", p.take_i32(&["--limit"])?);
-    insert_opt_i32(&mut obj, "offset", p.take_i32(&["--offset"])?);
+    insert_opt_i32(&mut obj, "limit", p.take_limit()?);
+    insert_opt_i32(&mut obj, "offset", p.take_offset()?);
     p.ensure_empty()?;
     execute_api_json(
         client,
@@ -253,8 +264,8 @@ fn cmd_calendar_list(client: &mut AuthedClient, args: &[String]) -> Result<Value
     q.opt_str("after", p.take_str(&["--after", "--start"]));
     q.opt_str("before", p.take_str(&["--before", "--end"]));
     q.opt_str("query", p.take_str(&["--query", "-q"]));
-    q.opt_i32("limit", p.take_i32(&["--limit"])?);
-    q.opt_i32("offset", p.take_i32(&["--offset"])?);
+    q.opt_i32("limit", p.take_limit()?);
+    q.opt_i32("offset", p.take_offset()?);
     p.ensure_empty()?;
     execute_api_json(
         client,
@@ -313,7 +324,7 @@ fn cmd_calendar_propose_mutate(
 ) -> Result<Value, CliError> {
     let mut p = ArgBag::parse(args)?;
     let action = p
-        .take_str(&["--action"])
+        .take_choice("--action", &["create", "update", "delete", "cancel"])?
         .ok_or_else(|| CliError::InvalidArgs("calendar propose-mutate requires --action".into()))?;
     let mut obj = Map::new();
     obj.insert("action".into(), json!(action));
@@ -360,8 +371,8 @@ fn cmd_drive_search(client: &mut AuthedClient, args: &[String]) -> Result<Value,
     let mut obj = Map::new();
     insert_opt_str(&mut obj, "query", p.take_str(&["--query", "-q"]));
     insert_opt_i64(&mut obj, "spaceId", p.take_i64(&["--space-id"])?);
-    insert_opt_i32(&mut obj, "limit", p.take_i32(&["--limit"])?);
-    insert_opt_i32(&mut obj, "offset", p.take_i32(&["--offset"])?);
+    insert_opt_i32(&mut obj, "limit", p.take_limit()?);
+    insert_opt_i32(&mut obj, "offset", p.take_offset()?);
     p.ensure_empty()?;
     execute_api_json(
         client,
@@ -429,17 +440,20 @@ fn cmd_drive_share(client: &mut AuthedClient, args: &[String]) -> Result<Value, 
         .take_i64(&["--space-id"])?
         .ok_or_else(|| CliError::InvalidArgs("drive share requires --space-id".into()))?;
     let role = p
-        .take_str(&["--role"])
+        .take_choice("--role", &["manager", "editor", "viewer"])?
         .ok_or_else(|| CliError::InvalidArgs("drive share requires --role".into()))?;
     let mut obj = Map::new();
     obj.insert("spaceId".into(), json!(space_id));
     insert_opt_str(&mut obj, "folderNodeId", p.take_str(&["--folder-node-id"]));
-    insert_opt_str(&mut obj, "granteeEmail", p.take_str(&["--grantee-email"]));
-    insert_opt_i64(
-        &mut obj,
-        "granteeUserId",
-        p.take_i64(&["--grantee-user-id"])?,
-    );
+    let email = p.take_str(&["--grantee-email"]);
+    let user_id = p.take_i64(&["--grantee-user-id"])?;
+    if email.is_some() && user_id.is_some() {
+        return Err(CliError::InvalidArgs(
+            "pass either --grantee-email or --grantee-user-id, not both".into(),
+        ));
+    }
+    insert_opt_str(&mut obj, "granteeEmail", email);
+    insert_opt_i64(&mut obj, "granteeUserId", user_id);
     obj.insert("role".into(), json!(role));
     insert_opt_i32(&mut obj, "ttlSeconds", p.take_i32(&["--ttl-seconds"])?);
     p.ensure_empty()?;
@@ -472,8 +486,8 @@ fn cmd_chat_channels(client: &mut AuthedClient, args: &[String]) -> Result<Value
     let mut p = ArgBag::parse(args)?;
     let mut q = QueryBuilder::new();
     q.opt_str("query", p.take_str(&["--query", "-q"]));
-    q.opt_i32("limit", p.take_i32(&["--limit"])?);
-    q.opt_i32("offset", p.take_i32(&["--offset"])?);
+    q.opt_i32("limit", p.take_limit()?);
+    q.opt_i32("offset", p.take_offset()?);
     p.ensure_empty()?;
     execute_api_json(
         client,
@@ -489,7 +503,7 @@ fn cmd_chat_messages(client: &mut AuthedClient, args: &[String]) -> Result<Value
     let mut q = QueryBuilder::new();
     q.opt_i64("beforeSeq", p.take_i64(&["--before-seq"])?);
     q.opt_i64("aroundSeq", p.take_i64(&["--around-seq"])?);
-    q.opt_i32("limit", p.take_i32(&["--limit"])?);
+    q.opt_i32("limit", p.take_limit()?);
     p.ensure_empty()?;
     let path = q.finish(&format!(
         "/api/v1/agent/chat/channels/{}/messages",
@@ -501,7 +515,11 @@ fn cmd_chat_messages(client: &mut AuthedClient, args: &[String]) -> Result<Value
 fn cmd_chat_post_message(client: &mut AuthedClient, args: &[String]) -> Result<Value, CliError> {
     let mut p = ArgBag::parse(args)?;
     let mut obj = Map::new();
-    insert_opt_str(&mut obj, "action", p.take_str(&["--action"]));
+    insert_opt_str(
+        &mut obj,
+        "action",
+        p.take_choice("--action", &["post", "edit", "delete"])?,
+    );
     insert_opt_str(&mut obj, "channelId", p.take_str(&["--channel-id"]));
     insert_opt_str(&mut obj, "messageId", p.take_str(&["--message-id"]));
     insert_opt_str(
@@ -532,6 +550,7 @@ struct ArgBag {
     kv: Vec<(String, String)>,
     bare_flags: Vec<String>,
     positionals: Vec<String>,
+    duplicate: Option<String>,
 }
 
 impl ArgBag {
@@ -569,30 +588,36 @@ impl ArgBag {
             kv,
             bare_flags,
             positionals,
+            duplicate: None,
         })
     }
 
     fn take_str(&mut self, names: &[&str]) -> Option<String> {
-        let mut found = None;
-        self.kv.retain(|(k, v)| {
-            if names.contains(&k.as_str()) {
-                found = Some(v.clone());
-                false
-            } else {
-                true
-            }
-        });
-        found
+        let mut matches = self
+            .kv
+            .iter()
+            .enumerate()
+            .filter(|(_, (k, _))| names.contains(&k.as_str()));
+        let (index, _) = matches.next()?;
+        if let Some((_, (flag, _))) = matches.next() {
+            self.duplicate = Some(flag.clone());
+        }
+        Some(self.kv.remove(index).1)
+    }
+
+    fn take_choice(&mut self, flag: &str, choices: &[&str]) -> Result<Option<String>, CliError> {
+        let value = self.take_str(&[flag]);
+        if value.as_deref().is_some_and(|v| !choices.contains(&v)) {
+            return Err(CliError::InvalidArgs(format!("invalid {flag} value")));
+        }
+        Ok(value)
     }
 
     fn take_required_str(&mut self, names: &[&str], label: &str) -> Result<String, CliError> {
-        if let Some(v) = self.take_str(names) {
-            return Ok(v);
-        }
-        if !self.positionals.is_empty() {
-            return Ok(self.positionals.remove(0));
-        }
-        Err(CliError::InvalidArgs(format!("{label} is required")))
+        self.take_str(names)
+            .or_else(|| (!self.positionals.is_empty()).then(|| self.positionals.remove(0)))
+            .filter(|v| !matches!(v.trim(), "" | "." | ".."))
+            .ok_or_else(|| CliError::InvalidArgs(format!("{label} is required")))
     }
 
     fn take_multi(&mut self, names: &[&str]) -> Vec<String> {
@@ -642,6 +667,22 @@ impl ArgBag {
         }
     }
 
+    fn take_limit(&mut self) -> Result<Option<i32>, CliError> {
+        let limit = self.take_i32(&["--limit"])?;
+        if limit.is_some_and(|n| !(1..=25).contains(&n)) {
+            return Err(CliError::InvalidArgs("--limit must be 1..25".into()));
+        }
+        Ok(limit)
+    }
+
+    fn take_offset(&mut self) -> Result<Option<i32>, CliError> {
+        let offset = self.take_i32(&["--offset"])?;
+        if offset.is_some_and(|n| n < 0) {
+            return Err(CliError::InvalidArgs("--offset cannot be negative".into()));
+        }
+        Ok(offset)
+    }
+
     fn take_opt_bool(&mut self, names: &[&str]) -> Result<Option<bool>, CliError> {
         if let Some(s) = self.take_str(names) {
             return match s.trim().to_ascii_lowercase().as_str() {
@@ -665,6 +706,9 @@ impl ArgBag {
     }
 
     fn ensure_empty(&self) -> Result<(), CliError> {
+        if let Some(flag) = &self.duplicate {
+            return Err(CliError::InvalidArgs(format!("duplicate flag '{flag}'")));
+        }
         if let Some((k, _)) = self.kv.first() {
             return Err(CliError::InvalidArgs(format!("unknown flag '{k}'")));
         }
@@ -716,7 +760,9 @@ impl QueryBuilder {
 }
 
 fn encode_segment(raw: &str) -> String {
-    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+    url::form_urlencoded::byte_serialize(raw.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
 }
 
 fn parse_address_json(raw: &str) -> Value {

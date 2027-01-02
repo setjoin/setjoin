@@ -152,12 +152,15 @@ impl AuthServer {
         }
     }
 
-    /// Best-effort telemetry append via `ca_signin_log_append` (Go `PgxSignInRecorder`).
+    /// Best-effort telemetry on the explicit worker only.
     async fn record_ca_signin(
         &self,
         ctx: &setjoin_authz::policy::eval::Context,
         result: &setjoin_authz::policy::eval::Result,
     ) {
+        let Some(worker) = &self.ca_signin_worker else {
+            return;
+        };
         let mut row = json!({
             "user_id": ctx.user_id,
             "source_ip": ctx.source_ip,
@@ -180,10 +183,9 @@ impl AuthServer {
             row["would_decision"] = json!(result.would_decision);
         }
         let payload = row.to_string();
-        if let Err(err) = self
-            .app_pool
+        if let Err(err) = worker
             .run_autocommit_statement(
-                "SELECT ca_signin_log_append($1::text::jsonb)",
+                "SELECT public.ca_signin_log_append($1::text::jsonb)",
                 &[(&payload, setjoin_pg::Type::TEXT)],
             )
             .await
@@ -223,7 +225,7 @@ impl AuthServer {
         self.sign(&claims).map_err(|_| ())
     }
 
-    /// Evaluates CA once, records telemetry once via `ca_signin_log_append`, and
+    /// Evaluates CA once, attempts worker telemetry once via `ca_signin_log_append`, and
     /// returns `Ok(matched_policy_id)` or `Err(terminal_response)`.
     ///
     /// `step_up_in_progress` MUST be `true` only on a verified server-pending
@@ -236,7 +238,7 @@ impl AuthServer {
         step_up_in_progress: bool,
         pending_spec: Option<&PendingMint<'_>>,
         path: &str,
-    ) -> Result<i64, Response<Body>> {
+    ) -> AuthResult<i64> {
         if !ca_enabled {
             return Ok(0);
         }
@@ -254,7 +256,7 @@ impl AuthServer {
                     reply.headers_mut().insert("x-ca-correlation-id", hv);
                 }
             }
-            return Err(reply);
+            return Err(Box::new(reply));
         }
 
         if result.decision == "step_up" && !step_up_in_progress {
@@ -268,12 +270,12 @@ impl AuthServer {
             let Some(spec) = pending_spec else {
                 let mut reply = Self::failure(500, "token issue failed", path);
                 attach_cid(&mut reply);
-                return Err(reply);
+                return Err(Box::new(reply));
             };
             let Ok(mfa_token) = self.mint_mfa_pending(spec) else {
                 let mut reply = Self::failure(500, "token issue failed", path);
                 attach_cid(&mut reply);
-                return Err(reply);
+                return Err(Box::new(reply));
             };
             let mut reply = Self::json(
                 202,
@@ -288,7 +290,7 @@ impl AuthServer {
                 }),
             );
             attach_cid(&mut reply);
-            return Err(Self::threat_no_outcome(reply));
+            return Err(Box::new(Self::threat_no_outcome(reply)));
         }
 
         Ok(result.policy_id)
@@ -376,10 +378,10 @@ impl AuthServer {
         persist: &str,
         stay_signed_in: bool,
     ) -> Result<hyper::header::HeaderValue, hyper::header::InvalidHeaderValue> {
-        let max_age = match persist {
-            "never" => String::new(),
-            "user_choice" if !stay_signed_in => String::new(),
-            _ => format!(" Max-Age={};", self.config.access_seconds),
+        let max_age = if persist == "always" || (persist == "user_choice" && stay_signed_in) {
+            format!(" Max-Age={};", self.config.access_seconds)
+        } else {
+            String::new()
         };
         format!(
             "access_token={access}; Path=/;{max_age} HttpOnly;{} SameSite=Strict",
@@ -410,27 +412,32 @@ fn map_managed_compliance_to_claim(device_hash: &str, status: &str) -> Option<Va
 }
 
 fn parse_session_controls(raw: &str) -> (Option<i64>, String) {
-    let Ok(view) = serde_json::from_str::<Value>(raw) else {
+    let Ok(Value::Object(view)) = serde_json::from_str::<Value>(raw) else {
         return (Some(3600), "never".to_owned());
     };
-    let sif = view.get("sign_in_frequency").and_then(|v| {
-        if v.is_null() {
-            return None;
+    let sif = match view.get("sign_in_frequency") {
+        None | Some(Value::Null) => None,
+        Some(frequency) => {
+            let value = frequency.get("value").and_then(Value::as_i64);
+            let unit = frequency.get("unit").and_then(Value::as_str);
+            let seconds = match (value, unit) {
+                (Some(0), _) => Some(0),
+                (Some(n), Some("hours")) if n > 0 => n.checked_mul(3600),
+                (Some(n), Some("days")) if n > 0 => n.checked_mul(86400),
+                _ => None,
+            };
+            match seconds {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => return (Some(3600), "never".to_owned()),
+            }
         }
-        let value = v.get("value").and_then(Value::as_i64).filter(|n| *n > 0)?;
-        let unit = v.get("unit").and_then(Value::as_str)?;
-        match unit {
-            "hours" => value.checked_mul(3600),
-            "days" => value.checked_mul(86400),
-            _ => None,
-        }
-    });
-    let persist = view
-        .get("persistent_session")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("always")
-        .to_owned();
+    };
+    let persist = match view.get("persistent_session") {
+        None | Some(Value::Null) => "always",
+        Some(value) => value.as_str().unwrap_or("never"),
+    }
+    .to_owned();
     (sif, persist)
 }
 
@@ -488,10 +495,18 @@ mod tests {
             parse_session_controls(r#"{"sign_in_frequency":{"value":0,"unit":"hours"}}"#),
             (None, "always".to_owned())
         );
-        assert_eq!(
-            parse_session_controls("not-json"),
-            (Some(3600), "never".to_owned())
-        );
+        for raw in [
+            "not-json",
+            "[]",
+            r#"{"sign_in_frequency":{"value":1,"unit":"unknown"}}"#,
+            r#"{"sign_in_frequency":{"value":-1,"unit":"hours"}}"#,
+            r#"{"sign_in_frequency":{"value":9223372036854775807,"unit":"days"}}"#,
+        ] {
+            assert_eq!(
+                parse_session_controls(raw),
+                (Some(3600), "never".to_owned())
+            );
+        }
     }
 
     #[test]
@@ -542,6 +557,22 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(uc_true.contains("Max-Age=3600;"));
+        for raw in [
+            r#"{"persistent_session":"unknown"}"#,
+            r#"{"persistent_session":""}"#,
+            r#"{"persistent_session":true}"#,
+        ] {
+            let (_, persist) = parse_session_controls(raw);
+            for stay in [false, true] {
+                let cookie = server
+                    .access_cookie_header("tok", true, &persist, stay)
+                    .unwrap();
+                assert_eq!(
+                    cookie,
+                    "access_token=tok; Path=/; HttpOnly; Secure; SameSite=Strict"
+                );
+            }
+        }
         assert!(server
             .access_cookie_header("bad\r\nvalue", false, "always", false)
             .is_err());

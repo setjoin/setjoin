@@ -116,7 +116,7 @@ describe('SendConnectorEditor', () => {
 		await select('Routing mode', 'smart_host');
 		for (const host of ['', 'relay.example.org', 'relay..org:25', 'smtp://relay.example.org:25',
 			'*.example.org:25', 'relay.example.org:0', 'relay.example.org:65536',
-			'relay.example.org:2.5', 'relay.example.org:25/path', '[::::]:25']) {
+			'relay.example.org:2.5', 'relay.example.org:25/path', '[::::]:25', '[relay]@example.org:25']) {
 			await input(hostLabel, host);
 			await save();
 			expect(screen.getByRole('alert')).toHaveTextContent('host and port');
@@ -229,6 +229,21 @@ describe('SendConnectorEditor', () => {
 		expect(field('Connector name')).toHaveValue('Updated');
 		expect(field('Connector name')).toHaveFocus();
 		expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();
+	});
+
+	it('keeps a pending edit locked when the parent repeats the original connector', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onsave = vi.fn(() => pending.promise);
+		const { rerender } = render(Editor, { connector: connector(), onsave });
+		await input('Connector name', 'Updated');
+		await save();
+		await rerender({ connector: connector() });
+		expect(field('Connector name')).toHaveValue('Updated');
+		expect(field('Connector name')).toBeDisabled();
+		await fireEvent.submit(screen.getByRole('form'));
+		expect(onsave).toHaveBeenCalledOnce();
+		pending.resolve();
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Connector saved.'));
 	});
 
 	it('ignores a late completion after the parent opens another connector', async () => {

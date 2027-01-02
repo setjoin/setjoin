@@ -19,7 +19,7 @@ use crate::{
         encode_ephemeral, encode_ephemeral_dm, Sender, TokenBucket, EPHEMERAL_BUCKET,
         EPHEMERAL_REFILL,
     },
-    stream::{dial, listen, AnchorLookup, Bounds, PeerStream},
+    stream::{authorize_peer, dial, listen, AnchorLookup, Bounds, PeerStream},
     trust::{Anchor, Identity},
     wire::Hello,
 };
@@ -402,7 +402,16 @@ impl Service {
             self.drop_all();
             return;
         }
-        let peers = match (self.list_allow)().await {
+        let listed = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return,
+            result = (self.list_allow)() => result,
+        };
+        if !self.flags.federation_enabled() {
+            self.drop_all();
+            return;
+        }
+        let peers = match listed {
             Ok(p) => p,
             Err(e) => {
                 self.log.warn(format!(
@@ -563,7 +572,12 @@ impl Service {
             }
         };
         while !ctx.is_cancelled() {
-            let endpoint = match resolve_peer(self.resolver.as_ref(), &peer).await {
+            let resolved = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return,
+                result = resolve_peer(self.resolver.as_ref(), &peer) => result,
+            };
+            let endpoint = match resolved {
                 Ok(e) => e,
                 Err(e) => {
                     self.log.warn(format!(
@@ -575,7 +589,12 @@ impl Service {
                     continue;
                 }
             };
-            let anchor = match (self.anchor_lu)(peer.clone()).await {
+            let lookup = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return,
+                result = (self.anchor_lu)(peer.clone()) => result,
+            };
+            let anchor = match lookup {
                 Ok(Some(a)) => a,
                 other => {
                     let err = other.err().map(|e| e.to_string()).unwrap_or_default();
@@ -589,7 +608,7 @@ impl Service {
                 }
             };
             let hello = Hello::new(&self.cfg.local_domain);
-            let stream = match dial(
+            let dialed = match dial(
                 &ctx,
                 self.flags.as_ref(),
                 &endpoint,
@@ -600,7 +619,11 @@ impl Service {
             )
             .await
             {
-                Ok(s) => s,
+                Ok(s) => self.admit_dialed(&ctx, s).await,
+                Err(e) => Err(e),
+            };
+            let stream = match dialed {
+                Ok(stream) => stream,
                 Err(e) => {
                     self.log.warn(format!(
                         "federation: dial failed peer={peer} target={} port={} error={e}",
@@ -627,6 +650,29 @@ impl Service {
                 return;
             }
         }
+    }
+
+    // Anchor lookup includes disabled rows. Check local policy after the
+    // handshake, before exposing a sender or resetting retry backoff.
+    async fn admit_dialed(
+        &self,
+        ctx: &CancellationToken,
+        stream: PeerStream,
+    ) -> Result<PeerStream, FedError> {
+        let authorization = tokio::time::timeout(
+            self.cfg.bounds.lookup_authorize_timeout,
+            authorize_peer(self.db.as_ref(), &stream.domain, "dm"),
+        );
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => return Err(FedError::other("context canceled")),
+            result = authorization => result,
+        };
+        result.map_err(|_| FedError::other("federation: outbound authorization timed out"))??;
+        if !self.flags.federation_enabled() {
+            return Err(FedError::Disabled);
+        }
+        Ok(stream)
     }
 
     fn register_stream(&self, peer: &str, stream: &Arc<PeerStream>) {
@@ -680,10 +726,16 @@ impl Service {
             let rctx = rctx.clone();
             tokio::spawn(async move { me.relay_room_ephemeral(&rctx, &origin, &payload).await });
         }));
-        self.senders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(peer.clone(), sender.clone());
+        {
+            let mut senders = self
+                .senders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A superseded accept task can start after its replacement registered.
+            if !stream.is_closed() {
+                senders.insert(peer.clone(), sender.clone());
+            }
+        }
         let r = if stream.is_closed() {
             Err(FedError::other("federation: stream closed before run"))
         } else {
@@ -716,7 +768,7 @@ impl Service {
     /// Send one federated typing signal. OFF is a silent no-op; every send is
     /// throttled per peer first; no database writes, ever.
     pub async fn send_typing(&self, ctx: &CancellationToken, ch: &TypingChannel) {
-        if !self.flags.federation_enabled() {
+        if ctx.is_cancelled() || !self.flags.federation_enabled() {
             return;
         }
         if ch.room_id.is_empty() {
@@ -751,22 +803,22 @@ impl Service {
     /// never `federation_enqueue`; ephemeral bypasses the outbox rail.
     async fn fanout_ephemeral(
         &self,
-        _ctx: &CancellationToken,
+        ctx: &CancellationToken,
         room_id: &str,
         exclude: &str,
         payload: &[u8],
     ) {
-        let rows = match self
-            .db
-            .query(
+        let rows = match ctx
+            .run_until_cancelled(self.db.query(
                 "SELECT member_domain FROM federation_room_members
 		  WHERE room_id=$1 AND left_at IS NULL AND parked_at IS NULL AND member_domain <> $2",
                 &[(&room_id, Type::TEXT), (&exclude, Type::TEXT)],
-            )
+            ))
             .await
         {
-            Ok(r) => r,
-            Err(e) => {
+            None => return,
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
                 self.log.warn(format!(
                     "federation: ephemeral roster read failed error={e}"
                 ));
@@ -786,6 +838,9 @@ impl Service {
             }
         }
         for m in members {
+            if ctx.is_cancelled() {
+                return;
+            }
             self.send_ephemeral_to(&m, payload.to_vec()).await;
         }
     }
@@ -869,4 +924,251 @@ fn spawn_listener(
         }
     });
     first_attempt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::sync::atomic::AtomicBool;
+
+    struct PendingDb;
+    impl FedDb for PendingDb {
+        fn query<'a>(
+            &'a self,
+            _sql: &'a str,
+            _params: &'a [setjoin_pg::Param<'a>],
+        ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    fn pending_service() -> Arc<Service> {
+        let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("oracle/certs");
+        let identity = Identity::load(
+            certs.join("zulu.crt").to_str().unwrap(),
+            certs.join("zulu.key").to_str().unwrap(),
+        )
+        .unwrap();
+        Service::new(
+            Config::new("zulu.test"),
+            Arc::new(PendingDb),
+            Arc::new(AtomicBool::new(true)),
+            identity,
+            Logger::discard(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn disable_during_allowlist_read_evicts_even_on_lookup_error() {
+        for failed in [false, true] {
+            let mut service = pending_service();
+            let peer = "alpha.test";
+            let enabled = Arc::new(AtomicBool::new(true));
+            let inner = Arc::get_mut(&mut service).unwrap();
+            inner.flags = enabled.clone();
+            inner.list_allow = Arc::new(move || {
+                let enabled = enabled.clone();
+                Box::pin(async move {
+                    enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+                    if failed {
+                        return Err(FedError::other("allow-list unavailable"));
+                    }
+                    Ok(vec![AllowlistPeer {
+                        domain: peer.into(),
+                        scope: "dm".into(),
+                    }])
+                })
+            });
+            let stream = Arc::new(PeerStream::new(
+                peer,
+                Hello::new(peer),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            ));
+            service.register_stream(peer, &stream);
+            service.reconcile_once(&CancellationToken::new()).await;
+            assert!(stream.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_admission_refuses_withdrawn_peer_and_cancels_pending_check() {
+        struct Withdrawn;
+        impl FedDb for Withdrawn {
+            fn query<'a>(
+                &'a self,
+                sql: &'a str,
+                _params: &'a [setjoin_pg::Param<'a>],
+            ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+                assert_eq!(sql, "SELECT federation_peer_authorize($1,$2)");
+                Box::pin(async { Err("refused (SQLSTATE BZ203)".into()) })
+            }
+        }
+
+        let stream = || {
+            PeerStream::new(
+                "zz.test",
+                Hello::new("zz.test"),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            )
+        };
+        let mut service = pending_service();
+        let ctx = CancellationToken::new();
+        {
+            let mut check = std::pin::pin!(service.admit_dialed(&ctx, stream()));
+            assert!(check.as_mut().now_or_never().is_none());
+            ctx.cancel();
+            assert!(matches!(check.now_or_never(), Some(Err(_))));
+        }
+        Arc::get_mut(&mut service).unwrap().db = Arc::new(Withdrawn);
+        assert!(matches!(
+            service.admit_dialed(&CancellationToken::new(), stream()).await,
+            Err(FedError::NotAuthorized(peer)) if peer == "zz.test (scope dm)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_typing_skips_direct_and_spoke_writes() {
+        use crate::wire::{read_frame, KIND_EPHEMERAL};
+        use tokio::io::AsyncReadExt;
+
+        let service = pending_service();
+        let peer = "alpha.test";
+        let (writer, mut reader) = tokio::io::duplex(1024);
+        let stream = PeerStream::new(peer, Hello::new(peer), tokio::io::empty(), writer);
+        let live = CancellationToken::new();
+        let mut run = std::pin::pin!(service.wire_and_run(&live, stream));
+        assert!(run.as_mut().now_or_never().is_none());
+        let cancelled = live.child_token();
+        cancelled.cancel();
+        for room_id in ["", "room"] {
+            let channel = TypingChannel {
+                peer_domain: peer.into(),
+                remote_id: "bob@alpha.test".into(),
+                local_user_email: "alice@zulu.test".into(),
+                room_id: room_id.into(),
+                ..Default::default()
+            };
+            service.send_typing(&cancelled, &channel).await;
+            assert!(reader.read_u8().now_or_never().is_none());
+            service.send_typing(&live, &channel).await;
+            let frame = read_frame(&mut reader).now_or_never().unwrap().unwrap();
+            assert_eq!(frame.kind, KIND_EPHEMERAL);
+        }
+        live.cancel();
+        assert!(run.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_pending_typing_roster_read() {
+        let service = pending_service();
+        let ctx = CancellationToken::new();
+        let payload = encode_ephemeral("typing", "room");
+        let mut relay = std::pin::pin!(service.relay_room_ephemeral(&ctx, "alpha.test", &payload));
+        assert!(relay.as_mut().now_or_never().is_none());
+        ctx.cancel();
+        assert_eq!(relay.now_or_never(), Some(()));
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_allowlist_reconciliation() {
+        let service = pending_service();
+        let ctx = CancellationToken::new();
+        let mut reconcile = std::pin::pin!(service.reconcile_once(&ctx));
+        assert!(reconcile.as_mut().now_or_never().is_none());
+        ctx.cancel();
+        assert_eq!(reconcile.as_mut().now_or_never(), Some(()));
+    }
+
+    #[tokio::test]
+    async fn dialer_cancellation_interrupts_pending_srv_and_anchor_lookups() {
+        use crate::discover::{Srv, StaticResolver};
+
+        struct PendingResolver;
+        impl Resolver for PendingResolver {
+            fn lookup_srv<'a>(
+                &'a self,
+                _service: &'a str,
+                _proto: &'a str,
+                _name: &'a str,
+            ) -> BoxFut<'a, Result<Vec<Srv>, String>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let peer = "zz.test";
+        let resolved = StaticResolver(vec![(
+            peer.into(),
+            Srv {
+                target: "im.zz.test.".into(),
+                port: 7443,
+                priority: 0,
+                weight: 0,
+            },
+        )]);
+        let resolvers: [Arc<dyn Resolver>; 2] = [Arc::new(PendingResolver), Arc::new(resolved)];
+        for resolver in resolvers {
+            let mut service = pending_service();
+            Arc::get_mut(&mut service).unwrap().resolver = resolver;
+            let ctx = CancellationToken::new();
+            let mut dialer = std::pin::pin!(service.run_dialer(ctx.clone(), peer.into()));
+            assert!(dialer.as_mut().now_or_never().is_none());
+            ctx.cancel();
+            assert_eq!(dialer.as_mut().now_or_never(), Some(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_eviction_unregister_a_sender_blocked_on_initial_cursors() {
+        let service = pending_service();
+        let peer = "alpha.test";
+        for cancel in [true, false] {
+            let ctx = CancellationToken::new();
+            let stream = PeerStream::new(
+                peer,
+                Hello::new(peer),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            );
+            let mut run = std::pin::pin!(service.wire_and_run(&ctx, stream));
+            assert!(run.as_mut().now_or_never().is_none());
+            assert!(service.senders.lock().unwrap().contains_key(peer));
+            if cancel {
+                ctx.cancel();
+            } else {
+                assert!(service.close_stream(peer));
+            }
+            assert!(matches!(run.as_mut().now_or_never(), Some(Err(_))));
+            assert!(service.live_streams().is_empty());
+            assert!(service.senders.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn late_start_of_superseded_stream_preserves_current_sender() {
+        let service = pending_service();
+        let peer = "alpha.test";
+        let register = || {
+            let stream = Arc::new(PeerStream::new(
+                peer,
+                Hello::new(peer),
+                tokio::io::empty(),
+                tokio::io::sink(),
+            ));
+            service.register_stream(peer, &stream);
+            stream
+        };
+        let old = register();
+        let current = register();
+        let ctx = CancellationToken::new();
+        let mut run = std::pin::pin!(service.wire_and_run_registered(&ctx, current));
+        assert!(run.as_mut().now_or_never().is_none());
+        let live = service.senders.lock().unwrap()[peer].clone();
+        assert!(service.wire_and_run_registered(&ctx, old).await.is_err());
+        let remaining = service.senders.lock().unwrap().remove(peer);
+        assert!(remaining.is_some_and(|sender| same(&sender, &live)));
+    }
 }

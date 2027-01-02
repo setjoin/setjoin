@@ -271,6 +271,30 @@ async fn bot_process_delivers_partial_and_final_captions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_leaves_an_active_room_before_exit() {
+    let funasr = FakeFunasr::start("p", "f").await;
+    let sfu = FakeSfu::start(SfuOptions::default()).await;
+    let run = Run::start(sfu.url(), funasr.url()).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while sfu.observed.lock().unwrap().data.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("room must be publishing before shutdown");
+    run.proc.terminate();
+    let (code, _) = run.proc.finish().await;
+    assert_eq!(code, 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sfu.observed.lock().unwrap().left {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("SIGTERM must send a client Leave without a control stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_participant_info_defers_the_track_until_the_speaker_is_known() {
     captions(
         SfuOptions {
@@ -297,6 +321,27 @@ async fn server_initiated_leave_releases_the_room_without_a_stop_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn funasr_drop_reconnects_with_a_fresh_config_frame() {
     captions(SfuOptions::default(), true).await;
+}
+
+#[tokio::test]
+async fn validation_errors_omit_echoed_room_tokens_and_oversized_bodies() {
+    let oversized = std::str::from_utf8(&[b'x'; 8193]).unwrap();
+    for (body, expected) in [
+        (ROOM_TOKEN, "[redacted]"),
+        (oversized, "invalid LiveKit validation body"),
+    ] {
+        let livekit =
+            support::refusing_livekit::RefusingLiveKit::start("401 Unauthorized", body).await;
+        let funasr = FakeFunasr::start("p", "f").await;
+        let run = Run::start(livekit.url(), funasr.url()).await;
+        let events = run.finish().await;
+        let failure = events
+            .iter()
+            .find(|e| e["msg"] == "livekit connect failed")
+            .expect("validation error");
+        assert_eq!(failure["err"], expected);
+        assert_eq!(livekit.seen.lock().unwrap().len(), 2);
+    }
 }
 
 #[tokio::test]

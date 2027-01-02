@@ -1,8 +1,10 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { setLocale } from '$lib/i18n';
+import { setLocale, switchLocale, type Locale } from '$lib/i18n';
+import { pageTitle } from '$lib/nav/pageTitle';
+import { pdfLabels } from '$lib/pdf/labels';
 import { authGeneration, user } from '$lib/stores/auth';
 import { discoveryRevision, jmapSession, sessionResolved } from '$lib/stores/session';
 import type { JmapSession } from '$lib/types/jmap';
@@ -66,6 +68,44 @@ afterEach(() => {
 });
 
 describe('PdfSet viewer admission', () => {
+	it('uses Scheme B for the PdfSet sample, document and tab', async () => {
+		const languages = ['zh', 'en', 'de'] as const;
+		async function checkName(language: Locale) {
+			await switchLocale(language);
+			await tick();
+			const heading = screen.getByRole('heading', { level: 1 });
+			expect(heading).toBeVisible();
+			expect(heading).toHaveAccessibleName('PdfSet / 合集 PDF');
+			for (const path of ['/pdf', '/pdf/']) {
+				expect(pageTitle(path)).toBe('PdfSet / 合集 PDF · Setjoin');
+			}
+		}
+
+		const sample = openPage(true);
+		for (const language of languages) {
+			await checkName(language);
+			const labels = pdfLabels[language];
+			const rail = screen.getByRole('region', { name: labels.rail });
+			expect(within(rail).getAllByRole('button')[0]).toHaveAttribute('aria-current', 'page');
+			expect(button(labels.undo)).toBeDisabled();
+			expect(sample.container.querySelector('canvas, iframe, object, embed')).toBeNull();
+		}
+		await sample.unmount();
+
+		const pdf = context();
+		const viewer = openPage(true, pdf);
+		for (const language of languages) {
+			await checkName(language);
+			expect(screen.queryByRole('region', { name: pdfLabels[language].rail })).toBeNull();
+			expect(screen.getByRole('heading', { name: pageLabels[language].summary })).toBeVisible();
+			for (const action of ['deleteVersion', 'overwrite', 'exportCopy', 'commitCopy'] as const) {
+				expect(button(pageLabels[language][action])).toBeEnabled();
+				expect(pdf.request?.[action]).not.toHaveBeenCalled();
+			}
+		}
+		await viewer.unmount();
+	});
+
 	it.each([undefined, false])('keeps an app grant separate from viewer opt-in (%s)', flag => {
 		const { container } = openPage(flag, context());
 		expect(screen.getByText(/PDF viewer disabled/)).toBeVisible();

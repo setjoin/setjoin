@@ -29,7 +29,7 @@ use crate::model::{
     CandidateQuery, DocCorpus, DocumentKey, EngineHealth, NormalizedQuery, ScopeHint, SearchEngine,
     SearchError, SearchTier, SearchVisibility, MAX_CANDIDATE_LIMIT,
 };
-use crate::pipeline::SearchPipelineDb;
+use crate::pipeline::{chat_revision_doc_id, SearchPipelineDb};
 use crate::tantivy_engine::TantivySearchEngine;
 use crate::tier1_pg::escape_like_pattern;
 use jiff::Timestamp;
@@ -84,8 +84,8 @@ pub enum SearchPurgeEvictPayload {
 impl SearchPurgeEvictPayload {
     /// Convert payload into concrete [`DocumentKey`]s for physical eviction & compaction.
     pub fn into_document_keys(self) -> Result<Vec<DocumentKey>, SearchError> {
-        match self {
-            Self::Batch { keys } => Ok(keys),
+        let mut keys = match self {
+            Self::Batch { keys } => keys,
             Self::Single {
                 corpus,
                 scope_id,
@@ -136,9 +136,39 @@ impl SearchPurgeEvictPayload {
                         sub_id,
                     },
                 };
-                Ok(vec![key])
+                vec![key]
+            }
+        };
+        if keys.iter().any(|key| {
+            matches!(
+                key,
+                DocumentKey::MailAttachment { sub_id, .. } | DocumentKey::DriveFile { sub_id, .. }
+                    if *sub_id <= 0
+            )
+        }) {
+            return Err(SearchError::Internal(
+                "purge requires a positive attachment or version ID".to_owned(),
+            ));
+        }
+        // A chat message's edited-away text lives in a separate compliance document.
+        let mut revisions = Vec::new();
+        let mut seen = HashSet::new();
+        for key in &keys {
+            let DocumentKey::Chat { channel_id, id } = *key else {
+                continue;
+            };
+            if id > 0 {
+                revisions.push((channel_id, chat_revision_doc_id(id)));
+            } else {
+                seen.insert((channel_id, id));
             }
         }
+        for (channel_id, id) in revisions {
+            if seen.insert((channel_id, id)) {
+                keys.push(DocumentKey::Chat { channel_id, id });
+            }
+        }
+        Ok(keys)
     }
 }
 
@@ -737,7 +767,8 @@ impl EdiscoverySearchExecutor {
         let date_to = parsed.date_to;
         let mailbox_ids = parsed.mailbox_ids.clone();
 
-        let where_clause = "WHERE ($1::boolean = false OR ( \
+        let sql = "SELECT m.id, count(*) OVER () FROM public.messages m \
+            WHERE ($1::boolean = false OR ( \
                 m.subject_tsv @@ websearch_to_tsquery('simple', $2) \
                 OR m.from_tsv @@ websearch_to_tsquery('simple', $2) \
                 OR (m.crypto_type IS DISTINCT FROM 'smime-encrypted' \
@@ -769,9 +800,11 @@ impl EdiscoverySearchExecutor {
             AND ($4::text IS NULL OR lower(coalesce(m.from_addr, '')) LIKE $4 ESCAPE '\\') \
             AND ($5::timestamptz IS NULL OR m.received_at >= $5) \
             AND ($6::timestamptz IS NULL OR m.received_at <= $6) \
-            AND ($7::bigint[] IS NULL OR m.mailbox_id = ANY($7::bigint[]))";
+            AND ($7::bigint[] IS NULL OR m.mailbox_id = ANY($7::bigint[])) \
+            ORDER BY m.received_at DESC, m.id DESC LIMIT $9";
 
-        let params: [Param<'_>; 8] = [
+        let limit = MAX_PERSISTED_RESULTS as i64;
+        let params: [Param<'_>; 9] = [
             (&has_kw, Type::BOOL),
             (&raw_kw, Type::TEXT),
             (&token_pats, Type::TEXT_ARRAY),
@@ -780,20 +813,11 @@ impl EdiscoverySearchExecutor {
             (&date_to, Type::TIMESTAMPTZ),
             (&mailbox_ids, Type::INT8_ARRAY),
             (&use_token_like, Type::BOOL),
+            (&limit, Type::INT8),
         ];
 
-        let count_sql = format!("SELECT count(*)::bigint FROM public.messages m {where_clause}");
-        let count_rows = self.db.query_typed(&count_sql, &params).await?;
-        let total: i64 = count_rows
-            .first()
-            .map(|r| col(r, 0))
-            .transpose()?
-            .unwrap_or(0);
-
-        let ids_sql = format!(
-            "SELECT m.id FROM public.messages m {where_clause} ORDER BY m.received_at DESC, m.id DESC LIMIT {MAX_PERSISTED_RESULTS}"
-        );
-        let id_rows = self.db.query_typed(&ids_sql, &params).await?;
+        let id_rows = self.db.query_typed(sql, &params).await?;
+        let total: i64 = id_rows.first().map(|r| col(r, 1)).transpose()?.unwrap_or(0);
         let mut ids = Vec::with_capacity(id_rows.len());
         for row in &id_rows {
             ids.push(col(row, 0)?);
@@ -939,6 +963,17 @@ fn tokenized_like_patterns(raw_kw: &str) -> Vec<String> {
 }
 
 fn parse_ediscovery_query(val: &serde_json::Value) -> Result<ParsedEdiscoveryQuery, SearchError> {
+    if !val.is_object() {
+        return Err(SearchError::Internal("invalid eDiscovery query".to_owned()));
+    }
+    for field in ["keywords", "kql", "fromAddr", "dateFrom", "dateTo"] {
+        if val
+            .get(field)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err(SearchError::Internal(format!("invalid eDiscovery {field}")));
+        }
+    }
     let keywords = val
         .get("keywords")
         .and_then(serde_json::Value::as_str)
@@ -975,19 +1010,20 @@ fn parse_ediscovery_query(val: &serde_json::Value) -> Result<ParsedEdiscoveryQue
                 .map_err(|e| SearchError::Internal(format!("invalid dateTo {s:?}: {e}")))
         })
         .transpose()?;
+    // Only omission means unrestricted. Never discard or round a supplied ID.
     let mailbox_ids = val
         .get("mailboxIds")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_f64().map(|f| f as i64))
-                        .filter(|n| *n > 0)
-                })
-                .collect::<Vec<_>>()
+        .map(|value| {
+            let invalid = || SearchError::Internal("invalid eDiscovery mailboxIds".to_owned());
+            value
+                .as_array()
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(invalid)?
+                .iter()
+                .map(|id| id.as_i64().filter(|n| *n > 0).ok_or_else(invalid))
+                .collect::<Result<Vec<_>, _>>()
         })
-        .filter(|v| !v.is_empty());
+        .transpose()?;
 
     Ok(ParsedEdiscoveryQuery {
         keywords,
@@ -1014,4 +1050,140 @@ fn col<T: for<'a> tokio_postgres::types::FromSql<'a>>(
 ) -> Result<T, SearchError> {
     row.try_get(idx)
         .map_err(|e| SearchError::Database(format!("ediscovery column {idx} decode failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn tier1_total_and_ids_share_one_read_even_without_matches() -> Result<(), SearchError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EmptyMailbox(AtomicUsize);
+        impl SearchPipelineDb for EmptyMailbox {
+            fn query_typed<'a>(
+                &'a self,
+                _sql: &'a str,
+                _params: &'a [Param<'a>],
+            ) -> crate::BoxFuture<'a, Result<Vec<Row>, SearchError>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let db = Arc::new(EmptyMailbox(AtomicUsize::new(0)));
+        let executor = EdiscoverySearchExecutor::new(db.clone(), None);
+        let query = parse_ediscovery_query(&json!({"mailboxIds": [7], "keywords": "invoice"}))?;
+        let (ids, total) = executor.run_tier1_pg_search(&query).await?;
+        assert!(ids.is_empty());
+        assert_eq!(total, 0);
+        assert_eq!(db.0.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_purge_includes_revision_once_in_the_same_channel() -> Result<(), SearchError> {
+        let message = DocumentKey::Chat {
+            channel_id: 7,
+            id: 42,
+        };
+        let revision = DocumentKey::Chat {
+            channel_id: 7,
+            id: chat_revision_doc_id(42),
+        };
+        let single = SearchPurgeEvictPayload::Single {
+            corpus: "chat".to_owned(),
+            scope_id: 7,
+            entity_id: 42,
+            sub_id: 0,
+            received_at: None,
+        };
+        assert_eq!(
+            single.into_document_keys()?,
+            [message.clone(), revision.clone()]
+        );
+
+        let scheduled = DocumentKey::Chat {
+            channel_id: 7,
+            id: -9,
+        };
+        let mut keys = vec![
+            message,
+            revision,
+            scheduled,
+            DocumentKey::Chat {
+                channel_id: 8,
+                id: 42,
+            },
+        ];
+        let batch = SearchPurgeEvictPayload::Batch { keys: keys.clone() };
+        keys.push(DocumentKey::Chat {
+            channel_id: 8,
+            id: chat_revision_doc_id(42),
+        });
+        assert_eq!(batch.into_document_keys()?, keys);
+        Ok(())
+    }
+
+    #[test]
+    fn purge_rejects_missing_or_nonpositive_child_ids_before_eviction() {
+        for corpus in ["mail_attachment", "drive_file"] {
+            let mut raw = json!({
+                "corpus": corpus, "scope_id": 7, "entity_id": 8,
+                "received_at": "2025-01-01T00:00:00Z"
+            });
+            let decode = |value| {
+                serde_json::from_value::<SearchPurgeEvictPayload>(value)
+                    .expect("purge payload")
+                    .into_document_keys()
+            };
+            assert!(decode(raw.clone()).is_err());
+            raw["sub_id"] = json!(9);
+            let keys = decode(raw).expect("valid child");
+            let mut batch = json!({"keys": keys});
+            assert_eq!(decode(batch.clone()), Ok(keys));
+            let child = if corpus == "mail_attachment" {
+                "MailAttachment"
+            } else {
+                "DriveFile"
+            };
+            batch["keys"][0][child]["sub_id"] = json!(-1);
+            assert!(decode(batch).is_err());
+        }
+    }
+
+    #[test]
+    fn saved_search_requires_exact_positive_mailbox_ids() -> Result<(), SearchError> {
+        assert_eq!(parse_ediscovery_query(&json!({}))?.mailbox_ids, None);
+        let scoped = json!({"mailboxIds": [7, i64::MAX]});
+        assert_eq!(
+            parse_ediscovery_query(&scoped)?.mailbox_ids,
+            Some(vec![7, i64::MAX])
+        );
+        for ids in [
+            json!(null),
+            json!(7),
+            json!([]),
+            json!([0]),
+            json!([-1]),
+            json!(["7"]),
+            json!([7, null]),
+            json!([7, 8.5]),
+            json!([u64::MAX]),
+        ] {
+            let query = json!({"mailboxIds": ids, "keywords": "invoice"});
+            assert!(parse_ediscovery_query(&query).is_err(), "{query}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_saved_filters_cannot_become_an_unfiltered_scan() {
+        assert!(parse_ediscovery_query(&json!([])).is_err());
+        for field in ["keywords", "kql", "fromAddr", "dateFrom", "dateTo"] {
+            assert!(parse_ediscovery_query(&json!({(field): []})).is_err());
+        }
+    }
 }

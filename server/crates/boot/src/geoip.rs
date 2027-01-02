@@ -65,11 +65,14 @@ fn open(path: &Path, cache: bool, pin: &str) -> Result<CountryDb, String> {
     CountryDb::from_bytes(std::fs::read(path).map_err(|e| e.to_string())?, cache, pin)
 }
 
+fn same_download_origin(first: &reqwest::Url, next: &reqwest::Url) -> bool {
+    first.origin() == next.origin()
+}
+
 async fn download(path: &Path, pin: &str) -> Result<(), String> {
     use futures_util::StreamExt;
     use jiff::{civil::Date, tz::TimeZone, Span, Timestamp};
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let parent = path.parent().ok_or("GeoIP path has no parent")?;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -84,10 +87,8 @@ async fn download(path: &Path, pin: &str) -> Result<(), String> {
                 return attempt.error("geoip: stopped after 3 redirects");
             }
             if let Some(first) = attempt.previous().first() {
-                if attempt.url().host_str() != first.host_str()
-                    || attempt.url().port() != first.port()
-                {
-                    return attempt.error("geoip: refusing off-host redirect");
+                if !same_download_origin(first, attempt.url()) {
+                    return attempt.error("geoip: refusing cross-origin redirect");
                 }
             }
             attempt.follow()
@@ -131,14 +132,12 @@ async fn download(path: &Path, pin: &str) -> Result<(), String> {
                 }
             }
             CountryDb::from_bytes(bytes.clone(), true, pin)?;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| e.to_string())?;
-            file.write_all(&bytes).map_err(|e| e.to_string())
+            match publish_cache(path, &bytes) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open(path, true, pin).map(|_| ())
+                }
+                result => result.map_err(|e| e.to_string()),
+            }
         }
         .await;
         match attempt {
@@ -147,4 +146,60 @@ async fn download(path: &Path, pin: &str) -> Result<(), String> {
         }
     }
     Err(last)
+}
+
+fn publish_cache(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use ring::rand::SecureRandom;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut nonce = [0; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| std::io::Error::other("GeoIP cache name generation failed"))?;
+    let staging = path.with_file_name(format!(".geoip-{:032x}", u128::from_ne_bytes(nonce)));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)?;
+    // Publish complete bytes without replacing a concurrent boot's cache.
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| std::fs::hard_link(&staging, path));
+    result.and(std::fs::remove_file(staging))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publish_cache;
+    use std::fs;
+
+    #[test]
+    fn geoip_redirects_preserve_https_origin() {
+        let first = reqwest::Url::parse("https://geo.example.org/db").unwrap();
+        for (target, allowed) in [
+            ("https://geo.example.org:443/latest", true),
+            ("http://geo.example.org/latest", false),
+            ("https://geo.example.org:8443/latest", false),
+            ("https://other.example.org/latest", false),
+        ] {
+            let next = reqwest::Url::parse(target).unwrap();
+            assert_eq!(super::same_download_origin(&first, &next), allowed);
+        }
+    }
+
+    #[test]
+    fn late_geoip_download_preserves_the_first_complete_cache() {
+        let dir = std::env::temp_dir().join(format!("boot-geoip-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("cache.mmdb");
+        publish_cache(&path, b"first complete cache").unwrap();
+        let late = publish_cache(&path, b"late").unwrap_err();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(late.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(bytes, b"first complete cache");
+    }
 }

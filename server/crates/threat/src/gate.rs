@@ -64,12 +64,24 @@ impl RateLimitedLog {
     }
 
     fn emit(&self, msg: &str, sqlstate: &str) {
-        if let Some(suppressed) = self.try_emit_at(monotonic_ms()) {
-            if suppressed > 0 {
-                eprintln!("threat gate: {msg} (sqlstate={sqlstate}, suppressed={suppressed})");
-            } else {
-                eprintln!("threat gate: {msg} (sqlstate={sqlstate})");
-            }
+        self.emit_at(monotonic_ms(), std::io::stderr(), msg, sqlstate);
+    }
+
+    fn emit_at(&self, now_ms: u64, mut out: impl std::io::Write, msg: &str, sqlstate: &str) {
+        let Some(suppressed) = self.try_emit_at(now_ms) else {
+            return;
+        };
+        let written = if suppressed > 0 {
+            writeln!(
+                out,
+                "threat gate: {msg} (sqlstate={sqlstate}, suppressed={suppressed})"
+            )
+        } else {
+            writeln!(out, "threat gate: {msg} (sqlstate={sqlstate})")
+        };
+        if written.is_err() {
+            self.suppressed
+                .fetch_add(suppressed.saturating_add(1), Ordering::Relaxed);
         }
     }
 }
@@ -98,6 +110,14 @@ pub struct ConnectionMeta {
     pub protocol: String,
     pub user_agent: String,
     pub country: String,
+}
+impl ConnectionMeta {
+    fn counter_ip(&self) -> std::borrow::Cow<'_, str> {
+        match self.source_ip.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => ip.to_canonical().to_string().into(),
+            Err(_) => self.source_ip.as_str().into(),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreatAction {
@@ -342,19 +362,23 @@ impl Gate {
             &meta.protocol
         }
     }
+    fn rate_key(&self, meta: &ConnectionMeta) -> String {
+        format!("auth:{}:{}", self.protocol(meta), meta.counter_ip())
+    }
     fn keys(&self, meta: &ConnectionMeta) -> Vec<String> {
         let lowered = setjoin_authz::address::lower(&meta.username);
         let name = bounded_name(&lowered);
+        let ip = meta.counter_ip();
         vec![
-            format!("ip:{}", meta.source_ip),
+            format!("ip:{ip}"),
             format!("user:{name}"),
-            format!("ip_user:{}:{name}", meta.source_ip),
+            format!("ip_user:{ip}:{name}"),
         ]
     }
     /// Keys `lockout_check` reads: all three, or only `ip:` without a username.
     fn check_keys(&self, meta: &ConnectionMeta) -> Vec<String> {
         if meta.username.is_empty() {
-            vec![format!("ip:{}", meta.source_ip)]
+            vec![format!("ip:{}", meta.counter_ip())]
         } else {
             self.keys(meta)
         }
@@ -512,7 +536,7 @@ impl Gate {
                         .run_autocommit_statement(
                             "SELECT lockout_arm($1,$2)",
                             &[
-                                (&format!("ip:{}", meta.source_ip), Type::TEXT),
+                                (&format!("ip:{}", meta.counter_ip()), Type::TEXT),
                                 (&self.config.spray_lockout_mins, Type::INT4),
                             ],
                         )
@@ -583,7 +607,7 @@ impl Gate {
             }
         }
         if self.enabled("feature.rate_limit") {
-            let key = format!("auth:{}:{}", self.protocol(meta), meta.source_ip);
+            let key = self.rate_key(meta);
             let count = self.pool.run_autocommit_query("INSERT INTO rate_limit_counters(key,count,window_start) VALUES($1,1,now()) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN 1 ELSE rate_limit_counters.count+1 END, window_start=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN now() ELSE rate_limit_counters.window_start END RETURNING count",&[(&key,Type::TEXT)]).await
                 .map_err(|e| sqlstate_of(&e).to_owned())
                 .and_then(|r| {
@@ -828,7 +852,7 @@ impl ThreatGate for Gate {
         Box::pin(async move {
             self.attempt(m, "failure").await;
             if !m.source_ip.is_empty() {
-                let ip_key = format!("ip:{}", m.source_ip);
+                let ip_key = format!("ip:{}", m.counter_ip());
                 if let Err(e) = self
                     .worker
                     .record
@@ -921,10 +945,16 @@ fn lockout_delay(secs: f64) -> Duration {
 }
 
 pub fn mask_ip(ip: &str) -> String {
-    let ip = ip
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.to_canonical().to_string())
-        .unwrap_or_else(|_| ip.into());
+    use std::net::{IpAddr, Ipv6Addr};
+
+    let ip = match ip.parse::<IpAddr>().map(|addr| addr.to_canonical()) {
+        Ok(IpAddr::V6(addr)) => {
+            let [a, b, c, ..] = addr.segments();
+            return Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0).to_string();
+        }
+        Ok(IpAddr::V4(addr)) => addr.to_string(),
+        Err(_) => ip.to_owned(),
+    };
     let parts: Vec<_> = ip.split('.').collect();
     if parts.len() == 4 {
         return format!("{}.{}.{}.0", parts[0], parts[1], parts[2]);
@@ -987,8 +1017,11 @@ impl Config {
             ("CAPTCHA_ENABLED", "captcha.enabled", "captcha"),
             ("TARPIT_ENABLED", "tarpit.enabled", "tarpit"),
         ] {
-            let enabled = get(env, path)
-                .is_none_or(|v| matches!(v.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True"));
+            let enabled = match get(env, path).as_deref() {
+                None | Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
+                Some("0" | "f" | "F" | "false" | "FALSE" | "False") => false,
+                Some(_) => return Err(format!("invalid {env}")),
+            };
             c.overrides.insert(format!("feature.{key}"), enabled);
         }
         let number = |env: &str, path: &str, default: i32, max: i32| -> Result<i32, String> {
@@ -1066,18 +1099,7 @@ fn client_type<'a>(protocol: &'a str, agent: &str, post: bool) -> &'a str {
         "imap" | "smtp" if post => "legacy",
         "imap" | "smtp" | "caldav" => protocol,
         "carddav" => "caldav",
-        "http" => {
-            let agent = agent.to_lowercase();
-            if agent.contains("mozilla")
-                && ["mobile", "iphone", "android"]
-                    .iter()
-                    .any(|v| agent.contains(v))
-            {
-                "mobile"
-            } else {
-                "web"
-            }
-        }
+        "http" => setjoin_authz::policy::http_client_type(agent),
         _ => "web",
     }
 }
@@ -1085,6 +1107,75 @@ fn client_type<'a>(protocol: &'a str, agent: &str, post: bool) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threat_toggle_settings_require_explicit_booleans() {
+        let defaults = Config::from_lookup(&|_, _| None).unwrap();
+        for (env, key) in [
+            ("THREAT_FEED_ENABLED", "feature.threat_feed"),
+            ("GEO_BLOCK_ENABLED", "feature.geo_block"),
+            ("SPRAY_DETECT_ENABLED", "feature.spray_detect"),
+            ("CAPTCHA_ENABLED", "feature.captcha"),
+            ("TARPIT_ENABLED", "feature.tarpit"),
+        ] {
+            assert!(defaults.overrides[key]);
+            let parse = |value: &str| {
+                Config::from_lookup(&|name, _| (name == env).then(|| value.to_owned()))
+            };
+            for invalid in ["", "treu", "false ", "2"] {
+                assert_eq!(parse(invalid).err(), Some(format!("invalid {env}")));
+            }
+            for value in ["1", "t", "T", "true", "TRUE", "True"] {
+                assert!(parse(value).unwrap().overrides[key]);
+            }
+            for value in ["0", "f", "F", "false", "FALSE", "False"] {
+                assert!(!parse(value).unwrap().overrides[key]);
+            }
+        }
+    }
+
+    #[test]
+    fn ipv6_spellings_share_rate_and_lockout_keys() {
+        let gate = gate();
+        let mut peer = meta("alice@example.test");
+        peer.source_ip = "2001:db8::7".into();
+        let keys = gate.keys(&peer);
+        let rate = gate.rate_key(&peer);
+        assert_eq!(rate, "auth:ldap:2001:db8::7");
+        assert_eq!(keys[0], "ip:2001:db8::7");
+        assert_eq!(keys[2], "ip_user:2001:db8::7:alice@example.test");
+
+        peer.source_ip = "2001:0DB8:0:0:0:0:0:0007".into();
+        assert_eq!(gate.rate_key(&peer), rate);
+        assert_eq!(gate.check_keys(&peer), keys);
+        peer.username.clear();
+        assert_eq!(gate.check_keys(&peer), keys[..1]);
+
+        peer.source_ip = "2001:db8::8".into();
+        assert_ne!(gate.rate_key(&peer), rate);
+        assert_ne!(gate.check_keys(&peer)[0], keys[0]);
+    }
+
+    #[test]
+    fn mapped_ipv4_shares_rate_and_lockout_keys_with_ipv4() {
+        let gate = gate();
+        let mut peer = meta("alice@example.test");
+        peer.source_ip = "192.0.2.1".into();
+        let keys = gate.keys(&peer);
+        for protocol in ["imap", "smtp", "ldap"] {
+            peer.protocol = protocol.into();
+            let rate = gate.rate_key(&peer);
+            assert_eq!(rate, format!("auth:{protocol}:192.0.2.1"));
+            for ip in ["::ffff:192.0.2.1", "::ffff:c000:201"] {
+                let mut mapped = peer.clone();
+                mapped.source_ip = ip.into();
+                assert_eq!(gate.rate_key(&mapped), rate);
+                assert_eq!(gate.check_keys(&mapped), keys);
+                mapped.username.clear();
+                assert_eq!(gate.check_keys(&mapped), keys[..1]);
+            }
+        }
+    }
 
     #[test]
     fn lockout_keys_bound_long_names_and_keep_short_ones() {
@@ -1152,6 +1243,15 @@ mod tests {
         let keys = gate.keys(&m);
         assert_eq!(keys[1], format!("user:{}", bounded_name(&"ⱥ".repeat(127))));
         assert_eq!(gate.check_keys(&m), keys);
+    }
+
+    #[test]
+    fn fingerprints_mask_ipv6_segments_across_zero_compression() {
+        for ip in ["2001:db8::1", "2001:db8:0:1::2", "2001:db8:0:0:0:0:0:3"] {
+            assert_eq!(stored_fingerprint("Browser", ip), "Browser|2001:db8::");
+        }
+        assert_eq!(mask_ip("2001:db8:1::3"), "2001:db8:1::");
+        assert_eq!(mask_ip("::ffff:192.0.2.7"), "192.0.2.0");
     }
 
     #[test]
@@ -1423,5 +1523,23 @@ mod tests {
         assert_eq!(log.try_emit_at(4_999), None);
         assert_eq!(log.try_emit_at(5_000), Some(2));
         assert_eq!(log.try_emit_at(10_000), Some(0));
+    }
+
+    #[test]
+    fn rate_limited_log_preserves_counts_and_throttles_after_write_failure() {
+        let log = RateLimitedLog::new(5_000);
+        let mut full: &mut [u8] = &mut [];
+        let mut out = Vec::new();
+        log.emit_at(0, &mut full, "rate limit unavailable", "timeout");
+        log.emit_at(1, &mut out, "rate limit unavailable", "timeout");
+        log.emit_at(5_000, &mut full, "rate limit unavailable", "timeout");
+        log.emit_at(9_999, &mut out, "rate limit unavailable", "timeout");
+        assert!(out.is_empty());
+        log.emit_at(10_000, &mut out, "rate limit unavailable", "timeout");
+        assert_eq!(
+            out.as_slice(),
+            b"threat gate: rate limit unavailable (sqlstate=timeout, suppressed=4)\n"
+        );
+        assert_eq!(log.try_emit_at(15_000), Some(0));
     }
 }

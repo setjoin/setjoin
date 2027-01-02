@@ -77,6 +77,20 @@ if SMOKE_PORT=38721 SMOKE_ATTEMPTS=1 bash "$root/scripts/ci/smoke-rust-floor.sh"
 fi
 grep -q 'gateway health check failed' "$tmp/log"
 
+# curl still writes the HTTP status after a truncated response (exit 18).
+cat > "$tmp/curl" <<'EOF'
+#!/usr/bin/env bash
+touch "$CURL_CALLED"
+printf 'ok\n200'
+exit 18
+EOF
+chmod +x "$tmp/curl"
+rc=0
+PATH="$tmp:$PATH" CURL_CALLED="$tmp/called" SMOKE_ATTEMPTS=1 \
+  bash "$root/scripts/ci/smoke-rust-floor.sh" "$tmp/gateway" >"$tmp/log" 2>&1 || rc=$?
+[[ "$rc" == 1 && -f "$tmp/called" ]]
+grep -q 'gateway health check failed' "$tmp/log"
+
 # A healthy gateway emitting the current comma-free listening banner passes smoke.
 cat > "$tmp/gateway" <<'EOF'
 #!/usr/bin/env bash

@@ -3,7 +3,7 @@
 --        future state→BZ011, missing mailbox→BZ006, resync sentinel→BZ011,
 --        soft maxChanges cap never splits a state_seq group.
 BEGIN;
-SELECT plan(10);
+SELECT plan(14);
 
 -- Test domain for isolated mailbox ids that don't collide with mk_account() seq
 INSERT INTO domains (name, is_local) VALUES ('ectest.local', TRUE)
@@ -78,6 +78,35 @@ SELECT is(
 SELECT is(
   (jmap_email_changes(901,'0',1)->'hasMoreChanges')::text, 'true',
   'hasMoreChanges true when state_seq=2 deferred');
+
+-- A later update must not pull a creation out of an earlier atomic group.
+-- Use an ID above the JavaScript safe integer range and compare exact JSON types.
+INSERT INTO jmap_changes_journal(mailbox_id,state_seq,entity_id,op)
+  VALUES (901,3,9007199254740993,'created'), (901,3,23,'updated'),
+         (901,4,9007199254740993,'updated'), (901,4,24,'destroyed');
+UPDATE mailboxes SET jmap_email_state=4 WHERE id=901;
+
+SELECT jmap_email_changes(901,'2',1) AS first_page \gset
+SELECT is(:'first_page'::jsonb,
+  '{"accountId":"901","oldState":"2","newState":"3","hasMoreChanges":true,
+    "created":["9007199254740993"],"updated":["23"],"destroyed":[]}'::jsonb,
+  'first page includes the creation and its entire state group as string IDs');
+SELECT is(jmap_email_changes(901, :'first_page'::jsonb->>'newState', 1),
+  '{"accountId":"901","oldState":"3","newState":"4","hasMoreChanges":false,
+    "created":[],"updated":["9007199254740993"],"destroyed":["24"]}'::jsonb,
+  'replaying the first cursor returns the later update and destruction as strings');
+SELECT is(jmap_email_changes(901,'2'),
+  '{"accountId":"901","oldState":"2","newState":"4","hasMoreChanges":false,
+    "created":["9007199254740993"],"updated":["23"],"destroyed":["24"]}'::jsonb,
+  'an unpaged response collapses the same update into the creation');
+
+INSERT INTO jmap_changes_journal(mailbox_id,state_seq,entity_id,op)
+  VALUES (901,5,23,'updated'), (901,6,23,'updated');
+UPDATE mailboxes SET jmap_email_state=6 WHERE id=901;
+SELECT is(jmap_email_changes(901,'4',1),
+  '{"accountId":"901","oldState":"4","newState":"6","hasMoreChanges":false,
+    "created":[],"updated":["23"],"destroyed":[]}'::jsonb,
+  'repeated updates of one ID fit in one page even at maxChanges=1');
 
 SELECT finish();
 ROLLBACK;

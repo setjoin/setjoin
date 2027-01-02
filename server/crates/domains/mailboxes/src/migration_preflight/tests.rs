@@ -389,6 +389,52 @@ fn omissions_substitutions_and_duplicate_keys_never_balance() {
 }
 
 #[test]
+fn single_workload_manifests_retry_independently_with_the_same_item_id() -> Result<(), Denial> {
+    let drive = drive();
+    let mut teams = teams();
+    teams.item.scope.manifest_id += 1;
+    teams.evidence = Evidence::Teams(TeamsState::VerifiedEmpty);
+
+    let submit = |row: Observation, evidence| {
+        let scope = row.item.scope;
+        let input = Inventory {
+            scope,
+            mappings: &[Mapping { scope, ..mapping() }],
+            items: &[row.item],
+        };
+        evaluate(access(), input, &[Observation { evidence, ..row }])
+    };
+    let check = |row: Observation, expected, counts| -> Result<(), Denial> {
+        let report = submit(row, row.evidence)?;
+        assert!(report.scope() == row.item.scope);
+        assert_eq!(report.counts(), counts);
+        assert_eq!(report.entries().len(), 1);
+        let entry = report.entries()[&row.item.key];
+        assert_eq!(entry.owner_source_id, row.item.owner_source_id);
+        assert_eq!(entry.disposition, expected);
+        Ok(())
+    };
+    let eligible = Counts {
+        eligible: 1,
+        ..Counts::default()
+    };
+    let skipped = Counts {
+        skipped: 1,
+        ..Counts::default()
+    };
+    let empty = Disposition::Skipped(SkipReason::VerifiedEmpty);
+    check(drive, Disposition::Eligible, eligible)?;
+    check(teams, empty, skipped)?;
+    for (row, other) in [(drive, teams), (teams, drive)] {
+        let denial = submit(row, other.evidence).unwrap_err();
+        assert_eq!(denial, Denial::WrongWorkload);
+        check(drive, Disposition::Eligible, eligible)?;
+        check(teams, empty, skipped)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn mixed_workloads_keep_exact_reasons_and_account_for_unmapped_owners() {
     use Blocker::*;
     use Disposition::*;
@@ -467,6 +513,10 @@ fn mixed_workloads_keep_exact_reasons_and_account_for_unmapped_owners() {
 
 #[test]
 fn empty_or_oversized_snapshots_fail_before_processing() {
+    assert_eq!(
+        evaluate(access(), inventory(&[mapping()], &[]), &[]).unwrap_err(),
+        Denial::InvalidSize
+    );
     let rows = [drive()];
     let pairs = vec![mapping(); MAX_IDENTITIES + 1];
     let items = vec![drive().item; MAX_ITEMS + 1];

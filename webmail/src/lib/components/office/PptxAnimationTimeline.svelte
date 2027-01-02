@@ -31,10 +31,21 @@
 	function validTime(value: number, field: typeof timing[number]) {
 		return Number.isInteger(value) && value >= field.min && value <= field.max;
 	}
+
+	function readTime(input: HTMLInputElement) {
+		const value = input.valueAsNumber;
+		if (!Number.isInteger(value)) return value;
+		// A fractional millisecond can round to an integer during number conversion.
+		const [mantissa, exponent = '0'] = input.value.split(/e/i);
+		const [whole, fraction = ''] = mantissa.split('.');
+		const places = fraction.length - Number(exponent);
+		return places > 0 && /[1-9]/.test((whole + fraction).slice(-places)) ? NaN : value;
+	}
 </script>
 
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { uniqueBindings } from './uniqueBindings';
 
 	let {
 		steps,
@@ -52,7 +63,9 @@
 
 	const uid = $props.id();
 	const locked = $derived(readOnly || revoked || !onChange);
-	const objects = $derived(targets.filter(t => Number.isInteger(t.id) && t.id > 0 && t.id <= 0xffffffff));
+	const objects = $derived(uniqueBindings(
+		targets.filter(t => Number.isInteger(t.id) && t.id > 0 && t.id <= 0xffffffff), t => String(t.id)
+	));
 	let targetId = $derived(objects[0]?.id);
 	// A replacement snapshot or permission change discards uncommitted input.
 	let rows: readonly AnimationStep[] = $derived(revoked ? [] : locked ? steps : steps.slice());
@@ -71,7 +84,8 @@
 
 	function valid(step: AnimationStep) {
 		return objects.some(t => t.id === step.targetId)
-			&& Object.hasOwn(effects, step.effect) && Object.hasOwn(triggers, step.trigger)
+			&& typeof step.effect === 'string' && Object.hasOwn(effects, step.effect)
+			&& typeof step.trigger === 'string' && Object.hasOwn(triggers, step.trigger)
 			&& timing.every(field => validTime(step[field.key], field));
 	}
 
@@ -316,7 +330,7 @@
 									min={field.min} max={field.max} step="1" required
 									value={Number.isNaN(current[field.key]) ? '' : current[field.key]}
 									aria-invalid={error} aria-describedby={error ? `${uid}-${field.key}-error` : undefined}
-									oninput={event => edit({ [field.key]: event.currentTarget.valueAsNumber })} />
+									oninput={event => edit({ [field.key]: readTime(event.currentTarget) })} />
 							</label>
 							{#if error}
 								<span class="error" id="{uid}-{field.key}-error" role="alert">

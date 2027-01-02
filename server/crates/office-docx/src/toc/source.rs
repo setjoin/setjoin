@@ -3,6 +3,8 @@ use crate::pagination::{
     Layout, LayoutDocument, LayoutParagraph, LayoutRun, Orientation, PageNumberStart,
     PageNumbering, PageStartCause, PaperSize, Section,
 };
+use crate::style_cascade::Visibility;
+use crate::wordml::{paragraph_style_id, parse_run_properties, validate_break};
 use std::collections::BTreeSet;
 
 pub(super) struct Style {
@@ -10,13 +12,17 @@ pub(super) struct Style {
     pub outline: Option<u8>,
 }
 
-pub(super) type Styles = BTreeMap<String, Style>;
+#[derive(Default)]
+pub(super) struct Styles {
+    pub definitions: BTreeMap<String, Style>,
+    visibility: Visibility,
+}
 
 pub(super) fn styles(bytes: Option<&[u8]>) -> Result<Styles> {
-    let mut styles = Styles::new();
     let Some(bytes) = bytes else {
-        return Ok(styles);
+        return Ok(Styles::default());
     };
+    let mut styles = BTreeMap::new();
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid {
         byte: 0,
         reason: "styles UTF-8",
@@ -80,7 +86,12 @@ pub(super) fn styles(bytes: Option<&[u8]>) -> Result<Styles> {
             style.outline = level;
         }
     }
-    Ok(styles)
+    let visibility =
+        Visibility::parse(Some(bytes)).map_err(|reason| Error::Invalid { byte: 0, reason })?;
+    Ok(Styles {
+        definitions: styles,
+        visibility,
+    })
 }
 
 pub(super) fn outline(ppr: Node<'_, '_>) -> Result<Option<u8>> {
@@ -290,15 +301,74 @@ fn section(node: Option<Node<'_, '_>>, end: usize, index: usize) -> Result<Secti
     })
 }
 
-pub(super) fn text(node: Node<'_, '_>) -> String {
+// Rebuild for each refresh pass. Offsets refer to that pass's XML only.
+// Keep the structural scan independent: hidden field markers still count.
+pub(super) type HiddenRuns = BTreeSet<usize>;
+
+pub(super) fn hidden_runs(paragraphs: &[Node<'_, '_>], styles: &Styles) -> Result<HiddenRuns> {
+    let mut hidden = HiddenRuns::new();
+    let mut bytes = 0;
+    for &p in paragraphs {
+        let paragraph_style = unique(p, "pPr")?
+            .map(paragraph_style_id)
+            .transpose()
+            .map_err(|reason| invalid(p, reason))?
+            .flatten();
+        for run in p.descendants().filter(|n| n.has_tag_name((WML_NS, "r"))) {
+            let parent = run.parent_element().ok_or(invalid(run, "run parent"))?;
+            if parent != p
+                && !(parent.has_tag_name((WML_NS, "hyperlink")) && parent.parent() == Some(p))
+            {
+                return Err(invalid(run, "nested run"));
+            }
+            let (style, direct) = unique(run, "rPr")?
+                .map(parse_run_properties)
+                .transpose()
+                .map_err(|reason| invalid(run, reason))?
+                .unwrap_or_default();
+            if styles
+                .visibility
+                .hidden(paragraph_style, style.run_style.as_deref(), direct, false)
+                .map_err(|reason| invalid(run, reason))?
+            {
+                hidden.insert(run.range().start);
+            }
+            // Charge source text, even when no glyph or page break is emitted.
+            for item in run.children().filter(Node::is_element) {
+                match item.tag_name().name() {
+                    "t" => {
+                        for child in item.children() {
+                            if !child.is_text() {
+                                return Err(invalid(item, "text child"));
+                            }
+                            bytes += child.text().unwrap_or_default().len();
+                        }
+                    }
+                    "tab" | "br" | "cr" => {
+                        validate_break(item, true).map_err(|reason| invalid(item, reason))?;
+                        bytes += 1;
+                    }
+                    _ => {}
+                }
+                if bytes > 1_000_000 {
+                    return Err(Error::Limit("layout"));
+                }
+            }
+        }
+    }
+    Ok(hidden)
+}
+
+pub(super) fn text(node: Node<'_, '_>, hidden: &HiddenRuns) -> String {
     let mut text = String::new();
     for n in node
         .descendants()
-        .filter(|n| n.tag_name().namespace() == Some(WML_NS))
+        .filter(|n| n.has_tag_name((WML_NS, "r")) && !hidden.contains(&n.range().start))
+        .flat_map(|run| run.children().filter(Node::is_element))
     {
         match n.tag_name().name() {
             "t" => text.extend(n.children().filter(Node::is_text).filter_map(|t| t.text())),
-            "tab" if n.parent().is_some_and(|p| p.has_tag_name((WML_NS, "r"))) => text.push('\t'),
+            "tab" => text.push('\t'),
             "cr" | "br" => text.push('\n'),
             _ => {}
         }
@@ -462,12 +532,12 @@ pub(super) fn layout(
     engine: &Engine,
     body: Node<'_, '_>,
     paragraphs: &[Node<'_, '_>],
+    hidden: &HiddenRuns,
 ) -> Result<(TocLayout, Vec<usize>)> {
     let mut segments = Vec::new();
     let mut sections = Vec::new();
     let mut placements = Vec::new();
     let mut column_breaks = BTreeSet::new();
-    let mut text_bytes = 0;
     for &p in paragraphs {
         let props = child(p, "pPr");
         let mut para = LayoutParagraph::default();
@@ -476,8 +546,10 @@ pub(super) fn layout(
         }
         let mut first = None;
         for run in p.descendants().filter(|n| n.has_tag_name((WML_NS, "r"))) {
-            let mut style = child(run, "rPr")
-                .map(crate::wordml::parse_run_style)
+            let (mut style, _) = child(run, "rPr")
+                .map(parse_run_properties)
+                .transpose()
+                .map_err(|reason| invalid(run, reason))?
                 .unwrap_or_default();
             // B02 only measures fonts and size. Never multiply arbitrary
             // style strings when a single run contains many manual breaks.
@@ -495,6 +567,9 @@ pub(super) fn layout(
             {
                 return Err(Error::Limit("font name"));
             }
+            if hidden.contains(&run.range().start) {
+                continue;
+            }
             let mut content = String::new();
             for n in run.children().filter(Node::is_element) {
                 match n.tag_name().name() {
@@ -506,7 +581,6 @@ pub(super) fn layout(
                         if segments.len() >= 60_000 {
                             return Err(Error::Limit("layout"));
                         }
-                        text_bytes += content.len();
                         if !content.is_empty() {
                             para.runs
                                 .push(LayoutRun::new(std::mem::take(&mut content), style.clone()));
@@ -528,12 +602,11 @@ pub(super) fn layout(
                     _ => {}
                 }
             }
-            text_bytes += content.len();
             if !content.is_empty() {
                 para.runs.push(LayoutRun::new(content, style));
             }
         }
-        if text_bytes > 1_000_000 || segments.len() >= 60_000 {
+        if segments.len() >= 60_000 {
             return Err(Error::Limit("layout"));
         }
         placements.push(first.unwrap_or(segments.len()));

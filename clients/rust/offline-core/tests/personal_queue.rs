@@ -1,18 +1,26 @@
 //! #756. Bind the Webmail statements to the registered SQLCipher mail store.
 //! Assert persisted rows independently from the bridge's aggregate receipt.
 use guard_core::GuardCore;
-use offline_core::OfflineCore;
+use offline_core::{cipher, store, OfflineCore};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 
 const FIXTURE: &str = include_str!("fixtures/personal_queue.json");
 const BUDGET: &str = r#"{"maxStatements":64,"maxParamBytes":1048576}"#;
 
+fn guard(dir: &Path) -> Arc<GuardCore> {
+    GuardCore::new_with_key(
+        dir.join("guard.db").to_string_lossy().into_owned(),
+        [37; 32],
+    )
+    .unwrap()
+}
+
 fn opened(dir: &tempfile::TempDir) -> Arc<OfflineCore> {
-    let path = |file: &str| dir.path().join(file).to_string_lossy().into_owned();
-    let guard = GuardCore::new_with_key(path("guard.db"), [37; 32]).unwrap();
-    let db = OfflineCore::for_shell(guard);
-    db.open_store("mail".into(), path("mail.db"), "standard".into())
+    let db = OfflineCore::for_shell(guard(dir.path()));
+    let path = dir.path().join("mail.db").to_string_lossy().into_owned();
+    db.open_store("mail".into(), path, "standard".into())
         .unwrap();
     assert_eq!(db.migrate_store("mail".into(), 3).unwrap(), 3);
     db
@@ -94,13 +102,76 @@ fn exclusive_claim_survives_reopen_and_settles_once() {
 }
 
 #[test]
+fn crash_before_transfer_commit_preserves_the_claim_and_allows_one_retry() {
+    const CHILD_DIR: &str = "SETJOIN_PERSONAL_QUEUE_CRASH_DIR";
+    const CRASH: i32 = 73;
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        // Use the native batch entry directly so the test can install a hook
+        // after opening the encrypted file. Exit without running destructors.
+        let dir = Path::new(&dir);
+        let key = zeroize::Zeroizing::new(guard(dir).provision_store_key("mail").unwrap());
+        let conn = rusqlite::Connection::open(dir.join("mail.db")).unwrap();
+        cipher::apply_cipher(&conn, "standard", &key).unwrap();
+        let statements: Vec<_> = serde_json::from_value(batch("failure")).unwrap();
+        let budget = serde_json::from_str(BUDGET).unwrap();
+        conn.commit_hook(Some(|| -> bool { std::process::exit(CRASH) }))
+            .unwrap();
+        store::exec_transaction_batch(&conn, &statements, &budget).unwrap();
+        panic!("transfer missed the commit hook");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(&dir);
+    assert_eq!(run(&db, &batch("enqueue")), 1);
+    assert_eq!(run(&db, &batch("claim")), 1);
+    let claimed = rows(&db, "pending");
+    assert_eq!(claimed.len(), 1);
+    drop(db);
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "crash_before_transfer_commit_preserves_the_claim_and_allows_one_retry",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(CRASH), "{child:?}");
+
+    let db = opened(&dir);
+    assert_eq!(rows(&db, "pending"), claimed);
+    assert!(rows(&db, "issues").is_empty());
+    assert_eq!(run(&db, &batch("claim")), 0);
+    assert_eq!(run(&db, &batch("failure")), 2);
+    drop(db);
+
+    let db = opened(&dir);
+    assert_eq!(run(&db, &batch("failure")), 0);
+    assert!(rows(&db, "pending").is_empty());
+    let issues = rows(&db, "issues");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["payload"], claimed[0]["payload"]);
+    assert_eq!(run(&db, &batch("retry")), 2);
+    drop(db);
+
+    let db = opened(&dir);
+    assert_eq!(run(&db, &batch("retry")), 0);
+    assert!(rows(&db, "issues").is_empty());
+    let pending = rows(&db, "pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["payload"], claimed[0]["payload"]);
+    assert_eq!(pending[0]["status"], text("pending"));
+    assert_eq!(pending[0]["attempts"], 0);
+}
+
+#[test]
 fn concurrent_claims_have_one_winner_and_three_exact_transport_charges() {
     let dir = tempfile::tempdir().unwrap();
     let db = opened(&dir);
     assert_eq!(run(&db, &batch("enqueue")), 1);
     let barrier = Arc::new(std::sync::Barrier::new(2));
-    let threads = [0, 1].map(|_| {
-        let db = db.clone();
+    // Separate connections must arbitrate through SQLite, even without a shared mutex.
+    let threads = [db.clone(), opened(&dir)].map(|db| {
         let barrier = barrier.clone();
         std::thread::spawn(move || {
             barrier.wait();

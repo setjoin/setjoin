@@ -80,6 +80,20 @@ use setjoin_pg::{CommandOutcome, Row, SqlContract, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
+fn has_file_directory_collision<T: Ord + std::borrow::Borrow<str>>(
+    paths: &std::collections::BTreeSet<T>,
+) -> bool {
+    use std::ops::Bound::{Included, Unbounded};
+
+    paths.iter().any(|path| {
+        let prefix = format!("{}/", path.borrow());
+        paths
+            .range::<str, _>((Included(prefix.as_str()), Unbounded))
+            .next()
+            .is_some_and(|candidate| candidate.borrow().starts_with(prefix.as_str()))
+    })
+}
+
 pub(crate) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }
@@ -152,12 +166,15 @@ pub async fn denied(
 }
 
 pub async fn reason_required(factory: &TxFactory, proof: &AdminPermissionProof) -> bool {
-    factory
+    let rows = factory
         .run_admin_read_contract(proof, &sql::SHARING_REASON_REQUIRED, &[])
         .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
+        .ok();
+    sharing_reason_required(rows.as_deref())
+}
+
+fn sharing_reason_required(rows: Option<&[Row]>) -> bool {
+    !matches!(rows, Some([row]) if row.try_get::<_, bool>(0).ok() == Some(false))
 }
 
 pub async fn missing_reason(
@@ -230,11 +247,12 @@ pub async fn audit(
     limit: i64,
     offset: i64,
 ) -> Result<Value, StatementFailure> {
+    let domain = proof.enforced_domain_scope();
     admin_read_json(
         factory,
         proof,
         &sql::ADMIN_SHARING_AUDIT,
-        &[&user, &limit, &offset],
+        &[&user, &limit, &offset, &domain],
     )
     .await
 }
@@ -352,4 +370,15 @@ pub async fn oversight(
         "calendarGrants": grants,
         "defaults": defaults
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_or_missing_sharing_policy_cannot_waive_the_reason() {
+        assert!(sharing_reason_required(None));
+        assert!(sharing_reason_required(Some(&[])));
+    }
 }

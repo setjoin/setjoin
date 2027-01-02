@@ -305,17 +305,18 @@ pub fn compare(
     reference: &Record<'_>,
     candidate: &Record<'_>,
 ) -> Result<(), Error> {
-    reference.run.validate(policy)?;
     candidate.run.validate(policy)?;
     let case = reference.run.scenario;
     if case != candidate.run.scenario {
+        reference.run.validate(policy)?;
         return Err(Error::DifferentScenario);
     }
-    if reference.run.copy_id == candidate.run.copy_id {
+    // For the same scenario, reference metadata cannot clear a recovery obligation.
+    if reference.run.copy_id == candidate.run.copy_id
+        && matches!(candidate.result, Ok(_) | Err(Failure::MissingEvidence))
+    {
         return Err(Error::ReusedCopy);
     }
-    let expected = reference.result.map_err(|_| Error::Pending)?;
-    validate_value(case, expected)?;
     let actual = candidate.result.map_err(|failure| {
         let recovery = match failure {
             Failure::AuthenticationDenied => Recovery::Reauthenticate,
@@ -325,6 +326,9 @@ pub fn compare(
         };
         Error::RecoveryRequired(recovery)
     })?;
+    reference.run.validate(policy)?;
+    let expected = reference.result.map_err(|_| Error::Pending)?;
+    validate_value(case, expected)?;
     validate_value(case, actual)?;
 
     if let (Value::Reconnected(before), Value::Reconnected(after)) = (expected, actual) {
@@ -646,6 +650,79 @@ mod tests {
                 Err(Error::InvalidEvidence)
             );
         }
+    }
+
+    #[test]
+    fn malformed_reference_cannot_mask_an_uncertain_submission() {
+        let [mut reference, mut actual] = pair(SmtpSubmission, Submit, Value::Message([3; 32]));
+        reference.result = Ok(Value::Message([0; 32]));
+        assert_eq!(
+            compare(&POLICY, &reference, &actual),
+            Err(Error::InvalidEvidence)
+        );
+        actual.result = Err(Failure::UnknownCommit);
+        assert_eq!(
+            compare(&POLICY, &reference, &actual),
+            Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
+        );
+    }
+
+    #[test]
+    fn missing_reference_ids_cannot_mask_an_uncertain_submission() {
+        let [reference, actual] = pair(SmtpSubmission, Submit, Value::Message([3; 32]));
+        for (copy_id, build_id) in [(0, 1), (1, 0)] {
+            let mut incomplete = reference;
+            incomplete.run.copy_id = copy_id;
+            incomplete.run.build_id = build_id;
+            assert_eq!(
+                compare(&POLICY, &incomplete, &actual),
+                Err(Error::InvalidEvidence)
+            );
+            let mut uncertain = actual;
+            uncertain.result = Err(Failure::UnknownCommit);
+            assert_eq!(
+                compare(&POLICY, &incomplete, &uncertain),
+                Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
+            );
+            uncertain.run.scenario.scope.tenant += 1;
+            assert_eq!(
+                compare(&POLICY, &incomplete, &uncertain),
+                Err(Error::ScopeMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn reused_copy_cannot_mask_an_uncertain_submission() {
+        let [mut reference, mut actual] = pair(SmtpSubmission, Submit, Value::Message([3; 32]));
+        reference.run.copy_id = actual.run.copy_id;
+        actual.result = Err(Failure::UnknownCommit);
+        assert_eq!(
+            compare(&POLICY, &reference, &actual),
+            Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
+        );
+        for result in [reference.result, Err(Failure::MissingEvidence)] {
+            actual.result = result;
+            assert_eq!(
+                compare(&POLICY, &reference, &actual),
+                Err(Error::ReusedCopy)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_reference_cannot_mask_an_uncertain_submission() {
+        let [mut reference, mut actual] = pair(SmtpSubmission, Submit, Value::Message([3; 32]));
+        actual.result = Err(Failure::UnknownCommit);
+        for failure in [Failure::UnknownCommit, Failure::MissingEvidence] {
+            reference.result = Err(failure);
+            assert_eq!(
+                compare(&POLICY, &reference, &actual),
+                Err(Error::RecoveryRequired(Recovery::ReconcileBeforeRetry))
+            );
+        }
+        actual.result = Err(Failure::MissingEvidence);
+        assert_eq!(compare(&POLICY, &reference, &actual), Err(Error::Pending));
     }
 
     #[test]

@@ -296,13 +296,22 @@ impl<'a> File<'a> {
         stack
             .try_reserve_exact(slots.len())
             .map_err(|_| Denial::Capacity)?;
-        stack.push((root, 1usize));
-        while let Some((entry, depth)) = stack.pop() {
+        stack.push((root, 1usize, None, None));
+        while let Some((entry, depth, lower, upper)) = stack.pop() {
+            let name = entry
+                .get(..usize::from(word(entry, 64)?))
+                .ok_or(Denial::InvalidName)?;
+            if lower.is_some_and(|bound| !precedes(bound, name))
+                || upper.is_some_and(|bound| !precedes(name, bound))
+            {
+                return Err(Denial::InvalidDirectory);
+            }
             let start = dword(entry, 116)?;
             let bytes = stream_size(entry)?;
-            match field::<1>(entry, 66)? {
-                [1] if start != 0 || bytes != 0 => return Err(Denial::InvalidDirectory),
-                [2] => {
+            let [kind, color] = field(entry, 66)?;
+            match kind {
+                1 if start != 0 || bytes != 0 => return Err(Denial::InvalidDirectory),
+                2 => {
                     if dword(entry, 76)? != FREE {
                         return Err(Denial::InvalidDirectory);
                     }
@@ -328,7 +337,15 @@ impl<'a> File<'a> {
                     .get_mut(index(id)?)
                     .and_then(Option::take)
                     .ok_or(Denial::InvalidDirectory)?;
-                stack.push((node, level));
+                if offset != 76 && color == 0 && field::<1>(node, 67)? == [0] {
+                    return Err(Denial::InvalidDirectory);
+                }
+                let (lower, upper) = match offset {
+                    68 => (lower, Some(name)),
+                    72 => (Some(name), upper),
+                    _ => (None, None), // A child starts a separate sibling tree.
+                };
+                stack.push((node, level, lower, upper));
             }
         }
         if slots.iter().any(Option::is_some) {
@@ -336,6 +353,14 @@ impl<'a> File<'a> {
         }
         mini.finish()
     }
+}
+
+// MS-CFB 2.6.4 orders siblings by length, then uppercase UTF-16 units.
+// check_name has already restricted each unit to ASCII.
+fn precedes(left: &[u8], right: &[u8]) -> bool {
+    let uppercase = u8::to_ascii_uppercase;
+    left.len() < right.len()
+        || (left.len() == right.len() && left.iter().map(uppercase).lt(right.iter().map(uppercase)))
 }
 
 fn directory_slot(entry: &[u8], root: bool) -> Result<Option<&[u8]>, Denial> {
@@ -354,7 +379,7 @@ fn directory_slot(entry: &[u8], root: bool) -> Result<Option<&[u8]>, Denial> {
         }
         return Ok(None);
     }
-    if color > 1 || !matches!((root, kind), (true, 5) | (false, 1 | 2)) {
+    if !matches!((root, kind, color), (true, 5, 1) | (false, 1 | 2, 0 | 1)) {
         return Err(Denial::InvalidDirectory);
     }
     check_name(entry, root)?;
@@ -902,6 +927,47 @@ mod tests {
         assert_eq!(inspect(&data, POLICY), Err(Denial::InvalidDirectory));
         set(&mut data, MAIN + 116, 0);
         set(&mut data, DIR + 76, 1);
+        assert_eq!(inspect(&data, POLICY), Err(Denial::InvalidDirectory));
+    }
+
+    #[test]
+    fn siblings_require_strict_length_then_case_insensitive_order_across_ancestors() {
+        let mut data = mixed();
+        name(&mut data, AUX, "ZZZ");
+        name(&mut data, SMALL, "AAAAA");
+        assert_eq!(inspect(&data, POLICY), Ok(()));
+        for text in ["Main", "mAiN", "Zest"] {
+            name(&mut data, AUX, text);
+            assert_eq!(inspect(&data, POLICY), Err(Denial::InvalidDirectory));
+        }
+        name(&mut data, AUX, "able");
+        assert_eq!(inspect(&data, POLICY), Ok(()));
+        set(&mut data, MAIN + 72, FREE);
+        set(&mut data, AUX + 72, 2);
+        assert_eq!(inspect(&data, POLICY), Err(Denial::InvalidDirectory));
+    }
+
+    #[test]
+    fn storage_children_start_a_new_name_scope() {
+        let mut data = empty(512, 2);
+        set(&mut data, DIR + 76, 1);
+        entry(&mut data, MAIN, "Leaf", 2, END, 0);
+        set(&mut data, MAIN + 68, 2);
+        entry(&mut data, SMALL, "Box", 1, 0, 0);
+        set(&mut data, SMALL + 76, 3);
+        entry(&mut data, AUX, "Leaf", 2, END, 0);
+        assert_eq!(inspect(&data, POLICY), Ok(()));
+    }
+
+    #[test]
+    fn directory_requires_black_root_and_no_consecutive_red_siblings() {
+        let mut data = mixed();
+        data[DIR + 67] = 0;
+        assert_eq!(inspect(&data, POLICY), Err(Denial::InvalidDirectory));
+        data[DIR + 67] = 1;
+        data[AUX + 67] = 0;
+        assert_eq!(inspect(&data, POLICY), Ok(()));
+        data[MAIN + 67] = 0;
         assert_eq!(inspect(&data, POLICY), Err(Denial::InvalidDirectory));
     }
 

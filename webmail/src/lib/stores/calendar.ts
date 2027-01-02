@@ -1,4 +1,5 @@
-import { registerAuthSessionTeardown } from '$lib/stores/auth';
+import { registerAuthSessionTeardown, user } from '$lib/stores/auth';
+import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { writable, derived, get } from 'svelte/store';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
@@ -52,15 +53,32 @@ export const identities = writable<Identity[]>([]);
 
 export const visibleCalendars = derived(
 	[calendars, selectedCalendarIds],
-	([$calendars, $selectedCalendarIds]) => {
-		if ($selectedCalendarIds.length === 0) return $calendars;
-		return $calendars.filter((c) => $selectedCalendarIds.includes(c.id));
-	}
+	([$calendars, $selectedCalendarIds]) => $calendars.filter((c) => $selectedCalendarIds.includes(c.id))
 );
 
 export const visibleCalendarIds = derived(visibleCalendars, ($cals) => $cals.map((c) => c.id));
 
 let calendarsLoadSeq = 0;
+let resetRevision = 0;
+let selectionKey: string | undefined;
+// null means the default (every personal calendar). An empty set is explicit.
+let personalSelection: ReadonlySet<string> | null = null;
+
+function readSelection(key: string, list: Calendar[]): ReadonlySet<string> | null {
+	try {
+		const stored = localStorage.getItem(key);
+		const raw = stored ?? localStorage.getItem('selected_calendar_ids');
+		if (raw === null) return null;
+		const ids: unknown = JSON.parse(raw);
+		if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && id.trim())) return null;
+		// Pre-existing preferences were global. Don't apply another mailbox's IDs.
+		if (stored === null && ids.length && !list.some((calendar) => ids.includes(calendar.id))) return null;
+		return new Set(ids);
+	} catch {
+		return null;
+	}
+}
+
 let sharedRequestSeq = 0;
 const sharedRequests = new SvelteMap<string, number>();
 // Keep generations even after revocation so an older, previously unknown alias
@@ -69,35 +87,36 @@ const permissionGeneration = new SvelteMap<string, number>();
 
 export async function loadCalendars(): Promise<void> {
 	const seq = ++calendarsLoadSeq;
-	await loadSession();
+	const session = await loadSession();
 	if (seq !== calendarsLoadSeq) return;
-	const list = (await calendarGet()) || [];
+	const list = await calendarGet();
 	if (seq !== calendarsLoadSeq) return;
 	const owners = get(sharedOwners);
 	if (owners.length) {
 		await Promise.allSettled(owners.map((owner) => refreshSharedOwner(owner, false)));
 		if (seq !== calendarsLoadSeq) return;
-		const selected = get(selectedCalendarIds);
-		// Keep owners opened while the refresh was pending.
-		const merged = mergeCalendars(list, get(calendars).filter((c) => c.isShared));
-		calendars.set(merged);
-		selectedCalendarIds.set(merged.filter((c) => selected.includes(c.id)).map((c) => c.id));
-		return;
 	}
-	calendars.set(list);
-	if (list.length > 0) {
-		const stored =
-			typeof localStorage !== 'undefined' ? localStorage.getItem('selected_calendar_ids') : null;
-		if (stored) {
-			selectedCalendarIds.set(JSON.parse(stored) as string[]);
-		} else {
-			selectedCalendarIds.set(list.map((c) => c.id));
-		}
+	const account = session.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? session.primaryAccounts?.[CALENDAR_CAPABILITY];
+	const key = account ? 'selected_calendar_ids:' + account : undefined;
+	if (selectionKey !== key) {
+		selectionKey = key;
+		personalSelection = key ? readSelection(key, list) : null;
 	}
+	// Keep owners opened while the refresh was pending. Only their own
+	// selections carry over from the current visit.
+	const selected = get(selectedCalendarIds);
+	const merged = mergeCalendars(list, get(calendars).filter((c) => c.isShared && c.ownerEmail));
+	calendars.set(merged);
+	selectedCalendarIds.set(merged.filter((c) => c.isShared && c.ownerEmail
+		? selected.includes(c.id)
+		: personalSelection === null || personalSelection.has(c.id)).map((c) => c.id));
 }
 
 export function reset() {
+	resetRevision++;
 	calendarsLoadSeq += 1;
+	selectionKey = undefined;
+	personalSelection = null;
 	sharedRequests.clear();
 	permissionGeneration.clear();
 	identitiesLoadSeq += 1;
@@ -138,11 +157,21 @@ function assertSetApplied(result: JmapMethodResponse, key: 'notCreated' | 'notUp
 	return result;
 }
 
+async function withCalendarSession<T>(operation: () => Promise<T>): Promise<T> {
+	const signal = mailLoginSignal();
+	const revision = resetRevision;
+	const current = () => revision === resetRevision && !signal.aborted;
+	await loadSession({ signal, stillCurrent: current });
+	assertStillCurrent(current, signal);
+	const result = await operation();
+	assertStillCurrent(current, signal);
+	return result;
+}
+
 export async function createEvent(
 	eventData: Partial<CalendarEvent>
 ): Promise<JmapMethodResponse> {
-	await loadSession();
-	const result = await calendarEventSet({ k1: eventData as CalendarEvent }, null, null);
+	const result = await withCalendarSession(() => calendarEventSet({ k1: eventData as CalendarEvent }, null, null));
 	return assertSetApplied(result, 'notCreated');
 }
 
@@ -150,14 +179,12 @@ export async function updateEvent(
 	id: string,
 	patch: Partial<CalendarEvent>
 ): Promise<JmapMethodResponse> {
-	await loadSession();
-	const result = await calendarEventSet(null, { [id]: patch }, null);
+	const result = await withCalendarSession(() => calendarEventSet(null, { [id]: patch }, null));
 	return assertSetApplied(result, 'notUpdated');
 }
 
 export async function deleteEvent(id: string): Promise<JmapMethodResponse> {
-	await loadSession();
-	const result = await calendarEventSet(null, null, [id]);
+	const result = await withCalendarSession(() => calendarEventSet(null, null, [id]));
 	return assertSetApplied(result, 'notDestroyed');
 }
 
@@ -168,14 +195,11 @@ export async function importEvents(
 	ics: string,
 	strategy: 'skip' | 'overwrite' | 'rename'
 ): Promise<{ imported: number; skipped: number }> {
-	await loadSession();
-	return await calendarEventImport(calendarId, ics, strategy);
+	return withCalendarSession(() => calendarEventImport(calendarId, ics, strategy));
 }
 
 export async function rsvpEvent(id: string, status: string): Promise<JmapMethodResponse> {
-	await loadSession();
-	const result = await calendarEventRsvp(id, status);
-	return result;
+	return withCalendarSession(() => calendarEventRsvp(id, status));
 }
 
 // Propose a new time to the organizer (iTIP COUNTER). start/end are ISO strings.
@@ -184,8 +208,7 @@ export async function proposeNewTime(
 	start: string,
 	end: string
 ): Promise<JmapMethodResponse> {
-	await loadSession();
-	return await calendarEventCounter(id, start, end);
+	return withCalendarSession(() => calendarEventCounter(id, start, end));
 }
 
 export async function findFreeSlots(params: {
@@ -198,8 +221,7 @@ export async function findFreeSlots(params: {
 	workingEndTime?: string;
 	maxSlots?: number;
 }): Promise<FreeSlot[]> {
-	await loadSession();
-	const result = await calendarEventQueryFreeSlots(params);
+	const result = await withCalendarSession(() => calendarEventQueryFreeSlots(params));
 	// The calendar method returns a ranked array. Older clients also wrap it in list.
 	const slots = Array.isArray(result) ? result : result.list;
 	if (!Array.isArray(slots)) throw new Error(result.description || 'Invalid free slot response');
@@ -208,8 +230,7 @@ export async function findFreeSlots(params: {
 
 /** Read back a single confirmed event after an uncertain meeting response. */
 export async function readCalendarEvent(id: string): Promise<CalendarEvent | undefined> {
-	await loadSession();
-	return (await calendarEventGet([id])).find((event) => event.id === id);
+	return (await withCalendarSession(() => calendarEventGet([id]))).find((event) => event.id === id);
 }
 
 // ── A3: sharing, shared reads, occurrence edit, delegate, rooms, send update ──
@@ -223,18 +244,15 @@ export async function shareCalendar(
 	userEmail: string,
 	level: CalendarShareLevel
 ): Promise<void> {
-	await loadSession();
-	await calendarShareSet(calendarId, [{ userEmail, level }], []);
+	await withCalendarSession(() => calendarShareSet(calendarId, [{ userEmail, level }], []));
 }
 
 export async function revokeShare(calendarId: string, userEmail: string): Promise<void> {
-	await loadSession();
-	await calendarShareSet(calendarId, [], [{ userEmail }]);
+	await withCalendarSession(() => calendarShareSet(calendarId, [], [{ userEmail }]));
 }
 
 export async function loadShares(calendarId: string): Promise<CalendarShare[]> {
-	await loadSession();
-	const res = await calendarShareGet(calendarId);
+	const res = await withCalendarSession(() => calendarShareGet(calendarId));
 	return (res.list as CalendarShare[]) ?? [];
 }
 
@@ -264,7 +282,8 @@ async function refreshSharedOwner(owner: string, opening: boolean): Promise<Cale
 	try {
 		if (opening) await loadSession();
 		if (sharedRequests.get(owner) !== request) return [];
-		const result = await calendarGetShared(owner).catch((error) => {
+		const viewerId = get(user)?.userId;
+		const result = await calendarGetShared(owner, viewerId).catch((error) => {
 			// Purge only the failed owner's grants before reconnect reloads events.
 			if (sharedRequests.get(owner) === request) applySharedCalendars(owner, [], request, opening);
 			throw error;
@@ -310,7 +329,6 @@ function applySharedCalendars(owner: string, result: Calendar[], request: number
 	selectedCalendarIds.update((selected) => {
 		const kept = selected.filter((id) => ids.has(id));
 		if (!opening || !shared.length) return kept;
-		if (!selected.length) return [...ids];
 		return [...new Set([...kept, ...shared.map((c) => c.id)])];
 	});
 	sharedOwners.update((owners) => {
@@ -320,8 +338,7 @@ function applySharedCalendars(owner: string, result: Calendar[], request: number
 }
 
 export async function listDelegations(): Promise<Delegation[]> {
-	await loadSession();
-	const res = await calendarDelegateList();
+	const res = await withCalendarSession(() => calendarDelegateList());
 	return (res.list as Delegation[]) ?? [];
 }
 
@@ -330,8 +347,7 @@ export async function rsvpOnBehalf(
 	status: string,
 	onBehalfOf: string
 ): Promise<JmapMethodResponse> {
-	await loadSession();
-	return await calendarEventRsvpOnBehalf(eventId, status, onBehalfOf);
+	return withCalendarSession(() => calendarEventRsvpOnBehalf(eventId, status, onBehalfOf));
 }
 
 export async function updateOccurrence(
@@ -340,19 +356,16 @@ export async function updateOccurrence(
 	scope: 'this' | 'following' | 'series',
 	patch: Record<string, unknown>
 ): Promise<JmapMethodResponse> {
-	await loadSession();
-	return await calendarEventSetOccurrence(masterId, recurrenceId, scope, patch);
+	return withCalendarSession(() => calendarEventSetOccurrence(masterId, recurrenceId, scope, patch));
 }
 
 export async function listResources(): Promise<CalendarResource[]> {
-	await loadSession();
-	const res = await calendarEventResourceList();
+	const res = await withCalendarSession(() => calendarEventResourceList());
 	return (res.list as CalendarResource[]) ?? [];
 }
 
 export async function sendMeetingUpdate(eventId: string): Promise<JmapMethodResponse> {
-	await loadSession();
-	return await calendarEventSendUpdate(eventId);
+	return withCalendarSession(() => calendarEventSendUpdate(eventId));
 }
 
 export function toggleCalendarVisibility(calendarId: string): void {
@@ -362,8 +375,14 @@ export function toggleCalendarVisibility(calendarId: string): void {
 		} else {
 			ids = [...ids, calendarId];
 		}
-		if (typeof localStorage !== 'undefined') {
-			localStorage.setItem('selected_calendar_ids', JSON.stringify(ids));
+		const personal = get(calendars).filter((c) => !(c.isShared && c.ownerEmail));
+		if (personal.some((c) => c.id === calendarId)) {
+			personalSelection = new Set(personal.filter((c) => ids.includes(c.id)).map((c) => c.id));
+			try {
+				if (selectionKey) localStorage.setItem(selectionKey, JSON.stringify([...personalSelection]));
+			} catch {
+				// Private browsing may deny storage. Keep the current selection in memory.
+			}
 		}
 		return ids;
 	});
@@ -445,7 +464,9 @@ function calendarActorAccountId(
 	actor: CalendarActor
 ): string {
 	const accountId = session.primaryAccounts?.[CALENDAR_CAPABILITY];
+	const mail = session.primaryAccounts?.['urn:ietf:params:jmap:mail'];
 	if (!isPositiveBigIntId(accountId) || actor.accountId !== accountId ||
+		(mail !== undefined && mail !== accountId) ||
 		session.primaryAccounts?.[CONTACTS_CAPABILITY] !== accountId) {
 		throw new Error('Primary calendar account is unavailable');
 	}

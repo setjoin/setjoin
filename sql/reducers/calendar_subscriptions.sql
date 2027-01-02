@@ -20,7 +20,8 @@ BEGIN
         RAISE EXCEPTION 'Account not found'
             USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
     END IF;
-    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+    PERFORM 1 FROM mailboxes
+     WHERE id = p_mailbox_id AND user_id = p_user_id FOR KEY SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Account not found'
             USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
@@ -52,19 +53,28 @@ BEGIN
     SELECT c.id, c.mailbox_id INTO v_cal_id, v_cal_mailbox
       FROM calendar_subscriptions s
       JOIN calendars c ON c.id = s.calendar_id
-     WHERE s.id = p_subscription_id AND s.user_id = p_user_id;
+      JOIN mailboxes m ON m.id = c.mailbox_id AND m.user_id = s.user_id
+     WHERE s.id = p_subscription_id AND s.user_id = p_user_id
+       AND (p_mailbox_id = 0 OR c.mailbox_id = p_mailbox_id);
     IF v_cal_id IS NULL THEN
         RETURN 0;
     END IF;
-    PERFORM 1 FROM mailboxes WHERE id IN (p_mailbox_id, v_cal_mailbox) ORDER BY id FOR KEY SHARE;
+    -- The user-scoped HTTP delete supplies 0. Resolve its mailbox from the
+    -- verified owner pair, and recheck both after waiting on any lock.
+    PERFORM 1 FROM mailboxes
+     WHERE id = v_cal_mailbox AND user_id = p_user_id ORDER BY id FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RETURN 0;
+    END IF;
     PERFORM 1 FROM calendars WHERE id = v_cal_id AND mailbox_id = v_cal_mailbox FOR UPDATE;
     IF NOT FOUND THEN
         RETURN 0;
     END IF;
     DELETE FROM calendars c
-     USING calendar_subscriptions s
+     USING calendar_subscriptions s, mailboxes m
      WHERE c.id = v_cal_id
        AND c.mailbox_id = v_cal_mailbox
+       AND m.id = c.mailbox_id AND m.user_id = p_user_id
        AND s.calendar_id = c.id
        AND s.id = p_subscription_id
        AND s.user_id = p_user_id;

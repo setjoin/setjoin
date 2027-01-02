@@ -1,8 +1,8 @@
-// Welcome-tour persistence, request signal, and one per-host run controller.
+// Welcome-tour persistence and one per-host run controller.
 // DOM-free so state transitions unit-test by direct calls.
-// Do not mutate `tourRequest` from outside — use requestTour()/consumeRequest().
 
 import type { TourStep } from './steps';
+export { consumeRequest, requestTour, shouldAutoRequestTour, tourRequest } from './request.svelte';
 
 const SEEN_PREFIX = 'sj-welcome-tour:';
 
@@ -11,7 +11,7 @@ export function seenKey(email: string): string {
 }
 
 export function hasSeenTour(email: string): boolean {
-	if (!email) return true; // no identity → never auto-show
+	if (!email?.trim()) return true; // no identity → never auto-show
 	try {
 		return localStorage.getItem(seenKey(email)) === '1';
 	} catch {
@@ -20,7 +20,7 @@ export function hasSeenTour(email: string): boolean {
 }
 
 export function markTourSeen(email: string): void {
-	if (!email) return;
+	if (!email?.trim()) return;
 	try {
 		localStorage.setItem(seenKey(email), '1');
 	} catch {
@@ -38,28 +38,9 @@ export type TourPhase =
 	| 'skipped'
 	| 'failed-safe';
 
-export const tourRequest = $state<{
-	pending: boolean;
-	force: boolean;
-	trigger: HTMLElement | null;
-}>({ pending: false, force: false, trigger: null });
-
 // Compatibility signal for shell observers and existing tests. It no longer
 // makes the application inert; the per-host controller is authoritative.
 export const tourUi = $state<{ active: boolean }>({ active: false });
-
-export function requestTour(force = false): void {
-	tourRequest.force = force;
-	tourRequest.trigger =
-		force && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-			? document.activeElement
-			: null;
-	tourRequest.pending = true;
-}
-
-export function consumeRequest(): void {
-	tourRequest.pending = false;
-}
 
 export interface TourRunState {
 	phase: TourPhase;
@@ -105,7 +86,7 @@ export function createTourRun(
 	});
 
 	function close(phase: Extract<TourPhase, 'completed' | 'skipped' | 'failed-safe'>) {
-		if (state.userEmail) persistSeen(state.userEmail);
+		if (state.phase !== 'active' && state.phase !== 'suspended') return;
 		state.phase = phase;
 		tourUi.active = false;
 		const restore = state.startReason === 'replay' ? state.restoreFocus : null;
@@ -113,6 +94,7 @@ export function createTourRun(
 		state.index = 0;
 		state.resumeIndex = 0;
 		state.restoreFocus = null;
+		if (state.userEmail) persistSeen(state.userEmail);
 		if (restore?.isConnected) restore.focus();
 	}
 
@@ -130,6 +112,8 @@ export function createTourRun(
 		beginResolving(reason, trigger) {
 			state.phase = 'resolving';
 			state.startReason = reason;
+			state.userEmail = '';
+			state.startPath = '';
 			state.restoreFocus = reason === 'replay' ? trigger : null;
 			state.steps = [];
 			state.index = 0;
@@ -137,7 +121,8 @@ export function createTourRun(
 			tourUi.active = false;
 		},
 		start(input) {
-			if (input.steps.length === 0) {
+			if (state.phase !== 'resolving') return;
+			if (!input.userEmail?.trim() || input.steps.length === 0) {
 				controller.cancelResolution();
 				return;
 			}
@@ -150,6 +135,7 @@ export function createTourRun(
 			tourUi.active = true;
 		},
 		cancelResolution() {
+			if (state.phase !== 'resolving') return;
 			state.phase = 'idle';
 			state.steps = [];
 			state.index = 0;
@@ -203,20 +189,4 @@ export function createTourRun(
 		},
 	};
 	return controller;
-}
-
-export function shouldAutoRequestTour(o: {
-	authInitializing: boolean;
-	authenticated: boolean;
-	pathname: string;
-	email: string | undefined;
-	alreadyRequested: boolean;
-}): boolean {
-	return (
-		!o.alreadyRequested &&
-		!o.authInitializing &&
-		o.authenticated &&
-		o.pathname.startsWith('/inbox') &&
-		!!o.email
-	);
 }

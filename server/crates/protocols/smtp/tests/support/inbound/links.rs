@@ -307,21 +307,34 @@ async fn trusted_signatures_exempt_messages_and_av_has_priority() {
 }
 #[tokio::test]
 async fn only_the_declared_multipart_contributes_rewritable_parts() {
-    group(
+    let mut scripts = cases(
         include_str!("../../../oracle/security-link-boundaries-requests.json"),
         &[
-            (
-                "secfix12-preamble-part-links",
-                rewrite(Format::Plain, &["https://evil.example/x"]),
-            ),
-            (
-                "secfix12-trailing-part-links",
-                Policy {
-                    links: ACTION.links,
-                    ..smime::UNVERIFIED
-                },
-            ),
+            "secfix12-preamble-part-links",
+            "secfix12-trailing-part-links",
         ],
+    );
+    run(&scripts[0], MALFORMED, true).await;
+
+    // Keep the body identical and leave only the mixed declaration.
+    let raw = scripts[0]["steps"][3]["send"].as_str().unwrap();
+    let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+    let (mixed, _) = headers
+        .split_once("\r\nContent-Type: multipart/signed;")
+        .unwrap();
+    scripts[0]["steps"][3]["send"] = json!(format!("{mixed}\r\n\r\n{body}"));
+    run(
+        &scripts[0],
+        rewrite(Format::Plain, &["https://evil.example/x"]),
+        true,
+    )
+    .await;
+    run(
+        &scripts[1],
+        Policy {
+            links: ACTION.links,
+            ..smime::UNVERIFIED
+        },
         true,
     )
     .await;

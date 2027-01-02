@@ -251,17 +251,23 @@ async fn frontend_negotiates_x25519mlkem768_by_default_and_falls_back_cleanly() 
     )
     .await;
     assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
-    assert_eq!(kx, rustls::NamedGroup::X25519);
+    assert_eq!(kx, rustls::NamedGroup::secp384r1);
 
-    let mut p256_only = rustls::crypto::aws_lc_rs::default_provider();
-    p256_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
-    let (v, kx) = connect_and_inspect(
-        pqc_frontend.clone(),
-        client_with_provider(Arc::new(p256_only), TLS13),
-    )
-    .await;
-    assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
-    assert_eq!(kx, rustls::NamedGroup::secp256r1);
+    use rustls::crypto::aws_lc_rs::kx_group;
+    for (group, expected) in [
+        (kx_group::X25519, rustls::NamedGroup::X25519),
+        (kx_group::SECP256R1, rustls::NamedGroup::secp256r1),
+    ] {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let (v, kx) = connect_and_inspect(
+            pqc_frontend.clone(),
+            client_with_provider(Arc::new(provider), TLS13),
+        )
+        .await;
+        assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
+        assert_eq!(kx, expected);
+    }
 
     let (v, kx) = connect_and_inspect(
         pqc_frontend,
@@ -269,7 +275,7 @@ async fn frontend_negotiates_x25519mlkem768_by_default_and_falls_back_cleanly() 
     )
     .await;
     assert_eq!(v, rustls::ProtocolVersion::TLSv1_2);
-    assert_eq!(kx, rustls::NamedGroup::X25519);
+    assert_eq!(kx, rustls::NamedGroup::secp384r1);
 
     for disabled in ["0", "FALSE"] {
         let disabled_frontend = files.frontend_with_pqc(Some(disabled));
@@ -281,8 +287,8 @@ async fn frontend_negotiates_x25519mlkem768_by_default_and_falls_back_cleanly() 
         assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
         assert_eq!(
             kx,
-            rustls::NamedGroup::X25519,
-            "TLS_PQC={disabled} must suppress X25519MLKEM768 and fall back to X25519"
+            rustls::NamedGroup::secp384r1,
+            "TLS_PQC={disabled} must suppress X25519MLKEM768 and fall back to P-384"
         );
     }
 }

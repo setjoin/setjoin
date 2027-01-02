@@ -12,9 +12,9 @@ export type Density = 'comfortable' | 'compact';
 
 export function applyTheme(mode: ThemeMode): void {
 	if (typeof window === 'undefined') return;
-	localStorage.setItem('sj-theme', mode);
 	const dark =
 		mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+	localStorage.setItem('sj-theme', mode);
 	if (dark) {
 		document.documentElement.dataset.theme = 'dark';
 	} else {

@@ -170,10 +170,7 @@ fn sanitize(raw: &str) -> Result<String, Denial> {
             clean.push(ch);
         }
     }
-    if clean
-        .chars()
-        .all(|ch| ch.is_whitespace() || matches!(ch, '\u{200c}' | '\u{200d}'))
-    {
+    if !crate::has_visible_text(&clean) {
         return Err(Denial::InvalidText);
     }
     Ok(clean)
@@ -622,7 +619,7 @@ mod tests {
     fn text_is_bounded_before_filtering_and_only_clean_text_leaves() {
         let mut board = guard();
         let exact = "é".repeat(MAX_TEXT_BYTES / 2);
-        for text in ["", " \t\u{2029}\u{2066}", &format!("{exact}\n")] {
+        for text in ["", " \t\u{2029}\u{2066}", "\u{fe0f}", &format!("{exact}\n")] {
             let op = Operation {
                 drawing: Drawing::Text { at: A, text },
                 ..stroke(1)
@@ -645,6 +642,7 @@ mod tests {
         );
         assert!(matches!(accepted.drawing, Drawing::Text { at, text } if at == A && text == "中é"));
         assert_eq!(sanitize(&exact).unwrap(), exact);
+        assert_eq!(sanitize("❤\u{fe0f}").as_deref(), Ok("❤\u{fe0f}"));
     }
 
     #[test]

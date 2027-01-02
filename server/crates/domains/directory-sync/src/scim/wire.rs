@@ -335,7 +335,20 @@ pub fn member(value: &Value) -> Decoded<Member> {
     Ok(m)
 }
 pub fn emails(value: &Value) -> Decoded<Vec<Email>> {
-    array(value, email)
+    let emails = array(value, email)?;
+    let mut primaries = emails.iter().filter(|e| e.primary == Some(true));
+    if let Some(primary) = primaries.next() {
+        if primary.value.trim().is_empty() || primaries.next().is_some() {
+            return Err(());
+        }
+    }
+    Ok(emails)
+}
+pub(super) fn primary_email(emails: &[Email]) -> Option<&Email> {
+    emails
+        .iter()
+        .find(|e| e.primary == Some(true))
+        .or_else(|| emails.first())
 }
 pub fn phones(value: &Value) -> Decoded<Vec<Phone>> {
     array(value, phone)

@@ -19,6 +19,8 @@ VALUES (97501,97501,'a04-series','Weekly','2026-03-02 14:00Z','2026-03-02 15:00Z
 INSERT INTO event_attendees(event_id,email,role,status)
 VALUES (97501,:'peer_email','required','needs-action');
 INSERT INTO calendar_acls VALUES (97501,:writer_uid,'write');
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:own,:writer_uid,'send_on_behalf',:owner_uid);
 UPDATE feature_toggles SET enabled = false WHERE key = 'sharing.defaults';
 
 -- A04-01. The same local Monday meeting straddles the US DST transition.
@@ -76,7 +78,7 @@ SELECT is((calendar_free_busy_multi(:writer,ARRAY[97501]::bigint[],'2026-03-09',
           #>> '{0,intervals,0,start}')::timestamptz,'2026-03-09 15:00Z'::timestamptz,'actual moved slot');
 CREATE TEMP VIEW a04_enqueue AS SELECT calendar_enqueue_imip(:writer_uid,'a04-series',:'writer_email',
   ARRAY[:'peer_email'], 'imip/' || repeat('a',64) || '.eml',result->'invitePayload') AS inserted FROM a04_edit;
-SELECT is((SELECT inserted FROM a04_enqueue),true,'live ACL permits enqueue');
+SELECT is((SELECT inserted FROM a04_enqueue),true,'write ACL and send_on_behalf permit enqueue');
 SELECT is((SELECT inserted FROM a04_enqueue),false,'same revision deduplicates');
 RESET ROLE;
 SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='a04-series' AND dedup_key IS NOT NULL),

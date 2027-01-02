@@ -202,7 +202,7 @@ fn token(value: &str) -> bool {
 
 // RFC 3834 allows parameters after the keyword. Accept simple MIME parameters
 // only, so a malformed suffix cannot hide a second submission keyword.
-fn manual_submission(value: &str) -> bool {
+pub(crate) fn manual_submission(value: &str) -> bool {
     let mut parts = value.split(';').map(trim_wsp);
     parts
         .next()

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import Panel, { type XlsxEntry } from './XlsxStructuredTablePanel.svelte';
 
 afterEach(cleanup);
@@ -61,6 +62,9 @@ describe('Workbook structure', () => {
 			expect(item.tabIndex).toBe(item === tabs[0] ? 0 : -1);
 		}
 		tabs[0].focus();
+		expect(await fireEvent.keyDown(tabs[0], { key: 'ArrowLeft', altKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(tabs[0], { key: 'ArrowRight', isComposing: true })).toBe(true);
+		expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
 		for (const [key, index] of [['ArrowLeft', 2], ['ArrowRight', 0], ['ArrowRight', 1], ['End', 2], ['Home', 0]] as const) {
 			await fireEvent.keyDown(document.activeElement!, { key });
 			expect(tabs[index]).toHaveFocus();
@@ -93,7 +97,7 @@ describe('Workbook structure', () => {
 
 	it('creates and renames a table, changing both row settings without mutating props', async () => {
 		const initial = [rate];
-		const { onSave } = mount(initial);
+		const { onSave, rerender } = mount(initial);
 		await fireEvent.click(button('Create table'));
 		expect(field('Header row')).toBeChecked();
 		await input('Table name', ' Sales ');
@@ -101,6 +105,7 @@ describe('Workbook structure', () => {
 		await save();
 		expect(onSave).toHaveBeenCalledWith([rate, { ...sales, range: 'A1:C5' }]);
 		expect(screen.getByRole('status')).toHaveTextContent('Changes saved.');
+		await rerender({ sheetNames: ['Order log', 'Data', 'Archive'] });
 		await fireEvent.click(button('Edit Sales'));
 		await input('Table name', 'Revenue');
 		await fireEvent.click(field('Header row'));
@@ -132,6 +137,9 @@ describe('Workbook structure', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(screen.queryByText('TaxRate')).toBeNull();
 		expect(button('Add name')).toHaveFocus();
+		await rerender({ entries: [rate] });
+		expect(screen.getByText('Rate')).toBeVisible();
+		expect(status).toBeEmptyDOMElement();
 	});
 
 	it('rejects collisions, out-of-grid and reversed ranges, overlap and missing data rows', async () => {
@@ -196,6 +204,16 @@ describe('Workbook structure', () => {
 		expect(onSave).toHaveBeenLastCalledWith([sales, rate]);
 		expect(button('Add name')).toHaveFocus();
 		expect(screen.queryByText('Local_Rate')).toBeNull();
+	});
+
+	it('requires a unique worksheet match for a qualified name', async () => {
+		const onSave = vi.fn<(next: XlsxEntry[]) => void>();
+		render(Panel, { entries: [rate], sheetNames: ['Data', 'DATA'], onSave });
+		await fireEvent.click(tab('Defined names'));
+		await fireEvent.click(button('Edit Rate · Workbook'));
+		await input('Refers to', 'Data!A1');
+		await invalid('Refers to', /worksheet in this workbook/);
+		expect(onSave).not.toHaveBeenCalled();
 	});
 
 	it('checks quoted worksheet names even without a sheet list', async () => {
@@ -276,6 +294,21 @@ describe('Workbook structure', () => {
 		});
 	});
 
+	it('distinguishes comparison operators from quoted text and sheet names', async () => {
+		const { onSave } = mount();
+		await startRule('custom');
+		await input('Error message', 'Check the value.');
+		await input('Formula', '=E2==3');
+		await invalid('Formula', /operator/);
+		await input('Formula', "=E2='text'");
+		await invalid('Formula', /quotation/);
+		expect(onSave).not.toHaveBeenCalled();
+		const formula = "=AND(E2=\"==\",'Order log'!A1=3)";
+		await input('Formula', formula);
+		await save();
+		expect(onSave.mock.calls[0][0][0]).toMatchObject({ criteria: { type: 'custom', formula } });
+	});
+
 	it('checks custom formula structure and passes the condition as text', async () => {
 		const { onSave } = mount();
 		await startRule('custom');
@@ -287,6 +320,10 @@ describe('Workbook structure', () => {
 		await invalid('Formula', /operator/);
 		await input('Formula', '=[Other.xlsx]Data!D4');
 		await invalid('Formula', /in this workbook/);
+		await input('Formula', `='A"'!A1+'[Other.xlsx]Data'!B2+'B"'!C3`);
+		await invalid('Formula', /in this workbook/);
+		await input('Formula', `='A"'!A1+SUM('B"'!C3`);
+		await invalid('Formula', /parenthesis/);
 		expect(onSave).not.toHaveBeenCalled();
 		const formula = '=AND(E2>0,E2<10)';
 		await input('Formula', formula);
@@ -326,6 +363,29 @@ describe('Workbook structure', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(button('Edit Archive')).toBeEnabled();
 		expect(onSave).not.toHaveBeenCalled();
+	});
+
+	it('retires an in-flight deletion when a different worksheet replaces its snapshot', async () => {
+		const { rerender, onSave } = mount([rate]);
+		const status = screen.getByRole('status');
+		const pending = Promise.withResolvers<void>();
+		onSave.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(tab('Defined names'));
+		await fireEvent.click(button('Delete Rate · Workbook'));
+		await fireEvent.click(button('Delete'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith([]);
+
+		await rerender({ entries: [{ ...rate, name: 'Budget' }] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(button('Edit Budget · Workbook')).toBeEnabled();
+		await fireEvent.click(button('Edit Budget · Workbook'));
+		await input('Name', 'NewBudget');
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(field('Name')).toHaveValue('NewBudget');
+		expect(status).toBeEmptyDOMElement();
+		expect(button('Save')).toBeEnabled();
 	});
 
 	it('keeps failed edits for retry and prevents duplicate saves or stale success after revocation', async () => {

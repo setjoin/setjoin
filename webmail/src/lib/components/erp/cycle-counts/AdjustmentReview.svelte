@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
+	import type { SvelteSet } from 'svelte/reactivity';
 	import { Button, Input, Textarea } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import {
@@ -10,7 +11,13 @@
 	} from './cycleCount';
 	import { messages } from './messages';
 
-	let { count, onApprove }: { count: StockLine; onApprove?: ApproveAdjustment } = $props();
+	let { count, companyId, identityKey, onApprove, pending }: {
+		count: StockLine;
+		companyId: string;
+		identityKey: string;
+		onApprove?: ApproveAdjustment;
+		pending: SvelteSet<string>;
+	} = $props();
 
 	const uid = $props.id();
 	const copy = $derived(messages[$locale]);
@@ -32,8 +39,10 @@
 	let phase = $state<'editing' | 'reviewing' | 'pending' | 'approved' | 'unconfirmed'>('editing');
 	let status: HTMLParagraphElement;
 
-	// The submission lock belongs to this stock snapshot and survives callback changes.
-	let approvalPending = $state(false);
+	const approvalKey = $derived(JSON.stringify([
+		identityKey, companyId, count.countId, count.warehouse, count.bin, count.sku
+	]));
+	const approvalPending = $derived(pending.has(approvalKey));
 
 	// A restored callback starts a new review even if it is the same function as before.
 	let active: { count: StockLine; onApprove?: ApproveAdjustment } | null = null;
@@ -85,14 +94,20 @@
 		if (approvalPending || phase !== 'reviewing' || !request || !reviewed?.onApprove) return;
 		const adjustment = request;
 		const submit = reviewed.onApprove;
-		approvalPending = true;
+		const key = approvalKey;
+		pending.add(key);
 		phase = 'pending';
-		status.focus();
 		try {
+			status.focus();
+			if (currentReview() !== reviewed) return;
 			const response = await submit(adjustment);
 			if (active !== reviewed) return;
-			if (matchesApproval(adjustment, response)) {
-				receipt = { ...response };
+			// Validate the displayed copy and reject any conflicting scope on the original receipt.
+			const evidence = { ...response };
+			if (matchesApproval(adjustment, evidence)
+				&& (!('companyId' in response) || response.companyId === companyId)
+				&& (!('identityKey' in response) || response.identityKey === identityKey)) {
+				receipt = evidence;
 				phase = 'approved';
 			} else {
 				phase = 'unconfirmed';
@@ -101,7 +116,7 @@
 			// An interrupted response cannot tell us whether the adjustment was committed.
 			if (active === reviewed) phase = 'unconfirmed';
 		} finally {
-			approvalPending = false;
+			pending.delete(key);
 		}
 	}
 </script>

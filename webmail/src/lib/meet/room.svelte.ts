@@ -50,7 +50,7 @@ import {
 	type ScalabilityMode,
 	type VideoCodec,
 } from 'livekit-client';
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { MeetCodec } from './codecProbe';
 import { isBlurAvailable, setBlur } from './blur';
 // MEET plan M0: the frozen `t:'presentation'` family contract — validation,
@@ -73,13 +73,13 @@ export interface FloatingReaction {
 }
 const REACTION_TTL_MS = 4000;
 
-/** B3 Task 6: a single caption line. `sid` is the ASR engine's per-utterance
- *  segment id — interim updates for the same sid replace in place; a final
- *  update always appends (see #addCaption). `identity` is the SPEAKING
- *  participant's LiveKit identity (asrbot's wire `p` field) — for per-
- *  speaker attribution, NOT the data-channel sender (always the bot). */
+/** The bot reuses the LiveKit track `sid` across utterances. The room
+ *  assigns a local lineId shared by one utterance's interims and final.
+ *  `identity` is the speaking participant (asrbot's wire `p` field).
+ *  The bot is the sender of every frame. */
 export interface CaptionSegment {
 	sid: string;
+	lineId?: string;
 	identity: string;
 	text: string;
 	final: boolean;
@@ -101,6 +101,8 @@ const FINALS_LOG_CAP = 50;
  *  ceiling (not at it) so per-part JSON envelope overhead (t/part/of/seq
  *  keys) never pushes an individual wire frame over the real limit. */
 export const WB_CHUNK_BYTES = 14000;
+// At most one part per element in whiteboard.ts's capped scene.
+const WB_MAX_PARTS = 1000;
 
 interface ReactionEnvelope {
 	t: 'reaction';
@@ -139,7 +141,7 @@ interface WhiteboardSyncEnvelope {
 	part: number;
 	of: number;
 	seq: number;
-	elements: unknown;
+	elements: unknown[];
 }
 
 type DataEnvelope =
@@ -205,16 +207,16 @@ function isStageEvent(x: unknown): x is StageEvent {
 	if (!x || typeof x !== 'object') return false;
 	const e = x as Record<string, unknown>;
 	if (e.t !== 'stage' || e.v !== STAGE_EVENT_VERSION) return false;
-	if (!Number.isInteger(e.seq) || (e.seq as number) < 0) return false;
+	if (!Number.isSafeInteger(e.seq) || (e.seq as number) < 0) return false;
 	switch (e.kind) {
 		case 'pointer':
 			return isFiniteUnit(e.x) && isFiniteUnit(e.y);
 		case 'ink':
 			return (
 				Array.isArray(e.points) &&
-				e.points.length > 0 &&
+				e.points.length >= 2 && e.points.length % 2 === 0 &&
 				e.points.length <= MAX_INK_POINTS * 2 &&
-				e.points.every((p) => typeof p === 'number' && Number.isFinite(p))
+				e.points.every(isFiniteUnit)
 			);
 		case 'ink_clear':
 			return true;
@@ -262,6 +264,8 @@ const codecPublishDefaults: Record<MeetCodec, { videoCodec: VideoCodec; scalabil
 
 export type MeetConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
+export class CaptureDeviceError extends Error {}
+
 export class MeetRoom {
 	room: Room;
 	/** The codec this session's constructor was built with (Task 15's probe
@@ -281,6 +285,18 @@ export class MeetRoom {
 
 	connectionState = $state<MeetConnectionState>('disconnected');
 	participants = $state<RemoteParticipant[]>([]);
+	// SDK publications mutate in place. Refresh playback independently of
+	// the roster (which also drives presence requests and announcements).
+	// null retires the sinks immediately, even if SDK disconnect is pending.
+	mediaRevision = $state<number | null>(0);
+
+	// moveTo replaces the self preview. Keep the same derived reference on
+	// ordinary publication events so local presence is not polled again.
+	localParticipant = $derived.by(() => {
+		void this.mediaRevision;
+		return this.room.localParticipant;
+	});
+
 	// Media disconnect and the roster event travel independently. Remember
 	// member labels for this room only, without retaining participant objects.
 	#memberNames = new SvelteMap<string, string>();
@@ -296,12 +312,10 @@ export class MeetRoom {
 	/** design #4: dominant/active speaker (gallery never reshuffles on this;
 	 *  only speaker/screenshare layout reads it — MeetingRoom's own concern). */
 	dominantSpeakerId = $state<string | null>(null);
-	raisedHands = $state<Set<string>>(new Set());
+	raisedHands = $state<Set<string>>(new SvelteSet());
 	reactions = $state<FloatingReaction[]>([]);
-	/** Task 16b: whether the local camera track currently has the
-	 *  background-blur processor attached. Only ever flips on a SUCCESSFUL
-	 *  attach/detach (toggleBlur) — never claims a state the processor
-	 *  didn't actually reach. */
+	/** While the camera is off, remember the user's preference. A fresh
+	 *  camera track must confirm attachment before showing blur as active. */
 	blurEnabled = $state(false);
 	/** Set once, from the very first Disconnected event — MeetApp/MeetingRoom
 	 *  read this to decide whether to show a "you were removed" vs "left"
@@ -309,6 +323,7 @@ export class MeetRoom {
 	disconnectReason = $state<string | null>(null);
 	/** B3 Task 6: the caption overlay's data (F8-filtered, ring-capped). */
 	captionSegments = $state<CaptionSegment[]>([]);
+	#captionLine = 0;
 	/** B3 retro fix (eng #13 / D7-break): the sr-only role="log" region's OWN
 	 *  append-only source — see FINALS_LOG_CAP above. Never evicted by the
 	 *  small visual ring's own turnover. */
@@ -321,7 +336,7 @@ export class MeetRoom {
 	 *  creating a transcript entry. */
 	lastAttestedCcAt = $state(0);
 
-	#reactionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	#reactionTimers = new SvelteMap<string, ReturnType<typeof setTimeout>>();
 	#wbListener: ((elements: unknown) => void) | null = null;
 	#wbRequestListener: (() => void) | null = null;
 	/** MEET plan M0: presentation-family seam. `#presentationContext` is the
@@ -337,7 +352,7 @@ export class MeetRoom {
 	 *  fresh sequence space — carrying old watermarks would drop every fresh
 	 *  frame in the new room). */
 	#stageListener: ((event: StageEvent, from: string) => void) | null = null;
-	#stageSeqBySender = new Map<string, number>();
+	#stageSeqBySender = new SvelteMap<string, number>();
 	/** In-flight wb_sync reassembly, at most one outstanding at a time — a
 	 *  higher seq always supersedes and drops whatever was in progress. */
 	#wbReassembly: { seq: number; of: number; parts: Map<number, unknown[]> } | null = null;
@@ -366,35 +381,62 @@ export class MeetRoom {
 	}
 
 	#wireEvents(): void {
-		this.room
-			.on(RoomEvent.Connected, () => {
-				this.connectionState = 'connected';
-				this.#syncParticipants();
-			})
+		const room = this.room;
+		this.mediaRevision = 0;
+		const current = () => this.room === room && this.mediaRevision !== null;
+		const refreshMedia = () => {
+			if (this.room === room && this.mediaRevision !== null) this.mediaRevision++;
+		};
+		const refreshRoster = () => {
+			if (current()) this.#syncParticipants();
+		};
+		const connected = () => {
+			if (!current()) return;
+			this.connectionState = 'connected';
+			this.#syncParticipants();
+			refreshMedia();
+		};
+		room
+			.on(RoomEvent.Connected, connected)
 			.on(RoomEvent.Reconnecting, () => {
-				this.connectionState = 'reconnecting';
+				if (current()) this.connectionState = 'reconnecting';
 			})
-			.on(RoomEvent.Reconnected, () => {
-				this.connectionState = 'connected';
-			})
+			.on(RoomEvent.Reconnected, connected)
 			.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
+				if (this.room !== room) return;
 				this.connectionState = 'disconnected';
 				this.disconnectReason = reason != null ? String(reason) : null;
-				this.participants = [];
-				this.#memberNames.clear();
+				this.#retireMedia();
 			})
-			.on(RoomEvent.ParticipantConnected, () => this.#syncParticipants())
-			.on(RoomEvent.ParticipantDisconnected, () => this.#syncParticipants())
+			.on(RoomEvent.ParticipantConnected, refreshRoster)
+			.on(RoomEvent.ParticipantDisconnected, refreshRoster)
+			.on(RoomEvent.TrackPublished, refreshMedia)
+			.on(RoomEvent.TrackUnpublished, refreshMedia)
+			.on(RoomEvent.TrackSubscribed, refreshMedia)
+			.on(RoomEvent.TrackUnsubscribed, refreshMedia)
+			.on(RoomEvent.TrackSubscriptionPermissionChanged, refreshMedia)
+			.on(RoomEvent.TrackSubscriptionStatusChanged, refreshMedia)
+			.on(RoomEvent.TrackMuted, refreshMedia)
+			.on(RoomEvent.TrackUnmuted, refreshMedia)
+			.on(RoomEvent.LocalTrackPublished, refreshMedia)
+			.on(RoomEvent.LocalTrackUnpublished, refreshMedia)
 			.on(RoomEvent.ConnectionQualityChanged, (quality: ConnectionQuality, participant?: Participant) => {
-				const identity = participant?.identity ?? 'local';
+				if (!current()) return;
+				const identity = !participant || participant.identity === room.localParticipant.identity ? 'local' : participant.identity;
 				this.connectionQuality = { ...this.connectionQuality, [identity]: quality };
 			})
 			.on(RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
-				this.dominantSpeakerId = speakers[0]?.identity ?? null;
+				if (current()) this.dominantSpeakerId = speakers[0]?.identity ?? null;
 			})
 			.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant) => {
-				this.#handleData(payload, participant);
+				if (current()) this.#handleData(payload, participant);
 			});
+	}
+
+	#retireMedia(): void {
+		this.mediaRevision = null;
+		this.participants = [];
+		this.#memberNames.clear();
 	}
 
 	/** 2026-07-16 (B3b live-gate P0 1b): the captions bot joins UNHIDDEN
@@ -407,7 +449,21 @@ export class MeetRoom {
 	 *  frames are unaffected — #handleData reads straight off the
 	 *  RoomEvent.DataReceived callback, not off this filtered list. */
 	#syncParticipants(): void {
-		this.participants = Array.from(this.room.remoteParticipants.values()).filter(
+		const remotes = this.room.remoteParticipants;
+		// Reconnect can reveal a departure without a ParticipantDisconnected
+		// event. A later join under the same identity must not reclaim the
+		// stage or old tile indicators. Keep names separately for re-admit.
+		const speaker = this.dominantSpeakerId;
+		if (speaker !== null && speaker !== this.room.localParticipant.identity && !remotes.has(speaker)) {
+			this.dominantSpeakerId = null;
+		}
+		for (const id of Object.keys(this.connectionQuality)) {
+			if (id !== 'local' && !remotes.has(id)) delete this.connectionQuality[id];
+		}
+		const hands = [...this.raisedHands].filter((id) => remotes.has(id));
+		if (hands.length !== this.raisedHands.size) this.raisedHands = new SvelteSet(hands);
+
+		this.participants = Array.from(remotes.values()).filter(
 			(p) => !p.identity.startsWith('cc:'),
 		);
 		for (const p of this.participants) {
@@ -430,7 +486,7 @@ export class MeetRoom {
 				break;
 			case 'hand': {
 				if (typeof msg.v !== 'boolean') break;
-				const next = new Set(this.raisedHands);
+				const next = new SvelteSet(this.raisedHands);
 				if (msg.v) next.add(participant.identity);
 				else next.delete(participant.identity);
 				this.raisedHands = next;
@@ -469,7 +525,10 @@ export class MeetRoom {
 				this.#wbRequestListener?.();
 				break;
 			case 'wb_sync':
-				if (typeof msg.part === 'number' && typeof msg.of === 'number' && typeof msg.seq === 'number') {
+				if (Number.isSafeInteger(msg.seq) && msg.seq >= 0 &&
+					Number.isSafeInteger(msg.of) && msg.of >= 1 && msg.of <= WB_MAX_PARTS &&
+					Number.isSafeInteger(msg.part) && msg.part >= 1 && msg.part <= msg.of &&
+					Array.isArray(msg.elements)) {
 					this.#handleWbSync(msg);
 				}
 				break;
@@ -496,7 +555,7 @@ export class MeetRoom {
 				// the liveness/presenter gates on top. Never touches
 				// presentation durable state (the families are disjoint by
 				// construction).
-				if (!participant || !isStageEvent(msg)) break;
+				if (payload.byteLength > MAX_STAGE_FRAME_BYTES || !isStageEvent(msg)) break;
 				const last = this.#stageSeqBySender.get(participant.identity);
 				if (last !== undefined && msg.seq <= last) break;
 				this.#stageSeqBySender.set(participant.identity, msg.seq);
@@ -516,29 +575,29 @@ export class MeetRoom {
 		this.#reactionTimers.set(id, timer);
 	}
 
-	/** Interim (final:false) segments replace the existing entry with the
-	 *  same sid, or append if this sid is new. A final segment always
-	 *  appends a fresh entry (the finalized line joins the transcript log;
-	 *  it does not retroactively collapse its own interim history). Ring
-	 *  capped at CAPTION_RING regardless of which branch fired.
+	/** Only replace an open interim on this track. After its final, the
+	 *  next frame starts a new line even if the speaker and text repeat.
+	 *  A final always appends, keeping the earlier interim in the visual ring.
 	 *
 	 *  B3 retro fix (eng #13 / D7-break): a final ALSO appends to finalsLog
 	 *  (capped separately, far higher — FINALS_LOG_CAP) so the sr-only
 	 *  region has its own append-only source, immune to the visual ring's
 	 *  own turnover on a later INTERIM append. */
-	#addCaption(seg: CaptionSegment): void {
+	#addCaption(frame: CaptionSegment): void {
+		const idx = this.captionSegments.findLastIndex((s) => s.sid === frame.sid);
+		const open = idx >= 0 && !this.captionSegments[idx].final;
+		const lineId = open ? this.captionSegments[idx].lineId : `${frame.sid}:${++this.#captionLine}`;
+		const seg = { ...frame, lineId };
+		const next = [...this.captionSegments];
 		if (seg.final) {
 			this.finalsLog = capRing([...this.finalsLog, seg], FINALS_LOG_CAP);
-		} else {
-			const idx = this.captionSegments.findIndex((s) => s.sid === seg.sid);
-			if (idx >= 0) {
-				const next = [...this.captionSegments];
-				next[idx] = seg;
-				this.captionSegments = capRing(next, CAPTION_RING);
-				return;
-			}
+		} else if (open) {
+			// Keep the same line key but move the revision back into the
+			// two most recent lines when other speakers have intervened.
+			next.splice(idx, 1);
 		}
-		this.captionSegments = capRing([...this.captionSegments, seg], CAPTION_RING);
+		next.push(seg);
+		this.captionSegments = capRing(next, CAPTION_RING);
 	}
 
 	/** Reassembles a chunked wb_sync answer. Tolerates out-of-order parts
@@ -554,9 +613,10 @@ export class MeetRoom {
 			return; // a newer sync already superseded this one — drop the straggler
 		}
 		if (!this.#wbReassembly) {
-			this.#wbReassembly = { seq: msg.seq, of: msg.of, parts: new Map() };
+			this.#wbReassembly = { seq: msg.seq, of: msg.of, parts: new SvelteMap() };
 		}
-		this.#wbReassembly.parts.set(msg.part, (msg.elements as unknown[]) ?? []);
+		if (this.#wbReassembly.of !== msg.of) return;
+		this.#wbReassembly.parts.set(msg.part, msg.elements);
 		if (this.#wbReassembly.parts.size >= this.#wbReassembly.of) {
 			const merged: unknown[] = [];
 			for (let i = 1; i <= this.#wbReassembly.of; i++) {
@@ -567,7 +627,16 @@ export class MeetRoom {
 		}
 	}
 
-	async connect(token: string, wsPath = '/rtc', opts?: { blurEnabled?: boolean }): Promise<void> {
+	async connect(token: string, wsPath = '/rtc', opts?: {
+		blurEnabled?: boolean;
+		requireMicrophone?: boolean;
+		requireCamera?: boolean;
+	}): Promise<void> {
+		// Only a path may follow location.host. A suffix could change the
+		// authority receiving the room grant.
+		if (typeof wsPath !== 'string' || !wsPath.startsWith('/') || wsPath.startsWith('//')) {
+			throw new Error('Invalid meeting media path');
+		}
 		this.connectionState = 'connecting';
 		// Scheme follows the page: a hard-coded wss:// on an http-served page
 		// (dev stack, non-TLS install) hits ERR_SSL_PROTOCOL_ERROR and the
@@ -579,13 +648,20 @@ export class MeetRoom {
 		// Local media defaults MUTED (design #11) — publish nothing until the
 		// user explicitly unmutes via toggleMic()/toggleCamera() (or PreJoin
 		// already unmuted before connect, in which case these are no-ops).
-		await this.room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => undefined);
-		await this.room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => undefined);
+		// A successful device selection only configures LiveKit's defaults.
+		// Opening the selected hardware can still fail after the handshake.
+		await this.room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => {
+			if (opts?.requireMicrophone && !this.localMuted) throw new CaptureDeviceError();
+		});
+		await this.room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => {
+			if (opts?.requireCamera && !this.localCameraOff) throw new CaptureDeviceError();
+		});
 		// Carry PreJoin's blur preference into the real published track (a
 		// fresh MediaStreamTrack — the preview's processor, if any, doesn't
 		// travel with it).
-		if (opts?.blurEnabled && this.blurSupported && !this.localCameraOff) {
-			await this.toggleBlur(true);
+		if (opts?.blurEnabled && this.blurSupported) {
+			this.blurEnabled = this.localCameraOff;
+			if (!this.localCameraOff) await this.toggleBlur(true);
 		}
 	}
 
@@ -596,13 +672,14 @@ export class MeetRoom {
 	 *  turns on — it never claims success it didn't reach. */
 	async toggleBlur(enabled: boolean): Promise<void> {
 		if (!this.blurSupported) return;
-		const track = this.room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack;
+		const room = this.room;
+		const track = room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack;
 		if (!track) {
 			this.blurEnabled = enabled;
 			return;
 		}
 		const ok = await setBlur(track, enabled);
-		if (ok) this.blurEnabled = enabled;
+		if (ok && this.room === room && this.mediaRevision !== null) this.blurEnabled = enabled;
 	}
 
 	/** Clears reaction timers and disconnects the CURRENT `this.room`.
@@ -611,7 +688,7 @@ export class MeetRoom {
 	#teardownRoom(): Promise<void> {
 		for (const timer of this.#reactionTimers.values()) clearTimeout(timer);
 		this.#reactionTimers.clear();
-		this.#memberNames.clear();
+		this.#retireMedia();
 		return this.room.disconnect();
 	}
 
@@ -629,6 +706,7 @@ export class MeetRoom {
 	async moveTo(token: string, wsPath = '/rtc'): Promise<void> {
 		this.captionSegments = [];
 		this.finalsLog = [];
+		this.lastAttestedCcAt = 0;
 		this.#wbReassembly = null;
 
 		const preservedMuted = this.localMuted;
@@ -646,7 +724,6 @@ export class MeetRoom {
 
 		this.room = this.#buildRoom();
 		this.#wireEvents();
-		this.blurEnabled = false; // re-carried by connect()'s opts.blurEnabled below, only on real success
 		this.localMuted = preservedMuted;
 		this.localCameraOff = preservedCameraOff;
 		// B3 retro fix (eng #9, the D4 room-scoped-state genre): every other
@@ -655,7 +732,8 @@ export class MeetRoom {
 		// connection quality, the last disconnect reason, an active
 		// screenshare flag — must never render as if it belonged to the new
 		// room.
-		this.raisedHands = new Set();
+		this.raisedHands = new SvelteSet();
+		this.raisedHandSelf = false;
 		this.reactions = [];
 		this.dominantSpeakerId = null;
 		this.connectionQuality = {};
@@ -678,30 +756,37 @@ export class MeetRoom {
 	}
 
 	async toggleMic(): Promise<void> {
+		const room = this.room;
 		this.localMuted = !this.localMuted;
-		await this.room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => {
+		await room.localParticipant.setMicrophoneEnabled(!this.localMuted).catch(() => {
 			// revert optimistic flip on a real device failure so the UI never
 			// claims "unmuted" when the browser refused the request
-			this.localMuted = !this.localMuted;
+			if (this.room === room && this.mediaRevision !== null) this.localMuted = !this.localMuted;
 		});
 	}
 
 	async toggleCamera(): Promise<void> {
+		const room = this.room;
 		this.localCameraOff = !this.localCameraOff;
-		await this.room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => {
-			this.localCameraOff = !this.localCameraOff;
+		await room.localParticipant.setCameraEnabled(!this.localCameraOff).catch(() => {
+			if (this.room === room && this.mediaRevision !== null) this.localCameraOff = !this.localCameraOff;
 		});
+		if (this.room !== room || this.mediaRevision === null) return;
 		// A fresh camera track needs blur re-applied — it doesn't inherit the
 		// prior track's processor. The preference itself (blurEnabled) is a
 		// session-level sticky setting that survives a mute/unmute cycle.
-		if (!this.localCameraOff && this.blurEnabled) await this.toggleBlur(true);
+		if (!this.localCameraOff && this.blurEnabled) {
+			this.blurEnabled = false;
+			await this.toggleBlur(true);
+		}
 	}
 
 	async toggleScreenShare(): Promise<void> {
+		const room = this.room;
 		const next = !this.screenSharing;
 		try {
-			await this.room.localParticipant.setScreenShareEnabled(next);
-			this.screenSharing = next;
+			await room.localParticipant.setScreenShareEnabled(next);
+			if (this.room === room && this.mediaRevision !== null) this.screenSharing = next;
 		} catch {
 			// user cancelled the OS picker, or permission denied — stay as-is
 		}
@@ -824,6 +909,73 @@ export class MeetRoom {
 		if (this.connectionState !== 'connected') return false;
 		void this.room.localParticipant.publishData(bytes, { reliable: true }).catch(() => undefined);
 		return true;
+	}
+}
+
+export type PreJoinChoice = {
+	micOn: boolean;
+	camOn: boolean;
+	codec: MeetCodec;
+	blurEnabled: boolean;
+	audioDeviceId: string | null;
+	videoDeviceId: string | null;
+};
+
+export const DEFAULT_PREJOIN_CHOICE: PreJoinChoice = {
+	micOn: false, camOn: false, codec: 'vp8', blurEnabled: false, audioDeviceId: null, videoDeviceId: null,
+};
+
+// moveTo builds a new LiveKit Room and calls this.connect again. Set exact
+// capture defaults before MeetRoom can enable either track, even for a
+// participant who joins muted and enables capture later.
+export class PreJoinRoom extends MeetRoom {
+	#closed = false;
+	#choice: PreJoinChoice;
+	#current: () => boolean;
+
+	constructor(choice: PreJoinChoice, ccIdentity: string, current: () => boolean = () => true) {
+		super(choice.codec, ccIdentity);
+		this.#choice = choice;
+		this.#current = current;
+		this.localMuted = !choice.micOn;
+		this.localCameraOff = !choice.camOn;
+	}
+
+	override async connect(...args: Parameters<MeetRoom['connect']>): Promise<void> {
+		const { audioDeviceId, videoDeviceId } = this.#choice;
+		this.#ensureOpen();
+		for (const [kind, id] of [['audioinput', audioDeviceId], ['videoinput', videoDeviceId]] as const) {
+			if (!id) continue;
+			const selected = await this.room.switchActiveDevice(kind, id, true).catch(() => false);
+			if (!selected) throw new CaptureDeviceError();
+			this.#ensureOpen();
+		}
+		try {
+			await super.connect(args[0], args[1], {
+				...args[2],
+				// An enabled default device is required too. On a breakout the
+				// current controls can differ from the original preview choices.
+				requireMicrophone: !this.localMuted,
+				requireCamera: !this.localCameraOff,
+			});
+			this.#ensureOpen();
+		} finally {
+			// The transport can finish opening after the first disconnect.
+			if (this.#closed) super.disconnect();
+		}
+	}
+
+	#ensureOpen(): void {
+		// A cancelled connect must also stop moveTo from announcing success.
+		if (this.#closed || !this.#current()) throw new DOMException('Meeting closed', 'AbortError');
+	}
+
+	override disconnect(): void {
+		this.#closed = true;
+		// A pending MeetRoom.connect reads these flags after its handshake.
+		this.localMuted = true;
+		this.localCameraOff = true;
+		super.disconnect();
 	}
 }
 

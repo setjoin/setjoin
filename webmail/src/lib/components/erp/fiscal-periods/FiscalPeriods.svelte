@@ -6,7 +6,7 @@
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
-		canAccessPeriod, hasRateLists, nextState, transitionPeriod, utcInstant,
+		hasRateLists, nextState, scopedPeriod, transitionPeriod, utcInstant,
 		validateFxRates, validateTransition, validPeriod
 	} from './validator';
 	import type { AuditEntry, CompanyScope, FiscalPeriod, FxSnapshot } from './validator';
@@ -19,7 +19,7 @@
 	}
 
 	let {
-		enabled = false, activeCompanyId, actorId = '', membership, period, canReopen = false, fx
+		enabled = false, activeCompanyId, actorId = '', membership, period: suppliedPeriod, canReopen = false, fx: suppliedFx
 	}: Props = $props();
 
 	const labels = $derived(copy[$locale]);
@@ -33,61 +33,108 @@
 		};
 	});
 
-	const scope = $derived({ activeCompanyId, actorId, membership });
-	const authorized = $derived(enabled === true && canAccessPeriod(scope, period, fx));
+	function readAccess() {
+		return { enabled, activeCompanyId, actorId, membership, canReopen };
+	}
+	let validationRevision = $state(0);
+	const access = $derived.by(() => {
+		void validationRevision;
+		return readAccess();
+	});
+	const { period, fx } = $derived.by(() => {
+		if (access.enabled !== true) return { period: undefined, fx: undefined };
+		const source = suppliedFx;
+		const period = scopedPeriod(access, suppliedPeriod, source);
+		if (!validPeriod(period) || !source) return { period, fx: undefined };
+		const companyId = source.companyId;
+		if (companyId !== period.companyId) return { period: undefined, fx: undefined };
+		const { rates, requiredCurrencies, baseCurrency, asOf, maxAgeMs } = source;
+		if (!hasRateLists({ rates, requiredCurrencies })) return { period, fx: undefined };
+		return {
+			period,
+			fx: {
+				companyId, baseCurrency, asOf, maxAgeMs, requiredCurrencies: [...requiredCurrencies],
+				rates: Array.from(rates, (quote) => ({
+					currency: quote?.currency, rate: quote?.rate, quotedAt: quote?.quotedAt
+				}))
+			}
+		};
+	});
+	const authorized = $derived(period !== undefined);
 
 	// Only a change in access or period should discard local transitions.
 	// A same-company quote refresh leaves the authorization result unchanged.
 	let preview = $state<{
 		period: FiscalPeriod;
-		scope: CompanyScope & { readonly actorId: string };
+		actorId: string;
 		history: readonly AuditEntry[];
 	} | null>(null);
-	let lastPreviewKey = '';
-	$effect.pre(() => {
-		if (!authorized || !validPeriod(period)) {
-			lastPreviewKey = '';
-			preview = null;
-			return;
-		}
-		const key = JSON.stringify([
-			enabled,
-			activeCompanyId,
-			actorId,
-			membership?.companyId,
-			membership?.actorId,
-			membership?.revoked,
+	function previewKey(period: FiscalPeriod, current: ReturnType<typeof readAccess>) {
+		return JSON.stringify([
+			current.enabled,
+			current.activeCompanyId,
+			current.actorId,
+			current.membership?.companyId,
+			current.membership?.actorId,
+			current.membership?.revoked,
 			period.companyId,
 			period.id,
 			period.state,
 			period.start,
 			period.end
 		]);
+	}
+	let lastPreviewKey = '';
+	$effect.pre(() => {
+		if (!authorized || !validPeriod(period)) {
+			if (!lastPreviewKey) return;
+			lastPreviewKey = '';
+			preview = null;
+			return;
+		}
+		const key = previewKey(period, access);
 		if (key === lastPreviewKey) return;
 		lastPreviewKey = key;
-		preview = { period: { ...period }, scope: { activeCompanyId, actorId, membership }, history: [] };
+		preview = { period, actorId: access.actorId, history: [] };
 	});
 	let reason = $state('');
+	let advancing = false;
+	let prevKey: { period: FiscalPeriod | undefined; canReopen: boolean } | undefined;
 	$effect.pre(() => {
 		// Reset before rendering a new company, actor, period state or permission.
-		void preview;
-		void canReopen;
+		const current = preview?.period;
+		if (prevKey && prevKey.period === current && prevKey.canReopen === access.canReopen) return;
+		prevKey = { period: current, canReopen: access.canReopen };
 		reason = '';
+		advancing = false;
 	});
 	const change = $derived(preview && {
-		...preview.scope, enabled, period: preview.period, to: nextState[preview.period.state],
-		canReopen, reason, fx
+		...access, actorId: preview.actorId,
+		period: preview.period, to: nextState[preview.period.state],
+		reason, fx
 	});
 	const blocker = $derived(change && validateTransition(change));
 	const fxIssue = $derived(preview && validateFxRates(fx));
 
-	function advance() {
-		if (!preview || !change) return;
-		const result = transitionPeriod({ ...change, at: new SvelteDate().toISOString() });
-		if (!result.ok) return;
+	function preventRepeatedEnter(event: KeyboardEvent) {
+		if (event.key === 'Enter' && event.repeat) event.preventDefault();
+	}
+
+	function advance(event?: MouseEvent) {
+		// The same button hosts the next action after a successful transition.
+		if (advancing || (event && event.detail > 1) || !authorized || !preview || !change || blocker) return;
+		const current = readAccess();
+		const source = suppliedFx;
+		const live = current.enabled === true ? scopedPeriod(current, suppliedPeriod, source) : undefined;
+		const result = validPeriod(live) && previewKey(live, current) === lastPreviewKey
+			? transitionPeriod({ ...change, ...current, fx: source, at: new SvelteDate().toISOString() })
+			: null;
+		validationRevision++;
+		if (!result?.ok) return;
+		advancing = true;
 		preview = {
 			period: result.period,
-			scope: preview.scope,
+			actorId: preview.actorId,
 			history: [...preview.history, result.audit]
 		};
 	}
@@ -130,12 +177,12 @@
 						<span>{labels.validRates}</span>
 					{/if}
 				{:else}
-					{enabled !== true ? labels.disabled : authorized ? labels.invalidPeriod : labels.unavailable}
+					{access.enabled !== true ? labels.disabled : authorized ? labels.invalidPeriod : labels.unavailable}
 				{/if}
 			</div>
 
 			{#if preview}
-				{#if hasRateLists(fx) && Number.isFinite(utcInstant(fx.asOf))}
+				{#if hasRateLists(fx) && typeof fx.baseCurrency === 'string' && Number.isFinite(utcInstant(fx.asOf))}
 					<div class="details">
 						<h3>{labels.rates} · {fx.baseCurrency}</h3>
 						<p>
@@ -145,7 +192,8 @@
 						{#if fx.rates.length}
 							<ul>
 								{#each fx.rates as quote, index (index)}
-									{#if quote}
+									{#if quote && typeof quote.currency === 'string' &&
+										(typeof quote.rate === 'number' || typeof quote.rate === 'string')}
 										<li class="row">
 											<strong>1 {quote.currency} = {quote.rate} {fx.baseCurrency}</strong>
 											{#if Number.isFinite(utcInstant(quote.quotedAt))}
@@ -161,10 +209,10 @@
 					</div>
 				{/if}
 
-				{#if preview.period.state === 'closed' && canReopen === true}
+				{#if preview.period.state === 'closed' && access.canReopen === true}
 					<Input label={labels.reason} required bind:value={reason} />
 				{/if}
-				<div class="row">
+				<div class="row" onkeydowncapture={preventRepeatedEnter}>
 					<Button disabled={blocker !== null} onclick={advance}>
 						{labels.action[preview.period.state]}
 					</Button>

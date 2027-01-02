@@ -248,6 +248,31 @@ describe('admin content search', () => {
 		expect(jsonBody(api.fetch.mock.calls[5])).toEqual({ keywords: 'mail' });
 	});
 
+	it('retires the post-delete refresh even when the next search fails validation', async () => {
+		const refresh = Promise.withResolvers<Response>();
+		api.fetch.mockResolvedValueOnce(res(searchBody([results[0]])))
+			.mockResolvedValueOnce(res({ deleted: 1, held: 0, notFound: 0 }))
+			.mockReturnValueOnce(refresh.promise);
+		await renderSearch();
+		await runSearch('phishing');
+		await screen.findByText('Phishing notice');
+		await fireEvent.click(rowCheckbox('Phishing notice', 'alice@test'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+		const dialog = within(screen.getByRole('dialog'));
+		await fireEvent.input(dialog.getByLabelText(reasonLabel), { target: { value: 'confirmed cleanup' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm delete' }));
+		await fireEvent.click(await dialog.findByRole('button', { name: 'Done' }));
+		await runSearch('');
+		const options = api.fetch.mock.calls[2][1] as { signal: AbortSignal; stillCurrent: () => boolean };
+		expect(options.signal.aborted).toBe(true);
+		expect(options.stillCurrent()).toBe(false);
+		refresh.resolve(res(searchBody([results[1]])));
+		await refresh.promise;
+		expect(screen.getByRole('alert')).toHaveTextContent(/keyword|sender|from address/i);
+		expect(screen.queryByText('Follow-up')).toBeNull();
+		expect(api.fetch).toHaveBeenCalledTimes(3);
+	});
+
 	it('keeps a committed receipt distinct from rows when the follow-up refresh fails', async () => {
 		api.fetch.mockResolvedValueOnce(res(searchBody(results))).mockResolvedValueOnce(res({ deleted: 1, held: 1, notFound: 1 })).mockRejectedValueOnce(transportError(503));
 		await renderSearch();

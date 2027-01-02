@@ -26,6 +26,21 @@ describe('Resizer', () => {
 		expect(onStep).toHaveBeenCalledTimes(2);
 	});
 
+	it('leaves shortcuts, composition and already handled arrows alone', async () => {
+		const onStep = vi.fn();
+		render(Resizer, { label: 'Resize', onStep });
+		const sep = screen.getByRole('separator');
+		for (const init of [
+			{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }
+		]) {
+			expect(await fireEvent.keyDown(sep, { key: 'ArrowLeft', ...init })).toBe(true);
+		}
+		const handled = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+		handled.preventDefault();
+		await fireEvent(sep, handled);
+		expect(onStep).not.toHaveBeenCalled();
+	});
+
 	it('ignores other keys', async () => {
 		const onStep = vi.fn();
 		render(Resizer, { label: 'Resize', onStep });
@@ -53,6 +68,36 @@ describe('Resizer', () => {
 		await fireEvent.pointerMove(sep, { clientX: 460, pointerId: 1 });
 		expect(onDrag).toHaveBeenCalledWith(-40);
 		await fireEvent.pointerUp(sep, { pointerId: 1 });
+		expect(onDragEnd).toHaveBeenCalledTimes(1);
+	});
+
+	it('accepts only the initiating pointer and ends once on capture loss', async () => {
+		const onDragStart = vi.fn();
+		const onDrag = vi.fn();
+		const onDragEnd = vi.fn();
+		render(Resizer, { label: 'Resize', onDragStart, onDrag, onDragEnd });
+		const sep = screen.getByRole('separator');
+		function pointer(type: string, pointerId: number, clientX: number, button = 0) {
+			const event = new MouseEvent(type, { bubbles: true, clientX, button });
+			Object.defineProperty(event, 'pointerId', { value: pointerId });
+			return fireEvent(sep, event);
+		}
+		await pointer('pointerdown', 1, 100, 2);
+		expect(onDragStart).not.toHaveBeenCalled();
+		await pointer('pointerdown', 1, 100);
+		await pointer('pointerdown', 2, 400);
+		await pointer('pointermove', 2, 410);
+		await pointer('pointercancel', 2, 410);
+		expect(onDragStart).toHaveBeenCalledTimes(1);
+		expect(onDrag).not.toHaveBeenCalled();
+		expect(onDragEnd).not.toHaveBeenCalled();
+		await pointer('pointermove', 1, 115);
+		expect(onDrag).toHaveBeenCalledWith(15);
+		await pointer('lostpointercapture', 1, 115);
+		expect(onDragEnd).toHaveBeenCalledTimes(1);
+		await pointer('pointermove', 1, 130);
+		await pointer('pointerup', 1, 130);
+		expect(onDrag).toHaveBeenCalledTimes(1);
 		expect(onDragEnd).toHaveBeenCalledTimes(1);
 	});
 

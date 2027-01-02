@@ -1,17 +1,14 @@
 //! Room controls, guest lobby, breakouts and signed event delivery.
 use crate::common;
 use crate::meet_checks::*;
-use setjoin_conformance::check;
-#[path = "common/meet_fixture.rs"]
-mod meet_fixture;
+use crate::meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use crate::peripherals;
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::Request;
-use meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use peripherals::{decode_tokens, Fake, KEY, SECRET};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 
@@ -768,7 +765,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             let after = snapshot_a(&c, &a, &b).await?;
             let pushes = events(&mut listeners, &c).await?;
             let audit = audit_rows(&c, cursor, &a, &b).await?;
-            let mut calls = fake.drain();
+            let calls = fake.drain();
             let action = Action {
                 route,
                 case,
@@ -781,7 +778,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 flags: &flags,
                 window,
             };
-            decode_tokens(&mut reply.body);
             let mut expect = Expect {
                 state: baseline.clone(),
                 pushes: vec![],
@@ -794,15 +790,19 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             if status >= 400 {
                 expect.body = action.error()?;
             }
+            decode_tokens(&mut reply.body);
             check::same("room response", &expect.body, &reply.body)?;
             check::same("room rows", &expect.state, &after)?;
             check::same("room core audit", &json!([]), &audit)?;
             check::same("room push", &json!(expect.pushes), &pushes)?;
-            // The close reducer aggregates siblings without an ORDER BY.
-            if route == "bo_close" && !expect.calls.is_empty() {
+            // Neither child lookup orders siblings. Only the first two deletions
+            // can trade places. Ending the meeting must evict the parent last.
+            if (route == "bo_close" && !expect.calls.is_empty())
+                || (route, case) == ("end", "breakouts")
+            {
                 assert_eq!(calls.len(), expect.calls.len());
-                for group in [&mut calls, &mut expect.calls] {
-                    group[..2].sort_by_key(|call| call["body"]["room"].to_string());
+                if calls[0] == expect.calls[1] {
+                    expect.calls.swap(0, 1);
                 }
             }
             check::same("SFU calls", &json!(expect.calls), &json!(calls))?;
@@ -1056,15 +1056,11 @@ impl Action<'_> {
                     b["state"] = json!("closed");
                     b["closed_at"] = t;
                     changed = true;
-                    // meeting_end stamps left_at on every participant. V130 permits
-                    // child reads only while a live membership still exists.
-                    if !end {
-                        exp.calls.push(room_call(
-                            "DeleteRoom",
-                            b["room_name"].as_str().unwrap(),
-                            None,
-                        ));
-                    }
+                    exp.calls.push(room_call(
+                        "DeleteRoom",
+                        b["room_name"].as_str().unwrap(),
+                        None,
+                    ));
                 }
                 for p in exp.state["meeting_participants"]
                     .as_array_mut()
@@ -1255,7 +1251,17 @@ impl Action<'_> {
         owner: bool,
     ) -> Result<Value, BoxError> {
         let ttl = if who.starts_with("g:") { 14400 } else { 60 };
-        let expires = self.window.deadline(body, "expiresAt", ttl)?;
+        // JWT times use whole Unix seconds. Check the signed values before
+        // decode_tokens replaces them with the relative lifetime.
+        let token = body["token"].as_str().ok_or("missing join token")?;
+        let claims = peripherals::verify(token, SECRET).ok_or("invalid join token")?;
+        let issued = claims["iat"].as_i64().ok_or("missing issue time")?;
+        let window = self.window.start.as_second()..=self.window.end.as_second();
+        assert!(window.contains(&issued), "iat {issued} outside {window:?}");
+        assert_eq!(claims["nbf"], issued);
+        let expiry = issued.checked_add(ttl).ok_or("join expiry overflow")?;
+        assert_eq!(claims["exp"], expiry);
+        let expires = jiff::Timestamp::from_second(expiry)?.to_string();
         let mut grant = json!({"room":room,"roomJoin":true,"canPublish":true,"canSubscribe":true,"canPublishData":true,"canUpdateOwnMetadata":false});
         if owner {
             grant["roomAdmin"] = json!(true);

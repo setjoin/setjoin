@@ -11,9 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::eval::{is_builtin, parse_with_bindings, Expr};
 use crate::formula_audit::{AuditError, AuditLimits, DependencyGraph};
-use crate::spill::{check_spill_obstruction, MAX_SPILL_CELLS};
-use crate::xml::{attr_value, parse_xml};
-use crate::{CellAddr, CellLocation, Error, Limits, Sheet, SpillDiagnostic, SpillRange, Workbook};
+use crate::spill::{bounded_merge_ranges, check_spill_obstruction, MAX_SPILL_CELLS};
+use crate::{CellLocation, Error, Limits, SpillDiagnostic, SpillRange, Workbook};
 
 const MAX_MERGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BLOCKER_COMPARISONS: usize = 1_000_000;
@@ -52,7 +51,7 @@ pub fn analyze_spill(
             return Err(Error::LimitExceeded("spill cell budget".into()));
         }
         if count != Some(1) {
-            merges = checked_merges(sheet)?;
+            merges = bounded_merge_ranges(sheet, MAX_MERGE_BYTES, MAX_SPILL_CELLS)?;
         }
     }
     if let Some(diagnostic) = check_spill_obstruction(
@@ -69,47 +68,6 @@ pub fn analyze_spill(
     range
         .map(SpillAnalysis::Clear)
         .ok_or_else(|| Error::Invalid("invalid spill bounds".into()))
-}
-
-// The evaluator's best-effort merge reader treats a fragment parse failure
-// as no merges. A placement guard must refuse an unreadable inventory.
-fn checked_merges(sheet: &Sheet) -> crate::Result<Vec<(CellAddr, CellAddr)>> {
-    let mut ranges = Vec::new();
-    let Some((_, raw)) = sheet
-        .layout
-        .after_data
-        .iter()
-        .find(|(name, _)| name == "mergeCells")
-    else {
-        return Ok(ranges);
-    };
-    if raw.len() > MAX_MERGE_BYTES {
-        return Err(Error::LimitExceeded("merge fragment size".into()));
-    }
-    let document = parse_xml(raw, "spill merges")?;
-    let root = document.root_element();
-    let invalid = || Error::Invalid("invalid spill merge range".into());
-    if root.tag_name().name() != "mergeCells" {
-        return Err(invalid());
-    }
-    for entry in root.children().filter(roxmltree::Node::is_element) {
-        if ranges.len() >= MAX_SPILL_CELLS {
-            return Err(Error::LimitExceeded("merge range count".into()));
-        }
-        if entry.tag_name().name() != "mergeCell" {
-            return Err(invalid());
-        }
-        let (first, last) = attr_value(entry, "ref")
-            .and_then(|text| text.split_once(':'))
-            .ok_or_else(invalid)?;
-        let first = CellAddr::from_a1(first).map_err(|_| invalid())?;
-        let last = CellAddr::from_a1(last).map_err(|_| invalid())?;
-        if first.row() > last.row() || first.column() > last.column() {
-            return Err(invalid());
-        }
-        ranges.push((first, last));
-    }
-    Ok(ranges)
 }
 
 /// Only formula cells are scheduled. The tainted set includes both direct
@@ -380,7 +338,7 @@ pub fn plan_invalidation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CellValue, SpillBlockerKind};
+    use crate::{CellAddr, CellValue, SpillBlockerKind};
 
     fn at(sheet_index: usize, address: &str) -> CellLocation {
         CellLocation {
@@ -438,6 +396,58 @@ mod tests {
             analyze_spill(&book, anchor, 2, 2),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn unreadable_merge_inventory_preserves_caches() -> crate::Result<()> {
+        let mut book = book(&[(0, "B2", "SEQUENCE(2,2)")]);
+        book.recalculate()?;
+        let anchor = at(0, "B2");
+        let raw = r#"<m:mergeCells><m:mergeCell ref="G2:G3"/></m:mergeCells>"#;
+        let layout = &mut book.sheets[0].layout;
+        layout.after_data.push(("mergeCells".into(), raw.into()));
+        for malformed in [
+            raw,
+            r#"<mergeCells><mergeCell ref="C4:A1"/></mergeCells>"#,
+            "<mergeCells>",
+        ] {
+            book.sheets[0].layout.after_data[0].1 = malformed.into();
+            let before = format!("{book:?}");
+            assert!(matches!(
+                analyze_spill(&book, anchor, 2, 2),
+                Err(Error::Invalid(_))
+            ));
+            assert!(matches!(book.recalculate(), Err(Error::Invalid(_))));
+            assert!(matches!(
+                book.recalculate_incremental(),
+                Err(Error::Invalid(_))
+            ));
+            assert_eq!(format!("{book:?}"), before);
+        }
+        let layout = &mut book.sheets[0].layout;
+        layout.after_data[0].1 = raw.into();
+        layout
+            .root_attrs
+            .push(("xmlns:m".into(), crate::xml::MAIN_NS.into()));
+        let sheet = &book.sheets[0];
+        assert!(matches!(
+            bounded_merge_ranges(sheet, raw.len(), 1),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            bounded_merge_ranges(sheet, MAX_MERGE_BYTES, 0),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            analyze_spill(&book, anchor, 2, 2),
+            Ok(SpillAnalysis::Clear(_))
+        ));
+        book.recalculate()?;
+        assert_eq!(
+            book.spilled_value(0, at(0, "C3").address),
+            Some(&CellValue::Number(4.))
+        );
+        Ok(())
     }
 
     #[test]

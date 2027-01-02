@@ -92,12 +92,34 @@ describe('G16 independent meeting consent', () => {
 			[[host, member, member], 'invalid-roster'],
 			[[host, member, { ...member, id: ' ' }], 'invalid-roster'],
 			[[host, { ...member, role: 'guest' }], 'guest-present'],
+			[[host, { ...member, role: 'external' } as unknown as ConsentParticipant], 'invalid-roster'],
+			[[host, { id: member.id, role: member.role } as ConsentParticipant], 'missing'],
 		];
 		for (const [participants, consent] of cases) {
 			expect(recordingTranscriptConsent({ ...meeting, participants }).recording).toMatchObject({
 				consent, captureAllowed: false, audienceIds: [], externalTransferAllowed: false,
 			});
 		}
+	});
+
+	it('stops every active capture when a roster entry is missing', () => {
+		const participants = [host, member];
+		participants.length = 3;
+		const result = recordingTranscriptConsent({ ...meeting, participants });
+		for (const capability of capabilities) {
+			expect(result[capability]).toMatchObject({
+				consent: 'invalid-roster', captureAllowed: false, stopRequired: true,
+				policyAudienceIds: [], audienceIds: [],
+			});
+		}
+	});
+
+	it('rejects the entire audience when a recipient is missing', () => {
+		const audienceIds = ['member'];
+		audienceIds.length = 2;
+		expect(recording({ policy: { ...policy, audienceIds } })).toMatchObject({
+			captureAllowed: false, stopRequired: true, policyAudienceIds: [], audienceIds: [],
+		});
 	});
 
 	it('uses only the confirmed internal audience and never elevates the host', () => {

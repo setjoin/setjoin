@@ -646,6 +646,8 @@ async fn check_transfer(
         )),
         "foreign"
         | "condition-foreign"
+        | "delegate-send-as"
+        | "delegate-send-on-behalf"
         | "delegate-calendar"
         | "delegate-none"
         | "delegate-other-owner"
@@ -693,8 +695,6 @@ async fn check_transfer(
     let (expected, reads): (_, &[Read]) = match case {
         "success"
         | "delegate-read"
-        | "delegate-send-as"
-        | "delegate-send-on-behalf"
         | "delegate-full"
         | "condition-no-match"
         | "condition-if-match"

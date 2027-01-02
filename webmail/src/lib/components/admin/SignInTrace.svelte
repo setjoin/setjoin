@@ -87,8 +87,13 @@
 
 		try {
 			const res = await adminFetch(`/admin/conditional-access/signin-log?${params}`);
+			if (!res.ok) { phase = 'error'; return; }
 			const data: { rows: SignInRow[]; total?: number } = await res.json();
-			rows = data.rows ?? [];
+			if (!Array.isArray(data?.rows) || data.rows.some(row => !Array.isArray(row?.evaluated))) {
+				phase = 'error';
+				return;
+			}
+			rows = data.rows;
 			total = data.total ?? rows.length;
 			phase = rows.length === 0 ? 'empty' : 'success';
 			announcement = phase === 'success'
@@ -261,7 +266,7 @@
 									aria-label="Show or hide the per-policy trace"
 									onclick={() => toggleRow(r.id)}
 								>{expanded[r.id] ? '▲' : '▼'}</button>
-							{:else if !r.matched_policy_id}
+							{:else if r.decision === 'allow' && r.matched_policy_id == null}
 								<span class="sj-trace-default-allow-inline">{t('ca.trace.default_allow')}</span>
 							{/if}
 						{/if}
@@ -328,7 +333,7 @@
 							{/if}
 						</div>
 
-						{#if !row.matched_policy_id && row.evaluated.length === 0}
+						{#if row.decision === 'allow' && row.matched_policy_id == null && row.evaluated.length === 0}
 							<p class="sj-trace-default-allow">{t('ca.trace.default_allow')}</p>
 						{/if}
 

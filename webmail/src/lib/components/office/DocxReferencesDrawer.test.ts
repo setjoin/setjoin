@@ -66,6 +66,9 @@ describe('DocxReferencesDrawer', () => {
 			const citations = tab(/Citations/);
 			const captions = tab(/Captions/);
 			notes.focus();
+			expect(await fireEvent.keyDown(notes, { key: 'ArrowLeft', altKey: true })).toBe(true);
+			expect(await fireEvent.keyDown(notes, { key: 'ArrowRight', isComposing: true })).toBe(true);
+			expect(notes).toHaveAttribute('aria-selected', 'true');
 			await fireEvent.keyDown(notes, { key: 'ArrowLeft' });
 			expect(captions).toHaveFocus();
 			expect(captions).toHaveAttribute('aria-selected', 'true');
@@ -166,6 +169,26 @@ describe('DocxReferencesDrawer', () => {
 		expect(insert).toBeDisabled();
 		await fireEvent.click(insert);
 		expect(onSave).toHaveBeenCalledTimes(2);
+	});
+
+	it('excludes blank and ambiguous citation and caption bindings after a refresh', async () => {
+		const { onSave, rerender } = setup();
+		await fireEvent.click(tab(/Citations/));
+		await select('Source', 'Lee24');
+		await rerender({ sources: [...snapshot.sources, { id: 'Lee24', title: 'Other' }, { id: '', title: 'Blank' }] });
+		expect(button('Insert citation')).toBeDisabled();
+		expect(screen.getByLabelText('Source')).toBeDisabled();
+		await fireEvent.click(tab(/Captions/));
+		await select('Reference target', '_Ref9');
+		await rerender({ captions: [
+			...snapshot.captions, { ...snapshot.captions[1], text: 'Other' }, { ...snapshot.captions[0], target: '' }
+		] });
+		expect(screen.queryByText(/Preview —/)).toBeNull();
+		expect(button('Insert cross-reference')).toBeDisabled();
+		expect(onSave).not.toHaveBeenCalled();
+		await select('Reference target', '_Ref7');
+		await fireEvent.click(button('Insert cross-reference'));
+		expect(onSave).toHaveBeenCalledExactlyOnceWith({ type: 'insertReference', target: '_Ref7', kind: 'object' });
 	});
 
 	it('keeps failed drafts for retry and rolls back rejected styles', async () => {

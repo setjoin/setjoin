@@ -11,13 +11,14 @@
 	import SignaturePreview from './SignaturePreview.svelte';
 
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const owner = $derived(!checking && $authenticated && !$impersonating && $user?.hasMailbox
+	const ownerKey = $derived(!checking && $authenticated && !$impersonating && $user?.hasMailbox
 		&& $authResolution.state === 'authenticated' && $authResolution.user.userId === $user.userId
 		&& $authResolution.user.email === $user.email && $authResolution.user.accountType !== 'guest'
 		&& $user.accountType !== 'guest' && $jmapSession && !$jmapSession.isGuest
 		&& $jmapSession.username === $user.email && $effectiveCaps.enabledApps.includes('mail')
-		? { auth: $authGeneration, discovery: $discoveryRevision, generation: $mailLoginGeneration, login: mailLoginSignal() }
+		? JSON.stringify([$user.userId, $user.email, $authGeneration, $discoveryRevision, $mailLoginGeneration])
 		: null);
+	const owner = $derived(ownerKey ? { key: ownerKey, login: mailLoginSignal() } : null);
 	let ended = $state.raw<AbortSignal>();
 	$effect.pre(() => {
 		const login = owner?.login;

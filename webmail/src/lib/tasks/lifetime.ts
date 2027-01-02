@@ -1,3 +1,4 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { derived, get, readonly, writable } from 'svelte/store';
 import { authIdentity, impersonating, registerAuthSessionTeardown, user } from '$lib/stores/auth';
 import { jmapSession } from '$lib/stores/session';
@@ -9,10 +10,10 @@ import { reset as resetLists, taskLists } from '$lib/stores/taskLists';
 // permission lifetime here with the task stores, without retaining editors.
 const lifetime = writable(0);
 export const taskLifetime = readonly(lifetime);
-const listEpochs = new Map<string, number>();
-let memberships = new Set<string>();
+const listEpochs = new SvelteMap<string, number>();
+let memberships = new SvelteSet<string>();
 taskLists.subscribe((lists) => {
-	const next = new Set(lists.map((list) => list.id));
+	const next = new SvelteSet(lists.map((list) => list.id));
 	for (const id of memberships) {
 		if (!next.has(id)) listEpochs.set(id, listEpoch(id) + 1);
 	}
@@ -34,7 +35,10 @@ registerAuthSessionTeardown(retire);
 const currentOwner = derived([user, impersonating, jmapSession], ([actor, acting, session]) => {
 	if (!actor || actor.accountType === 'guest' || session?.isGuest ||
 		session?.username !== actor.email || session.effectiveCapabilities?.apps?.tasks !== true) return null;
-	return JSON.stringify([authIdentity(actor), actor.email, acting, personalPrimary(session)]);
+	return JSON.stringify([
+		authIdentity(actor), actor.email, acting, personalPrimary(session),
+		session.apiUrl, session.primaryAccounts?.['urn:ietf:params:jmap:tasks'],
+	]);
 });
 let owner = get(currentOwner);
 currentOwner.subscribe((next) => {

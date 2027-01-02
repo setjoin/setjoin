@@ -257,6 +257,9 @@ impl RecoverablePurgesCapGuard {
         if bytes == 0 {
             return Err(Denial::InvalidSize);
         }
+        if usage.total_bytes().map_err(|_| Denial::Overflow)? > MAX_QUOTA_BYTES {
+            return Err(Denial::InvalidSize);
+        }
         let stored = match folder {
             Folder::Purges => &mut usage.purges,
             Folder::DiscoveryHolds => &mut usage.discovery_holds,
@@ -285,7 +288,6 @@ impl RecoverablePurgesCapGuard {
                 if bytes > *stored {
                     return Err(Denial::InvalidSize);
                 }
-                usage.total_bytes().map_err(|_| Denial::Overflow)?;
                 if !(0..=now).contains(&deleted_at) {
                     return Err(Denial::InvalidTime);
                 }
@@ -606,6 +608,35 @@ mod tests {
             assert_eq!(add(u64::MAX), Err(Overflow));
             assert_eq!(add(u64::MAX - 69), Err(Overflow));
         }
+    }
+
+    #[test]
+    fn stored_usage_must_fit_signed_storage_before_authorization() {
+        let mut g = guard();
+        let mut snapshot = live();
+        let mut usage = Usage {
+            purges: 20,
+            versions: MAX_QUOTA_BYTES - 19,
+            ..Usage::default()
+        };
+        snapshot.usage = Some(usage);
+        let copy = Snapshot {
+            operation: Some(Operation::Add {
+                folder: Versions,
+                bytes: 1,
+            }),
+            ..snapshot
+        };
+        for invalid in [snapshot, copy] {
+            assert_eq!(
+                g.check(&invalid, 10, |_, _| unreachable!()),
+                Err(InvalidSize)
+            );
+            assert_eq!((g.last_now, g.held_floor), (0, 0));
+        }
+        usage.versions -= 1;
+        snapshot.usage = Some(usage);
+        assert_eq!(g.check(&snapshot, 10, allow), Ok(Decision::PurgeEligible));
     }
 
     #[test]

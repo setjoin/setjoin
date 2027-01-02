@@ -1,17 +1,20 @@
+import { SvelteSet } from 'svelte/reactivity';
 import {
 	openWasmViewport, type Budget, type CopyAudit, type Point, type Render, type ViewportDocument
 } from '$lib/pdfset/wasmViewportBridge';
 import { pdfAdmissionState, type PdfAdmissionVersion } from '../../office/pdf-admission/admission';
 import { viewportModel, type Tile, type ViewportProps } from './viewportModel';
+import { WorkerTerminationError } from './wasmWorker';
 
 const PAGE_BYTES = 65_536;
-const DENY_DIRECTIVES = new Set([
+const VERSION_FIELDS = ['pageCount', 'deleteProtected', 'legalHold', 'worm', 'signed'] as const;
+const DENY_DIRECTIVES = new SvelteSet([
 	'default-src', 'connect-src', 'base-uri', 'object-src', 'frame-ancestors', 'form-action',
 	'script-src', 'worker-src', 'style-src', 'img-src', 'font-src', 'media-src', 'frame-src',
 	'manifest-src', 'child-src'
 ]);
 
-export interface WasmHostOptions extends Omit<ViewportProps, 'redaction'> {
+export interface WasmHostOptions extends Omit<ViewportProps, 'redaction' | 'pixels' | 'onPaintError'> {
 	/** Current server facts for one authorized version, separate from renderer input. */
 	readonly document?: ViewportDocument & PdfAdmissionVersion;
 	readonly budget?: Budget;
@@ -26,6 +29,8 @@ export interface WasmRenderContext {
 	readonly integrity: string;
 	readonly tile: Tile;
 	readonly memory: WebAssembly.Memory;
+	/** Host performance clock limit, including synchronous worker startup. */
+	readonly deadline: number;
 	/** Persists across renders. Terminate the worker and release memory on abort. */
 	readonly channelSignal: AbortSignal;
 	/** Cancellation of this render only. */
@@ -34,17 +39,29 @@ export interface WasmRenderContext {
 
 // Accept a deny-only policy for an isolated renderer with preloaded assets.
 // Reject duplicate directives, source exceptions and additional policies.
-function zeroEgress(policy: string | undefined): boolean {
+function zeroEgress(policy: unknown): boolean {
 	if (typeof policy !== 'string' || /[^\t\x20-\x7e]/.test(policy)) return false;
-	const seen = new Set<string>();
+	const seen: string[] = [];
 	for (const directive of policy.toLowerCase().split(';')) {
 		const value = directive.trim();
 		if (!value) continue;
 		const [name, source, extra] = value.split(/\s+/);
-		if (!DENY_DIRECTIVES.has(name) || seen.has(name) || source !== "'none'" || extra) return false;
-		seen.add(name);
+		if (!DENY_DIRECTIVES.has(name) || seen.includes(name) || source !== "'none'" || extra) return false;
+		seen.push(name);
 	}
-	return seen.has('default-src') && seen.has('connect-src');
+	return seen.includes('default-src') && seen.includes('connect-src');
+}
+
+function requireRendererPolicy(options: WasmHostOptions) {
+	if (Object.getOwnPropertyDescriptor(options, 'enabled')?.value !== true) throw new Error('Disabled');
+	if (!zeroEgress(Object.getOwnPropertyDescriptor(options, 'rendererCsp')?.value)) throw new Error('InvalidCsp');
+}
+
+function hasOnlyDataProperties(document: object): boolean {
+	return Reflect.ownKeys(document).every(key => {
+		const field = Object.getOwnPropertyDescriptor(document, key);
+		return field !== undefined && Object.hasOwn(field, 'value');
+	});
 }
 
 /**
@@ -53,16 +70,38 @@ function zeroEgress(policy: string | undefined): boolean {
  * Close on grant, version or policy changes. No worker or asset is loaded here.
  */
 export function createWasmHostAdapter(options: WasmHostOptions = { enabled: false }) {
-	if (Object.getOwnPropertyDescriptor(options, 'enabled')?.value !== true) throw new Error('Disabled');
-	if (!zeroEgress(options.rendererCsp)) throw new Error('InvalidCsp');
-	const { document, budget, wasmPath, integrity, tile, textLayer } = options;
+	requireRendererPolicy(options);
+	const { document } = options;
+	if (!document || typeof document !== 'object' || !hasOnlyDataProperties(document)) throw new Error('Rejected');
 	const { admission } = pdfAdmissionState(document);
-	if (!document || admission === 'Rejected') throw new Error('Rejected');
+	if (admission === 'Rejected') throw new Error('Rejected');
+	const version = { ...document, admission };
+	const { budget, wasmPath, integrity, tile, textLayer } = options;
 	const view = viewportModel({ enabled: true, wasmPath, integrity, tile, textLayer });
 	if (view.status !== 'ready' || !wasmPath || !integrity) throw new Error('InvalidViewport');
 	if (!budget) throw new Error('InvalidBudget');
 	const { memoryPages, timeoutMs } = budget;
-	const bridge = openWasmViewport({ ...document, admission }, { memoryPages, timeoutMs }, 'wasmQualification');
+	// Reading viewport inputs and copying the version can synchronously change policy or grants.
+	if (options.document !== document || !hasOnlyDataProperties(document)
+		|| pdfAdmissionState(document).admission !== admission
+		|| Object.getOwnPropertyDescriptor(document, 'authorized')?.value !== true
+		|| VERSION_FIELDS.some(key => !Object.is(
+			Object.getOwnPropertyDescriptor(document, key)?.value,
+			Object.getOwnPropertyDescriptor(version, key)?.value
+		))) {
+		throw new Error('Rejected');
+	}
+	requireRendererPolicy(options);
+	if (Object.getOwnPropertyDescriptor(options, 'wasmPath')?.value !== wasmPath
+		|| Object.getOwnPropertyDescriptor(options, 'integrity')?.value !== integrity) {
+		throw new Error('InvalidViewport');
+	}
+	if (Object.getOwnPropertyDescriptor(options, 'budget')?.value !== budget
+		|| Object.getOwnPropertyDescriptor(budget, 'memoryPages')?.value !== memoryPages
+		|| Object.getOwnPropertyDescriptor(budget, 'timeoutMs')?.value !== timeoutMs) {
+		throw new Error('InvalidBudget');
+	}
+	const bridge = openWasmViewport(version, { memoryPages, timeoutMs }, 'wasmQualification');
 	const size = Object.freeze(view.tile);
 	const initial = Math.ceil(size.width * size.height * 4 / PAGE_BYTES);
 	if (initial > memoryPages) throw new Error('OutOfMemory');
@@ -73,9 +112,10 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	});
 	const channel = new AbortController();
 	const assets = { wasmPath, integrity, admission, tile: size, channelSignal: channel.signal } as const;
+	let starting = false;
 	let abortRender: ((error: Error) => void) | undefined;
 
-	function close(reason: 'Cancelled' | 'Timeout') {
+	function close(reason: 'Cancelled' | 'Timeout' | 'Trap') {
 		if (!channelMemory) return;
 		channelMemory = undefined;
 		const error = new Error(reason);
@@ -83,37 +123,66 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 		abortRender?.(error);
 	}
 
-	async function render(input: Render, extent: Point, dispatch: (job: WasmRenderContext) => Promise<unknown>) {
+	async function render(
+		input: Render, extent: Point, dispatch: (job: WasmRenderContext) => Promise<unknown>,
+		{ copyPixels = false } = {}
+	) {
 		const memory = channelMemory;
 		if (!memory) throw new Error('Closed');
-		if (abortRender) throw new Error('Busy');
-		const request = Object.freeze(bridge.begin(input, extent));
+		if (starting || abortRender) throw new Error('Busy');
+		// Reading proxied render inputs can synchronously reenter or close the host.
+		let request: WasmRenderContext['request'];
+		starting = true;
+		try {
+			request = Object.freeze(bridge.begin(input, extent));
+		} finally {
+			starting = false;
+		}
+		if (channel.signal.aborted) throw channel.signal.reason;
 		const controller = new AbortController();
 		const { signal } = controller;
 		const start = performance.now();
+		const deadline = start + timeoutMs;
 		const timer = setTimeout(() => close('Timeout'), timeoutMs);
+		function checkDeadline() {
+			const now = performance.now();
+			if (now >= deadline) close('Timeout');
+			if (signal.aborted) throw signal.reason;
+			return Math.floor(now - start);
+		}
 		try {
+			const output = copyPixels ? new Uint8ClampedArray(memory.buffer, 0, size.width * size.height * 4) : undefined;
 			// Settle even if the worker never replies or ignores cancellation.
 			const outcome = await new Promise<unknown>((resolve, reject) => {
 				abortRender = error => {
+					clearTimeout(timer);
 					reject(error);
 					controller.abort(error);
 				};
-				dispatch({ ...assets, memory, request, signal }).then(resolve, reject);
+				output?.fill(0);
+				checkDeadline();
+				dispatch({ ...assets, memory, request, signal, deadline }).then(resolve, reject);
 			}).then(reply => ({ reply }), (error: unknown) => ({ error }));
 			// A busy event loop can deliver a reply or failure before an overdue timer.
-			const elapsedMs = Math.floor(performance.now() - start);
-			if (elapsedMs >= timeoutMs) close('Timeout');
-			if (signal.aborted) throw signal.reason;
+			const elapsedMs = checkDeadline();
 			if ('error' in outcome) throw outcome.error;
 			const result = bridge.finish(outcome.reply, { elapsedMs, peakPages: memory.buffer.byteLength / PAGE_BYTES });
 			if (result.width !== size.width || result.height !== size.height) {
-				bridge.cancel(request.sequence);
 				throw new Error('InvalidTile');
 			}
-			return { sequence: request.sequence, tile: result };
+			// Snapshot before releasing the channel to the next render.
+			const pixels = output?.slice();
+			checkDeadline();
+			return { sequence: request.sequence, tile: result, ...(pixels && { pixels }) };
+		} catch (error) {
+			// A failed dispatcher or an unidentifiable reply cannot consume its own token.
+			bridge.retire(request.sequence);
+			if (!signal.aborted) checkDeadline();
+			// A worker that failed to stop may still write to this channel's shared memory.
+			if (error instanceof WorkerTerminationError) close('Trap');
+			throw error;
 		} finally {
-			clearTimeout(timer);
+			if (!signal.aborted) clearTimeout(timer);
 			abortRender = undefined;
 		}
 	}
@@ -121,6 +190,7 @@ export function createWasmHostAdapter(options: WasmHostOptions = { enabled: fals
 	function validate(message: unknown, serverAudit?: CopyAudit) {
 		if (!channelMemory) throw new Error('Closed');
 		bridge.validate(message, serverAudit);
+		if (!channelMemory) throw new Error('Closed');
 	}
 
 	return Object.freeze({ admission, render, validate, close: () => close('Cancelled') });

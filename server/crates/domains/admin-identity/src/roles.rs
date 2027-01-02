@@ -1,6 +1,6 @@
 //! Admin identity (F01) slice `roles`: role groups, memberships, the permission
 //! catalog and a user's effective permissions.
-use super::{count as count_one, deadline, decode_rows, done, envelope, invalid, s, sql};
+use super::{deadline, decode_rows, done, envelope, invalid, s, sql};
 use serde_json::json;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
@@ -197,11 +197,11 @@ pub fn resource_name_problem(raw: &str) -> Option<&'static str> {
     if name.len() > 128 {
         return Some("resource name exceeds 128 characters");
     }
-    for byte in name.bytes() {
-        if byte == b'/' || byte == b'\\' || byte == 0 {
+    for ch in name.chars() {
+        if matches!(ch, '/' | '\\' | '\0') {
             return Some("resource name contains forbidden character");
         }
-        if byte < 0x20 || byte == 0x7f {
+        if ch.is_control() {
             return Some("resource name contains control character");
         }
     }
@@ -211,7 +211,8 @@ pub fn resource_name_problem(raw: &str) -> Option<&'static str> {
     let base = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     if [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+        "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
     ]
     .contains(&base.as_str())
     {
@@ -246,7 +247,7 @@ pub fn problem_of(error: &Rejection<StatementFailure>) -> Option<Problem> {
     }
     let v: serde_json::Value = serde_json::from_str(&e.message).ok()?;
     Some(Problem {
-        status: v["status"].as_u64()? as u16,
+        status: super::problem_status(&v["status"])?,
         detail: v["detail"].as_str()?.to_owned(),
     })
 }
@@ -420,45 +421,40 @@ pub async fn effective_permissions(
     domain_scope: i64,
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
-    if domain_scope > 0 {
-        let rows = factory
-            .run_admin_read_contract(admin, &sql::USER_IN_DOMAIN, &[&id, &domain_scope])
-            .await?;
-        let inside = rows
-            .first()
-            .and_then(|r| r.try_get::<_, bool>(0).ok())
-            .ok_or_else(invalid)?;
-        if !inside {
-            return Ok(None);
-        }
-    }
-    let resolved = factory
-        .run_admin_read_contract(admin, &sql::EFFECTIVE_AUTHORITY_ROWS, &[&id])
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::EFFECTIVE_SOURCES, &[&id, &domain_scope])
         .await?;
+    if rows.is_empty() && domain_scope != 0 {
+        return Ok(None);
+    }
     let mut perms: Vec<String> = Vec::new();
     let mut narrowest: Option<i64> = None;
-    for row in &resolved {
-        for p in row.try_get::<_, Vec<String>>(0).map_err(|_| invalid())? {
+    let mut sources = Vec::new();
+    for row in &rows {
+        // The left join retains a visible user with no active assignments.
+        let Some(role_id) = row.try_get::<_, Option<i64>>(0).map_err(|_| invalid())? else {
+            if rows.len() != 1 {
+                return Err(invalid());
+            }
+            continue;
+        };
+        let permissions = text_array(row, 2).ok_or_else(invalid)?;
+        let scope = row.try_get::<_, Option<i64>>(3).map_err(|_| invalid())?;
+        sources.push(format!(
+            "{{\"roleGroupId\":{role_id},\"roleName\":{},\"permissions\":{}{}}}",
+            s(&row.try_get::<_, String>(1).map_err(|_| invalid())?),
+            list(&permissions),
+            scalar_opt("effectiveScope", scope)
+        ));
+        for p in permissions {
             if !perms.contains(&p) {
                 perms.push(p);
             }
         }
-        if let Some(sc) = row.try_get::<_, Option<i64>>(1).map_err(|_| invalid())? {
+        if let Some(sc) = scope {
             narrowest = Some(narrowest.map_or(sc, |n| n.min(sc)));
         }
     }
-    let rows = factory
-        .run_admin_read_contract(admin, &sql::EFFECTIVE_SOURCES, &[&id])
-        .await?;
-    let sources: Vec<String> = decode_rows(&rows, |r| {
-        Some(format!(
-            "{{\"roleGroupId\":{},\"roleName\":{},\"permissions\":{}{}}}",
-            r.try_get::<_, i64>(0).ok()?,
-            s(&r.try_get::<_, String>(1).ok()?),
-            list(&text_array(r, 2)?),
-            scalar_opt("effectiveScope", r.try_get::<_, Option<i64>>(3).ok()?)
-        ))
-    })?;
     let consoles = match consoles(&perms) {
         Some(ids) => format!(
             "[{}]",
@@ -509,6 +505,7 @@ pub async fn users_all_in_domain(
 }
 
 /// Go's `mapProtectionErr` audit: autocommit, so it survives the rollback.
+#[must_use = "only a committed outcome confirms the protection denial was audited"]
 pub async fn protection_denied(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -516,20 +513,27 @@ pub async fn protection_denied(
     code: &str,
     ip: &str,
     operation: [u8; 16],
-) {
+) -> CommandOutcome<(), StatementFailure> {
     let actor = user.user().get();
     let after = json!({"code": code, "actor_id": actor, "target_id": target}).to_string();
     let env = envelope(user.user(), user.generation(), operation, &after);
-    let _ = factory
+    factory
         .run_user_write_contract_pipelined(
             user,
             &env,
             deadline(),
             &sql::PROTECTION_DENIED_AUDIT,
             &[&actor, &target, &after, &ip],
-            |rows| count_one(&rows).map(|_| ()),
+            |rows| protection_audit_result(&rows),
         )
-        .await;
+        .await
+}
+
+fn protection_audit_result<T>(rows: &[T]) -> Result<(), StatementFailure> {
+    match rows {
+        [_] => Ok(()),
+        _ => Err(invalid()),
+    }
 }
 
 pub struct NewRole<'a> {
@@ -818,6 +822,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protection_denied_returns_the_audit_outcome() {
+        type Outcome = CommandOutcome<(), StatementFailure>;
+        fn check<F>(_: F)
+        where
+            F: std::ops::AsyncFn(&TxFactory, &UserPrincipal, i64, &str, &str, [u8; 16]) -> Outcome,
+        {
+        }
+        check(protection_denied);
+    }
+
+    #[test]
+    fn protection_audit_requires_one_void_row() {
+        assert!(protection_audit_result(&[()]).is_ok());
+        assert!(protection_audit_result::<()>(&[]).is_err());
+        assert!(protection_audit_result(&[(), ()]).is_err());
+    }
+
+    #[test]
     fn resource_names_follow_go_validation_order() {
         assert_eq!(
             resource_name_problem("  "),
@@ -836,6 +858,10 @@ mod tests {
             Some("resource name contains control character")
         );
         assert_eq!(
+            resource_name_problem("a\u{0085}b"),
+            Some("resource name contains control character")
+        );
+        assert_eq!(
             resource_name_problem(".."),
             Some("resource name is reserved")
         );
@@ -848,6 +874,19 @@ mod tests {
             Some("resource name ends with a dot")
         );
         assert_eq!(resource_name_problem(" fine name "), None);
+    }
+
+    #[test]
+    fn resource_names_reject_windows_superscript_device_names() {
+        for name in ["COM¹", "com².txt", "Com³", "LPT¹.log", "lpt²", "Lpt³.csv"] {
+            assert_eq!(
+                resource_name_problem(name),
+                Some("resource name is a reserved device name")
+            );
+        }
+        for name in ["COM¹team", "LPT²-ops", "team.COM³"] {
+            assert_eq!(resource_name_problem(name), None);
+        }
     }
 
     #[test]

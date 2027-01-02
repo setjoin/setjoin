@@ -20,6 +20,7 @@ pub const VAD_THRESHOLD: f64 = 500.0;
 pub const VAD_HANGOVER_FRAMES: i64 = 25;
 /// How long a released slot waits for its result channel before moving on.
 pub const RESULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PCM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HB_INTERVAL: Duration = Duration::from_secs(5);
 /// Exactly `{"t":"cc","hb":true}`: a reset-only keepalive, never a transcript line.
 pub const HB_FRAME_PAYLOAD: &[u8] = br#"{"t":"cc","hb":true}"#;
@@ -30,6 +31,10 @@ pub const TRACK_ADMISSION_HEADROOM: i64 = 8;
 #[async_trait]
 pub trait RtpReader: Send + 'static {
     fn id(&self) -> String;
+    /// Bind the whole pipeline, including queued results, to the speaker's lifetime.
+    fn worker_token(&self, room: &CancellationToken) -> CancellationToken {
+        room.clone()
+    }
     /// The next RTP payload; `None` once the track ended.
     async fn read_rtp(&mut self) -> Option<Vec<u8>>;
 }
@@ -51,7 +56,10 @@ pub fn track_admission_bound(max_active_tracks: i64) -> usize {
     if max_active_tracks <= 0 {
         return TRACK_ADMISSION_HEADROOM as usize;
     }
-    (TRACK_ADMISSION_HEADROOM * max_active_tracks) as usize
+    TRACK_ADMISSION_HEADROOM
+        .checked_mul(max_active_tracks)
+        .and_then(|bound| usize::try_from(bound).ok())
+        .unwrap_or(0)
 }
 
 /// The per-room gate applied BEFORE any decoder/task allocation: a refused
@@ -197,14 +205,17 @@ impl TrackWorker {
     }
 
     pub async fn run(mut self, cancel: CancellationToken, mut track: Box<dyn RtpReader>) {
+        let cancel = track.worker_token(&cancel);
         let track_id = track.id();
+        let mut vad_removed = false;
         loop {
             if cancel.is_cancelled() {
                 break;
             }
             let payload = tokio::select! {
-                payload = track.read_rtp() => payload,
+                biased;
                 _ = cancel.cancelled() => None,
+                payload = track.read_rtp() => payload,
             };
             // Track ended: unsubscribed, participant left, or session torn down.
             let Some(payload) = payload else { break };
@@ -223,17 +234,28 @@ impl TrackWorker {
                 }
             };
             let holds = self.vad.update(&track_id, vad::energy(&pcm));
+            vad_removed = false;
             match (holds, self.slot.is_some()) {
                 (true, false) => self.acquire_slot(&cancel, &track_id),
                 (false, true) => self.release_slot().await,
                 _ => {}
             }
             if let Some(slot) = &self.slot {
-                slot.sender.send(opus::pcm16le(&pcm)).await;
+                // A retrying recognizer may never consume another frame. Keep
+                // the worker able to observe silence and track termination.
+                let send = slot.sender.send(opus::pcm16le(&pcm));
+                if tokio::time::timeout(PCM_SEND_TIMEOUT, send).await.is_err() {
+                    // The track may go idle without ever sending a silence frame.
+                    self.vad.remove(&track_id);
+                    vad_removed = true;
+                    self.release_slot().await;
+                }
             }
         }
         self.release_slot().await;
-        self.vad.remove(&track_id);
+        if !vad_removed {
+            self.vad.remove(&track_id);
+        }
         if let Some(release) = self.release.take() {
             release();
         }
@@ -249,6 +271,7 @@ impl TrackWorker {
             .stream(cancel.clone(), i64::from(opus::SAMPLE_RATE), track_id);
         let drain = tokio::spawn(read_results(
             results,
+            cancel.clone(),
             self.publish.clone(),
             self.room.clone(),
             self.identity.clone(),
@@ -272,6 +295,9 @@ impl TrackWorker {
             .await
             .is_err()
         {
+            // Dropping the handle would detach the old publisher across slot reuse.
+            drain.abort();
+            let _ = drain.await;
             log::warn(
                 "funasr final drain timed out",
                 &[("room", s(&self.room)), ("identity", s(&self.identity))],
@@ -282,12 +308,19 @@ impl TrackWorker {
 
 async fn read_results(
     mut results: tokio::sync::mpsc::Receiver<FunResult>,
+    cancel: CancellationToken,
     publish: Publish,
     room: String,
     identity: String,
     track_id: String,
 ) {
-    while let Some(result) = results.recv().await {
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = results.recv() => result,
+        };
+        let Some(result) = result else { return };
         if result.degraded {
             log::warn(
                 "funasr session degraded, reconnecting",
@@ -299,9 +332,24 @@ async fn read_results(
             continue;
         }
         let payload = cc_payload(&track_id, &identity, &result.text, result.is_final);
-        if let Err(err) = publish(payload.into_bytes()).await {
+        if let Some(Err(err)) =
+            publish_until_cancelled(&cancel, &publish, payload.into_bytes()).await
+        {
             log::warn("cc publish failed", &[("room", s(&room)), ("err", s(err))]);
         }
+    }
+}
+
+async fn publish_until_cancelled(
+    cancel: &CancellationToken,
+    publish: &Publish,
+    payload: Vec<u8>,
+) -> Option<Result<(), String>> {
+    // A stop must win even if the publisher becomes writable on the same poll.
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = async { publish(payload).await } => Some(result),
     }
 }
 
@@ -327,9 +375,10 @@ pub async fn publish_heartbeats(
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return,
             _ = ticker.tick() => {
-                if let Err(err) = publish(HB_FRAME_PAYLOAD.to_vec()).await {
+                if let Some(Err(err)) = publish_until_cancelled(&cancel, &publish, HB_FRAME_PAYLOAD.to_vec()).await {
                     log::warn("hb publish failed", &[("room", s(&room)), ("err", s(err))]);
                 }
             }

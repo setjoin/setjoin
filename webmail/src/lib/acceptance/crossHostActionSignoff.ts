@@ -1,3 +1,5 @@
+import { hasMissingEntry } from './evidenceBounds';
+
 const hosts = ['Word', 'Excel', 'Outlook'] as const;
 const scopes = ['local', 'server', 'second-device', 'peripheral', 'license'] as const;
 const checks = ['action', 'interruption', 'revocation', 'uninstall', 'return-to-host'] as const;
@@ -109,13 +111,14 @@ function present(value: unknown): value is string {
 }
 
 function digest(value: unknown): boolean {
-	return present(value) && /^[a-f0-9]{64}$/.test(value);
+	// An all-zero SHA-256 denotes missing evidence, including the restore point.
+	return present(value) && /^(?!0{64})[a-f0-9]{64}$/.test(value);
 }
 
 function snapshot(plan: CrossHostPlan): CrossHostPlan | null {
 	const b = plan.binding;
 	const { referenceBuild, candidateBuild, authorizationId, reviewerId } = plan;
-	if (!b || Reflect.ownKeys(b).length !== bindingFields.length ||
+	if (!b || typeof b !== 'object' || Reflect.ownKeys(b).length !== bindingFields.length ||
 		!bindingFields.every(key => Object.hasOwn(b, key) && present(b[key])) ||
 		(b.kind !== 'com' && b.kind !== 'vsto') || !digest(b.sampleDigest) || !digest(b.packageDigest) ||
 		!hosts.includes(b.from) || !hosts.includes(b.to) || b.from === b.to ||
@@ -215,8 +218,9 @@ function assess(plan: CrossHostPlan | null, scope: Scope, reviews: readonly Cros
 /** Assess supplied records only. A scope verdict never certifies a live comparison or enables a host. */
 export function buildCrossHostActionSignoff(input: CrossHostPlan, reviews: readonly CrossHostReview[] = []) {
 	const plan = snapshot(input);
-	const rows = scopes.map(scope => assess(plan, scope, reviews));
-	const nativeAlternatives = reviews.filter(review => plan && review.candidate?.source === 'native' &&
+	const completeReviews = hasMissingEntry(reviews) ? [] : reviews;
+	const rows = scopes.map(scope => assess(plan, scope, completeReviews));
+	const nativeAlternatives = completeReviews.filter(review => plan && review.candidate?.source === 'native' &&
 		review.authorizationId === plan.authorizationId && review.reviewerId === plan.reviewerId &&
 		review.redacted === true && present(review.evidenceId) &&
 		bindingFields.every(key => review.candidate.binding?.[key] === plan.binding[key])

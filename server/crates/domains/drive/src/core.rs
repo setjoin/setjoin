@@ -77,12 +77,34 @@ pub async fn list_spaces(
     .await
 }
 
+fn validate_space_policy(body: &Value) -> Result<(), StatementFailure> {
+    if !body.is_object()
+        || (!body["isPersonal"].is_null() && !body["isPersonal"].is_boolean())
+        || ["classification", "wormMode"]
+            .iter()
+            .any(|&key| !body[key].is_null() && !body[key].is_string())
+        || ["retentionDays", "vaultQuotaMb"].iter().any(|&key| {
+            !body[key].is_null() && body[key].as_i64().is_none_or(|n| i32::try_from(n).is_err())
+        })
+    {
+        return Err(StatementFailure {
+            sqlstate: Some("BZ252".into()),
+            hint: None,
+            message: "invalid Drive space policy".into(),
+        });
+    }
+    Ok(())
+}
+
 pub async fn create_space(
     factory: &TxFactory,
     user: &UserPrincipal,
     body: &Value,
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
+    if let Err(error) = validate_space_policy(body) {
+        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error));
+    }
     let actor = user.user().get();
     let name = body["name"].as_str().unwrap_or("");
     let classification = body["classification"]
@@ -138,6 +160,9 @@ pub async fn patch_policy(
     body: &Value,
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
+    if let Err(error) = validate_space_policy(body) {
+        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error));
+    }
     let actor = user.user().get();
     let policy = body.get("exportPolicy").unwrap_or(&json!({})).to_string();
     let retention = body["retentionDays"].as_i64();
@@ -337,6 +362,21 @@ pub async fn allow_name_mutation(
     .await
 }
 
+fn parent_id(value: &Value) -> Result<Option<i64>, StatementFailure> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_i64()
+        .filter(|id| *id > 0)
+        .map(Some)
+        .ok_or_else(|| StatementFailure {
+            sqlstate: Some("BZ252".into()),
+            hint: None,
+            message: "invalid Drive parent ID".into(),
+        })
+}
+
 pub async fn create_node(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -345,7 +385,10 @@ pub async fn create_node(
 ) -> CommandOutcome<Value, StatementFailure> {
     let actor = user.user().get();
     let space = body["spaceId"].as_i64().unwrap_or(0);
-    let parent = body["parentId"].as_i64();
+    let parent = match parent_id(&body["parentId"]) {
+        Ok(parent) => parent,
+        Err(error) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error)),
+    };
     let kind = body["kind"].as_str().unwrap_or("");
     let name = body["name"].as_str().unwrap_or("");
     let content = body["contentType"].as_str();
@@ -371,7 +414,10 @@ pub async fn patch_node(
     let rename = fields.get("newName").is_some();
     let name = fields["newName"].as_str().unwrap_or("");
     let moving = fields.get("newParentId").is_some();
-    let parent = fields["newParentId"].as_i64();
+    let parent = match parent_id(&fields["newParentId"]) {
+        Ok(parent) => parent,
+        Err(error) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error)),
+    };
     write_void(
         factory,
         user,
@@ -459,6 +505,17 @@ pub async fn head_chunk(
     .await
 }
 
+fn upload_binding(
+    target: Option<i64>,
+    epoch: Option<i64>,
+) -> Result<Option<(i64, i64)>, StatementFailure> {
+    match (target, epoch) {
+        (None, None) => Ok(None),
+        (Some(node), Some(epoch)) => Ok(Some((node, epoch))),
+        _ => Err(upload_binding_conflict()),
+    }
+}
+
 pub async fn upload_authority(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -468,7 +525,11 @@ pub async fn upload_authority(
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
     let actor = user.user().get();
-    if let (Some(target), Some(epoch)) = (target, epoch) {
+    let binding = match upload_binding(target, epoch) {
+        Ok(binding) => binding,
+        Err(error) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(error)),
+    };
+    if let Some((target, epoch)) = binding {
         write_json(
             factory,
             user,
@@ -553,7 +614,8 @@ where
     let env = user_envelope(user.user(), user.generation(), operation, sha.as_bytes());
     factory
         .run_user_effect_write(user, &env, deadline(), async move |tx| {
-            let rows = if let (Some(target), Some(epoch)) = (target, epoch) {
+            let binding = upload_binding(target, epoch)?;
+            let rows = if let Some((target, epoch)) = binding {
                 if tx
                     .query_contract(
                         &sql::CHUNK_BOUND_TREE_LOCK,
@@ -585,7 +647,7 @@ where
             tx.query_contract(&sql::CHUNK_ADVISORY_LOCK, &[&scope, &sha])
                 .await?;
             promote(format!("drive/{scope}/{sha}")).await?;
-            if let (Some(target), Some(epoch)) = (target, epoch) {
+            if let Some((target, epoch)) = binding {
                 let registered = tx
                     .query_contract(
                         &sql::CHUNK_REGISTER_BOUND,
@@ -745,8 +807,9 @@ pub async fn admin_spaces(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
 ) -> Result<Value, StatementFailure> {
+    let domain = proof.enforced_domain_scope();
     let rows = factory
-        .run_admin_read_contract(proof, &sql::ADMIN_SPACES, &[])
+        .run_admin_read_contract(proof, &sql::ADMIN_SPACES, &[&domain])
         .await?;
     let mut out: Vec<Value> = rows
         .iter()
@@ -763,26 +826,40 @@ pub async fn admin_spaces(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if out.iter().all(|s| s["classification"] == "regular") {
+        return Ok(Value::Array(out));
+    }
     let actor = proof.actor().get();
-    if let Ok(rows) = factory
+    let rows = factory
         .run_admin_read_contract(proof, &sql::ADMIN_WORM_PENDING, &[&actor])
-        .await
-    {
-        if let Some(row) = rows.first() {
-            if let Ok(raw) = row.try_get::<_, String>(0) {
-                if let Ok(Value::Array(pending)) = serde_json::from_str::<Value>(&raw) {
-                    for space in &mut out {
-                        if let Some(count) = pending
-                            .iter()
-                            .find(|p| p["spaceId"] == space["id"])
-                            .and_then(|p| p["pending"].as_i64())
-                            .filter(|n| *n != 0)
-                        {
-                            space["wormPending"] = count.into();
-                        }
-                    }
-                }
-            }
+        .await?;
+    let invalid = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid Drive pending retention counts".into(),
+    };
+    if rows.len() != 1 {
+        return Err(invalid());
+    }
+    let pending = decode(&rows)?;
+    let mut counts = std::collections::BTreeMap::new();
+    for row in pending.as_array().ok_or_else(invalid)? {
+        let space = row["spaceId"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let count = row["pending"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        if counts.insert(space, count).is_some() {
+            return Err(invalid());
+        }
+    }
+    for space in &mut out {
+        let id = space["id"].as_i64().ok_or_else(invalid)?;
+        if let Some(count) = counts.get(&id) {
+            space["wormPending"] = json!(count);
         }
     }
     Ok(Value::Array(out))
@@ -804,6 +881,60 @@ pub async fn preview_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_space_policy_values_cannot_fall_back_to_defaults() {
+        assert!(validate_space_policy(&json!({})).is_ok());
+        assert!(validate_space_policy(&json!({
+            "isPersonal": false, "classification": "gxp", "wormMode": "compliance",
+            "retentionDays": 30, "vaultQuotaMb": null
+        }))
+        .is_ok());
+        for bad in [
+            json!({"isPersonal": "true"}),
+            json!({"isPersonal": 1}),
+            json!({"classification": ["gxp"]}),
+            json!({"wormMode": true}),
+            json!({"retentionDays": 1.5}),
+            json!({"retentionDays": u64::MAX}),
+            json!({"vaultQuotaMb": "100"}),
+            json!({"vaultQuotaMb": i64::from(i32::MAX) + 1}),
+        ] {
+            let error = validate_space_policy(&bad).unwrap_err();
+            assert_eq!(error.sqlstate.as_deref(), Some("BZ252"));
+        }
+    }
+
+    #[test]
+    fn malformed_parent_ids_cannot_select_the_space_root() {
+        assert!(matches!(parent_id(&json!({})["parentId"]), Ok(None)));
+        assert!(matches!(parent_id(&Value::Null), Ok(None)));
+        assert!(matches!(parent_id(&json!(42)), Ok(Some(42))));
+        for bad in [
+            json!("42"),
+            json!(false),
+            json!(1.5),
+            json!(u64::MAX),
+            json!(0),
+            json!(-1),
+        ] {
+            let error = parent_id(&bad).unwrap_err();
+            assert_eq!(error.sqlstate.as_deref(), Some("BZ252"));
+        }
+    }
+
+    #[test]
+    fn partial_acl_binding_never_selects_unbound_upload() {
+        assert!(matches!(upload_binding(None, None), Ok(None)));
+        assert!(matches!(
+            upload_binding(Some(42), Some(0)),
+            Ok(Some((42, 0)))
+        ));
+        for (target, epoch) in [(Some(42), None), (None, Some(9))] {
+            let error = upload_binding(target, epoch).unwrap_err();
+            assert_eq!(error.sqlstate.as_deref(), Some("BZ254"));
+        }
+    }
 
     #[tokio::test]
     async fn bound_upload_uses_classification_committed_during_tree_lock_wait() {

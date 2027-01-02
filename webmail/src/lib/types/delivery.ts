@@ -40,7 +40,7 @@ export interface Attempt {
 /** Latest-per-recipient delivery state (outbound). Server reduces + sorts. */
 export interface Recipient {
 	email: string;
-	status: 'delivered' | 'deferred' | 'bounced' | 'queued';
+	status: 'delivered' | 'deferred' | 'bounced' | 'queued' | 'uncertain';
 	mxHost: string | null;
 	deliveredAt: string | null;
 	nextAttemptAt: string | null;

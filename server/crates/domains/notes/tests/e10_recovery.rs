@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use serde_json::json;
-use setjoin_notes::canonical::{NotesError, SEARCH_SNIPPET_MAX};
+use setjoin_notes::canonical::{NotesError, FILES_MAX, SEARCH_SNIPPET_MAX};
+use setjoin_notes::notes_workspace_facade::{MAX_GRANTS, MAX_MAIL_REFS};
 use setjoin_notes::recovery::{
     Grants, LiveAccess, PageHistory, PageId, PageKey, Policy, Protection, RecoveryError, Revision,
     Role,
@@ -94,6 +95,91 @@ fn deleted_payload_is_only_visible_in_history_until_restored() -> Result<(), Rec
     assert_eq!(history.restore(&live, 6, 4)?, 7);
     assert_eq!(history.restore(&live, 7, 5)?, 8);
     assert_eq!(history.current(&live)?.restored_from, Some(5));
+    Ok(())
+}
+
+#[test]
+fn deleted_revisions_require_bounded_distinct_nonzero_references() -> Result<(), RecoveryError> {
+    let mut live = access(PRIVATE);
+    let ids = |count| (1..=count).map(u128::to_be_bytes).collect::<Vec<_>>();
+    let mut deleted = revision(2, "Retained");
+    deleted.deleted = true;
+    deleted.attachments = ids(FILES_MAX as u128);
+    deleted.mail_refs = ids(MAX_MAIL_REFS as u128);
+    live.readable_mail.extend(deleted.mail_refs.iter().copied());
+    let mut history = PageHistory::load(live.key, vec![deleted.clone()])?;
+    assert_eq!(history.restore(&live, 2, 2)?, 3);
+    let restored = history.current(&live)?;
+    assert_eq!(restored.attachments, deleted.attachments.as_slice());
+    assert_eq!(restored.mail_refs, deleted.mail_refs);
+
+    for (files, mail) in [
+        (ids(FILES_MAX as u128 + 1), vec![]),
+        (vec![], ids(MAX_MAIL_REFS as u128 + 1)),
+        (vec![[0; 16]], vec![]),
+        (vec![], vec![[0; 16]]),
+        (vec![[3; 16]; 2], vec![]),
+        (vec![], vec![MAIL; 2]),
+    ] {
+        deleted.attachments = files;
+        deleted.mail_refs = mail;
+        assert!(matches!(
+            PageHistory::load(live.key, vec![deleted.clone(), revision(3, "Current")]),
+            Err(RecoveryError::InvalidHistory)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_bounds_historical_and_live_grants_before_projection() -> Result<(), RecoveryError> {
+    let mut live = access(SHARED);
+    live.grants = (MEMBER..)
+        .take(MAX_GRANTS)
+        .map(|id| (id, Role::Reader))
+        .collect();
+    let mut deleted = revision(1, "Retained");
+    deleted.deleted = true;
+    deleted.grants.clone_from(&live.grants);
+    let mut head = revision(2, "Current");
+    head.grants.clone_from(&live.grants);
+    let mut oversized = deleted.clone();
+    oversized.grants.insert(MEMBER - 1, Role::Reader);
+    assert!(matches!(
+        PageHistory::load(live.key, vec![oversized, head.clone()]),
+        Err(RecoveryError::InvalidHistory)
+    ));
+
+    let mut history = PageHistory::load(live.key, vec![deleted, head])?;
+    assert_eq!(history.cached(&live, 2)?.search_text, "Current");
+    live.grants.insert(MEMBER - 1, Role::Reader);
+    assert_eq!(history.cached(&live, 2), Err(RecoveryError::Unavailable));
+    assert_eq!(
+        history.compare(&live, 1, 2),
+        Err(RecoveryError::Unavailable)
+    );
+    live.grants.remove(&(MEMBER - 1));
+    assert_eq!(history.restore(&live, 2, 1)?, 3);
+    Ok(())
+}
+
+#[test]
+fn oversized_live_mail_grants_cannot_restore_a_deleted_head() -> Result<(), RecoveryError> {
+    let mut live = access(PRIVATE);
+    let mut deleted = revision(1, "Retained");
+    deleted.deleted = true;
+    deleted.mail_refs.push(MAIL);
+    let mut history = PageHistory::load(live.key, vec![deleted])?;
+    live.readable_mail.insert(MAIL);
+    live.readable_mail
+        .extend((1..=MAX_MAIL_REFS as u128).map(u128::to_be_bytes));
+    assert_eq!(
+        history.restore(&live, 1, 1),
+        Err(RecoveryError::Unavailable)
+    );
+    live.readable_mail.remove(&1_u128.to_be_bytes());
+    assert_eq!(history.restore(&live, 1, 1)?, 2);
+    assert_eq!(history.current(&live)?.mail_refs, [MAIL]);
     Ok(())
 }
 

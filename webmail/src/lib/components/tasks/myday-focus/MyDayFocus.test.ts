@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { locale } from '$lib/i18n';
-import { createMyDayPlanner } from '$lib/tasks/myDayPlanner';
+import { createMyDayPlanner, updateMyDayPlanner } from '$lib/tasks/myDayPlanner';
 import MyDayFocus from './MyDayFocus.svelte';
 import type { Completion } from './planner';
 
@@ -51,6 +51,36 @@ describe('My Day focus', () => {
 		expect(onComplete).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(['before', 'after'])('allows a reopened task when the receipt arrives %s the planner refresh', async timing => {
+		const response = Promise.withResolvers<Completion>();
+		const onComplete = vi.fn(() => response.promise);
+		const initial = snapshot();
+		const { rerender } = render(MyDayFocus, { ...initial, onComplete });
+		await fireEvent.click(submit());
+		if (timing === 'before') {
+			response.resolve(receipt);
+			expect(await screen.findByText('Completed')).toBeVisible();
+		}
+
+		const planner = updateMyDayPlanner(initial.planner, {
+			accountId: 'personal', atMs, type: 'complete', taskId: 'a',
+		});
+		await rerender({ planner });
+		expect(screen.getByRole('status')).toHaveTextContent('1 of 2 complete');
+		await rerender(snapshot());
+		if (timing === 'after') {
+			expect(button('Saving… — Review brief')).toBeDisabled();
+			response.resolve(receipt);
+			await response.promise;
+			await tick();
+		}
+		expect(screen.getByRole('status')).toHaveTextContent('0 of 2 complete');
+		expect(submit()).toBeEnabled();
+		await rerender({ atMs: atMs + 1 });
+		await fireEvent.click(submit());
+		expect(onComplete.mock.calls).toEqual([[receipt], [receipt]]);
+	});
+
 	it('keeps one in-flight submission across midnight', async () => {
 		const response = Promise.withResolvers<Completion>();
 		const onComplete = vi.fn(() => response.promise);
@@ -85,6 +115,25 @@ describe('My Day focus', () => {
 		expect(onComplete.mock.calls).toEqual([[receipt], [receipt], [receipt], [receipt]]);
 	});
 
+	it('keeps the pending lock when a missing planner recovers for the same account', async () => {
+		const response = Promise.withResolvers<Completion>();
+		const onComplete = vi.fn(() => response.promise);
+		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete });
+		await fireEvent.click(submit());
+		const partial = snapshot();
+		Reflect.set(partial, 'planner', null);
+		await rerender(partial);
+		expect(screen.getByRole('alert')).toHaveTextContent('Your plan is unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender(snapshot());
+		const pending = button('Saving… — Review brief');
+		expect(pending).toBeDisabled();
+		await fireEvent.click(pending);
+		expect(onComplete).toHaveBeenCalledExactlyOnceWith(receipt);
+		response.resolve(receipt);
+		expect(await screen.findByText('Completed')).toBeVisible();
+	});
+
 	it.each(['personal', 'other'])('discards pre-revocation receipts after restoring %s', async accountId => {
 		const response = Promise.withResolvers<Completion>();
 		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete: () => response.promise });
@@ -98,6 +147,23 @@ describe('My Day focus', () => {
 		await tick();
 		expect(submit()).toBeEnabled();
 		expect(screen.getByRole('status')).toHaveTextContent('0 of 2 complete');
+	});
+
+	it('keeps keyboard focus through refresh but retires the button when another account reuses the ID', async () => {
+		const onComplete = vi.fn(async (request: Completion) => request);
+		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete });
+		const first = submit();
+		first.focus();
+		await fireEvent.keyDown(first, { key: ' ' });
+		await rerender(snapshot());
+		expect(first).toHaveFocus();
+
+		await rerender(snapshot('other'));
+		expect(first).not.toBeInTheDocument();
+		expect(submit()).not.toHaveFocus();
+		expect(onComplete).not.toHaveBeenCalled();
+		await fireEvent.click(submit());
+		expect(onComplete).toHaveBeenCalledExactlyOnceWith({ ...receipt, accountId: 'other' });
 	});
 
 	it('keeps locks separate when a replacement account reuses a task ID', async () => {
@@ -116,6 +182,20 @@ describe('My Day focus', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(screen.getByRole('status')).toHaveTextContent('1 of 2 complete');
 		expect(onComplete.mock.calls).toEqual([[receipt], [{ ...receipt, accountId: 'other' }]]);
+	});
+
+	it.each(['planner', 'tasks'])('withholds completion until a missing %s prop recovers', async field => {
+		const onComplete = vi.fn(async (request: Completion) => request);
+		const { rerender } = render(MyDayFocus, { ...snapshot(), onComplete });
+		const partial = snapshot();
+		Reflect.set(partial, field, null);
+		await rerender(partial);
+		expect(screen.getByRole('alert')).toHaveTextContent('Your plan is unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
+		await rerender(snapshot());
+		expect(submit()).toBeEnabled();
+		expect(onComplete).not.toHaveBeenCalled();
 	});
 
 	it('renders safe destinations only, and keeps read-only, unavailable and empty states distinct', async () => {

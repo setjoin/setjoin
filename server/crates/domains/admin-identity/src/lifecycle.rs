@@ -27,7 +27,7 @@ pub fn problem_of(error: &Rejection<StatementFailure>) -> Option<Problem> {
     }
     let v: serde_json::Value = serde_json::from_str(&e.message).ok()?;
     Some(Problem {
-        status: v["status"].as_u64()? as u16,
+        status: super::problem_status(&v["status"])?,
         detail: v["detail"].as_str()?.to_owned(),
     })
 }
@@ -59,12 +59,15 @@ pub fn parse_mut_verdict(rows: &[Row]) -> Result<bool, StatementFailure> {
 
 /// Public projection for worker-bypass `USER_IMPORT_ROW` (`provision_account`).
 pub fn parse_import_row(rows: &[Row]) -> Result<bool, StatementFailure> {
-    let text: String = rows
-        .first()
-        .and_then(|r| r.try_get(0).ok())
-        .ok_or_else(invalid)?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-    Ok(v["created"].as_bool().unwrap_or(false))
+    let [row] = rows else {
+        return Err(invalid());
+    };
+    import_created(row.try_get(0).map_err(|_| invalid())?)
+}
+
+fn import_created(text: &str) -> Result<bool, StatementFailure> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    v["created"].as_bool().ok_or_else(invalid)
 }
 
 // ---- Go's pure validation ----------------------------------------------------------
@@ -203,13 +206,15 @@ pub fn validate_password(
 /// `passwordContainsEmail`: case-insensitive containment of the address's
 /// local part (quoted-string unwrapped) or domain, split on the last '@'.
 fn contains_email(password: &str, email: &str) -> bool {
-    let password = password.to_lowercase();
-    let mut address = email.trim().to_lowercase();
+    // A final sigma in the address can be medial in the surrounding password.
+    let fold = |text: &str| text.to_lowercase().replace('ς', "σ");
+    let password = fold(password);
+    let mut address = fold(email.trim());
     if let Ok(list) = mailparse::addrparse(&address) {
         if list.len() == 1 {
             if let mailparse::MailAddr::Single(a) = &list[0] {
                 if !a.addr.is_empty() {
-                    address = a.addr.to_lowercase();
+                    address = fold(&a.addr);
                 }
             }
         }
@@ -237,7 +242,7 @@ pub fn validate_display_name(name: &str) -> Result<(), &'static str> {
     if name.len() > 128 {
         return Err("display name exceeds 128 characters");
     }
-    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if name.chars().any(char::is_control) {
         return Err("display name contains control character");
     }
     Ok(())
@@ -299,7 +304,7 @@ pub async fn reset_email(
     domain_scope: i64,
     target: i64,
 ) -> Result<Option<String>, StatementFailure> {
-    let rows = if domain_scope > 0 {
+    let rows = if domain_scope != 0 {
         factory
             .run_admin_read_contract(admin, &sql::RESET_EMAIL_SCOPED, &[&target, &domain_scope])
             .await?
@@ -564,6 +569,15 @@ mod tests {
     }
 
     #[test]
+    fn import_requires_an_explicit_boolean_creation_result() {
+        assert_eq!(import_created(r#"{"created":true}"#).ok(), Some(true));
+        assert_eq!(import_created(r#"{"created":false}"#).ok(), Some(false));
+        for malformed in [r#"{}"#, r#"{"created":null}"#, r#"{"created":"false"}"#] {
+            assert!(import_created(malformed).is_err());
+        }
+    }
+
+    #[test]
     fn password_policy_messages_follow_go_order() {
         let p = policy();
         assert_eq!(
@@ -652,6 +666,13 @@ mod tests {
     }
 
     #[test]
+    fn email_containment_is_independent_of_sigma_position() {
+        assert!(contains_email("aΟΣb", "ΟΣ@example.test"));
+        assert!(contains_email("aοςb", "οσ@example.test"));
+        assert!(!contains_email("aΟΤb", "ΟΣ@example.test"));
+    }
+
+    #[test]
     fn password_with_nul_byte_is_rejected_with_validation_error() {
         let p = policy();
         assert_eq!(
@@ -672,6 +693,10 @@ mod tests {
         );
         assert_eq!(
             validate_display_name("a\nb"),
+            Err("display name contains control character")
+        );
+        assert_eq!(
+            validate_display_name("a\u{0085}b"),
             Err("display name contains control character")
         );
         assert_eq!(validate_display_name("Alice"), Ok(()));

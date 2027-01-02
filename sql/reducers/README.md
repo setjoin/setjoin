@@ -4,6 +4,94 @@ The [function catalog](CONTRACTS.md) lists earlier reducers, their inputs,
 authority, outputs and side effects. Follow the [SQL conventions](../DOX.md#reducer-conventions-non-negotiable).
 The V017 generator reads the signature table at the end of this file.
 
+## Mail integrity V036
+
+See the [upgrade and verification notes](../DOX.md#mail-integrity-and-upgrade-v036)
+and [transaction boundaries](CONTRACTS.md#mail-integrity-v036).
+
+| Reducer | Caller | Inputs | Result and effects |
+| --- | --- | --- | --- |
+| [smtp_submission_plan](smtp_submission_reserve.sql) | Worker | Actor, mailbox, selector, mode, envelope | Discovers ordered routes and distinct lock targets without a sender lock |
+| [smtp_submission_reserve](smtp_submission_reserve.sql) | Worker | Plan inputs and exact MIME reference | Locks publication, cutover, authority and routing. Revalidates the plan and binds it to this transaction |
+| [smtp_submission_assert_target](smtp_submission_reserve.sql) | Worker | Tenant and mailbox | Rejects an unreserved destination |
+| [deliver_internal_v3](smtp_inbound_deliver.sql) | Worker | Validated delivery parameters, recipient, optional held group and reverse path | Propagates an eligible envelope sender into attributed delivery |
+| [mail_deliver_attributed_v3](mail_deliver_attributed.sql) | Worker | Delivery arguments and checked reverse path | Preserves per-leaf evidence through group expansion and automatic replies |
+| [mail_vacation_reply](mail_vacation_reply.sql) | Worker | Recipient mailbox, reverse path and original Message-ID | Claims the reply window, sends inline MIME and returns its digest and created locators |
+| [dmarc_report_settle](dmarc_report_settle.sql) | Worker only | Domain, exact stored report URI, row versions, Message-ID, sender, one recipient and raw message | [Retires those versions](CONTRACTS.md#mail-integrity-v036) and queues one report atomically. Returns the queue ID |
+| [smtp_outbound_claim](smtp_outbound_claim.sql) | Worker | Queue ID, mailbox, attempt and selected row version | Claims one due row with an independent token and five-minute lease |
+| [smtp_outbound_progress](smtp_outbound_progress.sql) | Worker | Attempt token, recipient position and outcome | Renews or durably records transfer progress before and after sending the body |
+| [smtp_outbound_settle](smtp_outbound_settle.sql) | Worker | Attempt token, acceptance vector, first MX and error | Narrows the remaining envelope, commits acceptance evidence and holds uncertain transfers |
+| [smtp_outbound_recover](smtp_outbound_recover.sql) | Worker | Matching live token or four NULLs | Releases one owned transfer or sweeps up to 32 expired or legacy senders |
+| [trg_outbound_queue_status_guard](trg_outbound_queue_status_guard.sql) | Queue triggers | Operation and queue row | Protects live, uncertain and terminal delivery state |
+| [identity_source_batch_begin](identity_source_batch_begin.sql) | Worker only | Source, generation, batch UUID, remote cursor, entries and optional process UUID | [Stages a page once](../REFERENCE.md#identity-batch-retries-in-v036). Exact retries preserve membership and both cursor positions. AD and LDAP require the lease holder's UUID. |
+| [identity_source_scim_apply](identity_source_scim_apply.sql) | SCIM worker pool | Source, generation, request UUID, subject and payload | Calls begin with five arguments for one entry, applies it and finishes on success in the same transaction |
+| [imap_batch_copy](imap_batch_copy.sql) | App or worker with authenticated scope | Mailbox, source and destination tags, aligned IDs, timestamps and UIDs | Preserves the internal date, zone and receipt per source. Returns ordered UID mappings, charges quota and publishes created changes |
+| [imap_store_deleted](imap_store_deleted.sql) | App | Selected mailbox and tag, message IDs, deletion flag | Changes JMAP visibility, usage and journal state. [Memberships and counters](CONTRACTS.md#mail-integrity-v036) survive restart until physical purge |
+| [drive_bound_chunk_size_matches](drive_bound_chunk_size_matches.sql) | App or worker | Bound actor, space, file, ACL epoch, scope key, digest, length | Compares the authorized chunk length without exposing other chunk data |
+| [jmap_email_read_state](jmap_email.sql) | App or worker | Mailbox | Reads state under item-read authority |
+| [jmap_email_set_update](jmap_email.sql) | App or worker | Mailbox and patches by message ID | [Archive Undo](../REFERENCE.md#jmap-email-rfc-8621-4) restores the location as primary without overwriting later label changes. Repeating the same patch on an unchanged set preserves UIDs. |
+| [jmap_email_recover](jmap_email.sql) | App or worker | Mailbox and deleted message IDs | Records the old location and message UID on one creation per recovery at one batch state |
+| [imap_vanished_uids_since](imap_modseq.sql) | App or worker | Mailbox, tag, MODSEQ, UID mode and optional known UIDs | Returns sorted removals in the selected UID namespace and signals when resynchronization is required |
+| [jmap_email_set_seen](jmap_email_set_seen.sql) | App | Mailbox, actor, operation hex, 1–128 distinct message IDs with aligned booleans, optional exact state | Rechecks owner or read/full grant under the mailbox lock. Calls the update reducer once, records one operation audit and returns the Email/set result. [Tests](../tests/jmap_email_set_seen.pg) cover denial, no-op, counters, journal and notifications |
+| [jmap_email_set_snooze](jmap_email.sql) | App or worker | Mailbox, message and deadline | Converts recognized item errors to JSON, aborts on other failures |
+| [jmap_mailbox_parent_valid](jmap_mailbox.sql) | App or worker | Locked mailbox, proposed parent and optional moving child | Requires a rooted chain and a resulting subtree within 64 levels |
+| [jmap_mailbox_query](jmap_mailbox.sql) | App or worker | Mailbox, filter, sort, position and limit | Explicit `"parentId":null` selects roots with a `root1-` token. Other queries keep numeric state. |
+| [jmap_mailbox_query_changes](jmap_mailbox.sql) | App or worker | Mailbox, filter, sort and previous query state | Returns empty changes at the current state. A stale or numeric [root token](../REFERENCE.md#jmap-mailbox-rfc-8621-2) raises `BZ011`. |
+| [jmap_calendar_event_query](jmap_calendar.sql) | App or worker | Mailbox, filter, sort, offset and limit | Pages personal calendar matches and counts bounded recurring series once per calendar |
+| [jmap_contact_query](jmap_contact.sql) | App or worker | Mailbox, filter, sort, position and limit | Returns mailbox-scoped contact IDs by display name and then numeric ID, with total count and state |
+| [calendar_subscription_refresh](calendar_subscription_refresh.sql) | Worker | Subscription, calendar, complete snapshot | Reconciles master and detached events, resource ETags, calendar state and journal |
+
+The [transport worker](../../server/crates/protocols/smtp/src/outbound/DOX.md#claims-and-recovery)
+commits each checkpoint before acting on it. No database lock spans network I/O.
+
+### V036 guarded operations
+
+The [locking and expiry contracts](CONTRACTS.md#v036-concurrency-and-signed-decisions)
+apply on a clean installation and on the embedded upgrade.
+
+| Operation | Entry points and evidence |
+| --- | --- |
+| Retention | [Sweep](retention.sql) and [veto cases](../tests/retention.pg) |
+| Office | [Lock](office_wopi_lock_apply.sql), [save](office_save_accept.sql) and [handoff cases](../tests/office_version_handoff.pg) |
+| Identity | [Preview](identity_source_rebind_preview.sql), [execute](identity_transition_execute.sql) and [protocol cases](../tests/identity_transition_protocol.pg) |
+| Agent | [Policy projection](agent_pending_action_execution_policy.sql), [claim](agent_pending_action_claim_and_execute.sql) and [scope cases](../tests/agent_pending_action_execution_policy.pg) |
+| Signed email | [Decision](approval_decide.sql), [Drive share](drive_share_approval_decide.sql), [export](drive_export_approval_decide.sql), [external mail](mail_external_approval_decide.sql) and [group mail](group_moderation_approval_decide.sql) |
+| Exchange | [Publication](exchange_assessment_publish_signed.sql), [deletion](exchange_assessment_delete_finalize.sql) and [historical signatures](../tests/exchange_assessment_import.pg) |
+| Conditional access | [Runtime access and promotion](../REFERENCE.md#rust-conditional-access-transactions-313), [sign-in history](../tests/ca_signin_log.pg) and [deferred checks](../tests/ca_reachability_serialization.pg) |
+| Monthly partitions | [Rotation](create_monthly_partitions.sql) and [non-UTC calls](../tests/create_monthly_partitions.pg) |
+
+## Drive object retention and restore
+
+See the [Drive transaction and lock order](../REFERENCE.md#drive-version-checkouts).
+
+| Reducer | Caller | Inputs | Result and effects |
+| --- | --- | --- | --- |
+| [drive_file_restore_source](drive_file_restore_source.sql) | App or worker | Actor, file, version | Lock the tree and ACL generation, check both capabilities and resolve the ordered source manifest |
+| [drive_file_restore_prepare](drive_file_restore_prepare.sql) | App or worker with authenticated scope | Actor, file, command | Reserve destination keys and return the canonical receipt or the verified source plan for the effect transaction |
+| [drive_file_restore_version](drive_file_restore_version.sql) and its manifest wrapper | App or worker | Actor, file, source and save options | Restore through the canonical save with destination proof and the original source scope |
+| [drive_file_put_version](drive_file_put_version.sql) | App or worker | Authenticated file and ref, base, bytes and manifest | Serialize chunk writes by key. Replays use the original version and creation time |
+| [drive_branch_resolve](drive_branch_resolve.sql) | App or worker | Actor, branch, verb and optional name | Copy manifests in key order and retain each actual source scope |
+| [drive_worm_policy](drive_worm_policy.sql) | Worker | Scope and digest | Resolve mode and deadline for one physical key |
+| [trg_drive_vc_refcount_inc_fn](trg_drive_vc_refcount_inc_fn.sql) | Manifest trigger | Inserted chunk | Increment refcount and refresh global GXP obligations |
+| [trg_drive_worm_policy_fn](trg_drive_worm_policy_fn.sql) | Space trigger | Policy transition | Refresh retained content and invalidate weaker evidence |
+| [drive_space_worm_pending](drive_space_worm_pending.sql) | Worker | Space | Test local and global pending keys for the membership writers |
+| [drive_worm_pending](drive_worm_pending.sql) | Authenticated administrator | Actor with `drive.view` | Count each pending key once per affected space |
+| [drive_member_grant](drive_member_grant.sql) and [drive_share_approval_decide](drive_share_approval_decide.sql) | Manager or approver | Existing grant or decision arguments | Check pending keys before requesting and applying a share |
+
+## Meet reconciliation
+
+Follow the [meeting lock order and transition rules](../DOX.md#meet-reconciliation).
+The three worker-only functions return a boolean. False leaves business
+rows and notifications unchanged.
+
+| Reducer | Caller | Inputs | Result and effects |
+| --- | --- | --- | --- |
+| [meeting_activity_lock](meeting_activity_lock.sql) | App or worker | Meeting ID, optional skip-locked flag | Takes the transaction advisory lock, returning false on a skipped meeting |
+| [meeting_end_transition](meeting_control.sql) | Host or worker | Meeting ID, authenticated host ID or worker event time | Room name on a terminal transition, NULL on a replay. Ends dependent sessions, pushes state and expires knocks |
+| [finish_meeting_if_stale](finish_meeting_if_stale.sql) | Worker | Meeting ID, observed room UUID, inactivity seconds | Ends only an unchanged idle live room without a valid lease |
+| [clear_captions_if_unchanged](clear_captions_if_unchanged.sql) | Worker | Meeting ID, observed room UUID, nullable caption timestamp text | Clears only the observed overdue session and pushes OFF |
+| [meeting_mark_participant_left_if_unchanged](meeting_mark_participant_left_if_unchanged.sql) | Worker | Meeting ID, member identity, short-lived participant tuple version | Stamps a confirmed absence on the unchanged live participant |
+
 ## ERP migration and consolidation V034
 
 Enter [CompanyTx](#erp-companytx-v030) first. Pass tenant and company IDs
@@ -131,15 +219,28 @@ apply to the [V029 reducers](ex13_20_21_recoverable_quotas_pst.sql).
 | `mailbox_quota_status` | Selected mailbox | Source, thresholds, usage and highest reached limit |
 | `message_tracking_append` | Mailbox, transport UUID, recipient, one-based event number, outcome and detail | Worker appends one receipt per recipient step. Replay must match. Delivery and failure are terminal |
 | `pst_import_begin` | Mailbox, PST SHA-256, ordered array of 1 to 100000 record SHA-256 values | Worker opens or resumes an immutable batch by source |
-| `pst_import_item` | Mailbox, batch UUID, one-based ordinal, extracted bytes | Worker verifies the bytes and writes an Inbox message or quarantines the record with its reason. Changed replays and gaps fail |
+| `pst_import_item` | Mailbox, batch UUID, one-based ordinal, extracted bytes | Worker returns a receipt for a new delivery, duplicate or quarantined record. Changed replays and gaps fail |
 | `pst_import_checkpoint` | Mailbox and batch UUID | Owner or worker reads total, checkpoint, imported, quarantined and pending |
 
-The database hashes the binary source digest followed by each ordered
-record digest to fingerprint the manifest. Hash the exact UTF-8 JSON bytes
-for each extracted record. Supply string
-fields `message_id`, `from` and `raw` (inline MIME with a newline), optional
-`subject` and `body` strings and an optional `to` array. Preserve unreadable
-records as bytes. A failed destination write rolls back the ordinal.
+The database hashes the binary PST digest followed by the record digests
+in manifest order. Hash each record's exact UTF-8 JSON bytes. Preserve
+unreadable records as bytes for quarantine.
+
+Since V035, each JSON envelope requires unique keys, booleans `is_read`
+and `is_flagged`, and strings `message_id`, `from`, `raw`, `folder_path`,
+`destination_tag`, `received_at`, and `content_sha256`. The inline MIME in
+`raw` must contain a newline. Set `content_sha256` to the hexadecimal
+SHA-256 digest of the UTF-8 bytes of `raw`. The strings `subject`, `body`,
+and `sent_at` and the arrays `to` and `tags` are optional. Timestamps
+require seconds and either `Z` or a numeric offset such as `+08:00`.
+
+Map `folder_path` to an exact mailbox tag name in `destination_tag`.
+New deliveries reject smart tags and any extra tag in an exclusive group.
+A failed destination write leaves the ordinal open for retry. An exact
+replay returns the original receipt. Duplicate MIME in the same mailbox
+reuses the original destination without another quota charge.
+`pst_import_checkpoint_v2` counts duplicates separately.
+`pst_import_checkpoint` includes them in `imported`.
 
 Private functions `ex13_bound_owner` and `ex13_evidence_owner` enforce live
 binding. `ex13_hold_authority` protects hold flags. `recoverable_item_capture`
@@ -166,7 +267,7 @@ take a zero create token or the last observed revision. A stale update raises
 | Worker function | Inputs | Result and effects |
 |---|---|---|
 | `accepted_domain_route` | Tenant, exact domain, directory hit | Return local, reject or relay decision with connector and revision |
-| `journaling_failure` | Tenant, rule and revision, transport UUID, verified mailbox pair and addresses, Message-Id, participants, report bytes, wrapper marker, transient or terminal outcome | Reject primary or pin report and return the first alerted failure |
+| `journaling_failure` | Tenant, rule and revision, transport UUID, verified mailbox pair and addresses, Message-Id, participants, report bytes, wrapper marker, transient or terminal outcome | Reject primary or pin the report per [transport](../DOX.md#journal-failure-evidence-1567) and return the first alerted failure |
 | `journaling_retry` | Tenant, incident, generation, outcome, journal mailbox, report digest | Use `claim` to lock the due version before I/O, then `delivered`, `transient` or `terminal` to append settlement. Use `expired` after deadline without delivery |
 
 Private helpers `ex13_policy_admin` and `ex13_policy_audit` enforce current
@@ -187,7 +288,10 @@ its audit record and notification intent with the protocol state.
 | `ex13_lock_mailbox` | [Exchange](ex13_09_11_ics_eas.sql) | Bound owner ID | Mailbox, optional device, admin and wipe acknowledgement flags | Worker-only lock and operation-specific authority check |
 | `mapi_ics_advance` | [Exchange](ex13_09_11_ics_eas.sql) | Watermark row | Mailbox, folder, stream, generation, CN, ID and read revisions, optional notification count, reset and checkpoint | Create or advance one stream and bound overflow |
 | `mapi_ics_record_conflict` | [Exchange](ex13_09_11_ics_eas.sql) | New generation | Mailbox, stream, generation, item, conflict kind, base, floor and nullable current ChangeKey | Retain the latest conflict and prune older history |
-| `eas_partnership_apply` | [Exchange](ex13_09_11_ics_eas.sql) | Partnership row | Mailbox, device, operation, grant generation and optional PolicyKey | Offer, activate, sync or advance a permanent wipe |
+| `eas_partnership_apply` | [Exchange](ex13_09_11_ics_eas.sql) | Partnership row | Mailbox, device, operation, grant generation and optional PolicyKey | Legacy negotiation and authorized wipe operations |
+| `eas_partnership_apply_bound` | [Exchange](ex13_09_11_ics_eas.sql) | Partnership row | The legacy inputs and the complete trusted enrollment binding | Negotiate, block, replace or wipe under the [V036 rules](../DOX.md#provision-and-remote-wipe) |
+| `eas_partnership_transition` | [Exchange](ex13_09_11_ics_eas.sql) | Partnership row | Verified wrapper inputs | Private worker invoker that locks and rechecks the partnership, commits a transition and records its audit and notification |
+| `eas_wipe_transition_guard` | [Exchange](ex13_09_11_ics_eas.sql) | Trigger row | Original and proposed policy and wipe evidence | Reject rebind, history loss, key rollback or an uncommitted delivery ACK |
 
 ## Function index
 

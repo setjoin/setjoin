@@ -139,7 +139,6 @@ impl ListenHub {
         let (done_tx, done_rx) = watch::channel(false);
 
         let actor = Actor {
-            config,
             cmd_rx,
             channels: HashMap::new(),
             epoch: epoch.clone(),
@@ -149,7 +148,7 @@ impl ListenHub {
         };
 
         tokio::spawn(async move {
-            actor.run().await;
+            actor.run(config).await;
             let _ = done_tx.send(true);
         });
 
@@ -173,25 +172,27 @@ impl ListenHub {
         mut stop: watch::Receiver<bool>,
     ) -> Result<Self, ListenHubError> {
         let shutdown = CancellationToken::new();
-        let trigger = shutdown.clone();
+        if *stop.borrow() || stop.has_changed().is_err() {
+            shutdown.cancel();
+            return Self::spawn(direct_dsn, shutdown);
+        }
+        let hub = Self::spawn(direct_dsn, shutdown.clone())?;
+        let mut done = hub.inner.done_rx.clone();
         tokio::spawn(async move {
-            if *stop.borrow() {
-                trigger.cancel();
-                return;
-            }
             loop {
                 tokio::select! {
-                    _ = trigger.cancelled() => break,
+                    _ = shutdown.cancelled() => break,
+                    _ = done.changed() => break,
                     changed = stop.changed() => {
                         if changed.is_err() || *stop.borrow() {
-                            trigger.cancel();
+                            shutdown.cancel();
                             break;
                         }
                     }
                 }
             }
         });
-        Self::spawn(direct_dsn, shutdown)
+        Ok(hub)
     }
 
     /// Spawn the hub and wait until its initial PostgreSQL `DB_DIRECT_DSN`
@@ -208,20 +209,16 @@ impl ListenHub {
     /// Wait until the actor has an active direct PostgreSQL connection.
     pub async fn wait_connected(&self) -> Result<(), ListenHubError> {
         let mut rx = self.inner.connected_rx.clone();
-        if rx.borrow().is_some() {
-            return Ok(());
-        }
         loop {
+            if self.inner.shutdown.is_cancelled() {
+                return Err(ListenHubError::Closed);
+            }
+            if rx.borrow_and_update().is_some() {
+                return Ok(());
+            }
             tokio::select! {
                 _ = self.inner.shutdown.cancelled() => return Err(ListenHubError::Closed),
-                res = rx.changed() => {
-                    if res.is_err() {
-                        return Err(ListenHubError::Closed);
-                    }
-                    if rx.borrow().is_some() {
-                        return Ok(());
-                    }
-                }
+                res = rx.changed() => res.map_err(|_| ListenHubError::Closed)?,
             }
         }
     }
@@ -263,19 +260,23 @@ impl ListenHub {
             .send(Command::Subscribe {
                 id,
                 channel: channel.clone(),
-                capacity: capacity.max(1),
+                capacity: capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
                 reply: reply_tx,
             })
             .map_err(|_| ListenHubError::Closed)?;
-        let reply = reply_rx.await.map_err(|_| ListenHubError::Closed)?;
-        Ok(ListenSubscription {
+        // Cancellation while waiting for LISTEN must also release this registration.
+        let registration = Registration {
             id,
             channel,
+            cmd_tx: self.inner.cmd_tx.clone(),
+        };
+        let reply = reply_rx.await.map_err(|_| ListenHubError::Closed)?;
+        Ok(ListenSubscription {
+            registration,
             rx: reply.rx,
             dirty_state: reply.dirty_rx,
             last_seen_epoch: reply.initial_epoch,
             pending: None,
-            cmd_tx: self.inner.cmd_tx.clone(),
         })
     }
 
@@ -292,57 +293,100 @@ impl ListenHub {
     }
 }
 
+struct Registration {
+    id: u64,
+    channel: String,
+    cmd_tx: mpsc::UnboundedSender<Command>,
+}
+
 /// Active subscription handle on a single channel managed by [`ListenHub`].
 ///
 /// Dropping this handle automatically decrements the channel's reference count
 /// and issues `UNLISTEN` on the `1 -> 0` transition.
 pub struct ListenSubscription {
-    id: u64,
-    channel: String,
+    registration: Registration,
     rx: mpsc::Receiver<QueuedNotification>,
     dirty_state: watch::Receiver<(u64, u64)>,
     last_seen_epoch: u64,
     pending: Option<QueuedNotification>,
-    cmd_tx: mpsc::UnboundedSender<Command>,
 }
 
 impl ListenSubscription {
     /// Channel name this subscription listens on.
     pub fn channel(&self) -> &str {
-        &self.channel
+        &self.registration.channel
+    }
+
+    fn take_dirty_or_pending(&mut self) -> Option<ListenEvent> {
+        let (dirty_epoch, watermark_seq) = *self.dirty_state.borrow_and_update();
+        if dirty_epoch > self.last_seen_epoch {
+            self.last_seen_epoch = dirty_epoch;
+            // Drop any previously stashed pending notification from before
+            // the new resync/overflow watermark.
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|queued| queued.seq <= watermark_seq)
+            {
+                self.pending = None;
+            }
+            // Drain stale buffered notifications from before the resync/overflow
+            // watermark so the bounded queue regains headroom immediately, while
+            // preserving any notification committed after the watermark.
+            if self.pending.is_none() {
+                while let Ok(item) = self.rx.try_recv() {
+                    if item.seq > watermark_seq {
+                        self.pending = Some(item);
+                        break;
+                    }
+                }
+            }
+            return Some(ListenEvent::ResyncRequired { epoch: dirty_epoch });
+        }
+        self.pending
+            .take()
+            .map(|queued| ListenEvent::Notification(queued.notification))
+    }
+
+    fn accept_queued(&mut self, queued: QueuedNotification) -> Option<ListenEvent> {
+        let (latest_epoch, latest_watermark) = *self.dirty_state.borrow();
+        if latest_epoch > self.last_seen_epoch {
+            if queued.seq > latest_watermark {
+                self.pending = Some(queued);
+            }
+            return None;
+        }
+        Some(ListenEvent::Notification(queued.notification))
+    }
+
+    /// Nonblocking drain preserving the same dirty-epoch, watermark, and
+    /// closure semantics as [`Self::recv`].
+    pub fn try_recv(&mut self) -> Result<ListenEvent, mpsc::error::TryRecvError> {
+        if self.rx.is_closed() {
+            return Err(mpsc::error::TryRecvError::Disconnected);
+        }
+        if let Some(ev) = self.take_dirty_or_pending() {
+            return Ok(ev);
+        }
+        let fallback_err = match self.rx.try_recv() {
+            Ok(queued) => match self.accept_queued(queued) {
+                Some(ev) => return Ok(ev),
+                None => mpsc::error::TryRecvError::Empty,
+            },
+            Err(err) => err,
+        };
+        self.take_dirty_or_pending().ok_or(fallback_err)
     }
 
     /// Receive the next notification or coalesced [`ListenEvent::ResyncRequired`].
     /// Returns `None` once the owning [`ListenHub`] has shut down.
     pub async fn recv(&mut self) -> Option<ListenEvent> {
         loop {
-            let (dirty_epoch, watermark_seq) = *self.dirty_state.borrow_and_update();
-            if dirty_epoch > self.last_seen_epoch {
-                self.last_seen_epoch = dirty_epoch;
-                // Drop any previously stashed pending notification from before
-                // the new resync/overflow watermark.
-                if self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|queued| queued.seq <= watermark_seq)
-                {
-                    self.pending = None;
-                }
-                // Drain stale buffered notifications from before the resync/overflow
-                // watermark so the bounded queue regains headroom immediately, while
-                // preserving any notification committed after the watermark.
-                if self.pending.is_none() {
-                    while let Ok(item) = self.rx.try_recv() {
-                        if item.seq > watermark_seq {
-                            self.pending = Some(item);
-                            break;
-                        }
-                    }
-                }
-                return Some(ListenEvent::ResyncRequired { epoch: dirty_epoch });
+            if self.rx.is_closed() {
+                return None;
             }
-            if let Some(queued) = self.pending.take() {
-                return Some(ListenEvent::Notification(queued.notification));
+            if let Some(ev) = self.take_dirty_or_pending() {
+                return Some(ev);
             }
             tokio::select! {
                 biased;
@@ -355,14 +399,10 @@ impl ListenSubscription {
                 item = self.rx.recv() => {
                     match item {
                         Some(queued) => {
-                            let (latest_epoch, latest_watermark) = *self.dirty_state.borrow();
-                            if latest_epoch > self.last_seen_epoch {
-                                if queued.seq > latest_watermark {
-                                    self.pending = Some(queued);
-                                }
-                                continue;
+                            if let Some(ev) = self.accept_queued(queued) {
+                                return Some(ev);
                             }
-                            return Some(ListenEvent::Notification(queued.notification));
+                            continue;
                         }
                         None => return None,
                     }
@@ -372,7 +412,7 @@ impl ListenSubscription {
     }
 }
 
-impl Drop for ListenSubscription {
+impl Drop for Registration {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(Command::Unsubscribe {
             id: self.id,
@@ -381,8 +421,9 @@ impl Drop for ListenSubscription {
     }
 }
 
-fn valid_channel(channel: &str) -> bool {
-    !channel.is_empty()
+pub(crate) fn valid_channel(channel: &str) -> bool {
+    // LISTEN and UNLISTEN truncate longer identifiers, aliasing distinct keys.
+    (1..=63).contains(&channel.len())
         && channel
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_:.-".contains(&c))
@@ -448,7 +489,6 @@ impl LiveConnection {
 }
 
 struct Actor {
-    config: Config,
     cmd_rx: mpsc::UnboundedReceiver<Command>,
     channels: HashMap<String, Vec<SubscriberEntry>>,
     epoch: Arc<AtomicU64>,
@@ -471,7 +511,7 @@ impl Actor {
         self.seq
     }
 
-    async fn run(mut self) {
+    async fn run(mut self, config: Config) {
         let mut has_connected_before = false;
         let mut backoff = INITIAL_BACKOFF;
 
@@ -480,19 +520,20 @@ impl Actor {
                 break;
             }
 
-            let conn = tokio::select! {
-                biased;
-                _ = self.shutdown.cancelled() => break,
-                cmd = self.cmd_rx.recv() => {
-                    match cmd {
-                        Some(cmd) => {
-                            self.handle_command_disconnected(cmd);
-                            continue;
+            let connecting = LiveConnection::connect(&config);
+            tokio::pin!(connecting);
+            let conn = loop {
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.cancelled() => return,
+                    res = &mut connecting => break res,
+                    cmd = self.cmd_rx.recv() => {
+                        match cmd {
+                            Some(cmd) => self.handle_command_disconnected(cmd),
+                            None => return,
                         }
-                        None => break,
                     }
                 }
-                res = LiveConnection::connect(&self.config) => res,
             };
 
             let mut conn = match conn {
@@ -549,7 +590,13 @@ impl Actor {
             }
             has_connected_before = true;
 
-            let keep_running = self.run_connected(&mut conn).await;
+            // Also interrupt a LISTEN or UNLISTEN awaiting a stalled backend.
+            let shutdown = self.shutdown.clone();
+            let keep_running = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => false,
+                result = self.run_connected(&mut conn) => result,
+            };
             let _ = self.connected_tx.send(None);
             conn.close().await;
             if !keep_running {
@@ -587,7 +634,6 @@ impl Actor {
         loop {
             tokio::select! {
                 biased;
-                _ = self.shutdown.cancelled() => return false,
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(cmd) => {
@@ -781,6 +827,8 @@ mod tests {
     fn validates_channel_names() {
         assert!(valid_channel("session_revoke"));
         assert!(valid_channel("feature_toggles:v1.0-a"));
+        assert!(valid_channel(&"a".repeat(63)));
+        assert!(!valid_channel(&"a".repeat(64)));
         assert!(!valid_channel(""));
         assert!(!valid_channel("bad; DROP TABLE users;"));
         assert!(!valid_channel("bad\"quote"));
@@ -803,7 +851,145 @@ mod tests {
             hub.subscribe("bad;channel").await,
             Err(ListenHubError::InvalidChannel(_))
         ));
+        let sub = hub.subscribe_with_capacity("ok", usize::MAX).await.unwrap();
+        assert_eq!(sub.rx.max_capacity(), tokio::sync::Semaphore::MAX_PERMITS);
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_watch_is_released_on_startup_failure_and_actor_exit() {
+        let (stop, rx) = watch::channel(false);
+        assert!(matches!(
+            ListenHub::spawn_with_watch("not a valid dsn ::::", rx),
+            Err(ListenHubError::InvalidDsn(_))
+        ));
+        assert_eq!(stop.receiver_count(), 0);
+
+        let hub = ListenHub::spawn_with_watch("host=localhost", stop.subscribe()).unwrap();
+        drop(hub);
+        tokio::time::timeout(Duration::from_secs(2), stop.closed())
+            .await
+            .expect("shutdown watch outlived the actor");
+    }
+
+    #[tokio::test]
+    async fn cancelled_subscribe_releases_registration_before_reply() {
+        use futures_util::FutureExt;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let hub = ListenHub {
+            inner: Arc::new(ListenHubInner {
+                cmd_tx,
+                next_sub_id: AtomicU64::new(1),
+                epoch: Arc::new(AtomicU64::new(0)),
+                shutdown: CancellationToken::new(),
+                connected_rx: watch::channel(None).1,
+                done_rx: watch::channel(false).1,
+            }),
+        };
+
+        // Poll once and drop the pending future while the actor has yet to reply.
+        assert!(hub.subscribe("pending").now_or_never().is_none());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::Subscribe { id: 1, channel, .. }) if channel == "pending"
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::Unsubscribe { id: 1, channel }) if channel == "pending"
+        ));
+    }
+
+    async fn pending_startup() -> (ListenHub, tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+
+        let peer = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = peer.local_addr().unwrap();
+        let dsn = format!(
+            "host={} port={} user=test sslmode=disable",
+            addr.ip(),
+            addr.port()
+        );
+        let hub = ListenHub::spawn(dsn, CancellationToken::new()).unwrap();
+        let socket = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut socket, _) = peer.accept().await.unwrap();
+            let size = socket.read_u32().await.unwrap() as usize;
+            socket.read_exact(&mut vec![0; size - 4]).await.unwrap();
+            socket
+        })
+        .await
+        .unwrap();
+        (hub, socket)
+    }
+
+    #[tokio::test]
+    async fn subscribe_during_startup_preserves_the_pending_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (hub, mut socket) = pending_startup().await;
+        let mut unread = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut sub = hub.subscribe("during_startup").await.unwrap();
+            let unread = hub.subscribe("during_startup").await.unwrap();
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+            let size = socket.read_u32().await.unwrap() as usize;
+            let mut query = vec![0; size - 4];
+            socket.read_exact(&mut query).await.unwrap();
+            assert_eq!(query.as_slice(), b"LISTEN \"during_startup\"\0");
+            assert_eq!(*hub.connection_epochs().borrow(), None);
+            socket
+                .write_all(b"C\0\0\0\x0bLISTEN\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            assert_eq!(
+                sub.recv().await,
+                Some(ListenEvent::ResyncRequired { epoch: 1 })
+            );
+            assert_eq!(*hub.connection_epochs().borrow(), Some(1));
+            hub.inner.shutdown.cancel();
+            assert_eq!(hub.wait_connected().await, Err(ListenHubError::Closed));
+            unread
+        })
+        .await
+        .unwrap();
+        hub.shutdown().await;
+        assert_eq!(unread.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_stalled_listen() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (hub, mut socket) = pending_startup().await;
+        // Complete startup and hold the first simple query open without replying.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            hub.wait_connected().await.unwrap();
+        })
+        .await
+        .unwrap();
+        let subscribe = hub.subscribe("pending");
+        tokio::pin!(subscribe);
+        tokio::select! {
+            _ = &mut subscribe => panic!("subscription acknowledged without LISTEN response"),
+            result = socket.read_u8() => assert_eq!(result.unwrap(), b'Q'),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing LISTEN"),
+        }
+        tokio::time::timeout(
+            DRIVER_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
+            hub.shutdown(),
+        )
+        .await
+        .expect("shutdown blocked by LISTEN");
+        assert!(matches!(subscribe.await, Err(ListenHubError::Closed)));
     }
 
     #[tokio::test]
@@ -812,13 +998,15 @@ mod tests {
         let (dirty_tx, dirty_rx) = watch::channel((1u64, 0u64));
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let mut sub = ListenSubscription {
-            id: 1,
-            channel: "session_revoke".into(),
+            registration: Registration {
+                id: 1,
+                channel: "session_revoke".into(),
+                cmd_tx,
+            },
             rx,
             dirty_state: dirty_rx,
             last_seen_epoch: 1,
             pending: None,
-            cmd_tx,
         };
 
         // Pre-resync item (seq 3) and post-epoch-2 item (seq 5) arrive before caller polls.
@@ -874,5 +1062,134 @@ mod tests {
                 payload: "fresh_after_epoch3".into(),
             }))
         );
+    }
+
+    #[test]
+    fn try_recv_drains_notifications_resync_and_disconnect() {
+        let (tx, rx) = mpsc::channel(8);
+        let (dirty_tx, dirty_rx) = watch::channel((1u64, 0u64));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut sub = ListenSubscription {
+            registration: Registration {
+                id: 1,
+                channel: "exchange_authority_changed".into(),
+                cmd_tx,
+            },
+            rx,
+            dirty_state: dirty_rx,
+            last_seen_epoch: 1,
+            pending: None,
+        };
+
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        tx.try_send(QueuedNotification {
+            seq: 1,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "n1".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "n1".into(),
+            }))
+        );
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        tx.try_send(QueuedNotification {
+            seq: 2,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "stale".into(),
+            },
+        })
+        .unwrap();
+        tx.try_send(QueuedNotification {
+            seq: 4,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post".into(),
+            },
+        })
+        .unwrap();
+        dirty_tx.send((2, 3)).unwrap();
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 2 }));
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post".into(),
+            }))
+        );
+
+        // Notification queued before epoch bump is deferred behind ResyncRequired.
+        tx.try_send(QueuedNotification {
+            seq: 6,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post_e3".into(),
+            },
+        })
+        .unwrap();
+        dirty_tx.send((3, 5)).unwrap();
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 3 }));
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "post_e3".into(),
+            }))
+        );
+
+        // All queued items <= watermark_seq drain cleanly without stashing.
+        tx.try_send(QueuedNotification {
+            seq: 8,
+            notification: ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "stale_e4".into(),
+            },
+        })
+        .unwrap();
+        dirty_tx.send((4, 8)).unwrap();
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 4 }));
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        // Direct accept_queued race check: drops <= watermark and stashes > watermark.
+        dirty_tx.send((5, 10)).unwrap();
+        assert_eq!(
+            sub.accept_queued(QueuedNotification {
+                seq: 10,
+                notification: ListenNotification {
+                    channel: "exchange_authority_changed".into(),
+                    payload: "drop_me".into(),
+                },
+            }),
+            None
+        );
+        assert!(sub.pending.is_none());
+        assert_eq!(
+            sub.accept_queued(QueuedNotification {
+                seq: 11,
+                notification: ListenNotification {
+                    channel: "exchange_authority_changed".into(),
+                    payload: "keep_me".into(),
+                },
+            }),
+            None
+        );
+        assert_eq!(sub.try_recv(), Ok(ListenEvent::ResyncRequired { epoch: 5 }));
+        assert_eq!(
+            sub.try_recv(),
+            Ok(ListenEvent::Notification(ListenNotification {
+                channel: "exchange_authority_changed".into(),
+                payload: "keep_me".into(),
+            }))
+        );
+
+        drop(tx);
+        assert_eq!(sub.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     }
 }

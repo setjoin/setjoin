@@ -34,10 +34,10 @@ pub struct Denied;
 
 /// Only exact Exchange calendar folder rights. A mailbox right or a sharing
 /// flag alone cannot establish a calendar role.
-impl TryFrom<&str> for DelegateRole {
-    type Error = Denied;
+impl std::str::FromStr for DelegateRole {
+    type Err = Denied;
 
-    fn try_from(right: &str) -> Result<Self, Denied> {
+    fn from_str(right: &str) -> Result<Self, Self::Err> {
         match right {
             "AvailabilityOnly" => Ok(Self::AvailabilityOnly),
             "LimitedDetails" => Ok(Self::LimitedDetails),
@@ -45,6 +45,14 @@ impl TryFrom<&str> for DelegateRole {
             "Editor" => Ok(Self::Editor),
             _ => Err(Denied),
         }
+    }
+}
+
+impl TryFrom<&str> for DelegateRole {
+    type Error = Denied;
+
+    fn try_from(right: &str) -> Result<Self, Self::Error> {
+        right.parse()
     }
 }
 

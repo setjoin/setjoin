@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(18);
+SELECT plan(21);
 
 UPDATE feature_toggles SET enabled=true WHERE key IN
   ('feature.identity_model_v2','feature.identity_transitions','feature.cae_runtime');
@@ -32,12 +32,22 @@ INSERT INTO user_lifecycle_authorities(user_id,authority_kind,link_id,establishe
 VALUES(:target_id,'source',:old_link,:actor_id)
 ON CONFLICT(user_id) DO UPDATE SET authority_kind='source',link_id=:old_link,generation=user_lifecycle_authorities.generation+1;
 
+INSERT INTO identity_attribute_authority(user_id,field,authority_kind,source_id,link_id,generation)
+VALUES (:target_id,'phone','source',:old_source,:old_link,4),
+       (:target_id,'display_name','source',:old_source,:old_link,2),
+       (:target_id,'job_title','source',:target_source,:target_link,7),
+       (:target_id,'first_name','local',NULL,NULL,5);
+
 SELECT identity_mailbox_invariant_snapshot(:target_id)::text AS mailbox_before \gset
 SELECT gen_random_uuid() AS preview_key \gset
 SELECT identity_source_rebind_preview(:actor_id,:target_id,:target_link,
   'Move lifecycle authority to verified SCIM anchor',:'preview_key')::text AS preview \gset
 SELECT is((:'preview'::jsonb)->>'state','previewed','source migration creates a durable preview');
 SELECT is((:'preview'::jsonb)->'preview'->>'targetLinkId',:target_link::text,'preview binds the exact target link');
+SELECT is(:'preview'::jsonb#>'{preview,attributeChanges}',
+  '[{"field":"display_name","generation":"2","localOverride":"none"},
+    {"field":"phone","generation":"4","localOverride":"none"}]'::jsonb,
+  'a rebind records only the old link fields in field order');
 SELECT is((identity_source_rebind_preview(:actor_id,:target_id,:target_link,
   'Move lifecycle authority to verified SCIM anchor',:'preview_key')->>'replayed')::boolean,true,
   'exact source migration preview replays');
@@ -63,6 +73,15 @@ SELECT lives_ok(format($q$SELECT identity_transition_execute(%s,%L::uuid,%L,%L::
   %L,%L::uuid)$q$,:actor_id,(:'preview'::jsonb->>'transitionId'),(:'preview'::jsonb->>'previewDigest'),
   :'execute_elevation','Move lifecycle authority to verified SCIM anchor',gen_random_uuid()),
   'source migration executes through the existing transition rail');
+SELECT results_eq(
+  'SELECT field,source_id,link_id,generation FROM identity_attribute_authority WHERE user_id='
+    || :target_id || ' ORDER BY field',
+  format($q$VALUES ('display_name',%s::bigint,%s::bigint,3::bigint),
+                   ('first_name',NULL::bigint,NULL::bigint,5::bigint),
+                   ('job_title',%s::bigint,%s::bigint,7::bigint),
+                   ('phone',%s::bigint,%s::bigint,5::bigint)$q$,
+          :target_source,:target_link,:target_source,:target_link,:target_source,:target_link),
+  'only reviewed old-source fields move and advance once');
 SELECT is((SELECT link_id::text FROM user_lifecycle_authorities WHERE user_id=:target_id),:target_link::text,
   'lifecycle authority points at the target link');
 SELECT is((SELECT state FROM user_identity_links WHERE id=:old_link),'detached','old provisioning link is retained and detached');
@@ -109,6 +128,16 @@ SELECT is((SELECT sync_source FROM users WHERE id=:target_id),'ad',
   'rollback restores the legacy source projection');
 SELECT is(identity_mailbox_invariant_snapshot(:target_id)::text,:'mailbox_before',
   'mailbox IDs and address claims remain byte-identical after rollback');
+
+SELECT results_eq(
+  'SELECT field,source_id,link_id,generation FROM identity_attribute_authority WHERE user_id='
+    || :target_id || ' ORDER BY field',
+  format($q$VALUES ('display_name',%s::bigint,%s::bigint,4::bigint),
+                   ('first_name',NULL::bigint,NULL::bigint,5::bigint),
+                   ('job_title',%s::bigint,%s::bigint,7::bigint),
+                   ('phone',%s::bigint,%s::bigint,6::bigint)$q$,
+          :old_source,:old_link,:target_source,:target_link,:old_source,:old_link),
+  'rollback preserves unrelated target and local field generations');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -40,13 +40,8 @@ impl MorphMode {
 fn read_mode(root: Node<'_, '_>) -> Option<MorphMode> {
     let transition = child(root, PM_NS, "transition").or_else(|| {
         let wrapper = child(root, MC_NS, "AlternateContent")?;
-        let choice = wrapper.first_element_child()?;
-        if !is_el(choice, MC_NS, "Choice")
-            || choice.lookup_namespace_uri(Some(choice.attribute("Requires")?)) != Some(P159_NS)
-        {
-            return None;
-        }
-        child(choice, PM_NS, "transition")
+        let choice = crate::transition::supported_choice(wrapper)?;
+        choice.requires_morph.then_some(choice.transition)
     })?;
     let mut effects = element_children(transition)
         .into_iter()
@@ -110,6 +105,9 @@ fn read_slide(
     let mut remaining = MAX_CHARACTERS;
     // parse_state admits only p:sp in this tree and preserves document order.
     for (shape, node) in slide.shapes.iter().zip(children_named(tree, PM_NS, "sp")) {
+        if shape.hidden {
+            continue;
+        }
         let id = ObjectId(shape.id);
         check_name(id, &shape.name)?;
         let mut text = String::new();
@@ -121,6 +119,8 @@ fn read_slide(
             consume_characters(&p.text, &mut remaining)?;
             text.push_str(&p.text);
         }
+        let geometry = crate::master_package::parse_geometry_from_shape(node)
+            .map_err(|_| MorphError::InvalidObject(id))?;
         let transform = child(node, PM_NS, "spPr").and_then(|pr| child(pr, A_NS, "xfrm"));
         let rotation_deg = match transform.and_then(|x| x.attribute("rot")) {
             Some(raw) => {
@@ -136,7 +136,12 @@ fn read_slide(
             name: shape.name.clone(),
             kind: ObjectKind::Shape,
             parent: None,
-            bounds: transform.and_then(read_bounds),
+            bounds: geometry.map(|g| Bounds {
+                x: g.x,
+                y: g.y,
+                w: g.width,
+                h: g.height,
+            }),
             rotation_deg,
             opacity: 1.0,
             text,
@@ -151,13 +156,41 @@ fn read_slide(
     ))
 }
 
-fn read_bounds(transform: Node<'_, '_>) -> Option<Bounds> {
-    let off = child(transform, A_NS, "off")?;
-    let ext = child(transform, A_NS, "ext")?;
-    Some(Bounds {
-        x: off.attribute("x")?.parse().ok()?,
-        y: off.attribute("y")?.parse().ok()?,
-        w: ext.attribute("cx")?.parse().ok()?,
-        h: ext.attribute("cy")?.parse().ok()?,
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::morph::{FadeReason, MatchReason};
+    use crate::tests::fixture::Fixture;
+
+    #[test]
+    fn morph_distinguishes_missing_geometry_from_invalid_drawingml() {
+        let preview = |offset: &str| {
+            let mut deck = Fixture::standard();
+            deck.replace(
+                "ppt/slides/slide1.xml",
+                r#"<a:off x="838200" y="457200"/>"#,
+                offset,
+            );
+            deck.replace(
+                "ppt/slides/slide2.xml",
+                "</p:sld>",
+                &format!(
+                    r#"<p:transition><m:morph xmlns:m="{P159_NS}" option="byObject"/></p:transition></p:sld>"#
+                ),
+            );
+            MorphPlan::from_pptx(&deck.bytes(), SlideId(257))
+        };
+        for offset in [
+            r#"<a:off x="27273042316901" y="0"/>"#,
+            r#"<a:off x="invalid" y="0"/>"#,
+            r#"<a:off x="1" y="0"/><a:off x="2" y="0"/>"#,
+        ] {
+            assert_eq!(preview(offset), Err(MorphError::InvalidObject(ObjectId(2))));
+        }
+        let plan = preview("").unwrap();
+        assert!(plan.matches().iter().any(|track| {
+            track.source.as_ref().is_some_and(|s| s.id == ObjectId(2))
+                && track.reason == MatchReason::FadeOut(FadeReason::MissingGeometry)
+        }));
+    }
 }

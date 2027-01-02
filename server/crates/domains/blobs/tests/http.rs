@@ -31,19 +31,23 @@ struct MockBlobDb {
 }
 
 impl BlobHttpStore for MockBlobDb {
-    fn blob_owned<'a>(&'a self, _hash: &'a str) -> BoxFuture<'a, Result<bool, ()>> {
+    fn blob_owned<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, Result<bool, ()>> {
+        assert!(setjoin_blobs::gc::is_bare_sha256(hash));
         let owned = self.owned;
         Box::pin(async move { Ok(owned) })
     }
     fn enqueue_worm_arm<'a>(
         &'a self,
         kind: &'a str,
-        _payload_text: &'a str,
+        payload_text: &'a str,
         _idempotency_key: &'a str,
         _delay_secs: f64,
         _priority: i16,
         _max_attempts: i32,
     ) -> BoxFuture<'a, Result<i64, ()>> {
+        let payload: setjoin_blobs::retention::WormArmPayload =
+            serde_json::from_str(payload_text).unwrap();
+        assert!(matches!(payload.mode.as_str(), "governance" | "compliance"));
         self.enqueued.lock().unwrap().push(kind.to_owned());
         Box::pin(async { Ok(42) })
     }
@@ -106,6 +110,7 @@ struct MockObjects {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     removed: Mutex<Vec<String>>,
     retained: Mutex<Vec<(String, String)>>,
+    fail_after_put: bool,
     fail_promote: bool,
 }
 
@@ -125,6 +130,9 @@ impl ObjectStore for MockObjects {
     ) -> BoxFuture<'a, Result<(), String>> {
         let bytes = std::fs::read(path).unwrap();
         self.objects.lock().unwrap().insert(key.to_owned(), bytes);
+        if self.fail_after_put {
+            return Box::pin(async { Err("upload acknowledgement lost".into()) });
+        }
         Box::pin(async { Ok(()) })
     }
     fn remove<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), String>> {
@@ -165,6 +173,39 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 #[tokio::test]
+async fn failed_staging_acknowledgement_cleans_only_the_temporary_key_before_accounting() {
+    let bytes = b"shared blob";
+    let hash = sha256_hex(bytes);
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/api/blobs/{hash}"))
+        .body(
+            Full::new(Bytes::from_static(bytes))
+                .map_err(|n| match n {})
+                .boxed(),
+        )
+        .unwrap();
+    let db = MockBlobDb {
+        account_outcome: Mutex::new(Some(CommandOutcome::Committed("{}".into()))),
+        ..Default::default()
+    };
+    let store = MockObjects {
+        objects: Mutex::new(HashMap::from([(hash.clone(), bytes.to_vec())])),
+        fail_after_put: true,
+        ..Default::default()
+    };
+    let response = upload_blob_with_config(req, "https", &db, &store, WormConfig::Off).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(db.account_outcome.lock().unwrap().is_some());
+    let removed = store.removed.lock().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert!(removed[0].starts_with("tmp/blob-upload/"));
+    let objects = store.objects.lock().unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[&hash].as_slice(), bytes);
+}
+
+#[tokio::test]
 async fn upload_rejects_sha256_mismatch_and_deletes_staging_object() {
     let wrong_hash = "0".repeat(64);
     let req = Request::builder()
@@ -182,6 +223,38 @@ async fn upload_rejects_sha256_mismatch_and_deletes_staging_object() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(store.removed.lock().unwrap().len(), 1);
     assert!(db.enqueued.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn invalid_worm_policy_rejects_upload_before_staging_or_accounting() {
+    let bytes = b"protected upload";
+    let hash = sha256_hex(bytes);
+    for (mode, days) in [("legal", 7), ("", 7), ("governance", 0), ("compliance", -1)] {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/blobs/{hash}"))
+            .body(
+                Full::new(Bytes::from_static(bytes))
+                    .map_err(|n| match n {})
+                    .boxed(),
+            )
+            .unwrap();
+        let db = MockBlobDb {
+            account_outcome: Mutex::new(Some(CommandOutcome::Committed("{}".into()))),
+            ..Default::default()
+        };
+        let store = MockObjects::default();
+        let config = WormConfig::On(WormPolicy {
+            mode: mode.into(),
+            days,
+        });
+        let response = upload_blob_with_config(req, "https", &db, &store, config).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(db.account_outcome.lock().unwrap().is_some());
+        assert!(db.enqueued.lock().unwrap().is_empty());
+        assert!(store.objects.lock().unwrap().is_empty());
+        assert!(store.removed.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -224,6 +297,10 @@ async fn upload_arms_worm_promotes_and_cancels_deferred_work_when_recorded() {
     );
     assert_eq!(db.canceled.lock().unwrap().as_slice(), &[42]);
     assert_eq!(db.worm_locks.lock().unwrap().len(), 1);
+    assert_eq!(
+        store.retained.lock().unwrap().as_slice(),
+        &[(hash.clone(), "governance".to_owned())]
+    );
     assert!(store.objects.lock().unwrap().contains_key(&hash));
     assert!(!store.removed.lock().unwrap().is_empty());
 }
@@ -262,6 +339,29 @@ async fn upload_maps_bz001_quota_error_to_413_and_cancels_worm() {
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(db.canceled.lock().unwrap().as_slice(), &[42]);
     assert!(!store.objects.lock().unwrap().contains_key(&hash));
+}
+
+#[tokio::test]
+async fn malformed_download_digests_are_rejected_before_ownership_lookup() {
+    let db = MockBlobDb::default();
+    let store = Arc::new(S3Store::new("https://objects.example.com", "test", "", "").unwrap());
+    for method in [Method::GET, Method::HEAD] {
+        for (raw, status) in [
+            ("a".repeat(63), StatusCode::NOT_FOUND),
+            ("A".repeat(64), StatusCode::NOT_FOUND),
+            (format!("{}%00", "a".repeat(63)), StatusCode::NOT_FOUND),
+            (format!("{}%2F", "a".repeat(63)), StatusCode::NOT_FOUND),
+            ("%FF".to_owned(), StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(format!("/api/blobs/{raw}"))
+                .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                .unwrap();
+            let response = serve_blob(&req, "https", &db, store.clone()).await;
+            assert_eq!(response.status(), status, "{method} {raw}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -354,6 +454,48 @@ async fn a_missing_digest_is_rejected_without_staging_or_accounting() {
     assert!(store.objects.lock().unwrap().is_empty());
     assert!(store.removed.lock().unwrap().is_empty());
     assert!(db.enqueued.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_committed_job_ids_cannot_release_staging() {
+    let bytes = b"committed upload";
+    let digest = sha256_hex(bytes);
+    for receipt in [
+        "{",
+        "[9,null]",
+        r#"{"promoteWorkItemId":"9"}"#,
+        r#"{"promoteWorkItemId":9,"verifyWorkItemId":false}"#,
+        r#"{"promoteWorkItemId":0}"#,
+        r#"{"promoteWorkItemId":9,"verifyWorkItemId":9}"#,
+        r#"{"verifyWorkItemId":8,"verifyWorkItemId":null}"#,
+    ] {
+        let db = MockBlobDb {
+            account_outcome: Mutex::new(Some(CommandOutcome::Committed(receipt.into()))),
+            ..Default::default()
+        };
+        let store = MockObjects::default();
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/api/blobs/{digest}"))
+            .body(
+                Full::new(Bytes::from_static(bytes))
+                    .map_err(|n| match n {})
+                    .boxed(),
+            )
+            .unwrap();
+        let response = upload_blob_with_config(req, "https", &db, &store, WormConfig::Off).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{receipt}"
+        );
+        assert!(store.removed.lock().unwrap().is_empty());
+        let objects = store.objects.lock().unwrap();
+        assert_eq!(objects.len(), 1);
+        let (key, data) = objects.iter().next().unwrap();
+        assert!(key.starts_with("tmp/blob-upload/"));
+        assert_eq!(data, bytes);
+    }
 }
 
 #[tokio::test]

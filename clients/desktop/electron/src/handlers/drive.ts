@@ -27,8 +27,7 @@
 //!     received via `drive_mirror_refresh_token` / native-token renewal. No
 //!     owner or no token = fail closed.
 //! The default policy is FAIL-CLOSED (no import roots, no approved origins,
-//! no token owner); the composition root (main.ts, the
-//! `configureAllowedOrigins` pattern) widens it with the values it already
+//! no token owner); the composition root (main.ts) widens it with the values it already
 //! owns (mirror base dir + configured server origin + the mirror token).
 //! offline-core (drive.rs) independently enforces a transport/path floor PLUS
 //! the same trusted mirror-index/origin policy so `desktop-native` inherits a
@@ -109,30 +108,21 @@ export const DEFAULT_DRIVE_CONFINEMENT: DriveConfinement = {
  * paths all fail closed.
  */
 export function isPathInsideRoots(srcPath: string, roots: readonly string[]): boolean {
-	if (!path.isAbsolute(srcPath)) return false;
-	let real: string;
-	try {
-		real = fs.realpathSync(srcPath); // throws when missing; resolves every symlink hop
-	} catch {
-		return false;
-	}
-	let stat: fs.Stats;
-	try {
-		stat = fs.statSync(real);
-	} catch {
-		return false;
-	}
-	if (!stat.isFile()) return false;
+	if (typeof srcPath !== 'string' || !path.isAbsolute(srcPath)) return false;
+	if (srcPath.split(/[\\/]/).includes('..')) return false;
+	const inside = (root: string, file: string) => {
+		const rel = path.relative(root, file);
+		return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+	};
 	for (const root of roots) {
-		let realRoot: string;
+		// Reject unrelated paths (including network shares) before touching
+		// the renderer-supplied path. Then resolve both sides to catch links.
+		if (!path.isAbsolute(root) || !inside(root, srcPath)) continue;
 		try {
-			realRoot = fs.realpathSync(root);
+			const real = fs.realpathSync(srcPath);
+			if (inside(fs.realpathSync(root), real) && fs.statSync(real).isFile()) return true;
 		} catch {
-			continue; // a broken configured root approves nothing
-		}
-		const rel = path.relative(realRoot, real);
-		if (rel.length > 0 && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
-			return true;
+			continue; // A broken root or missing file approves nothing.
 		}
 	}
 	return false;
@@ -152,6 +142,7 @@ export function isUrlApproved(rawUrl: string, origins: readonly string[]): boole
 	} catch {
 		return false;
 	}
+	if (parsed.username || parsed.password) return false;
 	if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
 	for (const origin of origins) {
 		try {
@@ -182,11 +173,12 @@ export function makeDriveHandlers(
 ): HandlerMap {
 	return {
 		drive_import_file: async (srcPath: unknown) => {
-			const p = String(srcPath);
+			if (typeof srcPath !== 'string') throw new Error('drive_import_file: invalid path');
+			const p = srcPath;
 			const policy = resolveConfinement(confinement);
 			if (!isPathInsideRoots(p, policy.importRoots)) {
 				throw new Error(
-					`drive_import_file: src_path is not an importable mirrored file (root/symlink/absolute escapes rejected): ${p}`,
+					'drive_import_file: src_path is not an importable mirrored file',
 				);
 			}
 			// Trusted mirror-index membership (Astra item 1): root containment is
@@ -196,12 +188,12 @@ export function makeDriveHandlers(
 			// the boundary.
 			if (!policy.isTrustedMirrorFile) {
 				throw new Error(
-					`drive_import_file: no trusted mirror-index membership checker is configured (fail-closed): ${p}`,
+					'drive_import_file: no trusted mirror-index membership checker is configured',
 				);
 			}
 			if (!(await policy.isTrustedMirrorFile(p))) {
 				throw new Error(
-					`drive_import_file: src_path is not a registered mirrored file (mirror-index membership required): ${p}`,
+					'drive_import_file: src_path is not a registered mirrored file',
 				);
 			}
 			return native.driveImportFile(APP, p).then((json) => JSON.parse(json));

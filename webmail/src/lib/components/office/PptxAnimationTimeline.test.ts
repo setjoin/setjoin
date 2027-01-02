@@ -139,6 +139,18 @@ describe('PPTX animation timeline', () => {
 		expect(button('Preview sequence')).toBeEnabled();
 	});
 
+	it('rejects fractional milliseconds that round into range before publishing', async () => {
+		const { onChange } = setup();
+		await fireEvent.input(duration(), { target: { value: '600000.00000000001' } });
+		expect(duration()).toHaveAttribute('aria-invalid', 'true');
+		await fireEvent.input(delay(), { target: { value: '1e-999' } });
+		expect(delay()).toHaveAttribute('aria-invalid', 'true');
+		await fireEvent.input(duration(), { target: { value: '6.0e5' } });
+		expect(onChange).not.toHaveBeenCalled();
+		await fireEvent.input(delay(), { target: { value: '10e-1' } });
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([{ ...title, durationMs: 600000, delayMs: 1 }, chart]);
+	});
+
 	it('prevents adding beyond the slide limit and rejects unavailable targets', async () => {
 		const { onChange, rerender, props } = setup(Array.from({ length: 256 }, () => ({ ...title })));
 		expect(screen.getByText(/up to 256 steps/)).toBeInTheDocument();
@@ -148,6 +160,30 @@ describe('PPTX animation timeline', () => {
 		expect(button('Add animation')).toBeDisabled();
 		expect(button('Preview sequence')).toBeDisabled();
 		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it.each([{ trigger: ['on-click'] }, { effect: ['entrance'] }])(
+		'blocks preview and publication of a coerced animation key %o', async change => {
+			const { onChange } = setup([title, { ...chart, ...change } as unknown as AnimationStep]);
+			expect(button('Preview sequence')).toBeDisabled();
+			expect(rows()[1]).toHaveTextContent('Check step');
+			await fireEvent.input(duration(), { target: { value: '600' } });
+			expect(onChange).not.toHaveBeenCalled();
+		}
+	);
+
+	it('withholds ambiguous animation targets until their IDs are unique again', async () => {
+		const { rerender, onChange } = setup();
+		await rerender({ targets: [...targets, { id: title.targetId, label: 'Other title' }] });
+		expect(rows()[0]).toHaveTextContent('Missing object');
+		expect(screen.getByLabelText('Target object')).toHaveDisplayValue('Chart');
+		expect(button('Preview sequence')).toBeDisabled();
+		await fireEvent.input(duration(), { target: { value: '600' } });
+		expect(onChange).not.toHaveBeenCalled();
+		await rerender({ targets });
+		expect(button('Preview sequence')).toBeEnabled();
+		await fireEvent.input(duration(), { target: { value: '700' } });
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([{ ...title, durationMs: 700 }, chart]);
 	});
 
 	it('previews overlapping steps, relative delays and subsequent clicks without mutating', async () => {

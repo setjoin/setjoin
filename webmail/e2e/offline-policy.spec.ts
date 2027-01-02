@@ -56,13 +56,20 @@ test('Offline cache policy resumes a persisted native mailbox cursor on an allow
 		if (route.request().method() !== 'POST') return route.fallback();
 		const payload = route.request().postDataJSON() as { methodCalls: [string, Record<string, unknown>, string][] };
 		const methodResponses = payload.methodCalls.map(([method, args, call]) => {
-			if (method === 'Email/changes') syncCalls.push(args);
-			return [method, { accountId: '42', list: [], ids: [], created: [], updated: [], destroyed: [], newState: '11' }, call];
+			if (method === 'Email/changes') {
+				syncCalls.push(args);
+				return [method, {
+					accountId: '42', oldState: '10', newState: '11', hasMoreChanges: false,
+					created: [], updated: [], destroyed: [],
+				}, call];
+			}
+			return [method, { accountId: '42', list: [], ids: [] }, call];
 		});
 		await route.fulfill({ json: { methodResponses } });
 	});
 	await page.goto('/apps');
 	await expect.poll(() => page.evaluate(() => sessionStorage.getItem('costObserved'))).toBe('true');
+	expect(await page.evaluate(() => sessionStorage.getItem('cursor'))).toBeNull();
 	expect(syncCalls).toEqual([]);
 	await page.evaluate(() => {
 		sessionStorage.setItem('linkCost', 'unmetered');

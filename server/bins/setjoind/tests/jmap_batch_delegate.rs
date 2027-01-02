@@ -117,8 +117,7 @@ async fn env(db: Db) -> Env {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).expect("pool");
     let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).expect("worker pool");
     let services = Arc::new(JmapServices::new(
         worker.clone(),
@@ -303,7 +302,7 @@ impl Env {
             .get(0)
     }
 
-    async fn close(self) {
+    async fn close(mut self) {
         for (key, value) in &self.saved {
             match value {
                 Some(v) => {
@@ -347,6 +346,36 @@ impl Env {
                 &[&vec![self.a.mailbox, self.b.mailbox]],
             )
             .await;
+        // S/MIME edits and attachment teardown can capture append-only versions.
+        // Restore normal triggers before the fixture removes messages and accounts.
+        let tx = self.owner.transaction().await.unwrap();
+        tx.batch_execute("SET LOCAL session_replication_role = replica")
+            .await
+            .unwrap();
+        // The revoke race commits the real reducer's audit and revocation bell.
+        tx.execute(
+            "DELETE FROM admin_audit_log WHERE user_id=$1 AND action='mailbox_delegate_revoked' \
+             AND target_type='mailbox_delegate' AND target_id=$2",
+            &[&self.b.user, &self.b.mailbox],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "WITH revoked AS (DELETE FROM scope_revocations WHERE user_id=$1 AND scope_kind='mailbox' \
+             AND scope_id=$2 AND reason='delegate_revoked' RETURNING id) \
+             DELETE FROM notify_intents n USING revoked r WHERE n.channel='scope_revoked' AND n.payload=r.id::text",
+            &[&self.a.user, &self.b.mailbox],
+        ).await.unwrap();
+        for account in [&self.a, &self.b] {
+            tx.execute(
+                "DELETE FROM public.recoverable_item_versions \
+                 WHERE mailbox_id = $1 AND user_id = $2 AND tenant_id = $3",
+                &[&account.mailbox, &account.user, &account.domain],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
         fixture::remove(&self.owner, &self.a).await.unwrap();
         fixture::remove(&self.owner, &self.b).await.unwrap();
     }
@@ -394,6 +423,9 @@ macro_rules! wave1_case {
         }
     };
 }
+
+#[path = "jmap_batch_delegate/result_references.rs"]
+mod result_references;
 
 wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
     // 1. Auth-first: unauthenticated or unsupported JWTs answer native 401 before body parsing,
@@ -739,8 +771,17 @@ async fn assert_rejected_batch(e: &Env, websocket: bool, rejection: Rejection) {
 }
 
 async fn assert_batch(e: &Env, websocket: bool, body: String, expected: Value) {
-    let token = e.token(e.a.user);
-    let actual: Value = if websocket {
+    let actual = send_batch(e, websocket, body, expected.get("type").is_some()).await;
+    assert_eq!(actual, expected);
+}
+
+async fn send_batch(e: &Env, websocket: bool, body: String, problem: bool) -> Value {
+    send_batch_as(e, e.a.user, websocket, body, problem).await
+}
+
+async fn send_batch_as(e: &Env, user: i64, websocket: bool, body: String, problem: bool) -> Value {
+    let token = e.token(user);
+    if websocket {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
         let mut request = format!("ws://{}/jmap/ws", e.gateway)
@@ -757,7 +798,7 @@ async fn assert_batch(e: &Env, websocket: bool, body: String, expected: Value) {
         reply
     } else {
         let (status, ct, body, hit) = e.post_raw(Some(&token), &body).await;
-        let (wanted_status, wanted_type) = if expected.get("type").is_some() {
+        let (wanted_status, wanted_type) = if problem {
             (400, "application/problem+json")
         } else {
             (200, "application/json")
@@ -767,8 +808,33 @@ async fn assert_batch(e: &Env, websocket: bool, body: String, expected: Value) {
             (wanted_status, wanted_type, false)
         );
         serde_json::from_str(&body).unwrap()
-    };
-    assert_eq!(actual, expected);
+    }
+}
+
+async fn method_responses(e: &Env, websocket: bool, calls: Value) -> Vec<Value> {
+    method_responses_as(e, e.a.user, websocket, calls).await
+}
+
+async fn method_responses_as(e: &Env, user: i64, websocket: bool, calls: Value) -> Vec<Value> {
+    let mut batch = json!({
+        "using": ["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+        "methodCalls": calls
+    });
+    if websocket {
+        batch["@type"] = json!("Request");
+        batch["id"] = json!("mail-batch");
+    }
+    let response = send_batch_as(e, user, websocket, batch.to_string(), false).await;
+    if websocket {
+        assert_eq!(response["@type"], "Response");
+        assert_eq!(response["requestId"], "mail-batch");
+    }
+    let replies = response["methodResponses"].as_array().unwrap();
+    assert_eq!(replies.len(), calls.as_array().unwrap().len(), "{response}");
+    for (reply, call) in replies.iter().zip(calls.as_array().unwrap()) {
+        assert_eq!(reply[2], call[2]);
+    }
+    replies.clone()
 }
 
 wave1_case!(
@@ -1204,6 +1270,978 @@ wave1_case!(all_mail_delegation_requires_a_live_read_grant, |e| {
     }
 });
 
+#[path = "jmap_batch_delegate/mailbox_tree.rs"]
+mod mailbox_tree;
+
+async fn mailbox_state(e: &Env, mailbox: i64) -> String {
+    e.owner
+        .query_one(
+            "SELECT jmap_mailbox_state::text FROM mailboxes WHERE id = $1",
+            &[&mailbox],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn snoozes(e: &Env, mailbox: i64) -> Vec<(i64, String)> {
+    e.owner
+        .query(
+            "SELECT (payload->>'message_id')::bigint, fire_at::text FROM scheduled_actions \
+             WHERE mailbox_id = $1 AND action_kind = 'snooze' ORDER BY id",
+            &[&mailbox],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+}
+
+#[path = "jmap_batch_delegate/email_set.rs"]
+mod email_set;
+
+wave1_case!(conditional_sets_lock_and_isolate_snooze_errors, |e| {
+    let account = e.a.mailbox.to_string();
+    let ordinary = e.a.inbox_only.to_string();
+    let snoozed = e.a.two_labels.to_string();
+    let foreign = e.b.inbox_only.to_string();
+    for websocket in [false, true] {
+        let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+        let other = fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap();
+        let tags = mailbox_state(&e, e.a.mailbox).await;
+        let audits = e.audit_rows(e.a.mailbox).await;
+        let actions = snoozes(&e, e.a.mailbox).await;
+        let state = before.email_state.to_string();
+        let stale = format!("0{state}");
+        let seen = !before.is_read[&e.a.inbox_only];
+        let future = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2)).to_string();
+        let label = format!("Conditional {websocket}");
+        let calls = json!([
+            ["Email/set", {"accountId":account,"ifInState":stale,
+                "update":{ordinary.clone():{"keywords":{"$seen":seen}}}}, "seen"],
+            ["Email/set", {"accountId":account,"ifInState":stale,
+                "create":{"draft":{"subject":"must not commit"}},
+                "update":{snoozed.clone():{"snoozeUntil":future}},"destroy":[ordinary]}, "mixed"],
+            ["Mailbox/set", {"accountId":account,"ifInState":format!("0{tags}"),
+                "create":{"x":{"name":label}}}, "mailbox"],
+            ["Identity/set", {"accountId":account,"ifInState":tags,
+                "update":{"1":{"name":"invalid"}}}, "identity"]
+        ]);
+        let rejected = method_responses(&e, websocket, calls).await;
+        for reply in &rejected[..3] {
+            assert_eq!(reply[0], "error", "{reply}");
+            assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:stateMismatch");
+        }
+        assert_eq!(rejected[3][0], "error");
+        assert_eq!(
+            rejected[3][1]["type"],
+            "urn:ietf:params:jmap:error:invalidArguments"
+        );
+        assert_eq!(
+            fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap(),
+            before
+        );
+        assert_eq!(mailbox_state(&e, e.a.mailbox).await, tags);
+        assert_eq!(e.audit_rows(e.a.mailbox).await, audits);
+        assert_eq!(snoozes(&e, e.a.mailbox).await, actions);
+
+        let calls = json!([
+            ["Mailbox/set", {"accountId":account,"ifInState":tags,
+                "create":{"x":{"name":label}}}, "mailbox"],
+            ["Email/set", {"accountId":account,"ifInState":state,
+                "update":{ordinary.clone():{"keywords":{"$seen":seen}}}}, "seen"],
+            ["Email/set", {"accountId":account,"ifInState":state,
+                "update":{ordinary.clone():{"keywords":{"$seen":!seen}}}}, "stale-retry"]
+        ]);
+        let accepted = method_responses(&e, websocket, calls).await;
+        assert_eq!(accepted[0][0], "Mailbox/set", "{accepted:?}");
+        assert!(accepted[0][1]["created"]["x"]["id"].is_string());
+        assert_eq!(accepted[0][1]["oldState"], tags);
+        assert_ne!(accepted[0][1]["newState"], tags);
+        assert_eq!(
+            accepted[0][1]["newState"],
+            mailbox_state(&e, e.a.mailbox).await
+        );
+        assert_eq!(accepted[1][0], "Email/set", "{accepted:?}");
+        assert_eq!(accepted[1][1]["oldState"], state);
+        assert_eq!(accepted[1][1]["updated"], json!({ordinary.clone():null}));
+        assert_eq!(accepted[2][0], "error");
+        assert_eq!(
+            accepted[2][1]["type"],
+            "urn:ietf:params:jmap:error:stateMismatch"
+        );
+        let after_seen = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+        assert_eq!(after_seen.is_read[&e.a.inbox_only], seen);
+        let current = after_seen.email_state.to_string();
+        assert_eq!(accepted[1][1]["newState"], current);
+        assert_eq!(e.audit_rows(e.a.mailbox).await, audits + 1);
+
+        let calls = json!([["Email/set", {
+            "accountId":account,"ifInState":current,
+            "update":{
+                snoozed.clone():{"snoozeUntil":future},
+                ordinary.clone():{"snoozeUntil":"2001-01-01T00:00:00Z"},
+                foreign.clone():{"snoozeUntil":future}
+            }
+        }, "snooze"]]);
+        let replies = method_responses(&e, websocket, calls).await;
+        assert_eq!(replies[0][0], "Email/set", "{replies:?}");
+        let result = &replies[0][1];
+        assert_eq!(result["oldState"], current);
+        assert_eq!(result["updated"], json!({snoozed.clone():null}));
+        assert_eq!(result["notUpdated"][&ordinary]["type"], "invalidArguments");
+        assert_eq!(result["notUpdated"][&foreign]["type"], "notFound");
+        let after = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+        assert_eq!(after.email_state, after_seen.email_state + 1);
+        assert_eq!(result["newState"], after.email_state.to_string());
+        assert_eq!(e.audit_rows(e.a.mailbox).await, audits + 2);
+        let scheduled = snoozes(&e, e.a.mailbox).await;
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0].0, e.a.two_labels);
+        assert_eq!(
+            fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap(),
+            other
+        );
+    }
+});
+
+fn identity_scope(e: &Env) -> crate::jmap_effects::Scope {
+    let mut scope = crate::jmap_mail::push_scope(&[&e.a, &e.b]);
+    scope.mailbox(&[
+        "aliases",
+        "mailbox_address_claims",
+        "mailbox_delegates",
+        "scheduled_actions",
+        "outbound_queue",
+        "outbound_queue_hot",
+    ]);
+    scope.include("recipient_smime_certs", "owner_user_id=ANY($2)");
+    scope
+}
+
+async fn add_identity_alias(e: &Env, account: &Account, name: &str) -> i64 {
+    e.owner.query_one(
+        "INSERT INTO aliases(mailbox_id,domain_id,email,display_name,signature,reply_to)
+         SELECT id,domain_id,$3::text || '-' || id::text || '@oracle.test',$3,'Initial','old@oracle.test'
+         FROM mailboxes WHERE id=$1 AND user_id=$2 RETURNING id",
+        &[&account.mailbox, &account.user, &name],
+    ).await.unwrap().get(0)
+}
+
+wave1_case!(identity_changes_after_alias_edit_on_both_transports, |e| {
+    let mailbox = e.a.mailbox.to_string();
+    let primary = format!("i{}", e.a.user);
+    let alias_id = add_identity_alias(&e, &e.a, "Edited").await;
+    let alias = format!("a{alias_id}");
+    let foreign = format!("a{}", add_identity_alias(&e, &e.b, "Foreign").await);
+    add_identity_alias(&e, &e.a, "Untouched").await;
+    let scope = identity_scope(&e);
+    let mut channels = crate::jmap_mail::channels(&e.a, &e.b).to_vec();
+    channels.extend(scope.mailboxes.iter().map(|id| format!("identity:{id}")));
+    let resync = wire::problem(
+        "cannotCalculateChanges",
+        400,
+        "client must resync (sinceState too old)",
+    );
+    let unchanged = |state: &str| {
+        json!({"oldState":state,"newState":state,
+        "hasMoreChanges":false,"created":[],"updated":[],"destroyed":[]})
+    };
+    for websocket in [false, true] {
+        let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+        let name = if websocket {
+            "WebSocket edit"
+        } else {
+            "HTTP edit"
+        };
+        let since = |call| json!({"resultOf":call,"name":"Identity/get","path":"/state"});
+        let get = json!({"accountId":mailbox, "ids":[primary,alias,foreign],
+            "properties":["id","name","signature","replyTo","isDefault"]});
+        let calls = json!([
+            ["Identity/get",get,"before"],
+            ["Identity/changes",{"accountId":mailbox,"#sinceState":since("before")},"unchanged"],
+            ["Identity/set",{"accountId":mailbox,"update":{
+                alias.clone():{"name":name,"signature":name,"replyTo":"new@oracle.test"},
+                foreign.clone():{"name":"Denied"}
+            }},"edit"],
+            ["Identity/changes",{"accountId":mailbox,"#sinceState":since("before")},"stale"],
+            ["Identity/changes",{"accountId":mailbox,"sinceState":""},"empty"],
+            ["Identity/changes",{"accountId":mailbox,"sinceState":"9223372036854775807"},"future"],
+            ["Identity/changes",{"accountId":e.b.mailbox.to_string(),"sinceState":""},"foreign"],
+            ["Identity/get",get,"after"],
+            ["Identity/changes",{"accountId":mailbox,"#sinceState":since("after")},"current"]
+        ]);
+        let replies = method_responses(&e, websocket, calls).await;
+        let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+        let user = json!({"id":e.a.user});
+        let key = json!({"mailbox_id":e.a.mailbox,"id":alias_id});
+        let previous = effects.original("aliases", key.clone()).unwrap();
+        let prior_user = effects.original("users", user.clone()).unwrap();
+        let stamp = effects
+            .stamp(&effects.committed("aliases", key.clone()).unwrap()["updated_at"])
+            .unwrap();
+        let token = |value: &Value| {
+            value
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .as_microsecond()
+                .to_string()
+        };
+        let old = token(&prior_user["updated_at"]);
+        let current = token(&stamp);
+        assert_ne!(old, current);
+        effects
+            .patch(
+                "aliases",
+                key,
+                json!({"display_name":name,"signature":name,
+            "reply_to":"new@oracle.test","updated_at":stamp}),
+            )
+            .unwrap();
+        effects
+            .patch("users", user, json!({"updated_at":stamp}))
+            .unwrap();
+        let address = previous["email"].as_str().unwrap().to_ascii_lowercase();
+        effects
+            .bump(
+                "mailbox_address_claims",
+                json!({"mailbox_id":e.a.mailbox,
+            "normalized_address":address,"address_kind":"alias"}),
+                "generation",
+                1,
+            )
+            .unwrap();
+        effects.verify().unwrap();
+
+        let primary_item = json!({"id":primary,"name":prior_user["display_name"],"isDefault":true});
+        let prior_alias = json!({"id":alias,"isDefault":false,"name":previous["display_name"],
+            "signature":previous["signature"],"replyTo":previous["reply_to"]});
+        let edited = json!({"id":alias,"isDefault":false,"name":name,"signature":name,"replyTo":"new@oracle.test"});
+        assert_eq!(
+            replies[0],
+            json!(["Identity/get",{"state":old,"list":[primary_item,prior_alias],"notFound":[foreign]},"before"])
+        );
+        assert_eq!(
+            replies[1],
+            json!(["Identity/changes", unchanged(&old), "unchanged"])
+        );
+        assert_eq!(
+            replies[2],
+            json!(["Identity/set",{"updated":{alias.clone():{"id":alias}},
+            "notUpdated":{foreign.clone():{"type":"notFound","description":"Alias not found or not owned by this account"}}},"edit"])
+        );
+        for reply in &replies[3..6] {
+            assert_eq!(reply[0], "error");
+            assert_eq!(reply[1], resync);
+        }
+        assert_eq!(replies[6][0], "error");
+        assert_eq!(
+            replies[6][1],
+            wire::problem(
+                "accountNotFound",
+                400,
+                "accountId does not match authenticated user"
+            )
+        );
+        assert_eq!(
+            replies[7],
+            json!(["Identity/get",{"state":current,"list":[primary_item,edited],"notFound":[foreign]},"after"])
+        );
+        assert_eq!(
+            replies[8],
+            json!(["Identity/changes", unchanged(&current), "current"])
+        );
+    }
+
+    // The session's seconds still fit in bigint. Identity's microseconds overflow.
+    e.owner
+        .execute(
+            "UPDATE users SET updated_at='294260-01-01 00:00:00+00' WHERE id=$1",
+            &[&e.a.user],
+        )
+        .await
+        .unwrap();
+    for websocket in [false, true] {
+        let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+        let replies = method_responses(
+            &e,
+            websocket,
+            json!([
+                ["Identity/changes",{"accountId":mailbox,"sinceState":"0"},"changes"],
+                ["Identity/get",{"accountId":mailbox},"get"]
+            ]),
+        )
+        .await;
+        assert_eq!(
+            replies[0],
+            json!([
+                "error",
+                wire::problem("serverFail", 500, "user not found"),
+                "changes"
+            ])
+        );
+        assert_eq!(
+            replies[1],
+            json!([
+                "error",
+                wire::problem("serverFail", 500, "identity unavailable"),
+                "get"
+            ])
+        );
+        watch
+            .finish(&scope, &e.owner)
+            .await
+            .unwrap()
+            .verify()
+            .unwrap();
+    }
+});
+
+// RFC 8621 §7.3 compares the immutable Identity/get selector, including
+// an alias the user later retires. Exercise actual creation on both mounts.
+async fn schedule_identity(
+    e: &Env,
+    account: &Account,
+    websocket: bool,
+    identity: &str,
+    explicit: bool,
+    day: &str,
+) -> String {
+    let mailbox = account.mailbox.to_string();
+    let found = method_responses_as(
+        e,
+        account.user,
+        websocket,
+        json!([["Identity/get",{"accountId":mailbox,"ids":[identity],
+            "properties":["email"]},"sender"]]),
+    )
+    .await;
+    assert_eq!(found[0][0], "Identity/get", "{found:?}");
+    let sender = &found[0][1]["list"][0];
+    assert_eq!(sender["id"], identity);
+    let from = sender["email"].as_str().unwrap();
+    let id = identity_draft(e, account, from).await;
+    let mut entry = json!({"emailId":id.to_string(), "sendAt":day});
+    if explicit {
+        entry["identityId"] = sender["id"].clone();
+    }
+    let replies = method_responses_as(
+        e,
+        account.user,
+        websocket,
+        json!([["EmailSubmission/set",{"accountId":mailbox,"create":{"s":entry}},"schedule"]]),
+    )
+    .await;
+    assert_eq!(replies[0][0], "EmailSubmission/set", "{replies:?}");
+    assert_eq!(replies[0][1]["notCreated"], json!({}), "{replies:?}");
+    let created = &replies[0][1]["created"]["s"];
+    assert_eq!(created["id"], id.to_string());
+    assert_eq!(created["undoStatus"], "pending");
+    id.to_string()
+}
+
+async fn identity_draft(e: &Env, account: &Account, from: &str) -> i64 {
+    let drafts: i64 = e
+        .owner
+        .query_one("SELECT get_tag_id('Drafts',$1)", &[&account.mailbox])
+        .await
+        .unwrap()
+        .get(0);
+    let id = fixture::message(&e.owner, account.mailbox, drafts, &[drafts], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        e.owner
+            .execute(
+                "UPDATE messages SET is_draft=true, submission_handed_off=false,
+                 from_addr=$3, to_addrs='[{\"email\":\"receiver@outside.test\"}]',
+                 cc_addrs='[]',bcc_addrs='[]' WHERE mailbox_id=$1 AND id=$2",
+                &[&account.mailbox, &id, &from],
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    id
+}
+
+async fn pending_submission(e: &Env, account: &Account, id: i64, day: &str) {
+    e.owner
+        .query_one(
+            "SELECT enqueue_scheduled_action('send',$3::text::timestamptz,
+            jsonb_build_object('message_id',id,'received_at',received_at),mailbox_id)
+         FROM messages WHERE mailbox_id=$1 AND id=$2",
+            &[&account.mailbox, &id, &day],
+        )
+        .await
+        .unwrap();
+}
+
+wave1_case!(
+    submission_identity_filters_and_totals_on_both_transports,
+    |e| {
+        assert_ne!(e.a.user, e.a.mailbox);
+        let mailbox = e.a.mailbox.to_string();
+        let primary = format!("i{}", e.a.user);
+        let alias = format!("a{}", add_identity_alias(&e, &e.a, "Alias").await);
+        let first =
+            schedule_identity(&e, &e.a, false, &primary, true, "2099-01-02T03:04:05Z").await;
+        let second =
+            schedule_identity(&e, &e.a, true, &primary, false, "2099-01-03T03:04:05Z").await;
+        pending_submission(&e, &e.b, e.b.inbox_only, "2099-01-01T03:04:05Z").await;
+        let state = fixture::snapshot(&e.owner, e.a.mailbox)
+            .await
+            .unwrap()
+            .email_state
+            .to_string();
+        let scope = identity_scope(&e);
+        let page = |position, total, ids: Value| {
+            json!({"accountId":mailbox,
+        "queryState":state,"canCalculateChanges":false,"position":position,"total":total,"ids":ids})
+        };
+        for websocket in [false, true] {
+            let watch = scope
+                .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                .await
+                .unwrap();
+            let mut calls = vec![
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary]}},"owned"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[alias,primary,primary]},
+                "limit":1,"position":1},"page"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary],
+                "emailIds":[second],"undoStatus":"pending"}},"email"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary],
+                "before":"2099-01-03T00:00:00Z"}},"date"]),
+                json!(["EmailSubmission/query",{"accountId":mailbox,"filter":[]},"invalid"]),
+            ];
+            for ids in [
+                json!([alias]),
+                json!([mailbox]),
+                json!([format!("i{}", e.a.mailbox)]),
+                json!([format!("i{}", e.b.user)]),
+                json!([format!("d{}", e.a.mailbox)]),
+                json!([format!("i0{}", e.a.user)]),
+                json!([]),
+                json!([primary, null]),
+                json!(["a9\0"]),
+                json!([e.a.mailbox]),
+                json!(primary),
+                Value::Null,
+            ] {
+                calls.push(json!(["EmailSubmission/query",{"accountId":mailbox,
+                "filter":{"identityIds":ids}},format!("none-{}", calls.len())]));
+            }
+            let replies = method_responses(&e, websocket, Value::Array(calls)).await;
+            for (index, expected) in [
+                page(0, 2, json!([first, second])),
+                page(1, 2, json!([second])),
+                page(0, 1, json!([second])),
+                page(0, 1, json!([first])),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(replies[index][0], "EmailSubmission/query");
+                assert_eq!(replies[index][1], expected);
+            }
+            assert_eq!(
+                replies[4],
+                json!([
+                    "error",
+                    wire::problem("invalidArguments", 400, "filter must be an object"),
+                    "invalid"
+                ])
+            );
+            for reply in &replies[5..] {
+                assert_eq!(reply[0], "EmailSubmission/query");
+                assert_eq!(reply[1], page(0, 0, json!([])));
+            }
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+    }
+);
+
+// Same-person admission allows an alias to repeat the primary address.
+// RFC 8621 §7.3 still distinguishes the two Identity/get IDs.
+wave1_case!(
+    submission_identity_distinguishes_alias_at_primary_address,
+    |e| {
+        let mailbox = e.a.mailbox.to_string();
+        let primary = format!("i{}", e.a.user);
+        let alias_id: i64 = e
+            .owner
+            .query_one(
+                "INSERT INTO aliases(mailbox_id,domain_id,email,is_primary)
+                 SELECT id,domain_id,email,false FROM mailboxes
+                 WHERE id=$1 AND user_id=$2 AND is_primary RETURNING id",
+                &[&e.a.mailbox, &e.a.user],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let alias = format!("a{alias_id}");
+        let named_alias =
+            schedule_identity(&e, &e.a, false, &alias, true, "2099-01-01T00:00:00Z").await;
+        let named_primary =
+            schedule_identity(&e, &e.a, true, &primary, true, "2099-01-02T00:00:00Z").await;
+        let omitted =
+            schedule_identity(&e, &e.a, true, &alias, false, "2099-01-03T00:00:00Z").await;
+        let scope = identity_scope(&e);
+        for websocket in [false, true] {
+            let watch = scope
+                .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                .await
+                .unwrap();
+            let replies = method_responses(
+                &e,
+                websocket,
+                json!([
+                    ["Identity/get",{"accountId":mailbox,"ids":[primary,alias],"properties":["email"]},"same"],
+                    ["EmailSubmission/get",{"accountId":mailbox,"ids":[named_alias,named_primary,omitted],
+                        "properties":["identityId"]},"get"],
+                    ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[alias]}},"alias"],
+                    ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary]},
+                        "position":1,"limit":1},"primary"]
+                ]),
+            )
+            .await;
+            let same = replies[0][1]["list"].as_array().unwrap();
+            assert_eq!(same.len(), 2);
+            assert_eq!(same[0]["id"], primary);
+            assert_eq!(same[1]["id"], alias);
+            assert!(same[0]["email"].is_string());
+            assert_eq!(same[0]["email"], same[1]["email"]);
+            assert_eq!(
+                replies[1][1]["list"],
+                json!([
+                    {"id":named_alias,"identityId":alias},
+                    {"id":named_primary,"identityId":primary},
+                    {"id":omitted,"identityId":primary}
+                ])
+            );
+            assert_eq!(replies[1][1]["notFound"], json!([]));
+            assert_eq!(replies[2][1]["total"], 1);
+            assert_eq!(replies[2][1]["ids"], json!([named_alias]));
+            assert_eq!(replies[3][1]["total"], 2);
+            assert_eq!(replies[3][1]["position"], 1);
+            assert_eq!(replies[3][1]["ids"], json!([omitted]));
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+    }
+);
+
+wave1_case!(
+    submission_alias_identity_survives_replacement_on_both_transports,
+    |e| {
+        let mailbox = e.a.mailbox.to_string();
+        let primary = format!("i{}", e.a.user);
+        let alias_id = add_identity_alias(&e, &e.a, "Original").await;
+        let alias = format!("a{alias_id}");
+        let foreign = format!("a{}", add_identity_alias(&e, &e.b, "Foreign").await);
+        let legacy = e.a.inbox_only.to_string();
+        pending_submission(&e, &e.a, e.a.inbox_only, "2099-01-01T03:04:05Z").await;
+        let first = schedule_identity(&e, &e.a, false, &alias, true, "2099-01-02T03:04:05Z").await;
+        let middle =
+            schedule_identity(&e, &e.a, true, &primary, true, "2099-01-03T03:04:05Z").await;
+        let last = schedule_identity(&e, &e.a, true, &alias, false, "2099-01-04T03:04:05Z").await;
+        let before = method_responses(
+            &e,
+            false,
+            json!([["EmailSubmission/query",{"accountId":mailbox,
+            "filter":{"identityIds":[alias]}},"alias"]]),
+        )
+        .await;
+        assert_eq!(before[0][1]["ids"], json!([first, last]));
+        assert_eq!(before[0][1]["total"], 2);
+        assert_eq!(
+            e.owner
+                .execute(
+                    "DELETE FROM aliases WHERE id=$1 AND mailbox_id=$2",
+                    &[&alias_id, &e.a.mailbox],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let replacement = format!("a{}", add_identity_alias(&e, &e.a, "Original").await);
+        assert_ne!(replacement, alias);
+        let scope = identity_scope(&e);
+        for websocket in [false, true] {
+            let watch = scope
+                .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                .await
+                .unwrap();
+            let replies = method_responses(
+            &e,
+            websocket,
+            json!([
+                ["EmailSubmission/get",{"accountId":mailbox,
+                    "ids":[legacy,first,first,middle,last,"99999999999","99999999999","bad","bad"],
+                    "properties":["identityId"]},"identities"],
+                ["EmailSubmission/get",{"accountId":mailbox,"ids":[first]},"default"],
+                ["EmailSubmission/get",{"accountId":mailbox,"ids":[first],"properties":["emailId"]},"email"],
+                ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[alias,alias]},
+                    "position":1,"limit":1},"alias-page"],
+                ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary]}},"primary"],
+                ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[primary,alias,"a9\0"]}},"all"],
+                ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[replacement,foreign]}},"others"],
+                ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[alias]},
+                    "position":2,"limit":1},"past-end"],
+                ["EmailSubmission/query",{"accountId":mailbox,
+                    "filter":{"identityIds":[alias],"emailIds":[middle,last],"undoStatus":"pending"}},"combined"],
+                ["EmailSubmission/query",{"accountId":mailbox},"unfiltered"]
+            ]),
+        )
+        .await;
+            assert_eq!(replies[0][0], "EmailSubmission/get");
+            assert_eq!(
+                replies[0][1]["list"],
+                json!([
+                    {"id":legacy},{"id":first,"identityId":alias},
+                    {"id":middle,"identityId":primary},{"id":last,"identityId":alias}
+                ])
+            );
+            assert_eq!(replies[0][1]["notFound"], json!(["99999999999", "bad"]));
+            assert_eq!(
+                replies[1][1]["list"],
+                json!([{
+                    "id":first,"emailId":first,"identityId":alias,"undoStatus":"pending",
+                    "sendAt":"2099-01-02T03:04:05+00:00","undoSendBefore":null
+                }])
+            );
+            assert_eq!(replies[2][1]["list"], json!([{"id":first,"emailId":first}]));
+            for (reply, (position, total, ids)) in replies[3..].iter().zip([
+                (1, 2, json!([last])),
+                (0, 1, json!([middle])),
+                (0, 3, json!([first, middle, last])),
+                (0, 0, json!([])),
+                (2, 2, json!([])),
+                (0, 1, json!([last])),
+                (0, 4, json!([legacy, first, middle, last])),
+            ]) {
+                assert_eq!(reply[0], "EmailSubmission/query", "{reply}");
+                assert_eq!(reply[1]["position"], position);
+                assert_eq!(reply[1]["total"], total);
+                assert_eq!(reply[1]["ids"], ids);
+            }
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+    }
+);
+
+wave1_case!(
+    submission_identity_rechecks_replacement_and_reads_committed_cancellation,
+    |e| {
+        let mailbox = e.a.mailbox.to_string();
+        let alias = add_identity_alias(&e, &e.a, "Race").await;
+        let address = format!("Race-{mailbox}@oracle.test");
+        let draft = identity_draft(&e, &e.a, &address).await.to_string();
+        let mut editor = e.db.connect().await.unwrap();
+        let replacement = editor.transaction().await.unwrap();
+        let blocker: i32 = replacement
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            replacement
+                .execute(
+                    "DELETE FROM aliases WHERE mailbox_id=$1 AND id=$2",
+                    &[&e.a.mailbox, &alias],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let next: i64 = replacement
+            .query_one(
+                "INSERT INTO aliases(mailbox_id,domain_id,email) VALUES($1,$2,$3) RETURNING id",
+                &[&e.a.mailbox, &e.a.domain, &address],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_ne!(next, alias);
+        let create = |id| {
+            json!([["EmailSubmission/set",{"accountId":mailbox,"create":{
+        "s":{"emailId":draft,"identityId":format!("a{id}"),"sendAt":"2099-03-04T05:06:07Z"}
+    }},"submit"]])
+        };
+        // The old row is still visible during preparation. Wait until the
+        // worker itself reaches the parent/alias locks before committing.
+        let request = method_responses(&e, false, create(alias));
+        tokio::pin!(request);
+        let waiting = async {
+            loop {
+                let row = e
+                    .owner
+                    .query_one(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity
+                 WHERE datname=current_database() AND wait_event_type='Lock'
+                   AND $1=ANY(pg_blocking_pids(pid)) AND query=$2)",
+                        &[&blocker, &setjoin_jmap::sql::SUBMISSION_SET.sql],
+                    )
+                    .await
+                    .unwrap();
+                if row.get::<_, bool>(0) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            premature = &mut request => panic!("submission escaped the alias lock: {premature:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(7), waiting) => {
+                result.expect("submission did not reach the worker lock");
+            }
+        }
+        replacement.commit().await.unwrap();
+        let stale = request.await;
+        assert_eq!(stale[0][1]["created"], json!({}));
+        assert_eq!(stale[0][1]["notCreated"]["s"]["type"], "invalidProperties");
+        assert_eq!(stale[0][1]["oldState"], stale[0][1]["newState"]);
+        let empty = method_responses(
+            &e,
+            true,
+            json!([["EmailSubmission/query",{"accountId":mailbox},"empty"]]),
+        )
+        .await;
+        assert_eq!(empty[0][1]["total"], 0);
+        let scheduled = method_responses(&e, true, create(next)).await;
+        assert_eq!(scheduled[0][1]["created"]["s"]["id"], draft);
+        let calls = json!([
+            ["EmailSubmission/get",{"accountId":mailbox,"ids":[draft,draft],"properties":["identityId"]},"get"],
+            ["EmailSubmission/query",{"accountId":mailbox,"filter":{"identityIds":[format!("a{next}")]}},"query"]
+        ]);
+        let before = method_responses(&e, false, calls.clone()).await;
+        assert_eq!(
+            before[0][1]["list"],
+            json!([{"id":draft,"identityId":format!("a{next}")}])
+        );
+        assert_eq!(before[0][1]["notFound"], json!([]));
+        assert_eq!(before[1][1]["ids"], json!([draft]));
+        assert_eq!(before[1][1]["total"], 1);
+        let cancel = editor.transaction().await.unwrap();
+        let id = draft.parse::<i64>().unwrap();
+        let canceled: bool = cancel
+            .query_one(
+                "SELECT (public.message_cancel($1,$2)->>'cancelled')::boolean",
+                &[&e.a.mailbox, &id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(canceled);
+        let during = method_responses(&e, true, calls.clone()).await;
+        assert_eq!(during, before);
+        cancel.commit().await.unwrap();
+        let after = method_responses(&e, false, calls).await;
+        assert_eq!(after[0][1]["list"], json!([]));
+        assert_eq!(after[0][1]["notFound"], json!([draft]));
+        assert_eq!(after[1][1]["ids"], json!([]));
+        assert_eq!(after[1][1]["total"], 0);
+        assert_eq!(after[0][1]["state"], after[1][1]["queryState"]);
+        assert_ne!(before[0][1]["state"], after[0][1]["state"]);
+    }
+);
+
+wave1_case!(
+    delegated_submissions_do_not_disclose_personal_identities,
+    |e| {
+        let account = e.b.mailbox.to_string();
+        let alias = format!("a{}", add_identity_alias(&e, &e.b, "Personal").await);
+        let owned = schedule_identity(&e, &e.b, false, &alias, true, "2099-01-01T03:04:05Z").await;
+        let scope = identity_scope(&e);
+        for websocket in [false, true] {
+            for mode in ["send_as", "send_on_behalf"] {
+                e.grant(e.b.mailbox, e.a.user, e.b.user, mode).await;
+                let sender = if mode == "send_as" { &e.b } else { &e.a };
+                let from: String = e
+                    .owner
+                    .query_one(
+                        "SELECT email::text FROM mailboxes WHERE id=$1 AND user_id=$2",
+                        &[&sender.mailbox, &sender.user],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                let mut batch = json!({
+                    "using":["urn:ietf:params:jmap:submission","urn:setjoin:params:jmap:mail"],
+                    "methodCalls":[["EmailSubmission/set",{"accountId":account,"create":{"s":{
+                        "delegateMode":mode,"sendAt":"2099-01-02T03:04:05Z",
+                        "inlineEmail":{"from":[{"email":from}],"to":[{"email":"user@outside.test"}],
+                            "subject":"Delegate","bodyValues":{"text":{"value":"pending"}}}
+                    }}},"schedule"]]
+                });
+                if websocket {
+                    batch["@type"] = json!("Request");
+                    batch["id"] = json!("inline");
+                }
+                let sent = send_batch(&e, websocket, batch.to_string(), false).await;
+                let created = &sent["methodResponses"][0][1]["created"]["s"];
+                assert_eq!(created["undoStatus"], "pending", "{sent}");
+                let staged = created["id"].as_str().unwrap();
+                let watch = scope
+                    .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                    .await
+                    .unwrap();
+                let calls = json!([
+                    ["EmailSubmission/get",{"accountId":account,"ids":[owned,staged]},"meta"],
+                    ["EmailSubmission/query",{"accountId":account},"all"],
+                    ["EmailSubmission/query",{"accountId":account,"filter":{"identityIds":[
+                        alias,account,format!("i{}",e.a.user),format!("i{}",e.b.user)
+                    ]}},"private"],
+                    ["Email/get",{"accountId":account,"ids":[owned,staged]},"body"]
+                ]);
+                let replies = method_responses(&e, websocket, calls.clone()).await;
+                assert_eq!(
+                    replies[0][1]["list"],
+                    json!([
+                        {"id":owned,"emailId":owned,"undoStatus":"pending",
+                            "sendAt":"2099-01-01T03:04:05+00:00","undoSendBefore":null},
+                        {"id":staged,"emailId":staged,"undoStatus":"pending",
+                            "sendAt":"2099-01-02T03:04:05+00:00","undoSendBefore":null}
+                    ])
+                );
+                assert_eq!(replies[0][1]["notFound"], json!([]));
+                assert_eq!(replies[1][1]["total"], 2);
+                assert_eq!(replies[1][1]["ids"], json!([owned, staged]));
+                assert_eq!(replies[2][1]["total"], 0);
+                assert_eq!(replies[2][1]["ids"], json!([]));
+                assert_eq!(
+                    replies[3][1]["type"],
+                    "urn:ietf:params:jmap:error:forbidden"
+                );
+                watch
+                    .finish(&scope, &e.owner)
+                    .await
+                    .unwrap()
+                    .verify()
+                    .unwrap();
+                let undo = method_responses(
+                    &e,
+                    websocket,
+                    json!([
+                        ["EmailSubmission/cancel",{"accountId":account,"emailId":staged},"undo"]
+                    ]),
+                )
+                .await;
+                assert_eq!(undo[0][1]["restore"], "memory", "{undo:?}");
+                e.revoke(e.b.mailbox, e.a.user).await;
+                for denied in method_responses(&e, websocket, json!([calls[0], calls[2]])).await {
+                    assert_eq!(
+                        denied[1]["type"],
+                        "urn:ietf:params:jmap:error:accountNotFound"
+                    );
+                }
+            }
+        }
+    }
+);
+
+wave1_case!(send_only_mail_read_boundaries_on_both_transports, |e| {
+    pending_submission(&e, &e.b, e.b.inbox_only, "2099-01-03T03:04:05Z").await;
+    let scope = identity_scope(&e);
+    let mb = e.b.mailbox.to_string();
+    let id = e.b.inbox_only.to_string();
+    let inbox = e.b.inbox.to_string();
+    let calls = json!([
+        ["Mailbox/get", {"accountId":mb,"ids":[inbox],"properties":[
+            "myRights","totalEmails","unreadEmails","totalThreads","unreadThreads"
+        ]}, "rights"],
+        ["EmailSubmission/get", {"accountId":mb,"ids":[]}, "submissions"],
+        ["EmailSubmission/query", {"accountId":mb}, "submission-ids"],
+        ["EmailSubmission/query", {"accountId":mb,"filter":{"identityIds":[
+            format!("i{}",e.a.user),format!("i{}",e.b.user),mb
+        ]}}, "personal-ids"],
+        ["Email/get", {"accountId":mb,"ids":[id]}, "email"],
+        ["Email/query", {"accountId":mb,"filter":{"inMailbox":inbox}}, "inbox"],
+        ["Email/query", {"accountId":mb}, "query"],
+        ["Email/changes", {"accountId":mb,"sinceState":"0"}, "delta"],
+        ["Email/deletedQuery", {"accountId":mb}, "deleted"],
+        ["Thread/get", {"accountId":mb}, "threads"],
+        ["Thread/changes", {"accountId":mb,"sinceState":"0"}, "thread-delta"],
+        ["SearchSnippet/get", {"accountId":mb,"emailIds":[id],"filter":{"text":"test"}}, "text"],
+        ["Mailbox/query", {"accountId":mb}, "tags"],
+        ["Mailbox/changes", {"accountId":mb,"sinceState":"0"}, "tag-delta"]
+    ]);
+    for websocket in [false, true] {
+        for permission in ["send_as", "send_on_behalf"] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            let before = e.audit_rows(e.b.mailbox).await;
+            let watch = scope
+                .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+                .await
+                .unwrap();
+            let replies = method_responses(&e, websocket, calls.clone()).await;
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+            assert_eq!(replies[0][0], "Mailbox/get", "{replies:?}");
+            let item = &replies[0][1]["list"][0];
+            assert_eq!(item["id"], inbox);
+            assert_eq!(item["myRights"]["maySubmit"], true);
+            assert_eq!(item["myRights"]["mayReadItems"], false);
+            assert_eq!(item.as_object().unwrap().len(), 2, "{item}");
+            assert_eq!(replies[1][0], "EmailSubmission/get");
+            assert_eq!(replies[2][0], "EmailSubmission/query");
+            assert_eq!(replies[2][1]["ids"], json!([id]));
+            assert_eq!(replies[2][1]["total"], 1);
+            assert_eq!(replies[3][0], "EmailSubmission/query");
+            assert_eq!(replies[3][1]["ids"], json!([]));
+            assert_eq!(replies[3][1]["total"], 0);
+            for reply in &replies[4..] {
+                assert_eq!(reply[0], "error", "{permission} {reply}");
+                assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:forbidden");
+                for field in ["list", "ids", "state", "newState", "queryState"] {
+                    assert!(reply[1].get(field).is_none(), "{reply}");
+                }
+            }
+            assert_eq!(e.audit_rows(e.b.mailbox).await, before);
+            e.revoke(e.b.mailbox, e.a.user).await;
+            let revoked =
+                method_responses(&e, websocket, json!([calls[0], calls[1], calls[3]])).await;
+            for reply in revoked {
+                assert_eq!(reply[0], "error");
+                assert_eq!(
+                    reply[1]["type"],
+                    "urn:ietf:params:jmap:error:accountNotFound"
+                );
+            }
+        }
+        for permission in ["read", "full_access"] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            let denied = method_responses(&e, websocket, json!([calls[2], calls[3]])).await;
+            for reply in denied {
+                assert_eq!(reply[0], "error");
+                assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:forbidden");
+            }
+            e.revoke(e.b.mailbox, e.a.user).await;
+        }
+    }
+});
+
 wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
     let delegate_token = e.token(e.a.user);
     let target_mb = e.b.mailbox.to_string();
@@ -1232,7 +2270,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         "urn:ietf:params:jmap:error:accountNotFound"
     );
 
-    // 2. Grant = "read": read methods work on target_mb; mutators, submissions & Identity/set return forbidden (500).
+    // 2. A read grant permits content and Seen. Other mutations and submission remain forbidden.
     e.grant(e.b.mailbox, e.a.user, e.b.user, "read").await;
 
     for (using, method, args) in [
@@ -1284,7 +2322,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         (
             vec!["urn:ietf:params:jmap:mail"],
             "Email/set",
-            json!({"accountId": target_mb, "update": {e.b.inbox_only.to_string(): {"keywords": {"$seen": true}}}}),
+            json!({"accountId": target_mb, "update": {e.b.inbox_only.to_string(): {"keywords": {"$seen": true, "$flagged": true}}}}),
         ),
         (
             vec!["urn:ietf:params:jmap:mail"],
@@ -1518,6 +2556,386 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
     );
 });
 
+wave1_case!(
+    delegated_seen_batches_match_rights_and_commit_exact_effects,
+    |e| {
+        use crate::jmap_mail::{self as mail, Seen};
+        use setjoin_contracts::ids::{ActorId, MailboxId};
+        let account = e.b.mailbox.to_string();
+        let message = e.b.two_labels.to_string();
+        let other = e.b.inbox_only.to_string();
+        let foreign = e.a.inbox_only.to_string();
+        let tx = common::tx_factory(&e.exec, None);
+        let scope = mail::push_scope(&[&e.a, &e.b]);
+        let channels = mail::channels(&e.a, &e.b);
+        // The expected changes belong to B's messages and tags but are audited to A.
+        let delegated = Account {
+            user: e.a.user,
+            ..e.b.clone()
+        };
+        for websocket in [false, true] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, "read").await;
+            let principal = tx
+                .mint_capability_mailbox(
+                    ActorId::new(e.a.user).unwrap(),
+                    MailboxId::new(e.b.mailbox).unwrap(),
+                    "",
+                    "",
+                )
+                .await
+                .unwrap();
+            assert!(principal.require_set_seen().is_ok());
+            assert!(principal.require_mutate().is_err());
+            let read = principal.require_read().unwrap();
+            let initial = fixture::snapshot(&e.owner, e.b.mailbox)
+                .await
+                .unwrap()
+                .email_state
+                .to_string();
+            let mixed = json!([
+                ["Mailbox/get", {"accountId":account,"ids":[e.b.inbox.to_string()],"properties":["myRights"]}, "rights"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{"keywords":{"$seen":true,"$flagged":true}}}}, "mixed"],
+                ["Email/set", {"accountId":account,"ifInState":format!("0{initial}"),
+                    "update":{message.clone():{"keywords/$seen":true}}}, "opaque"],
+                ["Email/set", {"accountId":account,"ifInState":initial,
+                    "update":{message.clone():{"keywords":{"$seen":true}}}}, "seen"],
+                ["Email/set", {"accountId":account,"ifInState":initial,
+                    "update":{message.clone():{"keywords/$seen":false}}}, "stale"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{"keywords/$seen":false},
+                    other.clone():{"keywords/$flagged":true}}}, "mixed-items"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{
+                    "keywords/$seen":false,"mailboxIds":{e.b.label.to_string():true}}}}, "move"],
+                ["Email/set", {"accountId":account,"create":{"x":{"subject":"blocked"}},
+                    "update":{message.clone():{"keywords/$seen":false}}}, "create"],
+                ["Email/set", {"accountId":account,"destroy":[other],
+                    "update":{message.clone():{"keywords/$seen":false}}}, "destroy"],
+                ["Email/set", {"accountId":account,"update":{message.clone():{"keywords":{"$seen":""}}}}, "malformed"]
+            ]);
+            let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+            let replies = method_responses(&e, websocket, mixed).await;
+            assert_eq!(replies[0][0], "Mailbox/get", "{replies:?}");
+            let rights = &replies[0][1]["list"][0]["myRights"];
+            assert_eq!(rights["maySetSeen"], true);
+            assert_eq!(rights["maySetKeywords"], false);
+            for index in [1, 5, 6, 7, 8, 9] {
+                assert_eq!(replies[index][0], "error", "{:?}", replies[index]);
+                assert_eq!(
+                    replies[index][1]["type"],
+                    "urn:ietf:params:jmap:error:forbidden"
+                );
+            }
+            for index in [2, 4] {
+                assert_eq!(replies[index][0], "error");
+                assert_eq!(
+                    replies[index][1]["type"],
+                    "urn:ietf:params:jmap:error:stateMismatch"
+                );
+            }
+            let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+            let expected =
+                mail::seen(&mut effects, &delegated, e.b.two_labels, Seen::Set(true)).unwrap();
+            assert_eq!(replies[3], json!(["Email/set", expected, "seen"]));
+            effects.verify().unwrap();
+            let operation = effects
+                .allocated(
+                    "mailbox_audit_log",
+                    json!({"mailbox_id":e.b.mailbox,"actor_user_id":e.a.user,"action":"email_set"}),
+                )
+                .unwrap();
+            let operation = parse_op_hex(operation["details"]["operation"].as_str().unwrap());
+            assert_eq!(
+                setjoin_jmap::lookup_set_seen(&tx, &read, operation)
+                    .await
+                    .unwrap(),
+                setjoin_jmap::OperationLookup::Committed
+            );
+            let current = expected["newState"].clone();
+            for (id, patch, action) in [
+                (
+                    message.clone(),
+                    json!({"keywords/$seen":true}),
+                    Seen::Set(true),
+                ),
+                (
+                    foreign.clone(),
+                    json!({"keywords":{"$seen":true}}),
+                    Seen::Missing,
+                ),
+                (
+                    message.clone(),
+                    json!({"keywords/$seen":null}),
+                    Seen::Set(false),
+                ),
+            ] {
+                let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+                let calls = json!([["Email/set",{"accountId":account,"ifInState":current,
+                "update":{id.clone():patch}}, "change"]]);
+                let replies = method_responses(&e, websocket, calls).await;
+                let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+                let expected =
+                    mail::seen(&mut effects, &delegated, id.parse().unwrap(), action).unwrap();
+                assert_eq!(replies, [json!(["Email/set", expected, "change"])]);
+                effects.verify().unwrap();
+            }
+            // One call includes a real change, a no-op and a foreign ID. Only
+            // the changed message advances state, and the call has one audit.
+            let change = !websocket;
+            let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+            let calls = json!([["Email/set", {"accountId":account, "ifInState":null, "update":{
+                other.clone():{"keywords/$seen":change},
+                message.clone():{"keywords":{"$seen":false}},
+                foreign.clone():{"keywords/$seen":true}
+            }}, "multi"]]);
+            let replies = method_responses(&e, websocket, calls).await;
+            let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+            let mut expected =
+                mail::seen(&mut effects, &delegated, e.b.inbox_only, Seen::Set(change)).unwrap();
+            expected["updated"][&message] = Value::Null;
+            expected["notUpdated"][&foreign] = json!({"type":"notFound"});
+            assert_eq!(replies, [json!(["Email/set", expected, "multi"])]);
+            effects.verify().unwrap();
+            e.revoke(e.b.mailbox, e.a.user).await;
+            assert_eq!(
+                setjoin_jmap::lookup_set_seen(&tx, &read, operation)
+                    .await
+                    .unwrap_err()
+                    .sqlstate
+                    .as_deref(),
+                Some("BZ006")
+            );
+        }
+    }
+);
+
+wave1_case!(seen_requires_live_read_grant_on_both_transports, |e| {
+    use crate::jmap_mail::{self as mail, Seen};
+    let scope = mail::push_scope(&[&e.a, &e.b]);
+    let channels = mail::channels(&e.a, &e.b);
+    let delegated = Account {
+        user: e.a.user,
+        ..e.b.clone()
+    };
+    let call = |value: bool| {
+        json!([["Email/set",{"accountId":e.b.mailbox.to_string(),
+        "update": {e.b.inbox_only.to_string():{"keywords":{"$seen":value}}}}, "set"]])
+    };
+    for websocket in [false, true] {
+        for grant in [
+            None,
+            Some("send_as"),
+            Some("send_on_behalf"),
+            Some("manage_calendar"),
+            Some("read"),
+        ] {
+            if let Some(permission) = grant {
+                e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            } else {
+                e.revoke(e.b.mailbox, e.a.user).await;
+            }
+            if grant == Some("read") {
+                e.set_suspended(e.b.mailbox, true).await;
+            }
+            let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+            let replies = method_responses(&e, websocket, call(true)).await;
+            assert_eq!(replies[0][0], "error", "{grant:?}: {replies:?}");
+            let kind = if grant.is_none() {
+                "accountNotFound"
+            } else {
+                "forbidden"
+            };
+            assert_eq!(
+                replies[0][1]["type"],
+                format!("urn:ietf:params:jmap:error:{kind}")
+            );
+            watch
+                .finish(&scope, &e.owner)
+                .await
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+        e.set_suspended(e.b.mailbox, false).await;
+        for permission in ["full_access", "read"] {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+            for flag in [true, false] {
+                let watch = scope.watch(&e.db, &e.owner, &channels).await.unwrap();
+                let replies = method_responses(&e, websocket, call(flag)).await;
+                let mut effects = watch.finish(&scope, &e.owner).await.unwrap();
+                let expected =
+                    mail::seen(&mut effects, &delegated, e.b.inbox_only, Seen::Set(flag)).unwrap();
+                assert_eq!(replies, [json!(["Email/set", expected, "set"])]);
+                effects.verify().unwrap();
+            }
+        }
+    }
+});
+
+async fn blocked_seen_writer(observer: &Client, blocker: i32) -> i32 {
+    const WAITING: &str = "SELECT pid FROM pg_stat_activity WHERE datname=current_database() \
+        AND usename='setjoin_app' AND wait_event_type='Lock' AND query=$2 \
+        AND $1=ANY(pg_blocking_pids(pid))";
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        loop {
+            if let Some(row) = observer
+                .query_opt(WAITING, &[&blocker, &setjoin_jmap::set_seen::SET_SEEN])
+                .await
+                .unwrap()
+            {
+                return row.get(0);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Seen command must wait for the uncommitted revoke")
+}
+
+wave1_case!(
+    seen_rechecks_revocation_after_lock_and_cancels_without_publication,
+    |e| {
+        let mut owner = e.db.connect().await.unwrap();
+        for websocket in [false, true] {
+            for cancel in [true, false] {
+                let permission = if websocket { "full_access" } else { "read" };
+                e.grant(e.b.mailbox, e.a.user, e.b.user, permission).await;
+                let before = fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap();
+                let audits = e.audit_rows(e.b.mailbox).await;
+                let mut events = e.db.listen(&format!("tag:{}", e.b.mailbox)).await.unwrap();
+                let revoke = owner.transaction().await.unwrap();
+                let blocker: i32 = revoke
+                    .query_one("SELECT pg_backend_pid()", &[])
+                    .await
+                    .unwrap()
+                    .get(0);
+                revoke
+                    .execute(
+                        "SELECT mailbox_delegate_revoke($1,$2,$3)",
+                        &[&e.b.user, &e.b.mailbox, &e.a.user],
+                    )
+                    .await
+                    .unwrap();
+                // The grant is still visible to admission. Force the command to reach
+                // the same mailbox lock before committing or rolling back the revoke.
+                let calls = json!([["Email/set", {"accountId":e.b.mailbox.to_string(),
+                "ifInState":before.email_state.to_string(),
+                "update":{e.b.two_labels.to_string():{"keywords/$seen":true}}}, "blocked"]]);
+                let request = method_responses(&e, websocket, calls);
+                tokio::pin!(request);
+                let waiter = tokio::select! {
+                    response = &mut request => panic!("Seen completed before the revoke settled: {response:?}"),
+                    pid = blocked_seen_writer(&e.owner,blocker) => pid,
+                };
+                let (replies, kind) = if cancel {
+                    const CANCEL: &str = "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+                        WHERE pid=$1 AND datname=current_database() AND usename='setjoin_app' \
+                        AND wait_event_type='Lock' AND query=$3 AND $2=ANY(pg_blocking_pids(pid))";
+                    let cancelled: bool = e
+                        .owner
+                        .query_one(
+                            CANCEL,
+                            &[&waiter, &blocker, &setjoin_jmap::set_seen::SET_SEEN],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    assert!(cancelled);
+                    let replies = request.await;
+                    revoke.rollback().await.unwrap();
+                    (replies, "serverFail")
+                } else {
+                    revoke.commit().await.unwrap();
+                    (request.await, "accountNotFound")
+                };
+                assert_eq!(replies[0][0], "error", "{replies:?}");
+                assert_eq!(
+                    replies[0][1]["type"],
+                    format!("urn:ietf:params:jmap:error:{kind}")
+                );
+                assert_eq!(
+                    fixture::snapshot(&e.owner, e.b.mailbox).await.unwrap(),
+                    before
+                );
+                assert_eq!(e.audit_rows(e.b.mailbox).await, audits);
+                assert!(events.drain(&e.owner).await.unwrap().is_empty());
+            }
+        }
+    }
+);
+
+wave1_case!(
+    seen_rejects_mismatched_operation_authority_before_writing,
+    |e| {
+        use setjoin_authz::principals::SetSeenUpdates;
+        use setjoin_contracts::{
+            authority::ResourceScope,
+            command::CommandEnvelope,
+            ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId},
+        };
+        e.grant(e.b.mailbox, e.a.user, e.b.user, "read").await;
+        let tx = common::tx_factory(&e.exec, None);
+        let principal = tx
+            .mint_capability_mailbox(
+                ActorId::new(e.a.user).unwrap(),
+                MailboxId::new(e.b.mailbox).unwrap(),
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        let cap = principal.require_set_seen().unwrap();
+        let envelope = CommandEnvelope {
+            authority: setjoin_jmap::ports::JmapScope::from_principal(&principal).authority(),
+            operation: OperationId([0x51; 16]),
+            binding: setjoin_db::lifecycle::accepted_contract(),
+            payload_digest: Digest([42; 32]),
+            command: SetSeenUpdates {
+                flags: [(MessageId::new(e.b.two_labels).unwrap(), true)].into(),
+                if_in_state: None,
+            },
+        };
+        let scope = crate::jmap_mail::push_scope(&[&e.a, &e.b]);
+        let watch = scope
+            .watch(&e.db, &e.owner, &crate::jmap_mail::channels(&e.a, &e.b))
+            .await
+            .unwrap();
+        for change in ["actor", "scope", "generation", "operation", "binding"] {
+            let mut wrong = envelope.clone();
+            match change {
+                "actor" => wrong.authority.actor = ActorId::new(e.b.user).unwrap(),
+                "scope" => {
+                    wrong.authority.scope =
+                        ResourceScope::Mailbox(MailboxId::new(e.a.mailbox).unwrap())
+                }
+                "generation" => {
+                    wrong.authority.generation = Generation(principal.generation().0 + 1)
+                }
+                "operation" => wrong.operation = OperationId([0; 16]),
+                _ => wrong.binding.major += 1,
+            }
+            let outcome = tx
+                .run_mailbox_set_seen(
+                    &cap,
+                    &wrong,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .await;
+            assert!(
+                matches!(
+                    outcome,
+                    setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Authority(_))
+                ),
+                "{change}: {outcome:?}"
+            );
+        }
+        watch
+            .finish(&scope, &e.owner)
+            .await
+            .unwrap()
+            .verify()
+            .unwrap();
+    }
+);
+
 fn parse_op_hex(hex: &str) -> setjoin_contracts::ids::OperationId {
     assert_eq!(hex.len(), 32, "operation hex length");
     let mut bytes = [0u8; 16];
@@ -1584,13 +3002,14 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
 
     // 1. Both personal uploads succeed. The foreign-only attachment is forbidden.
     let audit0 = e.audit_rows(e.a.mailbox).await;
+    let initial = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
     let create_req = json!({
         "using": ["urn:ietf:params:jmap:mail"],
         "methodCalls": [[
             "Email/set",
             {
                 "accountId": mb,
-                "ifInState": "0",
+                "ifInState": initial.email_state.to_string(),
                 "create": {
                     "c_own": {
                         "mailboxIds": { inbox_tag.clone(): true },
@@ -1620,6 +3039,7 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     assert_eq!((status, hit), (200, false));
     let doc: Value = serde_json::from_str(&body).unwrap();
     let res = &doc["methodResponses"][0][1];
+    assert_eq!(res["oldState"], initial.email_state.to_string());
     assert!(res["created"]["c_own"]["id"].as_str().is_some(), "{doc}");
     assert_eq!(res["notCreated"]["c_foreign"]["type"], "forbidden", "{doc}");
     assert!(doc["createdIds"]["c_own"].is_string(), "{doc}");
@@ -2096,7 +3516,8 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         .await
         .unwrap()
         .get(0);
-    e.owner
+    let inserted_blob = e
+        .owner
         .execute(
             "INSERT INTO blobs (sha256, minio_ref, size_bytes, content_type) VALUES ($1, $1, $2, 'application/pdf') ON CONFLICT DO NOTHING",
             &[&att_sha, &(att_bytes.len() as i64)],
@@ -2323,14 +3744,18 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     let _ = e
         .owner
         .execute(
-            "DELETE FROM message_attachments WHERE blob_sha256 = $1",
-            &[&att_sha],
+            "DELETE FROM message_attachments a USING messages m \
+             WHERE a.blob_sha256 = $1 AND m.mailbox_id IN ($2, $3) \
+               AND (m.id, m.received_at) = (a.message_id, a.received_at)",
+            &[&att_sha, &e.a.mailbox, &e.b.mailbox],
         )
         .await;
-    let _ = e
-        .owner
-        .execute("DELETE FROM blobs WHERE sha256 = $1", &[&att_sha])
-        .await;
+    if inserted_blob == 1 {
+        e.owner
+            .execute("DELETE FROM blobs WHERE sha256 = $1", &[&att_sha])
+            .await
+            .unwrap();
+    }
     let _ = e
         .owner
         .execute(

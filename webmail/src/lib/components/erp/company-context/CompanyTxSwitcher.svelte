@@ -2,13 +2,16 @@
 
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { Card, Radio, Select } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import {
 		companyMatrix,
+		companyNameKey,
 		companyTxScopeKey,
 		validateCompanyTx,
 		type CompanyContext,
+		type CompanyMembership,
 		type CompanyTx,
 	} from './companyTx';
 	import { messages } from './copy';
@@ -23,8 +26,43 @@
 	let { enabled = false, userId, memberships, checkedAtMs, children }: Props = $props();
 	const uid = $props.id();
 	const copy = $derived(messages[$locale]);
-	const context = $derived({ enabled, userId, memberships });
-	const companies = $derived(companyMatrix(context));
+	const snapshotMs = $derived(
+		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15 ? checkedAtMs : null
+	);
+	const snapshotCompanies = $derived(companyMatrix({ enabled: true, userId, memberships }));
+	const snapshotGrants = $derived(
+		snapshotCompanies
+			.map(({ companyId, roles }) => JSON.stringify([companyId, [...roles].sort()]))
+			.sort()
+			.join('\n')
+	);
+	const latestCheckByUser = new SvelteMap<string, { ms: number; grants: string | null }>();
+	const latestCheck = $derived(latestCheckByUser.get(userId) ?? null);
+	const conflict = $derived(
+		latestCheck !== null && snapshotMs === latestCheck.ms && snapshotGrants !== latestCheck.grants
+	);
+	const stale = $derived(
+		snapshotMs === null
+			? checkedAtMs !== undefined || latestCheck !== null
+			: conflict || (latestCheck !== null && snapshotMs < latestCheck.ms)
+	);
+	const context = $derived({ enabled: enabled === true && !stale, userId, memberships });
+	const companies = $derived(context.enabled ? snapshotCompanies : []);
+	const showCompanyIds = $derived.by(() => {
+		const names = companies.map(({ companyName }) => companyNameKey(companyName));
+		if (new SvelteSet(names).size < names.length) return true;
+		// Tabs and line breaks can render as spaces even though the key strips them.
+		const spacedNames = companies.map(({ companyName }) =>
+			companyNameKey(companyName.replace(/[\p{White_Space}\u115F\u1160\u2800\u3164\uFFA0]/gu, ' '))
+		);
+		return new SvelteSet(spacedNames).size < spacedNames.length;
+	});
+
+	function companyLabel({ companyName, companyId }: CompanyMembership) {
+		const name = companyName.replace(/\p{Bidi_Control}/gu, '');
+		// Qualify the whole list on a collision in case a name already ends in another company's ID.
+		return showCompanyIds ? `${name.trim()} (${companyId})` : name;
+	}
 
 	type Selection = { userId: string; activeCompanyId: string; targetCompanyId: string };
 	let selection = $state<Selection | 'denied' | null>(null);
@@ -41,6 +79,12 @@
 	$effect.pre(() => {
 		if (enabled !== true || userId !== previousUserId) selection = null;
 		previousUserId = userId;
+		if (snapshotMs !== null && (latestCheck === null || snapshotMs > latestCheck.ms)) {
+			latestCheckByUser.set(userId, { ms: snapshotMs, grants: snapshotGrants });
+		} else if (conflict && latestCheck !== null && latestCheck.grants !== null) {
+			// Neither grant set can establish freshness until a newer check arrives.
+			latestCheckByUser.set(userId, { ms: latestCheck.ms, grants: null });
+		}
 		if (selection && selection !== 'denied' && !tx) {
 			// Drop revoked IDs so a refreshed grant still requires an explicit choice.
 			selection = 'denied';
@@ -61,13 +105,13 @@
 	}
 
 	const checked = $derived(
-		typeof checkedAtMs === 'number' && Math.abs(checkedAtMs) <= 8.64e15
+		snapshotMs !== null && !stale
 			? `${copy.checked} ${new Intl.DateTimeFormat(localeCode(), {
 					timeZone: 'UTC',
 					dateStyle: 'medium',
 					timeStyle: 'short',
 					hourCycle: 'h23',
-				}).format(checkedAtMs)} UTC`
+				}).format(snapshotMs)} UTC`
 			: null
 	);
 </script>
@@ -87,7 +131,7 @@
 									<th scope="row">
 										<Radio
 											name={uid}
-											label={company.companyName}
+											label={companyLabel(company)}
 											value={company.companyId}
 											checked={company === active}
 											onchange={activate}
@@ -104,7 +148,7 @@
 					{#if canConsolidate}
 						<Select
 							label={copy.report}
-							options={companies.map((row) => ({ value: row.companyId, label: row.companyName }))}
+							options={companies.map((row) => ({ value: row.companyId, label: companyLabel(row) }))}
 							value={target?.companyId}
 							onchange={(event) => viewCompany(event.currentTarget.value)}
 						/>
@@ -116,11 +160,13 @@
 				<p role="status" aria-live="polite" aria-atomic="true">
 					{#if tx && active && target}
 						{#if active === target}
-							{copy.current(active.companyName, roleNames(tx.roles))}
+							{copy.current(companyLabel(active), roleNames(tx.roles))}
 						{:else}
-							{copy.consolidating(active.companyName, target.companyName)}
+							{copy.consolidating(companyLabel(active), companyLabel(target))}
 						{/if}
 						{#if tx.readOnly}<strong>{copy.readOnly}</strong>{/if}
+					{:else if stale}
+						{copy.stale}
 					{:else if !companies.length}
 						{copy.unavailable}
 					{:else if selection}
@@ -131,9 +177,9 @@
 				</p>
 				{#if checked}<p class="hint">{checked}</p>{/if}
 				{#if tx && children}
-					{#key companyTxScopeKey(tx)}
-						{@render children(tx)}
-					{/key}
+					{#each [tx] as scope (companyTxScopeKey(scope))}
+						{@render children(scope)}
+					{/each}
 				{/if}
 			</div>
 		</Card>

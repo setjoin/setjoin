@@ -1,4 +1,6 @@
 // Stage 0 synthetic decisions only. No server authority, provisioning or transport.
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 type Channel = Readonly<{ hostDomain: string; channelId: string }>;
 
 type IdentityGrant = Readonly<{
@@ -58,9 +60,13 @@ function decision(reason: Reason) {
 
 // Exact ASCII DNS names only. No wildcards, IP literals or suffix matching.
 function domainKey(domain: string): string | null {
-	if (domain.length > 253 || !domain.includes('.') || /[^A-Za-z0-9.-]/.test(domain)) return null;
-	if (/^[0-9.]+$/.test(domain)) return null;
-	const valid = domain.split('.').every((label) =>
+	if (typeof domain !== 'string' || domain.length > 253 || !domain.includes('.') || /[^A-Za-z0-9.-]/.test(domain)) {
+		return null;
+	}
+	const labels = domain.split('.');
+	// Browser host parsing also accepts shortened IPv4 and mixed hexadecimal components.
+	if (labels.every(label => /^(?:[0-9]+|0x[0-9a-f]*)$/i.test(label))) return null;
+	const valid = labels.every((label) =>
 		/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label),
 	);
 	return valid ? domain.toLowerCase() : null;
@@ -149,7 +155,7 @@ export type CopyInventory = Readonly<{
 }>;
 
 function indexCopies(inventory: CopyInventory) {
-	const index = new Map<string, CopyState>();
+	const index = new SvelteMap<string, CopyState>();
 	for (const { deliveryId, state } of inventory.copies) {
 		if (!deliveryId.trim() || index.has(deliveryId)) throw new Error('Ambiguous delivery ID');
 		index.set(deliveryId, state);
@@ -166,7 +172,7 @@ export function reconcileFederationCopies(local: CopyInventory, peer: CopyInvent
 	}
 	const left = indexCopies(local);
 	const right = indexCopies(peer);
-	const ids = new Set([...left.keys(), ...right.keys()]);
+	const ids = new SvelteSet([...left.keys(), ...right.keys()]);
 	const copies = [...ids].sort().map((deliveryId) =>
 		Object.freeze({
 			deliveryId,

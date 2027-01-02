@@ -3,6 +3,7 @@
 //! calls are stubbed. The peer scripts also verify the database effects.
 use crate::common;
 use common::*;
+use futures_util::FutureExt;
 use setjoin_federation::{
     db::{BoxFut, FedDb},
     error::FedError,
@@ -10,7 +11,7 @@ use setjoin_federation::{
     log::Logger,
     stream::{accept_stream, dial, listen, AnchorLookup, Bounds, PeerEndpoint, PeerStream},
     trust::Anchor,
-    wire::{read_frame, write_frame, Hello},
+    wire::{read_frame, write_frame, Frame, Hello, WireError, KIND_EPHEMERAL},
 };
 use setjoin_pg::{Param, Row};
 use std::{
@@ -22,6 +23,114 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tokio_util::sync::CancellationToken;
+
+fn bounded_stream() -> (PeerStream, tokio::io::DuplexStream) {
+    // Only the length prefix fits before the peer starts reading.
+    let (writer, peer) = tokio::io::duplex(4);
+    let stream = PeerStream::new(
+        "peer.test",
+        Hello::new("peer.test"),
+        tokio::io::empty(),
+        writer,
+    );
+    (stream, peer)
+}
+
+#[tokio::test]
+async fn partial_typing_timeout_prevents_followup_frames() {
+    let (stream, mut peer) = bounded_stream();
+    let typing = Frame::new(KIND_EPHEMERAL, "", Some(br#"{"op":"typing"}"#.to_vec()));
+    assert!(!stream
+        .try_write_frame(&typing, Duration::from_millis(10))
+        .await
+        .unwrap());
+    assert!(stream.is_closed());
+    assert_eq!(
+        peer.read_u32().now_or_never().unwrap().unwrap(),
+        typing.encode().len() as u32
+    );
+    assert!(matches!(
+        stream.read_frame().now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+    assert!(matches!(
+        stream.write_frame(&typing).now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+}
+
+#[tokio::test]
+async fn cancelling_a_read_closes_only_after_frame_bytes_arrive() {
+    use tokio::io::AsyncWriteExt;
+
+    let hello = Hello::new("peer.test");
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &hello.frame()).await.unwrap();
+    for cut in [0, 2, 4, bytes.len() - 1] {
+        let (reader, mut peer) = tokio::io::duplex(bytes.len());
+        let stream = PeerStream::new("peer.test", hello.clone(), reader, tokio::io::sink());
+        peer.write_all(&bytes[..cut]).await.unwrap();
+        assert!(stream.read_frame().now_or_never().is_none());
+        if cut == 0 {
+            assert!(!stream.is_closed());
+            peer.write_all(&bytes).await.unwrap();
+            assert_eq!(stream.read_frame().await.unwrap(), hello.frame());
+            assert!(!stream.is_closed());
+        } else {
+            assert!(stream.is_closed());
+            assert!(matches!(
+                stream.read_frame().now_or_never(),
+                Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_partial_write_prevents_followup_frames() {
+    let (stream, mut peer) = bounded_stream();
+    let frame = Hello::new("local.test").frame();
+    assert!(stream.write_frame(&frame).now_or_never().is_none());
+    assert_eq!(
+        peer.read_u32().now_or_never().unwrap().unwrap(),
+        frame.encode().len() as u32
+    );
+    assert!(stream.is_closed());
+    assert!(matches!(
+        stream.write_frame(&frame).now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+}
+
+#[tokio::test]
+async fn busy_typing_drop_preserves_stream_and_close_wakes_blocked_writer() {
+    let (stream, _peer) = bounded_stream();
+    let frame = Hello::new("local.test").frame();
+    let mut write = std::pin::pin!(stream.write_frame(&frame));
+    assert!(write.as_mut().now_or_never().is_none());
+    assert!(!stream
+        .try_write_frame(&frame, Duration::ZERO)
+        .await
+        .unwrap());
+    assert!(!stream.is_closed());
+    stream.close();
+    assert!(matches!(
+        write.now_or_never(),
+        Some(Err(WireError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionAborted
+    ));
+}
+
+#[tokio::test]
+async fn typing_io_failure_closes_stream() {
+    let (stream, peer) = bounded_stream();
+    drop(peer);
+    let frame = Frame::new(KIND_EPHEMERAL, "", Some(br#"{"op":"typing"}"#.to_vec()));
+    assert!(matches!(
+        stream.try_write_frame(&frame, Duration::from_secs(1)).await,
+        Err(WireError::Io(_))
+    ));
+    assert!(stream.is_closed());
+}
 
 /// Authorizes every peer unless `refuse` is set (BZ203).
 struct StubDb {
@@ -232,6 +341,110 @@ async fn listen_refuses_locally_unauthorized_peer() {
     h.ctx.cancel();
 }
 
+async fn dial_alpha(h: &Harness, flags: &dyn Flags, origin: &str) -> Result<PeerStream, FedError> {
+    dial(
+        &h.ctx,
+        flags,
+        &endpoint(h.addr, "zulu.test"),
+        &identity("alpha"),
+        anchor("zulu"),
+        &Hello::new(origin),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn empty_peer_domain_cannot_skip_the_san_check() {
+    let h = serve(lookup_of(vec![("", "alpha")]), Bounds::default(), false).await;
+    assert!(dial_alpha(&h, h.flags.as_ref(), "").await.is_err());
+    assert!(matches!(
+        dial_as(&h, "alpha", "", "zulu").await,
+        Err(FedError::DomainMismatch(_))
+    ));
+    assert!(h.streams.lock().unwrap().is_empty());
+    h.ctx.cancel();
+}
+
+#[tokio::test]
+async fn listener_rechecks_disable_during_lookup_and_on_next_accept() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let disable = Arc::new(std::sync::OnceLock::<Arc<AtomicBool>>::new());
+    let flag = disable.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lookups = calls.clone();
+    let lookup: AnchorLookup = Arc::new(move |_| {
+        lookups.fetch_add(1, Relaxed);
+        flag.get().unwrap().store(false, Relaxed);
+        Box::pin(async { Ok(Some(anchor("alpha"))) })
+    });
+    let h = serve(lookup, Bounds::default(), false).await;
+    disable.set(h.flags.clone()).unwrap();
+    for _ in 0..2 {
+        let result = dial_alpha(&h, &AtomicBool::new(true), "alpha.test").await;
+        assert!(matches!(result, Err(FedError::Other(_))));
+        assert!(!h.flags.federation_enabled());
+        assert!(h.streams.lock().unwrap().is_empty());
+    }
+    assert_eq!(calls.load(Relaxed), 1);
+    h.ctx.cancel();
+}
+
+#[tokio::test]
+async fn dial_disabled_during_tls_sends_no_hello() {
+    let ln = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = ln.local_addr().unwrap();
+    let enabled = AtomicBool::new(true);
+    let server = async {
+        let (tcp, _) = ln.accept().await.unwrap();
+        enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut tls = tokio_rustls::TlsAcceptor::from(identity("zulu").server_config().unwrap())
+            .accept(tcp)
+            .await
+            .unwrap();
+        let mut byte = [0];
+        match tls.read(&mut byte).await {
+            Ok(n) => assert_eq!(n, 0, "dialer started a hello after disable"),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+        }
+    };
+    let client = async {
+        let result = dial(
+            &CancellationToken::new(),
+            &enabled,
+            &endpoint(addr, "zulu.test"),
+            &identity("alpha"),
+            anchor("zulu"),
+            &Hello::new("alpha.test"),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(result, Err(FedError::Disabled)));
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(client, server);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dial_rechecks_disable_during_hello_exchange() {
+    let enabled = Arc::new(AtomicBool::new(true));
+    let flag = enabled.clone();
+    let lookup: AnchorLookup = Arc::new(move |_| {
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { Ok(Some(anchor("alpha"))) })
+    });
+    let h = serve(lookup, Bounds::default(), false).await;
+    let result = dial_alpha(&h, enabled.as_ref(), "alpha.test").await;
+    assert!(matches!(result, Err(FedError::Disabled)));
+    h.ctx.cancel();
+}
+
 #[tokio::test]
 async fn disabled_feature_is_a_noop_for_dial_and_listen() {
     let h = serve(lookup_of(vec![]), Bounds::default(), false).await;
@@ -330,6 +543,36 @@ async fn concurrent_stream_bound_tracks_stream_lifetime() {
     }
     assert!(ok, "slot must free when the stream closes");
     h.ctx.cancel();
+}
+
+#[tokio::test]
+async fn listener_shutdown_interrupts_pending_anchor_lookup() {
+    let entered = CancellationToken::new();
+    let dropped = CancellationToken::new();
+    let lookup: AnchorLookup = {
+        let entered = entered.clone();
+        let dropped = dropped.clone();
+        Arc::new(move |_| {
+            let guard = dropped.clone().drop_guard();
+            entered.cancel();
+            Box::pin(async move {
+                let _guard = guard;
+                std::future::pending().await
+            })
+        })
+    };
+    let h = serve(lookup, Bounds::default(), false).await;
+    let mut dial = std::pin::pin!(dial_as(&h, "alpha", "zulu.test", "zulu"));
+    tokio::select! {
+        _ = entered.cancelled() => {}
+        _ = &mut dial => panic!("dial ended before the anchor lookup"),
+    }
+    h.ctx.cancel();
+    tokio::time::timeout(Duration::from_secs(2), dropped.cancelled())
+        .await
+        .unwrap();
+    assert!(dial.await.is_err());
+    assert!(h.streams.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

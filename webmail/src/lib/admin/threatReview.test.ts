@@ -9,6 +9,7 @@ import {
 	outcomeBadgeVariant,
 	outcomeInterpretationKey,
 	riskForOutcome,
+	validateThreatCsv,
 	type ThreatRiskFilter,
 } from './threatReview';
 
@@ -88,6 +89,17 @@ describe('auth_attempts.outcome interpretation and risk filtering', () => {
 		for (const filter of ['All', 'Low', 'Medium', 'High'] as ThreatRiskFilter[]) {
 			const kept = filterThreatRowsByRisk([row], filter).length === 1;
 			expect(kept).toBe(filter === 'All' || filter.toLowerCase() === expected);
+		}
+	});
+});
+
+describe('threat CSV record boundaries', () => {
+	it('validates the last quoted empty field even without a line ending', () => {
+		const header = 'cidr,source,added_at\r\n';
+		expect(validateThreatCsv('feed-blocks', header)).toEqual({ count: 0 });
+		expect(validateThreatCsv('feed-blocks', header + 'example,feed,""')).toEqual({ count: 1 });
+		for (const ending of ['', '\r\n']) {
+			expect(() => validateThreatCsv('feed-blocks', header + '""' + ending)).toThrow('invalid_csv');
 		}
 	});
 });

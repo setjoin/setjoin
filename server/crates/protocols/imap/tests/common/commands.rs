@@ -174,8 +174,8 @@ impl Mailbox {
             let test = match query.as_str() {
                 "all" | "since 1-jan-2020" | "subject \"\"" => true,
                 "seen" | "return (all) seen" | "(seen)" => f.is_read,
-                "unseen" | "new" | "not seen" => !f.is_read,
-                "recent" => false,
+                "unseen" | "not seen" => !f.is_read,
+                "recent" | "new" => false,
                 "deleted" => f.is_deleted,
                 "undeleted" => !f.is_deleted,
                 "answered" => f.is_answered,
@@ -223,13 +223,20 @@ impl Mailbox {
                 matches.push(if uid { row.uid } else { row.seq }.to_string());
             }
         }
-        let mut answer = format!(r#"* ESEARCH (TAG "{tag}")"#);
-        if uid {
-            answer.push_str(" UID");
-        }
-        if !matches.is_empty() {
-            answer.push_str(&format!(" ALL {}", matches.join(",")));
-        }
+        let answer = if query == "return (all) seen" {
+            let mut line = format!(r#"* ESEARCH (TAG "{tag}")"#);
+            if uid {
+                line.push_str(" UID");
+            }
+            if !matches.is_empty() {
+                line.push_str(&format!(" ALL {}", matches.join(",")));
+            }
+            line
+        } else if matches.is_empty() {
+            "* SEARCH".to_owned()
+        } else {
+            format!("* SEARCH {}", matches.join(" "))
+        };
         Ok(vec![answer, success(tag, "SEARCH")])
     }
 
@@ -284,6 +291,14 @@ impl Mailbox {
                 ));
             }
             if f.is_deleted != new.is_deleted {
+                let account = self.account();
+                let bytes = self.letters[&row.id].size_bytes;
+                let usage = &mut self.accounts.get_mut(&account).unwrap().used_bytes;
+                *usage = if new.is_deleted {
+                    (*usage - bytes).max(0)
+                } else {
+                    *usage + bytes
+                };
                 self.change(
                     &[row.id],
                     if new.is_deleted {

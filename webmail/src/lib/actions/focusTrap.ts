@@ -4,11 +4,18 @@ interface FocusTrapParams {
 	onEscape?: () => void;
 }
 
-const FOCUSABLE =
-	'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]';
+
+function isTabStop(item: HTMLElement): boolean {
+	return item.tabIndex >= 0
+		&& !item.matches(':disabled, input[type="hidden"]')
+		&& !item.closest('[hidden], [inert]')
+		&& item.checkVisibility?.({ visibilityProperty: true }) !== false;
+}
 
 interface ActiveTrap {
 	node: HTMLElement;
+	previouslyFocused: HTMLElement | null;
 }
 
 interface EscapeLayer {
@@ -55,8 +62,7 @@ export function registerEscapeLayer(onEscape: () => void): () => void {
 
 export function focusTrap(node: HTMLElement, params: FocusTrapParams = {}) {
 	let opts = params;
-	const previouslyFocused = document.activeElement as HTMLElement | null;
-	const trap = { node };
+	const trap: ActiveTrap = { node, previouslyFocused: document.activeElement as HTMLElement | null };
 	const layer: EscapeLayer = { onEscape: () => opts.onEscape?.() };
 	activeTraps.push(trap);
 	escapeStack.push(layer);
@@ -69,8 +75,11 @@ export function focusTrap(node: HTMLElement, params: FocusTrapParams = {}) {
 			opts.onEscape?.();
 			return;
 		}
-		if (e.key !== 'Tab') return;
-		const items = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE));
+		if (e.key !== 'Tab' || e.defaultPrevented) return;
+		const items = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE))
+			.filter(isTabStop)
+			// Positive tab indices precede zero, with DOM order breaking ties.
+			.sort((a, b) => (a.tabIndex || Number.MAX_SAFE_INTEGER) - (b.tabIndex || Number.MAX_SAFE_INTEGER));
 		if (items.length === 0) {
 			e.preventDefault();
 			node.focus();
@@ -103,17 +112,23 @@ export function focusTrap(node: HTMLElement, params: FocusTrapParams = {}) {
 			document.removeEventListener('focusin', onFocusin);
 			const layerIdx = escapeStack.lastIndexOf(layer);
 			if (layerIdx !== -1) escapeStack.splice(layerIdx, 1);
-			const wasTopmost = activeTraps[activeTraps.length - 1] === trap;
 			const index = activeTraps.lastIndexOf(trap);
-			if (index !== -1) activeTraps.splice(index, 1);
-			if (!wasTopmost) return;
+			if (index === -1) return;
+			activeTraps.splice(index, 1);
+			const above = activeTraps[index];
+			if (above) {
+				// Bypass the removed trap when its successor eventually returns focus.
+				above.previouslyFocused = trap.previouslyFocused;
+				return;
+			}
 
 			const next = activeTraps[activeTraps.length - 1];
-			if (next && (!previouslyFocused?.isConnected || !next.node.contains(previouslyFocused))) {
-				next.node.focus();
-			} else if (previouslyFocused?.isConnected) {
-				previouslyFocused.focus();
+			const target = trap.previouslyFocused;
+			if (target?.isConnected && (!next || next.node.contains(target))) {
+				target.focus();
+				if (document.activeElement === target) return;
 			}
+			if (next && activeTraps[activeTraps.length - 1] === next) next.node.focus();
 		},
 	};
 }

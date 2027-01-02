@@ -222,7 +222,7 @@ impl Snapshot {
         let mut inputs = BTreeMap::<Region, Vec<Region>>::new();
         let mut outputs = BTreeSet::new();
         for sheet in book.sheets() {
-            for (start, end) in crate::spill::parse_merge_ranges(sheet) {
+            for (start, end) in crate::spill::parse_merge_ranges(sheet)? {
                 merges.insert(area(sheet.name(), start, end));
                 limit(merges.len() > MAX_REGIONS, "merged ranges")?;
             }

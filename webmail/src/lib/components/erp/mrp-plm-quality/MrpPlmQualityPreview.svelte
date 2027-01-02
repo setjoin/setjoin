@@ -16,13 +16,18 @@
 		onPreview?: (preview: ReleasePreview) => void;
 	}
 
-	let { enabled = false, context = sampleContext, order = sampleOrder, onPreview }: Props = $props();
+	let { enabled = false, onPreview, ...snapshots }: Props = $props();
 
 	// A session can change while both immutable preview snapshots stay mounted.
 	const identity = $derived($user ? authIdentity($user) : null);
-	const scope = $derived(enabled === true && canReview(context, order)
-		? { context, order, identity, generation: $authGeneration, impersonating: $impersonating }
-		: null);
+	const scope = $derived.by(() => {
+		if (enabled !== true) return null;
+		// Only omitted props use demo data. A cleared snapshot must stop the review.
+		const context = 'context' in snapshots ? snapshots.context : sampleContext;
+		const order = 'order' in snapshots ? snapshots.order : sampleOrder;
+		if (!context || !order || !canReview(context, order)) return null;
+		return { context, order, identity, generation: $authGeneration, impersonating: $impersonating };
+	});
 
 	class Draft implements Decisions {
 		readonly owner: typeof scope;
@@ -46,6 +51,13 @@
 	const labels = $derived(copy[$locale]);
 	const dates = $derived.by(() => {
 		void $locale;
+		const order = scope?.order;
+		if (order && (order.startAt % 60_000 !== 0 || order.equipment.maintenanceDueAt % 60_000 !== 0)) {
+			return new Intl.DateTimeFormat(localeCode(), {
+				timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric', hourCycle: 'h23',
+				hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3
+			});
+		}
 		return new Intl.DateTimeFormat(localeCode(), {
 			timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
 		});
@@ -70,7 +82,8 @@
 			{#snippet actions()}
 				<Badge variant="info" label={labels.preview} />
 			{/snippet}
-			{#if gate && gate.kind !== 'unavailable'}
+			{#if scope && gate && gate.kind !== 'unavailable'}
+				{@const order = scope.order}
 				<div class="review">
 					<dl>
 						<div>

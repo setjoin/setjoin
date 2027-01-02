@@ -87,6 +87,7 @@ CREATE OR REPLACE FUNCTION _meeting_presentation_lock(
 DECLARE
     v_pres meeting_presentations;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     SELECT * INTO v_pres
       FROM meeting_presentations
      WHERE id = p_presentation_id AND meeting_id = p_meeting_id
@@ -266,6 +267,7 @@ DECLARE
     v_sha           text;
     v_pres_id       bigint;
 BEGIN
+    PERFORM public.meeting_activity_lock(p_meeting_id);
     SELECT state INTO v_meeting_state FROM meetings WHERE id = p_meeting_id FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'meeting % not found', p_meeting_id

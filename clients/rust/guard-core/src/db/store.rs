@@ -5,7 +5,7 @@ use aes_gcm::{
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 // Nonce prefix length for AES-256-GCM
 const NONCE_LEN: usize = 12;
@@ -106,7 +106,8 @@ pub fn get_totp_uri(conn: &Connection, key: &[u8; 32], id: &str) -> Result<Strin
             [id],
             |r| r.get(0),
         )
-        .map_err(|_| GuardError::NotFound)?;
+        .optional()?
+        .ok_or(GuardError::NotFound)?;
     let plain = decrypt(key, &uri_enc)?;
     String::from_utf8(plain).map_err(|e| GuardError::Crypto(e.to_string()))
 }
@@ -142,7 +143,7 @@ pub fn meta_get(
             [meta_kv_key(name)],
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     match stored {
         None => Ok(None),
         Some(b64) => dec_text(key, &b64).map(Some),
@@ -168,7 +169,8 @@ pub(crate) fn meta_retire(conn: &Connection, key: &str, namespace: &str) -> Resu
         return Err(GuardError::Database("missing secure namespace".into()));
     }
     conn.execute(
-        "DELETE FROM meta WHERE key=?1 OR (substr(key,1,length(?2))=?2 AND length(key)>length(?2))",
+        "DELETE FROM meta WHERE key=?1 OR
+         (key<>?2 AND instr(CAST(key AS BLOB), CAST(?2 AS BLOB))=1)",
         [meta_kv_key(key), meta_kv_key(namespace)],
     )?;
     Ok(())
@@ -188,6 +190,28 @@ mod namespace_tests {
         let conn = Connection::open_in_memory().unwrap();
         super::super::schema::apply_migrations(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn retire_matches_nonempty_suffixes_even_after_a_nul() {
+        let conn = test_conn();
+        let key = rand::random();
+        for name in [
+            "exact",
+            "scope:",
+            "scope:\0",
+            "scope:\0item",
+            "other:scope:",
+        ] {
+            meta_set(&conn, &key, name, "fixture").unwrap();
+        }
+        meta_retire(&conn, "exact", "scope:").unwrap();
+        for name in ["exact", "scope:\0", "scope:\0item"] {
+            assert!(meta_get(&conn, &key, name).unwrap().is_none());
+        }
+        for name in ["scope:", "other:scope:"] {
+            assert!(meta_get(&conn, &key, name).unwrap().is_some());
+        }
     }
 
     /// The secure-store API reaches ONLY the `ss:`-prefixed key space: a

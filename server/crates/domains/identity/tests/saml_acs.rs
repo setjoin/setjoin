@@ -513,18 +513,94 @@ fn an_expired_assertion_is_refused_within_a_bounded_skew() {
     assert_eq!(class(run(&signed(&o), idp)), "conditions");
     // Inside the 120 s skew it still verifies; just past it, it does not.
     let inside = Opts {
+        not_before: NOW - 200,
         not_on_or_after: NOW - 100,
         scd_not_on_or_after: NOW - 100,
         ..Opts::default()
     };
     ok(run(&signed(&inside), idp));
     let past = Opts {
+        not_before: NOW - 200,
         not_on_or_after: NOW - 130,
         scd_not_on_or_after: NOW - 130,
         ..Opts::default()
     };
     assert_eq!(class(run(&signed(&past), idp)), "conditions");
     const { assert!(setjoin_identity::saml_acs::SKEW <= 180) };
+}
+#[test]
+fn clock_skew_cannot_make_empty_or_reversed_conditions_valid() {
+    for not_before in [NOW, NOW + 1] {
+        let o = Opts {
+            not_before,
+            not_on_or_after: NOW,
+            ..Opts::default()
+        };
+        assert_eq!(class(run(&signed(&o), rsa_idp())), "conditions");
+    }
+}
+#[test]
+fn bearer_confirmation_must_overlap_conditions_before_clock_skew() {
+    let check = |not_before| {
+        let o = Opts {
+            not_before,
+            scd_not_on_or_after: NOW,
+            ..Opts::default()
+        };
+        run(&signed(&o), rsa_idp())
+    };
+    ok(check(NOW - 1));
+    assert_eq!(class(check(NOW)), "conditions");
+    assert_eq!(class(check(NOW + 1)), "conditions");
+}
+#[test]
+fn conditions_reject_duplicate_one_time_use() {
+    let idp = rsa_idp();
+    let spec = SigSpec::new(idp);
+    let o = Opts::default();
+    let check = |count| {
+        let conditions = "<saml:OneTimeUse/>".repeat(count);
+        let a = assertion(&o, &template(1, &o.assertion_id, &spec)).replace(
+            "</saml:Conditions>",
+            &format!("{conditions}</saml:Conditions>"),
+        );
+        run(&sign(&response(&o, "", &a), 1, &spec), idp)
+    };
+    ok(check(1));
+    assert_eq!(class(check(2)), "conditions");
+}
+#[test]
+fn condition_bounds_preserve_fractional_seconds_at_the_skew_limit() {
+    let idp = rsa_idp();
+    let spec = SigSpec::new(idp);
+    let o = Opts::default();
+    let check = |second, fraction| {
+        let base = instant(second);
+        let base = base.trim_end_matches('Z');
+        let a = assertion(&o, &template(1, &o.assertion_id, &spec)).replace(
+            &format!("NotBefore=\"{}\"", instant(o.not_before)),
+            &format!("NotBefore=\"{base}.{fraction}Z\""),
+        );
+        run(&sign(&response(&o, "", &a), 1, &spec), idp)
+    };
+    ok(check(NOW + 120, "000"));
+    assert_eq!(class(check(NOW + 120, "001")), "conditions");
+}
+#[test]
+fn bearer_lifetime_limit_includes_fractional_seconds() {
+    let idp = rsa_idp();
+    let spec = SigSpec::new(idp);
+    let limit = NOW + 24 * 3600 + setjoin_identity::saml_acs::SKEW;
+    let o = Opts {
+        scd_not_on_or_after: limit,
+        ..Opts::default()
+    };
+    assert_eq!(ok(run(&signed(&o), idp)).not_on_or_after, limit);
+    let end = instant(limit);
+    let late = format!("{}.001Z", end.trim_end_matches('Z'));
+    let a = assertion(&o, &template(1, &o.assertion_id, &spec)).replace(&end, &late);
+    let xml = sign(&response(&o, "", &a), 1, &spec);
+    assert_eq!(class(run(&xml, idp)), "conditions");
 }
 #[test]
 fn a_confirmation_that_outlives_its_window_is_refused_on_its_own() {
@@ -558,6 +634,7 @@ fn an_assertion_valid_for_more_than_a_day_is_refused() {
 fn an_assertion_not_yet_valid_is_refused() {
     let o = Opts {
         not_before: NOW + 600,
+        not_on_or_after: NOW + 900,
         ..Opts::default()
     };
     assert_eq!(class(run(&signed(&o), rsa_idp())), "conditions");
@@ -614,6 +691,32 @@ fn a_failure_status_beside_a_signed_assertion_is_refused() {
     let xml = signed_assertion(&Opts::default(), &SigSpec::new(idp))
         .replace("status:Success", "status:Responder");
     assert_eq!(class(run(&xml, idp)), "status");
+}
+#[test]
+fn response_requires_version_two_and_a_single_status_and_code() {
+    let idp = rsa_idp();
+    let spec = SigSpec::new(idp);
+    let o = Opts::default();
+    let failure = r#"<samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Responder"/>"#;
+    for xml in [
+        response(&o, &template(1, &o.response_id, &spec), &assertion(&o, "")),
+        response(&o, "", &assertion(&o, &template(1, &o.assertion_id, &spec))),
+    ] {
+        let check = |message: String| class(run(&sign(&message, 1, &spec), idp));
+        for version in ["", r#" Version="1.1""#] {
+            assert_eq!(
+                check(xml.replacen(r#" Version="2.0""#, version, 1)),
+                "structure"
+            );
+        }
+        for extra in [
+            failure.to_owned(),
+            format!("</samlp:Status><samlp:Status>{failure}"),
+        ] {
+            let message = xml.replace("</samlp:Status>", &format!("{extra}</samlp:Status>"));
+            assert_eq!(check(message), "status");
+        }
+    }
 }
 #[test]
 fn signed_info_must_read_the_same_in_the_signed_bytes() {

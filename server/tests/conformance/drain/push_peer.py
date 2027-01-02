@@ -91,8 +91,21 @@ class Peer(Service):
                     status, body = (410 if gone else 500), {}
                 elif parsed.path.startswith("/v3/"):
                     status, body = 200, {"code": "80300007" if gone else "80200001"}
+                elif gone:
+                    status, body = 404, {
+                        "error": {
+                            "code": 404,
+                            "status": "NOT_FOUND",
+                            "details": [
+                                {
+                                    "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                                    "errorCode": "UNREGISTERED",
+                                }
+                            ],
+                        }
+                    }
                 else:
-                    status, body = (404 if gone else 500), {}
+                    status, body = 500, {}
                 data = json.dumps(body, separators=(",", ":")).encode()
             try:
                 row = delivery(row, token)

@@ -33,11 +33,12 @@
 		onReset
 	}: Props = $props();
 
-	let dragging = $state(false);
+	let dragPointer = $state<number | null>(null);
 	let startX = 0;
 
 	function handlePointerDown(e: PointerEvent) {
-		dragging = true;
+		if (dragPointer !== null || e.button !== 0) return;
+		dragPointer = e.pointerId;
 		startX = e.clientX;
 		try {
 			(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -48,17 +49,19 @@
 	}
 
 	function handlePointerMove(e: PointerEvent) {
-		if (!dragging) return;
+		if (dragPointer !== e.pointerId) return;
 		onDrag?.(e.clientX - startX);
 	}
 
-	function endDrag() {
-		if (!dragging) return;
-		dragging = false;
+	function endDrag(e: PointerEvent) {
+		if (dragPointer !== e.pointerId) return;
+		dragPointer = null;
 		onDragEnd?.();
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
 		if (e.key === 'ArrowLeft') {
 			e.preventDefault();
 			onStep?.(-KEYBOARD_STEP_PX);
@@ -74,7 +77,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
 	class="resizer"
-	class:resizer--dragging={dragging}
+	class:resizer--dragging={dragPointer !== null}
 	role="separator"
 	aria-orientation="vertical"
 	aria-label={label}
@@ -86,6 +89,7 @@
 	onpointermove={handlePointerMove}
 	onpointerup={endDrag}
 	onpointercancel={endDrag}
+	onlostpointercapture={endDrag}
 	ondblclick={onReset}
 	onkeydown={handleKeydown}
 ></div>

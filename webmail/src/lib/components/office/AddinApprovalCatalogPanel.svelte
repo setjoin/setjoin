@@ -27,10 +27,24 @@
 		blocked: { label: 'Blocked', variant: 'danger' }
 	} as const;
 
+	function supportedHost(host: AddinHost) {
+		return typeof host === 'string' && host !== 'unsupported' && Object.hasOwn(hostNames, host);
+	}
+
+	function reviewKey(entry: AddinCatalogEntry) {
+		return JSON.stringify([entry.id, entry.version, entry.name, entry.hosts, entry.scopes, entry.usesAI, entry.externalData]);
+	}
+
 	function actionFor(entry: AddinCatalogEntry): AddinAction | null {
 		if (entry.status === 'approved') return 'revoke';
 		if (entry.status !== 'pending' && entry.status !== 'revoked') return null;
-		if (!entry.hosts.length || entry.hosts.includes('unsupported')) return null;
+		if (!entry.hosts.length) return null;
+		for (const host of entry.hosts) {
+			if (!supportedHost(host)) return null;
+		}
+		for (const scope of entry.scopes) {
+			if (typeof scope !== 'string' || !scope.trim()) return null;
+		}
 		return 'approve';
 	}
 </script>
@@ -55,16 +69,18 @@
 	let review = $state.raw<{ entry: AddinCatalogEntry; action: AddinAction } | null>(null);
 	let saving = $state(false);
 	let feedbackFor = $state.raw<AddinCatalogEntry | null>(null);
+	let prevKey = '';
+	let prevStatus: ApprovalStatus;
 	let notice = $state('');
 	let error = $state('');
 
-	const canManage = $derived(isAdmin && !!onDecision);
+	const canManage = $derived(isAdmin === true && typeof onDecision === 'function');
 	const term = $derived(query.trim().toLowerCase());
 	const visible = $derived(addins.filter(entry => {
 		if (statusFilter !== 'all' && entry.status !== statusFilter) return false;
 		return !term || [entry.name, entry.id, ...entry.scopes, ...entry.hosts,
-			...entry.hosts.map(host => hostNames[host])]
-			.some(value => value.toLowerCase().includes(term));
+			...Array.from(entry.hosts, host => supportedHost(host) ? hostNames[host] : hostNames.unsupported)]
+			.some(value => typeof value === 'string' && value.toLowerCase().includes(term));
 	}));
 
 	function clearFilters() {
@@ -85,10 +101,13 @@
 
 	$effect(() => {
 		const subject = feedbackFor;
-		if (subject && (!canManage || !addins.some(item =>
-			item.id === subject.id && item.version === subject.version && item.name === subject.name
-		))) {
+		const current = subject && canManage && addins.find(item => item.id === subject.id && reviewKey(item) === prevKey);
+		const expected = subject?.status === 'approved' ? 'revoked' : 'approved';
+		if (current && current.status === expected) {
+			prevStatus = expected;
+		} else if (subject && (!current || current.status !== prevStatus)) {
 			feedbackFor = null;
+			prevKey = '';
 			notice = '';
 			error = '';
 		}
@@ -102,6 +121,7 @@
 	function beginReview(entry: AddinCatalogEntry, action: AddinAction) {
 		if (saving || !isCurrent(entry, action)) return;
 		feedbackFor = null;
+		prevKey = '';
 		error = '';
 		notice = '';
 		review = { entry, action };
@@ -112,6 +132,8 @@
 		const { entry, action } = review;
 		review = null;
 		saving = true;
+		prevKey = reviewKey(entry);
+		prevStatus = entry.status;
 		feedbackFor = entry;
 		notice = `Saving decision for ${entry.name}…`;
 		void restoreFocus();
@@ -124,7 +146,7 @@
 			saving = false;
 		}
 		if (feedbackFor !== entry) return;
-		if (accepted) {
+		if (accepted === true) {
 			notice = action === 'approve' ? `Approved ${entry.name}.` : `Revoked access for ${entry.name}.`;
 		} else {
 			notice = '';
@@ -138,15 +160,16 @@
 	<div class="details">
 		<div class="line">
 			<span>Hosts</span>
-			{#each entry.hosts as host (host)}
-				<Badge label={hostNames[host]} variant={host === 'unsupported' ? 'danger' : 'info'} />
+			{#each entry.hosts as host, index (index)}
+				{@const supported = supportedHost(host)}
+				<Badge label={supported ? hostNames[host] : hostNames.unsupported} variant={supported ? 'info' : 'danger'} />
 			{:else}
 				<Badge label="Unsupported" variant="danger" />
 			{/each}
 		</div>
 		<div class="line">
 			<span>Requested permissions</span>
-			{#each entry.scopes as scope (scope)}
+			{#each entry.scopes as scope, index (index)}
 				<code>{scope}</code>
 			{:else}
 				<span>None</span>
@@ -171,7 +194,7 @@
 		<span role="status" aria-atomic="true">{visible.length} of {addins.length} {addins.length === 1 ? 'add-in' : 'add-ins'}</span>
 	</div>
 	{#if !canManage}
-		<p>{isAdmin ? 'Approval controls are unavailable.' : 'Only administrators can approve or revoke add-ins.'}</p>
+		<p>{isAdmin === true ? 'Approval controls are unavailable.' : 'Only administrators can approve or revoke add-ins.'}</p>
 	{/if}
 	<div class="filters">
 		<label class="sj-filter-field search" for="{uid}-query">

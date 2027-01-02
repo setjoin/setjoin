@@ -214,6 +214,10 @@ impl Structure {
                         .runs
                         .push(run);
                 }
+                "rStyle" => {
+                    // Content controls can reference character styles outside a run.
+                    styles.get(Kind::Character, attr(n, "val")?)?;
+                }
                 "sdt" => {
                     let pr = required(n, "sdtPr")?;
                     required(n, "sdtContent")?;

@@ -247,7 +247,7 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
 
     // Apply the same bounded admission to every engine's PDF, never to raster output.
     fn pdf_output(&self, expected: &Path, output: PdfOutput) -> PdfResult<PdfOutput> {
-        if output.path != expected {
+        if output.path.as_os_str() != expected.as_os_str() {
             return Err(PdfSidecarError::PathOutsideRoot);
         }
         let resolved = self.resolve(expected).map_err(|error| match error {
@@ -276,13 +276,23 @@ impl<E: PdfEngineSidecar> PdfSidecarService<E> {
 
     pub fn info(&self, mut request: PdfFileRequest) -> PdfResult<PdfInfoResponse> {
         request.file = self.read_only_input(&request.file)?;
-        self.engine.info(&self.admitted(request))
+        let info = self.engine.info(&self.admitted(request))?;
+        if info.page_count == 0 {
+            return Err(PdfSidecarError::MalformedOutput);
+        }
+        Ok(info)
     }
 
     pub fn render_page(&self, mut request: PdfRenderRequest) -> PdfResult<PdfOutput> {
         request.file = self.read_only_input(&request.file)?;
         request.out = self.output(&request.out)?;
-        self.engine.render_page(&self.admitted(request))
+        let admitted = self.admitted(request);
+        let output = self.engine.render_page(&admitted)?;
+        let expected = &admitted.request.out;
+        if output.path.as_os_str() != expected.as_os_str() {
+            return Err(PdfSidecarError::PathOutsideRoot);
+        }
+        checked_output_file(expected, &self.work_root, self.limits.max_bytes)
     }
 
     pub fn edit_pages(&self, mut request: PdfEditRequest) -> PdfResult<PdfOutput> {
@@ -443,22 +453,28 @@ impl PdfcraftCliSidecar {
 
     fn produce(&self, command: &mut Command, out: &Path, work_root: &Path) -> PdfResult<PdfOutput> {
         self.run(command)?;
-        let metadata = fs::symlink_metadata(out).map_err(|_| PdfSidecarError::MalformedOutput)?;
-        // symlink_metadata checks the leaf but follows intermediate symlinks.
-        let canonical = out
-            .canonicalize()
-            .map_err(|_| PdfSidecarError::PathOutsideRoot)?;
-        if canonical != out || !canonical.starts_with(work_root) {
-            return Err(PdfSidecarError::PathOutsideRoot);
-        }
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err(PdfSidecarError::MalformedOutput);
-        }
-        if metadata.len() > self.max_output_file_bytes as u64 {
-            return Err(PdfSidecarError::OutputLimitExceeded);
-        }
-        Ok(PdfOutput { path: canonical })
+        checked_output_file(out, work_root, self.max_output_file_bytes)
     }
+}
+
+// Recheck the admitted destination after dispatch. Both CLI and service
+// limits apply to a CLI render, without treating raster bytes as a PDF.
+fn checked_output_file(out: &Path, work_root: &Path, max_bytes: usize) -> PdfResult<PdfOutput> {
+    let metadata = fs::symlink_metadata(out).map_err(|_| PdfSidecarError::MalformedOutput)?;
+    // symlink_metadata checks the leaf but follows intermediate symlinks.
+    let canonical = out
+        .canonicalize()
+        .map_err(|_| PdfSidecarError::PathOutsideRoot)?;
+    if canonical != out || !canonical.starts_with(work_root) {
+        return Err(PdfSidecarError::PathOutsideRoot);
+    }
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(PdfSidecarError::MalformedOutput);
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(PdfSidecarError::OutputLimitExceeded);
+    }
+    Ok(PdfOutput { path: canonical })
 }
 
 impl PdfEngineSidecar for PdfcraftCliSidecar {

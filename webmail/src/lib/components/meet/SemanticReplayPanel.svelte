@@ -42,7 +42,13 @@
 	} = $props();
 
 	let positionMs = $state(0);
-	let announcement = $state('');
+	const meetingId = $derived(pkg?.meetingId);
+	const recordingId = $derived(pkg?.recordingId);
+	$effect.pre(() => {
+		void meetingId;
+		void recordingId;
+		positionMs = 0;
+	});
 
 	const model: ReplayModel | null = $derived(pkg ? buildSemanticReplay(pkg) : null);
 	const bounds = $derived(model ? replayExportBounds(model) : null);
@@ -50,17 +56,12 @@
 	// version links visible"); annotation references list the committed
 	// durable snapshots (bytes ride the authorized bounded read, never the
 	// feed); the fact rail is deterministic (semanticReplay.replayFactRail).
-	const links = $derived(pkg?.presentationLinks ?? []);
 	// M6 fidelity surface: a link carrying a document-mode capability shows
 	// its fidelity warning + fallback beside itself (honest fidelity — the
 	// shared page canvas never re-paginates word/text and never pretends a
 	// static print snapshot is a live grid). Launch-vocabulary links and
 	// partial triples surface nothing.
-	const fidelityNotices = $derived.by(() => {
-		const map = new Map<number, ReturnType<typeof replayFidelityNotice>>();
-		for (const link of links) map.set(link.presentationId, replayFidelityNotice(link));
-		return map;
-	});
+	const links = $derived(pkg?.presentationLinks ?? []);
 	const annotationRefs = $derived(pkg?.annotations ?? []);
 	const captions = $derived(pkg?.captions ?? []);
 	const facts = $derived(pkg ? replayFactRail(pkg) : []);
@@ -75,22 +76,14 @@
 		return !r.ok && r.outcome === 'past-end';
 	});
 
+	const announcement = $derived(model && activeGap ? gapAnnouncement(model, activeGap)
+		: pastEnd ? t('meet.replay.pastEnd') : '');
+
 	function seek(ms: number): void {
 		positionMs = ms;
-		if (!model) return;
-		const r = seekReplay(model, ms);
-		if (!r.ok && r.outcome === 'gap') {
-			// R5.4: stop at the gap and ANNOUNCE its bounds + unavailable
-			// facts; offer continue only when a later interval exists.
-			announcement = gapAnnouncement(model, r);
-		} else if (!r.ok && r.outcome === 'past-end') {
-			announcement = 'Past the end of the recording';
-		} else {
-			announcement = '';
-		}
 	}
 
-	const fmt = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
+	const fmt = (ms: number): string => `${(ms / 1000).toFixed(3).replace(/0{1,2}$/, '')}s`;
 </script>
 
 <section class="semantic-replay" aria-label={t('meet.replay.title')}>
@@ -178,7 +171,7 @@
 				<h4>{t('meet.replay.linksTitle')}</h4>
 				<ul>
 					{#each links as link (link.presentationId)}
-						{@const notice = fidelityNotices.get(link.presentationId)}
+						{@const notice = replayFidelityNotice(link)}
 						<li>
 							{t('meet.replay.linkVersion', { n: String(link.manifestGeneration) })}
 							<span class="semantic-replay__mime">v{link.driveVersionId}</span>

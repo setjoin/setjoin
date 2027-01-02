@@ -94,6 +94,13 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		expect(screen.queryByRole('button', { name: t('drive.admin.lockList.break') })).not.toBeInTheDocument();
 	});
 
+	it('disables breaking a checkout with an impossible acquisition date', async () => {
+		listSpacesAdmin.mockResolvedValue(SPACES);
+		listLocks.mockResolvedValue({ locks: [lockRow({ acquiredAt: '2021-02-29T00:00:00Z' })] });
+		await renderWithPerms(['drive.view', 'drive.manage']);
+		expect(await screen.findByRole('button', { name: t('drive.admin.lockList.break') })).toBeDisabled();
+	});
+
 	it('refreshes instead of breaking a checkout that expired during confirmation', async () => {
 		const lock = lockRow();
 		listSpacesAdmin.mockResolvedValue(SPACES);
@@ -106,6 +113,19 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		expect(unlockFile).not.toHaveBeenCalled();
 		expect(listLocks).toHaveBeenCalledTimes(2);
 		expect(listLocks).toHaveBeenLastCalledWith(1);
+	});
+
+	it('refuses to break a checkout when the fresh read has an impossible expiry date', async () => {
+		const lock = lockRow();
+		listSpacesAdmin.mockResolvedValue(SPACES);
+		listLocks.mockResolvedValueOnce({ locks: [lock] })
+			.mockResolvedValueOnce({ locks: [{ ...lock, expiresAt: '2099-02-29T00:00:00Z' }] });
+		await renderWithPerms(['drive.view', 'drive.manage']);
+		const name = t('drive.admin.lockList.break');
+		await fireEvent.click(await screen.findByRole('button', { name }));
+		await fireEvent.click(screen.getAllByRole('button', { name })[1]);
+		await screen.findByText(t('drive.admin.lockList.changed'));
+		expect(unlockFile).not.toHaveBeenCalled();
 	});
 
 	it.each(['holder', 'acquisition'])('refuses a replacement checkout with a different %s', async field => {

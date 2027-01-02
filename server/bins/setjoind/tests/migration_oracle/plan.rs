@@ -88,11 +88,10 @@ impl Fx {
             ),
             (b.user, "cancelled", 1, "{}", "[]", false),
         ] {
-            let (source, progress) = if label == "fenced" && user == a.user {
-                // Even an unreadable fence must survive administrative deletion.
-                ("ews", r#"{"ewsFenceV2":null}"#)
+            let source = if label == "fenced" && user == a.user {
+                "ews"
             } else {
-                ("imap", progress)
+                "imap"
             };
             let id: i64 = c
                 .query_one(
@@ -160,11 +159,79 @@ impl Fx {
         Ok(())
     }
 
+    async fn protect_job(&self, c: &Client) -> Result<(), BoxError> {
+        use setjoin_mailboxes::write_fence::{FenceScope, MailboxFence};
+        let scope = FenceScope {
+            run_id: self.j1,
+            tenant_id: self.a.domain,
+            mailbox_id: self.a.mailbox,
+            holder_id: self.a.user,
+        };
+        const INSTALL: &str = "UPDATE migration_jobs SET progress=$4::text::jsonb
+             WHERE id=$1 AND user_id=$2 AND target_mailbox_id=$3
+               AND source_type='ews' AND status='completed' RETURNING progress::text";
+        let rejected = c
+            .query_one(
+                INSTALL,
+                &[
+                    &scope.run_id,
+                    &scope.holder_id,
+                    &scope.mailbox_id,
+                    &r#"{"ewsFenceV2":null}"#,
+                ],
+            )
+            .await
+            .expect_err("an unattested null fence must be rejected");
+        assert_eq!(rejected.code().map(|code| code.code()), Some("40001"));
+
+        let mut fence = MailboxFence::new(scope, 20, 7)?;
+        fence.freeze_source(fence.version()?, 100)?;
+        let checkpoint = fence.checkpoint();
+        let version = fence.version()?;
+        c.query_one(
+            "INSERT INTO ews_cutover_heads
+                (run_id, tenant_id, mailbox_id, holder_id, fence_epoch, authority_epoch, version_sha256)
+             VALUES ($1,$2,$3,$4,$5::text::numeric,$6::text::numeric,$7) RETURNING run_id",
+            &[
+                &scope.run_id,
+                &scope.tenant_id,
+                &scope.mailbox_id,
+                &scope.holder_id,
+                &version.fence_epoch.to_string(),
+                &checkpoint.authority_epoch.to_string(),
+                &version.sha256.as_slice(),
+            ],
+        )
+        .await?;
+        // StoredFence requires a 32-byte properties digest. Keep the attested
+        // checkpoint intact while making the envelope unreadable to the adapter.
+        let progress = serde_json::json!({"ewsFenceV2": {
+            "checkpoint": checkpoint, "version": version, "properties": null
+        }});
+        let row = c
+            .query_one(
+                INSTALL,
+                &[
+                    &scope.run_id,
+                    &scope.holder_id,
+                    &scope.mailbox_id,
+                    &progress.to_string(),
+                ],
+            )
+            .await?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(row.get(0))?,
+            progress
+        );
+        Ok(())
+    }
+
     /// The stored configuration a case starts from.
     pub async fn seed(&self, c: &Client, action: &str, label: &str) -> Result<(), BoxError> {
         let sealed_ews = wrapped(EWS_PLAIN);
         let sealed_m365 = wrapped(M365_PLAIN);
         match (action, label) {
+            ("job-delete", "fenced") => self.protect_job(c).await?,
             ("source-get", "success" | "foreign" | "denied" | "wrong-perm") => {
                 Self::put(c, "imap.defaults", IMAP_ROW, false).await?
             }

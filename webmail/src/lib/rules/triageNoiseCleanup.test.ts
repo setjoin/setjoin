@@ -113,6 +113,20 @@ describe('SR4 replay requirements', () => {
 	const incomplete = replay(list, { complete: false });
 	const differentCount = replay(list, { matchCount: 6 });
 
+	it('rejects counts above the replay scan limit at suggestion and confirmation', () => {
+		const input = { ...fixture, enabled: true, replays: [replay(list, { matchCount: 1000 })] };
+		const proposals = suggestTriageNoiseCleanup(input);
+		expect(proposals.map(item => item.kind).sort()).toEqual(['cleanup', 'triage']);
+		const oversized = { ...input, replays: [replay(list, { matchCount: 1001 })] };
+		expect(suggestTriageNoiseCleanup(oversized)).toEqual([]);
+		for (const { id, kind } of proposals) {
+			const choice = kind === 'triage' ? 'create-rule' : 'auto-archive-rule';
+			const request = { id, choice, confirmed: true } as const;
+			expect(confirmHygieneChoice(input, request)?.choice).toBe(choice);
+			expect(confirmHygieneChoice(oversized, request)).toBeUndefined();
+		}
+	});
+
 	it('requires a clear replay for both proposals and rechecks archive on confirmation', () => {
 		const input = { ...fixture, enabled: true, replays: [clear] };
 		const cleanup = suggestTriageNoiseCleanup(input).find(item => item.kind === 'cleanup');

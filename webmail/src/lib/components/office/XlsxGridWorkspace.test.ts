@@ -227,7 +227,11 @@ describe('XLSX grid workspace', () => {
 	it('commits to the original sheet, roves tabs and validates a new sheet name', async () => {
 		const { onChange } = setup();
 		await enter(editor(), 'North');
-		await fireEvent.keyDown(screen.getByRole('tab', { name: 'Sales' }), { key: 'ArrowRight' });
+		const sales = screen.getByRole('tab', { name: 'Sales' });
+		expect(await fireEvent.keyDown(sales, { key: 'ArrowLeft', altKey: true })).toBe(true);
+		expect(await fireEvent.keyDown(sales, { key: 'ArrowRight', isComposing: true })).toBe(true);
+		expect(sales).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.keyDown(sales, { key: 'ArrowRight' });
 		expect(screen.getByRole('tab', { name: 'Costs' })).toHaveFocus();
 		expect(cell('A1')).toHaveTextContent('0');
 		expect(onChange).toHaveBeenCalledWith({
@@ -275,6 +279,19 @@ describe('XLSX grid workspace', () => {
 		expect(cell('B1')).toHaveTextContent('=A1*2');
 		await rerender({ readOnly: false });
 		expect(button('Apply')).toBeDisabled();
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it('keeps the cell reference and rename drafts across calculation mode changes', async () => {
+		const { rerender, onChange } = setup();
+		const reference = screen.getByRole('textbox', { name: 'Cell reference' });
+		await enter(reference, 'B2');
+		await rerender({ calculationMode: 'manual' });
+		expect(reference).toHaveValue('B2');
+		await fireEvent.click(button('Rename sheet'));
+		await enter(screen.getByRole('textbox', { name: 'Sheet name' }), 'Budget');
+		await rerender({ calculationMode: 'auto' });
+		expect(screen.getByRole('textbox', { name: 'Sheet name' })).toHaveValue('Budget');
 		expect(onChange).not.toHaveBeenCalled();
 	});
 

@@ -65,6 +65,32 @@ describe('UID and RECURRENCE-ID matching', () => {
 			.toMatchObject({ uid: null, exceptions: [{ match: 'orphan' }] });
 	});
 
+	it('does not repair mixed date and time formats into a matching exception', () => {
+		const { exceptions } = previewRecurrence(series, [
+			exception('20260119T09:00:00Z'), exception('2026-01-19T090000Z'), exception('20260119T090000Z')
+		]);
+		expect(exceptions.map(row => [row.match, row.duplicate])).toEqual([
+			['orphan', false], ['orphan', false], ['matched', false]
+		]);
+	});
+
+	it('withholds matches for non-string identifiers without losing valid neighbors', () => {
+		const invalid = { uid: series.uid, recurrenceId: 20260112 } as unknown as RecurrenceOverride;
+		const { exceptions } = previewRecurrence(series, [invalid, invalid, exception(series.start)]);
+		expect(exceptions.map(row => [row.match, row.duplicate])).toEqual([
+			['orphan', false], ['orphan', false], ['matched', false]
+		]);
+	});
+
+	it('keeps valid exceptions visible beside a missing row and a malformed cancellation', () => {
+		const rows = [
+			null, { ...exception(series.start), status: ['CANCELLED'] }, exception('20260119T090000Z')
+		] as unknown as RecurrenceOverride[];
+		expect(previewRecurrence(series, rows).exceptions).toMatchObject([
+			{ match: 'orphan' }, { match: 'unchecked', cancelled: false }, { match: 'matched' }
+		]);
+	});
+
 	it('does not treat absent identifiers as a duplicate series key', () => {
 		const missing = { uid: series.uid };
 		const result = previewRecurrence(series, [missing, missing]);
@@ -132,6 +158,12 @@ describe('bounded RRULE expansion', () => {
 		});
 	});
 
+	it('leaves exception membership unchecked for a non-string rule', () => {
+		const malformed = { ...series, recurrenceRule: [series.recurrenceRule] } as unknown as Series;
+		expect(previewRecurrence(malformed, [exception(series.start)]))
+			.toMatchObject({ state: 'unsupported', occurrenceCount: 0, exceptions: [{ match: 'unchecked' }] });
+	});
+
 	it('defers named-zone rules instead of simulating DST with fixed UTC offsets', () => {
 		expect(previewRecurrence({ ...series, timeZone: 'Europe/Berlin' }, [exception('20260119T090000')]))
 			.toMatchObject({ state: 'unsupported', exceptions: [{ match: 'unchecked' }] });
@@ -143,6 +175,11 @@ describe('calendar delegate scope', () => {
 		calendarId: series.calendarId, email: 'delegate@example.test', role: 'delegate',
 		canViewPrivate: false, canRespondOnBehalf: true
 	};
+
+	it('withholds permissions for missing delegate identity or a non-role label key', () => {
+		expect(previewDelegate('work', { ...grant, email: null } as unknown as DelegateScope)).toBeUndefined();
+		expect(previewDelegate('work', { ...grant, role: 'allowed' as DelegateScope['role'] })).toBeUndefined();
+	});
 
 	it('preserves each explicit permission and distinguishes missing evidence from no grant', () => {
 		expect(previewDelegate('work', grant)).toEqual(grant);

@@ -1,4 +1,7 @@
 /** W18 #908. Synthetic acceptance fixtures only. No live authorization or writes. */
+import { SvelteSet } from 'svelte/reactivity';
+import { hasGrant, hasMissingEntry } from './evidenceBounds';
+
 export const directoryAdminStage = Object.freeze({
 	stage: 0, enabled: false, liveVerification: 'pending'
 } as const);
@@ -93,19 +96,20 @@ export function assessDirectoryRead(
 		return Object.freeze({ state: 'denied', next: 'request-access' } as const);
 	}
 	if (gate !== 'available') return Object.freeze({ state: 'feature-off', next: 'check-configuration' } as const);
-	if (reply && !sameRequest(current, reply.request)) return Object.freeze({ state: 'ignored' } as const);
+	if (reply && (!reply.request || !sameRequest(current, reply.request))) return Object.freeze({ state: 'ignored' } as const);
 
 	const { query, offset, surface, subjectId } = current;
 	const context = { query, offset, surface, subjectId };
 	if (!reply) return Object.freeze({ ...context, state: 'loading' } as const);
-	if (reply.state === 'failed' || reply.rows.some(row => !inTenant(identity, row)
+	if (reply.state !== 'loaded' || hasMissingEntry(reply.rows) || !Number.isSafeInteger(offset + reply.rows.length)
+		|| reply.rows.some(row => !inTenant(identity, row)
 		|| row.subjectId !== subjectId || row.surface !== surface)) {
 		return Object.freeze({ ...context, state: surface === 'scope-members' ? 'scope-unknown' : 'failed',
 			next: 'retry-read' } as const);
 	}
 	const rows = reply.rows.filter(row => {
-		if (row.surface === 'rebind') return row.manageable && row.mailboxId === null;
-		if (row.surface === 'approvers') return row.manageable;
+		if (row.surface === 'rebind') return row.manageable === true && row.mailboxId === null;
+		if (row.surface === 'approvers') return row.manageable === true;
 		return true;
 	}).map(displayRow);
 	if (!rows.length) {
@@ -139,6 +143,9 @@ type GuestProfile = Target & Readonly<{
 /** A disabled app leaves its configured options dormant. Native shell access is independent. */
 export function reviewGuestProfile(operator: DirectoryOperator, profile: GuestProfile) {
 	if (!inTenant(operator, profile) || operator.gate !== 'available'
+		|| !Array.isArray(profile.apps) || !Array.isArray(operator.permissions)
+		|| [profile.canPost, profile.allowDownload, profile.allowMeetCreate, profile.allowMeetHost,
+			profile.allowNativeShell].some(value => typeof value !== 'boolean')
 		|| !operator.permissions.some(p => p === 'guests.view' || p === 'guests.manage')) {
 		return Object.freeze({ state: 'unavailable' } as const);
 	}
@@ -194,11 +201,15 @@ const required = Object.freeze({
 
 function roleReview(operator: DirectoryOperator, change: Extract<DirectoryChange, { action: 'edit-role' }>) {
 	const { name, domain, proposedDomain, before, after } = change;
-	if (change.builtin || change.affectsActor || !name.trim() || domain === null || proposedDomain !== domain
-		|| !after.length || new Set(after).size !== after.length) return null;
-	const grant = operator.domains.find(d => inTenant(operator, d) && d.id === domain);
+	if (change.builtin !== false || change.affectsActor !== false || !name.trim() || domain === null || proposedDomain !== domain
+		|| hasMissingEntry(before) || hasMissingEntry(after)
+		|| !after.length || hasMissingEntry(operator.domains) || new SvelteSet(after).size !== after.length) return null;
+	const grants = operator.domains.filter(d => inTenant(operator, d) && d.id === domain);
+	if (grants.length !== 1) return null;
+	const [grant] = grants;
 	// Both sides matter: replacing the list can silently remove a more privileged grant.
-	if (!grant || ![...before, ...after].every(p => validRef(p) && grant.permissions.includes(p)
+	if (!Array.isArray(grant.permissions) || hasMissingEntry(grant.permissions) || hasMissingEntry(operator.permissions)
+		|| ![...before, ...after].every(p => validRef(p) && grant.permissions.includes(p)
 		&& operator.permissions.includes(p) && !['roles.manage', 'system.config', 'system.upgrade'].includes(p))) {
 		return null;
 	}
@@ -208,9 +219,10 @@ function roleReview(operator: DirectoryOperator, change: Extract<DirectoryChange
 
 function accountReview(operator: DirectoryOperator, change: AccountChange & Target) {
 	const { name, email } = change;
-	if (!change.manageable || operator.actorId === change.id || !name.trim() || !email.trim()) return null;
+	if (change.manageable !== true || operator.actorId === change.id || !name.trim() || !email.trim()) return null;
 	switch (change.action) {
 		case 'local-admin':
+			if (typeof change.grant !== 'boolean') return null;
 			return { name, email, impact: change.grant ? 'grant-local-admin' : 'remove-local-admin' };
 		case 'impersonate':
 			return { name, email, impact: 'switch-identity', banner: 'show-identity-and-exit' };
@@ -225,7 +237,7 @@ function accountReview(operator: DirectoryOperator, change: AccountChange & Targ
 			const [row] = matches;
 			if (!row || matches.length !== 1) return null;
 			if (change.action === 'remove-alias') {
-				if (row.surface !== 'aliases' || row.primary || !row.address.trim()) return null;
+				if (row.surface !== 'aliases' || row.primary !== false || !row.address.trim()) return null;
 				return { name, email, aliasId: row.id, address: row.address, impact: 'stop-delivery-to-alias' };
 			}
 			if (row.surface !== 'app-passwords' || row.revokedAt !== null) return null;
@@ -234,7 +246,7 @@ function accountReview(operator: DirectoryOperator, change: AccountChange & Targ
 		}
 		case 'assign-department': {
 			const to = change.destination;
-			if (to && (!inTenant(operator, to) || !to.path.trim())) return null;
+			if (to !== null && (!to || !inTenant(operator, to) || !to.path.trim())) return null;
 			return { name, email, current: change.currentPath ?? 'unassigned', destinationId: to?.id ?? null,
 				proposed: to?.path ?? 'unassigned', impact: 'change-membership' };
 		}
@@ -246,14 +258,14 @@ function describeChange(operator: DirectoryOperator, change: DirectoryChange) {
 		case 'edit-role':
 			return roleReview(operator, change);
 		case 'delete-department':
-			return change.empty && change.path.trim() ? { path: change.path, impact: 'delete-empty-department' } : null;
+			return change.empty === true && change.path.trim() ? { path: change.path, impact: 'delete-empty-department' } : null;
 		case 'rename-department':
 			return change.path.trim() && change.name.trim()
 				? { path: change.path, name: change.name.trim(), impact: 'rename-department' } : null;
 		case 'delete-peer':
-			return !change.enabled && change.domain.trim() ? { domain: change.domain, impact: 'remove-peer' } : null;
+			return change.enabled === false && change.domain.trim() ? { domain: change.domain, impact: 'remove-peer' } : null;
 		case 'revoke-invite':
-			return change.pending && change.recipient.trim() && validRef(change.inviteId)
+			return change.pending === true && change.recipient.trim() && validRef(change.inviteId)
 				? { recipient: change.recipient, inviteId: change.inviteId, impact: 'invalidate-invite' } : null;
 		case 'delete-retention':
 			if (!change.name.trim() || !Number.isSafeInteger(change.exposedChannels) || change.exposedChannels < 0) return null;
@@ -273,7 +285,7 @@ function describeChange(operator: DirectoryOperator, change: DirectoryChange) {
 /** Job state comes from the original scoped submission. A status error never unlocks apply. */
 export function reviewDirectoryChange(operator: DirectoryOperator, change: DirectoryChange) {
 	if (!inTenant(operator, change) || operator.gate !== 'available'
-		|| !operator.permissions.includes(required[change.action])) {
+		|| !hasGrant(operator.permissions, required[change.action])) {
 		return Object.freeze({ state: 'denied' } as const);
 	}
 	if (change.action === 'rename-department' && !change.name.trim()) {
@@ -281,15 +293,16 @@ export function reviewDirectoryChange(operator: DirectoryOperator, change: Direc
 	}
 	if (change.action === 'apply-policy') {
 		const { job } = change;
-		if (job === 'enqueue-unknown' || (job && (!inTenant(operator, job) || job.policyId !== change.id))) {
-			return Object.freeze({ state: 'uncertain', next: 'reconcile' } as const);
-		}
-		if (job) {
+		if (job !== null) {
+			if (!job || job === 'enqueue-unknown' || !inTenant(operator, job) || job.policyId !== change.id
+				|| !['running', 'status-unknown', 'failed', 'completed'].includes(job.state)) {
+				return Object.freeze({ state: 'uncertain', next: 'reconcile' } as const);
+			}
 			return Object.freeze({ state: job.state, jobId: job.id,
 				next: job.state === 'running' || job.state === 'status-unknown' ? 'read-status' : 'review-result'
 			} as const);
 		}
-		if (change.dirty) return Object.freeze({ state: 'preview-stale', next: 'save-and-preview' } as const);
+		if (change.dirty !== false) return Object.freeze({ state: 'preview-stale', next: 'save-and-preview' } as const);
 	}
 	const details = describeChange(operator, change);
 	if (!details) return Object.freeze({ state: 'blocked' } as const);
@@ -309,11 +322,11 @@ type Preview = Identity & Pick<SavedPolicy, 'id' | 'updatedAt' | 'template' | 'c
 export function assessPolicyPreview(
 	operator: DirectoryOperator, policy: SavedPolicy, sample: Sample, preview: Preview
 ) {
-	if (operator.gate !== 'available' || !operator.permissions.includes('identity.write')
+	if (operator.gate !== 'available' || !hasGrant(operator.permissions, 'identity.write')
 		|| !inTenant(operator, policy) || !inTenant(operator, sample) || !validId(sample.mailboxId)) {
 		return Object.freeze({ state: 'denied' } as const);
 	}
-	if (policy.dirty || !sameIdentity(operator, preview) || preview.id !== policy.id
+	if (policy.dirty !== false || !sameIdentity(operator, preview) || preview.id !== policy.id
 		|| preview.userId !== sample.id || preview.mailboxId !== sample.mailboxId
 		|| !policy.updatedAt.trim() || preview.updatedAt !== policy.updatedAt
 		|| preview.template !== policy.template || preview.conditions !== policy.conditions
@@ -344,8 +357,8 @@ export type DirectoryDecision =
 export function confirmDirectoryChange(
 	operator: DirectoryOperator, change: DirectoryChange, decision: DirectoryDecision
 ) {
-	if (decision.state === 'cancel') return Object.freeze({ state: 'unchanged' } as const);
 	if (decision.state === 'busy') return Object.freeze({ state: 'busy' } as const);
+	if (decision.state !== 'confirm') return Object.freeze({ state: 'unchanged' } as const);
 	const current = reviewDirectoryChange(operator, change);
 	if (current.state !== 'review') return current;
 	if (JSON.stringify(decision.reviewed) !== JSON.stringify(current)) {
@@ -389,13 +402,14 @@ export function assessDirectoryOutcome(
 ) {
 	const { audit, review } = confirmed;
 	if (!sameIdentity(operator, review) || operator.gate !== 'available'
-		|| !operator.permissions.includes(required[review.action])) {
+		|| !hasGrant(operator.permissions, required[review.action])) {
 		return Object.freeze({ state: 'ignored' } as const);
 	}
 	if (!receipt || !validRef(receipt.eventRef) || receipt.tenantId !== audit.tenantId
 		|| receipt.actorId !== audit.actorId || receipt.action !== audit.action || receipt.targetId !== audit.targetId
 		|| receipt.relatedId !== audit.relatedId || receipt.reasonRef !== audit.reasonRef
-		|| receipt.requestRef !== audit.requestRef) {
+		|| receipt.requestRef !== audit.requestRef
+		|| (receipt.outcome !== 'applied' && receipt.outcome !== 'conflict' && receipt.outcome !== 'rejected')) {
 		return Object.freeze({ state: 'uncertain', next: 'reconcile', review } as const);
 	}
 	if (receipt.outcome === 'applied') {

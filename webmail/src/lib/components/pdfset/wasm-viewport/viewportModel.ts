@@ -26,6 +26,9 @@ export interface ViewportProps {
 	integrity?: string;
 	tile?: Tile;
 	textLayer?: readonly TextRun[];
+	/** Private copy of the validated worker tile, supplied by the offline host. */
+	pixels?: Uint8ClampedArray;
+	onPaintError?: () => void;
 	/** Only the host supplies a successful server audit for this exact copy. */
 	redaction?: RedactionAudit | null;
 }
@@ -47,8 +50,9 @@ function validDimension(value: number): boolean {
 }
 
 function fits(start: number, size: number, extent: number): boolean {
+	// Subtracting a fractional offset can round the remaining space below the run size.
 	return Number.isFinite(start) && start >= 0 && start < extent
-		&& Number.isFinite(size) && size > 0 && size <= extent - start;
+		&& Number.isFinite(size) && size > 0 && start + size <= extent;
 }
 
 function boundedTextLayer(runs: readonly TextRun[], tile: Tile): TextRun[] | null {
@@ -56,7 +60,7 @@ function boundedTextLayer(runs: readonly TextRun[], tile: Tile): TextRun[] | nul
 	const layer: TextRun[] = [];
 	let remaining = MAX_TEXT_LENGTH;
 	for (const run of runs) {
-		if (!run) return null;
+		if (layer.length >= MAX_TEXT_RUNS || !run) return null;
 		const { x, y, width, height, text } = run;
 		if (typeof text !== 'string' || text.length > remaining
 			|| !fits(x, width, tile.width) || !fits(y, height, tile.height)) return null;
@@ -68,7 +72,12 @@ function boundedTextLayer(runs: readonly TextRun[], tile: Tile): TextRun[] | nul
 
 function redactionBanner(audit: RedactionAudit | null | undefined): RedactionBanner {
 	if (audit == null) return { status: 'unverified', canDownloadOrExport: false };
-	if (audit.true_burn === true && audit.faux_redaction_count === 0
+	const fields = ['true_burn', 'faux_redaction_count', 'recoverable_text_count'];
+	const ownData = typeof audit === 'object' && !Array.isArray(audit) && fields.every(key => {
+		const field = Object.getOwnPropertyDescriptor(audit, key);
+		return field !== undefined && Object.hasOwn(field, 'value');
+	});
+	if (ownData && audit.true_burn === true && audit.faux_redaction_count === 0
 		&& audit.recoverable_text_count === 0) {
 		return { status: 'verified', canDownloadOrExport: true };
 	}

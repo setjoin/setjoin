@@ -4,6 +4,7 @@ use super::{
     unknown_outcome, Body, BoxFuture, RequestContext,
 };
 use crate::booking_mail::{self, BookingMailObjectStore, BookingMailQueue};
+use crate::worker::subscription_sync::validated_feed_url;
 pub use crate::worker::subscription_sync::SubscriptionKick;
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
@@ -606,6 +607,19 @@ async fn public(
     }
 }
 
+fn free_busy_interval(item: &serde_json::Value) -> Option<String> {
+    let start = parse_time(item.get("start")?.as_str()?).ok()?;
+    let end = parse_time(item.get("end")?.as_str()?).ok()?;
+    let status = item.get("status")?.as_str()?;
+    if start >= end || status.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{{\"start\":\"{start}\",\"end\":\"{end}\",\"status\":{}}}",
+        json_string(status)
+    ))
+}
+
 async fn free_busy(
     tx: &TxFactory,
     mut r: Request<Body>,
@@ -721,31 +735,10 @@ async fn free_busy(
             Some(serde_json::Value::Array(list)) => {
                 let mut items = Vec::new();
                 for item in list {
-                    let Some(item) = item.as_object() else {
+                    let Some(interval) = free_busy_interval(item) else {
                         return error(500, "failed to parse free/busy data");
                     };
-                    let time = |name: &str| -> Result<String, ()> {
-                        match item.get(name) {
-                            Some(serde_json::Value::String(s)) => Ok(parse_time(s)?.to_string()),
-                            None | Some(serde_json::Value::Null) => {
-                                Ok("0001-01-01T00:00:00Z".to_owned())
-                            }
-                            _ => Err(()),
-                        }
-                    };
-                    let status = match item.get("status") {
-                        None | Some(serde_json::Value::Null) => Ok(String::new()),
-                        Some(serde_json::Value::String(s)) => Ok(s.clone()),
-                        _ => Err(()),
-                    };
-                    let (Ok(start), Ok(end), Ok(status)) = (time("start"), time("end"), status)
-                    else {
-                        return error(500, "failed to parse free/busy data");
-                    };
-                    items.push(format!(
-                        "{{\"start\":\"{start}\",\"end\":\"{end}\",\"status\":{}}}",
-                        json_string(&status)
-                    ));
+                    items.push(interval);
                 }
                 format!("[{}]", items.join(","))
             }
@@ -765,6 +758,18 @@ async fn free_busy(
         ));
     }
     out.json(200, format!("{{\"results\":[{}]}}\n", rendered.join(",")))
+}
+
+fn subscription_name(name: &str) -> &str {
+    let name = name.trim();
+    if name.is_empty() {
+        return "Subscribed calendar";
+    }
+    let mut end = name.len().min(200);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 async fn subscribe(
@@ -815,26 +820,13 @@ async fn subscribe(
             Err(()) => return status_problem(400, "invalid request body", out.c.scheme, &out.id),
         };
     let trimmed = body.url.trim();
-    let feed = normalize_webcal(trimmed);
-    if feed.is_empty() {
+    if trimmed.is_empty() {
         return status_problem(400, "url is required", out.c.scheme, &out.id);
     }
-    if !setjoin_authz::ssrf::valid_url(&feed) {
+    let Some(feed) = validated_feed_url(trimmed) else {
         return status_problem(400, "couldn't reach that URL", out.c.scheme, &out.id);
-    }
-    let mut name = body.name.trim().to_owned();
-    if name.is_empty() {
-        name = "Subscribed calendar".into();
-    }
-    let name_bytes = name.as_bytes();
-    let name = if name_bytes.len() > 200 {
-        match std::str::from_utf8(&name_bytes[..200]) {
-            Ok(text) => text.to_owned(),
-            Err(_) => return status_problem(500, "database error", out.c.scheme, &out.id),
-        }
-    } else {
-        name
     };
+    let name = subscription_name(&body.name);
     if auth.context().mailbox_id() == 0 {
         return status_problem(404, "mailbox not found", out.c.scheme, &out.id);
     }
@@ -847,7 +839,7 @@ async fn subscribe(
     let Ok(cal) = mb.require_manage_calendar() else {
         return status_problem(403, "Forbidden", out.c.scheme, &out.id);
     };
-    match crate::subscribe(tx, &cal, &name, &feed, operation).await {
+    match crate::subscribe(tx, &cal, name, &feed, operation).await {
         CommandOutcome::Committed((subscription, calendar)) => {
             if let Some(kick) = deps.kick {
                 kick.kick(subscription, calendar, feed.clone());
@@ -864,5 +856,50 @@ async fn subscribe(
             status_problem(500, "database error", out.c.scheme, &out.id)
         }
         CommandOutcome::Unknown { .. } => out.unknown(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{free_busy_interval, subscription_name};
+    use serde_json::json;
+
+    #[test]
+    fn subscription_name_keeps_complete_characters_within_200_bytes() {
+        let prefix = "a".repeat(199);
+        assert_eq!(subscription_name(&format!("{prefix}é")), prefix);
+        assert_eq!(subscription_name(&"日".repeat(67)), "日".repeat(66));
+        let exact = format!("{}é", "a".repeat(198));
+        assert_eq!(subscription_name(&format!(" {exact}z ")), exact);
+        assert_eq!(subscription_name("  "), "Subscribed calendar");
+    }
+
+    #[test]
+    fn known_free_busy_intervals_require_complete_increasing_bounds_and_status() {
+        let valid = json!({
+            "start":"2026-12-02T10:00:00+01:00", "end":"2026-12-02T10:00:00Z", "status":"busy"
+        });
+        assert_eq!(
+            free_busy_interval(&valid).as_deref(),
+            Some(
+                r#"{"start":"2026-12-02T09:00:00Z","end":"2026-12-02T10:00:00Z","status":"busy"}"#
+            )
+        );
+        for key in ["start", "end", "status"] {
+            let mut invalid = valid.clone();
+            assert!(invalid.as_object_mut().unwrap().remove(key).is_some());
+            assert_eq!(free_busy_interval(&invalid), None);
+            invalid[key] = json!(null);
+            assert_eq!(free_busy_interval(&invalid), None);
+        }
+        for (key, value) in [
+            ("end", "2026-12-02T09:00:00Z"),
+            ("end", "2026-12-02T08:59:59Z"),
+            ("status", " "),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = json!(value);
+            assert_eq!(free_busy_interval(&invalid), None);
+        }
     }
 }

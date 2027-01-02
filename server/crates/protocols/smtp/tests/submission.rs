@@ -688,6 +688,16 @@ async fn malformed_commands_do_not_enter_an_smtp_transaction() {
 async fn malformed_sasl_frames_are_syntax_errors_before_password_verification() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let (mut peer, server, stop, task) = syntax_server().await;
+    for command in [
+        "AUTH  LOGIN",
+        "AUTH PLAIN\t",
+        "AUTH PLAIN  =",
+        "AUTH PLAIN = ",
+    ] {
+        peer.send(format!("{command}\r\nNOOP\r\n").as_bytes()).await;
+        peer.reply(501, "Syntax error").await;
+        peer.reply(250, "OK").await;
+    }
     // Nonzero pad bits, otherwise a valid PLAIN field tuple.
     peer.send(b"AUTH PLAIN AHUAcB==\r\n").await;
     peer.reply(501, "Invalid base64").await;

@@ -15,6 +15,15 @@ and flagged state for [initial imports](../domains/mailboxes/RUNNER_EXCHANGE.md)
 The [EWS cutover adapter](src/migration_runner/ews_cutover.rs) verifies the
 [Stage B freeze, restart and sign-off contract](../domains/mailboxes/RUNNER_EXCHANGE.md#ews-cutover-1563-1564-stage-b)
 against a completed job and independently measured inventories.
+[Restart after signed cutover](../domains/mailboxes/RUNNER_EXCHANGE.md#restart-after-signed-cutover)
+allows confirmation of an observed MX switch using the original approval and
+the latest protected journal. The caller supplies the retained evidence.
+
+Before polling, the [PST export planner](src/migration_runner/pst_export_plan.rs)
+checks selected item sizes, then IDs. A volume manifest identifies items
+by ID alone, so each selected ID must occur exactly once in the entire
+mailbox snapshot. Even a filtered copy triggers `DuplicateItemId`. Correct
+the snapshot and rescan. IDs found only in excluded rows may repeat.
 
 [ARCH-048 Journey 7](tests/exchange_ga_journey_7_e2e.rs) (#1531, refs #1526)
 drives the migration engine and write fence with an in-memory mailbox and
@@ -22,10 +31,28 @@ simulated MX switch. It checks interruptions before and after the final
 page commit, stale cursors and journal replay against independent body
 and attachment digests before submitting
 sanitized IDs to the [evidence verifier](../http-adapters/src/exchange_evidence_bundle.rs).
-The [recovery tests](src/migration_cutover_verify.rs) check both replay and
-restore. The EWS adapter tests restart the frozen target and require the
-latest journal head and source reconciliation to finish rollback.
-The synthetic Ex2019Lab cell runs without a database and cannot qualify a release.
+The EWS adapter tests restart the frozen target and require the latest journal
+head and source reconciliation to finish rollback. The synthetic Ex2019Lab
+cell runs without a database and cannot qualify a release.
+The [durable worker case](tests/exchange_ga_journey_7_e2e/durable_worker.rs)
+uses a disposable PostgreSQL 17+ clone to recheck the full journal and
+Sent-copy settings at restart and MX confirmation.
+
+For [T09 recovery](tests/migration_cutover_e2e.rs) (#20),
+[`verify_recovery`](src/migration_cutover_verify.rs) checks one mailbox.
+Apply source folder and tag mappings only when verifying baseline fidelity.
+Record the switch, acceptance of a new delivery, failure and recovery in
+that order. Replay or restore and reconcile. A DNS change alone fails.
+Drain both queues, then reconcile authoritative deliveries across both
+systems using target names. Match each original and the new delivery
+exactly once by ID. Reject blank IDs and preserve whitespace in other IDs.
+
+The originals must establish one exact owner for the accepted delivery.
+An empty or mixed-owner baseline, an alias or a case change yields one
+`Difference::Owner` on the accepted ID even if acceptance and recovery
+agree. Preserve any loss, content or attachment differences alongside it.
+This offline check grants no write authority. The controlled recovery
+drill remains external.
 
 Use [HTTP wire](../http-wire/DOX.md#input) for bounded requests. The
 multipart reader verifies the boundary and reads the whole body before
@@ -46,8 +73,11 @@ independently measured archive identity on every call.
 
 Provision `Checkpoint::initial` once per tenant, mailbox and job. Protect the
 original SHA-256, BadItemLimit (default zero) and latest checkpoint head in
-trusted storage. Limit checkpoints to 16 MiB at provisioning, restore and
-save. Reject empty items and items over 50 MiB before decoding. Bound
+trusted storage. Apply the [16 MiB checkpoint budget](../domains/mailboxes/DOX.md#pst-checkpoints-ex13-21-1569)
+at provisioning, restore and save. Insufficient capacity stops the batch
+before receipt lookup, decoding or delivery. On restart, charge settled rows
+at their actual size and reserve outcomes only for pending keys.
+Reject empty items and items over 50 MiB before decoding. Bound
 decoder output by the declared size and verify its length and digest
 before delivery. Size errors stop the batch without consuming BadItemLimit.
 
@@ -127,6 +157,9 @@ policy inputs, active grants and signed email contract. Keep policy audit
 and generation changes in the same reducer. External mail can commit `apply_failed` on either the signed link or member path. Only an uncertain applied mail
 release carries an operation lookup ID. A rolled-back group delivery failure
 returns retryable HTTP 503 (`BZ333`) without a lookup ID. Suppress signed paths on errors.
+For a signed email POST, use the verified actor and exclusive expiry.
+Forward the deadline to both Drive consumers and both held-mail consumers
+on the same decision transaction. A member request cannot supply it.
 
 ## MAM routes
 
@@ -148,6 +181,10 @@ or `device_id required` for wipe acknowledgements.
 ## Agent requests
 
 The [Agent adapter](src/agent.rs) accepts one bounded body up to 1 MiB.
+The human confirmation path keeps its sealed HTTP admission. Even for
+local-recipient delivery on the separate worker pool, obtain and verify
+the [execution snapshot](../domains/agent/DOX.md#confirmation-at-execution)
+inside the transaction that claims the proposal.
 Use the [Agent request and error contracts](../domains/agent/DOX.md) for
 REST commands, OAuth parameters and MCP tools. Check duplicate decoded
 names, repeated filters and malformed escapes before dispatch. Consent
@@ -158,6 +195,10 @@ each named MCP argument and its aliases before invoking the tool.
 The [Agent admin adapter](src/admin_agent.rs) limits each body to 256 KiB.
 Check permissions before parsing the route's filters and closed JSON command.
 An absent grant-revocation body is valid. A supplied body must be an object.
+For the two [Agent audit routes](../domains/agent/DOX.md#agent-audit-scope),
+use the verified actor's query or export proof before reading filters.
+Return 403 for a denied scope and 400 for a missing required export reason.
+Keep the JSON and formula-escaped CSV downloads behind the same export check.
 
 REST uses Problem Details. Preserve `required_factors` for step-up and
 `X-Request-ID` for diagnostics. Only a lost commit reply for an accepted
@@ -321,6 +362,29 @@ Run the separate [admin_identity_v2 target](../../bins/setjoind/tests/admin_iden
 against a disposable database. Check response fields, committed source and
 job rows, audit events, receipts, notifications and the loopback directory.
 
+### AD lifecycle replay
+
+The [`ad_lifecycle_interop` target](tests/ad_lifecycle_interop.rs) rolls back
+its reducer fixtures. `normalized_ad_export_replay` instead commits through
+the normalized worker on PostgreSQL 17 or later. Supply a disposable lane,
+an explicit matching `DB_WORKER_DSN` and a separate idle, schema-loaded
+`LANE_TEMPLATE_DB`. The test creates and drops its own database clone and
+uses independent `setjoin_worker` connections for writes and observations.
+
+The [synthetic export](tests/ad_lifecycle_interop/ad_export.rs) tracks one
+`objectGUID` through creation, an enabled profile edit, disable and renamed
+reactivation. Check stable user, mailbox and link IDs and committed batch
+events. Disabling the account revokes the session and advances the source
+cursor to USN 105 while the profile retains USN 103. An immediate retry
+preserves its receipt. A late retry leaves the reactivated account at USN 109.
+Two empty polls under a new worker ID each commit a batch at the unchanged
+cursor without replacing the last nonempty receipt.
+
+A competing lease skips fetch, duplicate subjects leave no batch, and a
+second source resumes the same blocked `BZ231` match without advancing its
+cursor. This fixture exercises neither live AD/LDAP transport nor login,
+Outlook or protocol revocation.
+
 ## Slice `user-lifecycle` (#282)
 
 `lifecycle.rs` handles data access and validation. The HTTP adapter in
@@ -463,8 +527,13 @@ Verify refused foreign, allowed local and allowed global actions in
 
 The [console routes](../domains/conditional-access/DOX.md#console-reports-and-risk-314-760)
 use organization-wide policy grants for named locations and authentication
-strengths. Check `suite_admin::ca_remaining` for list, write and export fields,
-including the retained strength after a custom DELETE.
+strengths. `POST /api/admin/conditional-access/simulate` requires
+`access.policy_read` at dispatch and organization-wide policy access
+with or without `from_signin`. Pass the verified administrator proof to
+`console::simulation_signin` for the event lookup. The `simulate_` cases in
+`suite_admin::ca_remaining` cover scope, revoked grants and user overrides.
+The same suite checks list, write and export fields, including the retained
+strength after a custom DELETE.
 
 ## Group mapping replacement (#760)
 

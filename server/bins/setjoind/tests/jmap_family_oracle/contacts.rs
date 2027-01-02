@@ -38,7 +38,7 @@ impl<'a> Call<'a> {
                 "id":s[0].to_string(),"name":"Contacts","description":"Main","isDefault":true,"isShared":false,
                 "myRights":{"mayReadItems":true,"mayAddItems":true,"mayRemoveItems":true,"mayUpdatePrivate":true,"mayDelete":false}
             }]})),
-            "AddressBook/changes" => self.changes(json!([s[0]]), 1),
+            "AddressBook/changes" => self.changes(json!([s[0].to_string()]), 1),
             "AddressBook/set" => self.create_contact_collection(e, false),
             "ContactGroup/get" => self.ok(json!({"accountId":account,"state":"1","notFound":[s[4].to_string(),"bad"],
                 "list":[{"id":s[2].to_string(),"name":"Team","memberCount":1,"members":[{"contactId":s[1].to_string(),
@@ -73,7 +73,7 @@ impl<'a> Call<'a> {
             }]})),
             "ContactCard/query" => self.ok(json!({"accountId":account,"state":"2","canCalculateChanges":false,
                 "position":0,"total":1,"ids":[s[1].to_string()]})),
-            "ContactCard/changes" => self.changes(json!([s[1]]), 1),
+            "ContactCard/changes" => self.changes(json!([s[1].to_string()]), 1),
             "ContactCard/set" if self.args.get("create").is_none() => self.ok(json!({})),
             "ContactCard/set" => self.ok(json!({
                 "accountId":account,"oldState":"0","newState":"0","created":{},

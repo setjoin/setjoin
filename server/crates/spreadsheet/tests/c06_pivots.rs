@@ -99,6 +99,92 @@ fn start() -> Result<Workbook> {
 }
 
 #[test]
+fn analytics_and_worksheet_share_first_spellings_before_intersecting_filters() -> Result<()> {
+    use setjoin_spreadsheet::pivot_aggregator::{aggregate, Aggregation, PivotSpec};
+
+    let mut book = Workbook::with_sheet_name("Data")?;
+    book.add_sheet("Report")?;
+    let records = [
+        vec![text("Été"), text("été"), text("HOLD"), Number(999.)],
+        vec![text("ÉTÉ"), text("Été"), text("active"), Number(2.)],
+        vec![text("été"), text("ÉTÉ"), text("Active"), Number(3.)],
+        vec![text("Été "), text("été"), text("active"), Number(999.)],
+        vec![text("ete"), text("été"), text("active"), Number(999.)],
+        vec![Empty, text("été"), text("active"), Number(1.)],
+        vec![text(""), text("été"), text("active"), Error("#N/A".into())],
+        vec![
+            Error("#REF!".into()),
+            text("ÉTÉ"),
+            text("active"),
+            Number(7.),
+        ],
+        vec![text("#REF!"), text("été"), text("active"), Number(999.)],
+    ];
+    let headers = ["Dept", "Region", "Status", "Amount"].map(text);
+    for (row, cells) in std::iter::once(&headers[..])
+        .chain(records.iter().map(Vec::as_slice))
+        .enumerate()
+    {
+        for (col, value) in cells.iter().enumerate() {
+            book.set_cell_value(
+                0,
+                CellAddr::new(row as u32 + 1, col as u32 + 1)?,
+                value.clone(),
+            )?;
+        }
+    }
+    let error = Item::new(Error("#REF!".into()))?;
+    let dept = Selection::Include([item("éTé"), item(""), error.clone()].into());
+    let region = Selection::Include([item("éTÉ")].into());
+    let status = Selection::Exclude([item("hold")].into());
+    let spec = PivotSpec {
+        rows: vec![0],
+        columns: vec![1],
+        filters: [(0, dept.clone()), (1, region.clone()), (2, status.clone())].into(),
+        values: vec![(3, Aggregation::Sum), (3, Aggregation::Count)],
+    };
+    let analytics = aggregate(&records, &spec)?;
+    assert_eq!(analytics.cells.len(), 3);
+    assert_eq!(
+        analytics.row_totals[&vec![item("Été")]],
+        [Number(5.), Number(2.)]
+    );
+    assert_eq!(
+        analytics.row_totals[&vec![item("")]],
+        [Error("#N/A".into()), Number(2.)]
+    );
+    assert_eq!(analytics.row_totals[&vec![error]], [Number(7.), Number(1.)]);
+    assert_eq!(
+        analytics.column_totals[&vec![item("été")]],
+        [Error("#N/A".into()), Number(5.)]
+    );
+    assert_eq!(analytics.grand_total, [Error("#N/A".into()), Number(5.)]);
+
+    let mut def = PivotDefinition::new("Monthly", range("D10"), "Report", a1("A1"));
+    def.rows.push("Dept".into());
+    def.columns.push("Region".into());
+    def.pages.push("Status".into());
+    def.values = vec![("Amount".into(), Sum), ("Amount".into(), Count)];
+    def.filters.insert("Dept".into(), dept);
+    def.filters.insert("Region".into(), region);
+    def.slicers.insert("Status".into(), status);
+    book.add_pivot(def)?;
+    for _ in 0..2 {
+        refresh(&mut book)?;
+        let worksheet = current(&book);
+        assert_eq!(worksheet.records[1][0], text("ÉTÉ"));
+        assert_eq!(worksheet.records[1][1], text("Été"));
+        assert_eq!(aggregate(&worksheet.records, &spec)?, analytics);
+        assert_eq!(total(&book), analytics.grand_total.as_slice());
+        for (key, value) in &analytics.cells {
+            assert_eq!(&worksheet.grid[key], value);
+        }
+        book = Workbook::from_bytes(&book.to_bytes()?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn subtotals_weighted_averages_slicers_and_empty_selections() -> Result<()> {
     let (mut b, mut d) = ledger()?;
     d.values = [Sum, Count, CountNums, Average, Min, Max]
@@ -156,6 +242,68 @@ fn subtotals_weighted_averages_slicers_and_empty_selections() -> Result<()> {
             Number(0.)
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn getpivotdata_uses_displayed_measures_and_recovers_a_missing_month() -> Result<()> {
+    let (mut b, mut d) = ledger()?;
+    b.set_calc_mode(setjoin_spreadsheet::CalcMode::Manual)?;
+    let caption = |name: &str| PivotFieldFormat {
+        caption: Some(name.into()),
+        num_fmt_id: None,
+    };
+    d.values.push(("Amount".into(), Average));
+    d.pivot_fields.insert("Amount".into(), caption("Revenue"));
+    d.data_fields.insert(0, caption("Net sales"));
+    d.filters.insert(
+        "When".into(),
+        Selection::Include([item("2024-06"), item("2024-08")].into()),
+    );
+    b.set_cell_value(0, a1("F1"), text("2024-08"))?;
+    for (addr, formula) in [
+        ("G1", r#"GETPIVOTDATA("Net sales",Report!B3)"#),
+        (
+            "G2",
+            r#"GETPIVOTDATA("Average of Revenue",Report!B3,"When",F1)"#,
+        ),
+        (
+            "G3",
+            r#"GETPIVOTDATA("Net sales",Report!B3,"When","2024-07")"#,
+        ),
+        ("G4", r#"GETPIVOTDATA("Sum of Amount",Report!B3)"#),
+        ("G5", r#"GETPIVOTDATA("Amount",Report!B3)"#),
+    ] {
+        b.set_formula(0, a1(addr), formula)?;
+    }
+    b.add_pivot(d.clone())?;
+    refresh(&mut b)?;
+    b.recalculate_incremental()?;
+    assert_eq!(current(&b).display[&a1("D4")], text("Net sales"));
+    assert_eq!(current(&b).display[&a1("E4")], text("average of Revenue"));
+    let missing = Error("#REF!".into());
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&Number(23.)));
+    assert_eq!(b.effective_value(0, a1("G2")), Some(&missing));
+    assert_eq!(b.effective_value(0, a1("G3")), Some(&missing));
+    assert_eq!(b.effective_value(0, a1("G4")), Some(&Number(23.)));
+    assert_eq!(b.effective_value(0, a1("G5")), Some(&missing));
+
+    let mut b = Workbook::from_bytes(&b.to_bytes()?)?;
+    b.recalculate_incremental()?;
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&missing));
+    b.set_cell_value(0, a1("B3"), date(8))?;
+    b.set_cell_value(0, a1("B4"), date(8))?;
+    refresh(&mut b)?;
+    b.recalculate_incremental()?;
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&Number(26.)));
+    assert_eq!(b.effective_value(0, a1("G2")), Some(&Number(6.875)));
+
+    // A caption shared by two measures must not select the first one.
+    d.data_fields.insert(1, caption("NET SALES"));
+    b.update_pivot(d)?;
+    refresh(&mut b)?;
+    b.recalculate_incremental()?;
+    assert_eq!(b.effective_value(0, a1("G1")), Some(&missing));
     Ok(())
 }
 

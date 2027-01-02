@@ -1,5 +1,4 @@
 use super::*;
-use tokio_postgres::types::Kind;
 
 const SCOPE: CatalogScope = CatalogScope {
     tenant_id: 17,
@@ -11,6 +10,12 @@ const MAILBOX: Parameter<'static> = Parameter {
     name: "p_mailbox_id",
     ty: Type::INT8,
     mode: ParameterMode::In,
+};
+
+const VARIADIC: Parameter<'static> = Parameter {
+    name: "p_values",
+    ty: Type::INT8_ARRAY,
+    mode: ParameterMode::Variadic,
 };
 
 const INVOKER: Reducer<'static> = Reducer {
@@ -297,6 +302,61 @@ fn identifiers_must_be_canonical_unique_and_fit_postgres_limits() {
         ..INVOKER
     };
     assert_eq!(validate_reducer_catalog(SCOPE, &[row], &[row]), Ok(()));
+}
+
+#[test]
+fn variadic_rejects_scalars_even_when_both_sides_match() {
+    for ty in [Type::INT8, Type::TEXT, Type::ANYELEMENT] {
+        let row = Reducer {
+            parameters: &[Parameter { ty, ..VARIADIC }],
+            ..INVOKER
+        };
+        rejected_on_either_side(row, Violation::InvalidVariadic);
+        assert_eq!(
+            validate_reducer_catalog(SCOPE, &[row], &[row]),
+            Err(CatalogError::Ownership {
+                index: 0,
+                reason: Violation::InvalidVariadic
+            })
+        );
+    }
+}
+
+#[test]
+fn only_outputs_may_follow_a_variadic_input() {
+    const OUTPUT: Parameter<'static> = Parameter {
+        name: "result",
+        ty: Type::INT8,
+        mode: ParameterMode::Out,
+    };
+    for ty in [
+        Type::INT8_ARRAY,
+        Type::ANY,
+        Type::ANYARRAY,
+        Type::ANYCOMPATIBLEARRAY,
+    ] {
+        let row = Reducer {
+            parameters: &[MAILBOX, Parameter { ty, ..VARIADIC }, OUTPUT],
+            ..INVOKER
+        };
+        assert_eq!(validate_reducer_catalog(SCOPE, &[row], &[row]), Ok(()));
+    }
+    for mode in [
+        ParameterMode::In,
+        ParameterMode::InOut,
+        ParameterMode::Variadic,
+    ] {
+        let trailing = Parameter {
+            name: "p_more",
+            mode,
+            ..VARIADIC
+        };
+        let row = Reducer {
+            parameters: &[VARIADIC, OUTPUT, trailing],
+            ..INVOKER
+        };
+        rejected_on_either_side(row, Violation::InvalidVariadic);
+    }
 }
 
 #[test]

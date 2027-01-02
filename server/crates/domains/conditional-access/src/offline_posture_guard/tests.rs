@@ -450,6 +450,109 @@ fn compromise_revokes_the_session_even_after_a_new_clean_attestation() {
 }
 
 #[test]
+fn unavailable_authority_retains_tighter_grace_without_renewing_it() {
+    let mut g = guard();
+    assert_eq!(check(100).run(&mut g, Online), Ok(()));
+    let mut c = check(101);
+    c.policy.offline_grace_secs = 3;
+    assert_eq!(
+        g.evaluate(c.actor, None, Some(c.policy), Some(c.proof), Online, 101),
+        Err(Unavailable)
+    );
+    assert_eq!(check(102).run(&mut g, Offline), Ok(()));
+    assert_eq!(check(103).run(&mut g, Offline), Err(OfflineExpired));
+}
+
+#[test]
+fn foreign_authority_cannot_renew_grace_or_mask_a_tighter_policy() {
+    let mut g = guard();
+    assert_eq!(check(100).run(&mut g, Online), Ok(()));
+    let mut c = check(101);
+    c.live.binding.tenant_id = 20;
+    c.live.session_revoked = true;
+    c.policy.offline_grace_secs = 3;
+    assert_eq!(c.run(&mut g, Online), Err(BindingMismatch));
+    assert_eq!(check(102).run(&mut g, Offline), Ok(()));
+    assert_eq!(check(103).run(&mut g, Offline), Err(OfflineExpired));
+}
+
+#[test]
+fn unavailable_authority_cannot_mask_current_posture_failures() {
+    let mut foreign = check(101).live;
+    foreign.binding.tenant_id = 20;
+    for live in [None, Some(check(100).live), Some(foreign)] {
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.compromised = true;
+        assert_eq!(
+            g.evaluate(c.actor, live, Some(c.policy), Some(c.proof), Offline, 101),
+            Err(Revoked)
+        );
+        assert_eq!(check(102).run(&mut g, Online), Err(Revoked));
+
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.encrypted = false;
+        assert_eq!(
+            g.evaluate(c.actor, live, Some(c.policy), Some(c.proof), Online, 101),
+            Err(Noncompliant)
+        );
+        assert_eq!(check(102).run(&mut g, Offline), Err(OfflineExpired));
+        assert_eq!(check(102).run(&mut g, Online), Ok(()));
+    }
+}
+
+#[test]
+fn unavailable_policy_cannot_mask_same_second_posture_failures() {
+    let mut invalid = check(101).policy;
+    invalid.attestation_ttl_secs = 0;
+    for policy in [None, Some(invalid)] {
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.compromised = true;
+        assert_eq!(
+            g.evaluate(c.actor, Some(c.live), policy, Some(c.proof), Offline, 101),
+            Err(Revoked)
+        );
+        assert_eq!(check(102).run(&mut g, Online), Err(Revoked));
+
+        let mut g = guard();
+        assert_eq!(check(100).run(&mut g, Online), Ok(()));
+        let mut c = check(101);
+        c.proof.encrypted = false;
+        assert_eq!(
+            g.evaluate(c.actor, Some(c.live), policy, Some(c.proof), Offline, 101),
+            Err(Noncompliant)
+        );
+        assert_eq!(check(101).run(&mut g, Online), Err(InvalidAttestation));
+        assert_eq!(check(102).run(&mut g, Offline), Err(OfflineExpired));
+        assert_eq!(check(102).run(&mut g, Online), Ok(()));
+    }
+}
+
+#[test]
+fn missing_policy_never_lets_foreign_or_expired_proofs_revoke() {
+    let mut g = guard();
+    let mut initial = check(100);
+    initial.policy.attestation_ttl_secs = 1;
+    assert_eq!(initial.run(&mut g, Online), Ok(()));
+    for (tenant, at) in [(20, 101), (11, 100), (11, 102)] {
+        let mut c = check(101);
+        c.proof.binding.tenant_id = tenant;
+        c.proof.attested_at = at;
+        c.proof.compromised = true;
+        assert_eq!(
+            g.evaluate(c.actor, Some(c.live), None, Some(c.proof), Offline, 101),
+            Err(InvalidPolicy)
+        );
+    }
+    assert_eq!(check(102).run(&mut g, Offline), Ok(()));
+}
+
+#[test]
 fn failed_posture_ends_grace_and_requires_newer_evidence_and_online_recovery() {
     let proof = check(102).proof;
     for bad in [

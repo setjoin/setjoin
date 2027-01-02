@@ -6,10 +6,29 @@ using SetjoinEdge.Common;
 
 namespace SetjoinEdge.Admin;
 
+/** Implementation limits of the listener's built-in mailbox provider, independent of health. */
+enum ExchangeProtocolImplementation {
+  /** Autodiscover publishes no EWS URL. */
+  discoveryOnly: "discovery-only",
+  /** Autodiscover publishes the EWS URL. */
+  discoveryWithEws: "discovery-with-ews",
+  /** EWS implements selected operations and excludes SendItem. */
+  ewsSubset: "ews-subset",
+  /** ActiveSync and OAB v4 return HTTP 501 after admission. */
+  qualificationOnly: "qualification-only",
+  /** MAPI Connect and NSPI return MAPI_E_NO_SUPPORT. */
+  mapiNoSupport: "mapi-no-support",
+}
+
 model ExchangeProtocolStatus {
   id: "autodiscover" | "ews" | "activesync" | "mapi-http" | "oab-v4" | "drive-git";
   enabled: boolean;
   health: "disabled" | "unknown" | "unhealthy" | "healthy";
+  /**
+   * Omitted for disabled routes and custom or unknown providers.
+   * Autodiscover also omits this field when discovery settings are missing or inconsistent.
+   */
+  implementation?: ExchangeProtocolImplementation;
 }
 
 model ExchangeProtocolReport {

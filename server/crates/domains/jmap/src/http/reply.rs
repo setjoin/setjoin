@@ -1,16 +1,6 @@
-//! The bytes and headers Go writes for the `Email/set` the route serves.
-//!
-//! Body: `httputil.WriteJSON` of `jmap.Response` — `json.Encoder` output with
-//! a trailing newline, `sessionState` before `methodResponses`, no
-//! `createdIds`. The `Email/set` arguments are Go's re-marshalled map of the
-//! reducer's JSONB, so keys are sorted (`accountId`, `newState`,
-//! `notUpdated`, `oldState`, `updated`) and `updated` is the reducer's array
-//! of numeric ids. Every interpolated value is a decimal or a client id the
-//! classifier restricted to `[A-Za-z0-9._:-]`, so no JSON escaping arises.
-//!
-//! Headers: those Go's HTTP listener chain sets on this response
-//! (`RequestID`, `CacheControl`, `SecurityHeaders`, `WriteJSON`); `HSTS` is
-//! only on Go's TLS listener, which the gateway never fronts.
+//! JMAP wire replies. A successful `Email/set` uses an `updated` object
+//! keyed by decimal message IDs. The single-call adapter restricts call IDs
+//! to safe ASCII. Batch responses encode arbitrary call IDs as JSON strings.
 
 use hyper::{Response, StatusCode};
 
@@ -65,14 +55,13 @@ pub(super) fn seen_call(
             None => ("error", server_fail("database error")),
         },
         Outcome::Failed => ("error", server_fail("database error")),
-        Outcome::Unknown { operation } => {
-            let hex = hex(&operation);
-            (
-                "error",
-                server_fail(&format!("commit outcome unknown; look up operation {hex}")),
-            )
-        }
+        Outcome::Unknown { operation } => ("error", unknown_seen(operation)),
     }
+}
+
+pub(super) fn unknown_seen(operation: [u8; 16]) -> String {
+    let hex = hex(&operation);
+    server_fail(&format!("commit outcome unknown; look up operation {hex}"))
 }
 
 pub fn body(

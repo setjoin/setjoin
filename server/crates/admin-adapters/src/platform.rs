@@ -6,7 +6,7 @@ use setjoin_authz::{
     token::KeySource,
 };
 use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
-use setjoin_platform::http::admission::{admit_admin, AdmittedAdmin};
+use setjoin_platform::http::admission::{admit_admin, AdminScope, AdmittedAdmin};
 use setjoin_platform::http::{
     action, gate, handle_authorized, Action, BoxFuture as DomainFuture, PlatformInfraPort,
     RequestContext as DomainCtx,
@@ -24,6 +24,27 @@ pub(crate) async fn admit_platform_admin<K: KeySource + 'static>(
     required: &[&str],
     mint_fail_status: u16,
 ) -> Result<(Request<Body>, AdmittedAdmin), Box<Response<Body>>> {
+    admit_with_scope(
+        exec,
+        (keys, issuer),
+        factory,
+        r,
+        c,
+        (AdminScope::Any, required),
+        mint_fail_status,
+    )
+    .await
+}
+
+pub(crate) async fn admit_with_scope<K: KeySource + 'static>(
+    exec: &AppPool,
+    (keys, issuer): (&Arc<K>, &str),
+    factory: &TxFactory,
+    r: Request<Body>,
+    c: &RequestContext,
+    (scope, required): (AdminScope, &[&str]),
+    mint_fail_status: u16,
+) -> Result<(Request<Body>, AdmittedAdmin), Box<Response<Body>>> {
     let verdict = crate::deny::admit(exec, keys, issuer, &r, crate::deny::Scope::Member).await;
     let auth = match verdict {
         Ok(auth) => auth,
@@ -33,7 +54,16 @@ pub(crate) async fn admit_platform_admin<K: KeySource + 'static>(
         scheme: c.identity.proto,
         client_ip: c.identity.client_ip,
     };
-    let adm = admit_admin(factory, auth, &r, &context, required, mint_fail_status).await?;
+    let adm = admit_admin(
+        factory,
+        auth,
+        &r,
+        &context,
+        required,
+        scope,
+        mint_fail_status,
+    )
+    .await?;
     Ok((r, adm))
 }
 
@@ -190,13 +220,13 @@ pub async fn any_probe_failed(livekit: &crate::meet_livekit::LiveKit) -> bool {
 
 fn probe(
     name: &'static str,
-    result: Result<Result<(), ()>, tokio::time::error::Elapsed>,
+    result: Result<Result<(), crate::meet_livekit::LiveKitError>, tokio::time::error::Elapsed>,
 ) -> health::Probe {
     health::Probe {
         name,
         error: match result {
             Ok(Ok(())) => None,
-            Ok(Err(())) => Some("peripheral unreachable".into()),
+            Ok(Err(_)) => Some("peripheral unreachable".into()),
             Err(_) => Some("context deadline exceeded".into()),
         },
     }
@@ -344,9 +374,9 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             let Some(what) = action(r.method(), r.uri().path()) else {
                 return crate::catchall::not_found(&r, &c);
             };
-            let required = gate(what);
+            let required = (AdminScope::Global, gate(what));
             let (r, adm) =
-                match admit_platform_admin(&exec, (&keys, &issuer), &factory, r, &c, required, 503)
+                match admit_with_scope(&exec, (&keys, &issuer), &factory, r, &c, required, 503)
                     .await
                 {
                     Ok(pair) => pair,

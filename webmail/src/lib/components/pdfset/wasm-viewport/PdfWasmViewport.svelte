@@ -6,6 +6,23 @@
 
 	let props: ViewportProps = $props();
 	const view = $derived(viewportModel(props));
+
+	function paint(canvas: HTMLCanvasElement) {
+		const { pixels } = props;
+		if (!pixels) return;
+		try {
+			const context = canvas.getContext('2d');
+			if (!context || pixels.length !== canvas.width * canvas.height * 4) throw new Error('InvalidTile');
+			const image = context.createImageData(canvas.width, canvas.height);
+			image.data.set(pixels);
+			context.putImageData(image, 0, 0);
+			// Clear the previous page even when the next paint is skipped or fails.
+			return () => context.clearRect(0, 0, canvas.width, canvas.height);
+		} catch {
+			props.onPaintError?.();
+		}
+	}
+
 	const labels = $derived({
 		en: {
 			page: 'PDF page text',
@@ -43,7 +60,9 @@
 	</div>
 	<section aria-label={labels.page}>
 		<div class="tile">
-			<canvas aria-hidden="true" width={view.tile.width} height={view.tile.height}></canvas>
+			{#key `${view.tile.width}x${view.tile.height}`}
+				<canvas aria-hidden="true" width={view.tile.width} height={view.tile.height} {@attach paint}></canvas>
+			{/key}
 			{#each view.textLayer as run, index (index)}
 				<span
 					dir="auto"

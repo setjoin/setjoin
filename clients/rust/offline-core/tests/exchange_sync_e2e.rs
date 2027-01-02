@@ -44,6 +44,10 @@ fn session(core: &Arc<OfflineCore>, account: &str) -> Test<A01Session> {
 }
 
 fn inbox() -> Scope {
+    eas_scope(Collection::Items("inbox".into()))
+}
+
+fn eas_scope(collection: Collection) -> Scope {
     Scope {
         tenant_id: 1,
         mailbox_id: 2,
@@ -51,7 +55,7 @@ fn inbox() -> Scope {
         stream: Stream::Eas {
             device_id: "device-1".into(),
             enrollment: 1,
-            collection: Collection::Items("inbox".into()),
+            collection,
         },
     }
 }
@@ -107,6 +111,67 @@ fn eas_rejects_replay_clock_rollback_and_key_overflow_across_reopen() -> Test {
 }
 
 #[test]
+fn eas_reopens_each_collection_at_its_last_delivered_page() -> Test {
+    use Watermark::EasSyncKey;
+
+    // Match the enrollment-one WBXML trace in http-adapters' offline_replay.
+    // The server issued the contact Add before the archive conflict page,
+    // but the client received those replies in reverse order after restart.
+    let dir = tempfile::tempdir()?;
+    let key = rand::random();
+    let base = 1_u64 << 32;
+    let folders = eas_scope(Collection::Hierarchy);
+    let people = eas_scope(Collection::Items("people".into()));
+    let archive = eas_scope(Collection::Items("archive".into()));
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        for (stream, step) in [(&folders, 1), (&people, 2), (&archive, 3)] {
+            Store::new(&account, stream.clone())?.initialize(EasSyncKey(base + step), NOW)?;
+        }
+    }
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        for (stream, previous, delivered) in [(&archive, 3, 5), (&people, 2, 4)] {
+            let store = Store::new(&account, stream.clone())?;
+            let saved = store.load(NOW + 1)?;
+            assert_eq!(saved.watermark(), &EasSyncKey(base + previous));
+            let page = || Change::Advance(EasSyncKey(base + delivered));
+            let current = store.apply(&saved, page(), NOW + 1)?;
+            assert!(matches!(
+                store.apply(&current, page(), NOW + 2),
+                Err(Error::NonMonotonic)
+            ));
+        }
+    }
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        for (stream, previous, next) in [(&people, 4, 6), (&archive, 5, 7)] {
+            let store = Store::new(&account, stream.clone())?;
+            let saved = store.load(NOW + 3)?;
+            assert_eq!(saved.watermark(), &EasSyncKey(base + previous));
+            assert_eq!(saved.updated_at_ms(), NOW + 1);
+            store.apply(&saved, Change::Advance(EasSyncKey(base + next)), NOW + 3)?;
+        }
+    }
+    let core = open(&dir, key)?;
+    let account = session(&core, "11")?;
+    let expected = [
+        (folders, 1, NOW),
+        (people, 6, NOW + 3),
+        (archive, 7, NOW + 3),
+    ];
+    for (stream, step, time) in expected {
+        let final_page = Store::new(&account, stream)?.load(NOW + 4)?;
+        assert_eq!(final_page.watermark(), &EasSyncKey(base + step));
+        assert_eq!(final_page.updated_at_ms(), time);
+    }
+    Ok(())
+}
+
+#[test]
 fn identical_checkpoints_cannot_be_replayed_across_tenants_mailboxes_or_accounts() -> Test {
     let dir = tempfile::tempdir()?;
     let core = open(&dir, rand::random())?;
@@ -155,6 +220,111 @@ fn identical_checkpoints_cannot_be_replayed_across_tenants_mailboxes_or_accounts
     let original = session(&core, "11")?;
     let saved = Store::new(&original, inbox())?.load(NOW + 1)?;
     assert_eq!(saved.watermark(), &Watermark::EasSyncKey(7));
+    Ok(())
+}
+
+#[test]
+fn ics3_server_receipts_advance_only_the_reviewed_stream_across_restart() -> Test {
+    // Pin the two SyncState::checkpoint vectors from http-wire's
+    // trusted_restart_preserves_sparse_floor_before_checking_echoes.
+    // Two replicas, a CN hole on A and a confirmed deletion of A:4.
+    // Revision 10 clears B:1's read flag without changing any content.
+    let floor = Watermark::MapiIcs(hex::decode(concat!(
+        "49435333010000000000000007000000000000002a00000000000000",
+        "4900010101010101010101010101010101015200000000000100000000000252",
+        "0000000000050000000000050002020202020202020202020202020202520000",
+        "0000000200000000000300",
+        "3c00010101010101010101010101010101015200000000000100000000000200",
+        "020202020202020202020202020202025200000000000100000000000100",
+        "1e00010101010101010101010101010101015200000000000300000000000400",
+        "1e00020202020202020202020202020202025200000000000100000000000100",
+        "1e00010101010101010101010101010101015200000000000400000000000400",
+        "0900000000000000",
+        "3522ff95"
+    ))?);
+    let next = Watermark::MapiIcs(hex::decode(concat!(
+        "49435333010000000000000007000000000000002a00000000000000",
+        "4900010101010101010101010101010101015200000000000100000000000252",
+        "0000000000050000000000050002020202020202020202020202020202520000",
+        "0000000200000000000300",
+        "3c00010101010101010101010101010101015200000000000100000000000200",
+        "020202020202020202020202020202025200000000000100000000000100",
+        "1e00010101010101010101010101010101015200000000000300000000000400",
+        "0000",
+        "1e00010101010101010101010101010101015200000000000400000000000400",
+        "0a00000000000000",
+        "20e47849"
+    ))?);
+    let scope = Scope {
+        mailbox_id: 7,
+        stream: Stream::MapiIcs {
+            folder_id: 42,
+            configuration_id: 5,
+        },
+        ..inbox()
+    };
+    let dir = tempfile::tempdir()?;
+    let key = rand::random();
+    {
+        let core = open(&dir, key)?;
+        let account = session(&core, "11")?;
+        let store = Store::new(&account, scope.clone())?;
+        let reviewed = store.initialize(floor.clone(), NOW)?;
+        let advance = || Change::Advance(next.clone());
+        for other_scope in [
+            Scope {
+                grant_generation: 4,
+                ..scope.clone()
+            },
+            Scope {
+                stream: Stream::MapiIcs {
+                    folder_id: 42,
+                    configuration_id: 6,
+                },
+                ..scope.clone()
+            },
+        ] {
+            let other = Store::new(&account, other_scope)?;
+            other.initialize(floor.clone(), NOW)?;
+            assert!(matches!(
+                other.apply(&reviewed, advance(), NOW + 1),
+                Err(Error::StaleSnapshot)
+            ));
+            assert_eq!(other.load(NOW + 1)?.watermark(), &floor);
+        }
+        let saved = store.apply(&reviewed, advance(), NOW + 1)?;
+        assert!(matches!(
+            store.apply(&reviewed, advance(), NOW + 2),
+            Err(Error::StaleSnapshot)
+        ));
+        let replacement = session(&core, "22")?;
+        assert!(matches!(
+            store.apply(&saved, advance(), NOW + 2),
+            Err(Error::Access(A01AccessState::Locked))
+        ));
+        let other = Store::new(&replacement, scope.clone())?;
+        assert!(matches!(other.load(NOW + 2), Err(Error::ResetRequired)));
+        other.initialize(floor.clone(), NOW)?;
+        assert!(matches!(
+            other.apply(&reviewed, advance(), NOW + 2),
+            Err(Error::StaleSnapshot)
+        ));
+        assert_eq!(other.load(NOW + 2)?.watermark(), &floor);
+    }
+    let core = open(&dir, key)?;
+    let account = session(&core, "11")?;
+    let store = Store::new(&account, scope)?;
+    let saved = store.load(NOW + 3)?;
+    assert_eq!(saved.watermark(), &next);
+    for stale in [floor, next.clone()] {
+        assert!(matches!(
+            store.apply(&saved, Change::Advance(stale), NOW + 3),
+            Err(Error::NonMonotonic)
+        ));
+    }
+    let unchanged = store.load(NOW + 3)?;
+    assert_eq!(unchanged.watermark(), &next);
+    assert_eq!(unchanged.updated_at_ms(), NOW + 1);
     Ok(())
 }
 

@@ -133,6 +133,26 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
+fn migration_job_id(args: &[String]) -> Result<i64, String> {
+    let id = match args {
+        [] => return Err("job ID required".into()),
+        [id] => id,
+        _ => return Err("expected exactly one job ID".into()),
+    };
+    id.parse::<i64>()
+        .ok()
+        .filter(|&n| n > 0 && id.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| "job ID must be a positive decimal identifier".into())
+}
+
+fn single_target<'a>(args: &'a [String], missing: &str) -> Result<&'a str, String> {
+    match args {
+        [] => Err(missing.into()),
+        [target] if !target.trim().is_empty() => Ok(target),
+        _ => Err("expected exactly one nonempty target".into()),
+    }
+}
+
 fn execute(
     api: &Api,
     options: &Options,
@@ -154,7 +174,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "domain" && action == "add" {
-        let name = args.first().ok_or("usage: mailctl domain add <name>")?;
+        let name = single_target(args, "usage: mailctl domain add <name>")?;
         let v = api.call(
             "POST",
             "/admin/domains",
@@ -173,11 +193,14 @@ fn execute(
         return Ok(());
     }
     if cmd == "domain" && action == "delete" {
-        let name = args.first().ok_or("usage: mailctl domain delete <name>")?;
+        let name = match args {
+            [name] if !name.trim().is_empty() => name,
+            _ => return Err("usage: mailctl domain delete <name>".into()),
+        };
         options.confirm(&format!("Delete domain {name}"))?;
         api.call(
             "DELETE",
-            &format!("/admin/domains?name={name}"),
+            &format!("/admin/domains?name={}", part_b::escape(name)),
             None,
             false,
         )?;
@@ -202,34 +225,27 @@ fn execute(
         return Ok(());
     }
     if cmd == "migration" && action == "list" {
+        if !args.is_empty() {
+            return Err("migration list accepts no arguments".into());
+        }
         let v = api.call("GET", "/admin/migration/jobs", None, true)?;
         options.list(&v);
         return Ok(());
     }
     if cmd == "migration" && action == "status" {
-        let v = api.call(
-            "GET",
-            &format!(
-                "/admin/migration/jobs/{}",
-                args.first().ok_or("job ID required")?
-            ),
-            None,
-            true,
-        )?;
+        let id = migration_job_id(args)?;
+        let v = api.call("GET", &format!("/admin/migration/jobs/{id}"), None, true)?;
         options.output(&v);
         return Ok(());
     }
     if cmd == "migration" && action == "cancel" {
-        let v = api.call(
+        let id = migration_job_id(args)?;
+        api.call(
             "POST",
-            &format!(
-                "/admin/migration/jobs/{}/cancel",
-                args.first().ok_or("job ID required")?
-            ),
+            &format!("/admin/migration/jobs/{id}/cancel"),
             None,
             false,
         )?;
-        let _ = v;
         return Ok(());
     }
     if cmd == "storage" && action == "status" {
@@ -244,12 +260,14 @@ fn execute(
     }
     if cmd == "storage" && action == "migrate" {
         let target = std::env::var("STORAGE_PROVIDER").unwrap_or_default();
-        if target.is_empty() {
-            return Err("--target is required or set STORAGE_PROVIDER".into());
+        if !args.is_empty() || target.trim().is_empty() {
+            return Err(
+                "storage migrate requires STORAGE_PROVIDER and accepts no arguments".into(),
+            );
         }
         options.output(&api.call(
             "POST",
-            &format!("/admin/storage/migrate?target={target}"),
+            &format!("/admin/storage/migrate?target={}", part_b::escape(&target)),
             None,
             true,
         )?);
@@ -263,13 +281,16 @@ fn execute(
             &["password-stdin"],
             false,
         );
+        if !fs.positional.is_empty() {
+            return Err("user create accepts flags only".into());
+        }
         let email = fs.get("email");
         if email.is_empty() {
             return Err("--email is required".into());
         }
         let secret = flags::secret(&fs, "password", "initial password")?;
         let (id, v) = users::create(api, email, &secret, Some(fs.get("display")), None)?;
-        if options.json {
+        if options.json || options.quiet {
             options.output(&v);
         } else {
             println!("User {email} created (id {id}).");
@@ -281,7 +302,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "user" && action == "delete" {
-        let email = args.first().ok_or("email required")?;
+        let email = single_target(args, "email required")?;
         options.confirm(&format!("Delete user {email}"))?;
         let id = users::resolve_id(api, email)?;
         api.call("DELETE", &format!("/admin/users/{id}"), None, false)?;
@@ -295,7 +316,10 @@ fn execute(
             &["new-password-stdin"],
             true,
         );
-        let email = fs.positional.first().ok_or("usage: mailctl user password <email> (--new-password-file <path> | --new-password-stdin)")?;
+        let email = single_target(
+            &fs.positional,
+            "usage: mailctl user password <email> (--new-password-file <path> | --new-password-stdin)",
+        )?;
         let secret = flags::secret(&fs, "new-password", "new password")?;
         if secret.is_empty() {
             return Err("a new password is required: pass --new-password-file (0600) or --new-password-stdin".into());
@@ -315,7 +339,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "user" && action == "quota" {
-        if args.len() < 2 {
+        if !(2..=3).contains(&args.len()) || (args[0] == "get" && args.len() != 2) {
             return Err("usage: mailctl user quota get <email> | set <email> <bytes>".into());
         }
         let email = &args[1];
@@ -344,9 +368,7 @@ fn execute(
         Err(format!("unknown quota action: {} (try: get, set)", args[0]))?
     }
     if cmd == "user" && action == "bulk-create" {
-        let path = args
-            .first()
-            .ok_or("usage: mailctl user bulk-create <file.csv>")?;
+        let path = single_target(args, "usage: mailctl user bulk-create <file.csv>")?;
         let data = std::fs::read(path)
             .map_err(|e| format!("read {path}: open {path}: {}", flags::io_error(&e)))?;
         return users::bulk_create(api, &data, options.quiet);
@@ -373,11 +395,14 @@ fn execute(
     }
     if cmd == "webhook" && action == "create" {
         let fs = flags::parse("webhook create", args, &["url", "events"], &[], false);
+        if !fs.positional.is_empty() {
+            return Err("webhook create accepts flags only".into());
+        }
         if fs.get("url").is_empty() || fs.get("events").is_empty() {
             return Err("--url and --events are required".into());
         }
         let v = api.call("POST", "/admin/webhooks", Some(serde_json::json!({"url":fs.get("url"),"eventTypes":fs.get("events").split(',').collect::<Vec<_>>()})), true)?;
-        if options.json {
+        if options.json || options.quiet {
             options.output(&v);
         } else {
             println!("Webhook created (id {}).\n\n  Signing secret (save now — cannot be recovered):\n  {}", display_value(&v["id"]), v["secret"].as_str().unwrap_or(""));
@@ -385,7 +410,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "webhook" && action == "rotate-secret" {
-        let id = args.first().ok_or("webhook ID required")?;
+        let id = single_target(args, "webhook ID required")?;
         let v = api.call(
             "POST",
             &format!("/admin/webhooks/{id}/rotate-secret"),
@@ -400,7 +425,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "webhook" && action == "delete" {
-        let id = args.first().ok_or("webhook ID required")?;
+        let id = single_target(args, "webhook ID required")?;
         options.confirm(&format!("Delete webhook {id}"))?;
         api.call("DELETE", &format!("/admin/webhooks/{id}"), None, false)?;
         return Ok(());
@@ -430,10 +455,10 @@ fn execute(
         return Ok(());
     }
     if cmd == "system" && action == "restart" {
-        let mode = if args.first().map(String::as_str) == Some("--full") {
-            "full_restart"
-        } else {
-            "hot_reload"
+        let mode = match args {
+            [] => "hot_reload",
+            [flag] if flag == "--full" => "full_restart",
+            _ => return Err("usage: mailctl system restart [--full]".into()),
         };
         options.confirm(&format!("Restart system (mode: {mode})"))?;
         let v = api.call(
@@ -442,7 +467,7 @@ fn execute(
             Some(serde_json::json!({"mode":mode})),
             true,
         )?;
-        if options.json {
+        if options.json || options.quiet {
             options.output(&v);
         } else {
             println!(
@@ -454,6 +479,9 @@ fn execute(
         return Ok(());
     }
     if cmd == "system" && action == "stop" {
+        if !args.is_empty() {
+            return Err("system stop accepts no arguments".into());
+        }
         options.confirm("Stop system")?;
         let v = api.call(
             "POST",
@@ -476,6 +504,9 @@ fn execute(
             &[],
             false,
         );
+        if !fs.positional.is_empty() {
+            return Err("tls set accepts flags only".into());
+        }
         let mut body = serde_json::Map::new();
         for (flag, key) in [
             ("challenge", "tls.autocert_challenge"),
@@ -488,7 +519,9 @@ fn execute(
             }
         }
         api.call("PUT", "/admin/tls/config", Some(Value::Object(body)), false)?;
-        println!("TLS config saved. Restart gateway to apply.");
+        if !options.quiet {
+            println!("TLS config saved. Restart gateway to apply.");
+        }
         return Ok(());
     }
     if cmd == "tls" && action == "status" {
@@ -539,7 +572,7 @@ fn execute(
         return Ok(());
     }
     if cmd == "spam" && action == "reset" {
-        let id = args.first().ok_or("usage: mailctl spam reset <userId>")?;
+        let id = single_target(args, "usage: mailctl spam reset <userId>")?;
         options.confirm(&format!("Reset spam model for user {id}"))?;
         api.call("DELETE", &format!("/admin/spam/models/{id}"), None, false)?;
         if options.json {
@@ -548,6 +581,9 @@ fn execute(
             println!("Spam model reset for user {id}");
         }
         return Ok(());
+    }
+    if matches!(cmd, "ad" | "ldap") && action == "sync" && !args.is_empty() {
+        return Err(format!("{cmd} sync accepts no arguments"));
     }
     if cmd == "ad" && action == "sync" {
         let raw = api.call("POST", "/admin/ad/sync", None, true)?;
@@ -706,7 +742,6 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> (Self, &[String]) {
         let mut options = Self::default();
-        let mut short_yes = false;
         let mut i = 0;
         while let Some(arg) = args.get(i) {
             if arg == "--" {
@@ -715,31 +750,21 @@ impl Options {
             if !arg.starts_with('-') || arg == "-" {
                 break;
             }
-            let (name, value) = arg
-                .trim_start_matches('-')
-                .split_once('=')
-                .unwrap_or((arg.trim_start_matches('-'), "true"));
+            let raw = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+            let (name, value) = raw.split_once('=').unwrap_or((raw, "true"));
             let flag = match name {
                 "json" => &mut options.json,
                 "quiet" => &mut options.quiet,
-                "yes" => &mut options.yes,
-                "y" => &mut short_yes,
-                _ => {
-                    options.yes |= short_yes;
-                    return (options, args);
-                }
+                "yes" | "y" => &mut options.yes,
+                _ => break,
             };
             *flag = match value {
                 "true" | "1" | "t" | "TRUE" | "T" | "True" => true,
                 "false" | "0" | "f" | "FALSE" | "F" | "False" => false,
-                _ => {
-                    options.yes |= short_yes;
-                    return (options, args);
-                }
+                _ => return (options, args),
             };
             i += 1;
         }
-        options.yes |= short_yes;
         (options, &args[i..])
     }
     fn list(&self, value: &Value) {
@@ -804,12 +829,8 @@ impl Options {
         eprint!("{action} — are you sure? (type 'yes' to confirm): ");
         std::io::stderr().flush().ok();
         let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer).ok();
-        if answer
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .eq_ignore_ascii_case("yes")
+        if std::io::stdin().read_line(&mut answer).is_ok()
+            && answer.trim().eq_ignore_ascii_case("yes")
         {
             Ok(())
         } else {

@@ -1279,11 +1279,12 @@ async fn slow_guest_probe_returns_503_and_recovers() -> Result<(), BoxError> {
     let db = Db::for_case("authzdefer-db-slow").expect("assigned DB required");
     let c = db.connect().await?;
 
+    let mut worker = url::Url::parse(db.worker_dsn())?;
+    worker
+        .query_pairs_mut()
+        .append_pair("options", "-cstatement_timeout=1100");
     let extra = vec![
-        (
-            "DB_WORKER_DSN",
-            format!("{}?options=-cstatement_timeout%3D1100", db.dsn),
-        ),
+        ("DB_WORKER_DSN", worker.to_string()),
         ("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS", "1000".into()),
     ];
 

@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Badge, Button, ListSkeleton, Table } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
@@ -36,8 +37,11 @@
 	const result = $derived(ledger && !revoked && !loading && !unavailable
 		? inspectLedger(ledger, measuredManifestSha256) : null);
 	const report = $derived(result && 'totals' in result ? result : null);
-	const session = $derived(report?.command && !readOnly && onBatch
-		? { report, command: report.command, run: onBatch } : null);
+	function writeKey({ tenantId, mailboxId, jobId, sourceManifestSha256, checkpointSha256 }: PstCommand | PstLedger) {
+		return JSON.stringify([tenantId, mailboxId, jobId, sourceManifestSha256, checkpointSha256]).toLowerCase();
+	}
+	const session = $derived(ledger && report?.command && !readOnly && onBatch
+		? { ledger, report, command: report.command, key: writeKey(report.command), run: onBatch } : null);
 
 	type Phase = 'previewing' | 'review' | 'previewFailed' | 'applying' | 'requested' | 'uncertain';
 	type Request = {
@@ -46,27 +50,74 @@
 		preview?: ReturnType<typeof reviewPreview>;
 	};
 	let request = $state.raw<Request | null>(null);
-	// A replacement snapshot or access change invalidates both the review and any late reply.
-	const current = $derived(request?.owner === session ? request : null);
-	const busy = $derived(current?.phase === 'previewing' || current?.phase === 'applying');
-	const locked = $derived(busy || current?.phase === 'requested' || current?.phase === 'uncertain');
+	type Write = { phase: 'applying' } | { phase: 'requested' | 'uncertain'; sequence: number };
+	const writes = new SvelteMap<string, Write>();
+	// Svelte can wrap a cached ledger again. Verify the runtime's target symbol
+	// on a local probe, since $state.snapshot would create a fresh copy.
+	function stateTargetKey() {
+		const keys: symbol[] = [];
+		const target = new Proxy({}, {
+			has(object, key) {
+				if (typeof key === 'symbol') keys.push(key);
+				return Reflect.has(object, key);
+			}
+		});
+		const probe = $state({ target });
+		const wrapped = probe.target;
+		return keys.find(key => key in wrapped && Object.is(Reflect.get(wrapped, key), target));
+	}
+	const targetKey = stateTargetKey();
+	function snapshotIdentity(snapshot: PstLedger | null) {
+		if (!targetKey || !snapshot || typeof snapshot !== 'object') return null;
+		const target: unknown = targetKey in snapshot ? Reflect.get(snapshot, targetKey) : snapshot;
+		return target !== null && typeof target === 'object' ? target : null;
+	}
+	const observed = new WeakMap<object, number>();
+	let completed = 0;
+	// Only a snapshot first seen after the latest write settled can confirm its outcome.
+	function observe(snapshot: PstLedger | null) {
+		const identity = snapshotIdentity(snapshot);
+		if (identity && !observed.has(identity)) observed.set(identity, completed);
+	}
+	$effect.pre(() => observe(ledger));
+	const current = $derived.by((): Request | null => {
+		if (!session) return null;
+		const write = writes.get(session.key);
+		const identity = snapshotIdentity(session.ledger);
+		const firstSeen = identity ? observed.get(identity) ?? completed : 0;
+		if (write && (write.phase === 'applying' || firstSeen < write.sequence)) {
+			return { owner: session, phase: write.phase };
+		}
+		return request?.owner === session ? request : null;
+	});
+	const locked = $derived(current !== null && current.phase !== 'review' && current.phase !== 'previewFailed');
 
 	async function run(dryRun: boolean) {
 		const owner = session;
 		if (!owner || locked) return;
-		if (!dryRun && (!current?.preview || current.preview.exceedsLimit)) return;
-		request = { owner, phase: dryRun ? 'previewing' : 'applying' };
+		if (!dryRun) {
+			if (!current?.preview || current.preview.exceedsLimit) return;
+			request = null;
+			writes.set(owner.key, { phase: 'applying' });
+			let phase: 'requested' | 'uncertain';
+			try {
+				await owner.run({ ...owner.command, dryRun });
+				phase = 'requested';
+			} catch {
+				phase = 'uncertain';
+			}
+			observe(ledger);
+			writes.set(owner.key, { phase, sequence: ++completed });
+			return;
+		}
+		request = { owner, phase: 'previewing' };
 		try {
 			const response = await owner.run({ ...owner.command, dryRun });
-			if (session !== owner) return;
-			if (dryRun) {
-				const preview = reviewPreview(owner.report, response);
-				request = { owner, phase: preview ? 'review' : 'previewFailed', preview };
-			} else {
-				request = { owner, phase: 'requested' };
-			}
+			if (request?.owner !== owner || session !== owner) return;
+			const preview = reviewPreview(owner.report, response);
+			request = { owner, phase: preview ? 'review' : 'previewFailed', preview };
 		} catch {
-			if (session === owner) request = { owner, phase: dryRun ? 'previewFailed' : 'uncertain' };
+			if (request?.owner === owner && session === owner) request = { owner, phase: 'previewFailed' };
 		}
 	}
 </script>

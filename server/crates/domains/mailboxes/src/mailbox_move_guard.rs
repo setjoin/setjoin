@@ -100,6 +100,7 @@ pub enum MoveError {
 struct Entry<'a> {
     mailbox: &'a Mailbox,
     checkpoint: Checkpoint,
+    source_head: u64,
 }
 
 pub struct MailboxMoveGuard<'a> {
@@ -139,6 +140,7 @@ impl<'a> MailboxMoveGuard<'a> {
             previous = mailbox.mailbox_id;
             entries.push(Entry {
                 mailbox,
+                source_head: 0,
                 checkpoint: Checkpoint {
                     point: SyncPoint {
                         source: 0,
@@ -229,7 +231,10 @@ impl<'a> MailboxMoveGuard<'a> {
         }
         for (entry, snapshot) in self.entries.iter().zip(live.mailboxes) {
             let point = entry.checkpoint.point;
-            if snapshot.checkpoint != entry.checkpoint || point.copied_through != point.source {
+            if snapshot.checkpoint != entry.checkpoint
+                || point.copied_through != point.source
+                || point.source != entry.source_head
+            {
                 return Err(MoveError::InvalidCheckpoint);
             }
         }
@@ -253,7 +258,7 @@ impl<'a> MailboxMoveGuard<'a> {
                 .bad_items
                 .checked_sub(old.bad_items)
                 .ok_or(MoveError::InvalidCheckpoint)?;
-            if new.point.source < old.point.source
+            if new.point.source < entry.source_head
                 || new.point.copied_through > new.point.source
                 || u64::from(bad) > copied
             {
@@ -269,9 +274,6 @@ impl<'a> MailboxMoveGuard<'a> {
                     .filter(|&n| n <= self.policy.delta_item_limit)
                     .ok_or(MoveError::DeltaLimitExceeded)?;
             }
-        }
-        if self.state == State::Delta && delta_items == self.delta_items {
-            return Err(MoveError::InvalidCheckpoint);
         }
         Ok(delta_items)
     }
@@ -290,8 +292,16 @@ impl<'a> MailboxMoveGuard<'a> {
                 self.state = State::Blocked;
             }
         })?;
+        // An interrupted copy can observe newer mail without earning any progress.
+        let stalled = expected == State::Delta && total == self.delta_items;
         for (entry, snapshot) in self.entries.iter_mut().zip(live.mailboxes) {
-            entry.checkpoint = snapshot.checkpoint;
+            entry.source_head = snapshot.checkpoint.point.source;
+            if !stalled {
+                entry.checkpoint = snapshot.checkpoint;
+            }
+        }
+        if stalled {
+            return Err(MoveError::InvalidCheckpoint);
         }
         self.delta_items = total;
         self.state = State::Delta;
@@ -580,6 +590,36 @@ mod tests {
         assert_eq!(guard.state(), State::Completed);
         assert_eq!(guard.rollback(fresh, 150), Err(InvalidTransition));
         assert_eq!(guard.complete(fresh, 151), Err(InvalidTransition));
+    }
+
+    #[test]
+    fn interrupted_delta_cannot_reopen_a_stale_cutover() {
+        let inventory = [mailbox(1)];
+        let [a] = &inventory;
+        let seed = [snapshot(a, 1, 0)];
+        let mut lagging = seed;
+        lagging[0].checkpoint.point.source = 3;
+        let interrupted = || {
+            let mut guard = seeded(&inventory, evidence(&seed));
+            assert_eq!(guard.delta(evidence(&lagging)), Err(InvalidCheckpoint));
+            assert_eq!(guard.delta_items(), 0);
+            assert!(guard.checkpoints().eq([(1, seed[0].checkpoint)]));
+            guard
+        };
+
+        let mut guard = interrupted();
+        assert_eq!(guard.cutover(evidence(&seed), 100), Err(InvalidCheckpoint));
+        assert_eq!(guard.authority(), Authority::Exchange);
+
+        let mut guard = interrupted();
+        assert_eq!(
+            guard.delta(evidence(&[snapshot(a, 2, 0)])),
+            Err(InvalidCheckpoint)
+        );
+        let caught_up = [snapshot(a, 3, 0)];
+        assert_eq!(guard.delta(evidence(&caught_up)), Ok(()));
+        assert_eq!(guard.delta_items(), 2);
+        assert_eq!(guard.cutover(evidence(&caught_up), 100), Ok(()));
     }
 
     #[test]

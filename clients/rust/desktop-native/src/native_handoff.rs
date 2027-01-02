@@ -19,19 +19,19 @@ const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Editor {
-    MicrosoftOffice,
-    WpsOffice,
-    LibreOffice,
-    CollaboraOffice,
+    Microsoft,
+    Wps,
+    Libre,
+    Collabora,
 }
 
 impl Editor {
     fn parse(id: &str) -> Option<Self> {
         match id {
-            "microsoft-office" => Some(Self::MicrosoftOffice),
-            "wps-office" => Some(Self::WpsOffice),
-            "libreoffice" => Some(Self::LibreOffice),
-            "collabora-office" => Some(Self::CollaboraOffice),
+            "microsoft-office" => Some(Self::Microsoft),
+            "wps-office" => Some(Self::Wps),
+            "libreoffice" => Some(Self::Libre),
+            "collabora-office" => Some(Self::Collabora),
             _ => None,
         }
     }

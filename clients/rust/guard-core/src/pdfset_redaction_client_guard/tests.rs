@@ -84,6 +84,10 @@ fn malformed_pdf_framing_blocks_even_matching_evidence() {
         b"%PDF-1.8\n%%EOF",
         b"%PDF-2.00\n%%EOF",
         b"%%EOF\n%PDF-1.7\n",
+        b"%PDF-1.7\n(%%EOF) Tj\n",
+        b"%PDF-1.7\nprefix%%EOF\n",
+        b"%PDF-1.7\n%%EOFX\n",
+        b"%PDF-1.7\n%%EOF\n2 0 obj\n",
     ];
     for &bytes in bad {
         assert_eq!(
@@ -104,6 +108,18 @@ fn malformed_pdf_framing_blocks_even_matching_evidence() {
             Err(Denial::InvalidPdf)
         );
     }
+}
+
+#[test]
+fn final_marker_may_start_exactly_at_the_trailer_window_edge() {
+    let mut bytes = b"%PDF-1.7\rstartxref\r42\r%%EOF".to_vec();
+    bytes.resize(bytes.len() + FRAME_WINDOW - 5, 0);
+    assert_eq!(
+        check_pdf(&bytes),
+        Ok(&b"%PDF-1.7\rstartxref\r42\r%%EOF"[..])
+    );
+    bytes.push(b'\n');
+    assert_eq!(check_pdf(&bytes), Err(Denial::InvalidPdf));
 }
 
 #[test]
@@ -204,6 +220,140 @@ fn unchanged_or_incremental_output_is_never_a_burn() {
 }
 
 #[test]
+fn changing_trailing_whitespace_cannot_hide_a_retained_revision() {
+    let revision = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF".as_slice();
+    let source = [revision, b"\r\n\0"].concat();
+    let targets = &TARGETS[..1];
+    for suffix in [b"".as_slice(), b"\n", b"\n/Prev 7\n%%EOF\n"] {
+        let copy = [revision, suffix].concat();
+        let audit = RedactionAudit {
+            source_sha256: sha256(&source),
+            copy_sha256: sha256(&copy),
+            burned: targets,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(&source),
+                SafeEditable(&copy),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
+fn changing_the_preamble_cannot_hide_a_retained_revision() {
+    let revision = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF".as_slice();
+    let prefixed = [b" \n".as_slice(), revision].concat();
+    let appended = [b"\t\n".as_slice(), revision, b"\n/Prev 7\n%%EOF\n"].concat();
+    let targets = &TARGETS[..1];
+    for (source, copy) in [
+        (revision, prefixed.as_slice()),
+        (prefixed.as_slice(), revision),
+        (prefixed.as_slice(), appended.as_slice()),
+    ] {
+        let audit = RedactionAudit {
+            source_sha256: sha256(source),
+            copy_sha256: sha256(copy),
+            burned: targets,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(source),
+                SafeEditable(copy),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
+fn version_only_rewrite_cannot_hide_a_retained_revision() {
+    let body = b"\n2 0 obj <6F7263686964> endobj\n%%EOF\n".as_slice();
+    let source = [b"%PDF-1.6".as_slice(), body].concat();
+    let copy = [b"%PDF-1.7".as_slice(), body].concat();
+    let targets = &TARGETS[..1];
+    let audit = RedactionAudit {
+        source_sha256: sha256(&source),
+        copy_sha256: sha256(&copy),
+        burned: targets,
+        ..clean_audit()
+    };
+    assert_eq!(
+        verify_redacted_copy(
+            SafeEditable(&source),
+            SafeEditable(&copy),
+            targets,
+            Some(&audit)
+        ),
+        Err(Denial::IncompleteBurn)
+    );
+}
+
+#[test]
+fn framing_line_endings_cannot_hide_unchanged_objects() {
+    let source = b"%PDF-1.7\r\n2 0 obj <6F7263686964> endobj\n%%EOF";
+    let shorter = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF".as_slice();
+    let longer = b"%PDF-1.7\r\n2 0 obj <6F7263686964> endobj\r\n%%EOF".as_slice();
+    let targets = &TARGETS[..1];
+    let empty: &[u8] = &[];
+    for (copy, decoded_objects) in [(shorter, empty), (longer, empty), (COPY, shorter)] {
+        let audit = RedactionAudit {
+            source_sha256: sha256(source),
+            copy_sha256: sha256(copy),
+            burned: targets,
+            decoded_objects,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(source),
+                SafeEditable(copy),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
+fn embedded_source_revision_contradicts_a_clean_burn() {
+    let source = b"%PDF-1.7\n2 0 obj <6F7263686964> endobj\n%%EOF\n".as_slice();
+    let embedded = [
+        b"%PDF-1.7\n5 0 obj\nstream\n".as_slice(),
+        source,
+        b"endstream\nendobj\n%%EOF\n",
+    ]
+    .concat();
+    let targets = &TARGETS[..1];
+    for (copy, decoded_objects) in [(embedded.as_slice(), b"".as_slice()), (COPY, source)] {
+        let audit = RedactionAudit {
+            source_sha256: sha256(source),
+            copy_sha256: sha256(copy),
+            burned: targets,
+            decoded_objects,
+            ..clean_audit()
+        };
+        assert_eq!(
+            verify_redacted_copy(
+                SafeEditable(source),
+                SafeEditable(copy),
+                targets,
+                Some(&audit)
+            ),
+            Err(Denial::IncompleteBurn)
+        );
+    }
+}
+
+#[test]
 fn every_channel_can_contradict_zero_recoverable_text() {
     let mut audit = clean_audit();
     audit.extracted_text = "public iris";
@@ -287,12 +437,15 @@ fn ambiguous_or_oversized_plans_fail_even_when_the_audit_agrees() {
 
 #[test]
 fn scan_budget_is_shared_and_never_wraps() {
-    let mut budget = 6;
+    let mut budget = 8;
+    assert_eq!(skip_whitespace(b"\r\nx", &mut budget), Ok(b"x".as_slice()));
+    assert_eq!(budget, 6);
     assert_eq!(
         check_probe(b"aaaa", b"ab", &mut budget),
         Err(Denial::ScanLimit)
     );
     assert_eq!(budget, 0);
+    assert_eq!(skip_whitespace(b" ", &mut budget), Err(Denial::ScanLimit));
     assert_eq!(check_probe(b"x", b"x", &mut budget), Err(Denial::ScanLimit));
     assert_eq!(
         check_probe(b"x", b"", &mut budget),

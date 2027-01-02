@@ -1,3 +1,5 @@
+import { SvelteDate } from 'svelte/reactivity';
+
 /** Synthetic Stage 0. Counts and classifications come from the caller.
  * A candidate ID names one immutable proposal and preview for one object.
  * Issue a new ID after an edit, a new preview or a change of scope. */
@@ -124,7 +126,7 @@ export function evaluateRuleAdvisorPolicy(input: RuleAdvisorInput): RuleAdvisorD
 	}
 	const eligible = hasEvidence(proposal);
 	if (eligible === null || !audit || !validId(audit.actorId) || !validId(audit.objectId) ||
-		!validId(candidateId) || !count(audit.atMs) || !Number.isFinite(new Date(audit.atMs).getTime())) {
+		!validId(candidateId) || !count(audit.atMs) || !Number.isFinite(new SvelteDate(audit.atMs).getTime())) {
 		return Object.freeze({ ...safeguards, outcome: 'invalid-context', replay: 'not-checked', audit: null });
 	}
 

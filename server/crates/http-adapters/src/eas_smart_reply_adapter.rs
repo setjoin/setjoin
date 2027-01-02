@@ -808,6 +808,8 @@ mod tests {
         DevicePolicy, PinEvidence, ProvisionDoc, Software, Version, VersionRule,
     };
 
+    mod search_pages;
+
     const ON: EasSmartReplyAdapter = EasSmartReplyAdapter { enabled: true };
     const RULE: VersionRule<'static> = VersionRule {
         id: "test",
@@ -1272,10 +1274,12 @@ mod tests {
                 Err(BAD)
             );
         }
-        assert_eq!(
-            mailbox_search(&search_body("private", "review", "0-1"), OWNER, &store),
-            Err(DENIED)
-        );
+        for collection in ["private", "private_folder"] {
+            assert_eq!(
+                mailbox_search(&search_body(collection, "review", "0-1"), OWNER, &store),
+                Err(DENIED)
+            );
+        }
         let mut union = search_body("inbox", "review", "0-1");
         union
             .iter_mut()

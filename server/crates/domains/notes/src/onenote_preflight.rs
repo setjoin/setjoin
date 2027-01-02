@@ -314,17 +314,15 @@ pub fn restore_protected<V: PasswordVerifier>(
 ) -> Result<i64, RestoreFailure> {
     let failed = |reason| RestoreFailure { request, reason };
     let access = access.ok_or_else(|| failed(RecoveryError::Unavailable))?;
-    if request.target.tenant_id != access.tenant_id
-        || request.target.key != access.live.key
-        || request.generation != access.grant_generation
-        || request.generation <= 0
-        || request.expected_head <= 0
-        || request.source <= 0
-    {
-        return Err(failed(RecoveryError::Unavailable));
-    }
+    let selection = (request.target.tenant_id == access.tenant_id
+        && request.target.key == access.live.key
+        && request.generation == access.grant_generation
+        && request.generation > 0
+        && request.expected_head > 0
+        && request.source > 0)
+        .then_some((request.expected_head, request.source));
     section
-        .restore_version(page, access, request.expected_head, request.source)
+        .restore_selection(page, access, selection)
         .map_err(failed)
 }
 
@@ -868,6 +866,44 @@ mod tests {
         );
         assert_eq!(
             restore_protected(&mut section, &mut page, RESTORE, Some(access(&epoch))),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn stale_restore_still_revokes_a_replaced_grant() {
+        let (mut section, epoch) = session();
+        let mut page = history();
+        let mut proof = access(&epoch);
+        proof.grant_generation += 1;
+        let error = restore_protected(&mut section, &mut page, RESTORE, Some(proof)).unwrap_err();
+        assert_eq!(error.reason, RecoveryError::Unavailable);
+        assert!(matches!(
+            section.unlock(Duration::ZERO, &[1]),
+            Err(crate::section_password_lock::LockError::Revoked)
+        ));
+    }
+
+    #[test]
+    fn invalid_restore_at_expiry_cannot_reuse_the_handle_after_clock_rollback() {
+        let (mut section, epoch) = session();
+        let mut page = history();
+        let invalid = Restore {
+            source: 0,
+            ..RESTORE
+        };
+        for (request, seconds) in [(invalid, 10), (RESTORE, 9)] {
+            let mut proof = access(&epoch);
+            proof.now = Duration::from_secs(seconds);
+            let error =
+                restore_protected(&mut section, &mut page, request, Some(proof)).unwrap_err();
+            assert_eq!(error.reason, RecoveryError::Unavailable);
+        }
+        let fresh = section.unlock(Duration::from_secs(10), &[1]).unwrap();
+        let mut proof = access(&fresh);
+        proof.now = Duration::from_secs(10);
+        assert_eq!(
+            restore_protected(&mut section, &mut page, RESTORE, Some(proof)),
             Ok(3)
         );
     }

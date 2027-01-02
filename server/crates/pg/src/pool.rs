@@ -77,25 +77,6 @@ impl Timeouts {
     }
 }
 
-#[cfg(test)]
-mod deadline_env_tests {
-    use super::*;
-
-    #[test]
-    fn default_unless_a_sane_override_is_given() {
-        let d = Timeouts::default();
-        for v in [None, Some(""), Some("x"), Some("0"), Some("120001")] {
-            assert_eq!(Timeouts::widened(v), d);
-        }
-        let w = Timeouts::widened(Some(" 30000 "));
-        assert_eq!(w.pool_wait, Duration::from_secs(30));
-        assert_eq!(w.create, Duration::from_secs(30));
-        assert_eq!(w.statement, Duration::from_secs(30));
-        // Never narrower than the default.
-        assert_eq!(Timeouts::widened(Some("1")), d);
-    }
-}
-
 /// Default per-connection prepared statement LRU capacity when `OptIn` mode is
 /// enabled and `max_prepared_statements - 16 >= 128`.
 pub const DEFAULT_PREPARED_CACHE_CAP: usize = 128;
@@ -461,6 +442,18 @@ impl SetjoinPool {
         prepared_mode: PreparedStatementMode,
         plan_cache_hint: PlanCacheHint,
     ) -> Result<Self, ConfigError> {
+        // Read and handshake deadlines reserve up to two statement windows.
+        if timeouts
+            .statement
+            .checked_mul(2)
+            .and_then(|budget| std::time::Instant::now().checked_add(budget))
+            .is_none()
+        {
+            return Err(ConfigError("statement deadline out of range".into()));
+        }
+        if max_size > Semaphore::MAX_PERMITS {
+            return Err(ConfigError("pool capacity out of range".into()));
+        }
         let mut pg_config = connection_config(dsn).map_err(|e| ConfigError(e.to_string()))?;
         apply_pool_socket_defaults(&mut pg_config);
         let manager = SetjoinManager {
@@ -489,6 +482,8 @@ impl SetjoinPool {
         let object = self.pool.get().await?;
         Ok(ManagedLease {
             object: Some(object),
+            read_timeout: self.timeouts.statement * 2,
+            read_incomplete: false,
             runtime_handle: self.runtime_handle.clone(),
             cancel_sem: Arc::clone(&self.cancel_sem),
         })
@@ -499,6 +494,8 @@ impl SetjoinPool {
 /// `CancelRequest` on drop unless explicitly returned via [`ManagedLease::keep`].
 pub(crate) struct ManagedLease {
     object: Option<Object<SetjoinManager>>,
+    pub(crate) read_timeout: Duration,
+    pub(crate) read_incomplete: bool,
     runtime_handle: Option<tokio::runtime::Handle>,
     cancel_sem: Arc<Semaphore>,
 }
@@ -576,4 +573,23 @@ pub(crate) fn quarantine_managed_object(
         drop(wrapper);
         drop(permit);
     });
+}
+
+#[cfg(test)]
+mod deadline_env_tests {
+    use super::*;
+
+    #[test]
+    fn default_unless_a_sane_override_is_given() {
+        let d = Timeouts::default();
+        for v in [None, Some(""), Some("x"), Some("0"), Some("120001")] {
+            assert_eq!(Timeouts::widened(v), d);
+        }
+        let w = Timeouts::widened(Some(" 30000 "));
+        assert_eq!(w.pool_wait, Duration::from_secs(30));
+        assert_eq!(w.create, Duration::from_secs(30));
+        assert_eq!(w.statement, Duration::from_secs(30));
+        // Never narrower than the default.
+        assert_eq!(Timeouts::widened(Some("1")), d);
+    }
 }

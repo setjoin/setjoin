@@ -99,6 +99,11 @@ impl Capability {
         [&c.r, &c.a, &c.revision, &c.consumer, &c.e]
     }
 
+    pub fn decision_bindings(&self) -> [&(dyn tokio_postgres::types::ToSql + Sync); 4] {
+        let c = &self.claims;
+        [&c.r, &c.a, &c.d, &c.e]
+    }
+
     pub async fn decide(
         &self,
         tx_factory: &TxFactory,
@@ -106,8 +111,8 @@ impl Capability {
         operation: [u8; 16],
     ) -> CommandOutcome<String, StatementFailure> {
         let contract = match self.consumer() {
-            "drive.export" => &crate::sql::DECIDE_DRIVE_EXPORT,
-            "drive.share" => &crate::sql::DECIDE_DRIVE_SHARE,
+            "drive.export" => &crate::sql::EMAIL_DECIDE_DRIVE_EXPORT,
+            "drive.share" => &crate::sql::EMAIL_DECIDE_DRIVE_SHARE,
             _ => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(crate::invalid())),
         };
         let c = &self.claims;
@@ -123,7 +128,7 @@ impl Capability {
                     require_active(&rows)?;
                 }
                 let rows = tx
-                    .query_contract(contract, &[&c.r, &c.a, &c.d, &None::<&str>])
+                    .query_contract(contract, &self.decision_bindings())
                     .await?;
                 crate::validated_status(crate::result_text(&rows)?, self.decision())
             })

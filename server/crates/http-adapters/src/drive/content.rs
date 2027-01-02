@@ -135,16 +135,8 @@ pub(super) async fn serve(
             hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
         );
     }
-    let range = if consuming {
-        None
-    } else {
-        r.headers()
-            .get("range")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-    };
-    let (start, end, ranged) = if let Some(range) = range {
-        match single_range(range, size) {
+    let (start, end, ranged) = if !consuming && r.headers().contains_key("range") {
+        match single_range(r.headers(), size) {
             Some((start, end)) => {
                 *response.status_mut() = hyper::StatusCode::PARTIAL_CONTENT;
                 if let Ok(v) = format!("bytes {start}-{end}/{size}").parse() {
@@ -187,17 +179,22 @@ pub(super) async fn serve(
     }
     response
 }
-fn single_range(raw: &str, size: i64) -> Option<(i64, i64)> {
-    let raw = raw.strip_prefix("bytes=")?;
-    if raw.contains(',') {
+pub(super) fn single_range(
+    headers: &hyper::HeaderMap,
+    size: impl TryInto<i64>,
+) -> Option<(i64, i64)> {
+    let size = size.try_into().ok()?;
+    let mut values = headers.get_all("range").iter();
+    let raw = values.next()?.to_str().ok()?.strip_prefix("bytes=")?;
+    if values.next().is_some() {
         return None;
     }
     let (a, b) = raw.split_once('-')?;
-    if a.is_empty() {
+    if !a.bytes().chain(b.bytes()).all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let start = a.parse::<i64>().ok()?;
-    if start < 0 || start >= size {
+    if start >= size {
         return None;
     }
     let end = if b.is_empty() {
@@ -241,7 +238,7 @@ pub(super) fn stream(
 ) -> Body {
     let first = start / (4 << 20);
     let last = end / (4 << 20);
-    let chunks: Vec<(String, u64, Option<(u64, u64)>)> = manifest
+    let chunks: Vec<_> = manifest
         .as_array()
         .into_iter()
         .flatten()
@@ -269,7 +266,7 @@ pub(super) fn stream(
                 None
             };
             let size = range.map_or(size as u64, |(a, b)| b - a + 1);
-            Some((c["key"].as_str().unwrap_or("").into(), size, range))
+            Some((c["key"].as_str().unwrap_or("").to_owned(), size, range))
         })
         .collect();
     let frames = futures_util::stream::unfold(
@@ -289,9 +286,7 @@ pub(super) fn stream(
                         None => state.3 = None,
                     }
                 } else {
-                    let Some((key, size, range)) = state.1.get(state.2) else {
-                        return None;
-                    };
+                    let (key, size, range) = state.1.get(state.2)?;
                     state.2 += 1;
                     match state.0.stream_blob(key, *size, *range).await {
                         Ok(body) => state.3 = Some(body),
@@ -314,4 +309,33 @@ where
         + 'static,
 {
     crate::proxy::committed_body(ContentBody(std::sync::Mutex::new(Box::pin(frames))).boxed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_range;
+    use hyper::{header::HeaderValue, HeaderMap};
+
+    #[test]
+    fn content_and_preview_require_one_unsigned_byte_range() {
+        let mut headers = HeaderMap::new();
+        for raw in [
+            "",
+            "bytes=+1-2",
+            "bytes=0-+2",
+            "bytes=0--0",
+            "bytes=0-1,2-3",
+            "bytes=3-2",
+            "bytes=4-",
+        ] {
+            headers.insert("range", HeaderValue::from_static(raw));
+            assert_eq!(single_range(&headers, 4_i64), None, "{raw}");
+        }
+        headers.insert("range", HeaderValue::from_static("bytes=1-"));
+        assert_eq!(single_range(&headers, 4_u64), Some((1, 3)));
+        headers.append("range", HeaderValue::from_static("bytes=2-3"));
+        assert_eq!(single_range(&headers, 4_u64), None);
+        headers.insert("range", HeaderValue::from_static("bytes=0-9"));
+        assert_eq!(single_range(&headers, 4_i64), Some((0, 3)));
+    }
 }

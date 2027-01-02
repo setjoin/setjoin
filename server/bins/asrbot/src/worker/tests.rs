@@ -278,6 +278,171 @@ async fn speech_restart_drains_finals_and_publish_failure_is_non_terminal() {
     assert!(attempts[0].contains("first final") && attempts[1].contains("second final"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn full_pcm_queue_during_retries_cannot_strand_an_ended_track() {
+    let arbiter = FakeArbiter::new(&[true; 33]);
+    let (publish, frames) = collector();
+    let worker = TrackWorker::new(
+        "room",
+        "alice",
+        Box::new(FakeDecoder {
+            failed_payload: "",
+            decoded: Arc::default(),
+        }),
+        arbiter.clone(),
+        Arc::new(crate::funasr::Client::new("invalid")),
+        publish,
+    );
+    let cancel = CancellationToken::new();
+    let run = worker.run(cancel.clone(), reader("track", &["speech"; 33]));
+    tokio::time::timeout(PCM_SEND_TIMEOUT + RESULT_DRAIN_TIMEOUT, run)
+        .await
+        .expect("the 33rd frame must not block track cleanup");
+    assert!(!cancel.is_cancelled());
+    assert_eq!(*arbiter.removed.lock().unwrap(), vec!["track".to_owned()]);
+    assert!(frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pcm_timeout_releases_the_last_vad_slot_while_rtp_is_idle() {
+    struct IdleAfterSpeech(Box<FakeReader>, CancellationToken);
+
+    #[async_trait]
+    impl RtpReader for IdleAfterSpeech {
+        fn id(&self) -> String {
+            self.0.id()
+        }
+
+        async fn read_rtp(&mut self) -> Option<Vec<u8>> {
+            if let Some(packet) = self.0.read_rtp().await {
+                return Some(packet);
+            }
+            self.1.cancel();
+            std::future::pending().await
+        }
+    }
+
+    let vad = Arc::new(vad::Manager::new(1, VAD_THRESHOLD, VAD_HANGOVER_FRAMES));
+    let worker = TrackWorker::new(
+        "room",
+        "alice",
+        Box::new(FakeDecoder {
+            failed_payload: "",
+            decoded: Arc::default(),
+        }),
+        vad.clone(),
+        Arc::new(crate::funasr::Client::new("invalid")),
+        collector().0,
+    );
+    let idle = CancellationToken::new();
+    let track = IdleAfterSpeech(reader("track", &["speech"; 33]), idle.clone());
+    let cancel = CancellationToken::new();
+    let run = worker.run(cancel.clone(), Box::new(track));
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert!(!vad.update("other", 700.0));
+    tokio::select! {
+        _ = &mut run => panic!("the track is still subscribed"),
+        _ = idle.cancelled() => {}
+        _ = tokio::time::sleep(PCM_SEND_TIMEOUT + RESULT_DRAIN_TIMEOUT) => panic!("still blocked"),
+    }
+    assert!(vad.update("other", 700.0));
+    cancel.cancel();
+    run.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_final_cannot_publish_after_the_next_partial() {
+    let recognizer = FakeRecognizer::new(vec![vec![res("old", true)], vec![res("new", false)]]);
+    let (collect, frames) = collector();
+    let publish: Publish = Arc::new(move |payload| {
+        let collect = collect.clone();
+        Box::pin(async move {
+            if payload == cc_payload("track", "alice", "old", true).as_bytes() {
+                tokio::time::sleep(RESULT_DRAIN_TIMEOUT * 2).await;
+            }
+            collect(payload).await
+        })
+    });
+    let worker = TrackWorker::new(
+        "room",
+        "alice",
+        Box::new(FakeDecoder {
+            failed_payload: "",
+            decoded: Arc::default(),
+        }),
+        FakeArbiter::new(&[true, false, true]),
+        recognizer.clone(),
+        publish,
+    );
+    worker
+        .run(CancellationToken::new(), reader("track", &["a", "b", "c"]))
+        .await;
+    assert_eq!(recognizer.opened.load(Ordering::SeqCst), 2);
+    tokio::time::sleep(RESULT_DRAIN_TIMEOUT * 2).await;
+    assert_eq!(
+        *frames.lock().unwrap(),
+        vec![cc_payload("track", "alice", "new", false)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_stop_interrupts_pending_publication_and_discards_queued_results() {
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let publish: Publish = Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let stop = stop.clone();
+        Box::pin(async move {
+            stop.cancel();
+            std::future::pending().await
+        })
+    });
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(res("partial", false)).unwrap();
+    tx.try_send(res("final", true)).unwrap();
+    let drain = read_results(rx, cancel, publish, "r".into(), "p".into(), "s".into());
+    tokio::time::timeout(Duration::from_secs(1), drain)
+        .await
+        .expect("stop must interrupt the publish");
+    assert!(tx.is_closed());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn session_stop_wins_when_a_pending_caption_becomes_writable() {
+    let cancel = CancellationToken::new();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let gate = ready.clone();
+    let (collect, frames) = collector();
+    let publish: Publish = Arc::new(move |payload| {
+        let gate = gate.clone();
+        let collect = collect.clone();
+        Box::pin(async move {
+            gate.notified().await;
+            collect(payload).await
+        })
+    });
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(res("pending", true)).unwrap();
+    let drain = read_results(
+        rx,
+        cancel.clone(),
+        publish,
+        "r".into(),
+        "p".into(),
+        "s".into(),
+    );
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    cancel.cancel();
+    ready.notify_one();
+    assert!(futures_util::poll!(&mut drain).is_ready());
+    assert!(frames.lock().unwrap().is_empty());
+}
+
 #[test]
 fn redact_token_scrubs_the_whole_jwt() {
     let (header, payload, sig) = (
@@ -321,12 +486,32 @@ async fn heartbeats_publish_on_cadence_and_stop_with_the_session() {
     assert_eq!(frames.len(), 5);
 }
 
+#[tokio::test(start_paused = true)]
+async fn stop_interrupts_a_stalled_heartbeat() {
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let publish: Publish = Arc::new(move |_| {
+        let stop = stop.clone();
+        Box::pin(async move {
+            stop.cancel();
+            std::future::pending().await
+        })
+    });
+    let heartbeats = publish_heartbeats(cancel.clone(), publish, "room".into(), HB_INTERVAL);
+    tokio::time::timeout(HB_INTERVAL * 2, heartbeats)
+        .await
+        .expect("stop must interrupt the heartbeat");
+    assert!(cancel.is_cancelled());
+}
+
 #[test]
 fn admission_bound_pins_the_headroom() {
     assert_eq!(track_admission_bound(4), 32);
     assert_eq!(track_admission_bound(1), 8);
     assert_eq!(track_admission_bound(0), 8);
     assert_eq!(track_admission_bound(-3), 8);
+    assert_eq!(track_admission_bound(i64::MAX / 8 + 1), 0);
+    assert_eq!(track_admission_bound(i64::MAX), 0);
 }
 
 fn pipeline(bound: usize, decoder_fails: bool) -> (RoomPipeline, Arc<AtomicUsize>) {

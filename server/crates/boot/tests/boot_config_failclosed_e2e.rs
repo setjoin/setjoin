@@ -121,6 +121,10 @@ fn legacy_edge_validation_does_not_require_stage_b_dsns() {
 
 #[test]
 fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
+    assert_eq!(
+        config(&[("DB_DSN", " \t ")]).validate_credentials(false),
+        Err("DB_DSN is required".into())
+    );
     let host = config(&[("DB_DSN", APP)]);
     for key in ["db.direct_dsn", "db.worker_dsn", "db.owner_dsn"] {
         assert_eq!(host.string(key), "");
@@ -145,13 +149,234 @@ fn host_settings_never_infer_credentials_or_accept_owner_overrides() {
         let settings = HostConfig::parse_ordered(&yaml, &[(key.into(), value.into())]).unwrap();
         assert!(settings.validate_runtime_dsns().is_err());
     }
-    let owner = HostConfig::parse_ordered(&format!("{yaml}  owner_dsn: null\n"), &[]).unwrap();
-    assert!(owner.validate_runtime_dsns().is_err());
+    for value in ["null", "{}", "{user: operator}"] {
+        let owner =
+            HostConfig::parse_ordered(&format!("{yaml}  owner_dsn: {value}\n"), &[]).unwrap();
+        assert_eq!(
+            owner.validate_runtime_dsns(),
+            Err("DB_OWNER_DSN must be absent from runtime units")
+        );
+    }
     let owner_only = config(&[("DB_OWNER_DSN", ""), ("DB_DSN", "")]);
     assert_eq!(
         owner_only.validate_runtime_dsns(),
         Err("DB_OWNER_DSN must be absent from runtime units")
     );
+}
+
+#[test]
+fn malformed_yaml_cannot_disable_worm_or_drop_a_scoped_secret() {
+    for (yaml, error) in [
+        ("worm:\n  mode: [compliance]", "WORM_MODE must be a string"),
+        (
+            "worm:\n  mode: {policy: compliance}",
+            "WORM_MODE must be a string",
+        ),
+        (
+            "worm:\n  mode: compliance\n  retention_days: {days: 3650}",
+            "WORM_RETENTION_DAYS must be a scalar",
+        ),
+        (
+            "worm:\n  mode: compliance\n  retention_days: null",
+            "WORM_RETENTION_DAYS must be a scalar",
+        ),
+        (
+            "approval:\n  link_secret: {}",
+            "scoped secret must be a string",
+        ),
+    ] {
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &[]).err().as_deref(),
+            Some(error)
+        );
+    }
+    let host = HostConfig::parse_ordered(
+        "worm:\n  mode: {}\n  retention_days: {}\napproval:\n  link_secret: {}",
+        &[
+            ("WORM_MODE".into(), "governance".into()),
+            ("WORM_RETENTION_DAYS".into(), "3650".into()),
+            ("APPROVAL_LINK_SECRET".into(), "ab".repeat(32)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(host.string("worm.mode"), "governance");
+    assert_eq!(host.string("worm.retention_days"), "3650");
+    assert!(host.boolean("worm.legal_hold_enabled"));
+    assert_eq!(*host.approval_link_root().unwrap().unwrap(), [0xab; 32]);
+}
+
+#[test]
+fn approval_links_reject_current_and_previous_token_keys() {
+    let http = Subsystems::parse("http").unwrap();
+    let root = "6b".repeat(32);
+    for name in [
+        "JWT_SECRET",
+        "JWT_MAIL_ATTACHMENT_SECRET",
+        "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
+        "JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET",
+        "MAIL_ATTACHMENT_TOKEN_SECRET",
+        "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
+        "DRIVE_NATIVE_TOKEN_SECRET",
+    ] {
+        for (key, reused) in [
+            ("k".repeat(32), true),
+            (root.clone(), true),
+            (root.to_ascii_uppercase(), true),
+            ("x".repeat(32), false),
+        ] {
+            let host = config(&[
+                ("DB_DSN", APP),
+                ("MINIO_ACCESS_KEY", "access"),
+                ("MINIO_SECRET_KEY", "secret"),
+                ("JWT_LINK_PROTECT_TOKEN_VERSION", "2"),
+                ("APPROVAL_LINK_SECRET", &root),
+                (name, &key),
+            ]);
+            if reused {
+                let error = host.validate_for(http).unwrap_err();
+                assert!(error.starts_with("APPROVAL_LINK_SECRET"), "{name}");
+                assert!(!error.contains(&key));
+            } else {
+                host.validate_for(http).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_yaml_policies_cannot_silently_select_defaults() {
+    let http = Subsystems::parse("http").unwrap();
+    let key = "x".repeat(32);
+    let env = [
+        ("DB_DSN".into(), APP.into()),
+        ("MINIO_ACCESS_KEY".into(), "access".into()),
+        ("MINIO_SECRET_KEY".into(), "secret".into()),
+    ];
+    for (section, field, valid) in [
+        ("crypto", "algorithm_profile", "standard"),
+        ("db", "encryption_key", key.as_str()),
+        ("audit", "hmac_key", key.as_str()),
+        ("jwt", "mail_attachment_secret", key.as_str()),
+        ("jwt", "mail_attachment_previous_secret", key.as_str()),
+        ("jwt", "link_protect_token_previous_secret", key.as_str()),
+        ("jwt", "link_protect_token_version", "2"),
+        ("s3", "endpoint", "storage.example.org"),
+        ("s3", "bucket", "archive"),
+        ("s3", "secure", "true"),
+        ("sandbox", "fail_mode", "closed"),
+        ("smime", "encrypt_algorithm", "aes-256-gcm"),
+    ] {
+        let name = format!("{section}_{field}").to_ascii_uppercase();
+        let mut overrides = env.to_vec();
+        overrides.push((name.clone(), valid.into()));
+        if field == "link_protect_token_previous_secret" {
+            overrides.push(("JWT_LINK_PROTECT_TOKEN_VERSION".into(), "2".into()));
+        }
+        for bad in ["{value: invalid}", "[invalid]", "null"] {
+            let yaml = format!("{section}:\n  {field}: {bad}\n");
+            let host = HostConfig::parse_ordered(&yaml, &env).unwrap();
+            assert_eq!(
+                host.validate_for(http),
+                Err(format!("{name} must be a scalar"))
+            );
+            let host = HostConfig::parse_ordered(&yaml, &overrides).unwrap();
+            assert_eq!(host.string(&format!("{section}.{field}")), valid);
+            host.validate_for(http).unwrap();
+        }
+    }
+}
+
+#[test]
+fn malformed_yaml_cannot_reset_boot_paths_or_drop_the_geoip_pin() {
+    for (section, field, valid) in [
+        ("config", "path", "custom.env".to_owned()),
+        ("geoip", "db_path", "operator.mmdb".to_owned()),
+        ("geoip", "db_sha256", "ab".repeat(32)),
+        ("tls", "cert", "server.pem".to_owned()),
+        ("tls", "key", "server.key".to_owned()),
+    ] {
+        let key = format!("{section}.{field}");
+        let name = format!("{section}_{field}").to_ascii_uppercase();
+        let overrides = [(name.clone(), valid.clone())];
+        for bad in ["{value: invalid}", "[invalid]", "null"] {
+            let yaml = format!("{section}:\n  {field}: {bad}\n");
+            assert_eq!(
+                HostConfig::parse_ordered(&yaml, &[]).err(),
+                Some(format!("{name} must be a scalar"))
+            );
+            let host = HostConfig::parse_ordered(&yaml, &overrides).unwrap();
+            assert_eq!(host.explicit(&key).as_ref(), Some(&valid));
+        }
+    }
+}
+
+#[test]
+fn identity_keyring_yaml_requires_scalars_after_overrides() {
+    let env = [
+        ("DB_DSN".into(), APP.into()),
+        ("JWT_SECRET".into(), "x".repeat(32)),
+        ("MINIO_ACCESS_KEY".into(), "access".into()),
+        ("MINIO_SECRET_KEY".into(), "secret".into()),
+    ];
+    for (field, valid) in [
+        ("config_secret_key", "ab".repeat(32)),
+        ("config_secret_key_version", "2".to_owned()),
+        ("config_secret_retiring_keys", "{}".to_owned()),
+    ] {
+        let name = format!("IDENTITY_{}", field.to_ascii_uppercase());
+        let mut overrides = env.to_vec();
+        overrides.push((name.clone(), valid.clone()));
+        for bad in ["{value: invalid}", "[invalid]", "null"] {
+            let yaml = format!("identity:\n  {field}: {bad}\n");
+            let host = HostConfig::parse_ordered(&yaml, &env).unwrap();
+            let fixed = HostConfig::parse_ordered(&yaml, &overrides).unwrap();
+            assert_eq!(fixed.string(&format!("identity.{field}")), valid);
+            for selection in ["auth", "workers"] {
+                let subsystems = Subsystems::parse(selection).unwrap();
+                assert_eq!(
+                    host.validate_for(subsystems),
+                    Err(format!("{name} must be a scalar"))
+                );
+                fixed.validate_for(subsystems).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn yaml_cannot_publish_a_second_value_for_a_validated_setting() {
+    let settings = [
+        ("DB_DSN".into(), APP.into()),
+        ("TLS_KEY".into(), "key".into()),
+    ];
+    for yaml in [
+        "db_dsn: ''",
+        "db_owner_dsn: null",
+        "db:\n  worker:\n    dsn: other",
+        "DB:\n  DIRECT_DSN: other",
+        "tls:\n  key_file: other",
+    ] {
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &settings).err().as_deref(),
+            Some("ambiguous startup environment setting")
+        );
+    }
+    let host = HostConfig::parse_ordered("db:\n  dsn: original", &settings).unwrap();
+    assert_eq!(host.explicit("db.dsn").as_deref(), Some(APP));
+}
+
+#[test]
+fn invalid_environment_entries_fail_before_installation() {
+    for yaml in [
+        "'invalid=name': value",
+        r#""invalid\0name": value"#,
+        r#"hostname: "invalid\0value""#,
+    ] {
+        assert_eq!(
+            HostConfig::parse_ordered(yaml, &[]).err().as_deref(),
+            Some("invalid startup environment name or value")
+        );
+    }
 }
 
 // Re-execute just this test so parallel tests never share a changed environment.
@@ -211,6 +436,157 @@ async fn invalid_runtime_settings_refuse_before_io_without_echoing_input() {
         let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(event, serde_json::json!({"level":"ERROR","msg":expected}));
     }
+}
+
+#[tokio::test]
+async fn legacy_bare_boot_requires_absent_or_empty_request_dsn() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "legacy_bare_boot_requires_absent_or_empty_request_dsn";
+    const INVALID: &str = "runtime database settings must be valid UTF-8";
+    if let Ok(case) = std::env::var(CHILD) {
+        let result = run_for_subsystems(Subsystems::parse("workers").unwrap(), true).await;
+        if case == "bare" {
+            assert!(result.is_ok());
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code, 1);
+            assert_eq!(err.message, INVALID);
+        }
+        return;
+    }
+    for case in [
+        "absent",
+        "empty",
+        "DB_DSN",
+        "DB_WORKER_DSN",
+        "DB_OWNER_DSN",
+        "DB_ENCRYPTION_KEY",
+        "AUDIT_HMAC_KEY",
+    ] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", NAME, "--nocapture"]).env_clear();
+        let bare = matches!(case, "absent" | "empty");
+        if bare {
+            child.env(CHILD, "bare");
+            if case == "empty" {
+                child.env("DB_DSN", "");
+            }
+        } else {
+            child
+                .env(CHILD, "refuse")
+                .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+                .env(case, OsString::from_vec(vec![0xff]));
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "child failed for {case}");
+        if bare {
+            assert!(output.stderr.is_empty());
+        } else {
+            let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn identity_keyring_rejects_non_unicode_before_io() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "identity_keyring_rejects_non_unicode_before_io";
+    const INVALID: &str = "runtime database settings must be valid UTF-8";
+    if let Ok(selection) = std::env::var(CHILD) {
+        let err = run_for_subsystems(Subsystems::parse(&selection).unwrap(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert_eq!(err.message, INVALID);
+        return;
+    }
+    for selection in ["auth", "workers"] {
+        for name in [
+            "IDENTITY_CONFIG_SECRET_KEY",
+            "IDENTITY_CONFIG_SECRET_KEY_VERSION",
+            "IDENTITY_CONFIG_SECRET_RETIRING_KEYS",
+        ] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env_clear()
+                .env(CHILD, selection)
+                .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+                .env(name, OsString::from_vec(vec![0xff]))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{selection} {name}");
+            let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_unicode_geoip_settings_preserve_operator_authority() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "non_unicode_geoip_settings_preserve_operator_authority";
+    if std::env::var_os(CHILD).is_some() {
+        let err = run_for_subsystems(Subsystems::parse("protocols").unwrap(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "database pool failed");
+        return;
+    }
+    for name in ["GEOIP_DB_PATH", "GEOIP_DB_SHA256"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+            .env("GEOIP_DB_PATH", "operator.mmdb")
+            .env(name, OsString::from_vec(vec![0xff; 256]))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains("download-cache path"));
+        if name == "GEOIP_DB_PATH" {
+            assert!(stderr.contains("operator-provided database"));
+        } else {
+            assert!(stderr.contains("invalid GEOIP_DB_SHA256 — country resolution NOT armed"));
+            assert!(!stderr.contains("without a digest pin"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn auth_rejects_non_unicode_config_path_before_io() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    const NAME: &str = "auth_rejects_non_unicode_config_path_before_io";
+    const INVALID: &str = "CONFIG_PATH must be valid UTF-8";
+    if std::env::var_os(CHILD).is_some() {
+        let err = run_for_subsystems(Subsystems::parse("auth").unwrap(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert_eq!(err.message, INVALID);
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env_clear()
+        .env(CHILD, "1")
+        .env("DB_DSN", "postgresql://app@db.example.org:invalid/mail")
+        .env("CONFIG_PATH", OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(event, serde_json::json!({"level":"ERROR","msg":INVALID}));
 }
 
 #[tokio::test]

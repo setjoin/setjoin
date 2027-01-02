@@ -7,8 +7,16 @@ function fmt(n: number): string {
 
 /** Total number of pages; never less than 1. */
 export function pageCount(total: number, pageSize: number): number {
-	if (pageSize <= 0) return 1;
-	return Math.max(1, Math.ceil(total / pageSize));
+	if (!validCount(total) || !validCount(pageSize)) return 1;
+	return Math.ceil(total / pageSize);
+}
+
+export function validCount(n: number): boolean {
+	return Number.isSafeInteger(n) && n > 0;
+}
+
+export function clampPage(page: number, pages: number): number {
+	return validCount(page) ? Math.min(page, pages) : 1;
 }
 
 export interface RangeBounds {
@@ -20,9 +28,10 @@ export interface RangeBounds {
 
 /** Inclusive 1-based bounds for the current page; an empty result has the empty flag set. */
 export function rangeBounds(page: number, pageSize: number, total: number): RangeBounds {
-	if (total <= 0) return { start: 0, end: 0, total: 0, empty: true };
-	const start = (page - 1) * pageSize + 1;
-	const end = Math.min(page * pageSize, total);
+	if (!validCount(total) || !validCount(pageSize)) return { start: 0, end: 0, total: 0, empty: true };
+	const current = clampPage(page, pageCount(total, pageSize));
+	const start = (current - 1) * pageSize + 1;
+	const end = Math.min(current * pageSize, total);
 	return { start, end, total, empty: false };
 }
 

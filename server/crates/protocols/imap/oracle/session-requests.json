@@ -436,12 +436,6 @@
   "transport": "plain",
   "steps": [
    {
-    "action": {
-     "kind": "sql",
-     "sql": "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) ON CONFLICT (key) DO UPDATE SET enabled=true"
-    }
-   },
-   {
     "request": "l1 LOGIN \"alice@imap3.test\" \"imap3-app-token-alice\"\r\n"
    },
    {
@@ -1148,12 +1142,6 @@
   "transport": "plain",
   "steps": [
    {
-    "action": {
-     "kind": "sql",
-     "sql": "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) ON CONFLICT (key) DO UPDATE SET enabled=true"
-    }
-   },
-   {
     "request": "l1 LOGIN \"alice@imap3.test\" \"imap3-app-token-alice\"\r\n"
    },
    {
@@ -1325,13 +1313,13 @@
     "request": "p12 APPEND Inbox (\\Seen {10}\r\n"
    },
    {
-    "request": "open paren\r\n"
+    "request": "p12b APPEND \"Project\" (\\Seen {4}\r\n"
    },
    {
     "request": "p13 APPEND Inbox \\Seen) {11}\r\n"
    },
    {
-    "request": "close paren\r\n"
+    "request": "p13b APPEND \"Project\" (\\Seen) (\\Draft) {4}\r\n"
    },
    {
     "request": "p14 APPEND Inbox {8}\r\n"
@@ -1379,7 +1367,7 @@
     "request": "q09 APPEND ( ) {5}\r\n"
    },
    {
-    "request": "12345\r\n"
+    "request": "q09b APPEND \"Project\" \"Inbox\" {5}\r\n"
    },
    {
     "request": "q10 APPEND Inbox 5}\r\n"
@@ -1391,7 +1379,7 @@
     "request": "q12 APPEND Inbox {1}{2}\r\n"
    },
    {
-    "request": "hi\r\n"
+    "request": "q12b APPEND Inbox \"Project\" {2}\r\n"
    },
    {
     "request": "q13 APPEND Inbox {+5}\r\n"
@@ -1534,12 +1522,6 @@
   "name": "append-membership-uid",
   "transport": "plain",
   "steps": [
-   {
-    "action": {
-     "kind": "sql",
-     "sql": "INSERT INTO feature_toggles(key,enabled) VALUES ('feature.imap_membership_uid',true) ON CONFLICT (key) DO UPDATE SET enabled=true"
-    }
-   },
    {
     "request": "l1 LOGIN \"alice@imap3.test\" \"imap3-app-token-alice\"\r\n"
    },

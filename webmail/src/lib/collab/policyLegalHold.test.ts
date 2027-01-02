@@ -55,6 +55,23 @@ describe('preservation and migration', () => {
 		expect(previewPolicyAction(released, deleter, remove, approved)).toBe('allowed');
 	});
 
+	it('blocks expiry, migration and reviewed deletion on incomplete coverage', () => {
+		const holds = [...released.holds];
+		holds.length = 2;
+		const ids = [8];
+		ids.length = 2;
+		for (const snapshot of [
+			{ ...released, holds },
+			{ ...released, affectedUserIds: ids },
+			{ ...released, holds: [{ ...released.holds[0], subjectIds: ids }] },
+		]) {
+			expect(retentionDisposition(snapshot)).toBe('stop');
+			expect(canMigrate([held, snapshot])).toBe(false);
+			expect(previewPolicyAction(snapshot, deleter, remove, approved)).toBe('denied');
+			expect(policyReport(snapshot, admin, null)).toBeNull();
+		}
+	});
+
 	it('honors the retention floor independently of the expiry schedule', () => {
 		const protectedRecord = { ...released, retainUntil: '2024-06-16' };
 		expect(retentionDisposition(protectedRecord)).toBe('retain');
@@ -143,6 +160,19 @@ describe('policy scope and independent review', () => {
 		expect(Object.isFrozen(summary)).toBe(true);
 		expect(policyReport(held, { ...reviewer, reportFields: ['caseId'] }, 31))
 			.toStrictEqual({ caseId: 31 });
+	});
+
+	it('never matches permissions, case IDs or report fields by substring', () => {
+		const wrongCase = { ...officer, caseIds: '131' } as unknown as PolicyActor;
+		const wrongPermission = { ...officer, permissions: 'cannot-investigate' } as unknown as PolicyActor;
+		for (const actor of [wrongCase, wrongPermission]) {
+			expect(previewPolicyAction(held, actor, investigate)).toBe('denied');
+			expect(policyReport(held, actor, 31)).toBeNull();
+		}
+		const wrongFields = { ...officer, reportFields: 'caseIds' } as unknown as PolicyActor;
+		expect(policyReport(held, wrongFields, 31)).toBeNull();
+		const review = { ...approval(officer, exportRequest), reviewer: { ...reviewer, caseIds: wrongCase.caseIds } };
+		expect(previewPolicyAction(held, officer, exportRequest, review)).toBe('denied');
 	});
 
 	it('does not imply delete, investigation or export from another grant', () => {

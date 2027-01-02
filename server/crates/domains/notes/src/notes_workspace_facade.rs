@@ -157,6 +157,9 @@ impl NotesWorkspace {
 
     /// The only input to shared search is the authorized canonical projection.
     pub fn shared_index(&self, access: &LiveAccess) -> Result<SharedIndexDoc, RecoveryError> {
+        if access.protection != crate::recovery::Protection::Open {
+            return Err(RecoveryError::Unavailable);
+        }
         let page = self.current(access)?;
         Ok(SharedIndexDoc::from_page(page.title, page.search_text))
     }
@@ -344,48 +347,13 @@ impl NotesWorkspace {
     /// validates again and SQL classifies or quarantines individual records.
     /// No raw record or source metadata is returned for indexing.
     pub fn preflight_outlook(raw: &[u8]) -> Result<OutlookBatch, NotesError> {
-        if raw.len() > IMPORT_BODY_LIMIT {
-            return Err(NotesError::DocumentTooLarge);
-        }
-        let body: Value =
-            setjoin_contracts::json::parse_json(raw).map_err(|_| NotesError::InvalidRequest)?;
-        outlook_import::check_json(&body, 1)?;
-        let fields = body.as_object().ok_or(NotesError::InvalidRequest)?;
-        if fields.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "targetMode" | "items" | "targetNotebookId" | "targetSectionId"
-            )
-        }) {
-            return Err(NotesError::InvalidRequest);
-        }
-        match body.get("targetMode").and_then(Value::as_str) {
-            Some("quick_notes") if fields.len() == 2 => {}
-            Some("section") => {
-                for key in ["targetNotebookId", "targetSectionId"] {
-                    crate::parse_uuid(
-                        fields
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .ok_or(NotesError::InvalidRequest)?,
-                    )?;
-                }
-            }
-            _ => return Err(NotesError::InvalidRequest),
-        }
-        let items = fields
+        // Formatting and quarantine escaping can expand a record past the
+        // staging limits even when the original package fits.
+        let body = outlook_import::validate(outlook_import::Action::BatchCreate, raw)?;
+        let items = body
             .get("items")
             .and_then(Value::as_array)
-            .filter(|items| (1..=MAX_IMPORT_ITEMS).contains(&items.len()))
             .ok_or(NotesError::InvalidRequest)?;
-        let mut budget = IMPORT_BODY_LIMIT;
-        for item in items {
-            let bytes = serde_json::to_vec(item).map_err(|_| NotesError::InvalidDocument)?;
-            if bytes.len() > CONTENT_BYTES_MAX {
-                return Err(NotesError::DocumentTooLarge);
-            }
-            charge(&mut budget, bytes.len())?;
-        }
         Ok(OutlookBatch {
             items: items.len(),
             package_sha256: Sha256::digest(raw).into(),
@@ -573,6 +541,24 @@ mod tests {
         }
         live.grants.clear();
         assert!(workspace.shared_index(&live).is_err());
+    }
+
+    #[test]
+    fn personal_unlock_allows_page_access_but_not_shared_indexing() {
+        let mut live = access(PageId::SharedCopy([1; 16]));
+        let mut page = revision(1, draft(Visibility::Shared, "Protected"));
+        page.grants.insert(9, Role::Reader);
+        live.grants.clone_from(&page.grants);
+        let workspace = NotesWorkspace::load(live.key, &[page]).unwrap();
+        for actor in [live.key.owner, 9] {
+            live.actor = actor;
+            live.protection = Protection::UnlockedFor(actor);
+            assert!(workspace.checkpoint(&live).is_ok());
+            assert!(matches!(
+                workspace.shared_index(&live),
+                Err(RecoveryError::Unavailable)
+            ));
+        }
     }
 
     #[test]

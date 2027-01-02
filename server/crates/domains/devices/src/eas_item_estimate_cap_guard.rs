@@ -137,6 +137,7 @@ pub struct Guard<'a> {
     closed: Option<Denial>,
     last_now: i64,
     floors: HashMap<&'a str, SyncKey>,
+    key_owners: HashMap<u64, &'a str>,
 }
 
 impl<'a> Guard<'a> {
@@ -149,6 +150,7 @@ impl<'a> Guard<'a> {
             closed: None,
             last_now: 0,
             floors: HashMap::new(),
+            key_owners: HashMap::new(),
         })
     }
 
@@ -230,6 +232,10 @@ impl<'a> Guard<'a> {
             request.check(cursor.current, policy.max_filter)?;
             if !issued.insert(cursor.current.0)
                 || self
+                    .key_owners
+                    .get(&cursor.current.0)
+                    .is_some_and(|&owner| owner != id)
+                || self
                     .floors
                     .get(id)
                     .is_some_and(|old| old.0 > cursor.current.0)
@@ -255,8 +261,14 @@ impl<'a> Guard<'a> {
         self.floors
             .try_reserve(additional)
             .map_err(|_| Denial::Capacity)?;
+        self.key_owners
+            .try_reserve(pending.len())
+            .map_err(|_| Denial::Capacity)?;
         for (id, key) in pending {
-            self.floors.insert(id, key);
+            if let Some(old) = self.floors.insert(id, key) {
+                self.key_owners.remove(&old.0);
+            }
+            self.key_owners.insert(key.0, id);
         }
         self.last_now = now;
         Ok(())
@@ -661,6 +673,30 @@ mod tests {
         }
         assert_eq!(one(&mut g, "sent", 2, 2), Ok(()));
         assert_eq!(one(&mut g, "in", u64::MAX, 2), Ok(()));
+    }
+
+    #[test]
+    fn separate_estimates_cannot_assign_one_sync_key_to_two_folders() {
+        let mut g = Guard::new(binding()).unwrap();
+        assert_eq!(one(&mut g, "in", 7, 1), Ok(()));
+        assert_eq!(one(&mut g, "sent", 7, 2), Err(Denial::InvalidSyncKey));
+        assert_eq!(one(&mut g, "sent", 4, 1), Ok(()));
+        assert_eq!(
+            g.admit(
+                device(),
+                access(),
+                POLICY,
+                &[request("in", 9), request("sent", 7)],
+                &[cursor("in", 9), cursor("sent", 7)],
+                3
+            ),
+            Err(Denial::InvalidSyncKey)
+        );
+        assert_eq!(one(&mut g, "in", 7, 1), Ok(()));
+        assert_eq!(one(&mut g, "sent", 4, 1), Ok(()));
+        assert_eq!(one(&mut g, "in", 9, 2), Ok(()));
+        assert_eq!(one(&mut g, "sent", 9, 3), Err(Denial::InvalidSyncKey));
+        assert_eq!(g.key_owners.len(), 2);
     }
 
     #[test]

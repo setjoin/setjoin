@@ -103,15 +103,19 @@ export async function enablePushNotifications(): Promise<PushPermissionState> {
 	if (permission === 'default') {
 		permission = await Notification.requestPermission();
 	}
+	login.throwIfAborted();
 	if (permission !== 'granted') return permission === 'denied' ? 'denied' : 'not-asked';
 
 	const { vapid_public_key: vapidKey } = await typedFetch<{ vapid_public_key: string }>(
 		'/auth/push/vapid-key',
-		{ onError: () => 'push not configured on this server' },
+		{ signal: login, onError: () => 'push not configured on this server' },
 	);
 
+	login.throwIfAborted();
 	const registration = await navigator.serviceWorker.ready;
+	login.throwIfAborted();
 	let subscription = await registration.pushManager.getSubscription();
+	login.throwIfAborted();
 	if (!subscription) {
 		subscription = await registration.pushManager.subscribe({
 			userVisibleOnly: true,
@@ -120,6 +124,7 @@ export async function enablePushNotifications(): Promise<PushPermissionState> {
 			// parametrization doesn't line up here.
 			applicationServerKey: urlBase64ToUint8Array(vapidKey) as BufferSource,
 		});
+		login.throwIfAborted();
 	}
 
 	await httpRequest('/auth/device/register', {
@@ -171,14 +176,18 @@ export async function registerNativePush(): Promise<boolean> {
 	if (!provider) return false;
 
 	try {
+		const login = mailLoginSignal();
 		const native = getNative();
 		const pushToken = await native.pushRegister();
+		login.throwIfAborted();
 		if (!pushToken) return false; // permission denied / token not captured yet
 
 		const devicePublicKey = await native.pushDevicePublicKey();
+		login.throwIfAborted();
 		if (!devicePublicKey) return false; // vault locked — no key to register
 
 		await httpRequest('/auth/device/register', {
+			signal: login,
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
@@ -189,7 +198,7 @@ export async function registerNativePush(): Promise<boolean> {
 			}),
 			loginRedirect: null,
 		});
-		return true;
+		return !login.aborted;
 	} catch {
 		return false;
 	}

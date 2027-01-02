@@ -45,19 +45,19 @@ impl State {
         if self.selected {
             lines.push(CLOSED.into());
         }
-        // Pinned tag metadata from seed.sql. There are no messages in Gap.
+        // seed.sql pins nonzero counters but creates no message memberships.
         let folder = mailbox
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(mailbox);
         let meta = match folder {
             "Inbox" if self.user == Some(9343019) => Some((0, 1000, 1)),
-            "Inbox" | "INBOX" | "inbox" => Some((3, 1111, 7)),
+            "Inbox" | "INBOX" | "inbox" => Some((0, 1111, 7)),
             "Sent" => Some((0, 2222, 1)),
             "[Gmail]/Trash" => Some((0, 3333, 9)),
-            "Project" => Some((5, 4444, 12)),
+            "Project" => Some((0, 4444, 12)),
             "Gap" => Some((0, 5555, 1)),
-            "GinaPrivate" if self.user == Some(9343016) => Some((1, 7777, 2)),
+            "GinaPrivate" if self.user == Some(9343016) => Some((0, 7777, 2)),
             _ => None,
         };
         self.selected = meta.is_some();
@@ -213,7 +213,8 @@ fn command(name: &str, line: &str, state: &mut State, fx: &mut Effects) -> Vec<S
                 success(tag, &verb),
             ]
         }
-        "NOOP" | "ENABLE" | "ID" | "LSUB" | "SUBSCRIBE" | "UNSUBSCRIBE" => success(tag, &verb),
+        "ENABLE" if !state.authenticated => format!("{tag} {NO_AUTH}"),
+        "NOOP" | "ID" | "LSUB" | "SUBSCRIBE" | "UNSUBSCRIBE" => success(tag, &verb),
         "BOGUS" => format!("{tag} BAD Command not implemented"),
         "STARTTLS" if state.secure => format!("{tag} BAD TLS is already active"),
         "STARTTLS" if state.authenticated => {

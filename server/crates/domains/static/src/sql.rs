@@ -57,7 +57,7 @@ pub const METRICS_IDENTITY: SqlContract = SqlContract {
  (SELECT count(*) FROM identity_source_inbox WHERE state IN ('pending','quarantined')), \
  (SELECT count(*) FROM identity_source_inbox WHERE state='quarantined'), \
  (SELECT count(*) FROM identity_match_candidates WHERE status IN ('pending','deferred')), \
- (SELECT count(*) FROM identity_transitions WHERE state NOT IN ('completed','rolled_back')), \
+ (SELECT count(*) FROM identity_transitions WHERE state NOT IN ('completed','rolled_back','cancelled','expired')), \
  (SELECT count(*) FROM identity_transition_effects WHERE state<>'completed'), \
  (SELECT count(*) FROM identity_read_cohort), \
  (SELECT count(*) FROM identity_sync_log WHERE source_id IS NOT NULL), \

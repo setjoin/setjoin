@@ -236,15 +236,7 @@ fn strong_signature(algorithm: &AlgorithmIdentifier<'_>) -> bool {
                 mgf.mgf == oid! {1.2.840.113549.1.1.8} && mgf.hash == *pss.hash_algorithm_oid()
             });
     }
-    [
-        ids::OID_PKCS1_SHA256WITHRSA,
-        ids::OID_PKCS1_SHA384WITHRSA,
-        ids::OID_PKCS1_SHA512WITHRSA,
-        ids::OID_SIG_ECDSA_WITH_SHA256,
-        ids::OID_SIG_ECDSA_WITH_SHA384,
-        ids::OID_SIG_ECDSA_WITH_SHA512,
-    ]
-    .contains(&algorithm.algorithm)
+    crate::key_usage_constraint_guard::sha2_rsa_pkcs1_or_ecdsa(algorithm)
 }
 
 #[cfg(test)]
@@ -496,6 +488,69 @@ mod tests {
     }
 
     #[test]
+    fn pin_extraction_requires_whole_octets_for_public_keys() {
+        let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
+        for algorithm in ["1.3.101.112", "1.3.101.110"] {
+            let alg = seq(&[&id(algorithm)]);
+            let key = [0x42; 32];
+            let valid = fixture(1, &seq(&[&alg, &bits(&key)]), &signature);
+            assert!(CertificatePins::from_der(&valid).is_ok());
+            let partial = BitStringRef::new(1, &key).unwrap().to_der().unwrap();
+            let der = fixture(1, &seq(&[&alg, &partial]), &signature);
+            assert_eq!(
+                CertificatePins::from_der(&der),
+                Err(TrustError::InvalidCertificate)
+            );
+        }
+    }
+
+    #[test]
+    fn pin_extraction_rejects_trailing_fields_in_public_keys() {
+        let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
+        let rsa = id("1.2.840.113549.1.1.1");
+        let algorithm = seq(&[&rsa, b"\x05\x00"]);
+        let n = UintRef::new(&[0xff; 256]).unwrap().to_der().unwrap();
+        let e = 65537u32.to_der().unwrap();
+        let key = seq(&[&n, &e]);
+        let cert = |spki: &[u8]| fixture(1, spki, &signature);
+        let valid = cert(&seq(&[&algorithm, &bits(&key)]));
+        assert!(CertificatePins::from_der(&valid).is_ok());
+        assert!(crate::first_certificate_encrypt_capable(
+            crate::encode_pem(&valid).as_bytes()
+        ));
+        for spki in [
+            seq(&[&seq(&[&rsa, b"\x05\x00\x05\x00"]), &bits(&key)]),
+            seq(&[&algorithm, &bits(&key), &e]),
+            seq(&[&algorithm, &bits(&seq(&[&n, &e, &e]))]),
+            seq(&[&algorithm, &bits(&[key, e].concat())]),
+        ] {
+            let der = cert(&spki);
+            assert_eq!(
+                CertificatePins::from_der(&der),
+                Err(TrustError::InvalidCertificate)
+            );
+            assert!(!crate::first_certificate_encrypt_capable(
+                crate::encode_pem(&der).as_bytes()
+            ));
+        }
+    }
+
+    #[test]
+    fn dsa_parameters_and_public_value_must_be_consumed_exactly() {
+        let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
+        let dsa = id("1.2.840.10040.4.1");
+        let params = b"\x02\x01\x17\x02\x01\x0b\x02\x01\x02";
+        let y = b"\x02\x01\x04";
+        let accepts = |params: &[u8], key: &[u8]| {
+            let spki = seq(&[&seq(&[&dsa, &seq(&[params])]), &bits(key)]);
+            crate::certificate::accepts_der(&fixture(1, &spki, &signature))
+        };
+        assert!(accepts(params, y));
+        assert!(!accepts(&[params.as_slice(), y].concat(), y));
+        assert!(!accepts(params, &y.repeat(2)));
+    }
+
+    #[test]
     fn reissuance_requires_an_explicit_spki_only_pin_in_one_slot() {
         let signature = seq(&[&id("1.2.840.113549.1.1.11"), b"\x05\x00"]);
         let old_key = rsa_spki(&[0xff; 256]);
@@ -551,6 +606,24 @@ mod tests {
         assert_eq!(
             profile(&spki, &signature),
             Err(TrustError::WeakOrUnsupportedKey)
+        );
+    }
+
+    #[test]
+    fn matching_pins_still_require_valid_signature_parameters() {
+        let spki = rsa_spki(&[0xff; 256]);
+        for suffix in [2, 3, 4] {
+            let ec = id(&format!("1.2.840.10045.4.3.{suffix}"));
+            assert_eq!(profile(&spki, &seq(&[&ec])), Ok(MatchedPin::Current));
+            assert_eq!(
+                profile(&spki, &seq(&[&ec, b"\x05\x00"])),
+                Err(TrustError::WeakOrUnsupportedSignature)
+            );
+        }
+        let rsa = id("1.2.840.113549.1.1.12");
+        assert_eq!(
+            profile(&spki, &seq(&[&rsa, b"\x02\x01\x01"])),
+            Err(TrustError::WeakOrUnsupportedSignature)
         );
     }
 

@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts" generics="T extends Record<string, unknown>">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { t, formatNumber } from '$lib/i18n';
 	import Button from './Button.svelte';
 	import Checkbox from './Checkbox.svelte';
@@ -31,7 +32,7 @@
 		selectedKeys,
 		onSelectionChange,
 		totalCount,
-		allMatchingSelected = false,
+		allMatchingSelected: allMatchingOptIn = false,
 		onSelectAllMatching,
 		toolbar,
 		batchActions,
@@ -72,9 +73,30 @@
 		scrollLabel?: string;
 	} = $props();
 
-	let internalSelected = $state<Set<string>>(new Set());
+	const allMatchingSelected = $derived(allMatchingOptIn === true);
+	let internalSelected = $state.raw<Set<string>>(new SvelteSet<string>());
+	let scrollRegion = $state<HTMLDivElement>();
 	let headerSelectWrap = $state<HTMLElement | undefined>(undefined);
 	let lastSelectionTrigger: HTMLInputElement | null = null;
+
+	let prevKey: (T | undefined)[] = [];
+	$effect.pre(() => {
+		const key = selectable && !rowKey && selectedKeys === undefined
+			? rows.map((row) => row['id'] == null ? row : undefined)
+			: [];
+		untrack(() => {
+			let next: SvelteSet<string> | undefined;
+			for (let i = 0; i < Math.max(prevKey.length, key.length); i++) {
+				if (prevKey[i] === key[i] || !internalSelected.has(String(i))) continue;
+				next ??= new SvelteSet(internalSelected);
+				next.delete(String(i));
+			}
+			prevKey = key;
+			if (!next) return;
+			internalSelected = next;
+			if (selectedKeys === undefined && !allMatchingSelected) onSelectionChange?.(next, 'page');
+		});
+	});
 
 	function getRowKey(row: T, index: number): string {
 		if (rowKey) return rowKey(row);
@@ -93,25 +115,34 @@
 
 	const activeSelectedKeys = $derived(selectedKeys ?? internalSelected);
 	const pageKeys = $derived(rows.map((row, idx) => getRowKey(row, idx)));
+	const ambiguousKeys = $derived(selectable && new SvelteSet(pageKeys).size !== pageKeys.length);
 	const selectAllState = $derived(
-		selectable
+		selectable && !ambiguousKeys && pageKeys.length > 0
 			? allMatchingSelected
 				? 'all'
 				: computeSelectAllState(pageKeys, activeSelectedKeys)
 			: 'none'
 	);
 	const selectionScope = $derived<SelectionScope>(allMatchingSelected ? 'all' : 'page');
-	const displaySelectedCount = $derived(
-		allMatchingSelected && totalCount != null ? totalCount : activeSelectedKeys.size
+	const matchingCount = $derived(
+		totalCount != null && Number.isSafeInteger(totalCount) && totalCount > 0 && totalCount >= rows.length
+			? totalCount
+			: undefined
 	);
-	const hasSelection = $derived(selectable && displaySelectedCount > 0);
+	const displaySelectedCount = $derived(
+		ambiguousKeys ? undefined : allMatchingSelected ? matchingCount : activeSelectedKeys.size
+	);
+	const hasSelection = $derived(selectable && (allMatchingSelected || activeSelectedKeys.size > 0));
+	const selectionLabel = $derived(
+		hasSelection && displaySelectedCount != null
+			? t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) })
+			: ''
+	);
 	const showToolbarSlot = $derived(Boolean(toolbar) || selectable);
 	const showCrossPageBanner = $derived(
-		selectable &&
-			(allMatchingSelected || selectAllState === 'all') &&
-			rows.length > 0 &&
-			totalCount != null &&
-			totalCount > rows.length &&
+		selectAllState === 'all' &&
+			matchingCount != null &&
+			matchingCount > rows.length &&
 			Boolean(onSelectAllMatching)
 	);
 
@@ -122,10 +153,12 @@
 		onSelectionChange?.(next, scope);
 	}
 
+	// Only selection updates commit a toggle. Restore the native check while the caller decides.
 	function handleToggleAllPage(e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
+		e.currentTarget.checked = selectAllState === 'all';
 		if (allMatchingSelected) {
-			updateSelection(new Set(), 'page');
+			updateSelection(new SvelteSet<string>(), 'page');
 			return;
 		}
 		const next = togglePageSelection(pageKeys, activeSelectedKeys);
@@ -134,7 +167,8 @@
 
 	function handleToggleRow(key: string, e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
-		const base = allMatchingSelected ? new Set(pageKeys) : activeSelectedKeys;
+		const base = allMatchingSelected ? new SvelteSet(pageKeys) : activeSelectedKeys;
+		e.currentTarget.checked = base.has(key);
 		const next = toggleRowSelection(base, key);
 		updateSelection(next, 'page');
 	}
@@ -142,23 +176,30 @@
 	function restoreSelectionFocus() {
 		const headerInput = headerSelectWrap?.querySelector<HTMLInputElement>('input[type="checkbox"]');
 		const target =
-			lastSelectionTrigger && lastSelectionTrigger.isConnected ? lastSelectionTrigger : headerInput;
+			lastSelectionTrigger?.isConnected && !lastSelectionTrigger.disabled ? lastSelectionTrigger : headerInput;
+		if (target?.disabled) {
+			scrollRegion?.focus();
+			return;
+		}
 		target?.focus();
 	}
 
 	function clearSelection(options?: { restoreFocus?: boolean }) {
-		updateSelection(new Set(), 'page');
+		updateSelection(new SvelteSet<string>(), 'page');
 		if (options?.restoreFocus) {
 			restoreSelectionFocus();
 		}
 	}
 
 	function handleBatchKeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopPropagation();
-			clearSelection({ restoreFocus: true });
-		}
+		if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		// Nested popups handle Escape on the shared document stack.
+		if (!(e.target instanceof Element)) return;
+		const owner = e.target.closest('[role="menu"], [role="dialog"], [data-batch-toolbar]');
+		if (owner !== e.currentTarget) return;
+		e.preventDefault();
+		e.stopPropagation();
+		clearSelection({ restoreFocus: true });
 	}
 
 	function handleSort(col: TableColumn) {
@@ -171,7 +212,7 @@
 {#if showToolbarSlot}
 	{#if selectable}
 		<span class="sr-only" role="status" aria-live="polite" data-selection-live="true">
-			{hasSelection ? t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) }) : ''}
+			{selectionLabel}
 		</span>
 	{/if}
 	<div class="sj-table__toolbar-slot">
@@ -186,10 +227,10 @@
 				onkeydown={handleBatchKeydown}
 			>
 				<span class="sj-table__batch-count">
-					{t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) })}
+					{selectionLabel}
 				</span>
 				<div class="sj-table__batch-actions">
-					{#if batchActions}
+					{#if batchActions && displaySelectedCount != null}
 						{@render batchActions({
 							count: displaySelectedCount,
 							scope: selectionScope,
@@ -237,9 +278,10 @@
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
 	class="sj-table-scroll"
+	bind:this={scrollRegion}
 	role="region"
 	tabindex="0"
-	aria-label={scrollLabel ?? t('table.scrollRegion')}
+	aria-label={scrollLabel?.trim() || t('table.scrollRegion')}
 >
 	<table class="sj-table">
 		<thead>
@@ -248,7 +290,8 @@
 					<th class="sj-table__select-col" aria-label={t('table.selectAllPage')}>
 						<div class="sj-table__select-wrap" bind:this={headerSelectWrap}>
 							<Checkbox
-								checked={selectAllState === 'all'}
+								disabled={ambiguousKeys || pageKeys.length === 0}
+								bind:checked={() => selectAllState === 'all', () => undefined}
 								indeterminate={selectAllState === 'some'}
 								ariaLabel={t('table.selectAllPage')}
 								onchange={handleToggleAllPage}
@@ -280,9 +323,9 @@
 			</tr>
 		</thead>
 		<tbody>
-			{#each rows as row, i (rowKey ? rowKey(row) : selectable ? getRowKey(row, i) : i)}
-				{@const key = getRowKey(row, i)}
-				{@const selected = selectable && (allMatchingSelected || activeSelectedKeys.has(key))}
+			{#each rows as row, i ((rowKey || selectable) && !ambiguousKeys ? pageKeys[i] : i)}
+				{@const key = pageKeys[i]}
+				{@const selected = selectable && !ambiguousKeys && (allMatchingSelected || activeSelectedKeys.has(key))}
 				{@const extraClass = rowClass?.(row) || ''}
 				<tr
 					class={extraClass || undefined}
@@ -292,7 +335,8 @@
 					{#if selectable}
 						<td class="sj-table__select-col">
 							<Checkbox
-								checked={selected}
+								disabled={ambiguousKeys}
+								bind:checked={() => selected, () => undefined}
 								ariaLabel={t('table.selectRow', { label: getRowLabel(row, i) })}
 								onchange={(e) => handleToggleRow(key, e)}
 							/>

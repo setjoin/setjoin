@@ -77,6 +77,7 @@ use tokio_postgres::Client;
 
 const POX: &str = "/Autodiscover/Autodiscover.xml";
 const EWS: &str = "/EWS/Exchange.asmx";
+const BEARER: &str = r#"Bearer realm="mailserver""#;
 const DN: &str = "/o=Lab/cn=Recipients/cn=Owner";
 const SERVICES: Endpoints<'static> = Endpoints {
     server: "mail.example.org",
@@ -98,7 +99,8 @@ static BOOK: AddressList<'static> = AddressList {
         filename: "full.lzx",
         bytes: &[
             3, 0, 0, 0, 1, 0, 0, 0, 32, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0,
-            0, 0, 0, 0, 32, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0,
+            // Stored block CRC 0x332b_b191 over little-endian words [32, 7, 1, 4].
+            0x91, 0xb1, 0x2b, 0x33, 32, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0,
         ],
     },
     diffs: &[],
@@ -224,6 +226,18 @@ impl Lab {
         Self::bound(db, tx, account, principal, email, credential)
     }
 
+    fn transport_scope(tenant: i64, mailbox: MailboxId) -> transport::Scope<'static> {
+        transport::Scope {
+            context: nspi::SessionContext::new(
+                tenant,
+                "team",
+                i128::from(mailbox.get()).to_le_bytes(),
+            )
+            .unwrap(),
+            abp_id: BOOK.abp_id,
+        }
+    }
+
     // Separate device and bound NSPI session per mailbox, even when the
     // authenticated actor and the database session are the same.
     fn bound(
@@ -245,15 +259,7 @@ impl Lab {
         else {
             panic!("expected an active partnership")
         };
-        let scope = transport::Scope {
-            context: nspi::SessionContext::new(
-                account.domain,
-                "team",
-                i128::from(principal.mailbox().get()).to_le_bytes(),
-            )
-            .unwrap(),
-            abp_id: BOOK.abp_id,
-        };
+        let scope = Self::transport_scope(account.domain, principal.mailbox());
         let session = transport::Session::new(&principal, scope).unwrap();
         Self {
             db,
@@ -729,7 +735,7 @@ impl EwsHost for Lab {
         &self,
         _: &MutateCapability,
         _: &[items::Mutation<'_>],
-    ) -> Result<batch::Outcomes, DispatchError> {
+    ) -> Result<batch::BatchResults, DispatchError> {
         panic!("unexpected mutation")
     }
     fn delegate_scope(
@@ -834,7 +840,15 @@ fn pox(email: &str) -> Request<Body> {
 async fn discovery(lab: &Lab) {
     let anonymous = gateway::AuthAuthorityProtocolHost::new(None);
     let reply = gateway::dispatch(&lab.router, &anonymous, pox(&lab.email), &context()).await;
-    assert!(reply.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(
+        reply
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .count(),
+        1
+    );
+    assert_eq!(reply.headers()[header::WWW_AUTHENTICATE], BEARER);
     denial(reply, StatusCode::UNAUTHORIZED).await;
     let bytes = success(lab.request(pox(&lab.email)).await).await;
     let xml = std::str::from_utf8(&bytes).unwrap();
@@ -863,7 +877,19 @@ async fn discovery(lab: &Lab) {
         assert_eq!(json, json!({"Protocol": protocol, "Url": url}));
     }
     let foreign = lab.request(pox("other@example.org")).await;
-    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        foreign.headers()[header::CONTENT_TYPE],
+        "text/xml; charset=utf-8"
+    );
+    assert_eq!(foreign.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = success(foreign).await;
+    let xml = std::str::from_utf8(&bytes).unwrap();
+    assert!(xml.contains("<ErrorCode>500</ErrorCode>"));
+    assert!(!xml.contains(['@', '&']));
+    assert!(!xml.contains(SERVICES.server));
+    assert!(!xml.contains("<DisplayName>"));
+    assert!(!xml.contains("<Account>"));
+    assert!(!xml.contains("<Protocol"));
 }
 
 fn node(page: u8, tag: u8, children: Vec<Node<'_>>) -> Node<'_> {
@@ -968,6 +994,8 @@ async fn attachments(lab: &Lab, to: &str) {
 async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
     let db = &lab.db;
     let user = lab.account.user;
+    let mailbox = MailboxId::new(shared).unwrap();
+    let read = find("Delegated");
     assert_eq!(
         db.execute(
             "INSERT INTO mailbox_delegates(mailbox_id,user_id,granted_by,permission)
@@ -978,8 +1006,43 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
         .unwrap(),
         1
     );
-    let delegate = lab.live(MailboxId::new(shared).unwrap()).await.unwrap();
+    let send_only = lab.live(mailbox).await.unwrap();
+    assert!(send_only.require_send_as().is_ok());
+    assert!(matches!(
+        send_only.require_read(),
+        Err(PrincipalError::Forbidden(_))
+    ));
+    let scope = Lab::transport_scope(lab.account.domain, mailbox);
+    assert!(matches!(
+        transport::Session::new(&send_only, scope),
+        Err(StatusCode::FORBIDDEN)
+    ));
+    let refused = lab.ews(&send_only, &read).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::WWW_AUTHENTICATE));
+    let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+    let fault = std::str::from_utf8(&bytes).unwrap();
+    assert!(fault.contains("<e:ResponseCode>ErrorAccessDenied</e:ResponseCode>"));
+    assert!(!fault.contains("<t:ItemId"));
+
+    // Re-mint the principal only after a distinct read grant is visible to
+    // the app pool. The earlier send-only principal remains restricted.
+    assert_eq!(
+        db.execute(
+            "INSERT INTO mailbox_delegates(mailbox_id,user_id,granted_by,permission)
+             VALUES($1,$2,$2,'read')",
+            &[&shared, &user]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let delegate = lab.live(mailbox).await.unwrap();
     assert_eq!(delegate.actor(), lab.principal.actor());
+    assert!(send_only.require_read().is_err());
+    assert!(delegate.require_send_as().is_ok());
+    assert!(delegate.require_read().is_ok());
+    assert!(delegate.require_mutate().is_err());
     assert!(delegate.require_owner().is_err());
     let delegated = Lab::bound(
         db.clone(),
@@ -991,35 +1054,58 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
     );
     bind_and_check_routes(&delegated).await;
     let xml = send(email, &lab.email, "Delegated", None);
-    let read = find("Delegated");
     db.batch_execute("BEGIN").await.unwrap();
     lab.submit(&delegate, &xml).await;
-    let id: i64 = db
+    let receipt = db
         .query_one(
-            "SELECT m.id FROM messages m JOIN mailbox_audit_log a
-         ON a.mailbox_id=m.mailbox_id AND a.message_id=m.id
-         WHERE m.mailbox_id=$1 AND a.actor_user_id=$2 AND a.action='delegated_send'
-         AND m.from_addr=$3 AND m.subject='Delegated'",
+            "SELECT m.id, (a.details->>'delegate_message_id')::bigint, m.message_id
+             FROM messages m JOIN mailbox_audit_log a
+               ON a.mailbox_id=m.mailbox_id AND a.message_id=m.id AND a.occurred_at=m.received_at
+             JOIN mailbox_delegates d ON d.mailbox_id=a.mailbox_id AND d.user_id=a.actor_user_id
+               AND d.permission='send_as' AND d.grant_instance::text=a.details->>'grant_instance'
+             WHERE m.mailbox_id=$1 AND a.actor_user_id=$2 AND a.action='delegated_send'
+               AND m.from_addr=$3 AND m.subject='Delegated'
+               AND a.details->>'mode'='send_as' AND a.details->>'policy'='both'
+               AND a.details->>'wire_message_id'=m.message_id
+               AND (a.details->>'shared_message_id')::bigint=m.id
+               AND (a.details->>'canonical_message_id')::bigint=m.id
+               AND (a.details->>'canonical_mailbox_id')::bigint=m.mailbox_id",
             &[&shared, &user, &email],
         )
         .await
-        .unwrap()
-        .get(0);
-    let result = success(lab.ews(&delegate, &read).await).await;
-    assert!(std::str::from_utf8(&result)
-        .unwrap()
-        .contains(&format!("<t:ItemId Id='{id}'/>")));
+        .unwrap();
+    let shared_id: i64 = receipt.get(0);
+    let personal_id: i64 = receipt.get(1);
+    let wire_id: String = receipt.get(2);
+    assert_ne!(shared_id, personal_id);
+    for (principal, id) in [(&delegate, shared_id), (&lab.principal, personal_id)] {
+        let result = success(lab.ews(principal, &read).await).await;
+        let items = std::str::from_utf8(&result).unwrap();
+        assert_eq!(items.matches("<t:ItemId ").count(), 1);
+        assert!(items.contains(&format!("<t:ItemId Id='{id}'/>")));
+    }
     db.batch_execute("ROLLBACK").await.unwrap();
+    assert!(db
+        .query(
+            "SELECT id FROM messages WHERE mailbox_id IN ($1,$2) AND message_id=$3
+             UNION ALL
+             SELECT id FROM mailbox_audit_log WHERE mailbox_id=$1 AND actor_user_id=$4
+               AND action='delegated_send' AND details->>'wire_message_id'=$3",
+            &[&shared, &lab.account.mailbox, &wire_id, &user],
+        )
+        .await
+        .unwrap()
+        .is_empty());
 
     assert_eq!(
         db.execute(
             "DELETE FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2
-         AND granted_by=$2 AND permission='send_as'",
+         AND granted_by=$2 AND permission IN ('send_as','read')",
             &[&shared, &user]
         )
         .await
         .unwrap(),
-        1
+        2
     );
     replay_denied(&delegated, StatusCode::FORBIDDEN).await;
     for operation in [&read, &xml] {
@@ -1033,6 +1119,93 @@ async fn shared_mailbox(lab: &Lab, shared: i64, email: &str) {
     // The same credential must still work against its own mailbox.
     bind_and_check_routes(lab).await;
     replay_denied(&delegated, StatusCode::FORBIDDEN).await;
+}
+
+#[test]
+fn shared_calendar_occurrence_names_survive_ews_request_and_cancel() {
+    use setjoin_calendar::imip::Imip;
+
+    // A writer moved a shared all-day occurrence from April 11 to April 12.
+    // Render the cancellation with the names read back from the invitation.
+    let mut payload = json!({
+        "uid": "review@example.test", "title": "Review & QA", "allDay": true,
+        "recurrenceId": "2026-04-11T00:00:00+09:00",
+        "start": "2026-04-12T00:00:00+09:00", "end": "2026-04-13T00:00:00+09:00",
+        "organizerEmail": "team@example.test", "organizerName": "Team: 東京; QA",
+        "sentBy": "writer@example.test",
+        "attendees": [{"email": "guest@example.test", "name": "Lee, Alex", "role": "optional"}]
+    });
+    for (method, sequence, status) in [("REQUEST", 3, "confirmed"), ("CANCEL", 4, "cancelled")] {
+        payload["method"] = json!(method);
+        payload["sequence"] = json!(sequence);
+        payload["status"] = json!(status);
+        let mail = Imip::invite(&payload.to_string()).unwrap();
+        assert_eq!(mail.from, "writer@example.test");
+        assert_eq!(mail.recipients, ["guest@example.test"]);
+        // The SOAP fixture uses the envelope. Check the RFC 5322 headers
+        // independently on both the original and the regenerated message.
+        let imported = setjoin_mime::ImportFields::parse(mail.mime.as_bytes());
+        assert_eq!(imported.from_addr, b"writer@example.test");
+        assert_eq!(imported.from_name, b"writer@example.test");
+        assert_eq!(
+            serde_json::from_str::<Value>(&imported.to_json).unwrap(),
+            json!([{"email": "guest@example.test", "name": "Lee, Alex"}])
+        );
+        let mime = mailparse::parse_mail(mail.mime.as_bytes()).unwrap();
+        let calendar = mime
+            .subparts
+            .iter()
+            .find(|part| part.ctype.mimetype == "text/calendar")
+            .unwrap();
+        let bytes = calendar.get_body_raw().unwrap();
+        let xml = send(
+            &mail.from,
+            &mail.recipients[0],
+            "Review & QA",
+            Some(("meeting.ics", "text/calendar", &bytes)),
+        );
+        let item::Request::CreateItem {
+            disposition: item::MessageDisposition::SendOnly,
+            messages,
+            ..
+        } = item::decode_request(xml.as_bytes()).unwrap()
+        else {
+            panic!("expected a SendOnly message")
+        };
+        let [message] = messages.as_slice() else {
+            panic!("expected one message")
+        };
+        assert_eq!(message.from.as_ref().unwrap().email_address, mail.from);
+        assert_eq!(message.to.len(), 1);
+        assert_eq!(message.to[0].email_address, mail.recipients[0]);
+        let [file] = message.attachments.as_slice() else {
+            panic!("expected one calendar attachment")
+        };
+        assert_eq!(file.content_type.as_deref(), Some("text/calendar"));
+        assert_eq!(file.content, bytes);
+        let ics = std::str::from_utf8(&file.content).unwrap();
+        assert!(ics.contains("ORGANIZER;CN=\"Team: 東京; QA\";"));
+        assert!(ics.contains("ATTENDEE;CN=\"Lee, Alex\";"));
+        assert!(ics.contains("RECURRENCE-ID;VALUE=DATE:20260411\r\n"));
+        assert!(ics.contains("DTSTART;VALUE=DATE:20260412\r\n"));
+        let (action, event) = setjoin_calendar_format::parse_itip(ics).unwrap();
+        assert_eq!(action, method);
+        assert_eq!(event.uid, "review@example.test");
+        assert!(event.all_day);
+        let original = jiff::Timestamp::from_second(event.recurrence_id.unwrap()).unwrap();
+        assert_eq!(original.to_string(), "2026-04-11T00:00:00Z");
+        assert_eq!(event.sequence, sequence);
+        assert_eq!(event.status, status);
+        assert_eq!(event.migration["organizer_email"], "team@example.test");
+        assert_eq!(event.migration["sent_by"], "writer@example.test");
+        assert_eq!(event.migration["organizer_name"], "Team: 東京; QA");
+        assert_eq!(event.attendees.len(), 1);
+        assert_eq!(event.attendees[0]["email"], "guest@example.test");
+        assert_eq!(event.attendees[0]["name"], "Lee, Alex");
+        assert_eq!(event.attendees[0]["role"], "optional");
+        payload["organizerName"] = event.migration["organizer_name"].clone();
+        payload["attendees"] = json!(event.attendees);
+    }
 }
 
 // EWS supports structured messages, not native CalendarItem writes here.
@@ -1053,11 +1226,12 @@ async fn calendar(lab: &Lab, attendee: &fixture::Account, email: &str) {
         "authenticatedSender": lab.email})
     .to_string();
     let mut created = None;
+    // Both iTIP messages describe the same Monday, 10:00–10:30 UTC.
     for (method, sequence, status) in [("REQUEST", 0, "confirmed"), ("CANCEL", 1, "cancelled")] {
         let ics = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:{method}\r\n\
             BEGIN:VEVENT\r\nUID:lab-meeting\r\nSEQUENCE:{sequence}\r\n\
-            SUMMARY:Review\r\nDTSTART:20300107T100000Z\r\nDTEND:20300107T103000Z\r\n\
+            SUMMARY:Review\r\nDTSTART:20190107T100000Z\r\nDTEND:20190107T103000Z\r\n\
             ORGANIZER:mailto:{}\r\nATTENDEE:mailto:{email}\r\nSTATUS:{}\r\n\
             END:VEVENT\r\nEND:VCALENDAR\r\n",
             lab.email,
@@ -1077,13 +1251,20 @@ async fn calendar(lab: &Lab, attendee: &fixture::Account, email: &str) {
         assert_eq!(event.uid, "lab-meeting");
         assert_eq!(event.sequence, sequence);
         assert_eq!(event.status, status);
+        let start = jiff::Timestamp::from_second(event.start.unwrap())
+            .unwrap()
+            .to_string();
+        let end = jiff::Timestamp::from_second(event.end.unwrap())
+            .unwrap()
+            .to_string();
+        assert_eq!(start, "2019-01-07T10:00:00Z");
+        assert_eq!(end, "2019-01-07T10:30:00Z");
         assert_eq!(event.migration["organizer_email"], lab.email);
         assert_eq!(event.attendees[0]["email"], email);
         if action == "REQUEST" {
             let payload = json!({
                 "uid": event.uid, "sequence": event.sequence, "title": event.title,
-                "start": jiff::Timestamp::from_second(event.start.unwrap()).unwrap().to_string(),
-                "end": jiff::Timestamp::from_second(event.end.unwrap()).unwrap().to_string(),
+                "start": start, "end": end,
                 "timeZone":"UTC", "status":event.status,
                 "organizerEmail": lab.email, "attendees":event.attendees,
             })
@@ -1388,12 +1569,15 @@ async fn check_routes(lab: &Lab) {
                 ));
             }
             ExchangeProtocol::Nspi => {
-                // [MS-OXNSPI] one PidTagDisplayName column and one UTF-16 row.
+                // [MS-OXCMAPIHTTP] NSPI QueryRows with PidTagDisplayName.
                 assert_eq!(
                     bytes.strip_prefix(b"DONE\r\n\r\n").unwrap(),
                     &[
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, 1, 0, 0, 0,
-                        0, b'A', 0, 0, 0, 0, 0, 0, 0,
+                        0, 0, 0, 0, 0, 0, 0, 0, 0, // success, no STAT
+                        0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, // row set, one Unicode column
+                        1, 0, 0, 0, 0, // one standard row
+                        1, b'A', 0, 0, 0, // HasValue, UTF-16LE display name and terminator
+                        0, 0, 0, 0, // no auxiliary data
                     ]
                 );
             }
@@ -1424,15 +1608,15 @@ async fn replay_denied(lab: &Lab, expected: StatusCode) -> Vec<Probe> {
         .0
         .headers;
         if expected == StatusCode::UNAUTHORIZED {
-            let scheme = if protocol == ExchangeProtocol::Eas {
-                r#"Basic realm="mailserver""#
-            } else {
-                r#"Negotiate, Bearer realm="mailserver""#
-            };
             headers.insert(
                 header::WWW_AUTHENTICATE,
-                header::HeaderValue::from_static(scheme),
+                header::HeaderValue::from_static(BEARER),
             );
+            if protocol == ExchangeProtocol::Autodiscover {
+                for name in ["x-soap-enabled", "x-oauth-enabled"] {
+                    headers.insert(name, header::HeaderValue::from_static("True"));
+                }
+            }
         }
         if matches!(
             protocol,
@@ -1718,10 +1902,14 @@ async fn mounted_exchange_journeys_1_to_6() {
         owner.batch_execute("ROLLBACK").await.unwrap();
 
         let email = format!("shared@{}", lab.email.split_once('@').unwrap().1);
+        // V035 defaults to sender-only. Opt this fixture into both Sent
+        // copies using the paired flags accepted at mailbox creation.
         let id: i64 = owner
             .query_one(
-                "INSERT INTO mailboxes(domain_id,email,display_name,type,is_primary)
-             VALUES($1,$2,'Shared','personal',false) RETURNING id",
+                "INSERT INTO mailboxes(domain_id,email,display_name,type,is_primary,
+                   delegated_sent_policy,message_copy_for_sent_as_enabled,
+                   message_copy_for_send_on_behalf_enabled)
+                 VALUES($1,$2,'Shared','personal',false,'both',true,true) RETURNING id",
                 &[&account.domain, &email],
             )
             .await

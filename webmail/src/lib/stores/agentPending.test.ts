@@ -76,6 +76,68 @@ describe('agentPendingStore & SyncCoordinator adapter', () => {
 		expect(agentPendingStore.disabled).toBe(true);
 	});
 
+	it.each([
+		{ actions: [null] },
+		{ actions: [null], pendingCount: 2 },
+		{ actions: [makeAction('')], pendingCount: 1 },
+		{ actions: [], pendingCount: -1 },
+	])('keeps the last confirmed actions and badge together on malformed refresh %#', async (invalid) => {
+		const actions = [makeAction('current'), makeAction('done', 'executed')];
+		vi.mocked(httpRequest)
+			.mockResolvedValueOnce(Response.json({ actions }))
+			.mockResolvedValueOnce(Response.json(invalid));
+		await agentPendingStore.refresh();
+		await agentPendingStore.refresh();
+		expect(agentPendingStore.error).toMatch(/Invalid pending/);
+		expect(agentPendingStore.actions).toEqual(actions);
+		expect(agentPendingStore.pendingCount).toBe(1);
+		expect(agentPendingStore.loading).toBe(false);
+	});
+
+	it('keeps access disabled when a previous badge refresh resolves after a 403', async () => {
+		const badge = Promise.withResolvers<Response>();
+		vi.mocked(httpRequest)
+			.mockReturnValueOnce(badge.promise)
+			.mockResolvedValueOnce(Response.json({
+				type: 'agent_access_disabled', status: 403, detail: 'Agent access is disabled'
+			}, { status: 403 }));
+
+		const stale = agentPendingStore.refresh();
+		await agentPendingStore.refresh({ limit: 1 });
+		expect(agentPendingStore.disabled).toBe(true);
+		badge.resolve(Response.json({ actions: [makeAction('stale')], pendingCount: 1 }));
+		await stale;
+		expect(agentPendingStore.disabled).toBe(true);
+		expect(agentPendingStore.pendingCount).toBe(0);
+		expect(agentPendingStore.actions).toEqual([]);
+		expect(agentPendingStore.loading).toBe(false);
+	});
+
+	it('ignores an older failure while a newer refresh owns the loading state', async () => {
+		const older = Promise.withResolvers<Response>();
+		const newer = Promise.withResolvers<Response>();
+		vi.mocked(httpRequest)
+			.mockReturnValueOnce(older.promise)
+			.mockReturnValueOnce(newer.promise);
+
+		const first = agentPendingStore.refresh({ limit: 1 });
+		const second = agentPendingStore.refresh();
+		const cancelled = new AbortController();
+		cancelled.abort();
+		await agentPendingStore.refresh({ signal: cancelled.signal });
+		expect(httpRequest).toHaveBeenCalledTimes(2);
+		older.reject(new Error('obsolete request failed'));
+		await first;
+		expect(agentPendingStore.error).toBeNull();
+		expect(agentPendingStore.loading).toBe(true);
+		const shared = agentPendingStore.refresh();
+		expect(httpRequest).toHaveBeenCalledTimes(2);
+		newer.resolve(Response.json({ actions: [makeAction('current')], pendingCount: 1 }));
+		await Promise.all([second, shared]);
+		expect(agentPendingStore.loading).toBe(false);
+		expect(agentPendingStore.actions.map((action) => action.actionId)).toEqual(['current']);
+	});
+
 	it('drops stale in-flight refresh results after reset() / auth teardown', async () => {
 		let resolveFetch!: (res: Response) => void;
 		vi.mocked(httpRequest).mockImplementationOnce(

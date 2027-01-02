@@ -12,7 +12,7 @@ pub use crate::shared_delegation_depth_guard::{
 use setjoin_authz::principals::{AdminPrincipal, DelegatePermission, UserPrincipal};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use sha2::{digest::CtOutput, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAX_TIME: i64 = 253_402_300_799; // Last Unix second of year 9999.
 pub const MAX_TTL_SECS: i64 = 365 * 86_400;
@@ -343,6 +343,18 @@ fn digest(bytes: [u8; 32]) -> Result<CtOutput<Sha256>, Denial> {
     Ok(key)
 }
 
+pub(super) fn check_roster_digests(rows: &[Grant], pin: &CtOutput<Sha256>) -> Result<(), Denial> {
+    let mut seen = HashSet::new();
+    seen.try_reserve(rows.len())
+        .map_err(|_| Denial::AllocationFailed)?;
+    for row in rows {
+        if digest(row.audit_sha256)? == *pin || !seen.insert(row.audit_sha256) {
+            return Err(Denial::Replay);
+        }
+    }
+    Ok(())
+}
+
 impl Policy {
     fn intersect(self, live: Self) -> Result<Self, Denial> {
         let permission_mask = self.permission_mask & live.permission_mask;
@@ -435,10 +447,8 @@ impl Policy {
             Ok(())
         };
         include(&proposed)?;
+        check_roster_digests(rows, pin)?;
         for row in rows {
-            if digest(row.audit_sha256)? == *pin {
-                return Err(Denial::Replay);
-            }
             include(row)?;
         }
         Ok(())
@@ -998,6 +1008,16 @@ mod tests {
             Err(Forbidden)
         );
         assert_eq!(admit(&mut guard(), &live(row, &[stale]), 0), Err(Forbidden));
+    }
+
+    #[test]
+    fn existing_grants_cannot_share_an_audit_digest() {
+        let mut g = guard();
+        let proposed = grant(2, FullAccess, 1);
+        let mut rows = [grant(2, SendAs, 2), grant(3, SendAs, 2)];
+        assert_eq!(admit(&mut g, &live(proposed, &rows), 1), Err(Replay));
+        rows[1] = grant(3, SendAs, 3);
+        assert_eq!(admit(&mut g, &live(proposed, &rows), 1), Ok(()));
     }
 
     #[test]

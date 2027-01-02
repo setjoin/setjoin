@@ -184,8 +184,8 @@ pub fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
     if pattern == "/" && path.is_empty() {
         return Some(vec![0]);
     }
-    let want: Vec<_> = pattern.split('/').skip(1).collect();
-    let got: Vec<_> = path.split('/').skip(1).collect();
+    let want: Vec<_> = pattern.strip_prefix('/')?.split('/').collect();
+    let got: Vec<_> = path.strip_prefix('/')?.split('/').collect();
     let mut score = Vec::new();
     for (i, part) in want.iter().enumerate() {
         if (part.is_empty() && i == want.len() - 1) || part.ends_with("...}") {
@@ -242,6 +242,22 @@ pub fn match_score(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_and_allow_require_a_literal_leading_slash() {
+        assert!(path_score("prefix/health", "/health").is_none());
+        assert!(match_route("GET", "prefix/health").is_none());
+        for (path, app) in [
+            ("prefix/admin/users", None),
+            ("prefix/chat/channels/42/changes", Some(App::Chat)),
+        ] {
+            assert!(match_mux("GET", path, app).is_none(), "{path}");
+            assert_eq!(allow_header(path, app), None, "{path}");
+        }
+
+        assert!(match_route("GET", "/%68ealth").is_some_and(|route| route.path == "/health"));
+        assert!(match_route("CONNECT", "").is_some_and(|route| route.scope == Scope::Root));
+    }
 
     // ARCH-042 §2 retires device MIME intake while retaining application backups.
     #[test]

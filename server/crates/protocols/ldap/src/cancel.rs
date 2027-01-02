@@ -43,13 +43,31 @@ pub fn target(value: Option<&[u8]>) -> Result<i64, String> {
 use ldap3_proto::proto::{LdapMsg, LdapOp, LdapResultCode};
 use std::{
     collections::HashMap,
+    io,
     sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
+    Cancel,
+    Abandon,
+}
+
+pub type Pending = (Registration, watch::Receiver<Option<Stop>>);
+type StopSender = watch::Sender<Option<Stop>>;
+
 #[derive(Default)]
-pub struct Registry(Mutex<HashMap<i32, (bool, tokio::sync::watch::Sender<bool>)>>);
+pub struct Registry(Mutex<HashMap<i32, (bool, StopSender)>>);
 pub struct Registration {
-    registry: Arc<Registry>,
+    pub(super) registry: Arc<Registry>,
     id: i32,
+    stop: StopSender,
+}
+impl Registration {
+    pub fn abandoned(&self) -> bool {
+        *self.stop.borrow() == Some(Stop::Abandon)
+    }
 }
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -61,26 +79,50 @@ impl Drop for Registration {
     }
 }
 impl Registry {
-    pub fn register(
-        self: &Arc<Self>,
-        message: &LdapMsg,
-    ) -> (Registration, tokio::sync::watch::Receiver<bool>) {
-        let noncancelable = matches!(
+    pub fn register(self: &Arc<Self>, message: &LdapMsg) -> io::Result<Pending> {
+        let noncancelable = !matches!(
             message.op,
-            LdapOp::BindRequest(_) | LdapOp::AbandonRequest(_)
-        ) || matches!(&message.op,LdapOp::ExtendedRequest(r) if r.name==OID||r.name=="1.3.6.1.4.1.1466.20037");
-        let (sender, receiver) = tokio::sync::watch::channel(false);
-        self.0
+            LdapOp::SearchRequest(_) | LdapOp::CompareRequest(_)
+        );
+        let mut entries = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(message.msgid, (noncancelable, sender));
-        (
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if message.msgid <= 0 || entries.contains_key(&message.msgid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or outstanding LDAP message ID",
+            ));
+        }
+        let (sender, receiver) = watch::channel(None);
+        entries.insert(message.msgid, (noncancelable, sender.clone()));
+        Ok((
             Registration {
                 registry: self.clone(),
                 id: message.msgid,
+                stop: sender,
             },
             receiver,
-        )
+        ))
+    }
+    pub fn abandon(&self, message_id: i32, target: i32) {
+        let entries = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if message_id <= 0 || entries.contains_key(&message_id) {
+            return;
+        }
+        if let Some((false, sender)) = entries.get(&target) {
+            // A completed search may still have entries queued for the writer.
+            sender.send_if_modified(|stop| {
+                if stop.is_some() {
+                    return false;
+                }
+                *stop = Some(Stop::Abandon);
+                true
+            });
+        }
     }
     pub fn cancel(&self, id: i64) -> LdapResultCode {
         let Ok(id) = i32::try_from(id) else {
@@ -96,7 +138,86 @@ impl Registry {
         if *noncancelable {
             return LdapResultCode::CannotCancel;
         }
-        let _ = sender.send(true);
-        LdapResultCode::Canceled
+        let already_canceled = sender.borrow().is_some();
+        if already_canceled || sender.send(Some(Stop::Cancel)).is_err() {
+            return LdapResultCode::NoSuchOperation;
+        }
+        LdapResultCode::Success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ldap3_proto::proto::{LdapBindCred, LdapBindRequest, LdapCompareRequest};
+
+    #[test]
+    fn abandon_targets_only_live_or_queued_reads_on_this_connection() -> io::Result<()> {
+        let registry = Arc::new(Registry::default());
+        let message = LdapMsg {
+            msgid: 1,
+            op: LdapOp::CompareRequest(LdapCompareRequest {
+                dn: "cn=a,ou=People,dc=example,dc=test".into(),
+                atype: "cn".into(),
+                val: b"a".to_vec(),
+            }),
+            ctrl: vec![],
+        };
+        let (read, receiver) = registry.register(&message)?;
+        let (other, _) = Arc::new(Registry::default()).register(&message)?;
+        let (bind, _) = registry.register(&LdapMsg {
+            msgid: 2,
+            op: LdapOp::BindRequest(LdapBindRequest {
+                version: 3,
+                dn: String::new(),
+                cred: LdapBindCred::Simple(String::new()),
+            }),
+            ctrl: vec![],
+        })?;
+        registry.abandon(3, 2);
+        registry.abandon(2, 1);
+        assert!(!bind.abandoned() && !read.abandoned());
+        registry.abandon(4, 1);
+        assert!(matches!(receiver.has_changed(), Ok(true)));
+        assert!(read.abandoned());
+        assert!(!other.abandoned());
+        assert_eq!(registry.cancel(1), LdapResultCode::NoSuchOperation);
+        drop(read);
+
+        let (queued, finished) = registry.register(&message)?;
+        drop(finished);
+        assert!(!queued.abandoned());
+        registry.abandon(5, 1);
+        assert!(queued.abandoned());
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_live_registration_can_receive_cancel_for_an_id() -> io::Result<()> {
+        let registry = Arc::new(Registry::default());
+        let mut message = LdapMsg {
+            msgid: 0,
+            op: LdapOp::CompareRequest(LdapCompareRequest {
+                dn: "cn=a,ou=People,dc=example,dc=test".into(),
+                atype: "cn".into(),
+                val: b"a".to_vec(),
+            }),
+            ctrl: vec![],
+        };
+        assert!(registry.register(&message).is_err());
+        message.msgid = 1;
+        let (registration, receiver) = registry.register(&message)?;
+        assert!(registry.register(&message).is_err());
+        assert_eq!(registry.cancel(1), LdapResultCode::Success);
+        registry.abandon(2, 1);
+        assert_eq!(*receiver.borrow(), Some(Stop::Cancel));
+        assert_eq!(registry.cancel(1), LdapResultCode::NoSuchOperation);
+        drop(registration);
+        let (_next, next_receiver) = registry.register(&message)?;
+        assert!(next_receiver.borrow().is_none());
+        drop(next_receiver);
+        assert_eq!(registry.cancel(1), LdapResultCode::NoSuchOperation);
+        assert!(registry.register(&message).is_err());
+        Ok(())
     }
 }

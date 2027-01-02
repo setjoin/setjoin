@@ -30,6 +30,65 @@ describe('validateEasSync', () => {
 		expect(read).not.toHaveBeenCalled();
 	});
 
+	it('stops at revocation before a later getter can restore access', () => {
+		for (const [field, next] of [
+			['mail', 'deviceToServer'],
+			['deviceToServer', 'serverToDevice'],
+			['serverToDevice', 'calendar']
+		] as const) {
+			const mail = { ...snapshot.mail };
+			const report = { ...snapshot, revoked: false, mail };
+			Object.defineProperty(field === 'mail' ? report : mail, field, {
+				get() {
+					report.revoked = true;
+					return field === 'mail' ? mail : snapshot.mail[field];
+				}
+			});
+			const restore = vi.fn(() => {
+				report.revoked = false;
+				return next === 'calendar' ? snapshot.calendar : snapshot.mail[next];
+			});
+			Object.defineProperty(next === 'calendar' ? report : mail, next, { get: restore });
+
+			expect(validateEasSync(report)).toEqual({ state: 'revoked' });
+			expect(restore).not.toHaveBeenCalled();
+		}
+	});
+
+	it('withholds all checkpoints if revocation changes during the last read', () => {
+		const report = {
+			...snapshot,
+			revoked: false,
+			contacts: {
+				deviceToServer: 7,
+				get serverToDevice() {
+					report.revoked = true;
+					return 8;
+				}
+			}
+		};
+
+		expect(validateEasSync(report)).toEqual({ state: 'revoked' });
+	});
+
+	it('prioritizes revocation even when the same checkpoint read fails', () => {
+		for (const throws of [false, true]) {
+			const report = {
+				...snapshot,
+				revoked: false,
+				mail: {
+					deviceToServer: 1,
+					get serverToDevice() {
+						report.revoked = true;
+						if (throws) throw new Error('Unavailable');
+						return -1;
+					}
+				}
+			};
+			expect(validateEasSync(report)).toEqual({ state: 'revoked' });
+		}
+	});
+
 	it('requires an explicit own revocation flag and complete own direction pairs', () => {
 		for (const value of [
 			null, undefined, false, {}, [], Object.assign([], snapshot),

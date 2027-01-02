@@ -17,6 +17,7 @@ pub trait RoomRunner: Send + Sync + 'static {
 struct RoomSession {
     room: String,
     cancel: CancellationToken,
+    released: CancellationToken,
     stopping: bool,
 }
 
@@ -26,6 +27,7 @@ pub struct RoomRegistry {
     max: i64,
     runner: Arc<dyn RoomRunner>,
     sessions: Arc<Mutex<Sessions>>,
+    shutdown: CancellationToken,
 }
 
 /// An admitted identity. Compared by pointer: release removes only this exact one.
@@ -45,18 +47,20 @@ impl RoomRegistry {
             max,
             runner,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: CancellationToken::new(),
         }
     }
 
     /// Reserve `room` and start its runner asynchronously. True for a new
     /// admission and for an idempotent active repeat; false when capacity is
-    /// full or the same identity is stopping.
+    /// full, the same identity is stopping, or shutdown has begun.
     pub fn start(&self, room: &str, token: &str) -> bool {
-        let (session, admitted, ok) = self.admit(room);
-        if !ok || !admitted {
-            return ok;
+        let (Some(session), admitted, true) = self.admit(room) else {
+            return false;
+        };
+        if !admitted {
+            return true;
         }
-        let session = session.expect("admitted session");
         let (runner, sessions) = (self.runner.clone(), self.sessions.clone());
         let token = token.to_owned();
         tokio::spawn(execute(runner, sessions, session.0, token));
@@ -66,6 +70,9 @@ impl RoomRegistry {
     /// Split from `start` only so the admission-to-runner race is testable.
     pub fn admit(&self, room: &str) -> (Option<Admitted>, bool, bool) {
         let mut sessions = lock(&self.sessions);
+        if self.shutdown.is_cancelled() {
+            return (None, false, false);
+        }
         if let Some(existing) = sessions.get(room) {
             let stopping = lock(existing).stopping;
             if stopping {
@@ -78,7 +85,8 @@ impl RoomRegistry {
         }
         let session = Arc::new(Mutex::new(RoomSession {
             room: room.to_owned(),
-            cancel: CancellationToken::new(),
+            cancel: self.shutdown.child_token(),
+            released: CancellationToken::new(),
             stopping: false,
         }));
         sessions.insert(room.to_owned(), session.clone());
@@ -107,6 +115,21 @@ impl RoomRegistry {
         }
     }
 
+    /// Fence admission, cancel every runner and wait for their compare-releases.
+    pub async fn shutdown(&self) {
+        let pending: Vec<_> = {
+            let sessions = lock(&self.sessions);
+            self.shutdown.cancel();
+            sessions
+                .values()
+                .map(|session| lock(session).released.clone())
+                .collect()
+        };
+        for released in pending {
+            released.cancelled().await;
+        }
+    }
+
     /// Release only the exact identity whose runner ended.
     pub fn release(&self, admitted: &Admitted) -> bool {
         release(&self.sessions, &admitted.0)
@@ -125,9 +148,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn release(sessions: &Mutex<Sessions>, session: &Arc<Mutex<RoomSession>>) -> bool {
-    let (room, cancel) = {
+    let (room, cancel, released) = {
         let guard = lock(session);
-        (guard.room.clone(), guard.cancel.clone())
+        (
+            guard.room.clone(),
+            guard.cancel.clone(),
+            guard.released.clone(),
+        )
     };
     let mut map = lock(sessions);
     let same = map
@@ -139,8 +166,20 @@ fn release(sessions: &Mutex<Sessions>, session: &Arc<Mutex<RoomSession>>) -> boo
     drop(map);
     if same {
         cancel.cancel();
+        released.cancel();
     }
     same
+}
+
+struct RunningSession {
+    sessions: Arc<Mutex<Sessions>>,
+    session: Arc<Mutex<RoomSession>>,
+}
+
+impl Drop for RunningSession {
+    fn drop(&mut self) {
+        release(&self.sessions, &self.session);
+    }
 }
 
 async fn execute(
@@ -153,12 +192,12 @@ async fn execute(
         let guard = lock(&session);
         (guard.room.clone(), guard.cancel.clone())
     };
+    let _running = RunningSession { sessions, session };
     // Stop may win after admission but before this task is scheduled; a
     // cancelled identity must never be handed to the LiveKit adapter.
     if !cancel.is_cancelled() {
         runner.run(cancel, room, token).await;
     }
-    release(&sessions, &session);
 }
 
 #[cfg(test)]
@@ -321,6 +360,43 @@ mod tests {
         assert_eq!(rooms.rooms(), vec!["room-a".to_owned()]);
         runner.drain.notify_one();
         until("drained", || rooms.rooms().is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_an_active_runner_releases_the_room_and_wakes_shutdown() {
+        let rooms = RoomRegistry::new(1, CountingRunner::new(true));
+        let admitted = rooms.admit("room-a").0.unwrap();
+        let mut work = Box::pin(rooms.execute(admitted, "tok".into()));
+        assert!(futures_util::poll!(&mut work).is_pending());
+        let shutdown = rooms.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        drop(work);
+        assert!(rooms.rooms().is_empty());
+        assert!(futures_util::poll!(&mut shutdown).is_ready());
+    }
+
+    #[tokio::test]
+    async fn shutdown_fences_admission_and_waits_for_every_release() {
+        let runner = CountingRunner::new(true);
+        let rooms = RoomRegistry::new(3, runner.clone());
+        let first = rooms.admit("first").0.unwrap();
+        let second = rooms.admit("second").0.unwrap();
+        rooms.stop("first");
+        let shutdown = rooms.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(lock(&second.0).cancel.is_cancelled());
+        assert!(!rooms.start("second", "t"));
+        assert!(!rooms.start("third", "t"));
+        rooms.execute(first, "t".into()).await;
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        rooms.execute(second, "t".into()).await;
+        assert!(futures_util::poll!(&mut shutdown).is_ready());
+        assert_eq!(runner.started.load(Ordering::SeqCst), 0);
+        assert!(rooms.rooms().is_empty());
+        rooms.shutdown().await;
+        assert!(!rooms.start("first", "t"));
     }
 
     #[tokio::test]

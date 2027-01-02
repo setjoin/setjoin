@@ -72,7 +72,8 @@
 	}: Props = $props();
 
 	let open = $state(false);
-	let activeIndex = $state(0);
+	let activeId = $state<string>();
+	const activeIndex = $derived(items.findIndex((item) => item.id === activeId && !item.disabled));
 	let root = $state<HTMLDivElement | null>(null);
 	let triggerEl = $state<HTMLButtonElement | null>(null);
 	let itemEls = $state<HTMLButtonElement[]>([]);
@@ -86,7 +87,7 @@
 		const enabled = enabledMenuIndices(items);
 		if (enabled.length === 0) return;
 		const resolved = enabled.includes(targetIdx) ? targetIdx : enabled[0];
-		activeIndex = resolved;
+		activeId = items[resolved].id;
 		itemEls[resolved]?.focus();
 	}
 
@@ -94,9 +95,10 @@
 		if (menuDisabled) return;
 		const idx = nextEnabledMenuIndex(items, -1, fromEnd ? 'End' : 'Home');
 		if (idx === -1) return;
+		activeId = items[idx].id;
 		open = true;
 		await tick();
-		focusEnabledIndex(idx);
+		if (open) itemEls[activeIndex]?.focus();
 	}
 
 	function close(refocusTrigger: boolean) {
@@ -106,6 +108,7 @@
 
 	function handlePrimaryClick() {
 		if (disabled) return;
+		close(false);
 		onclick?.();
 	}
 
@@ -116,7 +119,8 @@
 	}
 
 	function handleTriggerKeydown(e: KeyboardEvent) {
-		if (menuDisabled) return;
+		if (menuDisabled || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			void openMenu(false);
@@ -127,13 +131,11 @@
 	}
 
 	function handleItemKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+			if (e.altKey || e.ctrlKey || e.metaKey) return;
 			e.preventDefault();
 			focusEnabledIndex(nextEnabledMenuIndex(items, activeIndex, e.key));
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopPropagation();
-			close(true);
 		} else if (e.key === 'Tab') {
 			open = false;
 		}
@@ -146,7 +148,7 @@
 	}
 
 	$effect(() => {
-		if (disabled && open) open = false;
+		if (open && (menuDisabled || activeIndex === -1)) close(!menuDisabled);
 	});
 
 	$effect(() => {
@@ -231,6 +233,7 @@
 					disabled={item.disabled}
 					tabindex={i === activeIndex ? 0 : -1}
 					bind:this={itemEls[i]}
+					onfocus={() => { activeId = item.id; }}
 					onclick={() => handleItemClick(item)}
 					onkeydown={handleItemKeydown}
 				>

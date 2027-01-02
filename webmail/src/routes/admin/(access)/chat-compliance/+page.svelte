@@ -13,6 +13,8 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
+	import { jmapSession } from '$lib/stores/session';
+	import { parseAdminId } from '../../adminId';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Button, ListSkeleton, Tabs, Badge, Input, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
@@ -37,7 +39,7 @@
 	import CaseHoldsPanel from './CaseHoldsPanel.svelte';
 	import EDiscoveryPanel from './EDiscoveryPanel.svelte';
 	import { ConfirmDestructive, Dialog } from '$lib/components/ui';
-	import { channelDisplayName, retentionLabel } from './channels.svelte';
+	import { ChannelCache, channelDisplayName, retentionLabel } from './channels.svelte';
 
 	type TabId = 'overview' | 'policies' | 'channels' | 'holds' | 'ediscovery';
 
@@ -62,6 +64,7 @@
 	]);
 
 	let activeTab = $state<TabId>('overview');
+	const channelCache = $derived($jmapSession && canView ? new ChannelCache() : null);
 
 	// Each tab owns its reads. A late mutation only refreshes its own visible tab.
 	const reads = { overview: 0, policies: 0, channels: 0 };
@@ -201,21 +204,23 @@
 	let sheetChannel = $state<ChatChannelRow | null>(null);
 	let sheetOpen = $state(false);
 
-	let userIdParam = $derived.by(() => {
-		const raw = page.url.searchParams.get('userId');
-		if (!raw) return null;
-		const n = Number(raw);
-		return Number.isFinite(n) ? n : null;
-	});
+	const userIdParam = $derived(page.url.searchParams.get('userId'));
 
 	async function loadChannels() {
 		if (!canView || activeTab !== 'channels') return;
 		const generation = ++reads.channels;
-		channelsLoading = true;
 		error = '';
 		unavailableError = null;
+		const userId = userIdParam == null ? undefined : parseAdminId(userIdParam);
+		if (userId === null) {
+			channelsLoading = false;
+			channels = [];
+			error = t('common.error') + ' · userId';
+			return;
+		}
+		channelsLoading = true;
 		try {
-			const result = await adminListChatChannels({ q: channelQuery || undefined, userId: userIdParam ?? undefined });
+			const result = await adminListChatChannels({ q: channelQuery || undefined, userId });
 			if (generation === reads.channels) channels = result;
 		} catch (e) {
 			if (generation !== reads.channels) return;
@@ -234,17 +239,21 @@
 		sheetOpen = true;
 	}
 
-	function onChannelChanged() {
+	function onChannelChanged(channelId: number) {
+		if (sheetChannel?.id === channelId) {
+			sheetOpen = false;
+			sheetChannel = null;
+		}
 		void loadChannels();
 	}
 
 	// ── tab switch ────────────────────────────────────────────────────────────
 	function changeTab(id: string) {
+		if (id === activeTab) return;
 		invalidateTab(activeTab);
 		activeTab = id as TabId;
 		error = '';
 		unavailableError = null;
-		loadTab(activeTab);
 	}
 
 	function loadTab(tab: TabId) {
@@ -256,7 +265,17 @@
 
 	$effect(() => {
 		if (canView) {
-			untrack(() => loadTab(activeTab));
+			const tab = activeTab;
+			if (tab === 'ediscovery' && !canEDiscovery) {
+				changeTab('overview');
+				return;
+			}
+			if (tab === 'channels') {
+				void userIdParam;
+				sheetOpen = false;
+				sheetChannel = null;
+			}
+			untrack(() => loadTab(tab));
 		} else {
 			invalidateTab(activeTab);
 			activeTab = 'overview';
@@ -366,6 +385,7 @@
 			</Card>
 		{:else}
 			<Card flush>
+				<!-- Keep the policies table keyboard-scrollable on narrow screens. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div class="cc-scroll" role="region" tabindex="0" aria-label={t('admin.chatCompliance.tab.policies')}>
 					<table class="cc-table">
@@ -404,12 +424,14 @@
 				</div>
 			</Card>
 		{/if}
-	{:else if activeTab === 'holds'}
-		<CaseHoldsPanel {canManage} />
-	{:else if activeTab === 'ediscovery'}
-		{#if canEDiscovery}
-			<EDiscoveryPanel />
-		{/if}
+	{:else if activeTab === 'holds' || activeTab === 'ediscovery'}
+		{#key channelCache}
+			{#if channelCache && activeTab === 'holds'}
+				<CaseHoldsPanel {canManage} {channelCache} />
+			{:else if channelCache && canEDiscovery}
+				<EDiscoveryPanel {channelCache} />
+			{/if}
+		{/key}
 	{:else}
 		<!-- Channels -->
 		<div class="cc-row">
@@ -429,6 +451,7 @@
 			<Card><p class="cc-empty">{t('admin.chatCompliance.channels.empty')}</p></Card>
 		{:else}
 			<Card flush>
+				<!-- Keep the channels table keyboard-scrollable on narrow screens. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 				<div class="cc-scroll" role="region" tabindex="0" aria-label={t('admin.chatCompliance.tab.channels')}>
 					<table class="cc-table">
@@ -468,13 +491,15 @@
 	oncancel={() => (policyEditorOpen = false)}
 />
 
-<ChannelComplianceSheet
-	open={sheetOpen}
-	channel={sheetChannel}
-	{canManage}
-	onClose={() => (sheetOpen = false)}
-	onChanged={onChannelChanged}
-/>
+{#key sheetChannel?.id}
+	<ChannelComplianceSheet
+		open={sheetOpen}
+		channel={sheetChannel}
+		{canManage}
+		onClose={() => (sheetOpen = false)}
+		onChanged={onChannelChanged}
+	/>
+{/key}
 
 {#if policyDeleteTarget && !policyDeleteConfirmOpen}
 	<Dialog open title={t('admin.chatCompliance.policy.delete')} onClose={() => { if (!policyDeleteBusy) policyDeleteTarget = null; }}>

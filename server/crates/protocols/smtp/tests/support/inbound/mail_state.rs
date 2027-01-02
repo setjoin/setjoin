@@ -275,6 +275,7 @@ impl State {
                     "p_dmarc_result":"none","p_spam_score":0.0,"p_spam_headers":null,
                     "p_vote_response":"","p_crypto_type":"none","p_is_external":false,
                     "p_sender_display_name":display,"p_is_name_spoof":false,"p_depth":0,"p_list_id":null,
+                    "p_suppress_vacation":false,
                     "p_smime_status":null,"p_smime_signer_email":null,"p_smime_signer_cn":null,"p_smime_issuer_cn":null
                 });
                 push(

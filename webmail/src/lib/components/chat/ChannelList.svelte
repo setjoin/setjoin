@@ -9,7 +9,9 @@
 	// counterparts (grill Q2 — 60s poll of the rows actually rendered here;
 	// ponytail: "visible" == "in this list", no virtualization/viewport
 	// intersection tracking for a list this size).
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { authGeneration } from '$lib/stores/auth';
 	import type { Conversation } from '$lib/chat/api';
 	import * as chatApi from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
@@ -60,7 +62,7 @@
 
 	let searchQuery = $state('');
 	function submitSearch(e: KeyboardEvent): void {
-		if (e.key !== 'Enter') return;
+		if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
 		const q = searchQuery.trim();
 		if (q) onSearch(q);
 	}
@@ -73,9 +75,12 @@
 	// push, so this rides that cadence for free rather than its own poll
 	// timer).
 	let threadsUnread = $state(0);
+	let threadsRevision = 0;
 	async function loadThreadsUnread() {
+		const revision = ++threadsRevision;
 		try {
 			const threads = await chatApi.listMyThreads();
+			if (revision !== threadsRevision) return;
 			threadsUnread = threads.reduce((sum, th) => sum + th.unreadCount, 0);
 		} catch {
 			// stale count beats a broken refresh — next conversations change retries
@@ -84,7 +89,11 @@
 
 	// channelId -> resolved title, populated lazily for dm/group_dm rows that
 	// carry no server-side `name` (roster join, chat_channel_roster — Task 11).
-	let dmTitles = $state<Record<number, string>>({});
+	const dmTitles = new SvelteMap<number, { key: string; title?: string }>();
+
+	function titleKey(c: Conversation): string {
+		return JSON.stringify([$authGeneration, selfUserId, c.memberIds]);
+	}
 	// userId -> online, refreshed on a 60s poll for every DM counterpart
 	// currently rendered.
 	let presence = $state<Record<number, boolean>>({});
@@ -96,23 +105,31 @@
 		// below skips these entirely, so they'd otherwise sit stuck on the
 		// "loading" fallback forever.
 		if (c.federatedRemoteId) return c.federatedRemoteId;
-		return dmTitles[c.channelId] ?? t('chat.list.loadingTitle');
+		const cached = dmTitles.get(c.channelId);
+		return cached?.key === titleKey(c) && cached.title ? cached.title : t('chat.list.loadingTitle');
 	}
 
 	function counterpartIds(c: Conversation): number[] {
 		return c.memberIds.filter((id) => id !== selfUserId);
 	}
 
-	async function resolveDmTitles() {
-		const targets = conversations.filter((c) => !c.name && !c.federatedRemoteId && dmTitles[c.channelId] === undefined);
-		for (const c of targets) {
+	async function resolveDmTitles(targets: { channelId: number; key: string; ids: number[] }[]) {
+		const visible = new SvelteSet(targets.map((c) => c.channelId));
+		for (const id of dmTitles.keys()) if (!visible.has(id)) dmTitles.delete(id);
+		const missing = targets.filter(({ channelId, key }) => dmTitles.get(channelId)?.key !== key);
+		for (const target of missing) dmTitles.set(target.channelId, target);
+		for (const target of missing) {
+			const { channelId, key, ids } = target;
+			if (dmTitles.get(channelId) !== target) continue;
 			try {
-				const roster = await chatApi.listMembers(c.channelId);
-				const names = counterpartIds(c)
+				const roster = await chatApi.listMembers(channelId);
+				if (dmTitles.get(channelId) !== target) continue;
+				const names = ids
 					.map((id) => roster.find((m) => m.userId === id)?.displayName)
 					.filter((n): n is string => !!n);
-				dmTitles = { ...dmTitles, [c.channelId]: names.length > 0 ? names.join(', ') : t('chat.list.unknownDm') };
+				dmTitles.set(channelId, { key, title: names.length > 0 ? names.join(', ') : t('chat.list.unknownDm') });
 			} catch {
+				if (dmTitles.get(channelId) === target) dmTitles.delete(channelId);
 				// leave unresolved — rowTitle falls back to the loading label; next
 				// conversations reload retries.
 			}
@@ -123,15 +140,18 @@
 		return isFederatedConversation(c) || !!c.hasExternalMembers;
 	}
 
+	let presenceRevision = 0;
 	async function pollPresence() {
-		const ids = new Set<number>();
+		const revision = ++presenceRevision;
+		const generation = $authGeneration;
+		const ids = new SvelteSet<number>();
 		for (const c of conversations) {
 			if (c.kind === 'channel') continue;
 			if (isFederatedOrExternal(c)) continue;
 			for (const id of counterpartIds(c)) ids.add(id);
 		}
-		if (ids.size === 0) return;
-		const result = await chatApi.getPresence([...ids]);
+		const result: Record<string, boolean> = ids.size ? await chatApi.getPresence([...ids]) : {};
+		if (revision !== presenceRevision || generation !== $authGeneration) return;
 		const next: Record<number, boolean> = {};
 		const mapped: Record<number, LocalPresence> = {};
 		for (const id of ids) {
@@ -145,11 +165,20 @@
 
 	// #389: jittered steady-state poll (>=60s) + full-jitter exponential backoff on errors.
 	const presencePoller = createPresencePoller(pollPresence);
-	onDestroy(() => presencePoller.stop());
+	onDestroy(() => {
+		presenceRevision++;
+		presencePoller.stop();
+		dmTitles.clear();
+	});
+
+	$effect(() => {
+		const targets = conversations.filter((c) => !c.name && !c.federatedRemoteId)
+			.map((c) => ({ channelId: c.channelId, key: titleKey(c), ids: counterpartIds(c) }));
+		untrack(() => void resolveDmTitles(targets));
+	});
 
 	$effect(() => {
 		conversations;
-		void resolveDmTitles();
 		void presencePoller.triggerNow();
 		void loadThreadsUnread();
 	});

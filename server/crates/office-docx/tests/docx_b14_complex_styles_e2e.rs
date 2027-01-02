@@ -230,10 +230,9 @@ fn continuous_and_restarting_lists_survive_materializing_the_final_section() -> 
             (columns.count, columns.space, section.break_type.as_deref()),
             expected
         );
-        for (offset, pair) in model.paragraphs[section.paragraphs.clone()]
-            .chunks_exact(2)
-            .enumerate()
-        {
+        let (pairs, remainder) = model.paragraphs[section.paragraphs.clone()].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for (offset, pair) in pairs.iter().enumerate() {
             assert_eq!((pair[0].section, pair[1].section), (index, index));
             let entry = pair[0].list.as_ref().unwrap();
             let note = pair[1].list.as_ref().unwrap();

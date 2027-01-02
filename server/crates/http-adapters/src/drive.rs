@@ -64,28 +64,31 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
             self.keys.clone(),
             self.issuer.clone(),
         );
-        let language = locale(r.headers());
+        let language = locale(r.headers())
+            .parse()
+            .unwrap_or_else(|_| hyper::header::HeaderValue::from_static("en"));
         let store = self.store.clone();
         let factory = self.tx_factory.clone();
         Box::pin(async move {
             if b::matches(&r) {
-                let mut response =
-                    b::handle(r, c, exec, worker, factory, keys, issuer, store).await;
+                let route = Self {
+                    exec,
+                    worker,
+                    tx_factory: factory,
+                    keys,
+                    issuer,
+                    store,
+                };
+                let mut response = b::handle(r, c, route).await;
                 if response.headers().contains_key("content-language") {
-                    response.headers_mut().insert(
-                        "content-language",
-                        language.parse().expect("validated locale"),
-                    );
+                    response.headers_mut().insert("content-language", language);
                 }
                 return response;
             }
             if acl::matches(&r) {
                 let mut response = acl::handle(r, c, exec, worker, factory, keys, issuer).await;
                 if response.headers().contains_key("content-language") {
-                    response.headers_mut().insert(
-                        "content-language",
-                        language.parse().expect("validated locale"),
-                    );
+                    response.headers_mut().insert("content-language", language);
                 }
                 return response;
             }
@@ -272,16 +275,9 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     };
                 }
                 if r.method() == hyper::Method::PUT {
-                    let bytes = match r.body_mut().collect().await {
-                        Ok(b) => b.to_bytes(),
-                        Err(_) => return problem(400, "invalid JSON", None, &c, id),
-                    };
-                    let body: Value = match decode_body(
-                        &bytes,
-                        &[("audience", false), ("audienceRef", true), ("level", false)],
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => return problem(400, "invalid JSON", None, &c, id),
+                    let fields = &[("audience", false), ("audienceRef", true), ("level", false)];
+                    let Ok(body) = read_member_sharing_body(r, fields).await else {
+                        return problem(400, "invalid JSON", None, &c, id);
                     };
                     let audience = body["audience"].as_str().unwrap_or("");
                     let mut audience_ref = body["audienceRef"].as_i64().unwrap_or(0);
@@ -346,32 +342,15 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     };
                 }
                 if r.method() == hyper::Method::POST {
-                    let bytes = match r.body_mut().collect().await {
-                        Ok(b) => b.to_bytes(),
-                        Err(_) => {
-                            return problem(
-                                400,
-                                "granteeEmail and permission are required",
-                                None,
-                                &c,
-                                id,
-                            )
-                        }
-                    };
-                    let body: Value = match decode_body(
-                        &bytes,
-                        &[("granteeEmail", false), ("permission", false)],
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return problem(
-                                400,
-                                "granteeEmail and permission are required",
-                                None,
-                                &c,
-                                id,
-                            )
-                        }
+                    let fields = &[("granteeEmail", false), ("permission", false)];
+                    let Ok(body) = read_member_sharing_body(r, fields).await else {
+                        return problem(
+                            400,
+                            "granteeEmail and permission are required",
+                            None,
+                            &c,
+                            id,
+                        );
                     };
                     let email = body["granteeEmail"].as_str().unwrap_or("");
                     let permission = body["permission"].as_str().unwrap_or("");
@@ -412,10 +391,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
             }
             .await;
             if response.headers().contains_key("content-language") {
-                response.headers_mut().insert(
-                    "content-language",
-                    language.parse().expect("validated locale"),
-                );
+                response.headers_mut().insert("content-language", language);
             }
             response
         })
@@ -762,6 +738,16 @@ fn unknown(c: &RequestContext, id: String) -> Response<Body> {
     problem(503, "commit outcome unknown", None, c, id)
 }
 
+async fn read_member_sharing_body(
+    mut r: Request<Body>,
+    known: &[(&str, bool)],
+) -> Result<Value, ()> {
+    let bytes = setjoin_http_wire::input::read_body(&mut r, 1 << 20)
+        .await
+        .map_err(|_| ())?;
+    decode_body(&bytes, known)
+}
+
 fn decode_body(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> {
     let fields = setjoin_http_wire::input::parse_json::<Fields>(bytes).map_err(|_| ())?;
     let mut out = serde_json::Map::new();
@@ -834,3 +820,28 @@ use setjoin_http_wire::query::decode_query_component as decode_query;
 
 #[path = "drive_core.rs"]
 pub mod core;
+
+#[cfg(test)]
+mod tests {
+    use super::{read_member_sharing_body, Body, Request};
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+
+    #[tokio::test]
+    async fn member_sharing_rejects_bodies_over_one_mib() {
+        let request = |size| -> Request<Body> {
+            let mut bytes = br#"{"audience":"everyone"}"#.to_vec();
+            bytes.resize(size, b' ');
+            Request::new(
+                Full::new(Bytes::from(bytes))
+                    .map_err(|e| match e {})
+                    .boxed(),
+            )
+        };
+        let fields = &[("audience", false)];
+        let at_limit = read_member_sharing_body(request(1 << 20), fields).await;
+        assert_eq!(at_limit, Ok(serde_json::json!({"audience": "everyone"})));
+        let oversized = read_member_sharing_body(request((1 << 20) + 1), fields).await;
+        assert_eq!(oversized, Err(()));
+    }
+}

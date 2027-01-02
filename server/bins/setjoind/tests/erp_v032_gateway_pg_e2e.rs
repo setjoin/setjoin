@@ -2,8 +2,7 @@
 //! supplies UserPrincipal, but only authz can project it to the VerifiedUser
 //! required by TradeCommand. Exercise that denial separately from reducer writes.
 
-mod common;
-
+use crate::common;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use hyper::{header, Request, StatusCode};

@@ -16,10 +16,17 @@ const member = {
 	account_type: 'member', is_admin: false, impersonating: false
 };
 
-function discovery() {
+const admin = { ...member, user_id: 31, email: 'admin@example.test', is_admin: true };
+const successor = { ...member, user_id: 22, email: 'next@example.test' };
+
+function discovery(user: typeof member) {
+	const accountId = user === member ? '42' : String(user.user_id);
 	return {
-		apiUrl: '/jmap', username: member.email, primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' },
-		accounts: { '42': { isPersonal: true } },
+		apiUrl: '/jmap', username: user.email, primaryAccounts: { 'urn:ietf:params:jmap:mail': accountId },
+		accounts: { [accountId]: { isPersonal: true } },
+		capabilities: user.is_admin ? {
+			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail', 'auth'], permissions: ['domains.read', 'users.read', 'users.impersonate'] } }
+		} : {},
 		effectiveCapabilities: {
 			apps: { mail: true }, features: {},
 			offline: {
@@ -37,20 +44,28 @@ function discovery() {
 async function signedIn(metadataOnly = false) {
 	let user = member;
 	const probe = vi.fn(async () => Response.json(user));
-	const caps = vi.fn(async () => Response.json(discovery()));
+	const caps = vi.fn(async () => Response.json(discovery(user)));
+	const impersonate = vi.fn();
 	const leave = vi.fn(async () => new Response(null, { status: 204 }));
 	const refresh = vi.fn(async () => Response.json({}));
 	const change = vi.fn(async () => Response.json({ ok: true }));
-	vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+	vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = input instanceof Request ? input.url : String(input);
 		if (url.endsWith('/auth/me')) return probe();
 		if (url.endsWith('/auth/logout')) return leave();
 		if (url.endsWith('/auth/refresh')) return refresh();
 		if (url.endsWith('/auth/change-password')) return change();
 		if (url.endsWith('/.well-known/jmap')) return caps();
-		if (url.endsWith('/auth/login') || url.endsWith('/impersonate')) {
-			user = { ...member, user_id: 22, email: 'next@example.test', impersonating: url.endsWith('/impersonate') };
-			return Response.json({ target_email: user.email });
+		if (url.endsWith('/auth/login')) {
+			const { email } = JSON.parse(String(init?.body));
+			if (email !== admin.email && email !== successor.email) throw new Error('Unexpected fixture login');
+			user = email === admin.email ? admin : successor;
+			return Response.json({});
+		}
+		if (url.endsWith('/impersonate')) {
+			impersonate(init?.method, url);
+			user = { ...successor, impersonating: true };
+			return Response.json({ expires_in: 900, impersonating: true, target_email: user.email });
 		}
 		throw new Error('Unexpected fixture request');
 	});
@@ -83,7 +98,7 @@ async function signedIn(metadataOnly = false) {
 		__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 7 }));
 		await vi.waitFor(() => expect(beforeWipe).toHaveBeenCalledOnce());
 	};
-	return { auth, ui, account, probe, caps, leave, refresh, change, wipe, release, logout, postAck, match, before };
+	return { auth, ui, account, probe, caps, impersonate, leave, refresh, change, wipe, release, logout, postAck, match, before };
 }
 
 beforeEach(() => { vi.resetModules(); proof.mockReset(); });
@@ -135,27 +150,57 @@ describe('authenticated device wipe', () => {
 		['sign-in', 'IPC'], ['impersonation', 'IPC']
 	])('admits a new %s independently of the former user’s delayed %s', async (action, step) => {
 		const f = await signedIn();
+		const impersonating = action === 'impersonation';
+		const oldLogin = f.account.captureMailLogin();
 		const clear = Promise.withResolvers<void>();
 		if (step === 'IPC') f.wipe.mockReturnValueOnce(clear.promise);
 		await f.match();
 		if (step === 'IPC') {
 			f.before.resolve();
-			await vi.waitFor(() => expect(f.wipe).toHaveBeenCalledOnce());
+			await vi.waitFor(() => expect(f.wipe).toHaveBeenCalledExactlyOnceWith('mail'));
+		}
+		expect(oldLogin()).toBe(false);
+		expect(f.account.hasMailMember()).toBe(false);
+		if (impersonating) {
+			expect(get(f.auth.authenticated)).toBe(true);
+			await expect(f.auth.impersonateUser(22)).rejects.toMatchObject({ name: 'AbortError' });
+			expect(f.impersonate).not.toHaveBeenCalled();
 		}
 		await f.auth.logout();
-		if (action === 'sign-in') await f.auth.login('next@example.test', 'fixture');
-		else await f.auth.impersonateUser(22);
+		expect(get(f.auth.authenticated)).toBe(false);
+		expect(f.account.mailTeardownPending()).toBe(true);
+		if (impersonating) {
+			await expect(f.auth.impersonateUser(22)).rejects.toMatchObject({ name: 'AbortError' });
+			expect(f.impersonate).not.toHaveBeenCalled();
+			expect(f.probe).toHaveBeenCalledOnce();
+
+			await f.auth.login(admin.email, 'fixture');
+			expect(get(f.auth.authenticated)).toBe(true);
+			expect(get(f.auth.user)).toMatchObject({ userId: 31, email: admin.email, isAdmin: true });
+			await vi.waitFor(() => expect(get(f.ui.jmapSession)?.username).toBe(admin.email));
+			expect(get(f.auth.adminPermissions)).toContain('users.impersonate');
+			expect(f.impersonate).not.toHaveBeenCalled();
+			await expect(f.auth.impersonateUser(22)).resolves.toBe(successor.email);
+		} else {
+			await f.auth.login(successor.email, 'fixture');
+		}
 		const admitted = get(f.auth.user);
 		const same = f.account.captureMailLogin();
+		expect(f.release).not.toHaveBeenCalled();
 		f.before.resolve();
 		clear.resolve();
 		await vi.waitFor(() => expect(f.release).toHaveBeenCalledOnce());
 		expect(admitted?.userId).toBe(22);
 		expect(get(f.auth.authenticated)).toBe(true);
 		expect(get(f.auth.user)).toBe(admitted);
-		expect(get(f.auth.impersonating)).toBe(action === 'impersonation');
+		expect(get(f.auth.impersonating)).toBe(impersonating);
 		expect(same()).toBe(true);
-		expect(f.probe).toHaveBeenCalledTimes(2);
+		await vi.waitFor(() => expect(get(f.ui.jmapSession)?.username).toBe(successor.email));
+		expect(get(f.auth.adminPermissions)).not.toContain('users.impersonate');
+		expect(f.account.hasMailMember()).toBe(!impersonating);
+		expect(f.probe).toHaveBeenCalledTimes(impersonating ? 3 : 2);
+		expect(f.impersonate.mock.calls).toEqual(impersonating ? [['POST', '/auth/admin/users/22/impersonate']] : []);
+		expect(f.leave).toHaveBeenCalledOnce();
 		expect(f.wipe).toHaveBeenCalledTimes(step === 'IPC' ? 1 : 0);
 		expect(f.postAck).not.toHaveBeenCalled();
 		expect(f.logout).not.toHaveBeenCalled();

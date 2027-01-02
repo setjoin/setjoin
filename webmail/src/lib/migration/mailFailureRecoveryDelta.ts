@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 /** T09 (#20). Opaque synthetic references only. No migration or routing controls. */
 export interface MailRecoveryScope {
 	readonly runId: string;
@@ -127,7 +129,8 @@ function checkCutover(sample: MailFailureRecoverySample, gaps: Gap[], difference
 function checkResume(sample: MailFailureRecoverySample, gaps: Gap[], differences: Difference[]) {
 	const { checkpoint, sourceIds, resume } = sample;
 	const validCheckpoint = isPosition(checkpoint) && checkpoint <= sourceIds.length;
-	const validResume = resume !== null && isPosition(resume.from) && [...resume.writtenIds].every(validRef);
+	const validResume = resume != null && isPosition(resume.from)
+		&& Array.isArray(resume.writtenIds) && [...resume.writtenIds].every(validRef);
 	if (!validCheckpoint) gaps.push('checkpoint');
 	if (!validResume) gaps.push('resume');
 	if (!validCheckpoint || !validResume) return null;
@@ -152,8 +155,8 @@ export function assessMailFailureRecoveryDelta(sample: MailFailureRecoverySample
 	const stale = changedFields.length > 0;
 	if (!scope || !snapshotScope(after)) gaps.push('scope');
 	if (evidence !== 'current') gaps.push(evidence);
-	const expected = [...sourceIds, delta.id];
-	if (!sourceIds.length || !expected.every(validRef) || new Set(expected).size !== expected.length) {
+	const expected: string[] = Array.isArray(sourceIds) ? [...sourceIds, delta.id] : [];
+	if (expected.length < 2 || !expected.every(validRef) || new SvelteSet(expected).size !== expected.length) {
 		gaps.push('manifest');
 	}
 

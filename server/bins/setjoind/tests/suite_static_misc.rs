@@ -1,6 +1,5 @@
 //! Consolidated integration test suite `suite_static_misc` (preserves exact submodule test coverage).
 
-#[allow(dead_code)]
 pub mod common;
 use common::mux_oracle::reply;
 

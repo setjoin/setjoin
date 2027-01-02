@@ -1,3 +1,4 @@
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { myDayKey, updateMyDayPlanner, type MyDayPlanner, type MyDaySource } from '$lib/tasks/myDayPlanner';
 import { myDayDue, type MyDayDetails } from '$lib/tasks/myDayPreview';
 
@@ -28,8 +29,33 @@ function focusRow(task: FocusTask, done: boolean, carried: boolean) {
 
 /** Preserve explicit plan order, then surface other deadlines by UTC day and ID. */
 export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], atMs: number) {
+	if (!planner || !Array.isArray(tasks)) return null;
 	const { accountId, day, timeZone, sourceTasks, taskIds } = planner;
-	if (timeZone !== 'UTC' || !accountId.trim() || myDayDue(day, 'UTC')?.day !== day) return null;
+	if (timeZone !== 'UTC' || typeof accountId !== 'string' || !accountId.trim()
+		|| typeof day !== 'string' || myDayDue(day, 'UTC')?.day !== day) return null;
+	if (!Array.isArray(sourceTasks) || !Array.isArray(taskIds)) return null;
+
+	const details = new SvelteMap<string, FocusTask>();
+	for (const task of tasks) {
+		if (!task || typeof task.accountId !== 'string' || !task.accountId.trim()) return null;
+		if (task.accountId !== accountId) continue;
+		if (typeof task.id !== 'string' || !task.id.trim() || details.has(task.id)
+			|| typeof task.title !== 'string') return null;
+		details.set(task.id, task);
+	}
+	const statuses = new SvelteMap<string, MyDaySource['status']>();
+	for (const source of sourceTasks) {
+		if (!source || typeof source !== 'object'
+			|| ('accountId' in source && source.accountId !== accountId)) return null;
+		const { id, status } = source;
+		if (!details.has(id) || statuses.has(id)) return null;
+		if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
+		statuses.set(id, status);
+	}
+	if (statuses.size !== details.size || new SvelteSet(taskIds).size !== taskIds.length) return null;
+	for (const id of taskIds) {
+		if (!statuses.has(id)) return null;
+	}
 
 	let today: MyDayPlanner;
 	try {
@@ -39,21 +65,6 @@ export function planFocus(planner: MyDayPlanner, tasks: readonly FocusTask[], at
 	} catch {
 		return null;
 	}
-
-	const details = new Map<string, FocusTask>();
-	for (const task of tasks) {
-		if (task.accountId !== accountId) continue;
-		if (!task.id.trim() || details.has(task.id)) return null;
-		details.set(task.id, task);
-	}
-	const statuses = new Map<string, MyDaySource['status']>();
-	for (const { id, status } of sourceTasks) {
-		if (!details.has(id) || statuses.has(id)) return null;
-		if (!['needs-action', 'in-progress', 'completed', 'cancelled'].includes(status)) return null;
-		statuses.set(id, status);
-	}
-	if (statuses.size !== details.size
-		|| new Set(taskIds).size !== taskIds.length || taskIds.some(id => !statuses.has(id))) return null;
 
 	const rows: ReturnType<typeof focusRow>[] = [];
 	for (const id of today.taskIds) {

@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import type { Locale } from '$lib/i18n';
 
 	const permissions = ['FullAccess', 'SendAs', 'SendOnBehalf'] as const;
@@ -31,14 +32,24 @@
 			|| !Array.isArray(value.grants)
 			|| (value.sentCopyMode !== undefined && value.sentCopyMode !== 'delegate_only'
 				&& !modes.includes(value.sentCopyMode))) return false;
-		if (!value.grants.every(grant => typeof grant?.email === 'string' && grant.email.trim()
-			&& Number.isSafeInteger(grant.userId) && grant.userId > 0
-			&& permissions.includes(grant.permission))) return false;
-		return new Set(value.grants.map(grantKey)).size === value.grants.length;
+		const byAddress = new SvelteSet<string>();
+		for (const grant of value.grants) {
+			if (typeof grant?.email !== 'string' || !grant.email.trim()
+				|| !Number.isSafeInteger(grant.userId) || grant.userId <= 0
+				|| !permissions.includes(grant.permission)) return false;
+			const key = addressKey(grant.email, grant.permission);
+			if (byAddress.has(key)) return false;
+			byAddress.add(key);
+		}
+		return new SvelteSet(value.grants.map(grantKey)).size === value.grants.length;
 	}
 
 	function grantKey(grant: Grant) {
 		return grant.userId + '-' + grant.permission;
+	}
+
+	function addressKey(email: string, permission: Permission) {
+		return permission + ':' + email.trim().toLowerCase();
 	}
 
 	const en = {
@@ -128,7 +139,8 @@
 		SendAs: $locale === 'zh' ? '以此邮箱身份发送' : t('sharing.perm.send_as'),
 		SendOnBehalf: $locale === 'zh' ? '代表此邮箱发送' : t('sharing.perm.send_on_behalf')
 	});
-	const current = $derived(!loading && !error && validMailbox(mailbox) ? mailbox : null);
+	let available = $derived(!loading && !error && validMailbox(mailbox));
+	const current = $derived(available ? mailbox : null);
 	const mailboxId = $derived(current?.id);
 	const editable = $derived(!!current && readOnly === false && !!onChange);
 	const confirmedMode = $derived(
@@ -149,13 +161,25 @@
 	const disabled = $derived(!draft.writable || busy);
 	const permission = $derived(permissions.find(value => value === draft.permission));
 	const email = $derived(draft.email.trim());
-	const duplicate = $derived(current?.grants.some(grant =>
-		grant.email.toLowerCase() === email.toLowerCase() && grant.permission === permission));
-	const selected = $derived(current?.grants.find(grant => grant.userId === draft.revoke?.userId
-		&& grant.permission === draft.revoke.permission && grant.email === draft.revoke.email));
+	function duplicateGrant() {
+		if (!permission || !validMailbox(current)) return false;
+		const key = addressKey(email, permission);
+		return current.grants.some(grant => addressKey(grant.email, grant.permission) === key);
+	}
+	const duplicate = $derived(duplicateGrant());
+	function reviewedGrant() {
+		const reviewed = draft.revoke;
+		return reviewed && current?.grants.some(grant => grant.userId === reviewed.userId
+			&& grant.permission === reviewed.permission && grant.email === reviewed.email) ? reviewed : null;
+	}
+	const selected = $derived(reviewedGrant());
 
+	let prevKey: Grant | null = null;
 	$effect(() => {
-		if (draft.revoke && !selected) draft.revoke = null;
+		const expired = selected ? null : draft.revoke;
+		if (prevKey === expired) return;
+		prevKey = expired;
+		if (expired) draft.revoke = null;
 	});
 
 	function revokeLabel(grant: Grant) {
@@ -166,7 +190,11 @@
 
 	async function save(change: MailboxAccessChange) {
 		const context = draft;
-		if (disabled || !onChange || change.mailboxId !== context.target) return;
+		if (disabled || !onChange) return;
+		if (change.mailboxId !== context.target || !validMailbox(current)) {
+			available = false;
+			return;
+		}
 		context.status = 'busy';
 		context.revoke = null;
 		try {
@@ -188,6 +216,10 @@
 		event.preventDefault();
 		if (event.currentTarget instanceof HTMLFormElement && event.currentTarget.checkValidity()
 			&& current && permission && email && !duplicate && !disabled) {
+			if (!validMailbox(current) || duplicateGrant()) {
+				draft.status = 'failed';
+				return;
+			}
 			void save({ mailboxId: current.id, type: 'grant', email, permission });
 		}
 	}
@@ -195,6 +227,11 @@
 	async function confirmRevoke() {
 		if (!current || !selected || disabled) return;
 		const context = draft;
+		if (!validMailbox(current) || current.id !== context.target || !reviewedGrant()) {
+			context.revoke = null;
+			context.status = 'failed';
+			return;
+		}
 		void save({ mailboxId: current.id, type: 'revoke', userId: selected.userId, permission: selected.permission });
 		// The triggering row can disappear, so leave focus at the start of the updated list.
 		await tick();

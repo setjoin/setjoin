@@ -5,7 +5,7 @@ use crate::{Body, RequestContext};
 use hyper::header::{self, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use setjoin_authz::principals::{MailboxPrincipal, MutateCapability, PrincipalError};
-use setjoin_http_wire::{ews_batch_item_ops as batch, input, response};
+use setjoin_http_wire::{ews_batch_item_ops as batch, input, response, xml_escape};
 
 pub use crate::ews_oof_adapter::DispatchError;
 
@@ -35,24 +35,55 @@ pub struct Destination {
     pub folder: batch::FolderId,
 }
 
-pub type Outcomes = Vec<Result<(), batch::ItemError>>;
+pub type Outcomes<T = ()> = Vec<Result<T, batch::ItemError>>;
+
+/// Return the identity and key from the write transaction, including for a
+/// no-op. A later lookup could supply a different writer's ChangeKey.
+pub struct UpdatedItem {
+    pub mailbox_id: i64,
+    pub id: String,
+    pub change_key: String,
+}
+
+impl UpdatedItem {
+    fn matches(&self, action: &batch::Mutation<'_>) -> bool {
+        // The planner already validated the ID. Apply the batch decoder's
+        // identifier bounds to the new key before escaping it as an attribute.
+        self.mailbox_id == action.mailbox_id
+            && self.id == action.id
+            && (1..=1024).contains(&self.change_key.len())
+            && !self.change_key.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || matches!(c, '\u{fffe}' | '\u{ffff}')
+            })
+    }
+}
+
+pub enum BatchResults {
+    Status(Outcomes),
+    Updated(Outcomes<UpdatedItem>),
+}
+
+// Status-only callbacks remain valid for operations without a replacement key.
+impl From<Outcomes> for BatchResults {
+    fn from(outcomes: Outcomes) -> Self {
+        Self::Status(outcomes)
+    }
+}
 
 impl EwsBatchItemOpsAdapter {
     /// Look up only authorized requested items and the requested destination.
     /// Execute receives only eligible mutations. Recheck scope, holds and
     /// ChangeKeys atomically and return one outcome per mutation in order.
-    /// Only a confirmed commit may return Ok(()).
-    pub async fn handle(
+    /// Only a confirmed commit may report success. Use BatchResults::Updated
+    /// for UpdateItem to return the committed versions in mutation order.
+    pub async fn handle<R: Into<BatchResults>>(
         &self,
         request: Request<Body>,
         principal: Option<&MailboxPrincipal>,
         ctx: &RequestContext,
         request_id: &str,
         lookup: impl AsyncFnOnce(&MutateCapability, &batch::Request) -> Result<Snapshot, DispatchError>,
-        execute: impl AsyncFnOnce(
-            &MutateCapability,
-            &[batch::Mutation<'_>],
-        ) -> Result<Outcomes, DispatchError>,
+        execute: impl AsyncFnOnce(&MutateCapability, &[batch::Mutation<'_>]) -> Result<R, DispatchError>,
     ) -> Response<Body> {
         let result = async {
             if !self.enabled {
@@ -64,7 +95,7 @@ impl EwsBatchItemOpsAdapter {
                 &body,
                 cap.mailbox().get(),
                 async |request| lookup(&cap, request).await,
-                async |actions| execute(&cap, actions).await,
+                async |actions| execute(&cap, actions).await.map(Into::into),
             )
             .await
         }
@@ -160,27 +191,94 @@ fn dispatch_status(error: DispatchError) -> StatusCode {
     }
 }
 
+fn decode_status(error: batch::Error) -> StatusCode {
+    match error {
+        batch::Error::MailboxScope => StatusCode::FORBIDDEN,
+        batch::Error::TooLarge | batch::Error::TooManyItems => StatusCode::PAYLOAD_TOO_LARGE,
+        // Match ews_handler's SCHEMA marker. finish turns it into an HTTP 400
+        // SOAP fault without conflating field validation with transport errors.
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    }
+}
+
 async fn process(
     body: &[u8],
     mailbox_id: i64,
     lookup: impl AsyncFnOnce(&batch::Request) -> Result<Snapshot, DispatchError>,
-    execute: impl AsyncFnOnce(&[batch::Mutation<'_>]) -> Result<Outcomes, DispatchError>,
+    execute: impl AsyncFnOnce(&[batch::Mutation<'_>]) -> Result<BatchResults, DispatchError>,
 ) -> Result<String, StatusCode> {
-    let request = batch::decode_request(body, mailbox_id).map_err(|error| match error {
-        batch::Error::MailboxScope => StatusCode::FORBIDDEN,
-        batch::Error::TooLarge | batch::Error::TooManyItems => StatusCode::PAYLOAD_TOO_LARGE,
-        _ => StatusCode::BAD_REQUEST,
-    })?;
+    let request = batch::decode_request(body, mailbox_id).map_err(decode_status)?;
     let snapshot = lookup(&request).await.map_err(dispatch_status)?;
     let plan = snapshot.plan(&request)?;
     let actions: Vec<_> = plan.mutations().collect();
-    let outcomes = if actions.is_empty() {
-        Vec::new()
+    let results = if actions.is_empty() {
+        BatchResults::Status(Vec::new())
     } else {
         execute(&actions).await.map_err(dispatch_status)?
     };
-    plan.encode_response(&outcomes)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    match results {
+        BatchResults::Status(outcomes)
+            if request.operation() == &batch::Operation::UpdateItem
+                && outcomes.iter().any(Result::is_ok) =>
+        {
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        BatchResults::Status(outcomes) => plan
+            .encode_response(&outcomes)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+        BatchResults::Updated(outcomes) if request.operation() == &batch::Operation::UpdateItem => {
+            encode_updates(&plan, &outcomes)
+        }
+        BatchResults::Updated(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn encode_updates(
+    plan: &batch::BatchPlan<'_>,
+    outcomes: &[Result<UpdatedItem, batch::ItemError>],
+) -> Result<String, StatusCode> {
+    let invalid = StatusCode::INTERNAL_SERVER_ERROR;
+    if outcomes.len() != plan.mutations().count() {
+        return Err(invalid);
+    }
+    let mut outcomes = outcomes.iter();
+    let mut xml = String::from(
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+         xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" \
+         xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\">\
+         <s:Body><m:UpdateItemResponse><m:ResponseMessages>",
+    );
+    for receipt in plan.receipts() {
+        // Planner refusals occupy a response position but consume no outcome.
+        let error = match receipt {
+            batch::Receipt::Error(error) => error,
+            batch::Receipt::Success(action) => match outcomes.next().ok_or(invalid)? {
+                Err(error) => error,
+                Ok(item) if item.matches(action) => {
+                    xml.push_str(&format!(
+                        "<m:UpdateItemResponseMessage ResponseClass=\"Success\">\
+                         <m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message>\
+                         <t:ItemId Id=\"{}\" ChangeKey=\"{}\"/></t:Message></m:Items>\
+                         </m:UpdateItemResponseMessage>",
+                        xml_escape(&item.id),
+                        xml_escape(&item.change_key),
+                    ));
+                    continue;
+                }
+                Ok(_) => return Err(invalid),
+            },
+        };
+        xml.push_str(&format!(
+            "<m:UpdateItemResponseMessage ResponseClass=\"Error\">\
+             <m:ResponseCode>{}</m:ResponseCode><m:Items/></m:UpdateItemResponseMessage>",
+            error.response_code(),
+        ));
+    }
+    xml.push_str("</m:ResponseMessages></m:UpdateItemResponse></s:Body></s:Envelope>");
+    if xml.len() > batch::MAX_BODY_BYTES {
+        return Err(invalid);
+    }
+    Ok(xml)
 }
 
 impl Snapshot {
@@ -223,6 +321,7 @@ mod tests {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full, StreamBody};
     use hyper::body::Frame;
+    use setjoin_http_wire::ews_soap::{validate_response, Operation};
 
     const ONE: &str = "<t:ItemId Id='one' ChangeKey='v1'/>";
 
@@ -279,7 +378,7 @@ mod tests {
         }
     }
 
-    async fn never_execute(_: &[batch::Mutation<'_>]) -> Result<Outcomes, DispatchError> {
+    async fn never_execute(_: &[batch::Mutation<'_>]) -> Result<BatchResults, DispatchError> {
         panic!("refused request reached execution")
     }
 
@@ -298,7 +397,7 @@ mod tests {
                 .headers_mut()
                 .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
             let response = adapter
-                .handle(
+                .handle::<Outcomes>(
                     request,
                     None,
                     &context(),
@@ -395,18 +494,19 @@ mod tests {
     #[tokio::test]
     async fn invalid_envelopes_and_excess_items_never_reach_lookup() {
         let xml = delete(ONE);
+        let schema = StatusCode::UNPROCESSABLE_ENTITY;
         for (body, status) in [
-            (format!("{xml}trailing"), StatusCode::BAD_REQUEST),
+            (format!("{xml}trailing"), schema),
             (
                 xml.replace(
                     "<s:Body>",
                     "<s:Header><t:ExchangeImpersonation/></s:Header><s:Body>",
                 ),
-                StatusCode::BAD_REQUEST,
+                schema,
             ),
             (
                 xml.replace("DeleteType=", "MailboxId='7' DeleteType="),
-                StatusCode::BAD_REQUEST,
+                schema,
             ),
             (
                 delete(&ONE.repeat(batch::MAX_BATCH_ITEMS + 1)),
@@ -422,6 +522,31 @@ mod tests {
             .await;
             assert_eq!(result, Err(status));
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_batch_fields_reach_the_gateway_as_schema_faults() {
+        let body = delete(ONE).replace("HardDelete", "Invalid");
+        let result = process(
+            body.as_bytes(),
+            42,
+            async |_| panic!("unexpected lookup"),
+            never_execute,
+        )
+        .await;
+        let ctx = context();
+        let response = crate::ews_handler::finish(
+            Operation::DeleteItem,
+            reply(result, &ctx, REQUEST_ID),
+            &ctx,
+            REQUEST_ID,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let xml = std::str::from_utf8(&bytes).unwrap();
+        assert!(xml.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+        assert!(!xml.contains("ErrorInvalidRequest"));
     }
 
     #[tokio::test]
@@ -529,7 +654,10 @@ mod tests {
                 assert!(actions
                     .iter()
                     .all(|m| m.mailbox_id == 42 && m.expected_change_key == "v1"));
-                Ok(vec![Err(batch::ItemError::Internal), Ok(())])
+                Ok(BatchResults::Status(vec![
+                    Err(batch::ItemError::Internal),
+                    Ok(()),
+                ]))
             },
         )
         .await;
@@ -560,14 +688,32 @@ mod tests {
         );
     }
 
+    fn update(ids: &[&str]) -> String {
+        let mut changes = String::new();
+        for id in ids {
+            changes.push_str(&format!(
+                "<t:ItemChange><t:ItemId Id='{id}' ChangeKey='v1'/><t:Updates><t:SetItemField>\
+                 <t:FieldURI FieldURI='message:IsRead'/><t:Message><t:IsRead>false</t:IsRead></t:Message>\
+                 </t:SetItemField></t:Updates></t:ItemChange>"
+            ));
+        }
+        envelope(&format!(
+            "<m:UpdateItem ConflictResolution='NeverOverwrite'><m:ItemChanges>\
+             {changes}</m:ItemChanges></m:UpdateItem>"
+        ))
+    }
+
+    fn updated(id: &str, key: &str) -> UpdatedItem {
+        UpdatedItem {
+            mailbox_id: 42,
+            id: id.into(),
+            change_key: key.into(),
+        }
+    }
+
     #[tokio::test]
     async fn update_passes_the_versioned_patch_to_execution() {
-        let xml = envelope(&format!(
-            "<m:UpdateItem ConflictResolution='NeverOverwrite'><m:ItemChanges>\
-             <t:ItemChange>{ONE}<t:Updates><t:SetItemField>\
-             <t:FieldURI FieldURI='message:IsRead'/><t:Message><t:IsRead>false</t:IsRead></t:Message>\
-             </t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"
-        ));
+        let xml = update(&["one"]);
         let result = process(
             xml.as_bytes(),
             42,
@@ -586,13 +732,117 @@ mod tests {
                         }),
                     }]
                 ));
-                Ok(vec![Err(batch::ItemError::InvalidChangeKey)])
+                Ok(BatchResults::Updated(vec![Err(
+                    batch::ItemError::InvalidChangeKey,
+                )]))
             },
         )
         .await
         .unwrap();
         assert!(result.contains("ErrorInvalidChangeKey"));
         assert!(!result.contains("NoError"));
+    }
+
+    #[tokio::test]
+    async fn update_returns_only_committed_keys_in_request_order() {
+        let body = update(&["missing", "a&amp;b", "one", "two"]);
+        let xml = process(
+            body.as_bytes(),
+            42,
+            async |_| {
+                let mut state = snapshot();
+                state.items.extend([item("two"), item("a&b")]);
+                Ok(state)
+            },
+            async |actions| {
+                assert_eq!(
+                    actions.iter().map(|m| m.id).collect::<Vec<_>>(),
+                    ["a&b", "one", "two"]
+                );
+                Ok(BatchResults::Updated(vec![
+                    Ok(updated("a&b", "k\"<&")),
+                    Err(batch::ItemError::InvalidChangeKey),
+                    Ok(updated("two", "v9")),
+                ]))
+            },
+        )
+        .await
+        .unwrap();
+        validate_response(xml.as_bytes(), Operation::UpdateItem).unwrap();
+        let messages: Vec<_> = xml.split("<m:UpdateItemResponseMessage ").skip(1).collect();
+        assert_eq!(messages.len(), 4);
+        assert!(messages[0].contains("ErrorItemNotFound"));
+        assert!(messages[1].contains(
+            r#"<m:Items><t:Message><t:ItemId Id="a&amp;b" ChangeKey="k&#34;&lt;&amp;"/></t:Message></m:Items>"#
+        ));
+        assert!(messages[2].contains("ErrorInvalidChangeKey"));
+        assert!(messages[3].contains(r#"<t:ItemId Id="two" ChangeKey="v9"/>"#));
+        assert_eq!(xml.matches("<t:ItemId ").count(), 2);
+        assert!(!xml.contains("v1"));
+    }
+
+    #[tokio::test]
+    async fn update_rejects_missing_extra_foreign_or_invalid_receipts() {
+        let body = update(&["one"]);
+        assert_eq!(
+            process(
+                body.as_bytes(),
+                42,
+                async |_| Ok(snapshot()),
+                async |_| Ok(BatchResults::Status(vec![Ok(())])),
+            )
+            .await,
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        for outcomes in [
+            vec![],
+            vec![Ok(updated("one", "v2")), Ok(updated("two", "v2"))],
+            vec![Ok(UpdatedItem {
+                mailbox_id: 7,
+                ..updated("one", "v2")
+            })],
+            vec![Ok(updated("other", "v2"))],
+            vec![Ok(updated("one", ""))],
+            vec![Ok(updated("one", "bad key"))],
+            vec![Ok(updated("one", &"k".repeat(1025)))],
+        ] {
+            assert_eq!(
+                process(
+                    body.as_bytes(),
+                    42,
+                    async |_| Ok(snapshot()),
+                    async move |_| Ok(BatchResults::Updated(outcomes)),
+                )
+                .await,
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_update_accepts_a_confirmed_no_op_key() {
+        async fn execute(_: &[batch::Mutation<'_>]) -> Result<BatchResults, DispatchError> {
+            Ok(BatchResults::Updated(vec![Ok(updated("one", "v1"))]))
+        }
+        let xml = process(
+            update(&["one"]).as_bytes(),
+            42,
+            async |_| Ok(snapshot()),
+            execute,
+        )
+        .await
+        .unwrap();
+        assert!(xml.contains(r#"<t:ItemId Id="one" ChangeKey="v1"/>"#));
+        assert_eq!(
+            process(
+                delete(ONE).as_bytes(),
+                42,
+                async |_| Ok(snapshot()),
+                execute
+            )
+            .await,
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        );
     }
 
     #[tokio::test]
@@ -622,7 +872,7 @@ mod tests {
                 body.as_bytes(),
                 42,
                 async |_| Ok(snapshot()),
-                async move |_| outcomes,
+                async move |_| outcomes.map(BatchResults::Status),
             )
             .await;
             let response = reply(result, &context(), REQUEST_ID);

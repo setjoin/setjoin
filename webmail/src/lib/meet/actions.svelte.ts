@@ -26,7 +26,7 @@
 
 import * as meetApi from '$lib/meet/api';
 import { MeetError, type Meeting } from '$lib/meet/api';
-import type { MeetRoom } from '$lib/meet/room.svelte';
+import { CaptureDeviceError, type MeetRoom } from '$lib/meet/room.svelte';
 import { t } from '$lib/i18n';
 import { showToast } from '$lib/components/ui';
 
@@ -52,9 +52,7 @@ export interface MeetActionHost {
 	readonly room: MeetRoom | null;
 	view: MeetView;
 	errorMessage: string;
-	/** B2 retro F8 — the meeting-switch generation counter; incremented only
-	 *  by MeetApp's own openMeeting/openBySlug/openEndedMeeting. Read-only
-	 *  here: every gen guard below just compares against the live value. */
+	/** Every teardown, including a same-ID reopen, retires previous work. */
 	readonly openGeneration: number;
 	/** B2 retro F2a — "push wins": read-only here, only ever set true by
 	 *  MeetApp's own recording_state WS handler. */
@@ -74,6 +72,8 @@ function errText(e: unknown): string {
 
 export class MeetActions {
 	#host: MeetActionHost;
+	#movingTo: number | null = null;
+	#swapping: { room: MeetRoom; done: Promise<void> } | null = null;
 
 	/** B2 retro F5: mirrors ControlsBar's own startBusy guard — set
 	 *  synchronously before the first await, so a double-click in the same
@@ -173,11 +173,13 @@ export class MeetActions {
 	async lock(locked: boolean): Promise<void> {
 		const meeting = this.#host.meeting;
 		if (!meeting) return;
+		const gen = this.#host.openGeneration;
 		try {
 			await meetApi.lock(meeting.meetingId, locked);
-			this.#host.meeting = { ...meeting, locked };
+			if (gen !== this.#host.openGeneration || this.#host.meeting?.meetingId !== meeting.meetingId) return;
+			this.#host.meeting = { ...this.#host.meeting, locked };
 		} catch (e) {
-			showToast(errText(e));
+			if (gen === this.#host.openGeneration) showToast(errText(e));
 		}
 	}
 
@@ -201,6 +203,26 @@ export class MeetActions {
 		}
 	}
 
+	// A newer assignment can supersede a pending grant, but two moveTo calls
+	// must never rebuild the same LiveKit room concurrently.
+	async #swapRoom(room: MeetRoom, grant: meetApi.MeetToken): Promise<void> {
+		const swap = { room, done: room.moveTo(grant.token, grant.wsPath) };
+		this.#swapping = swap;
+		try {
+			await swap.done;
+		} finally {
+			if (this.#swapping === swap) this.#swapping = null;
+		}
+	}
+
+	#failMove(error: unknown): void {
+		const h = this.#host;
+		h.moveInterstitial = null;
+		h.room?.disconnect();
+		h.errorMessage = error instanceof CaptureDeviceError ? t('meet.prejoin.deniedTitle') : errText(error);
+		h.view = 'error';
+	}
+
 	/** B3 Task 7 (design D1, the flagship fix): the forced-move choreography
 	 *  for a self-targeted `breakout_assigned` push (or a host/cohost's own
 	 *  voluntary roam via BreakoutsPanel's Join button, retro fix design
@@ -219,6 +241,8 @@ export class MeetActions {
 		const h = this.#host;
 		const meeting = h.meeting;
 		if (!meeting || !h.room) return;
+		if (h.moveInterstitial?.kind === 'moving' && this.#movingTo === breakoutId) return;
+		this.#movingTo = breakoutId;
 		const gen = h.openGeneration;
 		const target = meeting.breakouts.find((b) => b.breakoutId === breakoutId);
 		// B3 retro fix (design finding #9): a race with the breakout_opened
@@ -228,23 +252,34 @@ export class MeetActions {
 		// template, rather than a numberless "Breakout " label.
 		const label = target ? (target.title ?? t('meet.breakouts.defaultName', { n: String(target.idx) })) : null;
 		h.moveInterstitial = { kind: 'moving', roomLabel: label };
+		const move = h.moveInterstitial;
+		const current = () => gen === h.openGeneration && h.moveInterstitial === move;
 		// B3 retro fix (design finding #3, the D4 genre): a board left open
 		// from the room just vacated must never answer the NEW room's
 		// wb_req with the OLD room's scene.
 		h.whiteboardOpen = false;
 
+		if (this.#swapping?.room === h.room) await this.#swapping.done.catch(() => undefined);
+		if (!current()) return;
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
 				const tok = await meetApi.joinBreakout(meeting.meetingId, breakoutId);
 				const r = h.room;
-				if (gen !== h.openGeneration || !r) return;
-				await r.moveTo(tok.token, tok.wsPath);
-				if (gen !== h.openGeneration) return;
+				if (!current() || !r) return;
+				await this.#swapRoom(r, tok);
+				if (!current()) return;
 				h.currentBreakoutId = breakoutId;
 				h.moveInterstitial = null;
 				return;
-			} catch {
+			} catch (error) {
 				if (gen !== h.openGeneration) return;
+				// The replacement room may already have published one track.
+				// Stop it immediately and let the caller choose devices again.
+				if (error instanceof CaptureDeviceError) {
+					this.#failMove(error);
+					return;
+				}
+				if (!current()) return;
 				// fall through — attempt 0 retries once; attempt 1 falls to the
 				// D1 exit below.
 			}
@@ -276,16 +311,21 @@ export class MeetActions {
 	async rejoinMain(): Promise<void> {
 		const h = this.#host;
 		const meeting = h.meeting;
-		if (!meeting || !h.room) return;
+		if (!meeting || !h.room || h.moveInterstitial?.kind === 'returning') return;
 		const gen = h.openGeneration;
 		h.moveInterstitial = { kind: 'returning' };
+		const move = h.moveInterstitial;
+		const current = () => gen === h.openGeneration && h.moveInterstitial === move;
 		// B3 retro fix (design finding #3, the D4 genre): see moveToBreakout's
 		// own comment above.
 		h.whiteboardOpen = false;
+		if (this.#swapping?.room === h.room) await this.#swapping.done.catch(() => undefined);
+		if (!current()) return;
 		try {
 			const res = await meetApi.join(meeting.meetingId);
 			const r = h.room;
-			if (gen !== h.openGeneration || !r) return;
+			if (!current() || !r) return;
+			if (res.meeting.meetingId !== meeting.meetingId) throw new Error('Unexpected meeting');
 			if (!h.recordingSeededByPush) {
 				h.recordingActive = res.recordingActive;
 				h.recordingStopping = false;
@@ -297,8 +337,8 @@ export class MeetActions {
 			// child room, so a captions_state push that landed mid-breakout
 			// was never applied; this join is the catch-up read.
 			h.captionsOn = res.meeting.captionsOn;
-			await r.moveTo(res.token, res.wsPath);
-			if (gen !== h.openGeneration) return;
+			await this.#swapRoom(r, res);
+			if (!current()) return;
 			// B3 retro fix (HIGH eng finding #1, the D10 redirect): the plain
 			// `join` route redirects an assignment still live server-side
 			// straight back to its CHILD room grant (D10) — currentBreakoutId
@@ -314,6 +354,7 @@ export class MeetActions {
 			h.moveInterstitial = null;
 		} catch (e) {
 			if (gen !== h.openGeneration) return;
+			if (!current() && !(e instanceof CaptureDeviceError)) return;
 			// B3 retro fix (LOW eng finding #12): a member in a breakout at
 			// meeting end races breakout_closed -> rejoinMain against the
 			// meeting_end that caused it — join rejects BZ190. The ended push
@@ -334,10 +375,7 @@ export class MeetActions {
 				h.currentBreakoutId = null;
 				return;
 			}
-			h.moveInterstitial = null;
-			h.room?.disconnect();
-			h.errorMessage = errText(e);
-			h.view = 'error';
+			this.#failMove(e);
 		}
 	}
 }

@@ -45,10 +45,61 @@ fn items(list: &mut Value) -> Result<&mut Vec<Value>, BoxError> {
         .ok_or_else(|| "expected database row array".into())
 }
 
+// A changing occurrence runs as the worker-owned SECURITY DEFINER. Its
+// triggers journal the master's EXDATE update, any detached row change,
+// then the calendar bump. Journal defaults share the validated SQL now().
+pub(super) fn occurrence_journal(
+    expected: &mut Value,
+    mailbox: i64,
+    master: i64,
+    uid: &str,
+    stamp: &Value,
+    detached: Option<(i64, &str)>,
+) -> Result<(), BoxError> {
+    let mut changes = vec![("CalendarEvent", master, "updated")];
+    if let Some((id, op)) = detached {
+        changes.push(("CalendarEvent", id, op));
+    }
+    changes.push(("Calendar", CAL, "updated"));
+    for (datatype, entity, op) in changes {
+        let counters = items(&mut expected["states"])?;
+        let key = |row: &Value| row["mailbox_id"] == mailbox && row["datatype"] == datatype;
+        // On creation the invoker's master insert can leave the first
+        // CalendarEvent counter for bump_entity_state to initialize.
+        if datatype == "CalendarEvent"
+            && matches!(detached, Some((_, "created")))
+            && !counters.iter().any(key)
+        {
+            counters.push(json!({"mailbox_id":mailbox, "datatype":datatype, "seq":0}));
+            counters.sort_by_key(|row| (row["mailbox_id"].as_i64(), row["datatype"].to_string()));
+        }
+        let counter = counters
+            .iter_mut()
+            .find(|row| key(row))
+            .ok_or_else(|| format!("missing seeded {datatype} counter"))?;
+        let seq = increment(&mut counter["seq"])?;
+        let event = datatype == "CalendarEvent";
+        items(&mut expected["journal"])?.push(json!({
+            "mailbox_id":mailbox, "datatype":datatype, "state_seq":seq,
+            "entity_id":entity, "op":op, "created_at":stamp,
+            "collection_id":event.then_some(CAL), "resource_uid":event.then_some(uid),
+            "imap_uid":null
+        }));
+    }
+    items(&mut expected["journal"])?.sort_by_key(|row| {
+        (
+            row["mailbox_id"].as_i64(),
+            row["datatype"].to_string(),
+            row["state_seq"].as_i64(),
+            row["entity_id"].as_i64(),
+        )
+    });
+    Ok(())
+}
+
 impl Call<'_> {
-    /// Event commands run in user scope. The mailbox-scoped journal skips
-    /// those deltas under journal_op. The calendar counter and wakes still
-    /// change, and the comparison includes every prior journal row.
+    /// Master commands and occurrence changes both advance the calendar
+    /// counter and wake subscribers. Only the latter also journal here.
     fn changed(
         &self,
         state: &mut Value,
@@ -76,7 +127,14 @@ impl Call<'_> {
     ) -> Result<(u16, String), BoxError> {
         let updating = matches!(self.label, "update" | "repeat" | "client-update");
         let client = self.label.starts_with("client");
-        let uid = if client { "cal4-client" } else { "cal4-write" };
+        let timed = super::roundtrip::timed_move(self.label);
+        let uid = if timed.is_some() {
+            "roundtrip"
+        } else if client {
+            "cal4-client"
+        } else {
+            "cal4-write"
+        };
         let title = match self.label {
             "client-create" => "Real client round trip",
             "client-update" => "Real client updated",
@@ -94,6 +152,7 @@ impl Call<'_> {
             event["description"] = json!("");
             event["location"] = json!("");
             event["timezone"] = json!("UTC");
+            event["rrule"] = Value::Null;
             event["etag"] = json!(tag);
             event["updated_at"] = self.window.stamp(&saved["updated_at"])?;
             increment(&mut event["jmap_state"])?;
@@ -104,16 +163,15 @@ impl Call<'_> {
         let id = new_id(new, 9942700)?;
         let tag = etag(new)?;
         let stamp = self.window.stamp(&new["created_at"])?;
-        let recurring = matches!(
-            self.label,
-            "recurring" | "recurrence-invalid" | "recurrence-parameters"
-        );
+        let recurring =
+            timed.is_some() || matches!(self.label, "recurring" | "recurrence-parameters");
         let todo = matches!(self.label, "todo" | "todo-date");
         let mut event = json!({
-            "id":id,"calendar_id":CAL,"uid":uid,"title":title,"component_type":"VEVENT",
+            "id":id,"calendar_id":CAL,"uid":uid,"title":title,"component_type":if todo {"VTODO"} else {"VEVENT"},
             "description":"","location":"","url":null,"start_at":"2100-01-02T10:00:00+00:00",
             "end_at":"2100-01-02T11:00:00+00:00","all_day":self.label=="todo-date","timezone":"UTC",
-            "priority":null,"percent_complete":null,"completed_at":null,"due_at":null,
+            "priority":null,"percent_complete":null,"completed_at":null,
+            "due_at":(self.label=="todo-date").then_some("2100-01-03T00:00:00+00:00"),
             "rrule":if recurring{"FREQ=DAILY;COUNT=3"}else{""},"rdate":null,"exdate":null,"recurrence_id":null,
             "status":if todo{"needs-action"}else{"confirmed"},"transp":"OPAQUE","is_meeting":false,"meeting_url":null,
             "organizer_email":null,"organizer_name":null,"sequence":0,"valarm":null,"jmap_state":1,
@@ -121,15 +179,50 @@ impl Call<'_> {
             "classification":"PUBLIC","color":null
         });
         self.changed(state, delta, id, "event_created")?;
-        if self.label == "attendees" {
-            let attendee = row(&self.after["attendees"], "event_id", &json!(id))?;
-            items(&mut state["attendees"])?.push(
-                json!({"event_id":id,"id":new_id(attendee,0)?,"name":"Guest",
-                "email":"guest@example.test","role":"required","status":"accepted","rsvp":true}),
-            );
+        if self.label == "todo-date" {
+            event["start_at"] = json!("2100-01-02T00:00:00+00:00");
+            event["end_at"] = Value::Null;
         }
-        if matches!(self.label, "recurring" | "recurrence-parameters") {
-            let instant = "2100-01-03T10:00:00+00:00";
+        if self.label == "attendees" {
+            // The create reducer resolves the authenticated primary identity.
+            let mailbox = row(&state["mailboxes"], "id", &json!(self.a.mailbox))?;
+            event["is_meeting"] = json!(true);
+            event["organizer_email"] = mailbox["email"].clone();
+            event["organizer_name"] = json!("cal4-owner");
+            let mut previous = 0;
+            for (email, name, role, status, rsvp) in [
+                ("guest@example.test", "Guest", "required", "accepted", true),
+                (
+                    "member@example.test",
+                    "Team Member",
+                    "required",
+                    "needs-action",
+                    true,
+                ),
+                (
+                    "room@example.test",
+                    "Room",
+                    "resource",
+                    "needs-action",
+                    false,
+                ),
+            ] {
+                let attendee = row(&self.after["attendees"], "email", &json!(email))?;
+                previous = new_id(attendee, previous)?;
+                items(&mut state["attendees"])?
+                    .push(json!({"event_id":id,"id":previous,"name":name,
+                       "email":email,"role":role,"status":status,"rsvp":rsvp}));
+            }
+        }
+        if recurring {
+            let instant = if let Some(case) = &timed {
+                event["start_at"] = json!(format!("{}T09:00:00+00:00", case.first));
+                event["end_at"] = json!(format!("{}T10:00:00+00:00", case.first));
+                event["rrule"] = json!("FREQ=DAILY;COUNT=2");
+                format!("{}T09:00:00+00:00", case.day)
+            } else {
+                "2100-01-03T10:00:00+00:00".to_owned()
+            };
             let patch = row(
                 &self.after["events"],
                 "recurrence_override",
@@ -147,8 +240,15 @@ impl Call<'_> {
             exception["updated_at"] = created;
             exception["parent_event_uid"] = json!(uid);
             exception["recurrence_override"] = json!(instant);
-            exception["start_at"] = json!("2100-01-03T12:00:00+00:00");
-            exception["end_at"] = json!("2100-01-03T13:00:00+00:00");
+            if let Some(case) = timed {
+                exception["start_at"] = json!(case.start);
+                exception["end_at"] = json!(case.end);
+                exception["timezone"] = json!(case.zone);
+                exception["transp"] = json!(case.transp);
+            } else {
+                exception["start_at"] = json!("2100-01-03T12:00:00+00:00");
+                exception["end_at"] = json!("2100-01-03T13:00:00+00:00");
+            }
             exception["title"] = json!("Changed occurrence");
             exception["etag"] = json!(ex_tag);
             exception["rrule"] = Value::Null;
@@ -156,9 +256,18 @@ impl Call<'_> {
             event["updated_at"] = self.window.stamp(&new["updated_at"])?;
             event["exdate"] = json!([instant]);
             self.changed(state, delta, ex_id, "event_updated")?;
+            occurrence_journal(
+                state,
+                self.a.mailbox,
+                id,
+                uid,
+                &stamp,
+                Some((ex_id, "created")),
+            )?;
             if self.label == "recurring" {
                 event["exdate"] = json!([instant, "2100-01-04T10:00:00+00:00"]);
                 self.changed(state, delta, id, "event_destroyed")?;
+                occurrence_journal(state, self.a.mailbox, id, uid, &stamp, None)?;
             }
             items(&mut state["events"])?.extend([event, exception]);
         } else {

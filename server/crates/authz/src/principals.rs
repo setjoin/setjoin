@@ -117,10 +117,12 @@
 //! }
 //! ```
 
+pub mod agent_audit;
+
 use crate::groups::{GroupMembership, GroupResolveError, GroupResolver};
 use setjoin_contracts::{
     command::CommandEnvelope,
-    ids::{ActorId, Generation, MailboxId, OperationId},
+    ids::{ActorId, Generation, MailboxId, MessageId, OperationId},
 };
 use setjoin_pg::{
     AdminReadTx, AdminSensitiveRead, AdminWorkerPool, AdminWriteTx, AppPool, AuditEvent,
@@ -210,7 +212,7 @@ impl From<GroupResolveError> for PrincipalError {
 }
 
 // ---------------------------------------------------------------------------
-// Mailbox authority lattice (Gate-aligned with jmap/family/mod.rs:81-104)
+// Mailbox authority lattice for sealed principals
 // ---------------------------------------------------------------------------
 
 /// Stored `mailbox_delegates.permission` values.
@@ -265,18 +267,9 @@ impl MailboxAuthority {
         }
     }
 
-    /// `Gate::Read`: `Owner | full_access | send_as | send_on_behalf | read`.
-    /// `manage_calendar` alone is refused on mail reads.
+    /// `Gate::Read`: mailbox contents require ownership, full access or read.
     pub fn can_read(&self) -> bool {
-        match self {
-            Self::Owner => true,
-            Self::Delegated(set) => {
-                set.contains(&DelegatePermission::FullAccess)
-                    || set.contains(&DelegatePermission::SendAs)
-                    || set.contains(&DelegatePermission::SendOnBehalf)
-                    || set.contains(&DelegatePermission::Read)
-            }
-        }
+        self.has(DelegatePermission::FullAccess) || self.has(DelegatePermission::Read)
     }
 
     /// `Gate::Mutate`: `Owner | full_access` ONLY.
@@ -353,11 +346,12 @@ impl OwnerCapability {
     }
 }
 
-/// Capability proof for `Gate::Read` (`Owner | full_access | send_as | send_on_behalf | read`).
-/// Can open `MailboxTx<ReadOnly>`, never `MailboxTx<ReadWrite>`.
+/// Only `Gate::Read` can open a general mailbox read transaction. Submission
+/// metadata is restricted to specific read-only contracts at the factory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadCapability {
     verified: VerifiedMailbox,
+    submission_metadata_only: bool,
 }
 
 impl ReadCapability {
@@ -367,10 +361,68 @@ impl ReadCapability {
     pub const fn mailbox(&self) -> MailboxId {
         self.verified.mailbox()
     }
-    pub(crate) fn verified(&self) -> &VerifiedMailbox {
-        &self.verified
+    fn verified_for(
+        &self,
+        contract: Option<&SqlContract>,
+    ) -> Result<&VerifiedMailbox, StatementFailure> {
+        // Interactive transactions, raw SQL and audited reads always require content access.
+        let metadata = contract.is_some_and(SubmitCapability::permits_metadata);
+        if !self.submission_metadata_only || metadata {
+            return Ok(&self.verified);
+        }
+        Err(StatementFailure {
+            sqlstate: Some("42501".into()),
+            hint: None,
+            message: "mailbox mail-read grant required".into(),
+        })
     }
 }
+
+/// Proof of JMAP `maySetSeen`. This token cannot open a general write transaction.
+///
+/// ```compile_fail
+/// use setjoin_authz::principals::{SetSeenCapability, TxFactory};
+/// use setjoin_contracts::command::CommandEnvelope;
+/// use std::time::Instant;
+/// async fn escalate(factory: &TxFactory, cap: &SetSeenCapability, env: &CommandEnvelope<()>) {
+///     factory.run_mailbox_write(cap, env, Instant::now(), async |_| Ok::<_, ()>(())).await;
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetSeenCapability {
+    verified: VerifiedMailbox,
+}
+
+/// One mailbox and at most the advertised maxObjectsInSet message flags.
+/// The envelope and sealed capability supply the mailbox and actor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetSeenUpdates {
+    pub flags: BTreeMap<MessageId, bool>,
+    pub if_in_state: Option<String>,
+}
+
+impl SetSeenUpdates {
+    pub const MAX_MESSAGES: usize = 128;
+}
+
+/// Registered in the JMAP catalog. Only the factory selects this statement.
+pub const SET_SEEN: SqlContract = SqlContract {
+    id: "jmap.set_seen",
+    domain: "jmap",
+    sql: "SELECT public.jmap_email_set_seen($1, $2, $3, $4, $5, $6)::text",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8_ARRAY,
+        Type::BOOL_ARRAY,
+        Type::TEXT,
+    ],
+    columns: &[setjoin_pg::ColumnSpec::unnamed(Type::TEXT)],
+    scope: setjoin_pg::SqlScope::MailboxReadWrite,
+    rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+    audit: setjoin_pg::SqlAuditPosture::Standard,
+};
 
 /// Capability proof for `Gate::Mutate` (`Owner | full_access` ONLY).
 /// The ONLY token accepted by [`TxFactory::run_mailbox_write`].
@@ -380,6 +432,13 @@ pub struct MutateCapability {
 }
 
 impl MutateCapability {
+    /// Narrow an existing general mutation proof for the single-message command.
+    pub fn set_seen(&self) -> SetSeenCapability {
+        SetSeenCapability {
+            verified: self.verified.clone(),
+        }
+    }
+
     pub const fn actor(&self) -> ActorId {
         self.verified.actor()
     }
@@ -429,6 +488,34 @@ impl SubmitCapability {
     }
     pub const fn can_send_as(&self) -> bool {
         self.can_send_as
+    }
+
+    /// Contract IDs are public. Pin the statement as well as the name.
+    pub fn permits_metadata(contract: &SqlContract) -> bool {
+        if contract.scope != setjoin_pg::SqlScope::MailboxReadOnly {
+            return false;
+        }
+        matches!(
+            (contract.id, contract.sql),
+            (
+                "jmap.mailbox_get",
+                "SELECT jmap_mailbox_get($1,$2,$3)::text"
+            ) | (
+                "jmap.submission_get",
+                "SELECT jmap_email_submission_get($1,$2::bigint[])::text"
+            ) | (
+                "jmap.submission_query",
+                "SELECT jmap_email_submission_query($1,$2::text::jsonb,$3,$4)::text"
+            )
+        )
+    }
+
+    /// Access to Mailbox/get rights and EmailSubmission metadata only.
+    pub fn metadata_read(&self) -> ReadCapability {
+        ReadCapability {
+            verified: self.verified.clone(),
+            submission_metadata_only: true,
+        }
     }
     pub(crate) fn verified(&self) -> &VerifiedMailbox {
         &self.verified
@@ -571,16 +658,28 @@ impl MailboxPrincipal {
         }
     }
 
-    /// `Gate::Read`: requires `Owner | full_access | send_as | send_on_behalf | read`.
+    /// `Gate::Read`: requires `Owner | full_access | read`.
     pub fn require_read(&self) -> Result<ReadCapability, PrincipalError> {
         if self.authority.can_read() {
             Ok(ReadCapability {
                 verified: self.verified_mailbox(),
+                submission_metadata_only: false,
             })
         } else {
             Err(PrincipalError::Forbidden(
                 "mailbox mail-read grant required",
             ))
+        }
+    }
+
+    /// Mailbox/get grants maySetSeen to exactly the mailbox's content readers.
+    pub fn require_set_seen(&self) -> Result<SetSeenCapability, PrincipalError> {
+        if self.authority.can_read() {
+            Ok(SetSeenCapability {
+                verified: self.verified_mailbox(),
+            })
+        } else {
+            Err(PrincipalError::Forbidden("mailbox Seen grant required"))
         }
     }
 
@@ -884,6 +983,7 @@ pub struct AdminPrincipal {
     role_group_ids: Vec<i64>,
     permissions: BTreeSet<String>,
     global_permissions: BTreeSet<String>,
+    agent_audit: agent_audit::AgentAuditAssignments,
     /// Narrowest non-NULL domain restriction to ENFORCE on requests
     /// (`MIN(COALESCE(ra.domain_override, rg.domain_scope))`).
     enforced_domain_scope: Option<i64>,
@@ -997,7 +1097,13 @@ impl AdminPrincipal {
                 "global admin scope required for permission",
             ));
         }
-        if !self.allows_any(required) {
+        if !required.iter().any(|&perm| {
+            if GLOBAL_ONLY_PERMISSIONS.contains(&perm) {
+                self.global_permissions.contains(perm)
+            } else {
+                self.has_permission(perm)
+            }
+        }) {
             return Err(PrincipalError::Forbidden(
                 "missing required admin permission",
             ));
@@ -1646,7 +1752,8 @@ SELECT ra.role_group_id, \
        ra.scope_type, \
        sd.path AS ou_path, \
        rg.sod_class, \
-       COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'dengbao.sod_mode'), FALSE) AS sod_mode \
+       COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'dengbao.sod_mode'), FALSE) AS sod_mode, \
+       sd.id AS ou_id \
   FROM admin_role_assignments ra \
   JOIN admin_role_groups rg ON rg.id = ra.role_group_id \
   LEFT JOIN departments sd ON ra.scope_type = 'ou' AND sd.id = ra.scope_id \
@@ -1670,6 +1777,7 @@ SELECT ra.role_group_id, \
         let mut seen_roles: BTreeMap<i64, (Option<String>, Vec<String>)> = BTreeMap::new();
         let mut permissions = BTreeSet::new();
         let mut global_permissions = BTreeSet::new();
+        let mut agent_audit = agent_audit::AgentAuditAssignments::default();
         let mut min_non_null_domain: Option<i64> = None;
         let mut has_global_domain = false;
         let mut has_unconfined = false;
@@ -1704,6 +1812,10 @@ SELECT ra.role_group_id, \
                 entry.insert((sod_class, perms.clone()));
             }
 
+            let ou_id: Option<i64> = row
+                .try_get(7)
+                .map_err(|e| PrincipalError::Unavailable(e.to_string()))?;
+            agent_audit.record(&perms, scope_type.as_deref(), ou_id, ou_path.as_deref());
             let is_global_assignment = eff_scope.is_none() && scope_type.is_none();
             for p in &perms {
                 permissions.insert(p.clone());
@@ -1767,6 +1879,7 @@ SELECT ra.role_group_id, \
             role_group_ids,
             permissions,
             global_permissions,
+            agent_audit,
             enforced_domain_scope,
             broadest_scope,
             ou_reach,
@@ -1785,7 +1898,7 @@ SELECT ra.role_group_id, \
         &self,
         cap: &ReadCapability,
     ) -> Result<MailboxTx<ReadOnly>, StatementFailure> {
-        self.pool.begin_mailbox_read(cap.verified()).await
+        self.pool.begin_mailbox_read(cap.verified_for(None)?).await
     }
 
     /// Begin a `REPEATABLE READ` `MailboxTx<ReadOnly>` from a verified [`ReadCapability`].
@@ -1794,7 +1907,7 @@ SELECT ra.role_group_id, \
         cap: &ReadCapability,
     ) -> Result<MailboxTx<ReadOnly>, StatementFailure> {
         self.pool
-            .begin_mailbox_read_repeatable(cap.verified())
+            .begin_mailbox_read_repeatable(cap.verified_for(None)?)
             .await
     }
 
@@ -1806,7 +1919,7 @@ SELECT ra.role_group_id, \
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
         self.pool
-            .run_mailbox_read_pipelined(cap.verified(), sql, params)
+            .run_mailbox_read_pipelined(cap.verified_for(None)?, sql, params)
             .await
     }
 
@@ -1817,8 +1930,52 @@ SELECT ra.role_group_id, \
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StatementFailure> {
+        let verified = cap.verified_for(Some(contract))?;
         self.pool
-            .run_mailbox_read_contract(cap.verified(), contract, values)
+            .run_mailbox_read_contract(verified, contract, values)
+            .await
+    }
+
+    /// No caller SQL, raw patch, transaction handle or callback crosses this boundary.
+    pub async fn run_mailbox_set_seen(
+        &self,
+        cap: &SetSeenCapability,
+        envelope: &CommandEnvelope<SetSeenUpdates>,
+        deadline: Instant,
+    ) -> CommandOutcome<String, StatementFailure> {
+        let updates = &envelope.command;
+        let invalid = || StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid Seen batch or result".into(),
+        };
+        if !(1..=SetSeenUpdates::MAX_MESSAGES).contains(&updates.flags.len()) {
+            return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+        }
+        let (ids, flags): (Vec<i64>, Vec<bool>) = updates
+            .flags
+            .iter()
+            .map(|(id, flag)| (id.get(), *flag))
+            .unzip();
+        self.pool
+            .run_mailbox_write_contract_pipelined(
+                envelope,
+                &cap.verified,
+                deadline,
+                &SET_SEEN,
+                &[
+                    &cap.verified.mailbox().get(),
+                    &cap.verified.actor().get(),
+                    &setjoin_pg::operation_hex(envelope.operation),
+                    &ids,
+                    &flags,
+                    &updates.if_in_state,
+                ],
+                |rows| match rows.as_slice() {
+                    [row] if row.len() == 1 => row.try_get(0).map_err(|_| invalid()),
+                    _ => Err(invalid()),
+                },
+            )
             .await
     }
 
@@ -1953,14 +2110,13 @@ SELECT ra.role_group_id, \
     where
         P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
     {
+        let verified = match cap.verified_for(None) {
+            Ok(verified) => verified,
+            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+        };
         self.pool
             .run_mailbox_audited_read_contract_pipelined(
-                envelope,
-                cap.verified(),
-                deadline,
-                contract,
-                values,
-                project,
+                envelope, verified, deadline, contract, values, project,
             )
             .await
     }
@@ -1973,10 +2129,14 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         message_id: i64,
     ) -> CommandOutcome<(), StatementFailure> {
+        let verified = match cap.verified_for(None) {
+            Ok(verified) => verified,
+            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+        };
         let mailbox_id = cap.mailbox().get();
         let actor_user_id = cap.actor().get();
         self.pool
-            .run_mailbox_write(envelope, cap.verified(), deadline, async move |tx| {
+            .run_mailbox_write(envelope, verified, deadline, async move |tx| {
                 tx.execute(
                     "INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id) \
                      VALUES ($1, $2, 'email_decrypt_read', $3)",
@@ -2724,6 +2884,7 @@ mod mixed_role_parity {
             role_group_ids: vec![7],
             permissions: global_permissions.clone(),
             global_permissions,
+            agent_audit: Default::default(),
             enforced_domain_scope: None,
             broadest_scope: None,
             ou_reach: None,
@@ -2771,6 +2932,78 @@ mod mixed_role_parity {
         admin.enforced_domain_scope = None;
         assert_eq!(mixed.check(binding, &admin, LOCAL, "users.read"), DENIED);
         assert_eq!(partial.check(binding, &admin, LOCAL, "users.read"), DENIED);
+    }
+
+    #[test]
+    fn object_scoped_audit_grants_cannot_mint_global_only_proofs() {
+        let (mut admin, _) = global_admin();
+        admin.global_permissions.clear();
+        admin.is_unconfined = false;
+        admin.ou_reach = Some(vec!["sales".into()]);
+        for permission in GLOBAL_ONLY_PERMISSIONS {
+            assert!(admin.has_permission(permission));
+            assert!(admin.require_permission(permission).is_err());
+        }
+        assert!(admin.require_permission("users.read").is_ok());
+
+        admin.role_group_ids.push(8);
+        admin.is_unconfined = true;
+        admin.ou_reach = None;
+        admin.global_permissions.insert("users.read".into());
+        assert!(admin
+            .require_any_permission(&GLOBAL_ONLY_PERMISSIONS)
+            .is_err());
+        admin.global_permissions.insert("audit.read".into());
+        assert!(admin
+            .require_any_permission(&GLOBAL_ONLY_PERMISSIONS)
+            .is_ok());
+        assert!(admin.require_permission("audit.export").is_err());
+    }
+
+    #[test]
+    fn agent_audit_never_promotes_a_scoped_key_to_general_authority() {
+        use super::agent_audit::AgentAuditAction::{Export, Query};
+
+        let (mut admin, _) = global_admin();
+        assert!(!admin.has_ou_agent_audit_assignment());
+        assert!(admin.require_agent_audit(Query).is_ok());
+        assert!(admin.require_agent_audit(Export).is_ok());
+
+        admin.global_permissions = BTreeSet::from(["users.read".into()]);
+        let read = ["audit.read".to_owned()];
+        let export = ["audit.export".to_owned()];
+        admin
+            .agent_audit
+            .record(&export, Some("set"), Some(8), None);
+        assert!(!admin.has_ou_agent_audit_assignment());
+        assert!(admin.require_agent_audit(Query).is_err());
+        assert!(admin.require_agent_audit(Export).is_err());
+
+        admin
+            .agent_audit
+            .record(&read, Some("ou"), Some(1), Some("/eng"));
+        admin
+            .agent_audit
+            .record(&export, Some("ou"), Some(2), Some("/sales"));
+        assert!(admin.has_ou_agent_audit_assignment());
+        assert!(admin.require_agent_audit(Query).is_ok());
+        assert!(admin.require_agent_audit(Export).is_err());
+        assert!(admin
+            .require_any_permission(&GLOBAL_ONLY_PERMISSIONS)
+            .is_err());
+
+        admin.enforced_domain_scope = Some(1);
+        assert!(!admin.has_ou_agent_audit_assignment());
+        assert!(admin.require_agent_audit(Query).is_err());
+        admin.global_permissions.insert("audit.export".into());
+        assert!(admin.require_agent_audit(Export).is_err());
+
+        admin.enforced_domain_scope = None;
+        assert!(admin.has_ou_agent_audit_assignment());
+        admin.global_permissions.remove("audit.export");
+        admin.agent_audit.record(&read, Some("ou"), Some(1), None);
+        assert!(!admin.has_ou_agent_audit_assignment());
+        assert!(admin.require_agent_audit(Query).is_err());
     }
 
     #[test]
@@ -2883,10 +3116,29 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_authority_lattice_matches_jmap_gates() {
+    fn submission_metadata_cannot_open_a_general_read() -> Result<(), PrincipalError> {
+        use DelegatePermission::{Read, SendAs, SendOnBehalf};
+
+        for grant in [SendAs, SendOnBehalf] {
+            let sender = principal_with(MailboxAuthority::Delegated([grant].into()));
+            let metadata = sender.require_submit()?.metadata_read();
+            assert!(metadata.verified_for(None).is_err());
+            assert_eq!(metadata.actor(), sender.actor());
+            assert_eq!(metadata.mailbox(), sender.mailbox());
+
+            let reader = principal_with(MailboxAuthority::Delegated([grant, Read].into()));
+            assert!(reader.require_read()?.verified_for(None).is_ok());
+            assert!(reader.require_submit().is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mailbox_authority_separates_content_submission_and_collaboration() {
         let owner = principal_with(MailboxAuthority::Owner);
         assert!(owner.require_owner().is_ok());
         assert!(owner.require_read().is_ok());
+        assert!(owner.require_set_seen().is_ok());
         assert!(owner.require_mutate().is_ok());
         assert!(owner.require_collaborate().is_ok());
         assert!(owner.require_submit().is_ok());
@@ -2898,6 +3150,7 @@ mod tests {
         ])));
         assert!(full.require_owner().is_err());
         assert!(full.require_read().is_ok());
+        assert!(full.require_set_seen().is_ok());
         assert!(full.require_mutate().is_ok());
         assert!(full.require_collaborate().is_ok());
         assert!(full.require_submit().is_err());
@@ -2908,7 +3161,8 @@ mod tests {
             DelegatePermission::SendAs,
         ])));
         assert!(send_as.require_owner().is_err());
-        assert!(send_as.require_read().is_ok());
+        assert!(send_as.require_read().is_err());
+        assert!(send_as.require_set_seen().is_err());
         assert!(send_as.require_mutate().is_err());
         assert!(send_as.require_collaborate().is_ok());
         assert!(send_as.require_submit().unwrap().can_send_as());
@@ -2919,7 +3173,8 @@ mod tests {
             DelegatePermission::SendOnBehalf,
         ])));
         assert!(send_on_behalf.require_owner().is_err());
-        assert!(send_on_behalf.require_read().is_ok());
+        assert!(send_on_behalf.require_read().is_err());
+        assert!(send_on_behalf.require_set_seen().is_err());
         assert!(send_on_behalf.require_mutate().is_err());
         assert!(send_on_behalf.require_collaborate().is_ok());
         assert!(!send_on_behalf.require_submit().unwrap().can_send_as());
@@ -2930,6 +3185,7 @@ mod tests {
             DelegatePermission::FullAccess,
             DelegatePermission::SendOnBehalf,
         ])));
+        assert!(full_on_behalf.require_read().is_ok());
         assert!(full_on_behalf
             .require_submit()
             .is_ok_and(|cap| !cap.can_send_as()));
@@ -2940,6 +3196,7 @@ mod tests {
         ])));
         assert!(read.require_owner().is_err());
         assert!(read.require_read().is_ok());
+        assert!(read.require_set_seen().is_ok());
         assert!(read.require_mutate().is_err());
         assert!(read.require_collaborate().is_err());
         assert!(read.require_submit().is_err());
@@ -2951,6 +3208,7 @@ mod tests {
         ])));
         assert!(cal.require_owner().is_err());
         assert!(cal.require_read().is_err());
+        assert!(cal.require_set_seen().is_err());
         assert!(cal.require_mutate().is_err());
         assert!(cal.require_collaborate().is_err());
         assert!(cal.require_submit().is_err());

@@ -528,6 +528,85 @@ const QUEUES: [Queue; 9] = [
     ),
 ];
 
+fn copy_case(label: &str) -> Option<&str> {
+    label
+        .strip_prefix("sent-")
+        .unwrap_or(label)
+        .strip_prefix("copies-")
+}
+
+// smtp_outbound_settle keeps every position on full acceptance and only failed
+// positions on a retry or bounce. smtp_outbound_recover preserves the evidence
+// on a legacy hold. Use out7, which otherwise has no queue or attempts.
+async fn seed_copies(
+    owner: &tokio_postgres::Client,
+    account: &Account,
+    message: i64,
+    scenario: &str,
+) -> Result<(), BoxError> {
+    let ack = Some("failed to mark delivered: db error");
+    let partial = Some("partial delivery (2/3 failed): 550 refused");
+    let crash = Some("reset by startup_recovery after crash");
+    let similar = Some("failed to mark delivered elsewhere");
+    let (status, error, count, codes): (&str, Option<&str>, usize, &[i32]) = match scenario {
+        "delivered" => ("delivered", None, 2, &[250, 250]),
+        "sending" => ("sending", None, 2, &[250]),
+        "pending" => ("pending", None, 2, &[]),
+        "deferred" => ("deferred", partial, 2, &[250, 451, 550]),
+        "deferred-ack-last" => ("deferred", partial, 2, &[451, 550, 250]),
+        "retry" => ("pending", partial, 2, &[250, 451, 550]),
+        "bounce" => ("bounced", Some("451 later"), 1, &[250, 451]),
+        "bounce-ack-last" => ("bounced", Some("451 later"), 1, &[451, 250]),
+        "hold" | "bad-next" => ("deferred", ack, 2, &[250]),
+        "recovered" => ("uncertain", ack, 2, &[250]),
+        "unlinked" => ("deferred", ack, 2, &[]),
+        "reset" => ("pending", crash, 2, &[]),
+        "bare" => ("pending", Some("failed to mark delivered"), 2, &[250]),
+        "ordinary" => ("deferred", Some("451 try later"), 1, &[451]),
+        "near-miss" => ("deferred", similar, 1, &[451]),
+        _ => return Err(format!("unknown copy fixture {scenario}").into()),
+    };
+    let addresses = vec!["copy@ext.test".to_owned(); count];
+    let pk = (scenario != "unlinked").then_some(message);
+    let attempts = i32::from(status != "sending" && !codes.is_empty());
+    let next = match scenario {
+        "bad-next" => "infinity",
+        "retry" => "2026-10-01T10:02:00Z",
+        _ => "2099-01-01T00:00:00Z",
+    };
+    owner
+        .execute(
+            "INSERT INTO outbound_queue (message_id,from_addr,rcpt_addrs,raw_ref,status,attempt_count, \
+                next_attempt_at,last_error,queued_at,delivered_at,mailbox_id,message_pk) \
+             VALUES ('<out7@trace.test>','me@x.test',$1,'raw-out7',$2,$3,$4::text::timestamptz,$5, \
+                '2026-10-01T10:00:00Z', CASE WHEN $2 IN ('delivered','bounced') \
+                THEN '2026-10-01T10:02:00Z'::timestamptz END,$6,$7)",
+            &[&addresses, &status, &attempts, &next, &error, &account.mailbox, &pk],
+        )
+        .await?;
+    // Same pass, address and timestamp. Only insertion IDs order the diagnostics.
+    for (index, code) in codes.iter().enumerate() {
+        let outcome = match code {
+            250 => "accepted",
+            451 => "deferred",
+            550 => "rejected",
+            _ => return Err("unexpected SMTP reply".into()),
+        };
+        let mx = format!("mx{index}.ext.test");
+        let text = format!("{outcome} by {mx}");
+        owner
+            .execute(
+                "INSERT INTO delivery_attempts (message_pk,received_at,mailbox_id,recipient_email, \
+                    mx_host,attempt_number,attempted_at,smtp_code,smtp_text,outcome,tls) \
+                 VALUES ($1,$2::text::timestamptz,$3,'copy@ext.test',$4,1,'2026-10-01T10:01:00Z', \
+                    $5,$6,$7,true)",
+                &[&message, &RECEIVED, &account.mailbox, &mx, code, &text, &outcome],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn seed(
     owner: &tokio_postgres::Client,
     a: &Account,
@@ -583,6 +662,9 @@ pub async fn seed(
     }
     let other = insert_message(owner, b, "bm1", Some("Other tenant"), false).await?;
     vars.insert("bm1", other);
+    if let Some(scenario) = copy_case(label) {
+        seed_copies(owner, a, pks["out7"], scenario).await?;
+    }
     for (key, status, rcpts, next, delivered, queued, mid, with_pk) in QUEUES {
         let rcpts: Vec<String> = rcpts.iter().map(|r| (*r).to_owned()).collect();
         let message_id = mid.map_or_else(|| format!("<{key}@trace.test>"), str::to_owned);
@@ -729,6 +811,7 @@ fn list_query(label: &str) -> String {
 
 fn timeline_id(label: &str) -> &'static str {
     match label {
+        l if copy_case(l).is_some() => "%3Cout7%40trace.test%3E",
         "queue-deferred" => "%3Cout5%40trace.test%3E",
         "queue-bounced" => "%3Cout6%40trace.test%3E",
         "queue-pending" => "%3Cout2%40trace.test%3E",
@@ -759,6 +842,7 @@ fn timeline_id(label: &str) -> &'static str {
 fn user_id(label: &str, seed: &Seed) -> String {
     let var = |k: &str| seed.vars.get(k).copied().unwrap_or(0);
     match label {
+        l if copy_case(l).is_some() => var("out7").to_string(),
         "other" => var("bm1").to_string(),
         "missing" => "999999999".into(),
         "bad-id" => "abc".into(),
@@ -820,7 +904,7 @@ pub async fn snapshot(
     Ok(json!({
         "events":super::rows(owner,"SELECT (to_jsonb(t)||jsonb_build_object('details_text',details::text))::text FROM message_trace t ORDER BY id").await?,
         "queue":super::rows(owner,"SELECT to_jsonb(q)::text FROM outbound_queue q ORDER BY id").await?,
-        "attempts":scoped_rows(owner,"SELECT to_jsonb(d)::text FROM delivery_attempts d WHERE mailbox_id=ANY($1) ORDER BY message_pk,recipient_email,attempt_number",&[a.mailbox,b.mailbox]).await?,
+        "attempts":scoped_rows(owner,"SELECT to_jsonb(d)::text FROM delivery_attempts d WHERE mailbox_id=ANY($1) ORDER BY message_pk,recipient_email,attempt_number,id ASC",&[a.mailbox,b.mailbox]).await?,
         "mail":super::quarantine::snapshot(owner,a,b,seed).await?
     }))
 }
@@ -840,6 +924,8 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
         case.label,
         "bad-next"
             | "sent-bad-next"
+            | "copies-bad-next"
+            | "sent-copies-bad-next"
             | "bad-event"
             | "bad-latest"
             | "bad-history"
@@ -1183,9 +1269,17 @@ fn timeline(case: &Case<'_>) -> Result<Reply, BoxError> {
     };
     body["queue"] = json!({"status":q["status"],"attemptCount":q["attempt_count"],"nextAttemptAt":utc(&q["next_attempt_at"])?,
         "lastError":q["last_error"],"rcptAddrs":q["rcpt_addrs"],"queuedAt":utc(&q["queued_at"])?});
+    if matches!(
+        copy_case(case.label),
+        Some("hold" | "recovered" | "reset" | "bare" | "unlinked")
+    ) {
+        body["queue"]["status"] = json!("uncertain");
+        body["queue"]["nextAttemptAt"] = Value::Null;
+    }
     body["multiRecipient"] = json!(rows(&q["rcpt_addrs"])?.len() > 1);
     if !q["message_pk"].is_null() {
-        let (status, recipients) = delivery(case, id.as_ref(), None)?;
+        let pk = q["message_pk"].as_i64().ok_or("invalid queue message")?;
+        let (status, recipients) = delivery(case, id.as_ref(), pk, None)?;
         body["overallStatus"] = json!(status);
         if !recipients.is_empty() {
             body["recipients"] = json!(recipients);
@@ -1215,7 +1309,7 @@ fn outbound(case: &Case<'_>) -> Result<Reply, BoxError> {
         case.a.mailbox
     );
     let key = raw.strip_prefix("raw-").ok_or("invalid sent fixture")?;
-    let (status, recipients) = delivery(case, &format!("<{key}@trace.test>"), queue)?;
+    let (status, recipients) = delivery(case, &format!("<{key}@trace.test>"), id, queue)?;
     Ok(Reply::json(
         200,
         json!({"direction":"outbound","auth":{},"raw":{"url":url,"sizeBytes":0},
@@ -1223,11 +1317,12 @@ fn outbound(case: &Case<'_>) -> Result<Reply, BoxError> {
     ))
 }
 
-// Recipients are ordered by the severity of their last attempt. A missing
+// Recipients are ordered by the severity of their current state. A missing
 // history for a terminal queue is distinct from a recipient still waiting.
 fn delivery(
     case: &Case<'_>,
     message: &str,
+    pk: i64,
     user_queue: Option<&Value>,
 ) -> Result<(&'static str, Vec<Value>), BoxError> {
     let (overall, expected): (&str, &[(&str, &str)]) = match message {
@@ -1243,25 +1338,52 @@ fn delivery(
             &[("d1", "deferred"), ("d2", "deferred"), ("d3", "queued")],
         ),
         "<out6@trace.test>" => ("bounced", &[("b1", "bounced")]),
-        "<out7@trace.test>" => ("queued", &[]),
+        "<out7@trace.test>" => match copy_case(case.label) {
+            None => ("queued", &[]),
+            Some("delivered") => ("delivered", &[("copy", "delivered"); 2]),
+            Some("sending") => ("sending", &[("copy", "queued"), ("copy", "delivered")]),
+            Some("pending") => ("queued", &[("copy", "queued"); 2]),
+            Some("deferred" | "deferred-ack-last") => ("deferred", &[("copy", "deferred"); 2]),
+            Some("retry") => ("queued", &[("copy", "deferred"); 2]),
+            Some("bounce" | "bounce-ack-last") => ("bounced", &[("copy", "bounced")]),
+            Some("hold" | "recovered" | "reset" | "bare") => {
+                ("uncertain", &[("copy", "uncertain"); 2])
+            }
+            Some("ordinary" | "near-miss") => ("deferred", &[("copy", "deferred")]),
+            _ => return Err("unexpected recipient detail for copy fixture".into()),
+        },
         "<out8@trace.test>" => ("sending", &[("s2", "queued"), ("s1", "delivered")]),
         "<dup@trace.test>" => ("queued", &[("new1", "queued"), ("new2", "queued")]),
         _ => return Err("unrecognized delivery fixture".into()),
     };
-    let mut recipients = vec![];
+    let mut recipients: Vec<Value> = vec![];
     for &(local, status) in expected {
         let email = format!("{local}@ext.test");
+        let first = !recipients.iter().any(|r| r["email"] == email);
+        let carries_history = if copy_case(case.label) == Some("sending") {
+            status == "delivered"
+        } else {
+            first
+        };
         let mut attempts = vec![];
         for row in rows(&case.before["attempts"])?
             .iter()
-            .filter(|a| a["recipient_email"] == email)
+            .filter(|a| carries_history && a["message_pk"] == pk && a["recipient_email"] == email)
         {
             attempts.push(json!({
                 "n":row["attempt_number"],"at":utc(&row["attempted_at"])?,"mxHost":row["mx_host"],
                 "smtpCode":row["smtp_code"],"smtpText":row["smtp_text"],"outcome":row["outcome"],"tls":row["tls"]
             }));
         }
-        let latest = attempts.last().unwrap_or(&Value::Null);
+        // The last 250 belongs to the accepted copy that left the queue.
+        let latest = if matches!(
+            copy_case(case.label),
+            Some("bounce-ack-last" | "deferred-ack-last")
+        ) {
+            &Value::Null
+        } else {
+            attempts.last().unwrap_or(&Value::Null)
+        };
         let delivered = match (status, user_queue) {
             ("delivered", Some(q)) if !q["delivered_at"].is_null() => {
                 json!(utc(&q["delivered_at"])?)

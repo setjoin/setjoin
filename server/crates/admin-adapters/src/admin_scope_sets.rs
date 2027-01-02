@@ -78,6 +78,28 @@ struct CreateBody {
     #[serde(rename = "domainId")]
     domain_id: Option<i64>,
     description: String,
+    #[serde(default, deserialize_with = "initial_members")]
+    members: Option<Vec<MemberBody>>,
+}
+
+// Require named fields even inside the array. A derived struct alone also
+// accepts positional arrays, which would bypass the reducer's object check.
+fn initial_members<'de, D>(decoder: D) -> Result<Option<Vec<MemberBody>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    use setjoin_http_wire::input::Object;
+
+    let members = Option::<Vec<Object<MemberBody>>>::deserialize(decoder)?;
+    let Some(items) = members.filter(|items| !items.is_empty()) else {
+        return Ok(None);
+    };
+    // PostgreSQL jsonb cannot represent an embedded NUL.
+    if items.iter().any(|item| item.0.member_type.contains('\0')) {
+        return Err(serde::de::Error::custom("invalid memberType"));
+    }
+    Ok(Some(items.into_iter().map(|item| item.0).collect()))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -87,7 +109,7 @@ struct UpdateBody {
     description: Option<String>,
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct MemberBody {
     #[serde(rename = "memberType")]
@@ -164,9 +186,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                 return c.problem(403, "Forbidden", &id);
             };
             if !matches!(what, Action::List | Action::Get)
-                && r.headers()
-                    .get("x-audit-reason")
-                    .is_none_or(|v| v.as_bytes().is_empty())
+                && crate::admin_identity::missing_audit_reason(r.headers())
             {
                 if let Err(failure) = setjoin_admin_identity::check_missing_reason(
                     &factory,
@@ -199,9 +219,12 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
             let database = || full(500, "database error");
             let unknown = || c.problem(503, "operation outcome unknown", &id);
             let status_only = |status: u16| {
+                let Ok(status) = hyper::StatusCode::from_u16(status) else {
+                    return database();
+                };
                 let mut response =
                     crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
-                *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
+                *response.status_mut() = status;
                 response.headers_mut().remove("content-type");
                 response
             };
@@ -238,17 +261,34 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                     if body.name.is_empty() {
                         return full(400, "name is required");
                     }
-                    match db::create(
-                        &factory,
-                        &admin_proof,
-                        &body.name,
-                        body.domain_id,
-                        &body.description,
-                        &ip,
-                        operation,
-                    )
-                    .await
-                    {
+                    let outcome = if let Some(members) = body.members {
+                        let Ok(members) = serde_json::to_string(&members) else {
+                            return database();
+                        };
+                        db::create_with_members(
+                            &factory,
+                            &admin_proof,
+                            &body.name,
+                            body.domain_id,
+                            &body.description,
+                            &members,
+                            &ip,
+                            operation,
+                        )
+                        .await
+                    } else {
+                        db::create(
+                            &factory,
+                            &admin_proof,
+                            &body.name,
+                            body.domain_id,
+                            &body.description,
+                            &ip,
+                            operation,
+                        )
+                        .await
+                    };
+                    match outcome {
                         CommandOutcome::Committed(set) => {
                             let mut response = reply(format!("{{\"id\":{set}}}\n"));
                             *response.status_mut() = hyper::StatusCode::CREATED;
@@ -384,4 +424,38 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
     setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CreateBody;
+    use setjoin_http_wire::input::parse_json;
+
+    #[test]
+    fn create_preserves_named_members_and_legacy_empty_requests() -> serde_json::Result<()> {
+        for body in [r#"{"name":"A"}"#, r#"{"name":"A","members":[]}"#] {
+            assert!(parse_json::<CreateBody>(body.as_bytes())?.members.is_none());
+        }
+        let body = br#"{"name":"A","members":[{"memberType":"ou","memberId":17}]}"#;
+        let create = parse_json::<CreateBody>(body)?;
+        assert_eq!(
+            serde_json::to_value(create.members)?,
+            serde_json::json!([{"memberType":"ou","memberId":17}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn create_rejects_malformed_initial_members() {
+        for members in [
+            r#"{}"#,
+            r#"[["user",1]]"#,
+            r#"[{"memberType":"user","memberId":"1"}]"#,
+            r#"[{"memberType":"user","memberId":1,"label":"extra"}]"#,
+            r#"[{"memberType":"user\u0000","memberId":1}]"#,
+        ] {
+            let body = format!(r#"{{"name":"A","members":{members}}}"#);
+            assert!(parse_json::<CreateBody>(body.as_bytes()).is_err());
+        }
+    }
 }

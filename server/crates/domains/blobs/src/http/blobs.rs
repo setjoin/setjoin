@@ -102,8 +102,11 @@ pub async fn serve_blob(
         );
     }
     let Ok(hash) = String::from_utf8(setjoin_http_wire::query::unescape_percent(raw)) else {
-        return text(req, scheme, 500, "internal error\n");
+        return text(req, scheme, 400, "invalid blob ID\n");
     };
+    if !is_valid_sha256_hex(&hash) {
+        return text(req, scheme, 404, "blob not found\n");
+    }
     match db.blob_owned(&hash).await {
         Ok(true) => {}
         Ok(false) => return text(req, scheme, 404, "blob not found\n"),
@@ -185,8 +188,14 @@ pub async fn upload_blob_with_config(
 ) -> Response<Body> {
     let worm = match worm_config {
         WormConfig::Off => None,
-        WormConfig::On(worm) => Some(worm),
-        WormConfig::Invalid => return text(&req, scheme, 500, "upload failed\n"),
+        WormConfig::On(mut worm) if worm.days > 0 => {
+            let Some(mode) = retention::canonical_mode(&worm.mode) else {
+                return text(&req, scheme, 500, "upload failed\n");
+            };
+            worm.mode = mode.to_owned();
+            Some(worm)
+        }
+        _ => return text(&req, scheme, 500, "upload failed\n"),
     };
     let Some(operation) = random_bytes_16() else {
         return text(&req, scheme, 500, "upload failed\n");
@@ -259,12 +268,17 @@ pub async fn upload_blob_with_config(
             hasher.update(&data);
         }
     }
-    if file.flush().await.is_err()
-        || store
-            .put_file(&temp_key, &temporary.0, size as u64, &content_type)
-            .await
-            .is_err()
+    if file.flush().await.is_err() {
+        return reply(500, "upload failed\n");
+    }
+    if store
+        .put_file(&temp_key, &temporary.0, size as u64, &content_type)
+        .await
+        .is_err()
     {
+        let _ = store
+            .delete_blob_checked(&temp_key, DEFAULT_S3_HTTP_TIMEOUT)
+            .await;
         return reply(500, "upload failed\n");
     }
     if format!("{:x}", hasher.finalize()) != hash {
@@ -403,16 +417,26 @@ async fn publish_staged(
         .await
     {
         CommandOutcome::Committed(raw) => {
-            let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
-            let promote_id = parsed
-                .as_ref()
-                .and_then(|v| v.get("promoteWorkItemId"))
-                .and_then(serde_json::Value::as_i64);
-            let verify_id = parsed
-                .as_ref()
-                .and_then(|v| v.get("verifyWorkItemId"))
-                .and_then(serde_json::Value::as_i64);
-            (promote_id, verify_id)
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PromotionJobs {
+                promote_work_item_id: Option<i64>,
+                verify_work_item_id: Option<i64>,
+            }
+            if !raw.trim_start().starts_with('{') {
+                return Err(PublicationError::Unavailable);
+            }
+            let jobs: PromotionJobs =
+                serde_json::from_str(&raw).map_err(|_| PublicationError::Unavailable)?;
+            if jobs.promote_work_item_id.is_some_and(|id| id <= 0)
+                || jobs.verify_work_item_id.is_some_and(|id| id <= 0)
+                || jobs
+                    .promote_work_item_id
+                    .is_some_and(|id| jobs.verify_work_item_id == Some(id))
+            {
+                return Err(PublicationError::Unavailable);
+            }
+            (jobs.promote_work_item_id, jobs.verify_work_item_id)
         }
         CommandOutcome::RolledBack(error) => {
             if let Some((work_item_id, _, _)) = worm_armed {

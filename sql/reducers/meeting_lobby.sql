@@ -10,10 +10,8 @@
 -- function without a pinned search_path is the classic PG
 -- privilege-escalation foot-gun.
 --
--- meeting_admit/meeting_deny/meeting_requests_expire run on the authed
--- app pool (host/cohost claims, or the maintenance worker) like every other
--- meeting_control.sql reducer — no DEFINER needed while that pool stays
--- BYPASSRLS (ARCH-006).
+-- Host/cohost decisions use the scoped application role. Only the
+-- maintenance worker sweeps expired requests across meetings.
 --
 -- BZ block (meet = BZ185-190, this file's slice): BZ185 meeting/slug not
 -- found — the anti-oracle also covers guestAllowed-off / meet.guest_access-
@@ -42,25 +40,32 @@ CREATE OR REPLACE FUNCTION meeting_join_request_create(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
     v_meeting       RECORD;
+    v_meeting_id    bigint;
     v_name          text;
     v_request_id    bigint;
     v_secret        text;
     v_pending_count int;
 BEGIN
+    IF p_user_id IS NOT NULL AND NOT public.rls_caller_is_privileged()
+       AND NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_user_id THEN
+        RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+    END IF;
     -- Guest G3: authenticated guest accounts use this same secret-bound knock
     -- rail, but must pass the lifecycle + Meet entitlement belts before a
     -- request exists. Anonymous model-3 callers remain p_user_id IS NULL and
     -- continue through the guestAllowed/meet.guest_access anti-oracle below.
     IF p_user_id IS NOT NULL AND is_guest_account(p_user_id) THEN
-        PERFORM guest_require_active(p_user_id);
+        PERFORM guest_require_grantable(p_user_id);
         IF NOT check_user_app_entitlement(p_user_id, 'meet') THEN
             RAISE EXCEPTION 'not available to guest accounts'
                 USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
         END IF;
     END IF;
 
+    SELECT id INTO v_meeting_id FROM meetings WHERE slug = p_slug;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
     SELECT id, state, settings INTO v_meeting
-      FROM meetings WHERE slug = p_slug;
+      FROM meetings WHERE id = v_meeting_id AND slug = p_slug;
 
     IF NOT FOUND OR v_meeting.state = 'ended' THEN
         RAISE EXCEPTION 'meeting not found'
@@ -85,7 +90,10 @@ BEGIN
     END IF;
 
     SELECT count(*) INTO v_pending_count
-      FROM meeting_join_requests WHERE meeting_id = v_meeting.id AND state = 'pending';
+      FROM meeting_join_requests
+     WHERE meeting_id = v_meeting.id AND state = 'pending'
+       AND expires_at > now()
+       AND (user_id IS NULL) = (p_user_id IS NULL);
     IF v_pending_count >= 100 THEN
         RAISE EXCEPTION 'too many pending join requests for meeting %', v_meeting.id
             USING ERRCODE='BZ188', HINT='{"type":"invalidArguments","detail":"join-request flood cap reached"}';
@@ -118,12 +126,25 @@ DECLARE
     v_role      text;
     v_banned_at timestamptz;
     v_ttl       int;
+    v_guest_id  bigint;
+    v_meeting_id bigint;
 BEGIN
+    -- Discover the guest and meeting keys under the same secret check as
+    -- the final read. Guest disable locks the guest before all its meetings.
+    SELECT r.user_id, r.meeting_id INTO v_guest_id, v_meeting_id
+      FROM meeting_join_requests r
+      JOIN meetings m ON m.id = r.meeting_id AND m.slug = p_slug
+     WHERE r.id = p_request_id AND r.secret = p_secret;
+    IF v_guest_id IS NOT NULL AND is_guest_account(v_guest_id) THEN
+        PERFORM guest_require_grantable(v_guest_id);
+    END IF;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
     SELECT r.id, r.meeting_id, r.display_name, r.user_id, r.state, r.expires_at
       INTO v_req
       FROM meeting_join_requests r
       JOIN meetings m ON m.id = r.meeting_id AND m.slug = p_slug
-     WHERE r.id = p_request_id AND r.secret = p_secret;
+     WHERE r.id = p_request_id AND r.secret = p_secret
+       AND r.meeting_id = v_meeting_id AND r.user_id IS NOT DISTINCT FROM v_guest_id;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'join request not found'
@@ -132,8 +153,9 @@ BEGIN
 
     -- lazy clock-expiry: a poll landing after expires_at settles the row
     -- instead of waiting on the worker sweep.
-    IF v_req.state = 'pending' AND v_req.expires_at < now() THEN
-        UPDATE meeting_join_requests SET state = 'expired' WHERE id = v_req.id;
+    IF v_req.state = 'pending' AND v_req.expires_at < clock_timestamp() THEN
+        UPDATE meeting_join_requests SET state = 'expired'
+         WHERE id = v_req.id AND meeting_id = v_meeting_id AND state = 'pending';
         v_req.state := 'expired';
     END IF;
 
@@ -153,9 +175,6 @@ BEGIN
     -- before every grant re-mint so disable/profile entitlement changes cannot
     -- be bypassed with a previously-issued poll secret.
     IF v_req.user_id IS NOT NULL AND is_guest_account(v_req.user_id) THEN
-        -- Poll can re-mint an admitted guest token. Serialize that grant with
-        -- disable/expiry so G5's room snapshot cannot miss an in-flight mint.
-        PERFORM guest_require_grantable(v_req.user_id);
         IF NOT check_user_app_entitlement(v_req.user_id, 'meet') THEN
             RAISE EXCEPTION 'not available to guest accounts'
                 USING ERRCODE='BZ215', HINT='{"type":"forbidden","detail":"not available to guest accounts"}';
@@ -416,6 +435,8 @@ DECLARE
     v_guest_can_post          boolean;
     v_guest_history_from_join boolean;
     v_is_guest_account        boolean := false;
+    v_meeting_id              bigint;
+    v_user_id                 bigint;
 BEGIN
     SELECT id, meeting_id, display_name, user_id, state, expires_at
       INTO v_req FROM meeting_join_requests WHERE id = p_request_id;
@@ -426,22 +447,9 @@ BEGIN
 
     PERFORM meeting_require_authority(v_req.meeting_id, p_user_id);
 
-    IF v_req.state <> 'pending' OR v_req.expires_at < now() THEN
+    IF v_req.state <> 'pending' OR v_req.expires_at < clock_timestamp() THEN
         RAISE EXCEPTION 'join request % is not decidable', p_request_id
             USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
-    END IF;
-
-    -- B2 §8.2 arm 2 (D4): a GUEST admission is blocked while a recording is
-    -- in flight — same row lock as meeting_recording_start's arm 1, so the
-    -- two arms serialize instead of racing (an explicit FOR UPDATE, not
-    -- look-then-act). Member-knock admits are NOT guests and pass.
-    IF v_req.user_id IS NULL THEN
-        PERFORM 1 FROM meetings WHERE id = v_req.meeting_id FOR UPDATE;
-        IF meeting_recording_active(v_req.meeting_id) THEN
-            RAISE EXCEPTION 'meeting % is being recorded; stop the recording to admit guests', v_req.meeting_id
-                USING ERRCODE='BZ199',
-                      HINT='{"type":"forbidden","detail":"stop the recording to admit guests"}';
-        END IF;
     END IF;
 
     -- Resolve and lock the provisioned channel before taking a guest-satellite
@@ -478,6 +486,37 @@ BEGIN
               INTO v_guest_can_post, v_guest_history_from_join
               FROM guest_chat_policy_snapshot(v_req.user_id) s;
         END IF;
+    END IF;
+
+    -- The initial request only supplied lock keys. Re-read the meeting,
+    -- authority and pending request before creating either kind of admission.
+    v_meeting_id := v_req.meeting_id;
+    v_user_id := v_req.user_id;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
+    PERFORM meeting_require_authority(v_meeting_id, p_user_id);
+    PERFORM 1 FROM meetings m
+     WHERE m.id = v_meeting_id AND m.state <> 'ended'
+       AND (v_user_id IS NULL OR v_channel_id IS NOT DISTINCT FROM
+            (CASE WHEN m.chat_channel_provisioned THEN m.chat_channel_id END))
+       FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+    SELECT id, meeting_id, display_name, user_id INTO v_req
+      FROM meeting_join_requests
+     WHERE id = p_request_id AND meeting_id = v_meeting_id
+       AND user_id IS NOT DISTINCT FROM v_user_id
+       AND state = 'pending' AND expires_at >= clock_timestamp() FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'join request % is not decidable', p_request_id
+            USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
+    END IF;
+    -- B2 §8.2 arm 2 (D4) uses the same meeting row lock as recording start.
+    IF v_req.user_id IS NULL AND meeting_recording_active(v_meeting_id) THEN
+        RAISE EXCEPTION 'meeting % is being recorded; stop the recording to admit guests', v_meeting_id
+            USING ERRCODE='BZ199',
+                  HINT='{"type":"forbidden","detail":"stop the recording to admit guests"}';
     END IF;
 
     v_identity := CASE WHEN v_req.user_id IS NULL THEN 'g:' || v_req.id
@@ -519,7 +558,7 @@ BEGIN
     END IF;
 
     UPDATE meeting_join_requests SET state = 'admitted', decided_by = p_user_id, decided_at = now()
-     WHERE id = p_request_id;
+     WHERE id = p_request_id AND meeting_id = v_meeting_id AND state = 'pending';
 
     -- ordering contract (eng #5): the participant row above already ran
     -- before this call, so an admitted member-knocker is a fan-out target
@@ -539,9 +578,12 @@ CREATE OR REPLACE FUNCTION meeting_deny(
 ) RETURNS void AS $$
 DECLARE
     v_req RECORD;
+    v_meeting_id bigint;
 BEGIN
+    SELECT meeting_id INTO v_meeting_id FROM meeting_join_requests WHERE id = p_request_id;
+    PERFORM public.meeting_activity_lock(v_meeting_id);
     SELECT id, meeting_id, state, expires_at INTO v_req
-      FROM meeting_join_requests WHERE id = p_request_id;
+      FROM meeting_join_requests WHERE id = p_request_id AND meeting_id = v_meeting_id FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'join request % is not decidable', p_request_id
             USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
@@ -549,13 +591,13 @@ BEGIN
 
     PERFORM meeting_require_authority(v_req.meeting_id, p_user_id);
 
-    IF v_req.state <> 'pending' OR v_req.expires_at < now() THEN
+    IF v_req.state <> 'pending' OR v_req.expires_at < clock_timestamp() THEN
         RAISE EXCEPTION 'join request % is not decidable', p_request_id
             USING ERRCODE='BZ189', HINT='{"type":"unprocessable","detail":"join request not decidable"}';
     END IF;
 
     UPDATE meeting_join_requests SET state = 'denied', decided_by = p_user_id, decided_at = now()
-     WHERE id = p_request_id;
+     WHERE id = p_request_id AND meeting_id = v_req.meeting_id AND state = 'pending';
 END;
 $$ LANGUAGE plpgsql;
 
@@ -564,11 +606,24 @@ $$ LANGUAGE plpgsql;
 -- catches more rows next time, never raises.
 CREATE OR REPLACE FUNCTION meeting_requests_expire() RETURNS integer AS $$
 DECLARE
-    v_count integer;
+    v_meeting_id bigint;
+    v_rows integer;
+    v_count integer := 0;
 BEGIN
-    UPDATE meeting_join_requests SET state = 'expired'
-     WHERE state = 'pending' AND expires_at < now();
-    GET DIAGNOSTICS v_count = ROW_COUNT;
+    -- Bound the number of transaction locks retained across a backlog.
+    FOR v_meeting_id IN
+        SELECT DISTINCT meeting_id FROM meeting_join_requests
+         WHERE state = 'pending' AND expires_at < now()
+         ORDER BY meeting_id
+         LIMIT 256
+    LOOP
+        IF public.meeting_activity_lock(v_meeting_id, true) THEN
+            UPDATE meeting_join_requests SET state = 'expired'
+             WHERE meeting_id = v_meeting_id AND state = 'pending' AND expires_at < now();
+            GET DIAGNOSTICS v_rows = ROW_COUNT;
+            v_count := v_count + v_rows;
+        END IF;
+    END LOOP;
     RETURN v_count;
 END;
 $$ LANGUAGE plpgsql;

@@ -2,7 +2,12 @@ import { describe, it, expect, vi, type Mock } from "vitest";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { buildBridge } from "./bridge";
-import { fileURLToPath } from "node:url";
+import type { DriveMirrorSpaceStatus } from "../../../../webmail/src/lib/native/types.js";
+import type { MirrorServiceDeps } from "./drive/service";
+import type { DriveTokenOwner } from "./handlers/drive";
+import type { NativeBinding } from "./native";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // C6 (2026-07-11 codebase review): main.ts re-registered every IPC handler on
 // every createWindow() call. macOS re-runs createWindow() from the 'activate'
@@ -18,6 +23,25 @@ import { fileURLToPath } from "node:url";
 // process; ipc.ts is deliberately left real since it is what the bug lives in.
 
 const loadedFile = vi.hoisted(() => vi.fn());
+let activeWindow: {
+  webContents: { mainFrame: { url: string; detached: boolean }; on: Mock };
+  options: Electron.BrowserWindowConstructorOptions;
+  close: () => void;
+};
+function senderEvent(url: string): Electron.IpcMainInvokeEvent {
+  const sender = activeWindow.webContents;
+  sender.mainFrame.url = url;
+  return { sender, senderFrame: sender.mainFrame } as unknown as Electron.IpcMainInvokeEvent;
+}
+const tray = vi.hoisted(() => ({
+  setToolTip: vi.fn(),
+  setContextMenu: vi.fn<(items: Electron.MenuItemConstructorOptions[]) => void>(),
+}));
+let mirrorDeps: MirrorServiceDeps;
+let rendererDb: NativeBinding;
+let chunkOwner: DriveTokenOwner;
+const handoff = vi.hoisted(() => vi.fn());
+const setWakeupConnected = vi.hoisted(() => vi.fn());
 const appListeners: Record<string, Array<(...args: unknown[]) => void>> = {};
 const mamOwner = vi.hoisted(() => ({
   start: vi.fn(),
@@ -31,6 +55,7 @@ const mamOwner = vi.hoisted(() => ({
 const enrollment = new Map<string, string>();
 const nativeBindingMock = vi.hoisted(() => ({
   driveSetConfinement: vi.fn(),
+  dbExec: vi.fn<NativeBinding["dbExec"]>(() => 1),
   attachmentCacheOffset: vi.fn(() => 1),
   attachmentCacheAppend: vi.fn(() => 3),
   secureStoreGet: (key: string) => enrollment.get(key) ?? null,
@@ -40,7 +65,15 @@ const nativeBindingMock = vi.hoisted(() => ({
 
 vi.mock("electron", () => {
   class BrowserWindowMock {
-    webContents = {};
+    webContents = {
+      mainFrame: { url: "", detached: false },
+      isDestroyed: () => false,
+      getURL: (): string => this.webContents.mainFrame.url,
+      on: vi.fn(),
+    };
+    close = vi.fn();
+    once(_event: "closed", listener: () => void) { this.close.mockImplementation(listener); }
+    constructor(readonly options: Electron.BrowserWindowConstructorOptions) { activeWindow = this; }
     loadFile = loadedFile;
     loadURL = vi.fn();
     static getAllWindows = vi.fn(() => [] as unknown[]);
@@ -57,13 +90,13 @@ vi.mock("electron", () => {
       quit: vi.fn(),
     },
     BrowserWindow: BrowserWindowMock,
-    Menu: { buildFromTemplate: () => ({}) },
+    Menu: { buildFromTemplate: (items: Electron.MenuItemConstructorOptions[]) => items },
     Notification: class {
       show(): void {}
     },
     Tray: class {
-      setToolTip(): void {}
-      setContextMenu(): void {}
+      setToolTip = tray.setToolTip;
+      setContextMenu = tray.setContextMenu;
     },
     dialog: {
       showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
@@ -77,25 +110,31 @@ vi.mock("electron", () => {
       },
     },
     shell: { openPath: vi.fn(), openExternal: vi.fn(async () => {}) },
-    ipcMain: { handle: vi.fn() },
+    ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
   };
 });
 
 vi.mock("./native", () => ({ loadNativeBinding: () => nativeBindingMock }));
 vi.mock("./handlers/vault", () => ({
-  makeVaultHandlers: () => ({ "vault:unlock": () => {} }),
+  makeVaultHandlers: () => ({ vault_open: () => {} }),
 }));
 vi.mock("./handlers/securestore", () => ({
-  makeSecureStoreHandlers: () => ({ "secure-store:get": () => {} }),
+  makeSecureStoreHandlers: () => ({ secure_store_get: () => {} }),
 }));
 vi.mock("./handlers/db", () => ({
-  makeDbHandlers: () => ({ "db:open": () => {} }),
+  makeDbHandlers: (native: NativeBinding) => {
+    rendererDb = native;
+    return { db_open: () => {} };
+  },
 }));
 vi.mock("./handlers/drive", () => ({
-  makeDriveHandlers: () => ({ "drive:import": () => {} }),
+  makeDriveHandlers: (_native: unknown, _policy: unknown, owner: DriveTokenOwner) => {
+    chunkOwner = owner;
+    return { drive_import_file: () => {} };
+  },
 }));
 vi.mock("./handlers/os", () => ({
-  makeOsHandlers: () => ({ "os:notify": () => {} }),
+  makeOsHandlers: () => ({ notify: () => {} }),
 }));
 vi.mock("./mamLifecycleOwner", () => ({
   DEFAULT_MAM_ROLLOUT_MODE: "off",
@@ -107,10 +146,14 @@ vi.mock("./mamLifecycleOwner", () => ({
   },
 }));
 vi.mock("./security/session-lockdown", () => ({
-  applySessionLockdown: () => {},
+  applySessionLockdown: () => vi.fn(),
 }));
-vi.mock("./drive/service", () => ({
+// Keep the real tray strings and locale selection without loading a native watcher.
+vi.mock("@parcel/watcher", () => ({}));
+vi.mock("./drive/service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./drive/service")>()),
   MirrorService: class {
+    constructor(deps: MirrorServiceDeps) { mirrorDeps = deps; }
     activeRoots() { return []; }
     isRunning(): boolean {
       return false;
@@ -119,21 +162,13 @@ vi.mock("./drive/service", () => ({
       return Promise.resolve();
     }
     setPaused(): void {}
+    setWakeupConnected = setWakeupConnected;
   },
-  TRAY_STRINGS: {
-    en: {
-      paused: "",
-      error: "",
-      syncing: "",
-      idle: "",
-      open: "",
-      resume: "",
-      pause: "",
-      quit: "",
-    },
-  },
-  makeDriveMirrorHandlers: () => ({ "drive-mirror:status": () => {} }),
-  normalizeLocale: () => "en",
+  makeDriveMirrorHandlers: () => ({
+    drive_mirror_status: () => {},
+    drive_mirror_configure: async () => {},
+    drive_mirror_refresh_token: handoff,
+  }),
 }));
 
 /** Flush the microtask queue so `app.whenReady().then(...)` has run. */
@@ -151,7 +186,7 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     await import("./main");
     await flushMicrotasks();
 
-    const { app, BrowserWindow } = await import("electron");
+    const { app, BrowserWindow, ipcMain } = await import("electron");
     const activateCb = (appListeners.activate ?? [])[0];
     expect(activateCb).toBeTypeOf("function");
     expect(app.on).toHaveBeenCalled();
@@ -160,20 +195,28 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     // the dock icon — activate fires with getAllWindows() === [].
     (BrowserWindow.getAllWindows as unknown as Mock).mockReturnValue([]);
 
-    // Pre-fix this threw "duplicate IPC channel registration: vault:unlock"
+    const registrations = vi.mocked(ipcMain.handle).mock.calls.length;
+    activeWindow.close();
+    // Pre-fix this threw "duplicate IPC channel registration: vault_open"
     // on the very first reactivation; assert it survives two.
     expect(() => activateCb()).not.toThrow();
     expect(() => activateCb()).not.toThrow();
     expect(mamOwner.start).toHaveBeenCalledTimes(1);
+    expect(ipcMain.handle).toHaveBeenCalledTimes(registrations);
 
     (appListeners["browser-window-blur"] ?? [])[0]?.();
     (appListeners["browser-window-focus"] ?? [])[0]?.();
     expect(mamOwner.pause).toHaveBeenCalledTimes(1);
     expect(mamOwner.resume).toHaveBeenCalledTimes(1);
 
+    const { ipcSenderSignal } = await import("./ipc");
+    expect(ipcSenderSignal().aborted).toBe(false);
+    activeWindow.close();
     const beforeQuit = appListeners["before-quit"][0];
     const pending = { preventDefault: vi.fn() };
     beforeQuit(pending);
+    activateCb();
+    expect(() => ipcSenderSignal()).toThrow("ipc: sender retired");
     beforeQuit(pending);
     expect(pending.preventDefault).toHaveBeenCalledTimes(2);
     expect(app.quit).not.toHaveBeenCalled();
@@ -183,7 +226,47 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     beforeQuit(ready);
     expect(ready.preventDefault).not.toHaveBeenCalled();
     expect(mamOwner.stop).toHaveBeenCalledTimes(1);
+    appListeners["will-quit"][0]();
+    expect(ipcMain.removeHandler).toHaveBeenCalledTimes(registrations);
   });
+});
+
+it("retires IPC started during navigation and restores Drive polling on document commit", async () => {
+  vi.resetModules();
+  await import("./main");
+  await flushMicrotasks();
+  const { ipcSenderSignal } = await import("./ipc");
+  const listeners = activeWindow.webContents.on.mock.calls;
+  const start = listeners.find(([name]) => name === "did-start-navigation")![1];
+  const commit = listeners.find(([name]) => name === "did-navigate")![1];
+  setWakeupConnected.mockClear();
+  const original = ipcSenderSignal();
+  expect(mirrorDeps.officeSenderSignal?.()).toBe(original);
+  start({ isMainFrame: true, isSameDocument: true });
+  start({ isMainFrame: false, isSameDocument: false });
+  expect(original.aborted).toBe(false);
+  start({ isMainFrame: true, isSameDocument: false });
+  expect(original.aborted).toBe(true);
+  const outgoing = ipcSenderSignal();
+  expect(setWakeupConnected).not.toHaveBeenCalled();
+  commit();
+  expect(outgoing.aborted).toBe(true);
+  expect(ipcSenderSignal().aborted).toBe(false);
+  expect(mirrorDeps.officeSenderSignal?.()).toBe(ipcSenderSignal());
+  expect(setWakeupConnected).toHaveBeenCalledExactlyOnceWith(false);
+});
+
+it("reports Drive folder open failures without forwarding OS details", async () => {
+  vi.resetModules();
+  await import("./main");
+  await flushMicrotasks();
+  const { shell } = await import("electron");
+  const open = vi.mocked(shell.openPath);
+  open.mockResolvedValueOnce("OS detail").mockRejectedValueOnce(new Error("OS detail")).mockResolvedValueOnce("");
+  await expect(mirrorDeps.openPath("folder")).rejects.toThrow(/^Drive folder could not be opened$/);
+  await expect(mirrorDeps.openPath("folder")).rejects.toThrow(/^Drive folder could not be opened$/);
+  await expect(mirrorDeps.openPath("folder")).resolves.toBeUndefined();
+  expect(open.mock.calls).toEqual([["folder"], ["folder"], ["folder"]]);
 });
 
 // Astra desktop-drive-bridge-unconfined r2 item 1: production composition of
@@ -194,6 +277,68 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
 // pin the REQUIRED wiring: the call is direct on the binding, and the real
 // composition root actually invokes it at mirror construction.
 describe("main.ts drive confinement composition (Astra r2 item 1)", () => {
+  it("reserves Drive mirror writes for the main-process binding", async () => {
+    vi.resetModules();
+    nativeBindingMock.dbExec.mockClear();
+    await import("./main");
+    await flushMicrotasks();
+
+    const sql = "INSERT INTO dc_mirror (rel_path) VALUES (?)";
+    const params = '["file.txt"]';
+    const mirrorParams = '{"mirror":["file.txt"]}';
+    mirrorDeps.native.dbExec("drive", sql, params);
+    expect(nativeBindingMock.dbExec).toHaveBeenLastCalledWith("drive", sql, mirrorParams);
+    rendererDb.dbExec("drive", sql, params);
+    expect(nativeBindingMock.dbExec).toHaveBeenLastCalledWith("drive", sql, params);
+    expect(() => rendererDb.dbExec("drive", sql, mirrorParams)).toThrow(/array/);
+    expect(nativeBindingMock.dbExec).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses only tokens accepted by the mirror for the admitted chunk origin", async () => {
+    vi.resetModules();
+    const origin = "https://drive.example.test";
+    vi.stubEnv("ELECTRON_DEV_SERVER_URL", origin);
+    const wire = vi.fn(async () => Response.json({ token: "superseded" }));
+    vi.stubGlobal("fetch", wire);
+    const { ipcMain } = await import("electron");
+    vi.mocked(ipcMain.handle).mockClear();
+    try {
+      await import("./main");
+      await flushMicrotasks();
+      const invoke = (channel: string, ...args: unknown[]) => {
+        const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === channel)?.[1];
+        if (!handler) throw new Error("missing IPC handler " + channel);
+        return handler(senderEvent(origin), ...args);
+      };
+      const bridge = buildBridge(invoke).driveMirror;
+      mirrorDeps.onTokenChange?.(origin, "unbound");
+      await expect(bridge.configure({ serverOrigin: "https://other.example", spaces: [] }))
+        .rejects.toThrow(/Untrusted Drive origin/);
+      await bridge.configure({ serverOrigin: origin, spaces: [] });
+      expect(await chunkOwner.getBearer()).toBeNull();
+
+      let finish!: () => void;
+      handoff.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+      const pending = bridge.refreshToken("first", new Date(Date.now() + 60_000).toISOString());
+      mirrorDeps.onTokenChange?.(origin, "fresh");
+      finish();
+      await pending;
+      expect(await chunkOwner.getBearer()).toBe("fresh");
+      const url = origin + "/api/drive/native-token";
+      const res = await mirrorDeps.fetchFn(url, { method: "POST" });
+      expect(wire).toHaveBeenCalledExactlyOnceWith(url, { method: "POST", redirect: "error" });
+      expect(await res.json()).toEqual({ token: "superseded" });
+      expect(await chunkOwner.getBearer()).toBe("fresh");
+      mirrorDeps.onTokenChange?.("https://other.example.test", "unrelated");
+      expect(await chunkOwner.getBearer()).toBe("fresh");
+      mirrorDeps.onTokenChange?.(origin, null);
+      expect(await chunkOwner.getBearer()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("installs the trusted policy natively through the required driveSetConfinement seam", async () => {
     vi.resetModules();
     for (const key of Object.keys(appListeners)) delete appListeners[key];
@@ -229,26 +374,36 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
   const resources = Object.getOwnPropertyDescriptor(process, "resourcesPath");
   Object.defineProperty(process, "resourcesPath", { configurable: true, value: "/packaged/resources" });
   vi.spyOn(app, "isPackaged", "get").mockReturnValue(true);
-  vi.stubEnv("ELECTRON_DEV_SERVER_URL", "");
+  const origin = "https://gateway.example:9443";
+  vi.stubEnv("SETJOIN_GATEWAY_ORIGIN", origin);
+  vi.stubEnv("ELECTRON_DEV_SERVER_URL", "https://ignored.example");
   vi.mocked(ipcMain.handle).mockClear();
   enrollment.clear();
   try {
     await import("./main");
     await flushMicrotasks();
-    const entry = "/packaged/resources/webmail/index.html";
+    const entry = join(process.resourcesPath, "webmail", "index.html");
+    const entryUrl = pathToFileURL(entry).href;
     expect(loadedFile).toHaveBeenCalledWith(entry);
+    expect(activeWindow.options.webPreferences).toMatchObject({
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      additionalArguments: ["--setjoin-app-origin=" + entryUrl],
+    });
     const dispatch = (sender: string, channel: string, ...args: unknown[]) => {
       const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === channel)?.[1];
       if (!handler) throw new Error("missing IPC handler " + channel);
-      return handler({ senderFrame: { url: sender } } as Electron.IpcMainInvokeEvent, ...args);
+      return handler(senderEvent(sender), ...args);
     };
-    const invoke = (channel: string, ...args: unknown[]) => dispatch("file://" + entry, channel, ...args);
+    const invoke = (channel: string, ...args: unknown[]) => dispatch(entryUrl, channel, ...args);
     for (const operation of ["write_begin","write_chunk","write_commit","write_abort","read_open","read_chunk","read_close","ref","unref"]) {
       expect(() => invoke("recovery_blob_" + operation)).toThrow(/missing IPC handler/);
     }
     const transfer = buildBridge(invoke).attachmentTransfer;
+    await expect(dispatch(entryUrl + ".other", "attachment_transfer_context")).rejects.toThrow(/sender origin/);
+    await expect(dispatch("https://ignored.example", "attachment_transfer_context")).rejects.toThrow(/sender origin/);
     await expect(transfer.context()).rejects.toThrow(/enrollment/);
-    const origin = "https://gateway.example:9443";
+    await expect(invoke("mam_enroll", "https://ignored.example", 5, "fixture")).rejects.toThrow(/gateway origin/);
+    expect(enrollment.size).toBe(0);
     await invoke("mam_enroll", origin, 5, "fixture-secret");
     const sha = "a".repeat(64);
     const etag = '"' + sha + '"';
@@ -308,7 +463,14 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
     await expect(cache.commit(id)).rejects.toThrow(/session changed/);
     await expect(cache.commit(id)).rejects.toThrow(/staged/);
     expect(nativeBindingMock.attachmentCacheAppend).not.toHaveBeenCalled();
-    await stage();
+    const competingId = crypto.randomUUID();
+    wire.mockClear();
+    const pendingStage = stage();
+    await expect(cache.stage(competingId, origin, range, "proof")).rejects.toThrow("attachment cache busy");
+    await pendingStage;
+    await expect(cache.stage(competingId, origin, range, "proof")).rejects.toThrow("attachment cache busy");
+    expect(wire).toHaveBeenCalledTimes(2);
+    await expect(cache.commit(competingId)).rejects.toThrow(/staged/);
     await expect(cache.commit(id)).resolves.toBe(3);
     expect(nativeBindingMock.attachmentCacheAppend).toHaveBeenCalledExactlyOnceWith(sha, 4, 1, Buffer.from([1, 2]));
     await expect(cache.commit(id)).rejects.toThrow(/staged/);
@@ -322,10 +484,114 @@ it("pairs the bundled file sender with the enrolled HTTPS gateway for both trans
     await transfer.cancel(id);
     await expect(cancelled).rejects.toThrow();
     expect(running.aborted).toBe(true);
+
+    wire.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+      running = init!.signal!;
+      running.addEventListener("abort", () => reject(running.reason));
+    }));
+    const closing = transfer.read(id, origin, range);
+    activeWindow.close();
+    expect(running.aborted).toBe(true);
+    await expect(closing).rejects.toThrow();
+    await expect(transfer.context()).rejects.toThrow(/sender origin/);
   } finally {
     if (resources) Object.defineProperty(process, "resourcesPath", resources);
     else Reflect.deleteProperty(process, "resourcesPath");
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  }
+});
+
+it.each([
+  {
+    locale: "fr-CA", language: "en", off: "Drive: not syncing", initial: "Drive: not synced yet",
+    locked: "Drive: unlock to sync", expired: "Drive: waiting for sign-in",
+    blocked: "Drive: sync blocked", pending: "Drive: changes pending",
+  },
+  {
+    locale: "de-AT", language: "de", off: "Drive: keine Synchronisierung", initial: "Drive: noch nicht synchronisiert",
+    locked: "Drive: zum Synchronisieren entsperren", expired: "Drive: Anmeldung ausstehend",
+    blocked: "Drive: Synchronisierung blockiert", pending: "Drive: ausstehende Änderungen",
+  },
+  {
+    locale: "zh-Hans", language: "zh", off: "Drive：同步未启动", initial: "Drive：尚未同步",
+    locked: "Drive：解锁以同步", expired: "Drive：等待登录",
+    blocked: "Drive：同步受阻", pending: "Drive：有更改待同步",
+  },
+] as const)("updates both Drive tray labels as spaces change ($locale)", async (copy) => {
+  vi.resetModules();
+  const { app } = await import("electron");
+  const { TRAY_STRINGS } = await import("./drive/service");
+  const strings = TRAY_STRINGS[copy.language];
+  const check = (label: string) => {
+    expect(tray.setToolTip).toHaveBeenLastCalledWith(label);
+    expect(tray.setContextMenu.mock.lastCall?.[0][0]).toEqual({ label, enabled: false });
+  };
+  const idle: DriveMirrorSpaceStatus = {
+    spaceId: 1, name: "Team", state: "idle", lastSyncMs: 1000, pendingUploads: 0, issues: 0,
+  };
+  const syncing: DriveMirrorSpaceStatus = { ...idle, spaceId: 2, state: "syncing" };
+  tray.setToolTip.mockClear();
+  tray.setContextMenu.mockClear();
+  const locale = vi.spyOn(app, "getLocale").mockReturnValue(copy.locale);
+  try {
+    await import("./main");
+    await flushMicrotasks();
+    check(copy.off);
+    const update = (perSpace: DriveMirrorSpaceStatus[], paused = false) => {
+      mirrorDeps.onStateChange?.({ running: !paused, paused, perSpace, issues: [] });
+    };
+    update([{ ...idle, lastSyncMs: null }]);
+    check(copy.initial);
+    // A failed wakeup followed by withdrawing approval leaves no active mirror
+    // to refresh the label, even though the space is still selected.
+    update([{ ...idle, state: "error", lastSyncMs: null }]);
+    check(strings.error);
+    update([{ ...idle, state: "policy-blocked", lastSyncMs: null, unmanagedAclRiskAccepted: false }]);
+    check(copy.blocked);
+    update([]);
+    check(copy.off);
+    mirrorDeps.onStateChange?.({
+      running: false, paused: false, perSpace: [{ ...idle, state: "vault-locked" }], issues: [],
+    });
+    check(copy.locked);
+    // Polling can confirm loss of one space while the member remains signed in.
+    const detached: DriveMirrorSpaceStatus = {
+      spaceId: 1, name: "space-1", state: "policy-blocked", lastSyncMs: null,
+      pendingUploads: 0, issues: 0, aclMode: "acl", unmanagedAclRiskAccepted: false,
+    };
+    update([idle]);
+    check(strings.idle);
+    update([detached]);
+    check(copy.blocked);
+    update([syncing, detached]);
+    check(copy.blocked);
+    update([syncing, { ...idle, state: "auth-expired" }]);
+    check(copy.expired);
+    update([{ ...idle, state: "policy-blocked" }, syncing]);
+    check(copy.blocked);
+    update([syncing, { ...idle, state: "error" }]);
+    check(strings.error);
+    update([idle, syncing], true);
+    check(strings.paused);
+    expect(tray.setContextMenu.mock.lastCall?.[0]).toContainEqual(expect.objectContaining({ label: strings.resume }));
+    update([{ ...idle, pendingUploads: 1 }]);
+    check(copy.pending);
+    // A delete-only retry in the second space uses the same counter as an upload.
+    const second = { ...idle, spaceId: 2, name: "Two" };
+    update([idle, { ...second, pendingUploads: 1 }]);
+    check(copy.pending);
+    update([idle, second]);
+    check(strings.idle);
+    update([idle, syncing]);
+    check(strings.syncing);
+    update([idle]);
+    check(strings.idle);
+    update([]);
+    check(copy.off);
+  } finally {
+    locale.mockRestore();
+    for (const key of Object.keys(appListeners)) delete appListeners[key];
+    vi.clearAllMocks();
   }
 });

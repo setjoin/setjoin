@@ -222,6 +222,15 @@ fn check_read(
     }
     check_report(snapshot, message.receipts, evidence.report)?;
     let plan = mail::plan(message, review).map_err(Warning::Manifest)?;
+    if let protected::View::Attachment(id) = policy.view {
+        if !plan
+            .parts
+            .iter()
+            .any(|part| part.id == id.get() && part.sha256 == read.candidate_sha256.0)
+        {
+            return Err(Warning::Protection(protected::Denial::UnverifiedOutput));
+        }
+    }
     Ok(Status {
         signature: plan.signature,
         receipts: plan.receipts,

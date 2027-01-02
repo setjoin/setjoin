@@ -40,6 +40,7 @@ pub enum LockError {
     Denied,
     StaleGrant,
     InvalidPath,
+    InvalidTime,
     AlreadyLocked(FileLock),
     NotFound,
     LimitExceeded,
@@ -214,17 +215,21 @@ impl LockTable {
     ) -> Result<FileLock, LockError> {
         let (repo, role) = self.check(key)?;
         let lock = self.locks.get(&(repo, id)).ok_or(LockError::NotFound)?;
-        if lock.owner != key.actor {
-            if !force || role != Access::Admin {
-                return Err(LockError::Denied);
-            }
-            if !record_audit(ForceUnlockAudit {
+        let breaking = lock.owner != key.actor;
+        if breaking && (!force || role != Access::Admin) {
+            return Err(LockError::Denied);
+        }
+        if now_secs < lock.locked_at_secs {
+            return Err(LockError::InvalidTime);
+        }
+        if breaking
+            && !record_audit(ForceUnlockAudit {
                 admin: key,
                 lock,
                 unlocked_at_secs: now_secs,
-            }) {
-                return Err(LockError::AuditFailed);
-            }
+            })
+        {
+            return Err(LockError::AuditFailed);
         }
         self.locks.remove(&(repo, id)).ok_or(LockError::NotFound)
     }
@@ -415,6 +420,38 @@ mod tests {
         );
         assert_eq!(table.list(other, None, 1)?.locks, [replacement]);
         assert_eq!(table.list(elsewhere, None, 1)?.locks, [separate]);
+        Ok(())
+    }
+
+    #[test]
+    fn unlock_before_acquisition_preserves_lock_without_audit() -> Result<(), LockError> {
+        let mut table = LockTable::default();
+        let owner = grant(&mut table, 1, 1, Writer);
+        let admin = grant(&mut table, 1, 2, Admin);
+        let lock = table.lock(owner, "a", 10)?;
+        for (actor, force, error) in [
+            (owner, false, InvalidTime),
+            (admin, false, Denied),
+            (admin, true, InvalidTime),
+        ] {
+            assert_eq!(
+                table.unlock(actor, lock.id, force, 9, |_| unreachable!()),
+                Err(error)
+            );
+        }
+        assert_eq!(
+            table.list(owner, None, 1)?.locks,
+            std::slice::from_ref(&lock)
+        );
+        let mut audited = false;
+        let removed = table.unlock(admin, lock.id, true, 10, |event| {
+            assert_eq!(event.lock, &lock);
+            assert_eq!(event.unlocked_at_secs, lock.locked_at_secs);
+            audited = true;
+            true
+        })?;
+        assert!(audited);
+        assert_eq!(removed, lock);
         Ok(())
     }
 

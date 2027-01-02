@@ -1,8 +1,5 @@
 //! EX13-01 (#1549) through the production HTTPS listener and PostgreSQL.
 
-#[path = "exchange_tls.rs"]
-mod exchange_tls;
-
 use std::panic::AssertUnwindSafe;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -11,6 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use crate::common::{self, BoxError};
+use crate::exchange_tls;
 use futures_util::FutureExt;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::json;
@@ -247,11 +245,38 @@ async fn account_binding(
     let fault = reply.text().await?;
     assert!(fault.contains("<s:Fault>"));
     assert!(fault.contains("<e:ResponseCode>ErrorUnsupported</e:ResponseCode>"));
-    denied(
-        api.discover(&b.email).bearer_auth(&a.token),
-        StatusCode::NOT_FOUND,
-    )
-    .await?;
+    // SOAP reports per-user errors, while JSON hides the target with 404.
+    // A case-only local-part mismatch must look like the foreign mailbox.
+    let (local, domain) = a.email.split_once('@').ok_or("invalid fixture address")?;
+    let wrong_case = format!("{}@{domain}", local.to_ascii_uppercase());
+    assert_ne!(wrong_case, a.email);
+    for target in [&b.email, &wrong_case] {
+        let reply = api.discover(target).bearer_auth(&a.token).send().await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["x-request-id"], "ex13-01");
+        assert_eq!(reply.headers()["content-type"], "text/xml; charset=utf-8");
+        assert!(!reply.headers().contains_key("www-authenticate"));
+        let body = reply.text().await?;
+        assert!(body.contains(
+            "<UserResponses><UserResponse><ErrorCode>InvalidUser</ErrorCode>\
+             <ErrorMessage>The e-mail address cannot be found.</ErrorMessage>\
+             <UserSettingErrors/><UserSettings/></UserResponse></UserResponses>"
+        ));
+        assert!(
+            !body.contains('@')
+                && !body.contains("<Value>")
+                && !body.contains("mail.exchange.test")
+        );
+        denied(
+            api.client
+                .get(format!("{}/autodiscover/autodiscover.json", api.base))
+                .query(&[("Email", target.as_str()), ("Protocol", "EWS")])
+                .header("x-request-id", "ex13-01")
+                .bearer_auth(&a.token),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+    }
     denied(
         api.folders(&a).header("x-anchormailbox", &b.email),
         StatusCode::FORBIDDEN,
@@ -616,6 +641,330 @@ async fn production_missing_and_revoked_sessions_fail_closed() -> Result<(), Box
     exercise(
         "production_missing_and_revoked_sessions_fail_closed",
         session_denials,
+    )
+    .await
+}
+
+fn update_item(changes: &[(i64, i64, bool)]) -> String {
+    let mut xml = String::from(
+        "<m:UpdateItem ConflictResolution='NeverOverwrite' MessageDisposition='SaveOnly'>\
+         <m:ItemChanges>",
+    );
+    for (id, state, seen) in changes {
+        xml.push_str(&format!(
+            "<t:ItemChange><t:ItemId Id='{id}' ChangeKey='{id}-{state}'/><t:Updates>\
+             <t:SetItemField><t:FieldURI FieldURI='message:IsRead'/><t:Message>\
+             <t:IsRead>{seen}</t:IsRead></t:Message></t:SetItemField></t:Updates></t:ItemChange>"
+        ));
+    }
+    xml.push_str("</m:ItemChanges></m:UpdateItem>");
+    xml
+}
+
+async fn update_item_batch(
+    pg: &Pg,
+    api: &Exchange,
+    own: &Account,
+    other: &Account,
+) -> Result<(), BoxError> {
+    let session = Session::issue(pg, own).await?;
+    let send = async |operation: &str, expected: StatusCode| -> Result<String, BoxError> {
+        let reply = api
+            .post(EWS)
+            .bearer_auth(&session.token)
+            .header("content-type", "text/xml")
+            .body(format!(
+                "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' \
+                 xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages' \
+                 xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+                 <s:Body>{operation}</s:Body></s:Envelope>"
+            ))
+            .send()
+            .await?;
+        assert_eq!(reply.status(), expected);
+        assert_eq!(reply.headers()["x-request-id"], "ex13-01");
+        Ok(reply.text().await?)
+    };
+    let audits = async || -> Result<i64, BoxError> {
+        Ok(pg
+            .query_one(
+                "SELECT count(*) FROM mailbox_audit_log
+              WHERE mailbox_id = $1 AND actor_user_id = $2 AND action = 'email_set'
+                AND details ? 'operation'",
+                &[&own.mailbox, &own.user],
+            )
+            .await?
+            .try_get(0)?)
+    };
+    let before = fixture::snapshot(pg, own.mailbox).await?;
+    let foreign = fixture::snapshot(pg, other.mailbox).await?;
+    let initial_audits = audits().await?;
+    let old = before.email_state;
+    let (first, second) = (own.inbox_only, own.two_labels);
+    assert!(!before.is_read[&first] && !before.is_read[&second]);
+    let noop = update_item(&[(first, old, false)]);
+    let bad = send(
+        &noop.replace("SaveOnly", "SendOnly"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    assert!(bad.contains("<e:ResponseCode>ErrorSchemaValidation</e:ResponseCode>"));
+    assert!(!bad.contains("NoError"));
+    let oversized = update_item(&[(first, old, true); 101]);
+    assert!(send(&oversized, StatusCode::PAYLOAD_TOO_LARGE)
+        .await?
+        .is_empty());
+    let unsupported = noop
+        .replace("message:IsRead", "item:Subject")
+        .replace("t:IsRead", "t:Subject");
+    let refused = send(&unsupported, StatusCode::OK).await?;
+    assert!(refused.contains("<m:ResponseCode>ErrorInvalidPropertyUpdate</m:ResponseCode>"));
+    assert!(!refused.contains("ChangeKey="));
+    assert_eq!(audits().await?, initial_audits);
+
+    let xml = send(&noop, StatusCode::OK).await?;
+    assert!(xml.contains(&format!(
+        r#"<t:ItemId Id="{first}" ChangeKey="{first}-{old}"/>"#
+    )));
+    assert_eq!(fixture::snapshot(pg, own.mailbox).await?, before);
+    assert_eq!(audits().await?, initial_audits + 1);
+
+    // A no-op and a changed item share the revision of this one commit.
+    // A stale occurrence does not consume the next eligible occurrence.
+    let mixed = update_item(&[
+        (first, old, false),
+        (second, -1, false),
+        (other.two_labels, foreign.email_state, true),
+        (second, old, true),
+        (first, old, true),
+        (i64::MAX, old, true),
+    ]);
+    let xml = send(&mixed, StatusCode::OK).await?;
+    let committed = fixture::snapshot(pg, own.mailbox).await?;
+    let new = committed.email_state;
+    assert_eq!(new, old + 1);
+    assert!(!committed.is_read[&first] && committed.is_read[&second]);
+    assert_eq!(committed.journal.len(), before.journal.len() + 1);
+    assert!(committed.journal.contains(&fixture::JournalRow {
+        datatype: "email".into(),
+        state_seq: new,
+        entity_id: second,
+        op: "updated".into(),
+    }));
+    let messages: Vec<_> = xml.split("<m:UpdateItemResponseMessage ").skip(1).collect();
+    assert_eq!(messages.len(), 6);
+    for (message, code) in messages.iter().zip([
+        "NoError",
+        "ErrorInvalidChangeKey",
+        "ErrorItemNotFound",
+        "NoError",
+        "ErrorInvalidRequest",
+        "ErrorItemNotFound",
+    ]) {
+        assert!(message.contains(&format!("<m:ResponseCode>{code}</m:ResponseCode>")));
+    }
+    for (index, id) in [(0, first), (3, second)] {
+        assert!(
+            messages[index].contains(&format!(r#"<t:ItemId Id="{id}" ChangeKey="{id}-{new}"/>"#))
+        );
+    }
+    assert_eq!(xml.matches("<t:ItemId ").count(), 2);
+    assert_eq!(audits().await?, initial_audits + 2);
+
+    let replay = send(&mixed, StatusCode::OK).await?;
+    assert!(!replay.contains("NoError") && !replay.contains("ChangeKey="));
+    assert_eq!(replay.matches("ErrorInvalidChangeKey").count(), 4);
+    assert_eq!(fixture::snapshot(pg, own.mailbox).await?, committed);
+    assert_eq!(audits().await?, initial_audits + 2);
+
+    // Reuse the returned version in two competing writes. Only one may win.
+    let next = update_item(&[(second, new, false)]);
+    let (left, right) = tokio::join!(send(&next, StatusCode::OK), send(&next, StatusCode::OK));
+    let replies = [left?, right?];
+    let after = fixture::snapshot(pg, own.mailbox).await?;
+    assert_eq!(after.email_state, new + 1);
+    assert_eq!(after.journal.len(), committed.journal.len() + 1);
+    assert!(!after.is_read[&second]);
+    assert_eq!(audits().await?, initial_audits + 3);
+    let key = format!(r#"ChangeKey="{second}-{}""#, after.email_state);
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|xml| xml.contains(&key) && xml.contains("NoError"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|xml| xml.contains("ErrorInvalidChangeKey") && !xml.contains("NoError"))
+            .count(),
+        1
+    );
+    // Move and move-to-trash still use the status-only response contract.
+    let mut state = after.email_state;
+    for (name, attrs, destination, items) in [
+        (
+            "MoveItem",
+            "",
+            "<m:ToFolderId><t:DistinguishedFolderId Id='sentitems'/></m:ToFolderId>",
+            "<m:Items/>",
+        ),
+        ("DeleteItem", " DeleteType='MoveToDeletedItems'", "", ""),
+    ] {
+        let body = format!(
+            "<m:{name}{attrs}>{destination}<m:ItemIds><t:ItemId Id='{first}' \
+             ChangeKey='{first}-{state}'/></m:ItemIds></m:{name}>"
+        );
+        let reply = send(&body, StatusCode::OK).await?;
+        assert!(reply.contains(&format!(
+            "<m:{name}ResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode>{items}</m:{name}ResponseMessage>"
+        )));
+        let moved = fixture::snapshot(pg, own.mailbox).await?;
+        assert_eq!(moved.email_state, state + 1);
+        state = moved.email_state;
+    }
+    assert_eq!(fixture::snapshot(pg, other.mailbox).await?, foreign);
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_ews_update_item_committed_keys_and_retries() -> Result<(), BoxError> {
+    exercise(
+        "production_ews_update_item_committed_keys_and_retries",
+        update_item_batch,
+    )
+    .await
+}
+
+async fn streaming_inbox(
+    pg: &Pg,
+    api: &Exchange,
+    own: &Account,
+    other: &Account,
+) -> Result<(), BoxError> {
+    let session = Session::issue(pg, own).await?;
+    let peer = Session::issue(pg, other).await?;
+    let request = |operation: &str| {
+        api.post(EWS)
+            .header("content-type", "text/xml")
+            .body(format!(
+                "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/' \
+                 xmlns:m='http://schemas.microsoft.com/exchange/services/2006/messages' \
+                 xmlns:t='http://schemas.microsoft.com/exchange/services/2006/types'>\
+                 <s:Body>{operation}</s:Body></s:Envelope>"
+            ))
+    };
+    let subscribe = async || -> Result<String, BoxError> {
+        let reply = request(
+            "<m:Subscribe><m:StreamingSubscriptionRequest>\
+             <t:FolderIds><t:DistinguishedFolderId Id='inbox'/></t:FolderIds>\
+             <t:EventTypes><t:EventType>NewMailEvent</t:EventType></t:EventTypes>\
+             </m:StreamingSubscriptionRequest></m:Subscribe>",
+        )
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let xml = reply.text().await?;
+        assert!(xml.contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+        let (_, rest) = xml
+            .split_once("<m:SubscriptionId>")
+            .ok_or("missing subscription")?;
+        let (id, _) = rest
+            .split_once("</m:SubscriptionId>")
+            .ok_or("truncated subscription")?;
+        assert!(!id.is_empty());
+        Ok(id.to_owned())
+    };
+    let stream = |a: &str, b: &str| {
+        request(&format!(
+            "<m:GetStreamingEvents><m:SubscriptionIds>\
+             <t:SubscriptionId>{a}</t:SubscriptionId><t:SubscriptionId>{b}</t:SubscriptionId>\
+             </m:SubscriptionIds><m:ConnectionTimeout>1</m:ConnectionTimeout></m:GetStreamingEvents>"
+        ))
+    };
+    let unsubscribe = async |id: &str| -> Result<(), BoxError> {
+        let reply = request(&format!(
+            "<m:Unsubscribe><m:SubscriptionId>{id}</m:SubscriptionId></m:Unsubscribe>"
+        ))
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(reply
+            .text()
+            .await?
+            .contains("<m:ResponseCode>NoError</m:ResponseCode>"));
+        Ok(())
+    };
+    let first = subscribe().await?;
+    let second = subscribe().await?;
+    let third = subscribe().await?;
+    assert_ne!(first, second);
+    assert_ne!(second, third);
+    denied(stream(&first, &second), StatusCode::UNAUTHORIZED).await?;
+    for (req, status, code) in [
+        (
+            stream(&first, &second).bearer_auth(&peer.token),
+            StatusCode::NOT_FOUND,
+            "ErrorSubscriptionNotFound",
+        ),
+        (
+            stream(&first, "missing").bearer_auth(&session.token),
+            StatusCode::NOT_FOUND,
+            "ErrorSubscriptionNotFound",
+        ),
+        (
+            stream(&first, &first).bearer_auth(&session.token),
+            StatusCode::BAD_REQUEST,
+            "ErrorInvalidRequest",
+        ),
+    ] {
+        let reply = req.send().await?;
+        assert_eq!(reply.status(), status);
+        assert!(!reply.headers().contains_key("www-authenticate"));
+        let xml = reply.text().await?;
+        assert!(
+            xml.contains("<s:Fault>")
+                && xml.contains(&format!("<e:ResponseCode>{code}</e:ResponseCode>"))
+        );
+        assert!(!xml.contains(&first) && !xml.contains(&second));
+    }
+    let opened = stream(&first, &second)
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(opened.headers()["cache-control"], "no-store");
+    assert!(!opened.headers().contains_key("content-length"));
+    let busy = stream(&third, &first)
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    assert!(busy
+        .text()
+        .await?
+        .contains("<e:ResponseCode>ErrorExceededConnectionCount</e:ResponseCode>"));
+    unsubscribe(&second).await?;
+    assert!(opened.bytes().await?.is_empty());
+    // The first stream closed as a unit. The rejected open released third.
+    let resumed = stream(&first, &third)
+        .bearer_auth(&session.token)
+        .send()
+        .await?;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    unsubscribe(&first).await?;
+    assert!(resumed.bytes().await?.is_empty());
+    unsubscribe(&third).await
+}
+
+#[tokio::test]
+async fn production_ews_streaming_releases_siblings_and_preserves_faults() -> Result<(), BoxError> {
+    exercise(
+        "production_ews_streaming_releases_siblings_and_preserves_faults",
+        streaming_inbox,
     )
     .await
 }

@@ -37,7 +37,7 @@ BEGIN
                SELECT 1 FROM public.messages c WHERE c.mailbox_id = p_mailbox_id
                  AND c.id = p_message_id AND c.message_id = q.message_id AND c.received_at <> p_received_at
            )
-           AND (q.status IN ('pending','sending','delivered') OR q.attempt_count > 0)
+           AND (q.status IN ('pending','sending','delivered','uncertain') OR q.attempt_count > 0)
     );
 END;
 $$;

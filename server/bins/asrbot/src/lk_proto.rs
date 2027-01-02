@@ -61,18 +61,20 @@ impl<'de> Deserialize<'de> for SignalResponse {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut msg = None;
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "join" => msg = Some(signal_response::Message::Join(map.next_value()?)),
-                        "answer" => msg = Some(signal_response::Message::Answer(map.next_value()?)),
-                        "offer" => msg = Some(signal_response::Message::Offer(map.next_value()?)),
-                        "trickle" => {
-                            msg = Some(signal_response::Message::Trickle(map.next_value()?))
-                        }
-                        "update" => msg = Some(signal_response::Message::Update(map.next_value()?)),
-                        "leave" => msg = Some(signal_response::Message::Leave(map.next_value()?)),
+                    let next = match key.as_str() {
+                        "join" => signal_response::Message::Join(map.next_value()?),
+                        "answer" => signal_response::Message::Answer(map.next_value()?),
+                        "offer" => signal_response::Message::Offer(map.next_value()?),
+                        "trickle" => signal_response::Message::Trickle(map.next_value()?),
+                        "update" => signal_response::Message::Update(map.next_value()?),
+                        "leave" => signal_response::Message::Leave(map.next_value()?),
                         _ => {
                             let _: IgnoredAny = map.next_value()?;
+                            continue;
                         }
+                    };
+                    if msg.replace(next).is_some() {
+                        return Err(serde::de::Error::custom("multiple LiveKit signal messages"));
                     }
                 }
                 Ok(SignalResponse { message: msg })
@@ -298,34 +300,40 @@ pub enum TrackType {
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
-enum EnumWire<'a> {
+enum EnumWire {
     Int(i32),
-    Str(&'a str),
+    Str(String),
 }
 
 fn de_enum<'de, D: Deserializer<'de>>(d: D, map: fn(&str) -> i32) -> Result<i32, D::Error> {
     match EnumWire::deserialize(d)? {
         EnumWire::Int(n) => Ok(n),
-        EnumWire::Str(s) => Ok(map(s)),
+        EnumWire::Str(s) => Ok(map(&s)),
     }
 }
 
 fn de_signal_target<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
-    de_enum(d, |s| match s {
-        "PUBLISHER" => SignalTarget::Publisher as i32,
-        "SUBSCRIBER" => SignalTarget::Subscriber as i32,
-        _ => 0,
-    })
+    match EnumWire::deserialize(d)? {
+        EnumWire::Int(n) => Ok(n),
+        EnumWire::Str(s) => match s.as_str() {
+            "PUBLISHER" => Ok(SignalTarget::Publisher as i32),
+            "SUBSCRIBER" => Ok(SignalTarget::Subscriber as i32),
+            _ => Err(serde::de::Error::custom("unknown signal target")),
+        },
+    }
 }
 
 fn de_participant_state<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
-    de_enum(d, |s| match s {
-        "JOINING" => participant_info::State::Joining as i32,
-        "JOINED" => participant_info::State::Joined as i32,
-        "ACTIVE" => participant_info::State::Active as i32,
-        "DISCONNECTED" => participant_info::State::Disconnected as i32,
-        _ => 0,
-    })
+    match EnumWire::deserialize(d)? {
+        EnumWire::Int(n) => Ok(n),
+        EnumWire::Str(s) => match s.as_str() {
+            "JOINING" => Ok(participant_info::State::Joining as i32),
+            "JOINED" => Ok(participant_info::State::Joined as i32),
+            "ACTIVE" => Ok(participant_info::State::Active as i32),
+            "DISCONNECTED" => Ok(participant_info::State::Disconnected as i32),
+            _ => Err(serde::de::Error::custom("unknown participant state")),
+        },
+    }
 }
 
 fn de_track_type<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {

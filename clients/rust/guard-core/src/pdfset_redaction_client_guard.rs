@@ -9,6 +9,7 @@
 use sha2::{Digest, Sha256};
 
 const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+const HEADER_LEN: usize = b"%PDF-1.7".len();
 const FRAME_WINDOW: usize = 1024;
 const MAX_TARGETS: usize = 4096;
 const MAX_PROBE_BYTES: usize = 4096;
@@ -87,7 +88,7 @@ pub fn verify_redacted_copy<'a>(
     let (Pdf::SafeEditable(source), Pdf::SafeEditable(copy)) = (source, copy) else {
         return Err(Denial::InvalidPdf);
     };
-    check_pdf(source)?;
+    let source_revision = check_pdf(source)?;
     check_pdf(copy)?;
     let audit = audit.ok_or(Denial::MissingAudit)?;
     if !audit.passed || audit.source_sha256 != sha256(source) || audit.copy_sha256 != sha256(copy) {
@@ -100,15 +101,48 @@ pub fn verify_redacted_copy<'a>(
         return Err(Denial::RecoverableText);
     }
     if audit.revision_count != 1
-        || copy.starts_with(source)
         || !(1..=MAX_TARGETS).contains(&targets.len())
         || targets.len() != audit.burned.len()
     {
         return Err(Denial::IncompleteBurn);
     }
 
-    let mut previous = 0;
     let mut budget = 4 * MAX_PDF_BYTES;
+    let channels = [copy, audit.extracted_text.as_bytes(), audit.decoded_objects];
+    // Version and framing whitespace can change without rewriting any object.
+    let content = &source_revision[HEADER_LEN..source_revision.len() - b"%%EOF".len()];
+    let content = skip_whitespace(content, &mut budget)?;
+    let last = content
+        .iter()
+        .rposition(|byte| !whitespace(byte))
+        .ok_or(Denial::IncompleteBurn)?;
+    budget = budget
+        .checked_sub(content.len() - last - 1)
+        .ok_or(Denial::ScanLimit)?;
+    let content = &content[..=last];
+    // A complete source revision can survive inside a stream even when its
+    // text is encoded. Charge full comparisons only at PDF headers.
+    for bytes in channels {
+        let candidates = bytes.windows(HEADER_LEN + content.len() + b"%%EOF".len());
+        budget = budget
+            .checked_sub(candidates.len())
+            .ok_or(Denial::ScanLimit)?;
+        for (offset, window) in candidates.enumerate() {
+            if !window.starts_with(b"%PDF-") {
+                continue;
+            }
+            budget = budget.checked_sub(window.len()).ok_or(Denial::ScanLimit)?;
+            let candidate = skip_whitespace(&bytes[offset + HEADER_LEN..], &mut budget)?;
+            let Some(tail) = candidate.strip_prefix(content) else {
+                continue;
+            };
+            if skip_whitespace(tail, &mut budget)?.starts_with(b"%%EOF") {
+                return Err(Denial::IncompleteBurn);
+            }
+        }
+    }
+
+    let mut previous = 0;
     for (target, burned) in targets.iter().zip(audit.burned) {
         if target.object <= previous
             || !(1..=MAX_PROBE_BYTES).contains(&target.probe.len())
@@ -117,7 +151,7 @@ pub fn verify_redacted_copy<'a>(
             return Err(Denial::IncompleteBurn);
         }
         previous = target.object;
-        for bytes in [copy, audit.extracted_text.as_bytes(), audit.decoded_objects] {
+        for bytes in channels {
             check_probe(bytes, target.probe, &mut budget)?;
         }
     }
@@ -143,9 +177,21 @@ fn check_probe(bytes: &[u8], probe: &[u8], budget: &mut usize) -> Result<(), Den
     Ok(())
 }
 
+fn whitespace(byte: &u8) -> bool {
+    matches!(*byte, 0 | b'\t' | b'\n' | 12 | b'\r' | b' ')
+}
+
+fn skip_whitespace<'a>(mut bytes: &'a [u8], budget: &mut usize) -> Result<&'a [u8], Denial> {
+    while bytes.first().is_some_and(whitespace) {
+        *budget = budget.checked_sub(1).ok_or(Denial::ScanLimit)?;
+        bytes = &bytes[1..];
+    }
+    Ok(bytes)
+}
+
 // Match the P01 size and framing windows as a sanity check. Object admission
 // and signature verification remain upstream.
-fn check_pdf(bytes: &[u8]) -> Result<(), Denial> {
+fn check_pdf(bytes: &[u8]) -> Result<&[u8], Denial> {
     if !(1..=MAX_PDF_BYTES).contains(&bytes.len()) {
         return Err(Denial::InvalidPdf);
     }
@@ -154,19 +200,26 @@ fn check_pdf(bytes: &[u8]) -> Result<(), Denial> {
         .windows(5)
         .position(|w| w == b"%PDF-")
         .ok_or(Denial::InvalidPdf)?;
-    let [major, b'.', minor, separator, body @ ..] = &bytes[start + 5..] else {
+    let [major, b'.', minor, body @ ..] = &bytes[start + 5..] else {
         return Err(Denial::InvalidPdf);
     };
     if !matches!((*major, *minor), (b'1', b'0'..=b'7') | (b'2', b'0'))
-        || !matches!(*separator, 0 | b'\t' | b'\n' | 12 | b'\r' | b' ')
+        || !body.first().is_some_and(whitespace)
     {
         return Err(Denial::InvalidPdf);
     }
-    let trailer = &body[body.len().saturating_sub(FRAME_WINDOW)..];
-    if !trailer.windows(5).any(|w| w == b"%%EOF") {
+    // Include the preceding line break when the marker starts at the window edge.
+    let trailer = &body[body.len().saturating_sub(FRAME_WINDOW + 1)..];
+    let last = trailer
+        .iter()
+        .rposition(|byte| !whitespace(byte))
+        .ok_or(Denial::InvalidPdf)?;
+    let end = &trailer[..=last];
+    if !end.ends_with(b"\n%%EOF") && !end.ends_with(b"\r%%EOF") {
         return Err(Denial::InvalidPdf);
     }
-    Ok(())
+    let trailing = trailer.len() - end.len();
+    Ok(&bytes[start..bytes.len() - trailing])
 }
 
 #[cfg(test)]

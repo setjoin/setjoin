@@ -171,19 +171,12 @@ impl<'a> NotebookShareLinkGuard<'a> {
         password: Option<&[u8]>,
     ) -> Result<Role, Denied> {
         access.require_direct_user(book)?;
-        if now < self.last_seen
-            || book.scope != self.scope
+        if book.scope != self.scope
             || book.owner != self.owner
             || book.acl_version != self.acl_version
         {
             return Err(Denied);
         }
-        let role = match self.audience {
-            Audience::Internal if access.user_id != self.owner => {
-                self.role.min(access.membership.ok_or(Denied)?)
-            }
-            _ => self.role,
-        };
         let credentials = self.credentials.as_ref().ok_or(Denied)?;
         let ttl = self.expires_at.checked_sub(self.issued_at).ok_or(Denied)?;
         // A nonpositive ceiling closes the link at issuance. Record both
@@ -192,8 +185,20 @@ impl<'a> NotebookShareLinkGuard<'a> {
             .issued_at
             .checked_add(ttl.min(book.max_ttl_secs.max(0)))
             .ok_or(Denied)?;
-        self.last_seen = now;
         self.expires_at = deadline;
+        if now < self.last_seen {
+            return Err(Denied);
+        }
+        self.last_seen = now;
+        let role = match self.audience {
+            Audience::Internal if access.user_id != self.owner => {
+                if self.acl_version == 0 {
+                    return Err(Denied);
+                }
+                self.role.min(access.membership.ok_or(Denied)?)
+            }
+            _ => self.role,
+        };
         book.check_policy(credentials.password.is_some())?;
         if now >= deadline || credentials.token_hash != CtOutput::new(Sha256::digest(token)) {
             return Err(Denied);
@@ -404,6 +409,24 @@ mod tests {
     }
 
     #[test]
+    fn initial_acl_cannot_authorize_an_internal_link_member() {
+        let book = Notebook {
+            acl_version: 0,
+            ..BOOK
+        };
+        let internal = Request {
+            audience: Audience::Internal,
+            ..PUBLIC
+        };
+        let mut link = issue(OWNER, &book, internal, 0).unwrap();
+        assert_eq!(link.authorize(EDITOR, &book, 0, &TOKEN, None), Err(Denied));
+        assert_eq!(
+            link.authorize(OWNER, &book, 0, &TOKEN, None),
+            Ok(Role::Editor)
+        );
+    }
+
+    #[test]
     fn external_is_view_only_and_internal_never_amplifies_membership() {
         let mut public = issue(OWNER, &BOOK, PUBLIC, 0).unwrap();
         let internal = Request {
@@ -509,6 +532,30 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_still_records_a_tighter_deadline() -> Result<(), Denied> {
+        let mut link = issue(OWNER, &BOOK, PUBLIC, 10)?;
+        let tighter = Notebook {
+            max_ttl_secs: 5,
+            ..BOOK
+        };
+        assert_eq!(
+            link.authorize(OWNER, &BOOK, 13, &TOKEN, None)?,
+            Role::Reader
+        );
+        assert_eq!(
+            link.authorize(OWNER, &tighter, 12, &TOKEN, None),
+            Err(Denied)
+        );
+        assert_eq!(link.authorize(OWNER, &BOOK, 12, &TOKEN, None), Err(Denied));
+        assert_eq!(
+            link.authorize(OWNER, &BOOK, 14, &TOKEN, None)?,
+            Role::Reader
+        );
+        assert_eq!(link.authorize(OWNER, &BOOK, 15, &TOKEN, None), Err(Denied));
+        Ok(())
+    }
+
+    #[test]
     fn a_policy_denial_still_observes_time_and_a_lower_ceiling() {
         let mut link = issue(OWNER, &BOOK, PUBLIC, 0).unwrap();
         let locked = Notebook {
@@ -523,6 +570,29 @@ mod tests {
             Ok(Role::Reader)
         );
         assert_eq!(link.authorize(OWNER, &BOOK, 5, &TOKEN, None), Err(Denied));
+    }
+
+    #[test]
+    fn missing_membership_still_records_the_internal_link_deadline() {
+        let internal = Request {
+            audience: Audience::Internal,
+            ..PUBLIC
+        };
+        let mut link = issue(OWNER, &BOOK, internal, 10).unwrap();
+        let tighter = Notebook {
+            max_ttl_secs: 5,
+            ..BOOK
+        };
+        assert_eq!(
+            link.authorize(ADMIN, &tighter, 13, &TOKEN, None),
+            Err(Denied)
+        );
+        assert_eq!(link.authorize(EDITOR, &BOOK, 12, &TOKEN, None), Err(Denied));
+        assert_eq!(
+            link.authorize(EDITOR, &BOOK, 14, &TOKEN, None),
+            Ok(Role::Editor)
+        );
+        assert_eq!(link.authorize(EDITOR, &BOOK, 15, &TOKEN, None), Err(Denied));
     }
 
     struct Verifier(AtomicUsize);

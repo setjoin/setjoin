@@ -110,7 +110,7 @@ impl Item {
         &self.0.value
     }
 
-    fn pivot_match<'a>(&self, set: &'a BTreeSet<Self>) -> Option<&'a Self> {
+    pub(crate) fn pivot_match<'a>(&self, set: &'a BTreeSet<Self>) -> Option<&'a Self> {
         let Some(folded) = &self.0.folded else {
             return set.get(self);
         };
@@ -121,6 +121,18 @@ impl Item {
             .next()
             .filter(matches)
             .or_else(|| set.range(..self).next_back().filter(matches))
+    }
+
+    /// Remember the first spelling in this field, independently of other
+    /// fields and of the filters applied to the record.
+    pub(crate) fn canonical(self, captions: &mut BTreeSet<Self>) -> Self {
+        if self.0.folded.is_some() {
+            if let Some(first) = self.pivot_match(captions) {
+                return first.clone();
+            }
+            captions.insert(self.clone());
+        }
+        self
     }
 
     pub fn caption(&self) -> String {
@@ -175,7 +187,7 @@ pub enum Selection {
     Exclude(BTreeSet<Item>),
 }
 impl Selection {
-    fn allows(&self, item: &Item) -> bool {
+    pub(crate) fn allows(&self, item: &Item) -> bool {
         match self {
             Self::Include(set) => item.pivot_match(set).is_some(),
             Self::Exclude(set) => item.pivot_match(set).is_none(),
@@ -330,7 +342,7 @@ impl PivotDefinition {
         result
     }
 
-    fn data_caption(&self, i: usize) -> String {
+    pub(crate) fn data_caption(&self, i: usize) -> String {
         if let Some(caption) = self.data_fields.get(&i).and_then(|f| f.caption.as_ref()) {
             return caption.clone();
         }
@@ -586,8 +598,8 @@ impl Workbook {
         }
     }
 
-    // Volatile recalculation can change inputs or spill into a report without
-    // an edit. Use the pending spill state before it replaces the old one.
+    // Volatile inputs and iteration settings can change results without a
+    // cell edit. Compare pending values and spills before replacing the old ones.
     pub(crate) fn invalidate_recalculated_pivots(
         &mut self,
         assignments: &[((usize, CellAddr), CellValue)],
@@ -673,6 +685,12 @@ impl Workbook {
     pub(crate) fn publish_pivot(&mut self, index: usize, version: u64) -> Result<()> {
         let snapshot = self.build_pivot(index, version)?;
         let pivot = &mut self.meta.pivots[index];
+        // PivotChart source and series formulas must agree with the worksheet
+        // name recovered from its relationship on reopen.
+        pivot
+            .definition
+            .sheet
+            .clone_from(&snapshot.definition.sheet);
         pivot.version = snapshot.version;
         pivot.fingerprint = Some(snapshot.fingerprint);
         pivot.headers = snapshot.fields.clone();
@@ -686,9 +704,9 @@ impl Workbook {
     fn build_pivot(&self, index: usize, version: u64) -> Result<PivotSnapshot> {
         let pivot = &self.meta.pivots[index];
         let def = &pivot.definition;
-        if self.sheet_by_name(&def.sheet).is_none() {
-            return Err(invalid("missing report sheet"));
-        }
+        let destination = self
+            .sheet_by_name(&def.sheet)
+            .ok_or_else(|| invalid("missing report sheet"))?;
         let (sheet, start, end, headers, totals, table) = match &def.source {
             PivotSource::Deleted => return Err(invalid("deleted source")),
             PivotSource::Range { sheet, start, end } => {
@@ -805,16 +823,14 @@ impl Workbook {
                 // Feed one spelling per field to both the rollup and calculated
                 // item formulas, which reference the displayed name exactly.
                 if let (Some(set), CellValue::Text(_)) = (&mut categories[i], v) {
-                    if let Some(caption) = item.pivot_match(set) {
-                        if caption.value() != v {
-                            source_spellings.push((records.len(), i, v));
-                        }
-                        record.push(caption.value().clone());
-                        continue;
+                    let caption = item.canonical(set);
+                    if caption.value() != v {
+                        source_spellings.push((records.len(), i, v));
                     }
-                    set.insert(item);
+                    record.push(caption.value().clone());
+                } else {
+                    record.push(v.clone());
                 }
-                record.push(v.clone());
             }
             records.push(record);
         }
@@ -833,7 +849,10 @@ impl Workbook {
         drop(distinct);
         drop(categories);
         let mut result = PivotSnapshot {
-            definition: def.clone(),
+            definition: PivotDefinition {
+                sheet: destination.name().to_owned(),
+                ..def.clone()
+            },
             version,
             fingerprint: fingerprint.0,
             fields,
@@ -966,6 +985,7 @@ impl Fingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::charts::{ChartDefinition, ChartSnapshot, ChartSource, PlotValue};
     use CellValue::{Number, Text};
 
     fn current(book: &Workbook) -> Result<&PivotSnapshot> {
@@ -994,6 +1014,148 @@ mod tests {
         def.rows.push("Region".into());
         def.values.push(("Amount".into(), TotalsRowFunction::Sum));
         Ok((book, def))
+    }
+
+    fn charted_sales() -> Result<Workbook> {
+        let (mut book, def) = sales()?;
+        book.add_pivot(def)?;
+        book.add_chart(ChartDefinition::new(
+            "By region",
+            "Report",
+            CellAddr::from_a1("D1")?,
+            ChartSource::Pivot("Sales".into()),
+        ))?;
+        Ok(book)
+    }
+
+    fn sales_chart(book: &Workbook) -> Result<&ChartSnapshot> {
+        let chart = book.charts()[0]
+            .current()
+            .ok_or_else(|| invalid("missing sales chart"))?;
+        assert_eq!(chart.version, current(book)?.version);
+        Ok(chart)
+    }
+
+    #[test]
+    fn iteration_change_withholds_unlinked_pivot_until_refresh() -> Result<()> {
+        let mut book = charted_sales()?;
+        let input = CellAddr::from_a1("B2")?;
+        book.set_formula(0, input, "B2*0+5")?;
+        let mut other = book.pivot("Sales").unwrap().definition().clone();
+        other.name = "Unlinked".into();
+        other.anchor = CellAddr::from_a1("A6")?;
+        book.add_pivot(other)?;
+        book.refresh_pivot("Unlinked")?;
+        let first = book.pivot("Unlinked").unwrap().current().unwrap().clone();
+        assert_eq!(first.records[0][1], CellValue::Error("#VALUE!".into()));
+
+        book.set_iteration_settings(crate::IterationSettings {
+            iterate: true,
+            ..Default::default()
+        })?;
+        book.recalculate_incremental()?;
+        assert_eq!(book.effective_value(0, input), Some(&Number(5.0)));
+        assert_eq!(
+            sales_chart(&book)?.series[0].points[0].value,
+            PlotValue::Number(25.0)
+        );
+        let pivot = book.pivot("Unlinked").unwrap();
+        assert!(pivot.stale() && pivot.current().is_none());
+        assert_eq!(pivot.previous(), Some(&first));
+        assert_eq!(pivot.version(), first.version);
+        assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+
+        book.refresh_pivot("Unlinked")?;
+        let fresh = book.pivot("Unlinked").unwrap().current().unwrap();
+        assert_eq!(fresh.grid[&(vec![], vec![])], [Number(25.0)]);
+        assert_eq!(fresh.version, sales_chart(&book)?.version);
+        book.to_bytes()?;
+        Ok(())
+    }
+
+    #[test]
+    fn chart_refresh_preserves_unlinked_pivot_until_explicit_refresh() -> Result<()> {
+        let mut book = charted_sales()?;
+        let mut other = book.pivot("Sales").unwrap().definition().clone();
+        other.name = "Unlinked".into();
+        other.anchor = CellAddr::from_a1("A6")?;
+        book.add_pivot(other)?;
+        book.refresh_pivot("Unlinked")?;
+        let first = book.pivot("Unlinked").unwrap().current().unwrap().clone();
+        book.recalculate()?;
+        assert_eq!(book.pivot("Unlinked").unwrap().current(), Some(&first));
+        assert!(sales_chart(&book)?.version > first.version);
+
+        book.set_cell_value(0, CellAddr::from_a1("B2")?, Number(15.0))?;
+        book.recalculate_incremental()?;
+        let unlinked = book.pivot("Unlinked").unwrap();
+        assert!(unlinked.stale() && unlinked.current().is_none());
+        assert_eq!(unlinked.version(), first.version);
+        assert_eq!(unlinked.previous(), Some(&first));
+        assert_eq!(
+            sales_chart(&book)?.series[0].points[0].value,
+            PlotValue::Number(35.0)
+        );
+        assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+
+        book.refresh_pivot("Unlinked")?;
+        let fresh = book.pivot("Unlinked").unwrap().current().unwrap();
+        assert_eq!(fresh.version, sales_chart(&book)?.version);
+        assert_eq!(fresh.grid[&(vec![], vec![])], [Number(35.0)]);
+        book.to_bytes()?;
+        Ok(())
+    }
+
+    #[test]
+    fn header_only_source_clears_chart_points_but_missing_header_fails_closed() -> Result<()> {
+        let mut book = charted_sales()?;
+        book.recalculate()?;
+        assert_eq!(sales_chart(&book)?.series[0].points.len(), 1);
+        book.delete_rows(0, 2, 2)?;
+        book.recalculate_incremental()?;
+        let empty = current(&book)?;
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.grid.len(), 1);
+        assert_eq!(empty.grid[&(vec![], vec![])], [Number(0.0)]);
+        assert!(sales_chart(&book)?.series.is_empty());
+
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        reopened.recalculate()?;
+        assert!(sales_chart(&reopened)?.series.is_empty());
+        let last_good = current(&reopened)?.clone();
+        reopened.clear_cell(0, CellAddr::from_a1("B1")?)?;
+        assert!(matches!(
+            reopened.refresh_pivot("Sales"),
+            Err(Error::Invalid(reason)) if reason == "pivot: missing text header"
+        ));
+        let failed = reopened.pivot("Sales").unwrap();
+        assert!(failed.current().is_none());
+        assert_eq!(failed.previous(), Some(&last_good));
+        assert!(reopened.charts()[0].current().is_none());
+        assert!(matches!(reopened.to_bytes(), Err(Error::Conflict(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn chart_uses_decimal_ties_rounded_per_record_before_summing() -> Result<()> {
+        let mut book = charted_sales()?;
+        for cell in ["B2", "B3"] {
+            book.set_formula(0, CellAddr::from_a1(cell)?, "ROUND(C2,2)")?;
+        }
+        for (input, rounded, total) in [(1.005, 1.01, 2.02), (-1.005, -1.01, -2.02)] {
+            book.set_cell_value(0, CellAddr::from_a1("C2")?, Number(input))?;
+            book.recalculate_incremental()?;
+            let pivot = current(&book)?;
+            assert_eq!(pivot.records[0][1], Number(rounded));
+            assert_eq!(pivot.records[1][1], Number(rounded));
+            assert_eq!(pivot.grid[&(vec![], vec![])], [Number(total)]);
+            let chart = sales_chart(&book)?;
+            assert_eq!(chart.series[0].points[0].value, PlotValue::Number(total));
+            let series = chart.series.clone();
+            book.recalculate()?;
+            assert_eq!(sales_chart(&book)?.series, series);
+        }
+        Ok(())
     }
 
     fn presentation(caption: &str, num_fmt_id: Option<u16>) -> PivotFieldFormat {

@@ -1,4 +1,5 @@
 import { cleanup, render, screen } from '@testing-library/svelte/svelte5';
+import { SvelteSet } from 'svelte/reactivity';
 import { afterEach, describe, expect, it } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import { SUITE_TEN_APPS } from '$lib/nav/suiteApps';
@@ -71,9 +72,9 @@ describe('#1969 licensing evidence', () => {
 
 describe('#1969 scorecard naming', () => {
 	const forbidden = new RegExp([
-		'Calendar' + 'Set', 'Chat' + 'Set', 'Approvals' + 'Set', 'l10' + 'n_'
+		'Calendar' + 'Set', 'Chat' + 'Set', 'Approvals' + 'Set', 'l10' + 'n_', 'Od' + 'oo', 'LG' + 'PL'
 	].join('|'), 'i');
-	const allowed = new Set<string>(SUITE_TEN_APPS.map((app) => app.name));
+	const allowed = new SvelteSet<string>(SUITE_TEN_APPS.map((app) => app.name));
 
 	function suiteNames(content: string) {
 		const names = content.match(/\b[A-Za-z][A-Za-z0-9]*Set\b/g) ?? [];

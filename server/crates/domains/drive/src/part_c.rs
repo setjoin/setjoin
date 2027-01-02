@@ -124,10 +124,11 @@ pub fn parse_subjects(rows: &[Row]) -> Result<Vec<[String; 4]>, StatementFailure
         .collect()
 }
 
+/// User ID, display name, grantor ID and grant timestamp.
+pub type FolderAdminRow = (i64, String, i64, String);
+
 /// Parse rows returned by [`sql::FOLDER_ADMINS`].
-pub fn parse_folder_admins(
-    rows: &[Row],
-) -> Result<Option<Vec<(i64, String, i64, String)>>, StatementFailure> {
+pub fn parse_folder_admins(rows: &[Row]) -> Result<Option<Vec<FolderAdminRow>>, StatementFailure> {
     let can: bool = rows
         .first()
         .map(|r| r.try_get(0).map_err(|_| invalid()))
@@ -172,7 +173,7 @@ pub async fn folder_admins(
     factory: &TxFactory,
     user: &UserPrincipal,
     node: i64,
-) -> Result<Option<Vec<(i64, String, i64, String)>>, StatementFailure> {
+) -> Result<Option<Vec<FolderAdminRow>>, StatementFailure> {
     let actor = user.user().get();
     let rows = factory
         .run_user_read_contract(user, &sql::FOLDER_ADMINS, &[&actor, &node])

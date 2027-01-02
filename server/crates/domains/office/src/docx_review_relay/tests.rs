@@ -142,12 +142,23 @@ fn relay_keeps_move_discussion_and_adjacent_thread_distinct() -> Result<(), Erro
     assert_eq!(doc.comment_anchor(sibling)?, anchor(1, 1, 2));
     assert_eq!(doc.comment_anchor_text(sibling)?, "x");
     assert!(doc.comment(sibling).is_some_and(|c| !c.is_resolved()));
+    let before = doc.clone();
+    let base = relay.read(b)?.base;
     for action in [
         Action::Resolve(root),
         Action::Reopen(reply.id()),
         Action::Reply { root, body: "late" },
+        Action::Reply {
+            root: deleted.id(),
+            body: "revision only",
+        },
+        Action::Resolve(deleted.id()),
+        Action::Reopen(deleted.id()),
     ] {
         assert_eq!(act(&mut relay, b, action), Err(Error::InvalidThread));
+        let view = relay.read(b)?;
+        assert_eq!(view.document, &before);
+        assert_eq!(view.base, base);
     }
     act(&mut relay, b, Action::Reopen(root))?;
     let reject = choose(a, Selection::One(added.id()), Decision::Reject);

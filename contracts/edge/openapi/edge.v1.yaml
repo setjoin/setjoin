@@ -16207,6 +16207,15 @@ components:
               items:
                 type: string
             - type: 'null'
+    Admin.ExchangeProtocolImplementation:
+      type: string
+      enum:
+        - discovery-only
+        - discovery-with-ews
+        - ews-subset
+        - qualification-only
+        - mapi-no-support
+      description: Implementation limits of the listener's built-in mailbox provider, independent of health.
     Admin.ExchangeProtocolReport:
       type: object
       required:
@@ -16241,6 +16250,11 @@ components:
             - unknown
             - unhealthy
             - healthy
+        implementation:
+          $ref: '#/components/schemas/Admin.ExchangeProtocolImplementation'
+          description: |-
+            Omitted for disabled routes and custom or unknown providers.
+            Autodiscover also omits this field when discovery settings are missing or inconsistent.
     Admin.GuestAssignProfileRequest:
       type: object
       required:
@@ -18908,7 +18922,7 @@ components:
           type: string
         scope:
           type: string
-      description: OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
+      description: OAuth 2.1 issues a 15-minute ES256 or ES384 access JWT and a rotating refresh token.
     Agent.AgentPendingActionResponse:
       type: object
       required:

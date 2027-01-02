@@ -1,5 +1,5 @@
 //! Thin gateway adapter for F08 `webhooks` (#302/#684) over `setjoin_platform::http::webhooks`.
-use crate::platform::admit_platform_admin;
+use crate::platform::admit_with_scope;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::{
@@ -7,6 +7,7 @@ use setjoin_authz::{
     token::KeySource,
 };
 use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
+use setjoin_platform::http::admission::AdminScope;
 use setjoin_platform::http::webhooks::{
     action, gate, handle_authorized, CreateWebhook, PlatformWebhooksWorkerPort, RotateWebhook,
 };
@@ -143,9 +144,9 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
             let Some(what) = action(r.method(), r.uri().path()) else {
                 return crate::catchall::not_found(&r, &c);
             };
-            let required = gate(what);
+            let required = (AdminScope::Global, gate(what));
             let (r, adm) =
-                match admit_platform_admin(&exec, (&keys, &issuer), &factory, r, &c, required, 500)
+                match admit_with_scope(&exec, (&keys, &issuer), &factory, r, &c, required, 500)
                     .await
                 {
                     Ok(pair) => pair,

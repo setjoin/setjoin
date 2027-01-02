@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { clearToasts } from '$lib/components/ui';
-import { user } from '$lib/stores/auth';
+import { setLocale, t } from '$lib/i18n';
+import { authGeneration, user } from '$lib/stores/auth';
 import RulesPage from './+page.svelte';
 
 vi.mock('$app/stores', async () => {
@@ -59,9 +60,108 @@ async function click(name: string) {
 describe('Settings → Rules live preview', () => {
 	beforeEach(() => clearToasts());
 	afterEach(() => {
+		vi.useRealTimers();
+		setLocale('en');
 		clearToasts();
 		vi.unstubAllGlobals();
 		user.set(null);
+		authGeneration.set(0);
+	});
+
+	it('never previews or saves a discard rule with a blank operand, including a second AND row', async () => {
+		const { previews, writes } = openRules([]);
+		await click('New rule');
+		vi.useFakeTimers();
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Discard notices' } });
+		await fireEvent.change(screen.getByLabelText('Action'), { target: { value: 'discard' } });
+		const save = screen.getByRole('button', { name: 'Save rule' });
+		const input = screen.getByPlaceholderText('Value');
+		expect(input).toBeRequired();
+		expect(input).toHaveAttribute('aria-invalid', 'true');
+		await vi.advanceTimersByTimeAsync(300);
+		expect(save).toBeDisabled();
+		await fireEvent.input(input, { target: { value: ' \t\u00a0\u3000' } });
+		for (const op of ['contains', 'not_contains', 'starts_with', 'equals', 'not_equals', 'matches_regex',
+			'in_list', 'gt', 'lt', 'gt_bytes', 'lt_bytes']) {
+			await fireEvent.change(screen.getByLabelText('Comparison'), { target: { value: op } });
+			await vi.advanceTimersByTimeAsync(300);
+			expect(save).toBeDisabled();
+			expect(previews).toEqual([]);
+		}
+		await fireEvent.change(screen.getByLabelText('Comparison'), { target: { value: 'contains' } });
+		await fireEvent.input(input, { target: { value: '界'.repeat(5500) } });
+		await vi.advanceTimersByTimeAsync(300);
+		expect(save).toBeDisabled();
+		await fireEvent.input(input, { target: { value: 'notice' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add condition' }));
+		await vi.advanceTimersByTimeAsync(300);
+		expect(save).toBeDisabled();
+		expect(screen.getAllByPlaceholderText('Value')[1]).toHaveAttribute('aria-invalid', 'true');
+		await fireEvent.click(save);
+		expect(previews).toEqual([]);
+		expect(writes).toEqual([]);
+	});
+
+	it('requires a fresh All mail choice after removing the last condition, even with an exception', async () => {
+		const conditions = [{ field: 'has_attachments', op: 'is_true' }, exception];
+		const actions = [{ type: 'discard' }];
+		const { previews, writes } = openRules([{ ...rule, conditions, actions }]);
+		await click('Edit rule');
+		expect(await screen.findByText('2 matches in 48 recent messages')).toBeVisible();
+		expect(previews).toEqual([{ conditions, actions }]);
+		const save = screen.getByRole('button', { name: 'Save rule' });
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[0]);
+		expect(save).toBeDisabled();
+		expect(screen.queryByText('2 matches in 48 recent messages')).not.toBeInTheDocument();
+		expect(screen.getByRole('checkbox', { name: 'All mail' })).not.toBeChecked();
+		for (const language of ['zh', 'de', 'en'] as const) {
+			setLocale(language);
+			expect(await screen.findByText(t('policyReplay.invalid'))).toBeVisible();
+			expect(screen.getByRole('checkbox', { name: t('rules.applyWindow.all') })).not.toBeChecked();
+		}
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'All mail' }));
+		await waitFor(() => expect(save).toBeEnabled());
+		expect(previews).toEqual([{ conditions, actions }, { conditions: [exception], actions }]);
+		await click('Add condition');
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[0]);
+		expect(screen.getByRole('checkbox', { name: 'All mail' })).not.toBeChecked();
+		await click('Exclude protected');
+		expect(save).toBeDisabled();
+		expect(writes).toEqual([]);
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'All mail' }));
+		await click('Save rule');
+		expect(previews.at(-1)).toEqual({ conditions: [], actions });
+		await waitFor(() => expect(writes).toEqual([{
+			method: 'PUT', url: '/api/settings/rules/7', body: expect.objectContaining({ conditions: [], actions })
+		}]));
+	});
+
+	it('cannot reuse a preview on a same-turn edit or after clearing and canceling a pending edit', async () => {
+		const pending = Promise.withResolvers<Response>();
+		const signals: AbortSignal[] = [];
+		const { previews, writes } = openRules([rule], (_body, signal) => {
+			signals.push(signal);
+			return signals.length === 2 ? pending.promise : Response.json(warning);
+		});
+		await click('Edit rule');
+		expect(await screen.findByText('2 matches in 48 recent messages')).toBeVisible();
+		const value = screen.getByPlaceholderText('Value') as HTMLInputElement;
+		const save = screen.getByRole('button', { name: 'Save rule' });
+		value.value = 'changed';
+		value.dispatchEvent(new Event('input', { bubbles: true }));
+		save.click();
+		await waitFor(() => expect(signals).toHaveLength(2));
+		await fireEvent.input(value, { target: { value: '  ' } });
+		expect(signals[1].aborted).toBe(true);
+		pending.resolve(Response.json(warning));
+		expect(save).toBeDisabled();
+		await click('Cancel');
+		await click('Edit rule');
+		expect(screen.getByPlaceholderText('Value')).toHaveValue(' Invoice ');
+		expect(screen.getByRole('button', { name: 'Save rule' })).toBeDisabled();
+		expect(screen.queryByText(/would be hidden/)).not.toBeInTheDocument();
+		expect(previews).toHaveLength(2);
+		expect(writes).toEqual([]);
 	});
 
 	it('previews edits with significant regex whitespace and still allows an intentional save', async () => {
@@ -129,6 +229,56 @@ describe('Settings → Rules live preview', () => {
 		expect(writes).toEqual([]);
 	});
 
+	it.each([{ value: '  ' }, {}])('blocks an incomplete stored OR branch (%j), but still allows disabling it', async operand => {
+		const conditions = { operator: 'OR', conditions: [
+			{ field: 'has_attachments', op: 'is_true' },
+			{ operator: 'AND', conditions: [
+				{ field: 'spam_score', op: 'gt', value: 0 },
+				{ field: 'from_addr', op: 'starts_with', ...operand }
+			] }
+		] };
+		const stored = { ...rule, conditions, actions: [{ type: 'discard' }] };
+		const { previews, writes } = openRules([stored], undefined, async () => {
+			stored.enabled = false;
+			return new Response(null, { status: 204 });
+		});
+		const toggle = await screen.findByRole('switch', { name: stored.name });
+		expect(toggle).toBeChecked();
+		expect(toggle).toBeEnabled();
+		expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(toggle);
+		// The native switch unchecks immediately. Wait for the confirming list read to unlock row actions.
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Delete rule' })).toBeEnabled());
+		const reloaded = screen.getByRole('switch', { name: stored.name });
+		expect(reloaded).not.toBeChecked();
+		expect(reloaded).toBeDisabled();
+		await click('Delete rule');
+		expect(screen.getByRole('dialog')).toHaveTextContent(t('rules.deleteReasonStored'));
+		await click('Cancel');
+		expect(previews).toEqual([]);
+		expect(writes).toEqual([{ method: 'PUT', url: '/api/settings/rules/7', body: { enabled: false } }]);
+	});
+
+	it('requires explicit All mail when removing the sole protected exception from a sweep draft', async () => {
+		const { previews, writes } = openRules([{ ...rule, conditions: [exception] }]);
+		await click('Apply to existing mail');
+		expect(await screen.findByText('2 matches in 48 recent messages')).toBeVisible();
+		await click('Exclude protected');
+		const save = screen.getByRole('button', { name: 'Save rule' });
+		expect(save).toBeDisabled();
+		const allMail = screen.getByRole('checkbox', { name: 'All mail' });
+		expect(allMail).not.toBeChecked();
+		expect(previews).toEqual([{ conditions: [exception], actions: rule.actions }]);
+		expect(writes).toEqual([]);
+		await fireEvent.click(allMail);
+		await click('Save rule');
+		expect(previews.at(-1)).toEqual({ conditions: [], actions: rule.actions });
+		await waitFor(() => expect(writes).toEqual([{
+			method: 'PUT', url: '/api/settings/rules/7', body: { conditions: [] }
+		}]));
+	});
+
 	it('previews the saved sweep and narrows a deep program without applying or flattening it', async () => {
 		let nested: unknown = { field: 'spam_score', op: 'gt', value: 3.5 };
 		for (const operator of ['AND', 'OR', 'NOT', 'AND', 'OR', 'AND', 'NOT', 'OR']) {
@@ -167,7 +317,7 @@ describe('Settings → Rules live preview', () => {
 		expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled();
 	});
 
-	it('abandons late previews and private drafts after an account switch', async () => {
+	it.each(['an account switch', 'same-account reauthentication'])('abandons late previews and private drafts after %s', async change => {
 		user.set({ userId: 77, email: 'first@example.test', isAdmin: false, hasMailbox: true });
 		const slow = Promise.withResolvers<Response>();
 		const signals: AbortSignal[] = [];
@@ -179,7 +329,8 @@ describe('Settings → Rules live preview', () => {
 		await click('Edit rule');
 		await waitFor(() => expect(signals).toHaveLength(1));
 		items.splice(0);
-		user.set({ userId: 78, email: 'second@example.test', isAdmin: false, hasMailbox: true });
+		if (change === 'an account switch') user.set({ userId: 78, email: 'second@example.test', isAdmin: false, hasMailbox: true });
+		else authGeneration.update(n => n + 1);
 		await waitFor(() => expect(signals[0].aborted).toBe(true));
 		slow.resolve(Response.json(warning));
 		expect(await screen.findByText(/No rules yet/)).toBeVisible();
@@ -289,6 +440,7 @@ describe('Settings → Rules live preview', () => {
 		});
 		await click('New rule');
 		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: rule.name } });
+		await fireEvent.input(screen.getByPlaceholderText('Value'), { target: { value: 'invoice' } });
 		await fireEvent.change(screen.getByLabelText('Action'), { target: { value: 'archive' } });
 		await click('Save rule');
 		expect(await screen.findByRole('alert')).toHaveTextContent(/couldn’t confirm/i);
@@ -307,6 +459,14 @@ describe('Settings → Rules live preview', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent('Invalid expression');
 		expect(screen.getByPlaceholderText('Value')).toHaveValue(' Invoice ');
 		expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled();
+		expect(writes).toHaveLength(1);
+		const value = screen.getByPlaceholderText('Value') as HTMLInputElement;
+		const save = screen.getByRole('button', { name: 'Save rule' });
+		value.value = '   ';
+		value.dispatchEvent(new Event('input', { bubbles: true }));
+		save.click();
+		await waitFor(() => expect(save).toBeDisabled());
+		expect(value).toHaveAttribute('aria-invalid', 'true');
 		expect(writes).toHaveLength(1);
 	});
 

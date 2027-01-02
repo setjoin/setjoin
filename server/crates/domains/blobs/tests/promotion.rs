@@ -293,6 +293,27 @@ async fn rejected_generation_or_failed_completion_cannot_start_either_cleanup_pa
 }
 
 #[tokio::test]
+async fn unsupported_head_cannot_complete_recovery_or_discard_staging() {
+    struct NoHead;
+    impl ObjectStore for NoHead {
+        fn remove<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            panic!("staging is still required")
+        }
+    }
+
+    let peer = Peer::default();
+    let mut claim = Claim::new(&peer);
+    recover(&mut claim, &NoHead, RECOVER, &peer.payload(), TIMEOUT)
+        .await
+        .unwrap();
+    peer.assert_calls(&[Active, Retry]);
+    assert!(matches!(
+        claim.failure,
+        Some(PromotionFailure::Transient(_))
+    ));
+}
+
+#[tokio::test]
 async fn storage_failures_retain_bytes_and_use_the_original_durable_retry_reasons() {
     for (kind, head_error, copy_error) in [
         (RECOVER, Some("timeout"), None),
@@ -320,6 +341,17 @@ async fn storage_failures_retain_bytes_and_use_the_original_durable_retry_reason
             };
             assert_eq!(claim.failure, Some(PromotionFailure::Transient(expected)));
         }
+    }
+}
+
+#[tokio::test]
+async fn unrelated_job_kinds_cannot_promote_or_release_valid_staging() {
+    for kind in ["", "blob.worm_arm", "blob.promote_verify.extra"] {
+        let peer = Peer::default();
+        let mut claim = Claim::new(&peer);
+        assert_eq!(claim.run(kind).await, Ok(()));
+        assert!(matches!(claim.failure, Some(PromotionFailure::Invalid(_))));
+        peer.assert_calls(&[DeadLetter]);
     }
 }
 

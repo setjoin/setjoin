@@ -79,6 +79,25 @@ pub fn smime_cert_matches_key(cert_der: &[u8], key_der: &[u8]) -> bool {
     cert_pub.public_eq(&priv_key)
 }
 
+// The owner exists even before the first certificate. All three mutations must
+// acquire this lock before taking a snapshot of the owner's certificates.
+async fn lock_certificate_owner(
+    tx: &mut setjoin_pg::UserTx<setjoin_pg::ReadWrite>,
+    user: i64,
+) -> Result<(), StatementFailure> {
+    let rows = tx
+        .query_contract(&sql::SELF_CERTIFICATE_OWNER_LOCK, &[&user])
+        .await?;
+    match rows.as_slice() {
+        [row] if row.try_get::<_, i64>(0).ok() == Some(user) => Ok(()),
+        _ => Err(StatementFailure {
+            sqlstate: None,
+            message: "certificate owner unavailable".into(),
+            hint: None,
+        }),
+    }
+}
+
 /// Upload is one owned upsert. The key is encrypted
 /// by pgcrypto under the executor's trusted configuration GUC, never a body key.
 #[allow(clippy::too_many_arguments)]
@@ -95,14 +114,23 @@ pub async fn user_certificate_store(
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.cert.store");
     factory
-        .run_user_write_contract_pipelined(
-            principal,
-            &envelope,
-            default_deadline(),
-            &sql::SELF_SERVICE_L47,
-            &[&user, &label, &cert, &key, &before, &after],
-            |_| Ok(()),
-        )
+        .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
+            lock_certificate_owner(tx, user).await?;
+            let affected = tx
+                .execute_contract(
+                    &sql::SELF_SERVICE_L47,
+                    &[&user, &label, &cert, &key, &before, &after],
+                )
+                .await?;
+            if affected != 1 {
+                return Err(StatementFailure {
+                    sqlstate: None,
+                    message: "certificate not stored".into(),
+                    hint: None,
+                });
+            }
+            Ok(())
+        })
         .await
 }
 
@@ -118,6 +146,7 @@ pub async fn user_certificate_delete(
     let envelope = user_envelope(principal, operation, "self-service.cert.delete");
     factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
+            lock_certificate_owner(tx, user).await?;
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L67, &[&user, &id])
                 .await?;
@@ -147,6 +176,7 @@ pub async fn user_certificate_default(
     let envelope = user_envelope(principal, operation, "self-service.cert.default");
     factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
+            lock_certificate_owner(tx, user).await?;
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L83, &[&user, &id])
                 .await?;
@@ -590,14 +620,21 @@ pub async fn webhook_delete(
             default_deadline(),
             &sql::SELF_WEBHOOK_DELETE,
             &[&user, &id],
-            |rows| {
-                Ok(rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, bool>(0).ok())
-                    .unwrap_or(false))
-            },
+            |rows| webhook_delete_result(&rows),
         )
         .await
+}
+
+fn webhook_delete_result(rows: &[setjoin_pg::Row]) -> Result<bool, StatementFailure> {
+    let invalid = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid webhook delete result".into(),
+    };
+    let [row] = rows else {
+        return Err(invalid());
+    };
+    row.try_get(0).map_err(|_| invalid())
 }
 
 /// The authenticated user's active app passwords; no raw token or stored hash.
@@ -1065,6 +1102,9 @@ mod tests {
             .unwrap();
         assert_eq!(external_warning(&preferences), Ok(false));
         assert_eq!(external_warning(&preferences[1..]), Ok(true));
+        assert_eq!(webhook_delete_result(&preferences[..1]), Ok(false));
+        assert_eq!(webhook_delete_result(&preferences[1..]), Ok(true));
+        let invalid_delete = invalid_row("invalid webhook delete result");
         let invalid = invalid_row("invalid mailtip row");
         for rows in [
             &[][..],
@@ -1072,7 +1112,9 @@ mod tests {
             &c.query("SELECT NULL::boolean", &[]).await.unwrap(),
         ] {
             assert_eq!(external_warning(rows), Err(invalid.clone()));
+            assert_eq!(webhook_delete_result(rows), Err(invalid_delete.clone()));
         }
+        assert_eq!(webhook_delete_result(&preferences), Err(invalid_delete));
         let names = c
             .query(
                 "VALUES ('first.test'::text), ('second.test'), ('first.test')",

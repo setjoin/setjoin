@@ -13,7 +13,7 @@
 	const copy = $derived(messages[$locale]);
 	const access = $derived(page.url.searchParams.get('mbx') ? null : $quickCommandAccess);
 	const preferences = $derived(access ? createPreferences(access) : null);
-	let controls: HTMLDivElement;
+	let controls = $state<HTMLDivElement>();
 
 	function createPreferences(scope: NonNullable<typeof access>) {
 		return new QuickCommands(scope.key, () => current() && scope === access ? scope.allowed : []);

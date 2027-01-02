@@ -119,6 +119,28 @@ describe('SemanticReplayPanel', () => {
 		expect(screen.getByText(/Continue at 2.0s/)).toBeTruthy();
 	});
 
+	it('preserves a one-millisecond gap in the timeline, continuation and export', async () => {
+		const [first, gap, last] = pkg().segments;
+		const recording = pkg({ segments: [first, { ...gap, endMs: 1001 }, { ...last, startMs: 1001 }] });
+		const { container } = render(SemanticReplayPanel, { props: { pkg: recording } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Unavailable interval 1.0s–1.001s' }));
+		expect(screen.getByText(/Continue at 1\.001s/)).toBeTruthy();
+		const exported = container.querySelector('.semantic-replay__export')?.textContent;
+		expect(exported).toContain('0.0s–1.0s, 1.001s–3.0s');
+		expect(exported).toContain('1.0s–1.001s');
+	});
+
+	it('clears the old gap announcement and position when changing recordings', async () => {
+		const { container, rerender } = render(SemanticReplayPanel, { props: { pkg: pkg() } });
+		await fireEvent.click(screen.getByRole('button', { name: /Unavailable interval/ }));
+		expect(container.querySelector('.semantic-replay__sr')?.textContent).toBeTruthy();
+		await rerender({ pkg: pkg() });
+		expect(screen.getByText(/Continue at 2\.0s/)).toBeTruthy();
+		await rerender({ pkg: pkg({ recordingId: 4, segments: [{ ...pkg().segments[0], endMs: 3000 }] }) });
+		expect(container.querySelector('.semantic-replay__sr')?.textContent).toBe('');
+		expect(container.querySelector('.semantic-replay__position')?.textContent).toContain('0.0s');
+	});
+
 	it('a trailing gap offers no continue affordance', async () => {
 		const trailing = pkg({
 			segments: [pkg().segments[0], { ...pkg().segments[1], state: 'failed', interruptReason: 'revoke' }],

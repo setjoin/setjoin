@@ -95,6 +95,7 @@ pub enum Denial {
     TooManyMentions,
     InvalidMention,
     TooManyAttachments,
+    InvalidAttachment,
     ClientIdConflict,
     AtCapacity,
 }
@@ -136,6 +137,10 @@ impl Message<'_> {
             digest.update(id.to_be_bytes());
         }
         for attachment in self.attachments {
+            // A missing digest cannot identify a resolved attachment for retries.
+            if *attachment == [0; 32] {
+                return Err(Denial::InvalidAttachment);
+            }
             digest.update(attachment);
         }
         Ok(digest.finalize().into())
@@ -334,6 +339,32 @@ mod tests {
             policy.admit(sender, Some(removed), MESSAGE),
             Err(Denial::Forbidden)
         );
+    }
+
+    #[test]
+    fn removal_hides_retry_outcomes_and_preserves_the_original_send() {
+        let mut policy = SendPolicy::default();
+        let mut send = |member, message| policy.admit(access(ALICE), member, message);
+        let original = Message {
+            mentions: &[BOB.user_id; MAX_MENTIONS],
+            attachments: &[[1; 32], [2; 32]],
+            ..MESSAGE
+        };
+        let reordered = Message {
+            attachments: &[[2; 32], [1; 32]],
+            ..original
+        };
+        let fresh = Message {
+            client_message_id: [2; 16],
+            ..original
+        };
+        assert_eq!(send(Some(MEMBER), original), Ok(Decision::Send));
+        for message in [original, reordered, fresh] {
+            assert_eq!(send(None, message), Err(Denial::Forbidden));
+        }
+        assert_eq!(send(Some(MEMBER), reordered), Err(Denial::ClientIdConflict));
+        assert_eq!(send(Some(MEMBER), original), Ok(Decision::Duplicate));
+        assert_eq!(send(Some(MEMBER), fresh), Ok(Decision::Send));
     }
 
     #[test]

@@ -163,6 +163,9 @@ impl<S: SecurityEventStore> SecurityEventRunner<S> {
         }
         let mut broken = false;
         for _ in 0..self.drain_batch {
+            if *cancelled.borrow() {
+                return;
+            }
             match self.process_one(cancelled).await {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -175,7 +178,7 @@ impl<S: SecurityEventStore> SecurityEventRunner<S> {
                 }
             }
         }
-        if !broken {
+        if !broken && !*cancelled.borrow() {
             broken = self.terminalize_exhausted(cancelled).await;
         }
         if !broken {
@@ -194,7 +197,9 @@ impl<S: SecurityEventStore> SecurityEventRunner<S> {
         let Some((event, generation)) = self.store.claim(lease, MAX_ATTEMPTS).await? else {
             return Ok(false);
         };
-        let outcome = {
+        let outcome = if *cancelled.borrow() {
+            Outcome::Cancelled
+        } else {
             let mut cancelled = cancelled.clone();
             tokio::select! {
                 result = sink.deliver(event.clone()) => Outcome::Returned(result),
@@ -248,6 +253,9 @@ impl<S: SecurityEventStore> SecurityEventRunner<S> {
         &self,
         cancelled: &tokio::sync::watch::Receiver<bool>,
     ) -> bool {
+        if self.sink.is_none() || *cancelled.borrow() {
+            return false;
+        }
         match self
             .store
             .terminalize_exhausted(MAX_ATTEMPTS, EXHAUSTED_SWEEP_LIMIT)
@@ -264,7 +272,7 @@ impl<S: SecurityEventStore> SecurityEventRunner<S> {
     }
 
     pub async fn prune_delivered(&self, cancelled: &tokio::sync::watch::Receiver<bool>) -> bool {
-        if *cancelled.borrow() {
+        if self.sink.is_none() || *cancelled.borrow() {
             return false;
         }
         let due = self

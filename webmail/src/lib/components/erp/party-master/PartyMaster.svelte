@@ -6,7 +6,7 @@
 	import { locale } from '$lib/i18n';
 	import { copy } from './copy';
 	import {
-		hasPartyFields, inCompany, validSequence, type DocumentSequence, type Party
+		hasPartyFields, inCompany, validScopeId, validSequence, type DocumentSequence, type Party
 	} from './partyMaster';
 	import PartyForm from './PartyForm.svelte';
 
@@ -28,8 +28,7 @@
 	let { enabled = false, companyId = '', identityId = '', membership, party, sequence }: Props = $props();
 	const canAccess = $derived(
 		enabled === true && membership?.active === true && membership.canAccessPartyMaster === true &&
-		inCompany(companyId, membership) && typeof identityId === 'string' &&
-		identityId.length > 0 && identityId.trim() === identityId && membership.identityId === identityId
+		inCompany(companyId, membership) && validScopeId(identityId) && membership.identityId === identityId
 	);
 
 	// Only changes to the authorized IDs start a new scope, even if the host replaces all props.

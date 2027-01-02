@@ -4,10 +4,11 @@ CREATE OR REPLACE FUNCTION public.exchange_assessment_publish_signed(
   p_ciphertext_size bigint, p_nonce bytea, p_wrapped_dek bytea, p_aad_sha256 text,
   p_receipt jsonb, p_signature_algorithm text, p_signing_key_id text, p_signature bytea
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = pg_catalog, public AS $$
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_now timestamptz := pg_catalog.statement_timestamp();
   v_run public.exchange_assessment_runs%ROWTYPE;
+  v_claims jsonb;
   v_snapshot public.exchange_assessment_claim_snapshots%ROWTYPE;
   v_artifact public.exchange_assessment_artifacts%ROWTYPE;
   v_publication public.exchange_assessment_publications%ROWTYPE;
@@ -29,6 +30,35 @@ BEGIN
     RAISE EXCEPTION 'Exchange assessment publication evidence is incomplete' USING ERRCODE='BZ320',HINT='{"type":"evidenceIncomplete"}';
   END IF;
 
+  v_claims := p_receipt->'claims';
+  IF (
+    p_projection_digest ~ '^[0-9a-f]{64}$'
+    AND octet_length(p_receipt::text)<=262144
+    AND p_signing_key_id COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_:.-]{0,63}$'
+    AND v_claims->>'receiptId' ~ '^[0-9a-f]{64}$'
+    AND v_claims->>'installationId'<>''
+    AND v_claims->>'issuedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+    AND EXISTS (
+      SELECT 1 FROM public.exchange_assessment_projects p
+      WHERE p.id=v_run.project_id
+        AND v_claims=jsonb_build_object(
+          'kind','publication','subjectSha256',p_projection_digest,
+          'disposition','published_evidence_snapshot','keyId',p_signing_key_id,
+          'projectId',p.id,'tenantId',p.domain_id,'receiptId',v_claims->>'receiptId',
+          'installationId',v_claims->>'installationId','issuedAt',v_claims->>'issuedAt'
+        ) || CASE
+          WHEN p_signature_algorithm='ed25519' AND octet_length(p_signature)=64
+            THEN '{"schemaVersion":"setjoin.exchange.receipt/v1"}'::jsonb
+          WHEN p_signature_algorithm='ml-dsa-65' AND octet_length(p_signature)=3309
+            THEN '{"schemaVersion":"setjoin.exchange.receipt/v2","signing_algorithm":"ml-dsa-65"}'::jsonb
+        END
+    )
+    AND p_receipt=jsonb_build_object('claims',v_claims,'algorithm',p_signature_algorithm,
+      'signature',translate(encode(p_signature,'base64'),E'+/\n=','-_'))
+  ) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Invalid signed Exchange publication receipt' USING ERRCODE='BZ316';
+  END IF;
+
   SELECT * INTO v_publication FROM public.exchange_assessment_publications
   WHERE run_id=p_run_id AND projection_digest=p_projection_digest AND revoked_at IS NULL;
   IF FOUND THEN RETURN to_jsonb(v_publication)||'{"replayed":true}'::jsonb; END IF;
@@ -45,15 +75,11 @@ BEGIN
     WHERE d.run_id=p_run_id AND d.actor_id=p_actor_id AND d.decision='waived') THEN
     RAISE EXCEPTION 'Waiver decider cannot publish the dependent claim' USING ERRCODE='BZ320',HINT='{"type":"separation_of_duties"}';
   END IF;
-  IF p_projection_digest !~ '^[0-9a-f]{64}$' OR p_receipt_sha256 !~ '^[0-9a-f]{64}$'
+  IF p_receipt_sha256 !~ '^[0-9a-f]{64}$'
      OR p_aad_sha256 !~ '^[0-9a-f]{64}$' OR octet_length(p_object_key) NOT BETWEEN 1 AND 1024
      OR p_crypto_profile NOT IN ('standard','smx','hybrid') OR octet_length(p_key_id) NOT BETWEEN 1 AND 128
      OR p_ciphertext_size NOT BETWEEN 1 AND 1073741952 OR octet_length(p_nonce) NOT BETWEEN 12 AND 32
-     OR octet_length(p_wrapped_dek) NOT BETWEEN 32 AND 4096
-     OR jsonb_typeof(p_receipt)<>'object' OR p_receipt#>>'{claims,kind}'<>'publication'
-     OR p_receipt#>>'{claims,subjectSha256}'<>p_projection_digest
-     OR p_signature_algorithm<>'ed25519' OR octet_length(p_signing_key_id) NOT BETWEEN 1 AND 128
-     OR octet_length(p_signature)<>64 THEN
+     OR octet_length(p_wrapped_dek) NOT BETWEEN 32 AND 4096 THEN
     RAISE EXCEPTION 'Invalid signed Exchange publication receipt' USING ERRCODE='BZ316';
   END IF;
 

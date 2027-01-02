@@ -190,9 +190,11 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     &factory,
                     &auth,
                     r,
-                    instance.as_str(),
-                    &language,
-                    &c,
+                    crate::assist::AssistReply {
+                        instance: &instance,
+                        language: &language,
+                        context: &c,
+                    },
                     id,
                     nonce,
                 )

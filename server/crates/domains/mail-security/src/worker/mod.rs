@@ -5,6 +5,14 @@ pub mod smime_trust;
 pub mod spam_trainer;
 pub mod tls_rpt;
 
+/// Queue payload committed together with retirement of the reported observations.
+pub struct ReportMail<'a> {
+    pub message_id: &'a str,
+    pub from: &'a str,
+    pub rcpts: &'a [String],
+    pub raw: &'a str,
+}
+
 /// RFC 2045 wraps each full 57-byte input chunk into a 76-character MIME line.
 fn folded_base64(data: &[u8]) -> String {
     use base64::Engine as _;

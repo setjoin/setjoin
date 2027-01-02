@@ -244,7 +244,7 @@ impl RequestCheck<'_> {
             );
         }
         let name = match self.label {
-            "success" | "scoped" | "repeat" | "logo-and-name" => Some("\"Acme\""),
+            "success" | "repeat" | "logo-and-name" => Some("\"Acme\""),
             "name-bare" => Some("Acme"),
             "name-overwrites" => Some("\"New\""),
             "name-unicode" => Some("\"Café 😀 <b>&\""),

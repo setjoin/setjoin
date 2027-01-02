@@ -2,20 +2,34 @@
 //! This cache has no shared effects and runs alongside Go's copy until deletion.
 use setjoin_pg::{workers::DirectListener, AppPool};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
     Arc,
 };
+const BASIC: u8 = 1;
+const KERBEROS: u8 = 2;
+
 #[derive(Default)]
 pub struct Chain {
-    basic: AtomicBool,
-    kerberos: AtomicBool,
+    methods: AtomicU8,
 }
 impl Chain {
     pub fn basic_allowed(&self) -> bool {
-        self.basic.load(Ordering::Acquire)
+        self.methods.load(Ordering::Acquire) & BASIC != 0
     }
     pub fn kerberos_allowed(&self) -> bool {
-        self.kerberos.load(Ordering::Acquire)
+        self.methods.load(Ordering::Acquire) & KERBEROS != 0
+    }
+    fn publish(&self, disable_basic: Option<bool>, kerberos: bool) {
+        let mut methods = 0;
+        if let Some(disabled) = disable_basic {
+            if !disabled {
+                methods |= BASIC;
+            }
+            if kerberos {
+                methods |= KERBEROS;
+            }
+        }
+        self.methods.store(methods, Ordering::Release);
     }
     /// Read the same two authoritative configuration statements as Go. JWT stays
     /// installed independently of this snapshot, including query and scan failures.
@@ -28,10 +42,13 @@ impl Chain {
                 )
                 .await
                 .map_err(|e| format!("auth methods: {}", e.message))?;
-            let kerberos = method_rows.iter().any(|row| {
-                row.try_get::<_, String>(0)
-                    .is_ok_and(|slug| slug == "kerberos")
-            });
+            let mut kerberos = false;
+            for row in &method_rows {
+                let slug = row
+                    .try_get::<_, String>(0)
+                    .map_err(|_| "invalid auth method slug")?;
+                kerberos |= slug == "kerberos";
+            }
             let rows = db
                 .run_public_read_pipelined(
                     "SELECT enabled FROM feature_toggles WHERE key='feature.disable_basic_auth'",
@@ -39,15 +56,18 @@ impl Chain {
                 )
                 .await
                 .map_err(|e| format!("basic toggle: {}", e.message))?;
-            let basic = rows.first().is_some_and(|r| !r.get::<_, bool>(0));
-            Ok::<_, String>((basic, kerberos))
+            let disable_basic = rows
+                .first()
+                .map(|row| row.try_get::<_, bool>(0))
+                .transpose()
+                .map_err(|_| "invalid basic toggle")?;
+            Ok::<_, String>((disable_basic, kerberos))
         }
         .await;
         // Publish a complete generation; a successful refresh has no deny window,
         // and any error clears both Basic and Kerberos (fail-closed).
-        let (basic, kerberos) = loaded.as_ref().copied().unwrap_or((false, false));
-        self.basic.store(basic, Ordering::Release);
-        self.kerberos.store(kerberos, Ordering::Release);
+        let (disable_basic, kerberos) = loaded.as_ref().copied().unwrap_or_default();
+        self.publish(disable_basic, kerberos);
         loaded?;
         Ok(())
     }
@@ -78,8 +98,7 @@ impl Chain {
                     }
                 }
             } else if !subscribed {
-                self.basic.store(false, Ordering::Release);
-                self.kerberos.store(false, Ordering::Release);
+                self.publish(None, false);
             }
             tokio::select! {_=&mut stop=>return,_=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}}
         }
@@ -95,8 +114,7 @@ impl Chain {
         let mut sub = match hub.subscribe("config_changed").await {
             Ok(sub) => sub,
             Err(_) => {
-                self.basic.store(false, Ordering::Release);
-                self.kerberos.store(false, Ordering::Release);
+                self.publish(None, false);
                 let _ = stop.await;
                 return;
             }
@@ -116,6 +134,26 @@ impl Chain {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Chain;
+
+    #[test]
+    fn missing_toggle_clears_both_methods_until_a_complete_refresh() {
+        let chain = Chain::default();
+        for (disable_basic, kerberos, expected) in [
+            (Some(false), true, (true, true)),
+            (None, true, (false, false)),
+            (Some(true), true, (false, true)),
+            (Some(false), false, (true, false)),
+            (None, false, (false, false)),
+        ] {
+            chain.publish(disable_basic, kerberos);
+            assert_eq!((chain.basic_allowed(), chain.kerberos_allowed()), expected);
         }
     }
 }

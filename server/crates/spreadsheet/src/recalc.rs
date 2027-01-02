@@ -27,7 +27,7 @@ use crate::eval::{
 };
 use crate::grid::GridEdit;
 use crate::limits::{LimitKind, RecalcError, RecalcRun};
-use crate::model::Workbook;
+use crate::model::{Workbook, MAX_FORMULA_CHARS};
 use crate::names::parse_defined_names;
 use crate::spill::{
     check_spill_obstruction, parse_merge_ranges, remap_array_anchors_for_move, shift_array_anchors,
@@ -89,6 +89,9 @@ pub(crate) struct CalcState {
     /// Active IF self-reads from the last calculation of each cell. A clean
     /// cycle must still block dirty consumers, even through IFERROR.
     pub(crate) conditional_cycles: BTreeSet<(usize, CellAddr)>,
+    /// Anchors and readers whose cycle prevented publishing the spill
+    /// followers that would otherwise connect them on the next run.
+    pub(crate) spill_cycle_cells: BTreeSet<(usize, CellAddr)>,
     /// Cells changed since the last calculation whose dependents may be dirty.
     pub(crate) dirty_cells: BTreeSet<(usize, CellAddr)>,
     /// Case-folded defined names changed since the last calculation.
@@ -109,8 +112,9 @@ pub(crate) struct CalcState {
 }
 
 impl CalcState {
-    fn invalidate_conditional_cycles(&mut self) {
+    fn invalidate_dynamic_cycles(&mut self) {
         self.dirty_cells.append(&mut self.conditional_cycles);
+        self.dirty_cells.append(&mut self.spill_cycle_cells);
     }
 
     pub(crate) fn is_clean(&self) -> bool {
@@ -139,7 +143,7 @@ impl CalcState {
 /// Shift pending dirty cell sheet indices after inserting a worksheet at
 /// `inserted_at`.
 pub(crate) fn shift_dirty_sheet_indices(state: &mut CalcState, inserted_at: usize) {
-    state.invalidate_conditional_cycles();
+    state.invalidate_dynamic_cycles();
     state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
@@ -161,7 +165,7 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
     if from == to {
         return;
     }
-    state.invalidate_conditional_cycles();
+    state.invalidate_dynamic_cycles();
     state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
@@ -185,6 +189,7 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
 /// Remove pending dirty state for `deleted_sheet` and decrement higher sheet indices.
 pub(crate) fn remove_dirty_sheet_index(state: &mut CalcState, deleted_sheet: usize) {
     state.conditional_cycles.clear(); // Sheet deletion forces a full calculation.
+    state.spill_cycle_cells.clear();
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
     for (sheet_index, address) in old {
@@ -251,6 +256,39 @@ pub(crate) fn transform_addr_for_grid_edit(addr: CellAddr, edit: GridEdit) -> Op
     CellAddr::new(row, column).ok()
 }
 
+/// In manual mode an intact spill moves with its anchor until the next
+/// calculation. An insertion through a spill would split its old display,
+/// so discard that rectangle instead of filling the inserted band.
+fn shift_manual_spill_displays(spill: &mut SpillState, sheet_index: usize, edit: GridEdit) {
+    let SpillState {
+        ranges,
+        mut ghost_values,
+        ..
+    } = std::mem::take(spill);
+    for ((sheet, anchor), range) in ranges {
+        let shift = |addr| {
+            if sheet == sheet_index {
+                transform_addr_for_grid_edit(addr, edit)
+            } else {
+                Some(addr)
+            }
+        };
+        let Some(moved) = shift(anchor)
+            .and_then(|start| SpillRange::new(sheet, start, range.rows, range.cols))
+            .filter(|moved| shift(range.end) == Some(moved.end))
+        else {
+            continue;
+        };
+        for (old, new) in range.ghost_cells().into_iter().zip(moved.ghost_cells()) {
+            if let Some(value) = ghost_values.remove(&(sheet, old)) {
+                spill.ghost_values.insert((sheet, new), value);
+                spill.ghost_to_anchor.insert((sheet, new), moved.anchor);
+            }
+        }
+        spill.ranges.insert((sheet, moved.anchor), moved);
+    }
+}
+
 /// Move or remove pending dirty cells in the edited sheet according to a grid
 /// edit. If a pending seed cannot be represented inside the grid, fall back to
 /// a conservative full recalculation.
@@ -259,9 +297,8 @@ pub(crate) fn transform_dirty_for_grid_edit(
     sheet_index: usize,
     edit: GridEdit,
 ) {
-    state.invalidate_conditional_cycles();
-    // Shift explicit array-anchor metadata with the grid edit and clear
-    // runtime spill coordinates (which must be recomputed after grid moves).
+    state.invalidate_dynamic_cycles();
+    // Shift explicit array-anchor metadata separately from display caches.
     let old_anchors = std::mem::take(&mut state.array_anchors);
     for ((sheet, anchor), end_opt) in old_anchors {
         if sheet != sheet_index {
@@ -274,7 +311,16 @@ pub(crate) fn transform_dirty_for_grid_edit(
         }
     }
     if !state.spill.ranges.is_empty() || !state.spill.blocked.is_empty() {
-        state.spill.clear_all();
+        if state.mode == Some(CalcMode::Manual)
+            && matches!(
+                edit,
+                GridEdit::InsertRows { .. } | GridEdit::InsertColumns { .. }
+            )
+        {
+            shift_manual_spill_displays(&mut state.spill, sheet_index, edit);
+        } else {
+            state.spill.clear_all();
+        }
         state.dirty_all = true;
     }
 
@@ -366,6 +412,7 @@ pub enum RecalcMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Region {
     sheet: usize,
+    formula_text_only: bool,
     row_start: u32,
     row_end: u32,
     column_start: u32,
@@ -409,8 +456,8 @@ const COLLECT_WORK_BUDGET: usize = 10_000_000;
 /// Hard cap on dependency edges materialized in one graph build. It fails
 /// closed before overlapping whole-column/whole-row ranges can exhaust memory.
 const MAX_GRAPH_EDGES: usize = 1_000_000;
-/// Hard cumulative cap on reverse-index entries (`cell_rev`, `range_rev` and
-/// `name_dependents`) materialized in one graph build. It fails closed before
+/// Hard cumulative cap on reverse-index entries (values, formula text, ranges,
+/// names and tables) materialized in one graph build. It fails closed before
 /// millions of range entries can make incremental dirty scans quadratic.
 const MAX_REVERSE_INDEX_ENTRIES: usize = MAX_GRAPH_EDGES;
 /// Maximum region comparisons performed by one incremental dirty-selection
@@ -425,18 +472,20 @@ const MAX_SPILL_WAVES: usize = 32;
 const RECALC_CACHE_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Strongest recalculation requirement of a formula and its expanded names.
-/// Pivot refresh can occur without cell edits. Computed addresses additionally
-/// need the results of formulas with no statically known consumers.
+/// A pivot refresh or literal INDIRECT can change the result without a dirty
+/// source cell. Computed addresses additionally need the results of formulas
+/// with no statically known consumers.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum RuntimeDependency {
     #[default]
     Static,
-    Pivot,
+    Recheck,
     DynamicTarget,
 }
 
 #[derive(Clone, Default)]
 struct NameExpansion {
+    reference_only: bool,
     runtime: RuntimeDependency,
     uses_sheet_layout: bool,
     regions: BTreeSet<Region>,
@@ -444,6 +493,7 @@ struct NameExpansion {
     used_tables: BTreeSet<String>,
     volatile: bool,
     uses_caller_cell: bool,
+    caller_specific_regions: bool,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
     max_depth: usize,
@@ -454,7 +504,9 @@ struct NameExpansion {
 struct Collected {
     caller: Option<(usize, CellAddr)>,
     in_if_result: bool,
+    in_formula_text: bool,
     requires_self: bool,
+    reference_only: bool,
     runtime: RuntimeDependency,
     uses_sheet_layout: bool,
     regions: BTreeSet<Region>,
@@ -462,6 +514,7 @@ struct Collected {
     used_tables: BTreeSet<String>,
     volatile: bool,
     uses_caller_cell: bool,
+    caller_specific_regions: bool,
     max_depth: usize,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
@@ -510,7 +563,8 @@ impl NameInterner {
 impl Collected {
     fn record_region(&mut self, region: Region) {
         if let Some((sheet, address)) = self.caller {
-            self.requires_self |= region.sheet == sheet && region.contains(address);
+            self.requires_self |=
+                !region.formula_text_only && region.sheet == sheet && region.contains(address);
         }
         self.regions.insert(region);
     }
@@ -692,6 +746,7 @@ struct DependencyGraph {
     interner: NameInterner,
     node_by_cell: BTreeMap<(usize, CellAddr), usize>,
     cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>>,
+    formula_text_rev: BTreeMap<(usize, CellAddr), Vec<usize>>,
     range_rev: BTreeMap<usize, Vec<(Region, usize)>>,
     name_dependents: BTreeMap<u32, Vec<usize>>,
     table_dependents: BTreeMap<String, Vec<usize>>,
@@ -739,6 +794,7 @@ fn resolve_reference_region(
     }
     Some(Region {
         sheet: target_sheet,
+        formula_text_only: false,
         row_start,
         row_end,
         column_start,
@@ -766,9 +822,21 @@ impl ExpansionContext<'_> {
         output.max_depth = output.max_depth.max(depth);
         match expression {
             Expr::Reference(reference) => {
+                if reference.literal_indirect {
+                    // The graph knows this target, so retain its edges without
+                    // keeping the entire workbook alive for a dynamic lookup.
+                    output.runtime = output.runtime.max(RuntimeDependency::Recheck);
+                }
                 let workbook = self.workbook;
-                if let Some(region) = resolve_reference_region(reference, context_sheet, workbook) {
+                if let Some(mut region) =
+                    resolve_reference_region(reference, context_sheet, workbook)
+                {
                     self.collector.charge(1)?;
+                    if output.in_formula_text {
+                        region.formula_text_only = true;
+                        region.row_end = region.row_start;
+                        region.column_end = region.column_start;
+                    }
                     // Ordinary references use the evaluator's pending-target
                     // hook. Keep every region for invalidation and accounting.
                     if output.in_if_result {
@@ -789,6 +857,7 @@ impl ExpansionContext<'_> {
                     self.collector.charge(1)?;
                     output.record_region(Region {
                         sheet: target_sheet,
+                        formula_text_only: false,
                         row_start: addr.row(),
                         row_end: addr.row(),
                         column_start: addr.column(),
@@ -810,6 +879,7 @@ impl ExpansionContext<'_> {
                     || sref.specifier == crate::table::StructuredRefSpecifier::ThisRow
                 {
                     output.uses_caller_cell = true;
+                    output.caller_specific_regions = true;
                 }
                 if let Some(table_name) = &sref.table_name {
                     output.used_tables.insert(table_name.to_lowercase());
@@ -829,8 +899,10 @@ impl ExpansionContext<'_> {
                     context_sheet,
                     self.caller_cell,
                 ) {
+                    let end = if output.in_formula_text { start } else { end };
                     output.record_region(Region {
                         sheet: target_sheet,
+                        formula_text_only: output.in_formula_text,
                         row_start: start.row(),
                         row_end: end.row(),
                         column_start: start.column(),
@@ -839,9 +911,11 @@ impl ExpansionContext<'_> {
                 }
                 Ok(())
             }
-            Expr::Unary { operand, .. }
-            | Expr::Percent(operand)
-            | Expr::ImplicitIntersect(operand) => {
+            Expr::ImplicitIntersect(operand) => {
+                output.uses_caller_cell = true;
+                self.collect_expression(operand, context_sheet, depth + 1, output)
+            }
+            Expr::Unary { operand, .. } | Expr::Percent(operand) => {
                 self.collect_expression(operand, context_sheet, depth + 1, output)
             }
             Expr::Binary { left, right, .. } => {
@@ -915,12 +989,27 @@ impl ExpansionContext<'_> {
         let name = functions_x06::canonical(&upper);
         match name {
             "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
-            "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Pivot),
+            "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Recheck),
+            "FORMULATEXT"
+                if matches!(
+                    args,
+                    [Expr::Reference(_) | Expr::StructuredRef(_) | Expr::Name(_)]
+                ) =>
+            {
+                output.in_formula_text = true;
+                self.collect_expression(&args[0], context_sheet, depth + 1, output)?;
+                output.in_formula_text = false;
+                return Ok(());
+            }
             "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" if args.len() == 1 => {
                 // Direct areas contribute coordinates only. Leave the
                 // expressions intact so evaluation checks sheet names.
                 for area in functions_x06::areas(&args[0]) {
-                    if !matches!(area, Expr::Reference(_)) {
+                    if let Expr::Reference(reference) = area {
+                        // A previously missing sheet in quoted text can be added.
+                        output.uses_sheet_layout |=
+                            reference.literal_indirect && reference.sheet.is_some();
+                    } else {
                         self.collect_expression(area, context_sheet, depth + 1, output)?;
                     }
                 }
@@ -960,6 +1049,7 @@ impl ExpansionContext<'_> {
                     output.requires_self |= output.caller == Some((region.sheet, addr));
                     regions.insert(Region {
                         sheet: region.sheet,
+                        formula_text_only: false,
                         row_start: addr.row(),
                         row_end: addr.row(),
                         column_start: addr.column(),
@@ -1008,6 +1098,11 @@ impl ExpansionContext<'_> {
         if depth + 1 > MAX_FORMULA_DEPTH || self.name_stack.len() >= MAX_FORMULA_DEPTH {
             output.depth_exceeded = true;
             return Ok(());
+        }
+        // Match the evaluator's direct reference shortcut without caching a
+        // text-only expansion for other uses of the name.
+        if output.in_formula_text && matches!(program, Expr::Reference(_)) {
+            return self.collect_expression(program, context_sheet, depth + 1, output);
         }
         let key = (context_sheet, name_id);
         // Check caller-tainted expansions scoped to the active root stack
@@ -1062,7 +1157,10 @@ impl ExpansionContext<'_> {
             let is_lambda =
                 matches!(program, Expr::Call { name, .. } if name.eq_ignore_ascii_case("LAMBDA"));
             self.name_stack.push((name_id, is_lambda));
-            let mut collected = Collected::default();
+            let mut collected = Collected {
+                reference_only: matches!(program, Expr::Reference(_) | Expr::Name(_)),
+                ..Collected::default()
+            };
             let program_base = depth + 1;
             let caller = std::mem::take(&mut self.locals);
             self.collect_expression(program, context_sheet, program_base, &mut collected)?;
@@ -1084,6 +1182,7 @@ impl ExpansionContext<'_> {
                 None
             };
             let expansion = Rc::new(NameExpansion {
+                reference_only: collected.reference_only,
                 runtime: collected.runtime,
                 uses_sheet_layout: collected.uses_sheet_layout,
                 regions: collected.regions,
@@ -1091,18 +1190,19 @@ impl ExpansionContext<'_> {
                 used_tables: collected.used_tables,
                 volatile: collected.volatile,
                 uses_caller_cell: collected.uses_caller_cell,
+                caller_specific_regions: collected.caller_specific_regions,
                 name_cycle: collected.name_cycle,
                 min_cycle_stack,
                 max_depth: relative_max_depth,
                 depth_exceeded: combined_depth_exceeded,
             });
-            // Depth-truncated expansions and caller-cell-dependent (`[@Col]`)
-            // expansions can differ across callers, so never memoize them.
+            // @ and ROW() change the value at the caller, but their collected
+            // regions remain reusable. [@Col] can select different edges.
             // Self-contained expansions go into the global cache;
             // caller-tainted cyclic expansions go into the local per-root
             // memo keyed by their exact active stack dependencies so diamond
             // cycles stay linear instead of re-expanding exponentially.
-            if !combined_depth_exceeded && !expansion.uses_caller_cell {
+            if !combined_depth_exceeded && !expansion.caller_specific_regions {
                 if caller_stack_tainted {
                     self.collector.charge(self.name_stack.len().max(1))?;
                     let stack_deps = self
@@ -1135,11 +1235,13 @@ impl ExpansionContext<'_> {
         output.max_depth = output
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
+        output.reference_only &= expansion.reference_only;
         output.name_cycle |= expansion.name_cycle;
         output.volatile |= expansion.volatile;
         output.runtime = output.runtime.max(expansion.runtime);
         output.uses_sheet_layout |= expansion.uses_sheet_layout;
         output.uses_caller_cell |= expansion.uses_caller_cell;
+        output.caller_specific_regions |= expansion.caller_specific_regions;
         output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
             .regions
@@ -1149,7 +1251,11 @@ impl ExpansionContext<'_> {
             .saturating_mul(2);
         self.collector.charge(merge_cost.max(1))?;
         for &region in &expansion.regions {
-            output.record_region(region);
+            if output.in_if_result && expansion.reference_only {
+                output.regions.insert(region);
+            } else {
+                output.record_region(region);
+            }
         }
         output
             .used_names
@@ -1173,6 +1279,39 @@ enum DirtyNodes {
     All,
 }
 
+fn collect_defined_names(
+    workbook: &Workbook,
+    run: &mut RecalcRun<'_>,
+    collector: &mut Collector,
+) -> std::result::Result<ParsedNames, RecalcError> {
+    let mut names = ParsedNames::new();
+    for entry in parse_defined_names(workbook.meta.defined_names.as_deref())? {
+        collector.charge(entry.name.len())?;
+        collector.charge(entry.formula.len())?;
+        run.graph_checkpoint(collector.work, 0, 0)?;
+        if entry.formula.chars().nth(MAX_FORMULA_CHARS).is_some() {
+            return Err(RecalcError::LimitExceeded {
+                kind: LimitKind::FormulaLength,
+                message: format!("defined name formula exceeds {MAX_FORMULA_CHARS} characters"),
+            });
+        }
+        let expression = run.parse(&entry.formula)?;
+        if let Some(expr) = &expression {
+            charge_expression_ast(expr, collector)?;
+        }
+        names.insert(
+            (entry.local_sheet_id, entry.name.to_lowercase()),
+            expression,
+        );
+    }
+    Ok(names)
+}
+
+pub(crate) fn standalone_names(workbook: &Workbook) -> Result<ParsedNames> {
+    collect_defined_names(workbook, &mut RecalcRun::default(), &mut Collector::new())
+        .map_err(Error::from)
+}
+
 impl DependencyGraph {
     fn build(
         workbook: &Workbook,
@@ -1183,14 +1322,7 @@ impl DependencyGraph {
         // before a large collection of wide formulas can exhaust memory.
         let mut collector = Collector::new();
         run.poll()?;
-        let mut names = ParsedNames::new();
-        for entry in parse_defined_names(workbook.meta.defined_names.as_deref())? {
-            run.work(entry.formula.len())?;
-            names.insert(
-                (entry.local_sheet_id, entry.name.to_lowercase()),
-                run.parse(&entry.formula)?,
-            );
-        }
+        let names = collect_defined_names(workbook, run, &mut collector)?;
 
         let mut nodes = Vec::new();
         let mut node_by_cell = BTreeMap::new();
@@ -1234,6 +1366,7 @@ impl DependencyGraph {
         let mut expansions: BTreeMap<(usize, u32), Rc<NameExpansion>> = BTreeMap::new();
         let mut interner = NameInterner::new();
         let mut cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
+        let mut formula_text_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
         let mut range_rev: BTreeMap<usize, Vec<(Region, usize)>> = BTreeMap::new();
         let mut name_dependents: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         let mut table_dependents: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -1285,11 +1418,21 @@ impl DependencyGraph {
                     used_tables,
                     ..
                 } = collected;
-                for region in regions {
+                for &region in &regions {
                     run.graph_checkpoint(context.collector.work, edge_count, reverse_entries)?;
                     if let Some(address) = region.single_cell() {
                         let key = (region.sheet, address);
                         charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
+                        if region.formula_text_only {
+                            // A value read already covers edits to the same cell.
+                            if !regions.contains(&Region {
+                                formula_text_only: false,
+                                ..region
+                            }) {
+                                formula_text_rev.entry(key).or_default().push(node_id);
+                            }
+                            continue;
+                        }
                         cell_rev.entry(key).or_default().push(node_id);
                         if let Some(dep_id) = node_by_cell.get(&key) {
                             context.collector.charge(1)?;
@@ -1451,6 +1594,7 @@ impl DependencyGraph {
             interner,
             node_by_cell,
             cell_rev,
+            formula_text_rev,
             range_rev,
             name_dependents,
             table_dependents,
@@ -1478,6 +1622,15 @@ impl DependencyGraph {
                 seed(id, &mut dirty, &mut queue);
             }
         }
+        // An edit can obstruct the unpublished range or remove its anchor.
+        // Replay both ends even on volatile runs, without reviving stale edges.
+        if !state.is_clean() || !queue.is_empty() {
+            for key in &state.spill_cycle_cells {
+                if let Some(&id) = self.node_by_cell.get(key) {
+                    seed(id, &mut dirty, &mut queue);
+                }
+            }
+        }
         let mut range_scan_work = 0usize;
         let mut cells = state.dirty_cells.iter().peekable();
         while let Some(entry) = cells.peek() {
@@ -1493,9 +1646,11 @@ impl DependencyGraph {
                 if let Some(id) = self.node_by_cell.get(&(sheet_index, address)) {
                     seed(*id, &mut dirty, &mut queue);
                 }
-                if let Some(ids) = self.cell_rev.get(&(sheet_index, address)) {
-                    for id in ids {
-                        seed(*id, &mut dirty, &mut queue);
+                for index in [&self.cell_rev, &self.formula_text_rev] {
+                    if let Some(ids) = index.get(&(sheet_index, address)) {
+                        for id in ids {
+                            seed(*id, &mut dirty, &mut queue);
+                        }
                     }
                 }
                 for anchor in state.spill.anchors_overlapping_cell(sheet_index, address) {
@@ -1639,11 +1794,15 @@ impl DependencyGraph {
         let end = edit.end();
         let mut affected = BTreeSet::new();
         for (id, node) in self.nodes.iter().enumerate() {
-            if node.uses_caller_cell && node.key.0 == edited_sheet {
+            // Also mark the workbook dirty for manual views when the only
+            // change was moving data underneath an unchanged quoted address.
+            if node.runtime != RuntimeDependency::Static
+                || (node.uses_caller_cell && node.key.0 == edited_sheet)
+            {
                 affected.insert(id);
             }
         }
-        for ((sheet, address), node_ids) in &self.cell_rev {
+        for ((sheet, address), node_ids) in self.cell_rev.iter().chain(&self.formula_text_rev) {
             if *sheet != edited_sheet {
                 continue;
             }
@@ -1786,7 +1945,7 @@ pub(crate) fn visit_dependencies(
             "incomplete formula dependency graph".into(),
         ));
     }
-    for ((sheet, addr), consumers) in graph.cell_rev {
+    for ((sheet, addr), consumers) in graph.cell_rev.into_iter().chain(graph.formula_text_rev) {
         for id in consumers {
             visit(graph.nodes[id].key, sheet, addr, addr)?;
         }
@@ -1951,12 +2110,14 @@ pub(crate) fn stale_cells(workbook: &Workbook) -> Result<BTreeSet<CellLocation>>
         DirtyNodes::Selected(ids) => ids,
     };
     let mut cells = BTreeSet::new();
-    // Follow the last known spill footprint, including a removed anchor.
+    // An insertion can move the display of an already replaced anchor.
+    // Its last range still identifies stale followers even under dirty_all.
     let mut queue: VecDeque<_> = dirty.iter().map(|id| graph.nodes[*id].key).collect();
     queue.extend(
         state
-            .dirty_cells
-            .iter()
+            .spill
+            .ranges
+            .keys()
             .copied()
             .filter(|key| !graph.node_by_cell.contains_key(key)),
     );
@@ -2067,8 +2228,11 @@ fn calculate(
         .any(|node| node.volatile)
         .then(|| workbook.clock_sample());
     let total_formulas = graph.nodes.len();
-    let merges_by_sheet: Vec<Vec<(CellAddr, CellAddr)>> =
-        workbook.sheets.iter().map(parse_merge_ranges).collect();
+    let merges_by_sheet = workbook
+        .sheets
+        .iter()
+        .map(parse_merge_ranges)
+        .collect::<Result<Vec<_>>>()?;
 
     let mut base_dirty = match graph.dirty_nodes(&workbook.calc, full) {
         DirtyNodes::Selected(dirty) => dirty,
@@ -2107,6 +2271,7 @@ fn calculate(
     let mut final_iterations = Vec::new();
     let mut final_cycle_cells: Vec<CellLocation> = Vec::new();
     let mut conditional_cycles = BTreeSet::new();
+    let mut spill_cycle_cells = BTreeSet::new();
     let mut final_dirty_count = 0usize;
     let mut final_spill = SpillState::default();
     let mut converged = false;
@@ -2536,8 +2701,14 @@ fn calculate(
                     }
                     EvalOutput::Array { rows, cols, values } => {
                         run.check_spill(anchor, rows, cols)?;
-                        if let Some(forced_diag) = forced_overlap_losers.get(&(sheet_index, anchor))
+                        // A newly discovered ghost input can resize this spill.
+                        if forced_overlap_losers
+                            .get(&node.key)
+                            .is_some_and(|d| (d.target_rows, d.target_cols) != (rows, cols))
                         {
+                            forced_overlap_losers.remove(&node.key);
+                        }
+                        if let Some(forced_diag) = forced_overlap_losers.get(&node.key) {
                             next_spill.record_blocked(forced_diag.clone());
                             CellValue::Error("#SPILL!".to_owned())
                         } else {
@@ -2894,6 +3065,28 @@ fn calculate(
             continue;
         }
 
+        // An earlier spill can itself lose a later wave. Retry the evicted
+        // anchor if its recorded crossing no longer has an earlier owner.
+        let forced_count = forced_overlap_losers.len();
+        charge_scan(&mut scan_work, forced_count)?;
+        forced_overlap_losers.retain(|&(sheet, anchor), diag| {
+            diag.blockers
+                .first()
+                .and_then(|&addr| next_spill.ghost_to_anchor.get(&(sheet, addr)))
+                .is_some_and(|&owner| owner < anchor)
+        });
+        if forced_overlap_losers.len() != forced_count {
+            continue;
+        }
+
+        for id in blocked {
+            let consumers = &dyn_dependents[id];
+            let anchor = graph.nodes[id].key;
+            if !consumers.is_empty() && !next_spill.ranges.contains_key(&anchor) {
+                spill_cycle_cells.insert(anchor);
+                spill_cycle_cells.extend(consumers.iter().map(|&reader| graph.nodes[reader].key));
+            }
+        }
         let mut cycle_cells: Vec<CellLocation> = cycle_keys
             .into_iter()
             .map(|(sheet_index, address)| CellLocation {
@@ -2924,8 +3117,10 @@ fn calculate(
     if run.strict() && !final_cycle_cells.is_empty() {
         return Err(RecalcError::Cycle(final_cycle_cells));
     }
-    if graph.nodes.iter().any(|node| node.volatile) {
+    if !final_assignments.is_empty() {
         workbook.invalidate_recalculated_pivots(&final_assignments, &final_spill);
+    }
+    if graph.nodes.iter().any(|node| node.volatile) {
         if let Some(seed) = &mut workbook.calc.random_seed {
             *seed = seed.wrapping_add(1);
         }
@@ -2948,6 +3143,10 @@ fn calculate(
 
     workbook.calc.spill = final_spill;
     workbook.calc.conditional_cycles = conditional_cycles;
+    // A no-op incremental run never rediscovered the missing edges.
+    if !workbook.calc.is_clean() || !base_dirty.is_empty() {
+        workbook.calc.spill_cycle_cells = spill_cycle_cells;
+    }
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
     workbook.calc.dirty_names.clear();
@@ -3053,6 +3252,87 @@ mod tests {
     }
 
     #[test]
+    fn formulatext_tracks_edits_without_creating_value_cycles() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "FORMULATEXT(A1)")?;
+        book.set_formula(0, addr("B1"), "_xlfn.FORMULATEXT(C1:C2)")?;
+        book.set_formula(0, addr("C1"), "B1")?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Text("=FORMULATEXT(A1)".into()))
+        );
+        assert_eq!(
+            book.effective_value(0, addr("B1")),
+            Some(&CellValue::Text("=B1".into()))
+        );
+        book.set_formula(0, addr("C1"), "1+2")?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("B1")),
+            Some(&CellValue::Text("=1+2".into()))
+        );
+        book.set_formula(0, addr("A1"), "FORMULATEXT(A1)&A1")?;
+        assert!(book.recalculate_incremental()?.has_cycles());
+        Ok(())
+    }
+
+    #[test]
+    fn formulatext_of_spill_ghost_only_tracks_authored_edits() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "SEQUENCE(1,2)+C1")?;
+        book.set_formula(0, addr("C1"), "IFNA(FORMULATEXT(B1),0)")?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(
+            book.spilled_value(0, addr("B1")),
+            Some(&CellValue::Number(2.0))
+        );
+
+        book.set_formula(0, addr("A1"), "SEQUENCE(1,2,10)+C1")?;
+        assert_eq!(book.recalculate_incremental()?.recalculated, 1);
+        assert_eq!(
+            book.spilled_value(0, addr("B1")),
+            Some(&CellValue::Number(11.0))
+        );
+
+        book.set_formula(0, addr("C1"), "IFNA(FORMULATEXT(B1),0)+B1")?;
+        let cycles = ["A1", "C1"].map(|cell| CellLocation {
+            sheet_index: 0,
+            address: addr(cell),
+        });
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, cycles);
+        Ok(())
+    }
+
+    #[test]
+    fn formulatext_reads_named_and_table_references_without_value_edges() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_defined_name("Here", "=$A$1:$A$2")?;
+        book.set_formula(0, addr("A1"), "FORMULATEXT(Here)")?;
+        book.set_cell_value(0, addr("B1"), CellValue::Text("Item".into()))?;
+        book.add_table(0, "Catalog", addr("B1"), addr("B3"), 1, 0, false)?;
+        book.set_formula(0, addr("B2"), "FORMULATEXT(Catalog[Item])")?;
+        assert!(!book.recalculate()?.has_cycles());
+        for (cell, formula) in [
+            ("A1", "=FORMULATEXT(Here)"),
+            ("B2", "=FORMULATEXT(Catalog[Item])"),
+        ] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&CellValue::Text(formula.into()))
+            );
+        }
+
+        book.set_defined_name("Here", "=$B$2")?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Text("=FORMULATEXT(Catalog[Item])".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn inactive_if_self_references_do_not_block_recalculation() -> Result<()> {
         let mut book = Workbook::new();
         book.set_formula(0, addr("A1"), "=IF(FALSE,A1,42)")?;
@@ -3075,6 +3355,57 @@ mod tests {
             );
         }
         assert_eq!(book.recalculate_incremental()?.recalculated, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn if_defers_self_reads_through_named_references_until_selected() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_defined_name("Here", "=$A$1")?;
+        book.set_formula(0, addr("A1"), "=IF(B1,Here,42)")?;
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Number(42.0))
+        );
+
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(true))?;
+        let cycle = CellLocation {
+            sheet_index: 0,
+            address: addr("A1"),
+        };
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        book.set_formula(0, addr("A1"), "=IF(B1,Here,42)+Here")?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
+        Ok(())
+    }
+
+    #[test]
+    fn if_defers_self_reads_through_reference_aliases() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_defined_name("Here", "=$A$1")?;
+        book.set_defined_name("Alias", "=Here")?;
+        book.set_defined_name("IndirectAlias", "=Alias")?;
+        book.set_formula(0, addr("A1"), "=IF(B1,IndirectAlias,42)")?;
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate()?.has_cycles());
+        let cycle = CellLocation {
+            sheet_index: 0,
+            address: addr("A1"),
+        };
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(true))?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
+        book.set_cell_value(0, addr("B1"), CellValue::Boolean(false))?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert_eq!(
+            book.effective_value(0, addr("A1")),
+            Some(&CellValue::Number(42.0))
+        );
+        book.set_formula(0, addr("A1"), "=IF(B1,IndirectAlias,42)+Alias")?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, [cycle]);
         Ok(())
     }
 
@@ -3134,6 +3465,160 @@ mod tests {
             let mut book = Workbook::new();
             book.set_formula(0, addr("A1"), formula)?;
             assert!(book.recalculate()?.has_cycles(), "{formula}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evicted_spill_rechecks_shape_after_discovering_a_ghost_input() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("D1"), "=F4+{1;2;1}")?;
+        book.set_formula(0, addr("F4"), "=0")?;
+        // Initially spans B2:D2. Once D1 spills, D3 shortens it to B2:C2.
+        book.set_formula(0, addr("B2"), "=SEQUENCE(1,3-D3)")?;
+        assert!(!book.recalculate()?.has_cycles());
+        assert_eq!(book.spill_anchor_of(0, addr("D2")), Some(addr("D1")));
+        assert_eq!(book.spill_anchor_of(0, addr("C2")), Some(addr("B2")));
+        assert_eq!(
+            book.effective_value(0, addr("C2")),
+            Some(&CellValue::Number(2.0))
+        );
+        assert!(book.spill_diagnostic(0, addr("B2")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn evicted_spill_recovers_when_its_blocker_also_loses() -> Result<()> {
+        let mut book = Workbook::new();
+        // The dependencies make B3, C2 and D1 ready in reverse priority.
+        // C2 contests C3 with B3, then loses D2 to D1.
+        for (cell, formula) in [
+            ("D1", "=F4+{1;2}"),
+            ("C2", "=E4+{3,4;5,6}"),
+            ("B3", "={7,8}"),
+            ("E4", "=0"),
+            ("F4", "=0"),
+            ("G4", "=C3+1"),
+        ] {
+            book.set_formula(0, addr(cell), formula)?;
+        }
+        for reopen in [false, true] {
+            if reopen {
+                book = Workbook::from_bytes(&book.to_bytes()?)?;
+            }
+            assert!(!book.recalculate()?.has_cycles());
+            assert_eq!(book.spill_anchor_of(0, addr("D2")), Some(addr("D1")));
+            let blocked = book.spill_diagnostic(0, addr("C2")).unwrap();
+            assert_eq!(blocked.kind, SpillBlockerKind::Overlap);
+            assert_eq!(blocked.blockers, [addr("D2")]);
+            assert!(book.spill_diagnostic(0, addr("B3")).is_none());
+            assert_eq!(book.spill_anchor_of(0, addr("C3")), Some(addr("B3")));
+            for (cell, n) in [("B3", 7.0), ("C3", 8.0), ("G4", 9.0)] {
+                assert_eq!(
+                    book.effective_value(0, addr(cell)),
+                    Some(&CellValue::Number(n))
+                );
+            }
+            assert_eq!(book.recalculate_incremental()?.recalculated, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spill_cycle_and_empty_string_blocker_recover_across_edits() -> Result<()> {
+        let mut book = Workbook::new();
+        book.set_formula(0, addr("A1"), "=SEQUENCE(1,3)+B1")?;
+        book.set_formula(0, addr("D1"), "=SUM(A1#)")?;
+        book.set_formula(0, addr("E1"), "=B1+1")?;
+        book.set_formula(0, addr("F1"), "=42")?;
+        let cycles = ["A1", "D1", "E1"].map(|cell| CellLocation {
+            sheet_index: 0,
+            address: addr(cell),
+        });
+        assert_eq!(book.recalculate()?.cycle_cells, cycles);
+        assert_eq!(book.recalculate_incremental()?.recalculated, 0);
+
+        // C1 lies inside the unpublished target. No formula references it.
+        book.set_formula(0, addr("C1"), r#"="""#)?;
+        let report = book.recalculate_incremental()?;
+        assert!(!report.has_cycles());
+        assert_eq!(report.recalculated, 4);
+        let diagnostic = book.spill_diagnostic(0, addr("A1")).expect("obstruction");
+        assert_eq!(diagnostic.kind, SpillBlockerKind::Occupied);
+        assert_eq!(diagnostic.blockers, [addr("C1")]);
+        let spill = CellValue::Error("#SPILL!".into());
+        assert_eq!(book.effective_value(0, addr("A1")), Some(&spill));
+        assert_eq!(book.effective_value(0, addr("D1")), Some(&spill));
+        assert_eq!(
+            book.effective_value(0, addr("C1")),
+            Some(&CellValue::Text(String::new()))
+        );
+        assert_eq!(
+            book.effective_value(0, addr("E1")),
+            Some(&CellValue::Number(1.0))
+        );
+        assert!(book.spilled_value(0, addr("B1")).is_none());
+
+        book.clear_cell(0, addr("C1"))?;
+        assert_eq!(book.recalculate_incremental()?.cycle_cells, cycles);
+        assert!(book.spill_diagnostic(0, addr("A1")).is_none());
+        assert!(book.spill_range(0, addr("A1")).is_none());
+        for cell in cycles {
+            assert_eq!(
+                book.effective_value(0, cell.address),
+                Some(&CellValue::Error("#VALUE!".into()))
+            );
+        }
+
+        book.set_formula(0, addr("A1"), "=SEQUENCE(1,3)")?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        for (cell, number) in [("B1", 2.0), ("C1", 3.0), ("D1", 6.0), ("E1", 3.0)] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&CellValue::Number(number))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn volatile_spill_replays_after_strict_cycle_rejection() -> Result<()> {
+        let mut control = Workbook::new();
+        control.set_random_seed(u64::MAX);
+        control.set_formula(0, addr("A1"), "=RANDARRAY(2)")?;
+        let mut book = control.clone();
+        book.set_formula(0, addr("B1"), "=A2")?;
+        book.set_formula(0, addr("D1"), "=SEQUENCE(1,2)+E1")?;
+        book.set_formula(0, addr("F1"), "=IFERROR(D1,RAND())")?;
+        let cycles = ["D1", "F1"].map(|cell| CellLocation {
+            sheet_index: 0,
+            address: addr(cell),
+        });
+        let strict = book.recalculate_with_limits(
+            RecalcMode::Full,
+            &crate::LimitProfile::EXCEL_LTSC_2024,
+            &crate::CancelToken::new(),
+        );
+        assert!(matches!(strict.result, Err(RecalcError::Cycle(cells)) if cells == cycles));
+        assert_eq!(book.calc.random_seed, Some(u64::MAX));
+        assert!(book.calc.spill_cycle_cells.is_empty());
+        assert!(book.effective_value(0, addr("A1")).is_none());
+        assert!(book.spilled_value(0, addr("A2")).is_none());
+
+        // Only the test workbook needs retries to discover follower edges.
+        for next_seed in [0, 1] {
+            control.recalculate()?;
+            assert_eq!(book.recalculate_incremental()?.cycle_cells, cycles);
+            assert_eq!(book.calc.random_seed, Some(next_seed));
+            for (cell, source) in [("A1", "A1"), ("A2", "A2"), ("B1", "A2")] {
+                let draw = control.effective_value(0, addr(source)).expect("draw");
+                assert!(matches!(draw, CellValue::Number(n) if (0.0..1.0).contains(n)));
+                assert_eq!(book.effective_value(0, addr(cell)), Some(draw));
+            }
+            assert_eq!(
+                book.effective_value(0, addr("F1")),
+                Some(&CellValue::Error("#VALUE!".into()))
+            );
         }
         Ok(())
     }
@@ -3433,12 +3918,70 @@ mod tests {
         // Region intersection returns false for edits targeting a different sheet.
         let region = Region {
             sheet: 0,
+            formula_text_only: false,
             row_start: 1,
             row_end: 5,
             column_start: 1,
             column_end: 5,
         };
         assert!(!region.intersects_grid_edit(1, GridEdit::InsertRows { at: 2, count: 1 }));
+    }
+
+    #[test]
+    fn stored_name_length_is_bounded_before_recalculation_and_standalone_eval() -> Result<()> {
+        let mut book = Workbook::new();
+        let literal = "é".repeat(MAX_FORMULA_CHARS - 2);
+        for suffix in ["", "x"] {
+            book.meta.defined_names = Some(format!(
+                r#"<definedNames><definedName name="Label">"{literal}{suffix}"</definedName></definedNames>"#
+            ));
+            let value = crate::eval::evaluate_formula_text(&book, 0, None, "Label");
+            if suffix.is_empty() {
+                assert_eq!(value?, CellValue::Text(literal.clone()));
+                book.recalculate()?;
+            } else {
+                assert!(matches!(value, Err(Error::LimitExceeded(_))));
+                assert!(matches!(book.recalculate(), Err(Error::LimitExceeded(_))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unused_name_ast_counts_toward_graph_work_before_cache_publication() -> Result<()> {
+        let mut book = Workbook::new();
+        let target = addr("A1");
+        book.set_formula(0, target, "B1+1")?;
+        book.recalculate()?;
+        book.set_cell_value(0, addr("B1"), CellValue::Number(2.0))?;
+        book.set_defined_name("Label", &format!(r#""{}""#, "x".repeat(800)))?;
+        let profile = crate::LimitProfile {
+            max_work_units: 1_000,
+            ..crate::LimitProfile::default()
+        };
+        let refused = book.recalculate_with_limits(
+            RecalcMode::Incremental,
+            &profile,
+            &crate::CancelToken::new(),
+        );
+        assert!(matches!(
+            refused.result,
+            Err(RecalcError::LimitExceeded {
+                kind: LimitKind::WorkUnits,
+                ..
+            })
+        ));
+        assert_eq!(refused.telemetry.evaluations, 0);
+        assert_eq!(
+            book.effective_value(0, target),
+            Some(&CellValue::Number(1.0))
+        );
+        book.recalculate_incremental()?;
+        assert_eq!(
+            book.effective_value(0, target),
+            Some(&CellValue::Number(3.0))
+        );
+        Ok(())
     }
 
     #[test]

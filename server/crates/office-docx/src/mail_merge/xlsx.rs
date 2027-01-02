@@ -17,11 +17,16 @@ use crate::mail_merge::{
     validate_headers, Cell, CellValue, DataRow, DataSourceFormat, DataTable, DataVersion,
     DateSystem, FormulaStatus, MailMergeError, SourceEncoding, TableLimits, SPREADSHEETML_NS,
 };
+use crate::package::declared_entry_count;
 
 const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const OFFICE_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const WORKBOOK_PART: &str = "xl/workbook.xml";
 const WORKBOOK_RELS_PART: &str = "xl/_rels/workbook.xml.rels";
+const WORKSHEET_REL_TYPES: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet",
+];
 const SHARED_STRINGS_REL_TYPES: &[&str] = &[
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings",
     "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings",
@@ -102,7 +107,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
             selected.name, selected.rel_id
         ))
     })?;
-    if !relationship.rel_type.ends_with("/worksheet") {
+    if !WORKSHEET_REL_TYPES.contains(&relationship.rel_type.as_str()) {
         return Err(MailMergeError::InvalidXlsx(format!(
             "worksheet {:?} relationship {:?} has type {:?}",
             selected.name, selected.rel_id, relationship.rel_type
@@ -182,6 +187,9 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
         if header_width == 0 {
             return Err(MailMergeError::EmptySheet(selected.name.clone()));
         }
+        // A sparse header can expand to the last referenced column before
+        // header validation. Budget the dense slots just as for data rows.
+        materialized.charge_capacity(header_width.checked_mul(std::mem::size_of::<String>()))?;
         let mut header_cells = Vec::with_capacity(header_width);
         for column in 0..header_width {
             let cell = header_row.cells.get(&column);
@@ -443,36 +451,6 @@ fn parse_u32_attr(value: &str, context: &str) -> Result<u32, MailMergeError> {
     })
 }
 
-fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
-    let start = bytes.len().saturating_sub(65_557);
-    let mut position = bytes.len();
-    while position > start {
-        position -= 1;
-        let signature = bytes.get(position..position.saturating_add(4));
-        if signature == Some(b"PK\x05\x06".as_slice()) {
-            let count = bytes.get(position + 10..position + 12)?;
-            let count = usize::from(u16::from_le_bytes([count[0], count[1]]));
-            return Some(if count == 0xffff { usize::MAX } else { count });
-        }
-    }
-    None
-}
-
-fn validate_entry_name(name: &str) -> Result<(), MailMergeError> {
-    if name.is_empty()
-        || name.len() > 512
-        || name.contains('\0')
-        || name.contains('\\')
-        || name.starts_with('/')
-        || name
-            .split('/')
-            .any(|component| component == ".." || component == ".")
-    {
-        return Err(MailMergeError::UnsafeEntryName(name.to_string()));
-    }
-    Ok(())
-}
-
 fn inspect_zip<'a>(
     bytes: &'a [u8],
     limits: &TableLimits,
@@ -518,14 +496,20 @@ fn inspect_zip<'a>(
                 )));
             }
         };
-        validate_entry_name(&name)?;
+        crate::package::validate_entry_name(&name)
+            .map_err(|_| MailMergeError::UnsafeEntryName(name.clone()))?;
         if file.encrypted() {
             return Err(MailMergeError::EncryptedEntry(name));
         }
-        if !names.insert(name.clone()) {
+        if !names.insert(name.to_ascii_lowercase()) {
             return Err(MailMergeError::DuplicateEntry(name));
         }
-        declared_total = declared_total.saturating_add(file.size());
+        declared_total = declared_total.checked_add(file.size()).ok_or(
+            MailMergeError::UncompressedTooLarge {
+                bytes: u64::MAX,
+                limit: limits.max_uncompressed_bytes as u64,
+            },
+        )?;
         if declared_total > limits.max_uncompressed_bytes as u64 {
             return Err(MailMergeError::UncompressedTooLarge {
                 bytes: declared_total,
@@ -618,12 +602,17 @@ fn parse_workbook_dom(document: &XmlDocument<'_>) -> Result<WorkbookInfo, MailMe
         stale: false,
         sheets: Vec::new(),
     };
+    let mut seen_workbook_pr = false;
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(SPREADSHEETML_NS) {
             continue;
         }
         match child.tag_name().name() {
             "workbookPr" => {
+                if seen_workbook_pr {
+                    return Err(MailMergeError::InvalidXlsx("duplicate workbookPr".into()));
+                }
+                seen_workbook_pr = true;
                 if let Some(value) = child.attribute("date1904") {
                     info.date1904 = parse_bool_attr(value).ok_or_else(|| {
                         MailMergeError::InvalidXlsx(format!(
@@ -749,6 +738,12 @@ fn parse_rels_dom(
                 part: WORKBOOK_RELS_PART.to_string(),
                 detail: "relationship without Id".to_string(),
             })?;
+        if id.is_empty() || id.contains(char::is_whitespace) {
+            return Err(MailMergeError::InvalidXml {
+                part: WORKBOOK_RELS_PART.to_string(),
+                detail: "invalid relationship Id".to_string(),
+            });
+        }
         let rel_type = child
             .attribute("Type")
             .ok_or_else(|| MailMergeError::InvalidXml {
@@ -814,6 +809,7 @@ fn resolve_optional_workbook_part(
 fn resolve_workbook_target(kind: &str, target: &str) -> Result<String, MailMergeError> {
     let target = target.trim();
     if target.is_empty()
+        || target.starts_with("//")
         || target.contains('\0')
         || target.contains('\\')
         || target.contains(':')
@@ -963,6 +959,7 @@ fn parse_styles_dom(part: &str, document: &XmlDocument<'_>) -> Result<Styles, Ma
     }
     let mut custom_formats: BTreeMap<u32, NumberFormatKind> = BTreeMap::new();
     let mut xf_num_fmt_ids: Vec<u32> = Vec::new();
+    let mut seen_cell_xfs = false;
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(SPREADSHEETML_NS) {
             continue;
@@ -986,10 +983,21 @@ fn parse_styles_dom(part: &str, document: &XmlDocument<'_>) -> Result<Styles, Ma
                             "styles.xml numFmt without formatCode".to_string(),
                         )
                     })?;
-                    custom_formats.insert(id, classify_format(id, Some(code)));
+                    if custom_formats
+                        .insert(id, classify_format(id, Some(code)))
+                        .is_some()
+                    {
+                        return Err(MailMergeError::InvalidXlsx(format!(
+                            "duplicate numFmtId {id}"
+                        )));
+                    }
                 }
             }
             "cellXfs" => {
+                if seen_cell_xfs {
+                    return Err(MailMergeError::InvalidXlsx("duplicate cellXfs".into()));
+                }
+                seen_cell_xfs = true;
                 for xf in child.children().filter(Node::is_element) {
                     if xf.tag_name().namespace() != Some(SPREADSHEETML_NS)
                         || xf.tag_name().name() != "xf"
@@ -1029,9 +1037,10 @@ fn classify_format(num_fmt_id: u32, custom: Option<&str>) -> NumberFormatKind {
         }
         return classify_format_code(code).unwrap_or(NumberFormatKind::General);
     }
+    // Match the localized clock formats in spreadsheet/src/format.rs.
     match num_fmt_id {
-        14..=17 | 22 | 27..=36 | 50..=58 => NumberFormatKind::Date,
-        18..=21 | 45 | 47 => NumberFormatKind::Time,
+        14..=17 | 22 | 27..=31 | 36 | 50..=54 | 57..=58 => NumberFormatKind::Date,
+        18..=21 | 32..=35 | 45 | 47 | 55..=56 => NumberFormatKind::Time,
         46 => NumberFormatKind::Duration,
         _ => NumberFormatKind::General,
     }
@@ -1243,14 +1252,17 @@ fn parse_worksheet_dom(
     if sheet_stale {
         context.sheet_stale = true;
     }
-    let sheet_data = root
+    let mut data_blocks = root
         .children()
-        .filter(Node::is_element)
-        .find(|child| {
-            child.tag_name().namespace() == Some(SPREADSHEETML_NS)
-                && child.tag_name().name() == "sheetData"
-        })
+        .filter(|child| child.has_tag_name((SPREADSHEETML_NS, "sheetData")));
+    let sheet_data = data_blocks
+        .next()
         .ok_or_else(|| MailMergeError::EmptySheet(sheet_name.to_string()))?;
+    if data_blocks.next().is_some() {
+        return Err(MailMergeError::InvalidXlsx(format!(
+            "worksheet {sheet_name:?} has duplicate sheetData"
+        )));
+    }
     let mut rows: Vec<SheetRow> = Vec::new();
     let mut formula_ranges: Vec<FormulaRange> = Vec::new();
     let mut previous_row = 0usize;
@@ -2169,7 +2181,7 @@ fn try_format_zero_padded(
     } else {
         (false, raw)
     };
-    if !unsigned.contains(['e', 'E']) {
+    let Some((mantissa, exponent)) = unsigned.split_once(['e', 'E']) else {
         let (int_part, frac_part) = match unsigned.split_once('.') {
             Some((int_part, frac_part)) => (int_part, Some(frac_part)),
             None => (unsigned, None),
@@ -2190,31 +2202,52 @@ fn try_format_zero_padded(
         };
         return format_zero_padded_digits(is_negative, digits, width, row, column, limits)
             .map(Some);
-    }
-    let Ok(parsed) = raw.parse::<f64>() else {
+    };
+    let Some(integer) = exact_scientific_integer(mantissa, exponent) else {
         return Ok(None);
     };
-    if !parsed.is_finite() {
-        return Ok(None);
-    }
-    if parsed == 0.0 {
-        return format_zero_padded_digits(false, "0", width, row, column, limits).map(Some);
-    }
-    // Only convert scientific-notation values that are exact integers in f64.
-    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
-    if parsed.fract() != 0.0 || parsed.abs() > MAX_EXACT_F64_INT {
-        return Ok(None);
-    }
-    let digits = (parsed.abs() as u64).to_string();
     format_zero_padded_digits(
-        parsed.is_sign_negative(),
-        &digits,
+        negative && integer != 0,
+        &integer.to_string(),
         width,
         row,
         column,
         limits,
     )
     .map(Some)
+}
+
+// Preserve the existing 2^53 ceiling, but decide integrality and magnitude
+// from the original digits. A finite f64 can already have rounded to an
+// adjacent integer or underflowed to zero. Never expand an untrusted exponent.
+fn exact_scientific_integer(mantissa: &str, exponent: &str) -> Option<u64> {
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let point = i64::try_from(whole.len())
+        .ok()?
+        .checked_add(exponent.parse().ok()?)?;
+    let integer_len = usize::try_from(point.max(0)).ok()?;
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    let integer = digits
+        .by_ref()
+        .take(integer_len)
+        .try_fold(0u64, |n, digit| {
+            if !digit.is_ascii_digit() {
+                return None;
+            }
+            n.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        })?;
+    if !digits.all(|digit| digit == b'0') {
+        return None;
+    }
+    if integer == 0 {
+        return Some(0);
+    }
+    let zeros = integer_len.saturating_sub(whole.len() + fraction.len());
+    let scale = 10u64.checked_pow(u32::try_from(zeros).ok()?)?;
+    integer.checked_mul(scale).filter(|&value| value <= 1 << 53)
 }
 
 fn format_zero_padded_digits(
@@ -2741,6 +2774,68 @@ mod tests {
     }
 
     #[test]
+    fn worksheet_requires_one_internal_binding_and_one_recipient_grid() {
+        let workbook = standard_workbook("Data");
+        let opts = XlsxOptions::new("Data");
+        let grid = |who: &str| {
+            format!(
+                "<sheetData><row><c t='inlineStr'><is><t>email</t></is></c></row>\
+                 <row><c t='inlineStr'><is><t>{who}@example.org</t></is></c></row></sheetData>"
+            )
+        };
+        let parse = |kind: &str, target: &str, data: &str| {
+            let rels = standard_rels(kind, target, None);
+            let xml = format!("<worksheet xmlns='{SPREADSHEETML_NS}'>{data}</worksheet>");
+            let bytes = make_pkg(&workbook, &rels, &[("xl/worksheets/data.xml", &xml)]);
+            parse_xlsx(&bytes, &opts)
+        };
+        let kind = format!("{OFFICE_REL_NS}/worksheet");
+        let target = "/xl/worksheets/data.xml";
+        let data = grid("first");
+        assert!(parse(&kind, target, &data).is_ok());
+        let conflicting = format!("{data}{}", grid("second"));
+        for invalid in [
+            parse("urn:other/worksheet", target, &data),
+            parse(&kind, "//xl/worksheets/data.xml", &data),
+            parse(&kind, target, &conflicting),
+        ] {
+            assert!(matches!(invalid, Err(MailMergeError::InvalidXlsx(_))));
+        }
+    }
+
+    #[test]
+    fn conflicting_date_systems_and_number_formats_are_rejected() -> Result<(), roxmltree::Error> {
+        let workbook = format!(
+            "<workbook xmlns='{SPREADSHEETML_NS}'>\
+             <workbookPr date1904='1'/><workbookPr date1904='0'/></workbook>"
+        );
+        assert!(matches!(
+            parse_workbook_dom(&XmlDocument::parse(&workbook)?),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("duplicate workbookPr")
+        ));
+        let styles = format!(
+            "<styleSheet xmlns='{SPREADSHEETML_NS}'><numFmts>\
+             <numFmt numFmtId='164' formatCode='yyyy-mm-dd'/>\
+             <numFmt numFmtId='0164' formatCode='00000'/></numFmts>\
+             <cellXfs><xf numFmtId='164'/></cellXfs></styleSheet>"
+        );
+        assert!(matches!(
+            parse_styles_dom("xl/styles.xml", &XmlDocument::parse(&styles)?),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("duplicate numFmtId 164")
+        ));
+        let tables = format!(
+            "<styleSheet xmlns='{SPREADSHEETML_NS}'>\
+             <cellXfs><xf numFmtId='14'/></cellXfs><cellXfs><xf numFmtId='0'/></cellXfs>\
+             </styleSheet>"
+        );
+        assert!(matches!(
+            parse_styles_dom("xl/styles.xml", &XmlDocument::parse(&tables)?),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("duplicate cellXfs")
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn parse_xlsx_validates_sheet_headers_and_row_limits() {
         let wb = standard_workbook("Data");
         let rels = standard_rels(
@@ -2795,6 +2890,16 @@ mod tests {
         )
         .expect_err("header gap");
         assert_eq!(err, MailMergeError::EmptyHeader { column: 1 });
+
+        let mut bounded = opts.clone();
+        bounded.limits.max_materialized_bytes = std::mem::size_of::<String>() + 4;
+        let sparse = make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &gap_sheet)]);
+        assert!(matches!(
+            parse_xlsx(&sparse, &bounded),
+            Err(MailMergeError::MaterializedTooLarge { bytes, limit })
+                if bytes == 4 + 2 * std::mem::size_of::<String>()
+                    && limit == bounded.limits.max_materialized_bytes
+        ));
 
         // Header row with explicit empty literal cell
         let empty_cell_sheet = format!(
@@ -2895,6 +3000,30 @@ mod tests {
                 limit: 10,
             }
         );
+    }
+
+    #[test]
+    fn workbook_relationship_ids_cannot_be_empty_or_contain_whitespace() {
+        for id in ["", "r Id1"] {
+            let xml = standard_rels("worksheet", "worksheets/data.xml", None).replace("rId1", id);
+            let doc = XmlDocument::parse(&xml).expect("relationship XML");
+            assert!(matches!(
+                parse_rels_dom(&doc),
+                Err(MailMergeError::InvalidXml { detail, .. }) if detail == "invalid relationship Id"
+            ));
+        }
+    }
+
+    #[test]
+    fn workbook_parts_cannot_differ_only_by_ascii_case() {
+        let bytes = build_zip(&[
+            ("xl/workbook.xml", b"first"),
+            ("XL/Workbook.xml", b"second"),
+        ]);
+        assert!(matches!(
+            inspect_zip(&bytes, &TableLimits::default()),
+            Err(MailMergeError::DuplicateEntry(name)) if name == "XL/Workbook.xml"
+        ));
     }
 
     #[test]

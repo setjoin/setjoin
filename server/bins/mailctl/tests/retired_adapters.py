@@ -155,10 +155,58 @@ def retiring_oids(before):
     return [int(items[key]["routine"]["oid"]) for key in expected]
 
 
+# Forward-migration columns added with fixed defaults after V004/V005.
+_FORWARD_COLUMNS = {
+    "mailboxes": (
+        (17, "delegated_sent_policy", "both"),
+        (25, "message_copy_for_sent_as_enabled", True),
+        (25, "message_copy_for_send_on_behalf_enabled", True),
+    ),
+    "messages": (
+        (17, "sender_addr", None),
+        (36, "imap_append_message_id", None),
+        (37, "imap_internal_date", None),
+        (37, "imap_internal_zone", None),
+    ),
+    "timers": ((17, "send_handed_off_at", None),),
+}
+
+
+def strip_forward_columns(data, before_ver, after_ver):
+    if after_ver <= before_ver:
+        return data
+    normalized = {k: v for k, v in data.items()}
+    for key, specs in _FORWARD_COLUMNS.items():
+        rows = data.get(key)
+        if not rows:
+            continue
+        cleaned = []
+        for row in rows:
+            copy = dict(row)
+            for ver, col, default in specs:
+                if before_ver < ver <= after_ver:
+                    if col not in copy:
+                        raise AssertionError(f"missing V{ver:03d} column {key}.{col}")
+                    if copy.pop(col) != default:
+                        raise AssertionError(
+                            f"unexpected default for V{ver:03d} column {key}.{col}"
+                        )
+            cleaned.append(copy)
+        normalized[key] = cleaned
+    return normalized
+
+
 def verify_step(dsn, before, applied):
     legacy = CHECKPOINT in before["routines"]
     after = snapshot(dsn, legacy=legacy, applied=applied)
-    assert after["data"] == before["data"], "schema command changed fixture data"
+    before_ver = max(row["version"] for row in before["ledger"])
+    after_ver = max(row["version"] for row in after["ledger"])
+    after_data = (
+        strip_forward_columns(after["data"], before_ver, after_ver)
+        if applied
+        else after["data"]
+    )
+    assert after_data == before["data"], "schema command changed fixture data"
     expected = before["routines"]
     if applied:
         expected = {key: expected[key] for key in CURRENT}

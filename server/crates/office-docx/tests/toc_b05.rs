@@ -215,6 +215,64 @@ fn toc_growth_changes_layout_until_the_cache_matches_the_saved_pages() {
 }
 
 #[test]
+fn long_toc_shares_a_prefix_when_default_namespace_fallback_is_taken() -> Result<(), Error> {
+    // The default namespace covers elements. Only the style attributes have
+    // a local Word prefix, and two other prefixes already have owners.
+    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let chapter = format!(
+        "<p><pPr><pStyle xmlns:s='{WML}' s:val='Heading1'/></pPr><r><t>Chapter</t></r></p>"
+    );
+    let chapters = chapter
+        .repeat(120)
+        .replacen("<p>", "<p xmlns:wToc1='urn:chapter'>", 1);
+    let xml = format!(
+        "<document xmlns='{WML}'><body xmlns:wToc='urn:body'>{chapters}\
+         <w:sectPr xmlns:w='{WML}' xmlns:r='{rel}'>\
+         <w:headerReference w:type='default' r:id='top'/></w:sectPr></body></document>"
+    );
+    let header = format!("<w:hdr xmlns:w='{WML}'><w:p/></w:hdr>");
+    let links = support::document_rels().replace(
+        "</Relationships>",
+        &format!(
+            "<Relationship Id='top' Type='{rel}/header' Target='header1.xml'/></Relationships>"
+        ),
+    );
+    let types = support::content_types().replace(
+        "</Types>",
+        "<Override PartName='/word/header1.xml' \
+         ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml'/>\
+         </Types>",
+    );
+    let input = package_with_parts(
+        "",
+        &[
+            ("word/document.xml", xml.as_bytes()),
+            ("word/header1.xml", header.as_bytes()),
+            ("word/_rels/document.xml.rels", links.as_bytes()),
+            ("[Content_Types].xml", types.as_bytes()),
+        ],
+    );
+    let engine = Engine::default();
+    assert_eq!(engine.inspect(&input)?.headings.len(), 120);
+    let copy = engine.insert(&input, CODE)?;
+    let saved = document_text(&copy.docx);
+    assert!(saved.contains("xmlns:wToc='urn:body'"));
+    assert!(saved.contains("xmlns:wToc1='urn:chapter'"));
+    let original_count = xml.matches("xmlns").count();
+    assert_eq!(saved.matches("xmlns").count(), original_count + 1);
+    let report = engine.inspect(&copy.docx)?;
+    assert_eq!(report.headings.len(), 120);
+    assert_eq!(report.fields[0].entries.len(), 120);
+    for (entry, heading) in report.fields[0].entries.iter().zip(&report.headings) {
+        assert!(heading.bookmark.is_some());
+        assert_eq!(entry.hyperlink, heading.bookmark);
+    }
+    assert_eq!(engine.refresh(&copy.docx)?.docx, copy.docx);
+    assert_eq!(document_text(&input), xml);
+    Ok(())
+}
+
+#[test]
 fn locks_nested_fields_missing_conflicting_and_duplicate_targets() {
     let engine = Engine::default();
     for lock in ["1", "true", "on"] {
@@ -378,6 +436,115 @@ fn heading_jump_follows_leading_manual_break_and_retains_run_style() {
 }
 
 #[test]
+fn repeated_tocs_retarget_a_bookmark_beyond_a_page_or_column_break() -> Result<(), Error> {
+    check_repeated_toc_targets("", "<w:r><w:t>Part</w:t><w:br/></w:r>", 1)
+}
+
+#[test]
+fn repeated_tocs_follow_a_leading_break_in_a_hyperlink() -> Result<(), Error> {
+    let link = r#"<w:hyperlink w:anchor="_TocTail"><w:r><w:br w:type="page"/></w:r></w:hyperlink>"#;
+    check_repeated_toc_targets(link, "<w:r><w:t>Part</w:t><w:br/></w:r>", 2)?;
+    // An unrelated field after the link must stay after the new bookmark.
+    let following = format!(
+        r#"{BEGIN}<w:r><w:instrText> REF _TocTail </w:instrText></w:r>{SEP}<w:r><w:t>Part</w:t></w:r>{END}<w:r><w:br/></w:r>"#
+    );
+    check_repeated_toc_targets(link, &following, 2)
+}
+
+#[test]
+fn repeated_tocs_preserve_a_ref_with_a_leading_break() -> Result<(), Error> {
+    for end in [
+        END,
+        r#"<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>"#,
+    ] {
+        let reference = format!(
+            r#"{BEGIN}<w:r><w:instrText> REF _TocTail </w:instrText></w:r>{SEP}<w:r><w:br w:type="page"/><w:t>Part</w:t></w:r>{end}"#
+        );
+        check_repeated_toc_targets(&reference, "<w:r><w:br/></w:r>", 2)?;
+    }
+    Ok(())
+}
+
+fn check_repeated_toc_targets(
+    before_target: &str,
+    after_target: &str,
+    page: u32,
+) -> Result<(), Error> {
+    let engine = Engine::default();
+    let tail = r#"<w:bookmarkStart w:id="9" w:name="_TocTail"/><w:r><w:t>Appendix</w:t></w:r><w:bookmarkEnd w:id="9"/>"#;
+    let link = r#"<w:p><w:hyperlink w:anchor="_TocTail"><w:r><w:t>See appendix</w:t></w:r></w:hyperlink></w:p>"#;
+    let body = format!(
+        r#"{}<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+        {before_target}{after_target}{tail}</w:p>{link}
+        <w:sectPr><w:cols w:num="2"/></w:sectPr>"#,
+        field("false", "").repeat(2)
+    );
+    let original = engine.refresh(&package_with_body(&body))?;
+    assert_eq!(
+        original.report.headings[0].bookmark.as_deref(),
+        Some("_TocTail")
+    );
+
+    // Only the break changes. Both cached titles and displayed numbers still match.
+    let xml = document_text(&original.docx);
+    for kind in ["page", "column"] {
+        let next = after_target.replace("<w:br/>", &format!(r#"<w:br w:type="{kind}"/>"#));
+        let edited = xml.replace(after_target, &next);
+        let input = replace_xml(&original.docx, &edited);
+        let before = engine.inspect(&input)?;
+        assert!(before.headings[0].bookmark.is_none());
+        assert_eq!(before.diagnostics.len(), 2);
+        let copy = engine.refresh(&input)?;
+        assert_eq!(copy.input_diagnostics, before.diagnostics);
+        let report = engine.inspect(&copy.docx)?;
+        assert_eq!(report, copy.report);
+        assert!(report.diagnostics.is_empty());
+        let heading = &report.headings[0];
+        let target = heading.bookmark.as_deref().expect("new heading target");
+        assert_ne!(target, "_TocTail");
+        assert_eq!(report.by_bookmark(target), Some(heading));
+        let saved = document_text(&copy.docx);
+        assert_eq!(heading.page_number, page);
+        assert!(saved.contains(&format!("{before_target}<w:bookmarkStart ")));
+        assert!(saved.contains(&format!(r#"w:name="{target}"/>{next}"#)));
+        assert!(saved.contains(tail) && saved.contains(link));
+        assert_eq!(report.fields.len(), 2);
+        for (index, toc) in report.fields.iter().enumerate() {
+            let diagnostic = &before.diagnostics[index];
+            assert_eq!(diagnostic.field, index);
+            assert_eq!(diagnostic.problem, Problem::BrokenTarget);
+            assert_eq!(diagnostic.target.as_deref(), Some("_TocTail"));
+            assert_eq!(toc.entries.len(), 1);
+            let entry = &toc.entries[0];
+            assert_eq!(entry.text, "Part Appendix");
+            assert_eq!(entry.page_number, Some(page));
+            assert_eq!(entry.hyperlink, heading.bookmark);
+            assert_eq!(entry.page_ref, heading.bookmark);
+        }
+        assert_eq!(engine.refresh(&copy.docx)?.docx, copy.docx);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bookmark_cannot_skip_the_title_to_escape_a_preserved_field() {
+    let body = format!(
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+        {BEGIN}<w:r><w:instrText> REF Title </w:instrText></w:r>{SEP}
+        <w:r><w:br w:type="page"/><w:t>Part</w:t><w:br w:type="page"/></w:r>
+        {END}</w:p>"#
+    );
+    let input = package_with_body(&body);
+    assert!(matches!(
+        Engine::default().insert(&input, CODE),
+        Err(Error::Invalid {
+            reason: "no bookmark position in title segment",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn reject_unsafe_or_oversize_sources_and_combined_output() {
     let mut engine = Engine::default();
     let bad_styles = format!(
@@ -415,12 +582,61 @@ fn reject_unsafe_or_oversize_sources_and_combined_output() {
             &[("word/document.xml", bad_doc.as_bytes())]
         ))
         .is_err());
+    // Shared namespace declarations keep short titles compact. Each title
+    // below has just 20 visible characters but occupies 100 escaped bytes.
+    // The 18,000 entries fit the count and text budgets before XML expansion.
     let fields = field("false", "").repeat(12);
+    let title = "&amp;".repeat(20);
     let input = package_with_body(&format!(
         "{fields}{}",
-        heading("Heading1", "", "x").repeat(1500)
+        heading("Heading1", "", &title).repeat(1500)
     ));
-    assert_eq!(engine.refresh(&input), Err(Error::Limit("rendered XML")));
+    assert!(matches!(
+        engine.refresh(&input),
+        Err(Error::Limit("rendered XML"))
+    ));
     engine.custom_styles = (0..257).map(|n| (n.to_string(), 1)).collect();
     assert!(matches!(engine.inspect(&input), Err(Error::Limit(_))));
+}
+
+#[test]
+fn rendered_xml_limit_counts_preserved_bytes_alongside_generated_fields_and_bookmarks() {
+    const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+    let engine = Engine::default();
+    let fields = field("false", "").repeat(2);
+    let chapter = heading("Heading1", "", "A &amp; B");
+    // A trailing comment survives every pass without changing pagination.
+    // Measure the actual rendered bytes, independent of namespace spelling.
+    let package = |padding: usize| {
+        let body = format!("{fields}{chapter}<!--{}-->", "x".repeat(padding));
+        assert!(support::wrap_document(&body).len() < MAX_XML_BYTES);
+        package_with_body(&body)
+    };
+    let reference = engine.refresh(&package(0)).unwrap();
+    assert_eq!(reference.report.fields.len(), 2);
+    assert_eq!(reference.report.headings.len(), 1);
+    let heading = &reference.report.headings[0];
+    assert!(heading.bookmark.is_some());
+    for field in &reference.report.fields {
+        assert_eq!(field.entries.len(), 1);
+        assert_eq!(field.entries[0].text, "A & B");
+        assert_eq!(field.entries[0].hyperlink, heading.bookmark);
+        assert_eq!(field.entries[0].page_ref, heading.bookmark);
+        assert_eq!(field.entries[0].page_number, Some(heading.page_number));
+    }
+    let rendered = document_text(&reference.docx);
+    assert_eq!(rendered.matches("xmlns:w=").count(), 1);
+    let padding = OUTPUT_LIMIT - rendered.len();
+    let over = package(padding + 1);
+    let original = over.clone();
+    assert!(matches!(
+        engine.refresh(&over),
+        Err(Error::Limit("rendered XML"))
+    ));
+    assert_eq!(over, original);
+
+    let exact = engine.refresh(&package(padding)).expect("exactly 8 MiB");
+    assert_eq!(document_text(&exact.docx).len(), OUTPUT_LIMIT);
+    assert_eq!(exact.report, reference.report);
+    assert_eq!(engine.inspect(&exact.docx).unwrap(), exact.report);
 }

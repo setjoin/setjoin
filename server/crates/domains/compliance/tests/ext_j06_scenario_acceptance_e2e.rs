@@ -26,6 +26,7 @@ const evidence = layers.map((layer, i) => ({
     layer, scope, source: 'run', runEnvironment: 'fixture-' + layer,
     procedureRef: 'read-3', rawResultRef: 'result-' + layer,
     observedOn: i === 1 ? '2024-02-29' : '2024-02-28', validThrough: day,
+    withdrawn: false, retried: false,
     expected: 'three pages', actual: 'three pages', thresholdMet: true
 }));
 const draft = { scope, evidence };
@@ -59,18 +60,25 @@ assert.equal(initial.reviewTarget, null);
 assert.deepEqual(JSON.parse(initial.ownerTarget), { scope, evidence: initial.evidence });
 const ownerSignOff = {
     receiptRef: 'owner-copy', signerId: scope.ownerId, signerRole: scope.ownerRole,
-    signedOn: '2024-03-01', decision: 'signed', target: initial.ownerTarget
+    signedOn: '2024-03-01', decision: 'signed', withdrawn: false, target: initial.ownerTarget
 };
 const owned = pending({ ...draft, ownerSignOff }, [needsReview]);
 assert.deepEqual(JSON.parse(owned.reviewTarget), ownerSignOff);
 const independentReview = {
     receiptRef: 'review-copy', signerId: scope.reviewerId, signerRole: scope.reviewerRole,
-    signedOn: day, decision: 'signed', target: owned.reviewTarget
+    signedOn: day, decision: 'signed', withdrawn: false, target: owned.reviewTarget
 };
 const reviewed = { ...draft, ownerSignOff, independentReview };
+const savedRequest = structuredClone(reviewed);
 const ready = check(reviewed);
 assert.equal(ready.status, 'ready-to-request');
 assert.deepEqual(ready.blockers, []);
+const savedResult = structuredClone(ready);
+
+function assertRestored() {
+    assert.deepEqual(reviewed, savedRequest);
+    assert.deepEqual(check(reviewed), savedResult);
+}
 "#;
 
 fn preflight(cases: &str) -> String {
@@ -124,6 +132,32 @@ for (const [i, row] of evidence.entries()) {
         blocked(change({ [field]: ' ' }), row.layer + ':missing-run');
     }
     blocked(change({ rawResultRef: ' ' + evidence[(i + 1) % 3].rawResultRef }), 'reused-result');
+    for (const flag of ['withdrawn', 'retried']) {
+        const missing = structuredClone(reviewed);
+        delete missing.evidence[i][flag];
+        blocked(missing, row.layer + ':unknown-run-status');
+        assertRestored();
+
+        const flagged = structuredClone(reviewed);
+        flagged.evidence[i][flag] = true;
+        blocked(flagged, row.layer + ':' + flag);
+        assertRestored();
+    }
+}
+for (const [receipt, blocker, reviewTarget] of [
+    ['ownerSignOff', needsOwner, null],
+    ['independentReview', needsReview, owned.reviewTarget]
+]) {
+    const missing = structuredClone(reviewed);
+    delete missing[receipt].withdrawn;
+    const withdrawn = structuredClone(reviewed);
+    withdrawn[receipt].withdrawn = true;
+    for (const request of [missing, withdrawn]) {
+        const result = pending(request, [blocker]);
+        assert.equal(result.ownerTarget, initial.ownerTarget);
+        assert.equal(result.reviewTarget, reviewTarget);
+        assertRestored();
+    }
 }
 const extra = { ...evidence[0], layer: 'unlisted', rawResultRef: 'fourth' };
 blocked({ ...reviewed, evidence: [...evidence, extra] }, 'unknown-layer');
@@ -145,6 +179,7 @@ blocked(device({ validThrough: '2024-03-01' }), 'controlled-device:outside-windo
 const expired = pending(reviewed, [...layers.map(l => l + ':outside-window'), needsOwner], '2024-03-03');
 assert.equal(expired.ownerTarget, null);
 assert.equal(expired.reviewTarget, null);
+assertRestored();
 
 for (const field of ['expected', 'actual']) {
     blocked(device({ [field]: ' ' }), 'controlled-device:missing-outcome');
@@ -215,11 +250,12 @@ request.scope.version = 'build-8';
 request.evidence.pop();
 request.independentReview.decision = 'declined';
 assert.deepEqual(snapshot, ready);
+assertRestored();
 process.stdout.write(JSON.stringify(snapshot));
 "#,
     );
 
-    // Independent audit-log v1 vector for the complete synthetic snapshot above.
+    // Independent audit-log v1 vector for 17,341 UTF-8 bytes including nested receipt targets.
     let start = Checkpoint {
         tenant_id: 7,
         sequence: 0,
@@ -231,7 +267,7 @@ process.stdout.write(JSON.stringify(snapshot));
         sequence: 1,
         occurred_at_us: 1,
         digest: Digest::from_hex(
-            "ef04a5095294014b72034748f5a6025e71336fb335ebf65b15ffb5753d10ceaa",
+            "b3fb676d71b91b42259a26cc1a428514dcf7c3f46e96ae424c95b482a5de6d08",
         )
         .unwrap(),
     };

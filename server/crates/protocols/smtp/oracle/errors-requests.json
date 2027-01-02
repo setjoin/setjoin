@@ -1,7 +1,7 @@
 [
   {
     "name": "BZ001-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ001', HINT='{\"type\": \"over_quota\"}'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ001', HINT='{\"type\": \"over_quota\"}';",
     "restore_reducer": true,
     "steps": [
       {
@@ -40,7 +40,7 @@
   },
   {
     "name": "BZ009-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ009'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ009';",
     "restore_reducer": true,
     "steps": [
       {
@@ -79,7 +79,7 @@
   },
   {
     "name": "BZ004-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ004'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ004';",
     "restore_reducer": true,
     "steps": [
       {
@@ -118,7 +118,7 @@
   },
   {
     "name": "BZ002-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ002'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ002';",
     "restore_reducer": true,
     "steps": [
       {
@@ -157,7 +157,7 @@
   },
   {
     "name": "BZ003-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ003'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ003';",
     "restore_reducer": true,
     "steps": [
       {
@@ -196,7 +196,7 @@
   },
   {
     "name": "BZ005-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ005'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ005';",
     "restore_reducer": true,
     "steps": [
       {
@@ -235,7 +235,7 @@
   },
   {
     "name": "BZ015-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ015'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ015';",
     "restore_reducer": true,
     "steps": [
       {
@@ -274,7 +274,7 @@
   },
   {
     "name": "BZ045-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ045'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ045';",
     "restore_reducer": true,
     "steps": [
       {
@@ -313,7 +313,7 @@
   },
   {
     "name": "BZ052-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ052'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ052';",
     "restore_reducer": true,
     "steps": [
       {
@@ -352,7 +352,7 @@
   },
   {
     "name": "BZ061-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ061'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ061';",
     "restore_reducer": true,
     "steps": [
       {
@@ -391,7 +391,7 @@
   },
   {
     "name": "BZ065-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ065'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ065';",
     "restore_reducer": true,
     "steps": [
       {
@@ -430,7 +430,7 @@
   },
   {
     "name": "BZ066-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ066'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ066';",
     "restore_reducer": true,
     "steps": [
       {
@@ -469,7 +469,7 @@
   },
   {
     "name": "BZ069-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ069'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ069';",
     "restore_reducer": true,
     "steps": [
       {
@@ -508,7 +508,7 @@
   },
   {
     "name": "BZ071-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ071'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ071';",
     "restore_reducer": true,
     "steps": [
       {
@@ -547,7 +547,7 @@
   },
   {
     "name": "BZ107-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ107'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ107';",
     "restore_reducer": true,
     "steps": [
       {
@@ -586,7 +586,7 @@
   },
   {
     "name": "BZ116-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ116'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ116';",
     "restore_reducer": true,
     "steps": [
       {
@@ -625,7 +625,7 @@
   },
   {
     "name": "BZ007-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ007'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ007';",
     "restore_reducer": true,
     "steps": [
       {
@@ -664,7 +664,7 @@
   },
   {
     "name": "BZ019-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ019'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ019';",
     "restore_reducer": true,
     "steps": [
       {
@@ -703,7 +703,7 @@
   },
   {
     "name": "BZ020-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ020'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ020';",
     "restore_reducer": true,
     "steps": [
       {
@@ -742,7 +742,7 @@
   },
   {
     "name": "BZ021-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ021'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ021';",
     "restore_reducer": true,
     "steps": [
       {
@@ -781,7 +781,7 @@
   },
   {
     "name": "BZ030-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ030'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ030';",
     "restore_reducer": true,
     "steps": [
       {
@@ -820,7 +820,7 @@
   },
   {
     "name": "BZ033-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ033'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ033';",
     "restore_reducer": true,
     "steps": [
       {
@@ -859,7 +859,7 @@
   },
   {
     "name": "BZ038-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ038'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ038';",
     "restore_reducer": true,
     "steps": [
       {
@@ -898,7 +898,7 @@
   },
   {
     "name": "BZ042-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ042'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ042';",
     "restore_reducer": true,
     "steps": [
       {
@@ -937,7 +937,7 @@
   },
   {
     "name": "BZ049-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ049'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ049';",
     "restore_reducer": true,
     "steps": [
       {
@@ -976,7 +976,7 @@
   },
   {
     "name": "BZ051-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ051'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ051';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1015,7 +1015,7 @@
   },
   {
     "name": "BZ053-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ053'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ053';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1054,7 +1054,7 @@
   },
   {
     "name": "BZ060-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ060'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ060';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1093,7 +1093,7 @@
   },
   {
     "name": "BZ074-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ074'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ074';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1132,7 +1132,7 @@
   },
   {
     "name": "BZ084-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ084'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ084';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1171,7 +1171,7 @@
   },
   {
     "name": "BZ086-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ086'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ086';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1210,7 +1210,7 @@
   },
   {
     "name": "BZ091-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ091'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ091';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1249,7 +1249,7 @@
   },
   {
     "name": "BZ099-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ099'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ099';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1288,7 +1288,7 @@
   },
   {
     "name": "BZ101-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ101'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ101';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1327,7 +1327,7 @@
   },
   {
     "name": "BZ103-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ103'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ103';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1366,7 +1366,7 @@
   },
   {
     "name": "BZ112-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ112'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ112';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1405,7 +1405,7 @@
   },
   {
     "name": "BZ113-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ113'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ113';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1444,7 +1444,7 @@
   },
   {
     "name": "BZ114-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ114'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ114';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1483,7 +1483,7 @@
   },
   {
     "name": "BZ118-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ118'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ118';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1522,7 +1522,7 @@
   },
   {
     "name": "BZ121-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ121'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ121';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1561,7 +1561,7 @@
   },
   {
     "name": "BZ081-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ081'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ081';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1600,7 +1600,7 @@
   },
   {
     "name": "BZ125-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ125'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ125';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1639,7 +1639,7 @@
   },
   {
     "name": "BZ130-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ130'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ130';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1678,7 +1678,7 @@
   },
   {
     "name": "BZ132-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ132'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ132';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1717,7 +1717,7 @@
   },
   {
     "name": "BZ134-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ134'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ134';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1756,7 +1756,7 @@
   },
   {
     "name": "BZ139-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ139'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ139';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1795,7 +1795,7 @@
   },
   {
     "name": "BZ140-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ140'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ140';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1834,7 +1834,7 @@
   },
   {
     "name": "BZ148-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ148'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ148';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1873,7 +1873,7 @@
   },
   {
     "name": "BZ161-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ161'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ161';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1912,7 +1912,7 @@
   },
   {
     "name": "BZ163-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ163'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ163';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1951,7 +1951,7 @@
   },
   {
     "name": "BZ164-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ164'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ164';",
     "restore_reducer": true,
     "steps": [
       {
@@ -1990,7 +1990,7 @@
   },
   {
     "name": "BZ166-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ166'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ166';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2029,7 +2029,7 @@
   },
   {
     "name": "BZ167-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ167'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ167';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2068,7 +2068,7 @@
   },
   {
     "name": "BZ169-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ169'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ169';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2107,7 +2107,7 @@
   },
   {
     "name": "BZ170-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ170'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ170';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2146,7 +2146,7 @@
   },
   {
     "name": "BZ171-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ171'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ171';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2185,7 +2185,7 @@
   },
   {
     "name": "BZ173-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ173'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ173';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2224,7 +2224,7 @@
   },
   {
     "name": "BZ175-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ175'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ175';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2263,7 +2263,7 @@
   },
   {
     "name": "BZ176-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ176'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ176';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2302,7 +2302,7 @@
   },
   {
     "name": "BZ185-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ185'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ185';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2341,7 +2341,7 @@
   },
   {
     "name": "BZ186-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ186'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ186';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2380,7 +2380,7 @@
   },
   {
     "name": "BZ187-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ187'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ187';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2419,7 +2419,7 @@
   },
   {
     "name": "BZ194-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ194'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ194';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2458,7 +2458,7 @@
   },
   {
     "name": "BZ196-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ196'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ196';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2497,7 +2497,7 @@
   },
   {
     "name": "BZ199-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ199'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ199';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2536,7 +2536,7 @@
   },
   {
     "name": "BZ203-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ203'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ203';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2575,7 +2575,7 @@
   },
   {
     "name": "BZ204-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ204'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ204';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2614,7 +2614,7 @@
   },
   {
     "name": "BZ211-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ211'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ211';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2653,7 +2653,7 @@
   },
   {
     "name": "BZ213-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ213'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ213';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2692,7 +2692,7 @@
   },
   {
     "name": "BZ215-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ215'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ215';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2731,7 +2731,7 @@
   },
   {
     "name": "BZ216-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ216'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ216';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2770,7 +2770,7 @@
   },
   {
     "name": "BZ219-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ219'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ219';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2809,7 +2809,7 @@
   },
   {
     "name": "BZ217-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ217'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ217';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2848,7 +2848,7 @@
   },
   {
     "name": "BZ218-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ218'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ218';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2887,7 +2887,7 @@
   },
   {
     "name": "BZ223-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ223'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ223';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2926,7 +2926,7 @@
   },
   {
     "name": "BZ220-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ220'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ220';",
     "restore_reducer": true,
     "steps": [
       {
@@ -2965,7 +2965,7 @@
   },
   {
     "name": "BZ236-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ236'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ236';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3004,7 +3004,7 @@
   },
   {
     "name": "BZ239-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ239'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ239';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3043,7 +3043,7 @@
   },
   {
     "name": "BZ244-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ244'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ244';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3082,7 +3082,7 @@
   },
   {
     "name": "BZ250-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ250'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ250';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3121,7 +3121,7 @@
   },
   {
     "name": "BZ253-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ253'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ253';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3160,7 +3160,7 @@
   },
   {
     "name": "BZ258-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ258'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ258';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3199,7 +3199,7 @@
   },
   {
     "name": "BZ268-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ268'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ268';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3238,7 +3238,7 @@
   },
   {
     "name": "BZ270-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ270'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ270';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3277,7 +3277,7 @@
   },
   {
     "name": "BZ272-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ272'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ272';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3316,7 +3316,7 @@
   },
   {
     "name": "BZ273-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ273'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ273';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3355,7 +3355,7 @@
   },
   {
     "name": "BZ277-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ277'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ277';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3394,7 +3394,7 @@
   },
   {
     "name": "BZ284-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ284'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ284';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3433,7 +3433,7 @@
   },
   {
     "name": "BZ300-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ300'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ300';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3472,7 +3472,7 @@
   },
   {
     "name": "BZ302-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ302'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ302';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3511,7 +3511,7 @@
   },
   {
     "name": "BZ307-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ307'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ307';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3550,7 +3550,7 @@
   },
   {
     "name": "BZ308-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ308'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ308';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3589,7 +3589,7 @@
   },
   {
     "name": "BZ310-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ310'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ310';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3628,7 +3628,7 @@
   },
   {
     "name": "BZ311-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ311'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ311';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3667,7 +3667,7 @@
   },
   {
     "name": "BZ314-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ314'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ314';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3706,7 +3706,7 @@
   },
   {
     "name": "BZ317-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ317'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ317';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3745,7 +3745,7 @@
   },
   {
     "name": "BZ321-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ321'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ321';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3784,7 +3784,7 @@
   },
   {
     "name": "BZ323-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ323'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ323';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3823,7 +3823,7 @@
   },
   {
     "name": "BZ008-normal",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ008'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ008';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3862,7 +3862,7 @@
   },
   {
     "name": "BZ001-no-hint",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ001'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ001';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3901,7 +3901,7 @@
   },
   {
     "name": "BZ001-other-type",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ001', HINT='{\"type\": \"forbidden\"}'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ001', HINT='{\"type\": \"forbidden\"}';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3940,7 +3940,7 @@
   },
   {
     "name": "BZ081-bad-outcome",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ081', HINT='{\"type\": \"bad_outcome\"}'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ081', HINT='{\"type\": \"bad_outcome\"}';",
     "restore_reducer": true,
     "steps": [
       {
@@ -3979,7 +3979,7 @@
   },
   {
     "name": "BZ099-last-global",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ099', HINT='{\"type\": \"last_global\"}'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ099', HINT='{\"type\": \"last_global\"}';",
     "restore_reducer": true,
     "steps": [
       {
@@ -4018,7 +4018,7 @@
   },
   {
     "name": "BZ006-account-not-found",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ006'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ006';",
     "restore_reducer": true,
     "steps": [
       {
@@ -4057,7 +4057,7 @@
   },
   {
     "name": "BZ041-invalid-arguments",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ041'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='BZ041';",
     "restore_reducer": true,
     "steps": [
       {
@@ -4096,7 +4096,7 @@
   },
   {
     "name": "23505-infra",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='23505'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='23505';",
     "restore_reducer": true,
     "steps": [
       {
@@ -4135,7 +4135,7 @@
   },
   {
     "name": "ZZ999-unknown",
-    "setup_sql": "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(p_params jsonb,p_envelope_from text,p_envelope_to text) RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean) LANGUAGE plpgsql AS $smtp1$ BEGIN RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='ZZ999'; END $smtp1$;",
+    "fault_sql": "RAISE EXCEPTION USING MESSAGE='private SMTP1 diagnostic must not leak', ERRCODE='ZZ999';",
     "restore_reducer": true,
     "steps": [
       {

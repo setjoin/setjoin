@@ -76,6 +76,7 @@
 	async function revoked(action: () => Promise<void>) {
 		if (busy) return;
 		busy = true;
+		announce = '';
 		try {
 			await action();
 			announce = t('sharing.revoked_announce');
@@ -191,7 +192,7 @@
 					/>
 				{/if}
 				<div class="sj-sharing-actions">
-					<Button variant="secondary" size="sm" onclick={() => (delegateOpen = true)}>
+					<Button variant="secondary" size="sm" disabled={busy} onclick={() => (delegateOpen = true)}>
 						{t('sharing.delegate_access')}
 					</Button>
 				</div>

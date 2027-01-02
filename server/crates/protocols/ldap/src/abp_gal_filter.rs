@@ -18,11 +18,24 @@ use ldap3_proto::proto::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Server evidence for a single reader's directory projection. Assignment and
+/// policy generations come from address_book_policy_resolve. The directory
+/// generation also changes when membership, visibility or read grants change.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct GalRevision {
+    pub reader_id: i64,
+    pub mailbox_id: i64,
+    pub assignment_generation: i64,
+    pub policy_generation: i64,
+    pub directory_generation: u64,
+}
+
 /// A complete source read in directory order. Preserve its own scope even
 /// when there are no rows. Never stamp the request's scope onto source data.
 /// Supply canonical leaf DNs under the authorized root and the selected
 /// textual GAL attributes for each row. Links carry their own ABP evidence.
 pub struct GalSnapshot<'a> {
+    pub revision: GalRevision,
     pub tenant_id: i64,
     pub abp_id: i64,
     pub gal_id: i64,
@@ -54,27 +67,38 @@ impl From<AclError> for GalError {
 
 pub struct AbpGalFilter<'a> {
     reader: SearchPrincipal,
+    revision: GalRevision,
     policy: AddressBookPolicy,
     scope: SearchBaseScopeGuard<'a>,
     filter: AbpFilter<'a>,
 }
 
 impl<'a> AbpGalFilter<'a> {
-    /// Bind for one operation. The root must be the configured DC naming
-    /// context or an authorized public OU within it.
+    /// Bind for one operation with a freshly resolved mailbox revision.
+    /// The root must be the configured DC naming context or an authorized public OU.
     pub fn new(
         reader: Option<SearchPrincipal>,
         assigned_abp_id: Option<i64>,
         policy: AddressBookPolicy,
+        revision: GalRevision,
         domain: &'a str,
         root: &'a str,
     ) -> Result<Self, GalError> {
         let reader = reader.ok_or(GalError::InvalidScope)?;
+        if revision.reader_id != reader.user_id
+            || revision.mailbox_id <= 0
+            || revision.assignment_generation <= 0
+            || revision.policy_generation <= 0
+            || revision.directory_generation == 0
+        {
+            return Err(GalError::InvalidScope);
+        }
         let filter = AbpFilter::with_root(Some(reader), assigned_abp_id, policy, domain, root)?;
         let scope = SearchBaseScopeGuard::new(reader.tenant_id, domain, root)
             .map_err(|_| GalError::InvalidScope)?;
         Ok(Self {
             reader,
+            revision,
             policy,
             scope,
             filter,
@@ -90,7 +114,8 @@ impl<'a> AbpGalFilter<'a> {
         source: GalSnapshot<'_>,
         limit: usize,
     ) -> Result<Vec<LdapSearchResultEntry>, GalError> {
-        if source.tenant_id != self.policy.tenant_id
+        if source.revision != self.revision
+            || source.tenant_id != self.policy.tenant_id
             || source.abp_id != self.policy.id
             || source.gal_id != self.policy.global_address_list_id
         {
@@ -245,6 +270,13 @@ mod tests {
         tenant_id: 7,
         user_id: 42,
     };
+    const REVISION: GalRevision = GalRevision {
+        reader_id: READER.user_id,
+        mailbox_id: 84,
+        assignment_generation: 2,
+        policy_generation: 3,
+        directory_generation: 7,
+    };
     const POLICY: AddressBookPolicy = AddressBookPolicy {
         tenant_id: 7,
         id: 20,
@@ -278,7 +310,8 @@ mod tests {
     };
 
     fn bind(root: &str) -> Result<AbpGalFilter<'_>, GalError> {
-        AbpGalFilter::new(Some(READER), Some(POLICY.id), POLICY, DOMAIN, root)
+        let assigned = Some(POLICY.id);
+        AbpGalFilter::new(Some(READER), assigned, POLICY, REVISION, DOMAIN, root)
     }
 
     fn request(base: &str, scope: LdapSearchScope) -> LdapSearchRequest {
@@ -316,6 +349,7 @@ mod tests {
 
     fn snapshot<'a>(entries: &'a [Entry<'a>], done: &'a LdapResult) -> GalSnapshot<'a> {
         GalSnapshot {
+            revision: REVISION,
             tenant_id: 7,
             abp_id: 20,
             gal_id: 30,
@@ -374,7 +408,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                AbpGalFilter::new(reader, assignment, policy, DOMAIN, DOMAIN).err(),
+                AbpGalFilter::new(reader, assignment, policy, REVISION, DOMAIN, DOMAIN).err(),
                 Some(InvalidScope)
             );
         }
@@ -389,11 +423,49 @@ mod tests {
     }
 
     #[test]
+    fn rejects_missing_generations_and_wrong_mailbox_owner() {
+        for revision in [
+            GalRevision {
+                reader_id: READER.user_id + 1,
+                ..REVISION
+            },
+            GalRevision {
+                mailbox_id: 0,
+                ..REVISION
+            },
+            GalRevision {
+                assignment_generation: 0,
+                ..REVISION
+            },
+            GalRevision {
+                policy_generation: -1,
+                ..REVISION
+            },
+            GalRevision {
+                directory_generation: 0,
+                ..REVISION
+            },
+        ] {
+            assert_eq!(
+                AbpGalFilter::new(Some(READER), Some(20), POLICY, revision, DOMAIN, DOMAIN).err(),
+                Some(InvalidScope)
+            );
+        }
+    }
+
+    #[test]
     fn validates_source_evidence_even_without_matches() -> Result<(), GalError> {
         let done = crate::result(LdapResultCode::Success);
         let query = request(PEOPLE, Subtree);
         assert!(search(&query, &[], 1)?.is_empty());
         for source in [
+            GalSnapshot {
+                revision: GalRevision {
+                    directory_generation: REVISION.directory_generation + 1,
+                    ..REVISION
+                },
+                ..snapshot(&[], &done)
+            },
             GalSnapshot {
                 tenant_id: 8,
                 ..snapshot(&[], &done)

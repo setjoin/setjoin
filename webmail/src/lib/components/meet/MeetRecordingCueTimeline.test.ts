@@ -205,6 +205,18 @@ describe('Meet recording cue timeline', () => {
 		expect(button(/Second/)).toHaveAttribute('aria-current', 'time');
 	});
 
+	it('ignores malformed cues without replacing the active slide or breaking seeking', async () => {
+		const { container, slider, onSeek, rerender } = setup({ cues: [
+			cues[2], null, { ...cues[2], label: null }, { ...cues[2], kind: 'unknown' },
+		] as unknown as RecordingCue[] });
+		expect(container.querySelectorAll('datalist option')).toHaveLength(1);
+		expect(slider).toHaveAttribute('aria-valuetext', '00:03 of 00:20, Slide Agenda');
+		await fireEvent.click(button(/Slide Agenda/));
+		expect(onSeek).toHaveBeenCalledExactlyOnceWith(cues[2].atUs);
+		await rerender({ cues: null as unknown as RecordingCue[] });
+		expect(screen.getByText('No markers in this recording')).toBeVisible();
+	});
+
 	it('isolates the label from the time and kind and removes bidi controls from every cue description', () => {
 		const { container, slider } = setup({ cues: [{ ...cues[2], label: '\u202eتقرير\u202c \u20662026\u2069' }] });
 		const marker = button(/00:02 Slide تقرير 2026/);

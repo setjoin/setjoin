@@ -1,9 +1,7 @@
 //! EX13 dispatch and mail console boundaries on the public gateway.
 #![forbid(unsafe_code)]
 
-#[path = "exchange_tls.rs"]
-mod exchange_tls;
-
+use crate::exchange_tls;
 use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
 use hyper::{Method, Request, Response, StatusCode};
 use reqwest::Client;
@@ -24,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 const REPORT: &str = "/api/admin/exchange-protocols";
-const MAIL_CHALLENGE: &str = "Negotiate, Bearer realm=\"mailserver\"";
+const ADMIN_CHALLENGE: &str = "Negotiate, Bearer realm=\"mailserver\"";
 const SURFACES: [(&str, Surface, &[&str]); 6] = [
     (
         "autodiscover",
@@ -201,9 +199,8 @@ async fn only_local_tls_enables_dispatch_even_behind_a_trusted_proxy() {
     with_listeners(RouteTable::default(), "all", async |client, http, https| {
         for (_, owner, paths) in SURFACES {
             let challenge = match owner {
-                Surface::ActiveSync => "Basic realm=\"mailserver\"",
                 Surface::DriveGit => "Basic realm=\"setjoin-drive-git\"",
-                _ => MAIL_CHALLENGE,
+                _ => "Bearer realm=\"mailserver\"",
             };
             for &path in paths {
                 let plain = client
@@ -221,6 +218,7 @@ async fn only_local_tls_enables_dispatch_even_behind_a_trusted_proxy() {
                     .await
                     .unwrap();
                 assert_eq!(reply.status(), StatusCode::UNAUTHORIZED, "{path}");
+                assert_eq!(reply.headers().get_all(WWW_AUTHENTICATE).iter().count(), 1);
                 assert_eq!(reply.headers()[WWW_AUTHENTICATE], challenge, "{path}");
                 assert_eq!(reply.headers()["x-request-id"], "ex13-dispatch");
                 assert!(!reply.headers().contains_key(ALLOW));
@@ -267,7 +265,7 @@ async fn admin_report_is_get_only_and_hides_status_from_anonymous_callers() {
                     .unwrap();
                 if method == Method::GET {
                     assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
-                    assert_eq!(reply.headers()[WWW_AUTHENTICATE], MAIL_CHALLENGE);
+                    assert_eq!(reply.headers()[WWW_AUTHENTICATE], ADMIN_CHALLENGE);
                     assert!(!reply.headers().contains_key(ALLOW));
                 } else {
                     assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");

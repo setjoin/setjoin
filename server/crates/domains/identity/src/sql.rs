@@ -110,6 +110,17 @@ pub const ECHO_TEXT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const WORKER_ECHO_TEXT: SqlContract = SqlContract {
+    id: "identity.worker_echo_text",
+    domain: "identity",
+    sql: "SELECT $1::text",
+    params: &[Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const GUEST_INVITE_L94: SqlContract = SqlContract {
     id: "identity.guest_invite_l94",
     domain: "identity",
@@ -212,7 +223,18 @@ pub const ISSUANCE_L147: SqlContract = SqlContract {
 pub const ISSUANCE_L178: SqlContract = SqlContract {
     id: "identity.issuance_l178",
     domain: "identity",
-    sql: "SELECT o.user_id,u.email,o.client_id,COALESCE(o.scope,'{}'),extract(epoch FROM o.issued_at)::bigint,extract(epoch FROM o.expires_at)::bigint FROM oauth_tokens o JOIN users u ON u.id=o.user_id AND u.enabled=true WHERE o.token_hash=$1 AND o.revoked_at IS NULL AND (o.expires_at IS NULL OR o.expires_at>now())",
+    sql: "SELECT o.user_id,u.email,o.client_id,COALESCE(o.scope,'{}'),
+                 extract(epoch FROM o.issued_at)::bigint,extract(epoch FROM o.expires_at)::bigint
+            FROM oauth_tokens o JOIN users u ON u.id=o.user_id AND u.enabled=true
+           WHERE o.token_hash=$1 AND o.token_type IN ('access', 'refresh')
+             AND o.revoked_at IS NULL AND o.rotated_at IS NULL
+             AND (o.expires_at IS NULL OR o.expires_at>now())
+             AND NOT EXISTS (
+                 SELECT 1 FROM session_revocations r
+                  WHERE r.user_id = o.user_id AND r.expires_at > now()
+                    AND ((r.scope = 'all' AND r.not_before >= o.issued_at)
+                      OR (r.scope = 'family' AND r.family_id = o.family_id::text)
+                      OR (r.scope = 'jti' AND r.jti = left(encode(sha256(o.token_hash), 'hex'), 32))))",
     params: &[Type::BYTEA],
     columns: &[ColumnSpec::unnamed(Type::INT8), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT_ARRAY), ColumnSpec::unnamed(Type::INT8), ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::WorkerBypass,
@@ -1368,6 +1390,17 @@ pub const RP_ACCOUNT_L449: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const WORKER_RP_ACCOUNT_L449: SqlContract = SqlContract {
+    id: "identity.worker_rp_account_l449",
+    domain: "identity",
+    sql: "SELECT rust_identity_rp_mint($1,$2::text::jsonb,$3,$4,$5::text::uuid)::text",
+    params: &[Type::INT8, Type::TEXT, Type::BYTEA, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const RP_ACCOUNT_L484: SqlContract = SqlContract {
     id: "identity.rp_account_l484",
     domain: "identity",
@@ -1854,6 +1887,19 @@ pub const SELF_SERVICE_L465: SqlContract = SqlContract {
     params: &[Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::AuthPreScope,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SELF_CERTIFICATE_OWNER_LOCK: SqlContract = SqlContract {
+    id: "identity.self_certificate_owner_lock",
+    domain: "identity",
+    // A separate statement gives the subsequent upsert a fresh snapshot after waiting.
+    sql: "SELECT id FROM users WHERE id=$1 AND enabled
+          AND current_setting('transaction_isolation')='read committed' FOR NO KEY UPDATE",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
@@ -2474,6 +2520,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     GUEST_INVITE_L209,
     GUEST_INVITE_L237,
     ECHO_TEXT,
+    WORKER_ECHO_TEXT,
     GUEST_INVITE_L94,
     IDENTITY_LINKS_L48,
     IDENTITY_LINKS_L69,
@@ -2579,6 +2626,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     RP_ACCOUNT_L327,
     RP_ACCOUNT_L352,
     RP_ACCOUNT_L449,
+    WORKER_RP_ACCOUNT_L449,
     RP_ACCOUNT_L484,
     RP_ACCOUNT_L515,
     RP_MAILBOX_ENSURE_PRIMARY,
@@ -2615,6 +2663,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     SELF_SERVICE_L418,
     SELF_SERVICE_L454,
     SELF_SERVICE_L465,
+    SELF_CERTIFICATE_OWNER_LOCK,
     SELF_SERVICE_L47,
     SELF_SERVICE_L479,
     SELF_SERVICE_L501,
@@ -2666,3 +2715,37 @@ pub const CONTRACTS: &[SqlContract] = &[
     WEBAUTHN_L798,
     WEBAUTHN_L9,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_worker_variant(user: &SqlContract, worker: &SqlContract) {
+        assert_eq!(user.scope, SqlScope::UserScoped);
+        assert_eq!(worker.scope, SqlScope::WorkerBypass);
+        assert_ne!(user.id, worker.id);
+        assert_eq!(worker.domain, user.domain);
+        assert_eq!(worker.sql, user.sql);
+        assert_eq!(worker.params, user.params);
+        assert_eq!(worker.columns, user.columns);
+        assert_eq!(worker.rls_check, user.rls_check);
+        assert_eq!(worker.audit, user.audit);
+        assert!(CONTRACTS.contains(user));
+        assert!(CONTRACTS.contains(worker));
+    }
+
+    #[test]
+    fn worker_echo_matches_proof_scopes() {
+        assert_worker_variant(&ECHO_TEXT, &WORKER_ECHO_TEXT);
+        assert_eq!(WORKER_ECHO_TEXT.scope, GUEST_INVITE_L209.scope);
+        assert_eq!(WORKER_ECHO_TEXT.scope, RECOVERY_L165.scope);
+        assert_eq!(WORKER_ECHO_TEXT.scope, RP_ACCOUNT_L568.scope);
+    }
+
+    #[test]
+    fn worker_rp_mint_matches_normalized_fence_scope() {
+        assert_worker_variant(&RP_ACCOUNT_L449, &WORKER_RP_ACCOUNT_L449);
+        assert_eq!(WORKER_RP_ACCOUNT_L449.scope, RP_ACCOUNT_L568.scope);
+        assert!(CONTRACTS.contains(&RP_ACCOUNT_L568));
+    }
+}

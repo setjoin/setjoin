@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { createV031AccountingClient, JournalCreateRequest } from '$lib/api/erp/v031Accounting';
+import { AccountingError, type createV031AccountingClient, type JournalCreateRequest } from '$lib/api/erp/v031Accounting';
 import type { LedgerEntry } from '$lib/components/erp/bank-reconciliation/reconciliation';
+import { copy } from '$lib/components/erp/shell-gate/copy';
 import { setLocale } from '$lib/i18n';
 import Page from './+page.svelte';
 
@@ -123,6 +124,12 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 	});
 
+	it('withholds journal creation for an out-of-range tenant ID', () => {
+		render(Page, { props: { data: { ...data, scope: { ...scope, tenantId: '9223372036854775808' } } } });
+		expect(screen.queryByRole('button', { name: 'Create bank journal' })).toBeNull();
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
 	it('keeps the snapshot review local and requires current access for live commands', async () => {
 		const { rerender } = render(Page, { props: { data: { enabled: true, snapshot } } });
 		const csv = 'id,date,amount,currency,reference\nS1,2026-01-01,-12.50,USD,R8';
@@ -139,6 +146,36 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 	});
 
+	it('withdraws the retained preview when the host adds a revocation in place', async () => {
+		const { proxy } = await vi.importActual<{ proxy<T extends object>(value: T): T }>('svelte/internal/client');
+		const host = proxy({ enabled: true, snapshot });
+		render(Page, { props: { data: host } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+		Object.assign(host, { scope: { revoked: true } });
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent('Access revoked');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		Reflect.deleteProperty(host, 'scope');
+		await tick();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		Object.assign(host, { scope });
+		await tick();
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+		expect(journalCreate).not.toHaveBeenCalled();
+	});
+
+	it('does not restore snapshot access after an explicitly cleared scope is omitted', async () => {
+		const local = { enabled: true, snapshot };
+		const { rerender } = render(Page, { props: { data: local } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+		await rerender({ data: { ...local, scope: undefined } });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await rerender({ data: local });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await rerender({ data: { ...local, scope } });
+		expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+	});
+
 	it('creates only on explicit submission, prevents duplicates and clears the receipt on grant rotation', async () => {
 		const held = Promise.withResolvers<string>();
 		journalCreate.mockReturnValueOnce(held.promise);
@@ -146,6 +183,9 @@ describe('/erp/banking live client', () => {
 		expect(journalCreate).not.toHaveBeenCalled();
 		expect(createButton()).toBeDisabled();
 		await submit();
+		await rerender({ data: { ...data, liveClient: { journalCreate } } });
+		expect(codeField()).toHaveValue(' BK ');
+		expect(nameField()).toHaveValue(' Operating ');
 		expect(container).toHaveTextContent('Creating bank journal');
 		expect(createButton()).toBeDisabled();
 		await fireEvent.click(createButton());
@@ -160,10 +200,21 @@ describe('/erp/banking live client', () => {
 
 		held.resolve('9223372036854775807');
 		expect(await screen.findByText('9223372036854775807')).toBeVisible();
+		await rerender({ data });
 		expect(container).toHaveTextContent('Bank journal created');
 		expect(createButton()).toBeDisabled();
 		await rerender({ data: { ...data, scope: { ...scope, capabilityKey: 'grant-2' } } });
 		expect(container).not.toHaveTextContent(/Bank journal created|9223372036854775807/);
+	});
+
+	it('keeps the journal draft when creation returns a blank ID', async () => {
+		journalCreate.mockResolvedValueOnce(' ');
+		const { container } = render(Page, { props: { data } });
+		await submit();
+		expect(await screen.findByText(/Could not confirm creation/)).toBeVisible();
+		expect(container).not.toHaveTextContent('Bank journal created');
+		expect(codeField()).toHaveValue(' BK ');
+		expect(nameField()).toHaveValue(' Operating ');
 	});
 
 	it('reports an unconfirmed outcome without leaking errors and clears it on company change', async () => {
@@ -178,6 +229,22 @@ describe('/erp/banking live client', () => {
 		expect(codeField()).toHaveValue('');
 		expect(nameField()).toHaveValue('');
 	});
+
+	it.each([new AccountingError({ status: 403 }), { status: 401 }])(
+		'withdraws journal creation after denial until the grant rotates (%s)', async error => {
+			journalCreate.mockRejectedValueOnce(error);
+			const { rerender } = render(Page, { props: { data } });
+			await submit();
+			expect(await screen.findByText(copy.en.unavailable)).toBeVisible();
+			expect(screen.getByRole('textbox', { name: 'Bank statement' })).toBeVisible();
+			await rerender({ data: { ...data, scope: { ...scope }, liveClient: { journalCreate } } });
+			expect(screen.queryByRole('button', { name: 'Create bank journal' })).toBeNull();
+			expect(journalCreate).toHaveBeenCalledOnce();
+			await rerender({ data: { ...data, scope: { ...scope, capabilityKey: 'grant-2' } } });
+			expect(codeField()).toHaveValue('');
+			expect(createButton()).toBeDisabled();
+		}
+	);
 
 	it('aborts on company change and ignores a late success while the new request is pending', async () => {
 		const first = Promise.withResolvers<string>();

@@ -45,9 +45,10 @@
 	let localBlackScreen = $state(false);
 	let consoleRoot: HTMLElement | undefined;
 
-	const paused = $derived(hostPaused ?? localPaused);
-	const blackScreen = $derived(hostBlackScreen ?? localBlackScreen);
-	const visible = $derived(slides.flatMap((slide, i) => slide.hidden ? [] : [i]));
+	const paused = $derived(hostPaused === undefined ? localPaused : hostPaused === true);
+	const blackScreen = $derived(hostBlackScreen === undefined ? localBlackScreen : hostBlackScreen === true);
+	const visible = $derived(slides.flatMap((slide, i) =>
+		slide.hidden === undefined || slide.hidden === false ? [i] : []));
 	const index = $derived.by(() => {
 		const selected = currentIndex ?? localIndex;
 		if (selected === undefined || selected < 0 || selected >= slides.length) return visible[0];
@@ -259,7 +260,7 @@
 					<button type="button" onclick={() => picking = false}>Close</button>
 				</div>
 				<div class="grid">
-					{#each visible as i (slides[i].id)}
+					{#each visible as i (i)}
 						<button type="button" data-slide={i} aria-current={i === index ? 'step' : undefined}
 							onclick={() => goTo(i)}>
 							<strong>Slide {i + 1}</strong>

@@ -8,9 +8,11 @@ at startup. Disabled sockets accept and close. An SMTP configuration error
 is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED`.
 
 - [Inbound delivery](src/inbound/DOX.md) owns scoring, quarantine, recipient
-  trust, link protection and calendar processing.
+  trust, [attachment detection](src/inbound/DOX.md#attachment-detection),
+  link protection and calendar processing.
 - [Outbound transport](src/outbound/DOX.md) owns queue processing, delivery,
-  DANE, MTA-STS, TLS reporting and [settlement receipts](src/outbound/DOX.md#commit-and-retry).
+  DANE, MTA-STS, [TLS report evidence](src/outbound/DOX.md#transport-policy)
+  and [settlement receipts](src/outbound/DOX.md#commit-and-retry).
 - [Security decisions](SECURITY.md) lists the tested protocol boundaries.
 - [Shared MIME parsing](../../mime/DOX.md) defines field and body decoding.
 
@@ -93,11 +95,20 @@ after the header separator. RSET releases buffered chunks and permits.
 After a complete DATA or BDAT LAST, a 550 line rejection discards the
 envelope and retains the greeting so a new MAIL can start immediately.
 
-Check both header bytes and decoded text metadata. Invalid UTF-8, NUL or a
-malformed supported encoded word in indexed metadata returns 554 5.6.0 before
-storage. Opaque body bytes remain intact. Text that cannot be decoded supplies
+Reject invalid UTF-8 or NUL in the headers or decoded metadata with
+`554 5.6.0` before storage. The same reply applies when an indexed field
+consists of one recognized encoded word with a malformed payload.
+Opaque body bytes remain intact. Body text that cannot be decoded supplies
 no index value. The raw reference hash and byte count derive from the actual
 stored message, including any authorized rewrites.
+
+For Subject, [MIME decoding](../../mime/DOX.md#message-fields) joins adjacent
+RFC 2047 words across spaces, tabs and folds only when the entire run passes
+validation and size limits. Keep the entire unfolded value literal for mixed
+text, unsupported charsets, malformed words within a run or a run exceeding
+those limits. Inbound subject scoring and indexing use that result.
+Submission passes the same value to Sent, outbound transport rules and DLP.
+Decoding alone leaves the wire Subject intact.
 
 ## Exchange accepted domains (EX13-17 Stage B, #1565)
 
@@ -131,9 +142,31 @@ ownership from the envelope, including direct addresses, aliases and catch-all
 recipients. Sort recipients by mailbox ID and apply the seven delivery feature
 settings transaction-locally. Commit all recipients in one transaction. A
 failure rolls back every copy, counter, journal row, audit row and notification.
-With audit enabled, `smtp_inbound_deliver` writes `message_delivered`.
+With audit enabled, `smtp_inbound_deliver_v2` writes `message_delivered`
+for a surviving direct delivery.
 `reducer_reply` translates typed SQLSTATE and validated HINT fields to fixed
 public replies. Never infer a business error from diagnostic prose.
+
+[Inbound routing](src/delivery.rs) compares the envelope plan across three
+READ COMMITTED snapshots taken before locking, after locking and after the
+reducers. Each check starts with `DIRECT_ROUTES`, one row per RCPT including
+duplicates. If any row is missing, discard the partial result and run
+`EXPANDED_ROUTES` on the entire envelope in a fresh snapshot. This includes
+mixed envelopes with groups or with vacation enabled for both the worker
+and a mailbox. Both queries verify alias, primary and catch-all precedence,
+lifecycle and ownership. A changed target, group member or vacation route
+allows one retry after confirmed rollback. Keep the initial 30-second
+statement and idle timeouts, three-second lock timeout and one-second
+statement timeout set by the [rule engine](../../../../sql/reducers/rule_engine_or.sql).
+
+If `DIRECT_ROUTES` returns fewer rows than recipients, the worker calls
+[`WorkerTx::disable_smtp_route_jit`](../../pg/DOX.md#existing-executor-and-worker-contract)
+before `EXPANDED_ROUTES`. This keeps PostgreSQL from spending the statement
+budget compiling the recursive query. Earlier queries and direct-only
+envelopes retain the original JIT setting. JIT stays off for the rest of
+the inbound write transaction, including later route checks and recipient
+reducers. Commit or rollback restores the previous setting. A failure to
+disable JIT aborts delivery.
 
 Each accepted DATA or BDAT LAST transaction records one opaque operation in
 `rust_operation_receipts`. The worker validates one complete result from
@@ -216,6 +249,74 @@ when the envelope has multiple recipients. A hold has no Sent copy, queue
 entry or `mail.sent` event until approval. An unclassified reducer failure
 maps to `554 5.3.0 Failed to send message`.
 
+### V036 submission reservation and EWS evidence
+
+[Submission](src/submission.rs) prepares the wire message, envelope and DLP
+metadata once. Each attempt uses a fresh bounded READ COMMITTED worker
+transaction with checked feature settings. The [reservation](src/submission_fence.rs)
+calls `smtp_submission_plan` and `smtp_submission_reserve` with the authenticated
+actor, submitting mailbox, authorized selector, mode and ordered RCPT array.
+Reservation also receives the exact raw reference. SQL locks the blob and
+EWS advisory keys in signed hash order, then users, the full mailbox set
+and routing rows. First admission waits up to three seconds per lock or
+the worker's shorter limit. Reentry and approval replay take nonblocking
+locks. Both wrappers reuse the reservation. Direct SQL callers and approval
+replay defer protected writes. Acceptance upgrades asynchronous local
+commit to synchronous commit for this transaction.
+
+Reject an empty envelope or more than 1,000 RCPT entries. Keep missing
+To, Cc and Bcc lists as empty arrays in stored and approved submissions.
+Header-only Bcc recipients receive nothing. Configured alias auto-BCC and
+transport BCC or redirects participate in reservation. Queue-only forwarding
+uses the same address validator. Limit the plan to 4,096 routes, counting
+overlapping group paths and possible vacation replies. Keep original RCPT
+ordinals for publication. Match [external local parts](../../../../sql/tests/smtp_recipient_case.pg)
+exactly and fold the domain. A [delegated alias copy](../../../../sql/tests/smtp_sender_copy.pg)
+participates in reservation, policy and approved delivery without adding
+a public recipient ordinal. A matching explicit recipient retains its
+original visibility. Group fan-out skips
+only a member's `BZ001` or `BZ007`.
+
+The V036 SQL and Rust interfaces must agree on these details.
+
+- Both functions return the same deterministic JSONB object. Its `targets`
+  array contains one object per mailbox with positive `mailbox_id`,
+  `tenant_id` and a required, nullable `user_id`. Rust compares the entire
+  plan again after sending, including authority and routing inputs.
+  It checks live bindings and calls `smtp_submission_assert_target(tenant, mailbox)`
+  before entering the shared [EWS verifier](src/delivery.rs). SQL must also
+  assert each destination before locking it during recursive delivery.
+- The verifier restores every latest signed head under lock. A sequence-zero
+  anchor must have a digest. Sequence 4,294,967,295 has no room for a Create.
+  [WorkerTx](../../pg/DOX.md#existing-executor-and-worker-contract) passes a
+  map from run ID to lowercase version digest in transaction-local
+  `app.smtp_submission_verified`. Dispatch checks the complete map against
+  the locked heads and consumes it once. An unfenced send needs no map.
+- Reservation initializes transaction-local `app.smtp_submission_creates`
+  to `[]`. SQL records each surviving Create at its origin as an object with
+  exactly `mailbox_id`, `message_id` and RFC 3339 `received_at` at PostgreSQL
+  precision. Include both Sent destinations when applicable, local deliveries
+  and nested vacation copies. Exclude discarded copies. This list supplies
+  evidence only. SQL retains authority over permissions and held locks.
+- Rust reconciles the list against transaction-local message rows before
+  appending protected Creates in mailbox, message and partition timestamp
+  order. Each append uses the inbound locator, after-image and head CAS.
+  A hold requires the null-ID result, a matching pending approval and no
+  survivors. A discarded owner Sent copy requires a matching destroyed delta.
+  Qualify durable acceptance with both `fsync` and `synchronous_commit`
+  enabled on the V036 database.
+
+Supply independent role-bound keys via `Server::with_ews_approver_keys`
+and `Submission::with_ews_approver_keys`. The [gateway](../../../bins/setjoind/src/smtp_runtime.rs)
+shares the host resolver across SMTP, SMTPS and submission. Recheck the
+locked tenant, mailbox, run and holder on every lookup.
+Without a trusted resolver, protected targets defer. A frozen or unverifiable
+run, unsupported write, expired window, exhausted journal, missing capture or
+lock timeout returns `451 4.3.0`. Retry a deadlock or changed reservation once
+only after confirmed rollback. Receipt creation and COMMIT are outside the
+retry loop. Only after confirmed commit does the MSA check blob existence,
+re-PUT if needed, and dispatch eligible fallback events.
+
 ## Verification
 
 Run `cargo test --locked -p setjoin-smtp --lib` for envelope, SASL, framing
@@ -227,13 +328,63 @@ Run `cargo nextest run --locked --profile lane -p setjoin-smtp` with the
 assigned disposable PostgreSQL roles and pinned `setjoin-interop-smtp:local`
 image. [Inputs](oracle/) hold peer scripts, SQL and synthetic credentials.
 [Session tests](tests/session.rs) check commands, actual stored bytes, rows,
-audit and notifications. [Submission tests](tests/support/submission_contract.rs)
-cover all 42 scripts, counters, policy, queues, mailbox effects, repeated
-Message-IDs, receipt failures and both COMMIT cuts. The
-[interop test](tests/interop.rs) launches disposable CPython and Postfix
-clients. Verify plaintext and CA-checked TLS, capabilities, relay refusal,
+audit and notifications. [Inbound DATA](tests/support/inbound/mail.rs) checks
+that session byte counts accumulate across envelopes, including CRLF and
+original dots but excluding transparency dots and the terminator.
+
+Run `routing_rechecks_each_address_and_expands_the_whole_envelope` with
+`REQUIRE_DB=1` for stale aliases, duplicate recipients, nested groups and
+vacation suppression. Check that direct routes preserve the initial JIT
+setting. A missing root and a successful vacation expansion must each
+disable JIT in separate worker transactions.
+
+In `suite_misc`, [reducer faults](tests/support/inbound/rejections.rs)
+check SQLSTATE mapping, mailbox order, malformed results and missing receipts.
+Verify the exact reply within the [eight-second peer timeout](tests/support/smtp_peer.rs)
+and no committed mailbox changes, publications, notification intents or
+receipts. Restore the live reducer even after an assertion fails.
+
+[Submission tests](tests/support/submission_contract.rs) cover counters,
+policy, queues, mailbox effects, repeated Message-IDs, receipt failures and
+both COMMIT cuts. [Fixture cleanup](oracle/submission-cleanup.sql) uses replica
+mode only for append-only audit rows. Simulate expiry only for the seeded
+accounts' original 30-day default delete tags. Holds and changed future
+deadlines must still block deletion and roll back the simulated expiry.
+Commit message deletion before removing aliases, mailboxes, users and the
+domain together. Check that both sender and recipient lose their retention
+tags and membership UIDs through normal foreign key cascades.
+
+Run the [cleanup probes](tests/support/submission_cleanup.rs) from `server/`
+with `REQUIRE_DB=1`, `TZ=UTC` and `PGTZ=UTC`. Use a fixture owner with database
+creation privileges and an idle, schema-loaded PG17 `LANE_TEMPLATE_DB` separate
+from the assigned test database. Each probe creates and drops its own lane
+clone, including on assertion failure. Never clear a hold for teardown.
+
+```sh
+cargo test --locked -p setjoin-smtp --test suite_misc -- --test-threads=1 submission::contract::cleanup::
+```
+
+- Run cleanup twice after a domain-only seed and twice after a full seed.
+  Check the unrelated Inbox membership, UID and deadline after every call.
+- Expect `BZ015` separately for a held item alone, a 31-day deadline, a held
+  item with default retention, mailbox litigation hold and an indefinite hold.
+  A clone-local sequence records one attempted expiry of the ordinary companion
+  across rollback. A fresh connection must see the original memberships,
+  deadlines and policies.
+- A domain foreign key refusal (`23503`) must preserve the alias, three
+  mailboxes, five users and domain after the message purge has committed.
+
+`international_subjects_and_recipients_round_trip_through_sent`
+checks folded encoded words and native SMTPUTF8 on one connection, including
+Sent subjects, recipient names and addresses, local delivery, queued recipients
+and stored bytes. The [interop test](tests/interop.rs) launches disposable
+CPython and Postfix clients. Verify plaintext and CA-checked TLS, capabilities, relay refusal,
 dot transparency, authentication results and raw object references for four
 deliveries. Tests remove their own clients and retain the shared image.
+Run [SMTP reservation pgTAP](../../../../sql/tests/smtp_submission_reservation.pg)
+for role isolation, fan-out, Sent policies, approval replay and rollback.
+The [worker pool tests](../../pg/tests/db_scope.rs) check transaction-local
+verification on a single reused backend.
 
 ## S/MIME outbound and decrypt-on-read primitives (`src/smime.rs`, #328/#356)
 

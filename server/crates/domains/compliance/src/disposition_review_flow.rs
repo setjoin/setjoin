@@ -146,7 +146,7 @@ impl Controls<'_> {
         // active mailbox binding, including search holds, as covering the item.
         if self
             .legal_holds
-            .active_for_mailbox(self.key.mailbox_id)
+            .unreleased_for_mailbox_at(self.key.mailbox_id, self.occurred_at_us / 1_000_000)
             .next()
             .is_some()
         {
@@ -591,6 +591,42 @@ mod tests {
                 .to,
             State::Finalized
         );
+    }
+
+    #[test]
+    fn finalization_waits_for_the_recorded_hold_release() {
+        let mut fixture = Fixture::default();
+        let mut review = approved(&fixture.controls());
+        fixture
+            .holds
+            .place(HoldBinding {
+                hold_id: 1,
+                scope: HoldScope {
+                    case_id: 1,
+                    custodian_id: KEY.owner_user_id,
+                    mailbox_id: KEY.mailbox_id,
+                    search_id: Some(9),
+                },
+                placed_at_unix_seconds: 86_400,
+            })
+            .unwrap();
+        let approvals = [10, 11].map(|approver_id| ReleaseApproval {
+            hold_id: 1,
+            approver_id,
+            request_id: 12,
+            approved_at_unix_seconds: 86_400,
+        });
+        fixture.holds.release(1, &approvals, 86_401).unwrap();
+        let mut controls = fixture.controls();
+        controls.occurred_at_us = 86_400_999_999;
+        assert_eq!(
+            review.apply(FIRST, Step::Finalize, &controls),
+            Err(Error::HoldVeto)
+        );
+        controls.occurred_at_us += 1;
+        let receipt = review.apply(FIRST, Step::Finalize, &controls).unwrap();
+        assert_eq!(receipt.to, State::Finalized);
+        assert_eq!(receipt.audit_action, Action::HardDelete);
     }
 
     #[test]

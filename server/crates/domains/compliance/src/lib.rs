@@ -433,6 +433,20 @@ pub fn decode_held_messages(raw: &str) -> Result<Vec<HeldMessage>, StatementFail
     serde_json::from_str::<Vec<HeldMessage>>(raw).map_err(|_| invalid())
 }
 
+fn stored_mailbox_ids(query: &str) -> Result<Vec<i64>, StatementFailure> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StoredQuery {
+        mailbox_ids: Option<Vec<i64>>,
+    }
+    // Derived structs also accept positional arrays, unlike the named JSONB lookups.
+    if !query.trim_start().starts_with('{') {
+        return Err(invalid());
+    }
+    let stored: StoredQuery = serde_json::from_str(query).map_err(|_| invalid())?;
+    Ok(stored.mailbox_ids.unwrap_or_default())
+}
+
 /// Read persisted eDiscovery search metadata and bound results via `AdminReadTx`
 /// on `AdminWorkerPool`.
 pub async fn get_search(
@@ -499,13 +513,7 @@ pub async fn get_search(
     }
     // Read the optional list directly as integers. A malformed stored ID
     // invalidates the search projection before any result rows are emitted.
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct StoredQuery {
-        mailbox_ids: Option<Vec<i64>>,
-    }
-    let stored: StoredQuery = serde_json::from_str(&query).map_err(|_| invalid())?;
-    let ids = stored.mailbox_ids.unwrap_or_default();
+    let ids = stored_mailbox_ids(&query)?;
     if !ids.is_empty() {
         search += &format!(
             ",\"mailboxIds\":{}",
@@ -557,4 +565,21 @@ pub async fn get_search(
     Ok(Some(finish(format!(
         "{{\"results\":{results},\"search\":{search}}}"
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stored_mailbox_ids;
+
+    #[test]
+    fn stored_search_requires_named_mailbox_ids() {
+        for raw in ["[[42]]", "[null]", r#"{"mailboxIds":[42,1.5]}"#] {
+            assert!(stored_mailbox_ids(raw).is_err());
+        }
+        assert_eq!(stored_mailbox_ids("{}").ok(), Some(vec![]));
+        assert_eq!(
+            stored_mailbox_ids(r#"{"mailboxIds":[9223372036854775807]}"#).ok(),
+            Some(vec![i64::MAX])
+        );
+    }
 }

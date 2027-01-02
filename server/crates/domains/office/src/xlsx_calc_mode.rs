@@ -1,6 +1,6 @@
 //! C03 workbook calculation policy. The spreadsheet engine owns dependencies,
-//! dirty propagation and zero-seeded Jacobi sweeps. Office only publishes a
-//! calculation when every circular component has converged.
+//! dirty propagation and workbook-order Gauss-Seidel sweeps. Office publishes
+//! a calculation only when every circular component has converged.
 #![forbid(unsafe_code)]
 
 pub use setjoin_spreadsheet::{CalcMode, IterationSettings, MAX_ITERATIONS};
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn jacobi_uses_largest_change_and_accepts_equality_on_last_sweep() -> Result<(), CalcError> {
+    fn gauss_seidel_accepts_max_change_on_last_sweep() -> Result<(), CalcError> {
         let mut calc = CalculationController::new(Workbook::new())?;
         let a = CellAddr::from_a1("A1")?;
         let b = CellAddr::from_a1("B1")?;
@@ -276,13 +276,36 @@ mod tests {
         calc.set_formula(0, a, "(B1+8)/2")?;
         calc.set_formula(0, b, "A1+0")?;
         calc.set_formula(0, sum, "A1+B1")?;
-        // (0,0) -> (4,0) -> (4,4) -> (6,4). A cached seed would stop earlier.
+        // C03 evaluates B from the new A in each sweep. (0,0) -> (4,4) -> (6,6).
+        let early = calc.calculate_now()?;
+        let [cycle] = early.iterations.as_slice() else {
+            return Err(CalcError::InvalidReport);
+        };
+        assert_eq!(cycle.iterations_run, 2);
+        assert_eq!(cycle.max_delta_observed, 2.0);
+        assert_eq!(
+            calc.cache_state(0, sum),
+            CacheState::Clean(&CellValue::Number(12.0))
+        );
+
+        // (0,0) -> (-3,4) -> (1,6) -> (3,7). B alone meets the tolerance
+        // on sweep two, but A still changes by four.
+        calc.set_formula(0, a, "B1-3")?;
+        calc.set_formula(0, b, "(A1+11)/2")?;
         let report = calc.calculate_now()?;
         let [cycle] = report.iterations.as_slice() else {
             return Err(CalcError::InvalidReport);
         };
         assert_eq!(cycle.iterations_run, 3);
         assert_eq!(cycle.max_delta_observed, 2.0);
+        assert_eq!(
+            calc.cache_state(0, a),
+            CacheState::Clean(&CellValue::Number(3.0))
+        );
+        assert_eq!(
+            calc.cache_state(0, b),
+            CacheState::Clean(&CellValue::Number(7.0))
+        );
         assert_eq!(
             calc.cache_state(0, sum),
             CacheState::Clean(&CellValue::Number(10.0))

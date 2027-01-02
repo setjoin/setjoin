@@ -40,6 +40,14 @@ impl TryFrom<&str> for Codec {
     type Error = GuardError;
 
     fn try_from(name: &str) -> Result<Self, Self::Error> {
+        name.parse()
+    }
+}
+
+impl std::str::FromStr for Codec {
+    type Err = GuardError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name {
             "opus" => Ok(Self::Opus),
             "aac-lc" => Ok(Self::AacLc),

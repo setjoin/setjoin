@@ -61,7 +61,7 @@ task_list_members	COVERED	rls_task_lists.pg	stranger / user GUC=C: sees ZERO ros
 # test exists today, not a proof that ANOTHER tenant's row is denied). Seeded
 # PENDING so the guard is green now; closing one = write the test, flip the row
 # to COVERED above, and it self-verifies from then on.
-ca_signin_log	PENDING	-	-	only a same-tenant append/no-update/no-delete + one INSERT-permission check exist (ca_signin_log.pg); no two-tenant SELECT/GUC denial proof.
+ca_signin_log	COVERED	ca_signin_log.pg	the app cannot read sign-ins for another user	The worker records a foreign sign-in. A scoped app SELECT raises 42501.
 device_enroll_events	PENDING	-	-	only table/column existence checked (device_lockdown_schema.pg); no SET ROLE two-tenant denial test.
 session_revocations	PENDING	-	-	only FORCE-flag + policy-existence checked (session_revocations_runtime_cae_rls.pg); no SET ROLE two-tenant denial test.
 session_activity	PENDING	-	-	only FORCE-flag checked (session_revocations_runtime_cae_rls.pg); no SET ROLE two-tenant denial test.
@@ -431,6 +431,7 @@ coexistence_connectors	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tena
 address_book_lists	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read address_book_lists	V028 denies foreign application access after seeding live rows.
 address_book_policies	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read address_book_policies	V028 denies foreign application access after seeding live rows.
 address_book_policy_assignments	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot see policy assignment	V028 denies foreign application access after seeding live rows.
+address_book_list_members	COVERED	nspi_gal_resolve.pg	application role cannot access address_book_list_members directly	V038 default-denies all direct setjoin_app table access under FORCE RLS.
 journaling_rules	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_rules	V028 denies foreign application access after seeding live rows.
 journaling_envelopes	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_envelopes	V028 denies foreign application access after seeding live rows.
 journaling_dead_letter	COVERED	ex13_17_18_19_routing_abp_journal.pg	foreign tenant cannot read journaling_dead_letter	V028 denies foreign application access after seeding live rows.
@@ -477,3 +478,4 @@ pst_import_deliveries	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied pst_im
 pst_import_job_bindings	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied pst_import_job_bindings	V035 denies application SELECT on seeded worker evidence.
 ews_cutover_heads	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied ews_cutover_heads	V035 denies application SELECT on seeded worker evidence.
 ews_target_write_journal	COVERED	ex13_09_11_ics_eas.pg	foreign tenant denied ews_target_write_journal	V035 denies application SELECT on seeded worker evidence.
+smtp_outbound_claims	COVERED	smtp_outbound_settle.pg	application role cannot read SMTP claims	V036 denies application SELECT on live worker checkpoints under FORCE RLS.

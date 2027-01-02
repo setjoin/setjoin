@@ -19,7 +19,7 @@ use x509_parser::{
     certificate::X509Certificate,
     oid_registry as ids,
     signature_algorithm::RsaSsaPssParams,
-    x509::{AlgorithmIdentifier, SubjectPublicKeyInfo},
+    x509::{AlgorithmIdentifier, SubjectPublicKeyInfo, X509Version},
 };
 
 pub const MAX_CHAIN_LEN: usize = 16;
@@ -174,40 +174,49 @@ impl CaChainDepthGuard {
     }
 }
 
+pub(crate) fn key_cert_sign(cert: &X509Certificate<'_>) -> Result<Option<bool>, Denial> {
+    let Some(ext) = cert
+        .get_extension_unique(&ids::OID_X509_EXT_KEY_USAGE)
+        .map_err(|_| Denial::InvalidCertificate)?
+    else {
+        return Ok(None);
+    };
+    let bits =
+        der::asn1::BitStringRef::from_der(ext.value).map_err(|_| Denial::InvalidCertificate)?;
+    if !(1..=9).contains(&bits.bit_len()) || !bits.bits().any(|set| set) {
+        return Err(Denial::InvalidCertificate);
+    }
+    Ok(Some(bits.bits().nth(5) == Some(true)))
+}
+
 pub(crate) fn check_constraints(
     cert: &X509Certificate<'_>,
     ca_below: Option<usize>,
 ) -> Result<(), Denial> {
+    if cert.version() != X509Version::V3 && !cert.extensions().is_empty() {
+        return Err(Denial::InvalidCertificate);
+    }
     // Decode the entire extension. A malformed constraint must never look
     // like an absent (unlimited) pathLenConstraint.
     let extension = cert
         .get_extension_unique(&ids::OID_X509_EXT_BASIC_CONSTRAINTS)
         .map_err(|_| Denial::InvalidCertificate)?;
     let (ca, limit) = match extension {
-        None => (false, None),
+        None => (None, None),
         Some(ext) => AnyRef::from_der(ext.value)
             .and_then(|seq| {
-                seq.sequence(|r| {
-                    Ok((
-                        Option::<bool>::decode(r)?.unwrap_or(false),
-                        Option::<u32>::decode(r)?,
-                    ))
-                })
+                seq.sequence(|r| Ok((Option::<bool>::decode(r)?, Option::<u32>::decode(r)?)))
             })
             .map_err(|_| Denial::InvalidCertificate)?,
     };
-    let usage = cert.key_usage().map_err(|_| Denial::InvalidCertificate)?;
+    let signing = key_cert_sign(cert)?;
     let Some(depth) = ca_below else {
-        return if ca || limit.is_some() || usage.is_some_and(|u| u.value.key_cert_sign()) {
-            Err(Denial::InvalidLeaf)
-        } else {
-            Ok(())
-        };
+        if ca.is_some() || limit.is_some() || signing == Some(true) {
+            return Err(Denial::InvalidLeaf);
+        }
+        return Ok(());
     };
-    if !ca
-        || !extension.is_some_and(|ext| ext.critical)
-        || usage.is_some_and(|u| !u.value.key_cert_sign())
-    {
+    if ca != Some(true) || !extension.is_some_and(|ext| ext.critical) || signing == Some(false) {
         return Err(Denial::InvalidIssuer);
     }
     let depth = u32::try_from(depth).map_err(|_| Denial::PathLengthExceeded)?;
@@ -300,15 +309,7 @@ fn strong_signature(algorithm: &AlgorithmIdentifier<'_>) -> bool {
                 .mask_gen_algorithm()
                 .is_ok_and(|mask| mask.mgf == oid! {1.2.840.113549.1.1.8} && mask.hash == *hash);
     }
-    [
-        ids::OID_PKCS1_SHA256WITHRSA,
-        ids::OID_PKCS1_SHA384WITHRSA,
-        ids::OID_PKCS1_SHA512WITHRSA,
-        ids::OID_SIG_ECDSA_WITH_SHA256,
-        ids::OID_SIG_ECDSA_WITH_SHA384,
-        ids::OID_SIG_ECDSA_WITH_SHA512,
-    ]
-    .contains(&algorithm.algorithm)
+    crate::key_usage_constraint_guard::sha2_rsa_pkcs1_or_ecdsa(algorithm)
 }
 
 #[cfg(test)]
@@ -391,8 +392,12 @@ mod tests {
 
     impl Fixture {
         fn der(&self) -> Vec<u8> {
+            self.der_with_version(2)
+        }
+
+        fn der_with_version(&self, version: u8) -> Vec<u8> {
             let tbs = seq(&[
-                &explicit(0, &2u8.to_der().unwrap()),
+                &explicit(0, &version.to_der().unwrap()),
                 &self.subject.to_der().unwrap(),
                 &self.signature,
                 &name(self.issuer),
@@ -505,6 +510,61 @@ mod tests {
     }
 
     #[test]
+    fn legacy_extension_parsing_does_not_authorize_ca_constraints() {
+        let mut chain = path(2);
+        let leaf = chain[0].der();
+        for version in [0, 1] {
+            let root = chain[1].der_with_version(version);
+            let good = evidence(&root);
+            let mut guard = CaChainDepthGuard::new(good.anchor.clone());
+            assert_eq!(
+                guard.check(&good, &[&leaf, &root], POLICY, START),
+                Err(Denial::InvalidCertificate)
+            );
+        }
+        chain[1].extensions = ca(None).repeat(2);
+        assert!(crate::certificate::accepts_der(
+            &chain[1].der_with_version(0)
+        ));
+    }
+
+    #[test]
+    fn key_usage_requires_one_nonempty_bit_string_at_every_depth() {
+        for index in 0..3 {
+            let usage = if index == 0 {
+                [3, 2, 7, 128]
+            } else {
+                [3, 2, 2, 4]
+            };
+            let with_usage = |value: &[u8]| {
+                let mut chain = path(3);
+                chain[index]
+                    .extensions
+                    .extend(extension("2.5.29.15", value));
+                check(&chain, START)
+            };
+            assert_eq!(with_usage(&usage), Ok(()));
+            assert_eq!(
+                with_usage(&usage.repeat(2)),
+                Err(Denial::InvalidCertificate)
+            );
+            assert_eq!(with_usage(&[3, 2, 0, 0]), Err(Denial::InvalidCertificate));
+            assert_eq!(
+                with_usage(&[3, 3, 6, usage[3], 0x40]),
+                Err(Denial::InvalidCertificate)
+            );
+        }
+    }
+
+    #[test]
+    fn leaf_basic_constraints_must_omit_default_false() {
+        let mut chain = path(2);
+        assert_eq!(check(&chain, START), Ok(()));
+        chain[0].extensions = extension("2.5.29.19", &seq(&[&false.to_der().unwrap()]));
+        assert_eq!(check(&chain, START), Err(Denial::InvalidLeaf));
+    }
+
+    #[test]
     fn malformed_constraints_are_never_unlimited() {
         for extensions in [
             [ca(None), ca(Some(0))].concat(),
@@ -564,6 +624,26 @@ mod tests {
     }
 
     #[test]
+    fn signature_parameters_are_checked_at_every_depth() {
+        let rsa = id("1.2.840.113549.1.1.11");
+        let ec = id("1.2.840.10045.4.3.2");
+        for index in 0..3 {
+            let mut chain = path(3);
+            for algorithm in [seq(&[&rsa]), seq(&[&rsa, b"\x05\x00"]), seq(&[&ec])] {
+                chain[index].signature = algorithm;
+                assert_eq!(check(&chain, START), Ok(()));
+            }
+            for algorithm in [seq(&[&rsa, b"\x02\x01\x01"]), seq(&[&ec, b"\x05\x00"])] {
+                chain[index].signature = algorithm;
+                assert_eq!(
+                    check(&chain, START),
+                    Err(Denial::WeakOrUnsupportedSignature)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pss_must_override_both_sha1_defaults() {
         let mut chain = path(2);
         let pss = id("1.2.840.113549.1.1.10");
@@ -596,6 +676,38 @@ mod tests {
         let weak = p224::SecretKey::from_slice(&[1; 28]).unwrap().public_key();
         chain[0].spki = ec("1.3.132.0.33", weak.to_sec1_point(false).as_bytes());
         assert_eq!(check(&chain, START), Err(Denial::WeakOrUnsupportedKey));
+    }
+
+    #[test]
+    fn validity_requires_exactly_two_whole_second_utc_times() {
+        let mut chain = path(2);
+        let after = tagged(Tag::GeneralizedTime, b"20500101000000Z");
+        chain[0].dates = seq(&[BEFORE, &after]);
+        assert_eq!(check(&chain, START), Ok(()));
+        for dates in [
+            seq(&[BEFORE, AFTER, &after]),
+            seq(&[&tagged(Tag::UtcTime, b"2301010000Z"), AFTER]),
+            seq(&[BEFORE, &tagged(Tag::GeneralizedTime, b"20500101000000.5Z")]),
+        ] {
+            chain[0].dates = dates;
+            assert_eq!(check(&chain, START), Err(Denial::InvalidCertificate));
+        }
+    }
+
+    #[test]
+    fn san_requires_one_extension_value_and_one_general_names_sequence() {
+        let mut chain = path(2);
+        let san = seq(&[b"\x82\x0cmail.example"]);
+        chain[0].extensions = extension("2.5.29.17", &san);
+        assert_eq!(check(&chain, START), Ok(()));
+        let value = tagged(Tag::OctetString, &san);
+        for malformed in [
+            extension("2.5.29.17", &san.repeat(2)),
+            seq(&[&id("2.5.29.17"), &value, &value]),
+        ] {
+            chain[0].extensions = malformed;
+            assert_eq!(check(&chain, START), Err(Denial::InvalidCertificate));
+        }
     }
 
     #[test]

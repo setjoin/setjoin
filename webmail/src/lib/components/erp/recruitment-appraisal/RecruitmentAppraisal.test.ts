@@ -97,6 +97,34 @@ describe('RecruitmentAppraisal preview', () => {
 		await expectFreshDraft();
 	});
 
+	it('consumes a checked draft once even if focus restoration triggers a second check', async () => {
+		const onPreview = vi.fn<(intent: ReviewIntent) => void>();
+		render(RecruitmentAppraisal, { ...props, onPreview });
+		await enterDraft();
+		const check = screen.getByRole('button', { name: 'Check review' });
+		const trigger = screen.getByRole('button', { name: 'Close Alex Taylor' });
+		const recheck = vi.fn(() => check.click());
+		check.focus();
+		trigger.addEventListener('focus', recheck, { once: true });
+		await fireEvent.click(check);
+		expect(trigger).toHaveFocus();
+		expect(recheck).toHaveBeenCalledTimes(1);
+		expect(onPreview).toHaveBeenCalledTimes(1);
+		await expectFreshDraft();
+	});
+
+	it('clears manager feedback and completion when the appraisal changes employee', async () => {
+		const { rerender } = render(RecruitmentAppraisal, { ...props });
+		await fireEvent.click(screen.getByRole('button', { name: 'Review Robin Chen' }));
+		await fireEvent.change(screen.getByLabelText('Next stage'), { target: { value: 'completed' } });
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Unsent review' } });
+		await rerender({ ...props, records: [{ ...appraisal, employeeId: 'employee-c', name: 'Sam Lee' }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Review Sam Lee' }));
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		expect(screen.getByLabelText('Next stage')).toHaveValue('');
+	});
+
 	it('keeps manager feedback separate from the employee view and proposal', async () => {
 		const onPreview = vi.fn<(intent: ReviewIntent) => void>();
 		const { rerender, container } = render(RecruitmentAppraisal, { ...props, onPreview });

@@ -411,14 +411,22 @@ assert_contains "$WORK/setjoind.service" "Environment=CONFIG_PATH=/etc/setjoin/s
 assert_not_contains "$WORK/setjoind.service" "db-credentials" "schema credentials excluded"
 assert_not_contains "$WORK/setjoind.service" "auth/login" "readiness sends no credential request"
 mkdir -p "$WORK/auth-env-test"
+auth_dir="$WORK/auth-env-test"
+ed_pin='11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo'
+ml_pin=$(python3 -c 'import base64; print(base64.b64encode(b"\xfb\xff" * 976).decode().rstrip("="))')
 cat > "$WORK/auth-env-test/config.env" <<'ENV'
 JWT_SECRET=fixture-auth-secret
 DB_DSN=postgres://setjoin_app:apppw@127.0.0.1:5432/mailserver
+BACKUP_SIGNING_KEY_FILE=/etc/setjoin/backup-signing-key
+BACKUP_SIGNING_KEY=inline-key-must-stay-out
+BACKUP_ALLOW_UNSIGNED_LEGACY=true
 ENV
+printf 'BACKUP_TRUSTED_PUBLIC_KEY=%s\nBACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY="%s"\n' "$ed_pin" "$ml_pin" >>"$auth_dir/config.env"
 cat > "$WORK/auth-env-test/db-credentials.env" <<'ENV'
 DB_WORKER_DSN=postgres://setjoin_worker:workerpw@127.0.0.1:5432/mailserver
 DB_OWNER_DSN=postgres://mail:ownerpw@127.0.0.1:5432/mailserver
 DB_DIRECT_OWNER_DSN=postgres://mail:ownerpw@127.0.0.1:5432/mailserver
+BACKUP_TRUSTED_PUBLIC_KEY=wrong-namespace
 ENV
 chmod 0600 "$WORK/auth-env-test/db-credentials.env"
 render_setjoind_auth_env "$WORK/auth-env-test/auth.env" "$WORK/auth-env-test/config.env" "$WORK/auth-env-test/db-credentials.env"
@@ -428,6 +436,15 @@ assert_contains "$WORK/auth-env-test/auth.env" "DB_WORKER_DSN=postgres://setjoin
 assert_not_contains "$WORK/auth-env-test/auth.env" "DB_OWNER_DSN" "auth.env never exposes DB_OWNER_DSN"
 assert_not_contains "$WORK/auth-env-test/auth.env" "DB_DIRECT_OWNER_DSN" "auth.env never exposes DB_DIRECT_OWNER_DSN"
 assert_not_contains "$WORK/auth-env-test/auth.env" "AUTHSERVER_GO_UPSTREAM" "auth.env never emits AUTHSERVER_GO_UPSTREAM"
+assert_contains "$auth_dir/auth.env" "BACKUP_SIGNING_KEY_FILE=/etc/setjoin/backup-signing-key" "private backup signer path"
+assert_not_contains "$auth_dir/auth.env" "inline-key-must-stay-out" "no inline signing key"
+assert_not_contains "$auth_dir/auth.env" "BACKUP_ALLOW_UNSIGNED_LEGACY" "no unsigned backup override"
+assert_not_contains "$auth_dir/auth.env" "wrong-namespace" "database credentials cannot set backup pins"
+if [ "$(config_env_value "$auth_dir/auth.env" BACKUP_TRUSTED_PUBLIC_KEY)" != "$ed_pin" ] ||
+   [ "$(config_env_value "$auth_dir/auth.env" BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY)" != "$ml_pin" ]; then
+  printf 'FAIL - backup public pins changed during private projection\n'
+  fail=1
+fi
 _auth_mode="$(stat -c %a "$WORK/auth-env-test/auth.env")"
 if [ "$_auth_mode" = "600" ]; then
   printf 'ok   - %s\n' "auth.env mode is 0600"
@@ -450,6 +467,33 @@ if render_setjoind_auth_env "$WORK/auth-env-test/bad-link.env" "$WORK/auth-env-t
 else
   printf 'ok   - %s\n' "render_setjoind_auth_env refuses symlinked credential file"
 fi
+cp "$auth_dir/auth.env" "$auth_dir/prior.env"
+ln -s "$auth_dir/config.env" "$auth_dir/config.link"
+if render_setjoind_auth_env "$auth_dir/auth.env" "$auth_dir/config.link" "$auth_dir/db-credentials.env" 2>/dev/null; then
+  printf 'FAIL - accepted symlinked backup config\n'
+  fail=1
+fi
+cmp "$auth_dir/auth.env" "$auth_dir/prior.env"
+# Both formats use canonical standard base64. Reject truncation, padding,
+# zero keys, nonzero unused bits and bad characters without publishing either pin.
+zero_ed=$(python3 -c 'print("A" * 43)')
+zero_ml=$(python3 -c 'print("A" * 2603)')
+for bad_pin in "" "$zero_ed" "$zero_ml" "$ed_pin=" "${ed_pin%?}" "${ed_pin%?}p" "${ml_pin%?}!" "${ml_pin%?}x"; do
+  printf 'BACKUP_TRUSTED_PUBLIC_KEY=%s\nBACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY=%s\n' "$ed_pin" "$bad_pin" >"$auth_dir/bad.env"
+  if render_setjoind_auth_env "$auth_dir/auth.env" "$auth_dir/bad.env" "$auth_dir/db-credentials.env" 2>"$auth_dir/error"; then
+    printf 'FAIL - accepted malformed backup pin\n'
+    fail=1
+  fi
+  cmp "$auth_dir/auth.env" "$auth_dir/prior.env"
+  if [ -n "$bad_pin" ] && grep -Fq -- "$bad_pin" "$auth_dir/error"; then
+    printf 'FAIL - invalid backup setting echoed in diagnostic\n'
+    fail=1
+  fi
+done
+grep -v '^BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY=' "$auth_dir/config.env" >"$auth_dir/rotated.env"
+render_setjoind_auth_env "$auth_dir/auth.env" "$auth_dir/rotated.env" "$auth_dir/db-credentials.env"
+assert_not_contains "$auth_dir/auth.env" 'BACKUP_PREVIOUS_TRUSTED_PUBLIC_KEY' "retired pin removed on refresh"
+assert_contains "$auth_dir/auth.env" "$ed_pin" "restore pin survives previous pin retirement"
 
 # ── Case 15: render_sfu_unit — INSTALL_DIR + LIVEKIT_YAML (default + override) ──
 render_sfu_unit "$SFU_UNIT_TMPL" "$WORK/setjoin-sfu.service"

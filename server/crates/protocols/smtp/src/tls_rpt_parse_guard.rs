@@ -264,19 +264,31 @@ impl Policy {
         if !domain(&self.policy_domain)?.eq_ignore_ascii_case(expected) {
             return Err(Rejection::WrongDomain);
         }
-        match self.policy_type.as_str() {
-            "no-policy-found" if self.policy_string.is_empty() && self.mx_host.is_empty() => Ok(()),
-            "sts" | "tlsa" if !self.policy_string.is_empty() => {
-                if !self.policy_string.iter().all(|line| valid_text(line)) {
-                    return Err(Rejection::InvalidReport);
-                }
-                for mx in &self.mx_host {
-                    domain(mx.strip_prefix("*.").unwrap_or(mx))?;
-                }
-                Ok(())
+        validate_policy_fields(&self.policy_type, &self.policy_string, &self.mx_host)
+    }
+}
+
+pub(crate) fn validate_policy_fields(
+    kind: &str,
+    lines: &[String],
+    hosts: &[impl AsRef<str>],
+) -> Result<(), Rejection> {
+    if lines.len() > MAX_POLICY_LINES || hosts.len() > MAX_MX_HOSTS {
+        return Err(Rejection::InvalidReport);
+    }
+    match kind {
+        "no-policy-found" if lines.is_empty() && hosts.is_empty() => Ok(()),
+        "sts" | "tlsa" if !lines.is_empty() => {
+            if !lines.iter().all(|line| valid_text(line)) {
+                return Err(Rejection::InvalidReport);
             }
-            _ => Err(Rejection::InvalidReport),
+            for mx in hosts {
+                let mx = mx.as_ref();
+                domain(mx.strip_prefix("*.").unwrap_or(mx))?;
+            }
+            Ok(())
         }
+        _ => Err(Rejection::InvalidReport),
     }
 }
 

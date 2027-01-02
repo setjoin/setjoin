@@ -25,10 +25,11 @@
 
 <script lang="ts">
 	import { getAbortSignal, getContext, untrack } from 'svelte';
+	import { derived as deriveStore } from 'svelte/store';
 	import { EmptyState } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
-	import { authGeneration, user } from '$lib/stores/auth';
+	import { authenticated, authGeneration, authInitializing, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 	const copy = $derived({
@@ -53,14 +54,34 @@
 	}[$locale]);
 
 	const host = getContext<MeetRecordingsHost | undefined>(MEET_RECORDINGS);
-	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
-		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('meet'));
-	const owner = $derived(allowed && $user
+	// Even a recheck completed between renders must retire the previous publisher.
+	const access = deriveStore([authInitializing, authenticated, sessionResolved], ([initializing, signedIn, resolved]) => ({
+		checking: initializing || (signedIn && !resolved),
+		ready: !initializing && signedIn && resolved
+	}));
+	const checking = $derived($access.checking);
+	const owner = $derived($access.ready && $user && $user.accountType !== 'guest'
+		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('meet')
 		? { user: $user, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision }
 		: null);
+	const allowed = $derived(owner !== null);
 	// Undefined until the host publishes. A published null withdraws access.
 	let view = $state.raw<RecordingView | null>();
+	let playbackKey = $state(Symbol());
 	let loginEnded = $state(false);
+
+	const active = $derived.by(() => {
+		if (!owner || !view || view.deck?.presentation?.enabled !== true ||
+			(view.deck.revoked !== undefined && view.deck.revoked !== false)) return null;
+		const status = view.deck.presentation.checkpoint?.status;
+		if (status !== 'ACTIVE' && status !== 'DEGRADED') return null;
+		const player = view.timeline;
+		if (!Number.isSafeInteger(view.recordingId) || view.recordingId <= 0 ||
+			!player || !Number.isSafeInteger(player.durationUs) || player.durationUs <= 0 ||
+			!Number.isSafeInteger(player.currentUs) || player.currentUs < 0 || player.currentUs > player.durationUs ||
+			!Array.isArray(player.cues) || typeof player.onSeek !== 'function') return null;
+		return view;
+	});
 
 	$effect.pre(() => {
 		const scope = owner;
@@ -78,8 +99,14 @@
 		}, { once: true, signal: getAbortSignal() });
 		if (!host) return;
 		try {
+			let prevKey: number | undefined;
 			untrack(() => host(scope, signal, (next) => {
-				if (!signal.aborted && owner === scope) view = next;
+				if (signal.aborted || owner !== scope) return;
+				view = next ? { ...next } : null;
+				// A withdrawal and regrant can arrive before the next render.
+				const id = untrack(() => active?.recordingId);
+				if (id !== prevKey) playbackKey = Symbol();
+				prevKey = id;
 			}));
 		} catch {
 			controller.abort();
@@ -88,25 +115,14 @@
 		return () => controller.abort();
 	});
 
-	const active = $derived.by(() => {
-		if (!owner || !view || view.deck?.revoked || !view.deck?.presentation?.enabled) return null;
-		const status = view.deck.presentation.checkpoint?.status;
-		if (status !== 'ACTIVE' && status !== 'DEGRADED') return null;
-		const player = view.timeline;
-		if (!Number.isSafeInteger(view.recordingId) || view.recordingId <= 0 ||
-			!player || !Number.isSafeInteger(player.durationUs) || player.durationUs <= 0 ||
-			!Number.isSafeInteger(player.currentUs) || player.currentUs < 0 || player.currentUs > player.durationUs ||
-			!Array.isArray(player.cues) || typeof player.onSeek !== 'function') return null;
-		return view;
-	});
-	const denied = $derived($sessionResolved && (!allowed || loginEnded || (view !== undefined && !active)));
+	const denied = $derived(!checking && (!allowed || loginEnded || (view !== undefined && !active)));
 </script>
 
 <h1 class="sr-only">{copy.title}</h1>
 <div class="recordings">
-	<div role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
+	<div role="status" aria-atomic="true" aria-busy={checking}>
 		{#if !active && !denied}
-			<EmptyState icon="Video" title={$sessionResolved ? copy.unavailable : copy.checking}
+			<EmptyState icon="Video" title={checking ? copy.checking : copy.unavailable}
 				description={allowed ? copy.detail : undefined} />
 		{/if}
 	</div>
@@ -117,7 +133,7 @@
 	</div>
 	{#if active}
 		{#key owner}
-			{#key active.recordingId}
+			{#key playbackKey}
 				<MeetOfficeDeckPresenter {...active.deck} />
 				<MeetRecordingCueTimeline {...active.timeline} />
 			{/key}

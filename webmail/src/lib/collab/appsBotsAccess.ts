@@ -1,4 +1,6 @@
 // G20 Stage 0. Synthetic observations only. No installation, I/O or live authority.
+import { SvelteSet } from 'svelte/reactivity';
+
 const surfaces = {
 	tab: { exit: 'close-tab', actions: ['open', 'read', 'write'] },
 	bot: { exit: 'remove-bot', actions: ['open', 'read', 'post', 'subscribe', 'deliver'] },
@@ -79,7 +81,7 @@ function validActions(actions: readonly AppAction[], allowed: readonly AppAction
 	for (const action of actions) {
 		if (!allowed.includes(action)) return false;
 	}
-	return new Set(actions).size === actions.length;
+	return new SvelteSet(actions).size === actions.length;
 }
 
 function validManifest(manifest: AppManifest): boolean {
@@ -89,7 +91,7 @@ function validManifest(manifest: AppManifest): boolean {
 		return false;
 	}
 
-	const seen = new Set<Surface>();
+	const seen = new SvelteSet<Surface>();
 	for (const entry of manifest.entries) {
 		if (!entry || typeof entry.surface !== 'string' || !Object.hasOwn(surfaces, entry.surface)
 			|| seen.has(entry.surface)) return false;

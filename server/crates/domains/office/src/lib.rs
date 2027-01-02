@@ -115,6 +115,13 @@ pub mod xlsx_web_func_policy;
 pub mod xlsx_what_if_verify;
 pub use sql::SQL_CONTRACTS;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod docx_fixture;
+#[cfg(test)]
+#[path = "../tests/support/deck.rs"]
+mod pptx_fixture;
+
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::{
@@ -122,7 +129,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, ReadWrite, Rejection, Row, StatementFailure, UserTx};
 use sha2::{Digest as _, Sha256};
 
 pub fn token_hash(token: &str) -> String {
@@ -147,6 +154,16 @@ impl Launch {
         self.0["actorUserId"]
             .as_i64()
             .and_then(|id| ActorId::new(id).ok())
+    }
+
+    // Unknown modes must never fall back to space-wide registration.
+    fn chunk_acl(&self) -> Option<(bool, i64)> {
+        let epoch = self["aclEpoch"].as_i64().filter(|n| *n >= 0)?;
+        match self["aclMode"].as_str()? {
+            "acl" => Some((true, epoch)),
+            "legacy" | "shadow" => Some((false, epoch)),
+            _ => None,
+        }
     }
 }
 
@@ -184,6 +201,36 @@ fn decode(rows: &[Row]) -> Result<Value, StatementFailure> {
     let [row] = rows else { return Err(invalid()) };
     let raw: &str = row.try_get(0).map_err(|_| invalid())?;
     serde_json::from_str(raw).map_err(|_| invalid())
+}
+
+// Registration holds the space row FOR SHARE. A Drive-level duplicate
+// neither advances this sequence nor consumes the staged upload claims.
+async fn change_seq(
+    tx: &mut UserTx<ReadWrite>,
+    actor: ActorId,
+    launch: &str,
+) -> Result<i64, StatementFailure> {
+    let rows = tx
+        .query_contract(&sql::DOCX_CHANGE_SEQ, &[&actor.get(), &launch])
+        .await?;
+    rows.first()
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())
+}
+
+// Only an acknowledged, explicitly requested rollback can reveal the
+// earlier commit. A lost connection while rolling back stays Unknown.
+fn finish_save<T>(
+    outcome: CommandOutcome<T, StatementFailure>,
+    replay: Option<T>,
+) -> CommandOutcome<T, StatementFailure> {
+    match (outcome, replay) {
+        (CommandOutcome::RolledBack(Rejection::Body(_)), Some(receipt)) => {
+            CommandOutcome::Committed(receipt)
+        }
+        (other, _) => other,
+    }
 }
 
 pub async fn wopi_enabled(factory: &TxFactory) -> Result<bool, StatementFailure> {
@@ -231,6 +278,9 @@ pub async fn lock(
     old: Option<&str>,
     id: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
+    if p.actor_user_id() != Some(user.user()) {
+        return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+    }
     let launch = p["launchId"].as_str().unwrap_or("");
     let hash = token_hash(token);
     let env = user_envelope(user.user(), user.generation(), id);
@@ -261,11 +311,23 @@ where
     F: FnOnce(String) -> Fut + Send,
     Fut: std::future::Future<Output = Result<(), StatementFailure>> + Send,
 {
+    // Promotion precedes registration and cannot be rolled back by the reducer.
+    if p.actor_user_id() != Some(user.user())
+        || p["canWrite"] != true
+        || !(1..=4 * 1024 * 1024).contains(&size)
+        || sha.len() != 64
+        || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+    }
+    let (Some(space), Some(node), Some((acl, epoch))) = (
+        p["spaceId"].as_i64().filter(|n| *n > 0),
+        p["fileNodeId"].as_i64().filter(|n| *n > 0),
+        p.chunk_acl(),
+    ) else {
+        return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+    };
     let actor = user.user().get();
-    let space = p["spaceId"].as_i64().unwrap_or(0);
-    let node = p["fileNodeId"].as_i64().unwrap_or(0);
-    let epoch = p["aclEpoch"].as_i64().unwrap_or(0);
-    let acl = p["aclMode"] == "acl";
     let env = user_envelope(user.user(), user.generation(), id);
     factory
         .run_user_effect_write(user, &env, deadline(), async move |tx| {
@@ -313,6 +375,9 @@ pub async fn save(
     s: Save<'_>,
     id: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
+    if p.actor_user_id() != Some(user.user()) {
+        return CommandOutcome::RolledBack(Rejection::Body(invalid()));
+    }
     let launch = p["launchId"].as_str().unwrap_or("");
     let hash = token_hash(s.token);
     let base = p["versionId"].as_i64().unwrap_or(0);

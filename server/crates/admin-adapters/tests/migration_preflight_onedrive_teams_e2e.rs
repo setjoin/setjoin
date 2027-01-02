@@ -19,8 +19,8 @@ use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_mailboxes::{
     exchange_estate_facts,
     migration_preflight::{
-        verify, Blocker, Counts, Denial, Disposition, Evidence, Inventory, ItemKey, Mapping,
-        Observation, OneDriveState, Scope, SkipReason, SourceItem, TeamsState, Workload,
+        verify, Blocker, Counts, Denial, Disposition, Evidence, Inventory, ItemKey, Manifest,
+        Mapping, Observation, OneDriveState, Scope, SkipReason, SourceItem, TeamsState, Workload,
     },
     permission_migrator::MailboxGrant::{Read, SendAs, SendOnBehalf},
     write_fence::FenceScope,
@@ -95,6 +95,21 @@ async fn only_global_pipeline_can_account_for_the_pinned_inventory() -> Result<(
             assert_eq!(entry.owner_source_id, item.owner_source_id);
             assert_eq!(entry.disposition, expected);
         }
+        check_independent_workloads(&user, &admin, scope);
+
+        // A single workload is incomplete when the pinned inventory includes both.
+        for workload in [Workload::OneDrive, Workload::Teams] {
+            let partial: Vec<_> = rows
+                .iter()
+                .copied()
+                .filter(|row| row.item.key.workload == workload)
+                .collect();
+            assert_eq!(
+                verify(&user, &admin, input, &partial).unwrap_err(),
+                Denial::InventoryMismatch
+            );
+        }
+        assert_same_manifest(&manifest, &verify(&user, &admin, input, &rows).unwrap());
         check_rejections(&user, &admin, input, &rows);
 
         // Narrow the same live assignment and mint a fresh principal.
@@ -217,6 +232,112 @@ fn inventory_cases(scope: Scope) -> [(SourceItem, Evidence, Disposition); 16] {
         teams(7, 12, History::Unsupported, Unmigratable(Unsupported)),
         teams(8, 14, History::Collected, Unmigratable(UnmappedOwner)),
     ]
+}
+
+fn assert_same_manifest(first: &Manifest, retry: &Manifest) {
+    assert!(retry.scope() == first.scope());
+    assert_eq!(retry.targets(), first.targets());
+    assert_eq!(retry.counts(), first.counts());
+    assert_eq!(retry.entries().len(), first.entries().len());
+    for (key, entry) in first.entries() {
+        let actual = retry.entries()[key];
+        assert_eq!(actual.owner_source_id, entry.owner_source_id);
+        assert_eq!(actual.disposition, entry.disposition);
+    }
+}
+
+fn check_independent_workloads(user: &UserPrincipal, admin: &AdminPrincipal, scope: Scope) {
+    struct Snapshot {
+        mapping: Mapping<'static>,
+        items: [SourceItem; 3],
+        rows: [Observation; 3],
+        expected: [Disposition; 3],
+    }
+
+    let [drive, teams] = [
+        (72, Workload::OneDrive, 11, 101),
+        (73, Workload::Teams, 12, 102),
+    ]
+    .map(|(manifest_id, workload, source_id, target_id)| {
+        let scope = Scope {
+            manifest_id,
+            ..scope
+        };
+        let mapping = directory(scope)
+            .into_iter()
+            .find(|pair| pair.source_id == source_id)
+            .unwrap();
+        assert_eq!(mapping.target.get(), target_id);
+        // Reuse the fixed dispositions for keys 1–3 under the new manifest ID.
+        let cases = inventory_cases(scope);
+        let selected = [1, 2, 3].map(|id| {
+            let key = ItemKey { workload, id };
+            *cases.iter().find(|(item, _, _)| item.key == key).unwrap()
+        });
+        let mut rows = selected.map(|(item, evidence, _)| Observation { item, evidence });
+        rows.reverse();
+        Snapshot {
+            mapping,
+            items: selected.map(|(item, _, _)| item),
+            rows,
+            expected: selected.map(|(_, _, expected)| expected),
+        }
+    });
+
+    let submit = |snapshot: &Snapshot, rows: &[Observation]| {
+        let input = Inventory {
+            scope: snapshot.mapping.scope,
+            mappings: std::slice::from_ref(&snapshot.mapping),
+            items: &snapshot.items,
+        };
+        verify(user, admin, input, rows)
+    };
+    let check = |snapshot: &Snapshot| {
+        let report = submit(snapshot, &snapshot.rows).unwrap();
+        let pair = snapshot.mapping;
+        assert!(report.scope() == pair.scope);
+        assert_eq!(
+            report.targets(),
+            &BTreeMap::from([(pair.source_id, pair.target)])
+        );
+        assert_eq!(
+            report.counts(),
+            Counts {
+                eligible: 1,
+                skipped: 1,
+                unmigratable: 1,
+            }
+        );
+        assert_eq!(report.entries().len(), 3);
+        for (item, expected) in snapshot.items.into_iter().zip(snapshot.expected) {
+            let entry = report.entries()[&item.key];
+            assert_eq!(entry.owner_source_id, pair.source_id);
+            assert_eq!(entry.disposition, expected);
+        }
+        report
+    };
+
+    let teams_report = check(&teams);
+    let mut bad_drive = drive.rows;
+    bad_drive[2].evidence = Evidence::Teams(TeamsState::Collected);
+    assert_eq!(
+        submit(&drive, &bad_drive).unwrap_err(),
+        Denial::WrongWorkload
+    );
+    assert_same_manifest(&teams_report, &check(&teams));
+
+    let drive_report = check(&drive);
+    let mut bad_teams = teams.rows;
+    bad_teams[2].evidence = Evidence::OneDrive(OneDriveState::Live);
+    assert_eq!(
+        submit(&teams, &bad_teams).unwrap_err(),
+        Denial::WrongWorkload
+    );
+    assert_same_manifest(&drive_report, &check(&drive));
+
+    let mut restored = teams.rows;
+    restored.reverse();
+    assert_same_manifest(&teams_report, &submit(&teams, &restored).unwrap());
 }
 
 fn check_rejections(

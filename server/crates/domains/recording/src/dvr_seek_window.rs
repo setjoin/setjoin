@@ -99,15 +99,21 @@ impl DvrSeekWindow {
                 .authority
                 .check_current(current.fence.authority)
                 .is_err()
-            || current.fence.hold != LegalHold::Clear
             || current.participant.actor != self.authority.actor
+        {
+            return Err(SeekError::Unauthorized);
+        }
+
+        // Keep valid withdrawals across denials without disclosing timeline errors.
+        let advance = self.advance(current.window_us, current.consent_gaps);
+        if current.fence.hold != LegalHold::Clear
             || !current.participant.may_view
             || current.participant.consent != Consent::Granted
         {
             return Err(SeekError::Unauthorized);
         }
 
-        self.advance(current.window_us, current.consent_gaps)?;
+        advance?;
         let live_edge_pts_us = self
             .window_us
             .end
@@ -292,6 +298,28 @@ mod tests {
         assert_eq!(seek(from_ref(&(10..20))), Err(SeekError::ConsentGap));
         assert_eq!(seek(&[]), Err(SeekError::RedactionRegression));
         Ok(())
+    }
+
+    #[test]
+    fn hold_release_cannot_reopen_media_withdrawn_during_the_hold() {
+        let mut dvr = evaluator();
+        let gap = 12..14;
+        let mut held = snapshot(10..20, from_ref(&gap));
+        held.fence.hold = LegalHold::Active;
+        assert_eq!(
+            dvr.evaluate(PtsUs(12), |_| Some(held)),
+            Err(SeekError::Unauthorized)
+        );
+        assert_eq!(
+            dvr.evaluate(PtsUs(12), |_| Some(snapshot(10..20, &[]))),
+            Err(SeekError::RedactionRegression)
+        );
+        let released = |_| Some(snapshot(10..20, from_ref(&gap)));
+        assert_eq!(
+            dvr.evaluate(PtsUs(12), released),
+            Err(SeekError::ConsentGap)
+        );
+        assert!(dvr.evaluate(PtsUs(14), released).is_ok());
     }
 
     #[test]

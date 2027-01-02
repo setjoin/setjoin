@@ -215,6 +215,18 @@ impl OfflinePostureGuard {
         Ok(policy)
     }
 
+    fn check_live(&mut self, live: Option<Live>, now: i64) -> Result<(), Denial> {
+        let live = live.ok_or(Denial::Unavailable)?;
+        self.observe(live)?;
+        if live.checked_at != now
+            || live.revocation_watermark < 0
+            || live.password_changed_at.is_some_and(|at| at < 0)
+        {
+            return Err(Denial::Unavailable);
+        }
+        Ok(())
+    }
+
     /// Only Ok admits. Missing authority, policy or evidence never starts grace.
     pub fn evaluate(
         &mut self,
@@ -225,11 +237,11 @@ impl OfflinePostureGuard {
         access: Access,
         now: i64,
     ) -> Result<(), Denial> {
+        // A live revocation is terminal. Other lookup failures must still let
+        // independently verified posture end grace or revoke the session.
+        let authority = self.check_live(live, now);
         if self.revoked {
             return Err(Denial::Revoked);
-        }
-        if let Some(record) = live {
-            self.observe(record)?;
         }
         if !actor.direct
             || actor.tenant_id != Some(self.binding.tenant_id)
@@ -247,21 +259,17 @@ impl OfflinePostureGuard {
         if now >= self.expires_at {
             return Err(Denial::InvalidSession);
         }
-        let live = live.ok_or(Denial::Unavailable)?;
-        if live.checked_at != now
-            || live.revocation_watermark < 0
-            || live.password_changed_at.is_some_and(|at| at < 0)
-        {
-            return Err(Denial::Unavailable);
-        }
-        let policy = self.tighten(policy.ok_or(Denial::InvalidPolicy)?)?;
+        let policy = policy
+            .ok_or(Denial::InvalidPolicy)
+            .and_then(|p| self.tighten(p));
         let proof = attestation.ok_or(Denial::InvalidAttestation)?;
         if proof.binding != self.binding {
             return Err(Denial::BindingMismatch);
         }
-        if !(self.issued_at..=now).contains(&proof.attested_at)
-            || now - proof.attested_at >= policy.attestation_ttl_secs
-        {
+        // Same-second evidence is current under every valid TTL. Even without
+        // policy it can end grace or revoke, but it can never admit.
+        let ttl = policy.as_ref().map_or(1, |p| p.attestation_ttl_secs);
+        if !(self.issued_at..=now).contains(&proof.attested_at) || now - proof.attested_at >= ttl {
             return Err(Denial::InvalidAttestation);
         }
         // Only a current, session-bound proof can permanently revoke this session.
@@ -269,7 +277,9 @@ impl OfflinePostureGuard {
             self.revoked = true;
             return Err(Denial::Revoked);
         }
-        if proof.os_version < policy.min_os_version
+        if self
+            .floor
+            .is_some_and(|p| proof.os_version < p.min_os_version)
             || !proof.encrypted
             || !proof.screen_lock_enabled
         {
@@ -277,12 +287,14 @@ impl OfflinePostureGuard {
             self.last_online_at = None;
             return Err(Denial::Noncompliant);
         }
+        let policy = policy?;
         if self
             .failed_posture_at
             .is_some_and(|at| proof.attested_at <= at)
         {
             return Err(Denial::InvalidAttestation);
         }
+        authority?;
         match access {
             Access::Online => self.last_online_at = Some(now),
             Access::Offline => {

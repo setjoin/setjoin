@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createV031AccountingClient, type V031AccountingRoutes } from '$lib/api/erp/v031Accounting';
-import { typedFetch } from '$lib/http';
+import { httpRequest } from '$lib/http';
 import { switchLocale } from '$lib/i18n';
 import { validateVoucher } from '../double-entry/voucher';
 import { exampleDraft, validateAccounting } from '../enterprise-accounting/accounting';
@@ -12,10 +12,10 @@ import { access, quote, standard } from '../quotations/quotation.fixture';
 
 vi.mock('$lib/http', async (importOriginal) => ({
 	...await importOriginal<typeof import('$lib/http')>(),
-	typedFetch: vi.fn()
+	httpRequest: vi.fn()
 }));
 
-const send = vi.mocked(typedFetch);
+const send = vi.mocked(httpRequest);
 const routes = {
 	erp_account_create: '/api/fixtures/accounts',
 	erp_journal_create: '/api/fixtures/journals',
@@ -134,7 +134,7 @@ describe('enterprise accounting at year end (#1972)', () => {
 		const target = { tenantId: '1', companyId, periodId: december.id };
 		const postedAt = december.end + 'T23:59:59Z';
 		expect(canPost(december, postedAt, true, scope)).toBe(true);
-		send.mockResolvedValueOnce('81').mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+		send.mockResolvedValueOnce(Response.json('81'));
 		await expect(client.journalEntryPost({
 			...target, journalId: '7', postingDate: december.end, currencyCode: currency,
 			lines: [
@@ -153,6 +153,7 @@ describe('enterprise accounting at year end (#1972)', () => {
 		assert(closed.ok);
 		for (const { period } of [closing, closed]) {
 			expect(canPost(period, postedAt, true, scope)).toBe(false);
+			send.mockResolvedValueOnce(Response.json(null));
 			await expect(client.fiscalPeriodTransition({ ...target, state: period.state }, { enabled: true }))
 				.resolves.toBeNull();
 		}

@@ -1,6 +1,6 @@
 //! Shared, fail-closed authorization preconditions for Rust routes.
 //!
-//! [`authorize`] returns a context only for a verified ES256 access token
+//! [`authorize`] returns a context only for a verified EC access token
 //! whose guest, session, primary-mailbox and lifecycle checks all pass.
 //! `None` means the untouched request must be handed to Go for its decision.
 //! The context can only be created by this chain; request data never supplies

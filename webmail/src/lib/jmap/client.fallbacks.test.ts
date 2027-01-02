@@ -24,6 +24,8 @@ import {
 	emailSubmissionGet,
 	emailSubmissionQuery,
 	galSearch,
+	loadSession,
+	resetJmapAuthContext,
 	identityGet,
 	mailboxGet,
 	putBlob,
@@ -50,10 +52,22 @@ function ok(method = 'Any/get', payload: unknown = {}) {
 	};
 }
 
+async function personalSession() {
+	vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+		accounts: { '18': { isPersonal: false }, '71': { isPersonal: true } },
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }
+	})));
+	await loadSession();
+}
+
 describe('JMAP helper boundary fallbacks', () => {
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => {
+		resetJmapAuthContext();
+		vi.unstubAllGlobals();
+	});
 
 	it('rejects invalid shared occurrence timing instead of returning an empty window', async () => {
+		await personalSession();
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(ok('error', { type: 'invalidArguments' })));
 		await expect(calendarEventGetShared('owner@example.test', 'bad', '2026-02-01'))
 			.rejects.toMatchObject({ jmapType: 'invalidArguments' });
@@ -65,15 +79,6 @@ describe('JMAP helper boundary fallbacks', () => {
 		expect(await emailGet([])).toEqual([]);
 		expect(await searchSnippetGet({ text: 'x' }, [])).toEqual([]);
 		expect(await identityGet()).toEqual([]);
-		expect(await calendarGet()).toEqual([]);
-		expect(await calendarEventQuery({})).toEqual([]);
-		expect(await calendarEventGet([])).toEqual([]);
-		expect(await calendarGetShared('owner@example.test')).toEqual([]);
-		expect(await calendarEventGetShared('owner@example.test')).toEqual([]);
-		expect(await addressBookGet()).toEqual([]);
-		expect(await contactQuery({}, undefined, undefined, undefined)).toEqual({ ids: [], total: undefined, position: undefined });
-		expect(await contactGet([])).toEqual([]);
-		expect(await galSearch('x')).toEqual([]);
 		expect(await contactGroupGet()).toEqual([]);
 		expect(await contactGroupQuery()).toEqual({ ids: [], total: undefined });
 		expect(await contactGroupExpand('g')).toEqual([]);
@@ -89,6 +94,108 @@ describe('JMAP helper boundary fallbacks', () => {
 		expect(await emailNudges()).toEqual([]);
 		expect(await threadGet([])).toEqual([]);
 		expect(await emailDeletedQuery()).toEqual({ list: [] });
+	});
+
+	const page = { accountId: '71', state: 's1', position: 0, total: 0 };
+	const owner = 'owner@example.test';
+	const shared = { accountId: '97', ownerEmail: owner };
+	const reads: [string, () => Promise<unknown>, Record<string, unknown>, string, unknown][] = [
+		['Calendar/get', () => calendarGet(), page, 'list', []],
+		['CalendarEvent/query', () => calendarEventQuery({}), page, 'ids', []],
+		['CalendarEvent/get', () => calendarEventGet([]), page, 'list', []],
+		['Calendar/getShared', () => calendarGetShared(owner, 97), shared, 'list', []],
+		['CalendarEvent/getShared', () => calendarEventGetShared(owner, undefined, undefined, 97), shared, 'list', []],
+		['AddressBook/get', () => addressBookGet(), page, 'list', []],
+		['ContactCard/query', () => contactQuery({}, undefined, undefined, undefined), page, 'ids', { ...page, ids: [] }],
+		['ContactCard/get', () => contactGet([]), page, 'list', []],
+		['ContactCard/galSearch', () => galSearch('x'), page, 'list', []]
+	];
+
+	it.each(reads)('%s distinguishes a verified empty result from errors and mismatched replies', async (method, read, scope, key, expected) => {
+		await personalSession();
+		const body = { ...scope, [key]: [] };
+		const send = vi.fn().mockResolvedValueOnce(ok(method, body));
+		vi.stubGlobal('fetch', send);
+		await expect(read()).resolves.toEqual(expected);
+		expect(JSON.parse(send.mock.calls[0][1].body).methodCalls[0][1].accountId).toBe('71');
+		for (const name of ['error', method]) {
+			send.mockResolvedValueOnce(ok(name, { ...body, type: 'forbidden', description: 'denied' }));
+			await expect(read()).rejects.toMatchObject({ jmapType: 'forbidden', jmapDescription: 'denied' });
+		}
+		for (const responses of [
+			[], [[method, body, '0'], [method, body, '0']],
+			[['Any/get', body, '0']], [[method, body, 'other']],
+			[[method, { ...body, accountId: '18' }, '0']], [[method, { [key]: [] }, '0']],
+			[[method, scope, '0']], [[method, { ...body, [key]: {} }, '0']],
+			[[method, { ...body, [key]: [null] }, '0']]
+		]) {
+			send.mockResolvedValueOnce(Response.json({ methodResponses: responses }));
+			await expect(read()).rejects.toThrow();
+		}
+	});
+
+	it('checks shared owner and viewer without collapsing separate occurrences of a master', async () => {
+		await personalSession();
+		const list = ['01', '08'].map(day => ({ id: '9', calendarId: '8', start: '2026-01-' + day + 'T00:00:00Z' }));
+		const get = () => calendarEventGetShared(owner, '2026-01-01', '2026-02-01', 97);
+		vi.stubGlobal('fetch', vi.fn()
+			.mockResolvedValueOnce(ok('CalendarEvent/getShared', { ...shared, list }))
+			.mockResolvedValueOnce(ok('CalendarEvent/getShared', { ...shared, list, accountId: '71' }))
+			.mockResolvedValueOnce(ok('CalendarEvent/getShared', { ...shared, list, ownerEmail: 'other@example.test' })));
+		await expect(get()).resolves.toEqual(list);
+		await expect(get()).rejects.toThrow();
+		await expect(get()).rejects.toThrow();
+	});
+
+	it('rejects incomplete or stale details, malformed addresses and over-limit results', async () => {
+		await personalSession();
+		const card = { id: '24', email: 'one@example.test' };
+		const send = vi.fn()
+			.mockResolvedValueOnce(ok('ContactCard/get', { ...page, list: [card] }))
+			.mockResolvedValueOnce(ok('ContactCard/get', { ...page, list: [card] }))
+			.mockResolvedValueOnce(ok('ContactCard/galSearch', { ...page, list: [{ ...card, addresses: [{}] }] }))
+			.mockResolvedValueOnce(ok('ContactCard/galSearch', { ...page, list: [card, { ...card, id: '25' }] }))
+			.mockResolvedValueOnce(ok('CalendarEvent/query', { ...page, ids: ['9', '9'] }))
+			.mockResolvedValueOnce(ok('CalendarEvent/get', { ...page, list: [], notFound: ['9'] }));
+		vi.stubGlobal('fetch', send);
+		await expect(contactGet(['25'])).rejects.toThrow();
+		await expect(contactGet(['24'], undefined, undefined, { accountId: '71', state: 's2' })).rejects.toThrow();
+		await expect(galSearch('one')).rejects.toThrow();
+		await expect(galSearch('one', 1)).rejects.toThrow();
+		await expect(calendarEventQuery({})).rejects.toThrow();
+		await expect(calendarEventGet(['9'])).rejects.toThrow();
+	});
+
+	it.each(['abort', 'reset'])('drops a delayed calendar response on %s even if the provider ignores cancellation', async reason => {
+		await personalSession();
+		const delayed = Promise.withResolvers<Response>();
+		const send = vi.fn().mockReturnValue(delayed.promise);
+		vi.stubGlobal('fetch', send);
+		const controller = new AbortController();
+		const pending = calendarGet(undefined, controller.signal);
+		await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+		if (reason === 'abort') controller.abort();
+		else resetJmapAuthContext();
+		delayed.resolve(Response.json({ methodResponses: [['Calendar/get', { ...page, list: [] }, '0']] }));
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(send).toHaveBeenCalledTimes(1);
+	});
+
+	it('never sends a contacts request to a delegated or disabled contacts account', async () => {
+		for (const discovery of [
+			{ primaryAccounts: { 'urn:ietf:params:jmap:mail': '18' } },
+			{ primaryAccounts: { 'urn:ietf:params:jmap:mail': '71', 'urn:ietf:params:jmap:contacts': '18' } },
+			{ primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }, effectiveCapabilities: { apps: { contacts: false } } }
+		]) {
+			const send = vi.fn().mockResolvedValue(Response.json({
+				accounts: { '18': { isPersonal: false }, '71': { isPersonal: true } }, ...discovery
+			}));
+			vi.stubGlobal('fetch', send);
+			await loadSession();
+			await expect(galSearch('x')).rejects.toThrow();
+			await expect(contactQuery({}, null, 0, 100)).rejects.toThrow();
+			expect(send).toHaveBeenCalledTimes(1);
+		}
 	});
 
 	it('preserves missing collections for unguarded metadata reads outside All Mail', async () => {
@@ -107,7 +214,12 @@ describe('JMAP helper boundary fallbacks', () => {
 	});
 
 	it('preserves explicit optional query, paging, and date-range arguments', async () => {
-		const fetchMock = vi.fn().mockResolvedValue(ok());
+		await personalSession();
+		const fetchMock = vi.fn().mockResolvedValue(ok())
+			.mockResolvedValueOnce(ok()).mockResolvedValueOnce(ok())
+			.mockResolvedValueOnce(ok('Calendar/get', { ...page, list: [{ id: 'c1', name: 'Calendar' }] }))
+			.mockResolvedValueOnce(ok('CalendarEvent/getShared', { ...shared, list: [] }))
+			.mockResolvedValueOnce(ok('AddressBook/get', { ...page, list: [{ id: 'a1', name: 'Personal' }] }));
 		vi.stubGlobal('fetch', fetchMock);
 		await mailboxGet(['m1']);
 		await emailQuery({}, [], 10, 25);

@@ -1,11 +1,12 @@
 //! J01 Stage A (#1010). Audit the supplied Round 1 supplement in memory.
 //! The host supplies the authenticated tenant, audit day, existing Classic
-//! dates and independently authenticated owner snapshots. No adoption or I/O.
+//! dates and independently authenticated owner snapshots. Completion also
+//! requires a separate extract of the original records. No adoption or I/O.
 #![forbid(unsafe_code)]
 
 use setjoin_contracts::rfc3339;
 use setjoin_http_wire::{input, query};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const FIRST_ROUND_SIZE: usize = 68;
 const MAX_LABEL_BYTES: usize = 128;
@@ -50,6 +51,27 @@ pub enum Evidence {
     Unverified,
 }
 
+/// Frozen evidence supplied by the host independently of the supplement
+/// and owner review. A proposal can change without changing these facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Original<'a> {
+    pub tenant_id: i64,
+    pub original_id: &'a str,
+    pub app: &'a str,
+    pub requirement: &'a str,
+    pub source_url: &'a str,
+    pub source_date: &'a str,
+    pub product_version: &'a str,
+    pub applicability: &'a str,
+    pub evidence_url: &'a str,
+    pub evidence: Evidence,
+    pub expected: &'a str,
+    pub actual: &'a str,
+    pub difference: &'a str,
+    pub classic_lifecycle: ClassicLifecycle,
+    pub duplicate_of: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Candidate<'a> {
     pub tenant_id: i64,
@@ -91,6 +113,7 @@ pub enum AuditError {
     InvalidDate,
     InvalidId,
     DuplicateId,
+    OriginalMismatch,
     InvalidSource,
     InvalidVersion,
     InvalidScope,
@@ -114,6 +137,37 @@ pub struct Audit<'a> {
 impl<'a> Audit<'a> {
     pub fn findings(&self) -> &BTreeMap<&'a str, Finding<'a>> {
         &self.findings
+    }
+
+    /// Compare the whole extract even if some decisions are pending. Never
+    /// infer roster coverage from the count of signed proposals alone.
+    pub fn complete_for(&self, originals: &[Original<'_>]) -> Result<bool, AuditError> {
+        if originals.len() != FIRST_ROUND_SIZE {
+            return Err(AuditError::WrongCount);
+        }
+        let mut ids = BTreeSet::new();
+        for original in originals {
+            if original.tenant_id != self.classic.tenant_id {
+                return Err(AuditError::InvalidTenant);
+            }
+            if !valid_id(original.original_id) {
+                return Err(AuditError::InvalidId);
+            }
+            if !ids.insert(original.original_id) {
+                return Err(AuditError::DuplicateId);
+            }
+            let finding = self
+                .findings
+                .get(original.original_id)
+                .ok_or(AuditError::OriginalMismatch)?;
+            if finding.candidate.facts() != *original {
+                return Err(AuditError::OriginalMismatch);
+            }
+        }
+        Ok(self
+            .findings
+            .values()
+            .all(|finding| finding.disposition != Disposition::NeedsDecision))
     }
 }
 
@@ -161,6 +215,26 @@ fn valid_citation(url: &str) -> bool {
 }
 
 impl Candidate<'_> {
+    fn facts(&self) -> Original<'_> {
+        Original {
+            tenant_id: self.tenant_id,
+            original_id: self.original_id,
+            app: self.app,
+            requirement: self.requirement,
+            source_url: self.source_url,
+            source_date: self.source_date,
+            product_version: self.product_version,
+            applicability: self.applicability,
+            evidence_url: self.evidence_url,
+            evidence: self.evidence,
+            expected: self.expected,
+            actual: self.actual,
+            difference: self.difference,
+            classic_lifecycle: self.classic_lifecycle,
+            duplicate_of: self.duplicate_of,
+        }
+    }
+
     fn validate(&self, as_of: &str) -> Result<(), AuditError> {
         if !valid_id(self.original_id) {
             return Err(AuditError::InvalidId);
@@ -225,7 +299,8 @@ impl Review<'_> {
 }
 
 /// Reject the whole roster on malformed provenance or repeated IDs across apps.
-/// Valid but unresolved submissions stay visible for owner review.
+/// Valid but unresolved submissions stay visible for owner review. Use
+/// [`Audit::complete_for`] with independent originals to establish coverage.
 pub fn verify_roster<'a>(
     tenant_id: i64,
     as_of: &str,

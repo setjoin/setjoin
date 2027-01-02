@@ -148,6 +148,25 @@ fn utc_key(value: &str) -> Result<(&str, &str), Error> {
     Ok((whole, fraction))
 }
 
+impl<'a> Duration<'a> {
+    /// Return the start and exclusive end dates for a whole-day UTC interval.
+    pub fn utc_midnight_dates(self) -> Result<(&'a str, &'a str), Error> {
+        fn midnight(value: &str) -> Result<&str, Error> {
+            match utc_key(value)? {
+                (whole, "") => whole.strip_suffix("T00:00:00").ok_or(InvalidDuration),
+                _ => Err(InvalidDuration),
+            }
+        }
+
+        let start = midnight(self.start)?;
+        let end = midnight(self.end)?;
+        if start >= end {
+            return Err(InvalidDuration);
+        }
+        Ok((start, end))
+    }
+}
+
 impl OofSettings<'_> {
     fn validate(&self) -> Result<(), Error> {
         if let Some(duration) = self.duration {
@@ -616,11 +635,19 @@ pub fn decode_request_with_buffers<'a>(
 fn decode<'a>(body: &'a [u8], replies: &'a mut [String]) -> Result<Request<'a>, Error> {
     let root = Reader::document(body, replies)?;
     let body = match root.container((SOAP, "Envelope"))? {
-        [body] => body,
-        [header, body]
+        [operation_body] => operation_body,
+        [header, operation_body]
             if header.name == (SOAP, "Header") && header.text.trim_ascii().is_empty() =>
         {
-            body
+            // Direct codec users share the gateways' targeted SOAP header,
+            // server-version and mailbox-identity rules.
+            if ews_soap::parse_envelope(body, MAX_DEPTH)
+                .map_err(Soap)?
+                .identity_override
+            {
+                return Err(InvalidRequest);
+            }
+            operation_body
         }
         _ => return Err(Soap(SoapError::InvalidEnvelope)),
     };
@@ -764,6 +791,77 @@ mod tests {
             "<m:ResponseCode>NoError</m:ResponseCode></m:ResponseMessage>\
             </m:SetUserOofSettingsResponse></s:Body></s:Envelope>"
         ));
+    }
+
+    #[test]
+    fn oof_headers_obey_soap_11_targets_and_expanded_names() {
+        use ews_soap::Operation::{GetUserOofSettings, SetUserOofSettings};
+        for (name, op) in [
+            ("GetUserOofSettings", GetUserOofSettings),
+            ("GetUserOofSettingsRequest", GetUserOofSettings),
+            ("SetUserOofSettings", SetUserOofSettings),
+            ("SetUserOofSettingsRequest", SetUserOofSettings),
+        ] {
+            let settings = if op == SetUserOofSettings {
+                "<t:UserOofSettings><t:OofState>Disabled</t:OofState>\
+                 <t:ExternalAudience>None</t:ExternalAudience></t:UserOofSettings>"
+            } else {
+                ""
+            };
+            let xml = |block: &str| {
+                envelope(
+                    &format!("<s:Header xmlns:x='urn:extension'>{block}</s:Header>"),
+                    &format!("<m:{name}>{MAILBOX}{settings}</m:{name}>"),
+                )
+            };
+            let plain = xml("");
+            let expected = parse(&plain).unwrap();
+            for block in [
+                "<t:MailboxCulture>en-US</t:MailboxCulture>",
+                "<x:Optional s:mustUnderstand='0'/>",
+                "<x:Outer><x:Nested s:mustUnderstand='1'/></x:Outer>",
+                "<x:Remote s:mustUnderstand='1' s:actor='urn:another-service'/>",
+                "<x:Remote s:actor='https://[2001:db8::1]:8443/relay%2Fblue' s:mustUnderstand='1'/>",
+                "<x:Optional s:actor='https://relay.test/route%20name?lang=de' s:mustUnderstand='0'/>",
+                "<t:RequestServerVersion s:mustUnderstand='1' Version='Exchange2016'/>",
+                "<t:RequestServerVersion q:mustUnderstand='1' Version='Exchange2016' \
+                 q:actor='http://schemas.xmlsoap.org/soap/actor/next' \
+                 xmlns:q='http://schemas.xmlsoap.org/soap/envelope/'/>",
+            ] {
+                let text = xml(block);
+                assert_eq!(parse(&text), Ok(expected), "{block}");
+                assert_eq!(crate::ews_dispatch::classify(text.as_bytes()), Ok(op));
+            }
+            for block in [
+                "<x:Required s:mustUnderstand='1'/>",
+                "<t:MailboxCulture s:mustUnderstand='1'>en-US</t:MailboxCulture>",
+                "<x:Required s:actor='http://schemas.xmlsoap.org/soap/actor/next' s:mustUnderstand='1'/>",
+                "<x:Required s:mustUnderstand='1' x:actor='urn:elsewhere'/>",
+                "<x:Required s:mustUnderstand='1' s:actor=''/>",
+                "<x:Required s:mustUnderstand='1' s:actor='relative'/>",
+                "<x:Required s:actor='https://[not-an-ip]/' s:mustUnderstand='1'/>",
+                "<x:Optional s:actor='http:///missing' s:mustUnderstand='0'/>",
+                "<x:Optional s:actor='urn:bad%2'/>",
+                "<x:Remote s:mustUnderstand='1' s:actor='urn:other'/><x:Late s:actor='http://host:65536'/>",
+                "<t:RequestServerVersion Version='Exchange2016' s:actor='https://:443'/>",
+                "<x:Required s:mustUnderstand='1' s:actor='http://schemas.xmlsoap.org/soap/actor/n&#101;xt'/>",
+                "<x:Required x:mustUnderstand='1'/>",
+                "<x:Required mustUnderstand='1'/>",
+                "<x:Required s:mustUnderstand='true'/>",
+                "<x:Required s:mustUnderstand='false'/>",
+                "<x:Required s:mustUnderstand='2'/>",
+                "<x:Required s:mustUnderstand=''/>",
+                "<x:Required s:mustUnderstand=' 1'/>",
+                "<t:RequestServerVersion s:mustUnderstand='x' Version='Exchange2016'/>",
+                "<x:RequestServerVersion s:mustUnderstand='1' Version='Exchange2016'/>",
+                "<t:RequestServerVersion s:mustUnderstand='1' Version='Exchange9999'/>",
+                "<t:RequestServerVersion Version='Exchange2016'/><x:Required s:mustUnderstand='1'/>",
+            ] {
+                let text = xml(block);
+                assert!(parse(&text).is_err(), "{block}");
+                assert!(crate::ews_dispatch::classify(text.as_bytes()).is_err(), "{block}");
+            }
+        }
     }
 
     #[test]
@@ -960,6 +1058,49 @@ mod tests {
             );
         }
         assert!(parse(&xml.replace("2024-02-29T00:00:00.09Z", "2000-02-29T23:59:59Z")).is_ok());
+    }
+
+    #[test]
+    fn utc_midnight_dates_preserve_the_exclusive_end_with_zero_fractions() {
+        let fractions = ["", ".0", ".000", ".0000000", ".000000000"];
+        for first in fractions {
+            for last in fractions {
+                let duration = Duration {
+                    start: &format!("2024-02-29T00:00:00{first}Z"),
+                    end: &format!("2024-03-01T00:00:00{last}Z"),
+                };
+                assert_eq!(
+                    duration.utc_midnight_dates(),
+                    Ok(("2024-02-29", "2024-03-01")),
+                    "{duration:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn utc_midnight_dates_reject_partial_days_and_invalid_intervals() {
+        let first = "2024-02-28T00:00:00Z";
+        let last = "2024-03-01T00:00:00Z";
+        for (start, end) in [
+            ("2024-02-28T00:00:00.000000001Z", last),
+            (first, "2024-03-01T00:00:00.000000001Z"),
+            ("2024-02-28T12:00:00Z", last),
+            (first, "2024-02-29T23:59:59.000Z"),
+            ("2024-02-28T00:00:00.Z", last),
+            (first, "2024-03-01T00:00:00.0000000000Z"),
+            ("2024-02-28T00:00:00+00:00", last),
+            (first, "2024-02-30T00:00:00Z"),
+            (first, "2024-02-28T00:00:00.000Z"),
+            (last, first),
+        ] {
+            let duration = Duration { start, end };
+            assert_eq!(
+                duration.utc_midnight_dates(),
+                Err(InvalidDuration),
+                "{duration:?}"
+            );
+        }
     }
 
     #[test]

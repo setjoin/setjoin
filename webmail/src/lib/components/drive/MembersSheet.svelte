@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as api from '$lib/drive/api';
 	import type { DriveMember } from '$lib/drive/api';
 	import { directorySearch, setDirectoryAccountId } from '$lib/stores/directory';
@@ -32,11 +33,15 @@
 	let loading = $state(true);
 	let error = $state('');
 	let query = $state('');
+	const canSearch = $derived([...query.trim()].length >= 2);
 	let results = $state<DirectoryMember[]>([]);
 	let selected = $state<DirectoryMember | null>(null);
 	let searching = $state(false);
 	let searchError = $state('');
-	let adding = $state(false);
+	let saving = $state(false);
+	let ready = $state(false);
+	let generation = 0;
+	let pendingLeave: number | undefined;
 	let searchGeneration = 0;
 	let inviteRole = $state('viewer');
 
@@ -51,61 +56,85 @@
 	}
 
 	function close() {
+		generation++;
 		resetPicker();
 		onClose();
 	}
 
 	async function load() {
 		if (spaceId === null) return;
+		const current = generation;
 		loading = true;
+		ready = false;
+		members = [];
 		try {
-			members = await api.listMembers(spaceId);
+			const rows = await api.listMembers(spaceId);
+			if (generation !== current) return;
+			if (rows.some(row => !Number.isSafeInteger(row.userId) || row.userId <= 0) ||
+				new SvelteSet(rows.map(row => row.userId)).size !== rows.length) {
+				error = t('drive.members.invalidSelection');
+				return;
+			}
+			members = rows;
+			ready = true;
 			error = '';
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (generation === current) error = driveErrorMessage(e);
 		} finally {
-			loading = false;
+			if (generation === current) loading = false;
 		}
 	}
 
 	$effect(() => {
-		if (open && spaceId !== null) {
-			// This sheet remains mounted when a manager switches spaces. Never
-			// carry a person, role, or search from one grant context into another.
-			resetPicker();
-			void load();
-		}
+		isManager;
+		resetPicker();
+		saving = false;
+		ready = false;
+		members = [];
+		error = '';
+		if (open && spaceId !== null) void load();
+		return () => {
+			generation++;
+			searchGeneration++;
+		};
 	});
 
-	async function grant(userId: number, role: string): Promise<boolean> {
-		if (spaceId === null) return false;
-		try {
-			await api.grantMember(spaceId, userId, role);
-			await load();
-			return true;
-		} catch (e) {
-			error = driveErrorMessage(e);
-			return false;
-		}
-	}
-
-	async function revoke(userId: number) {
-		if (spaceId === null) return;
+	async function revoke(userId: number, leaving = false) {
+		if (!open || spaceId === null || !ready || saving || (!leaving && !isManager)) return;
+		const current = generation;
+		if (leaving) pendingLeave = current;
+		saving = true;
 		try {
 			await api.revokeMember(spaceId, userId);
+			if (generation !== current) return;
+			if (leaving) {
+				close();
+				onLeft?.();
+				return;
+			}
 			await load();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (generation === current) error = driveErrorMessage(e);
+		} finally {
+			if (pendingLeave === current) pendingLeave = undefined;
+			if (generation === current) saving = false;
 		}
 	}
 
-	async function leave() {
-		const self = members.find((m) => m.email === selfEmail);
-		if (!self) return;
-		await revoke(self.userId);
-		close();
-		onLeft?.();
+	function directoryId(value: string): number | null {
+		if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) return null;
+		const id = Number(value);
+		return Number.isSafeInteger(id) && id > 0 ? id : null;
 	}
+
+	const available = $derived.by(() => {
+		if (!ready) return [];
+		const memberIds = new SvelteSet(members.map((member) => member.userId));
+		return results.filter((candidate) => {
+			const id = directoryId(candidate.id);
+			return id !== null && !memberIds.has(id);
+		});
+	});
 
 	// The grant endpoint intentionally remains ID-based; directorySearch is the
 	// existing authenticated identity resolver and returns users.id as a decimal
@@ -115,7 +144,7 @@
 		selected = null;
 		const generation = ++searchGeneration;
 		const trimmed = query.trim();
-		if (trimmed.length < 2) {
+		if (!canSearch) {
 			results = [];
 			searching = false;
 			searchError = '';
@@ -129,11 +158,7 @@
 			setDirectoryAccountId('-1');
 			const found = await directorySearch(trimmed, 8);
 			if (generation !== searchGeneration) return;
-			const currentMemberIds = new Set(members.map((member) => member.userId));
-			results = found.filter((candidate) => {
-				const id = Number(candidate.id);
-				return Number.isSafeInteger(id) && id > 0 && !currentMemberIds.has(id);
-			});
+			results = found;
 		} catch {
 			if (generation !== searchGeneration) return;
 			results = [];
@@ -160,19 +185,28 @@
 	}
 
 	async function submitInvite() {
-		if (!selected || adding) return;
-		const id = Number(selected.id);
-		if (!Number.isSafeInteger(id) || id <= 0) {
+		if (!open || !isManager || spaceId === null || !ready || !selected || saving) return;
+		const id = directoryId(selected.id);
+		if (id === null || members.some((m) => m.userId === id)) {
 			error = t('drive.members.invalidSelection');
 			return;
 		}
-		adding = true;
-		if (await grant(id, inviteRole)) changeSelection();
-		adding = false;
+		const current = generation;
+		saving = true;
+		try {
+			await api.grantMember(spaceId, id, inviteRole);
+			if (generation !== current) return;
+			changeSelection();
+			await load();
+		} catch (e) {
+			if (generation === current) error = driveErrorMessage(e);
+		} finally {
+			if (generation === current) saving = false;
+		}
 	}
 </script>
 
-<Dialog {open} title={t('drive.members.title')} onClose={close}>
+<Dialog {open} title={t('drive.members.title')} onClose={() => { if (pendingLeave !== generation) close(); }}>
 	{#if error}
 		<p class="ms__error" role="alert">{error}</p>
 	{/if}
@@ -187,7 +221,7 @@
 							<strong>{selected.displayName || selected.email}</strong>
 							<small>{selected.email}</small>
 						</span>
-						<Button variant="secondary" size="sm" onclick={changeSelection}>
+						<Button variant="secondary" size="sm" disabled={saving} onclick={changeSelection}>
 							{t('drive.members.change')}
 						</Button>
 					</div>
@@ -204,13 +238,13 @@
 							<span>{t('drive.members.searching')}</span>
 						{:else if searchError}
 							<span class="ms__search-error" role="alert">{searchError}</span>
-						{:else if query.trim().length >= 2 && results.length === 0}
+						{:else if ready && canSearch && available.length === 0}
 							<span>{t('drive.members.noResults')}</span>
 						{/if}
 					</div>
-					{#if results.length > 0}
+					{#if available.length > 0}
 						<ul class="ms__results" aria-label={t('drive.members.searchResults')}>
-							{#each results as candidate (candidate.id)}
+							{#each available as candidate (candidate.id)}
 								<li>
 									<button type="button" class="ms__result" onclick={() => pick(candidate)}>
 										<strong>{candidate.displayName || candidate.email}</strong>
@@ -222,12 +256,12 @@
 					{/if}
 				{/if}
 			</div>
-			<Select label={t('drive.members.roleLabel')} bind:value={inviteRole} options={[
+			<Select label={t('drive.members.roleLabel')} disabled={saving} bind:value={inviteRole} options={[
 				{ value: 'viewer', label: t('drive.members.role.viewer') },
 				{ value: 'editor', label: t('drive.members.role.editor') },
 				{ value: 'manager', label: t('drive.members.role.manager') },
 			]} />
-			<Button variant="primary" size="sm" disabled={!selected || adding} onclick={submitInvite}>
+			<Button variant="primary" size="sm" disabled={!ready || !selected || saving} onclick={submitInvite}>
 				{t('drive.members.add')}
 			</Button>
 		</div>
@@ -242,11 +276,11 @@
 					<span class="ms__name">{member.displayName || member.email}</span>
 					<span class="ms__role">{t(`drive.members.role.${member.role}`)}</span>
 					{#if isManager && member.email !== selfEmail}
-						<IconButton label={t('drive.members.remove')} size="sm" onclick={() => revoke(member.userId)}>
+						<IconButton label={t('drive.members.remove')} size="sm" disabled={saving} onclick={() => revoke(member.userId)}>
 							<Icon name="X" size={14} />
 						</IconButton>
 					{:else if member.email === selfEmail && member.role !== 'manager'}
-						<Button variant="ghost" size="sm" onclick={leave}>{t('drive.space.leave')}</Button>
+						<Button variant="ghost" size="sm" disabled={saving} onclick={() => revoke(member.userId, true)}>{t('drive.space.leave')}</Button>
 					{/if}
 				</li>
 			{/each}

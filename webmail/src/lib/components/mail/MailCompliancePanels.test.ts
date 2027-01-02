@@ -99,6 +99,21 @@ describe('Online archive search', () => {
 		expect(folders.getByRole('tab', { name: 'Travel', selected: true })).toHaveFocus();
 	});
 
+	it('keeps the archive query and folder on consumed or composing keys', async () => {
+		render(OnlineArchiveSearchPanel, { session, batch });
+		await search();
+		const all = screen.getByRole('tab', { name: 'All folders', selected: true });
+		for (const [target, key] of [[all, 'ArrowRight'], [query(), 'Escape']] as const) {
+			await fireEvent.keyDown(target, { key, isComposing: true });
+			await fireEvent.keyDown(target, { key, keyCode: 229 });
+			const consumed = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+			consumed.preventDefault();
+			target.dispatchEvent(consumed);
+		}
+		expect(query()).toHaveValue('invoice');
+		expect(screen.getByRole('tab', { name: 'All folders', selected: true })).toBe(all);
+	});
+
 	it('validates filters, applies inclusive and exclusive dates, and clears on Escape', async () => {
 		render(OnlineArchiveSearchPanel, { session, batch });
 		await search('   ');
@@ -141,6 +156,16 @@ describe('Online archive search', () => {
 		expect(screen.queryByRole('list')).toBeNull();
 		await search();
 		expect(status()).toHaveTextContent('Archive data changed');
+	});
+
+	it.each(['', 'tax'])('rejects an archive folder ID colliding with an existing tab %j', async id => {
+		const folders = [...batch.folders, { id, name: 'Other' }];
+		render(OnlineArchiveSearchPanel, { session, batch: { ...batch, folders } });
+		expect(query()).toBeDisabled();
+		await fireEvent.submit(screen.getByRole('search'));
+		expect(status()).toHaveTextContent('Online archive unavailable');
+		expect(screen.queryByRole('tablist')).toBeNull();
+		expect(screen.queryByRole('list')).toBeNull();
 	});
 
 	it('declines a valid primary mailbox even when its rows would match', async () => {
@@ -242,6 +267,27 @@ describe('DLP override review', () => {
 		expect(props.onConfirm).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ id: findings[0].id },
+		{ severity: 'unknown' },
+		{ hardBlock: 0 },
+	])('withdraws the review draft for invalid findings %o', async invalid => {
+		const props = dialogProps();
+		const view = render(DlpOverrideDialog, props);
+		await type(justification(), reason);
+		expect(confirm()).toBeEnabled();
+		const malformed = [findings[0], { ...findings[1], ...invalid }] as unknown as typeof findings;
+		await view.rerender({ findings: malformed });
+		expect(status()).toHaveTextContent('findings or submission are unavailable');
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(confirm()).toBeDisabled();
+		await fireEvent.click(confirm());
+		expect(props.onConfirm).not.toHaveBeenCalled();
+		await view.rerender({ findings });
+		expect(justification()).toHaveValue('');
+	});
+
 	it('discards justification on policy revision and prevents self-review', async () => {
 		const props = dialogProps();
 		const view = render(DlpOverrideDialog, props);
@@ -258,6 +304,27 @@ describe('DLP override review', () => {
 		expect(screen.queryByRole('textbox')).toBeNull();
 		await fireEvent.click(confirm());
 		expect(props.onConfirm).not.toHaveBeenCalled();
+	});
+
+	it('rechecks the submission and hard blocks changed in place before requesting review', async () => {
+		const props = dialogProps();
+		const submission = { ...request };
+		const finding = { ...findings[0], hardBlock: false };
+		render(DlpOverrideDialog, { ...props, input: { ...input, request: submission }, findings: [finding] });
+		await type(justification(), reason);
+		submission.submissionFingerprint = 'draft-b';
+		await fireEvent.click(confirm());
+		expect(props.onConfirm).not.toHaveBeenCalled();
+		expect(justification()).toHaveValue('');
+		expect(confirm()).toBeDisabled();
+
+		await type(justification(), reason);
+		finding.hardBlock = true;
+		await fireEvent.click(confirm());
+		expect(props.onConfirm).not.toHaveBeenCalled();
+		expect(status()).toHaveTextContent('Hard block');
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(confirm()).toBeDisabled();
 	});
 
 	it('prevents duplicate requests and ignores late failure after a submission changes', async () => {

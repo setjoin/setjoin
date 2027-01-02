@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet, tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
-import { focusTrap } from '$lib/actions/focusTrap';
+import { focusTrap, hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 import SplitButton, { type SplitButtonItem } from './SplitButton.svelte';
 
 const items: SplitButtonItem[] = [
@@ -51,6 +51,24 @@ describe('SplitButton', () => {
 		expect(onclick).toHaveBeenCalledTimes(1);
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(screen.queryByRole('menu')).toBeNull();
+	});
+
+	it('releases the open menu and keeps primary focus when the primary action runs', async () => {
+		const onclick = vi.fn();
+		render(SplitButton, { label: 'Reply', items, onclick });
+		const trigger = screen.getByRole('button', { name: 'More options' });
+		const primary = screen.getByRole('button', { name: 'Reply' });
+		await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+		await tick();
+		expect(hasActiveEscapeLayer()).toBe(true);
+		await fireEvent.pointerDown(primary);
+		primary.focus();
+		await fireEvent.click(primary);
+		expect(onclick).toHaveBeenCalledTimes(1);
+		expect(primary).toHaveFocus();
+		expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(hasActiveEscapeLayer()).toBe(false);
 	});
 
 	it('applies size and variant classes and supports iconOnly mode', () => {

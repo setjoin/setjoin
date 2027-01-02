@@ -249,6 +249,17 @@ describe('virtualList pure helpers', () => {
 			expect(computeScrollTopForIndex(layout, 50, 0, 0, 'nearest')).toBe(51 * rowH - DEFAULT_VIEWPORT_HEIGHT);
 		});
 
+		it('settles repeated nearest jumps when a row is taller than the viewport', () => {
+			const top = layout.offsets[20];
+			const bottom = layout.offsets[21];
+			const nearest = (scrollTop: number) => computeScrollTopForIndex(layout, 20, scrollTop, 40);
+			expect(nearest(0)).toBe(top);
+			expect(nearest(nearest(0))).toBe(top);
+			expect(nearest(top + 12)).toBe(top + 12);
+			expect(nearest(bottom)).toBe(bottom - 40);
+			expect(nearest(nearest(bottom))).toBe(bottom - 40);
+		});
+
 		it('re-anchors scrollTop without jump and resets to 0 on disjoint folder/filter transitions', () => {
 			expect(resolveAnchorScrollTop(items, layout, null, 0, 0, 600)).toBe(0);
 			expect(resolveAnchorScrollTop(items, layout, items[40].key, 12, 500, 600)).toBe(

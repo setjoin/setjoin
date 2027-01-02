@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 // One request covers one named combination. The owner submits it for independent review.
 const scopeFields = [
 	'scenario', 'combination', 'claim', 'environment', 'version', 'authorizationRef',
@@ -19,6 +21,9 @@ export type ScenarioEvidence = Readonly<{
 	rawResultRef: string;
 	observedOn: string;
 	validThrough: string;
+	// Older records can be inspected, but readiness requires both flags explicitly false.
+	withdrawn?: boolean;
+	retried?: boolean;
 	expected: string;
 	actual: string;
 	differenceExplanation?: string;
@@ -31,6 +36,7 @@ export type ScenarioReceipt = Readonly<{
 	signerRole: string;
 	signedOn: string;
 	decision: 'signed' | 'declined';
+	withdrawn?: boolean;
 	target: string;
 }>;
 
@@ -47,7 +53,7 @@ function present(value: string | undefined): boolean {
 
 function calendarDay(value: string): boolean {
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-	const date = new Date(value + 'T00:00:00Z');
+	const date = new SvelteDate(value + 'T00:00:00Z');
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
@@ -55,10 +61,17 @@ function identity(value: string): string {
 	return value.normalize('NFKC').trim().toLowerCase();
 }
 
+function statusFlag(value: unknown): boolean | undefined {
+	return typeof value === 'boolean' ? value : undefined;
+}
+
 // Project fields in a fixed order so equivalent objects have the same review target.
 function snapshotScope(scope: Partial<ScenarioScope>): ScenarioScope {
 	return Object.freeze(
-		Object.fromEntries(scopeFields.map((field) => [field, scope[field] ?? ''])) as ScenarioScope
+		Object.fromEntries(scopeFields.map((field) => {
+			const value = scope?.[field];
+			return [field, typeof value === 'string' ? value : ''] as const;
+		})) as ScenarioScope
 	);
 }
 
@@ -69,9 +82,11 @@ function snapshotEvidence(row: ScenarioEvidence): ScenarioEvidence {
 		source: row.source,
 		runEnvironment: row.runEnvironment,
 		procedureRef: row.procedureRef,
-		rawResultRef: row.rawResultRef,
+		rawResultRef: typeof row.rawResultRef === 'string' ? row.rawResultRef : '',
 		observedOn: row.observedOn,
 		validThrough: row.validThrough,
+		withdrawn: statusFlag(row.withdrawn),
+		retried: statusFlag(row.retried),
 		expected: row.expected,
 		actual: row.actual,
 		differenceExplanation: row.differenceExplanation ?? '',
@@ -82,7 +97,9 @@ function snapshotEvidence(row: ScenarioEvidence): ScenarioEvidence {
 function snapshotReceipt(receipt?: ScenarioReceipt): ScenarioReceipt | null {
 	if (!receipt) return null;
 	const { receiptRef, signerId, signerRole, signedOn, decision, target } = receipt;
-	return Object.freeze({ receiptRef, signerId, signerRole, signedOn, decision, target });
+	return Object.freeze({
+		receiptRef, signerId, signerRole, signedOn, decision, withdrawn: statusFlag(receipt.withdrawn), target
+	});
 }
 
 function evidenceProblems(row: ScenarioEvidence, scope: ScenarioScope, asOf: string): readonly string[] {
@@ -97,6 +114,9 @@ function evidenceProblems(row: ScenarioEvidence, scope: ScenarioScope, asOf: str
 	} else if (row.observedOn > asOf || asOf > row.validThrough) {
 		problems.push('outside-window');
 	}
+	if (row.withdrawn === undefined || row.retried === undefined) problems.push('unknown-run-status');
+	if (row.withdrawn) problems.push('withdrawn');
+	if (row.retried) problems.push('retried');
 	if (!present(row.expected) || !present(row.actual)) {
 		problems.push('missing-outcome');
 	} else if (row.expected !== row.actual && !present(row.differenceExplanation)) {
@@ -115,7 +135,7 @@ function signed(
 	asOf: string
 ): boolean {
 	return target !== null && receipt.target === target &&
-		receipt.decision === 'signed' && present(receipt.receiptRef) &&
+		receipt.decision === 'signed' && receipt.withdrawn === false && present(receipt.receiptRef) &&
 		receipt.signerId === id && receipt.signerRole === role &&
 		calendarDay(receipt.signedOn) && earliest <= receipt.signedOn && receipt.signedOn <= asOf;
 }
@@ -126,8 +146,10 @@ function signed(
  */
 export function evaluateScenarioAcceptanceRequest(request: ScenarioAcceptanceRequest, asOf: string) {
 	const scope = snapshotScope(request.scope);
+	const runs: readonly ScenarioEvidence[] = Array.isArray(request.evidence) ? request.evidence : [];
 	const evidence = Object.freeze(
-		request.evidence.map(snapshotEvidence).sort((a, b) => layers.indexOf(a.layer) - layers.indexOf(b.layer))
+		runs.filter(row => row != null).map(snapshotEvidence)
+			.sort((a, b) => layers.indexOf(a.layer) - layers.indexOf(b.layer))
 	);
 	const ownerSignOff = snapshotReceipt(request.ownerSignOff);
 	const independentReview = snapshotReceipt(request.independentReview);
@@ -152,8 +174,10 @@ export function evaluateScenarioAcceptanceRequest(request: ScenarioAcceptanceReq
 			for (const problem of evidenceProblems(row, scope, asOf)) blockers.push(`${layer}:${problem}`);
 		}
 	}
-	if (evidence.some((row) => !layers.includes(row.layer))) blockers.push('unknown-layer');
-	if (new Set(evidence.map((row) => row.rawResultRef?.trim())).size !== evidence.length) {
+	if (evidence.length !== runs.length || evidence.some((row) => !layers.includes(row.layer))) {
+		blockers.push('unknown-layer');
+	}
+	if (new SvelteSet(evidence.map((row) => row.rawResultRef?.trim())).size !== evidence.length) {
 		blockers.push('reused-result');
 	}
 

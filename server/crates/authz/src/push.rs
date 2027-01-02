@@ -8,6 +8,7 @@ use setjoin_pg::{AppPool, Type};
 pub struct PushIdentity {
     claims: Map<String, Value>,
     guest: bool,
+    agent: bool,
 }
 
 impl PushIdentity {
@@ -20,6 +21,7 @@ impl PushIdentity {
         Self {
             claims,
             guest: false,
+            agent: false,
         }
     }
 
@@ -33,6 +35,7 @@ impl PushIdentity {
         jti: &str,
         family: &str,
         impersonator: Option<i64>,
+        agent: bool,
     ) -> Self {
         let mut claims = Map::new();
         claims.insert("uid".into(), Value::from(user_id));
@@ -58,6 +61,7 @@ impl PushIdentity {
         Self {
             claims,
             guest: is_guest,
+            agent,
         }
     }
     /// Signed metadata retained by the narrow Drive mirror issuer (#333).
@@ -134,6 +138,11 @@ async fn verified_claims(
     if issuer.is_empty()
         || text("iss") != issuer
         || text("typ") != "access"
+        || claims
+            .get("uid")
+            .and_then(Value::as_i64)
+            .is_none_or(|id| id <= 0)
+        || token::actor_id_from(&claims).is_err()
         || (!text("scp").is_empty() && !(drive_scope && text("scp") == "drive"))
         || (!drive_scope && claims.get("iat").and_then(Value::as_i64).is_none())
         || claims
@@ -188,7 +197,11 @@ pub(crate) async fn identity_from_accepted(
         None if claimed_guest => return Err(PushAuthError::GuestInactive),
         None => false,
     };
-    Ok(PushIdentity { claims, guest })
+    Ok(PushIdentity {
+        claims,
+        guest,
+        agent: false,
+    })
 }
 
 pub async fn authenticate(
@@ -280,6 +293,9 @@ impl PushIdentity {
     /// The push batch's own primary mailbox and pre-dispatch state. No client
     /// account ID or HTTP-only admission gate enters this authorization.
     pub async fn command_authorization(&self, pool: &AppPool) -> Option<crate::Authorized> {
+        if self.agent {
+            return None;
+        }
         let user = self.user_id();
         let actor = setjoin_contracts::ids::ActorId::new(user).ok()?;
         let verified_user = setjoin_pg::mint::user(
@@ -444,6 +460,7 @@ mod accessor_tests {
         PushIdentity {
             claims: claims.as_object().cloned().unwrap_or_default(),
             guest: true,
+            agent: false,
         }
     }
 

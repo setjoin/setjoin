@@ -115,12 +115,43 @@ fn two_sessions_reopen_current_size_and_version_and_replay_without_rewinding() {
         replayed: true,
         ..saved
     };
+    let reopened = relay.open(live(1, &fresh)).expect("reopen");
+    assert_eq!(reopened.base(), v3);
+    assert_eq!(
+        relay.verify_save(live(1, &fresh), &reopened, "key", b"A", Some(replay)),
+        Err(Error::ReplayMismatch)
+    );
     assert_eq!(
         relay.verify_save(live(1, &fresh), &first, "key", b"A", Some(replay)),
         Ok(saved.receipt)
     );
     assert_eq!(relay.records.len(), 2);
     assert_eq!(relay.open(live(1, &fresh)).expect("reopen").base(), v3);
+}
+
+#[test]
+fn save_projection_cannot_predate_the_opened_base() -> Result<(), Error> {
+    let mut relay = relay();
+    let old = launch(1, SESSION, initial());
+    let first = relay.open(live(1, &old))?;
+    let v2 = version(2, b"A");
+    let saved = main_save(1, initial(), v2);
+    relay.verify_save(live(1, &old), &first, "a", b"A", Some(saved))?;
+
+    let current = launch(1, SESSION, v2);
+    let edit = relay.open(live(1, &current))?;
+    let next = main_save(1, v2, version(3, b"B"));
+    assert_eq!(
+        relay.verify_save(live(1, &old), &edit, "b", b"B", Some(next)),
+        Err(Error::StaleProjection)
+    );
+    assert_eq!(relay.main, v2);
+    assert_eq!(relay.records.len(), 1);
+    assert_eq!(
+        relay.verify_save(live(1, &current), &edit, "b", b"B", Some(next)),
+        Ok(next.receipt)
+    );
+    Ok(())
 }
 
 #[test]
@@ -424,6 +455,37 @@ fn invalid_metadata_never_pins_a_base() {
             Err(Error::StaleProjection)
         );
     }
+}
+
+#[test]
+fn older_child_versions_cannot_advance_main_or_claim_a_conflict_key() {
+    let base = version(7, b"base");
+    let mut relay = VersionRelay::new(file(), base).expect("file");
+    let projection = launch(1, SESSION, base);
+    let access = live(1, &projection);
+    let edit = relay.open(access).expect("open");
+    let mut older = main_save(1, base, version(6, b"A"));
+    assert_eq!(
+        relay.verify_save(access, &edit, "a", b"A", Some(older)),
+        Err(Error::ResultMismatch)
+    );
+    let conflict = Live {
+        checkout: Checkout::SoftConflict,
+        ..access
+    };
+    older.receipt.branch_id = Some(31);
+    older.main_after = base;
+    assert_eq!(
+        relay.verify_save(conflict, &edit, "a", b"A", Some(older)),
+        Err(Error::ResultMismatch)
+    );
+    assert_eq!(relay.main, base);
+    assert!(relay.records.is_empty());
+    let valid = main_save(1, base, version(9, b"A"));
+    assert_eq!(
+        relay.verify_save(access, &edit, "a", b"A", Some(valid)),
+        Ok(valid.receipt)
+    );
 }
 
 #[test]

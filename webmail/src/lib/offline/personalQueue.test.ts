@@ -156,6 +156,39 @@ describe('registered mail queue statement parity', () => {
 		expect(db.transactionBatch).toHaveBeenCalledTimes(1);
 	});
 
+	it('keeps the exact claim through an unrelated discard but rejects a scan racing a write', async () => {
+		const { db, api, lease, queue } = setup();
+		const row = (await api.pending(lease)).rows[0];
+		const conflict = (await api.issues(lease)).rows[0];
+		db.query.mockImplementationOnce(async () => {
+			expect(await api.discard(lease, conflict)).toBe('committed');
+			return queue;
+		});
+		const claimed = await api.claim(lease, row);
+		if (typeof claimed === 'string') throw new Error('claim expected');
+		expect(await api.retry(lease, conflict)).toBe('stale');
+		expect(await api.claim(lease, row)).toBe('stale');
+		expect(await api.settle(lease, claimed, 'ack')).toBe('committed');
+		expect(await api.settle(lease, claimed, 'ack')).toBe('stale');
+		expect(db.transactionBatch.mock.calls.map(([, statements]) => statements)).toEqual([
+			fixture.batches.claim, fixture.batches.discard, fixture.batches.ack
+		]);
+		db.query.mockImplementationOnce(async () => {
+			await api.enqueue(lease, [action]);
+			return queue;
+		});
+		await expect(api.pending(lease)).rejects.toThrow('Mail queue unavailable');
+	});
+
+	it('requires an explicit open receipt before reading or committing', async () => {
+		const { db, api, lease } = setup();
+		db.isOpen.mockResolvedValue('false' as never);
+		await expect(api.pending(lease)).rejects.toThrow('Mail queue unavailable');
+		await expect(api.enqueue(lease, [action])).rejects.toThrow('Mail queue unavailable');
+		expect(db.query).not.toHaveBeenCalled();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
 	it('reports closed, unavailable and incomplete reads rather than empty success', async () => {
 		const { db, api, lease } = setup();
 		db.isOpen.mockResolvedValueOnce(false);
@@ -349,7 +382,7 @@ describe('personal routing and reconciliation',()=>{
 		expect(await store.pendingMessageIds(lease)).toEqual(expected);
 		await expect(store.pendingMessageIds()).rejects.toThrow();
 	});
-	it('rejects accessors, unsafe numbers, prototypes, cycles and nested or reserved markers',async()=>{
+	it('rejects accessors, out-of-range numbers, prototypes, cycles and nested or reserved markers',async()=>{
 		const { db, api, lease } = setup();
 		const access=vi.fn(()=>true);
 		const cycle: Record<string,unknown> = {};

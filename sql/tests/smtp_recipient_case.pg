@@ -1,0 +1,85 @@
+-- RFC 5321 section 2.4 preserves the local-part of an external mailbox.
+-- Only our local directory treats case variants as the same mailbox.
+BEGIN;
+SELECT plan(15);
+\ir _a03_shared.sql
+SELECT mail_delegation_policy_set(:reviewer,:s,
+  '{"policy":"both","messageCopyForSentAsEnabled":true,"messageCopyForSendOnBehalfEnabled":true}',
+  'exercise both Sent destinations for SMTP recipient matching');
+SELECT grant_instance AS grant_id FROM mailbox_delegates
+  WHERE user_id=:actor AND mailbox_id=:s AND permission='send_as' \gset
+SELECT jsonb_build_array('A@X.test','a@x.TEST','A@x.test','Blind@X.TEST',
+  upper(:'recipient'),:'recipient') AS env,
+  '[{"email":"A@x.TEST","name":"First"},{"email":"A@x.test","name":"Second"},
+    {"email":"blind@x.test","name":"Wrong"},{"email":"other@x.test"}]'::jsonb AS tos,
+  '[{"email":"a@X.TEST","name":"Lower"},{"email":"A@x.test","name":"Duplicate"}]'::jsonb AS ccs \gset
+
+SELECT smtp_submission_plan(:actor,:s,:'shared','send_as',:'env') AS discovered \gset
+SELECT is(ARRAY(SELECT r->>'addr' FROM jsonb_array_elements(:'discovered'::jsonb->'routes') r
+                ORDER BY (r->>'mailbox_id') IS NOT NULL,(r->>'addr') COLLATE "C"),
+  ARRAY['A@x.test','Blind@x.test','a@x.test',:'recipient'],
+  'reservation keeps both remote local-parts and deduplicates local addresses and domain case');
+SELECT is(:'discovered'::jsonb->'envelope',:'env'::jsonb,'all original publication ordinals survive');
+SELECT throws_ok(format($q$SELECT smtp_submit_resolved(%s,%s,'malformed','<malformed>',%L,
+  '[]','[]','malformed',NULL,NULL,'body',NULL,4,false,'["A@x.test","A@x.test@bad"]',
+  'send_as',%L,%L,%L)$q$,:actor,:s,:'shared',:'shared',:'personal',:'grant_id'),
+  'BZ301','Invalid recipients','malformed trailing address cannot normalize into a duplicate');
+SELECT ok(NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:s,:r) AND raw_ref='malformed')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id IN (:d,:s) AND raw_ref='malformed'),
+  'an invalid envelope leaves no Sent or queued copy');
+
+SELECT message_id AS mine FROM smtp_submission_send(:actor,:d,'case-owner','<case-owner>',:'personal',
+  :'tos',:'ccs','[]','case-owner',NULL,NULL,'body',NULL,4,false,NULL,:'env') \gset
+SELECT ok((SELECT to_addrs='[{"email":"A@x.test","name":"First"}]'
+    AND cc_addrs='[{"email":"a@x.test","name":"Lower"}]'
+    AND bcc_addrs=jsonb_build_array(jsonb_build_object('email','Blind@x.test'),
+                                  jsonb_build_object('email',upper(:'recipient')))
+  FROM messages WHERE mailbox_id=:d AND id=:mine),
+  'owner matches exact remote headers, first name and visibility, keeping the first local spelling');
+SELECT is((SELECT rcpt_addrs FROM outbound_queue_hot WHERE mailbox_id=:d AND message_pk=:mine),
+  ARRAY['A@x.test','a@x.test','Blind@x.test'],'owner queues distinct external recipients exactly once');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r AND raw_ref='case-owner'
+  AND bcc_addrs='[]'),1::bigint,'one local delivery has no blind recipients');
+
+SELECT message_id AS delegated FROM smtp_submit_resolved(:actor,:s,'case-as','<case-as>',:'shared',
+  :'tos',:'ccs','case-as',NULL,NULL,'body',NULL,4,false,:'env','send_as',:'shared',:'personal',:'grant_id') \gset
+SELECT ok((SELECT count(*)=2 AND bool_and(to_addrs='[{"email":"A@x.test","name":"First"}]'
+    AND cc_addrs='[{"email":"a@x.test","name":"Lower"}]'
+    AND bcc_addrs=jsonb_build_array(jsonb_build_object('email','Blind@x.test'),
+                                  jsonb_build_object('email',:'recipient')))
+  FROM messages WHERE mailbox_id IN (:d,:s) AND raw_ref='case-as'),
+  'both send-as Sent copies distinguish To, Cc and blind addresses');
+SELECT is((SELECT rcpt_addrs FROM outbound_queue_hot WHERE mailbox_id=:s AND message_pk=:delegated),
+  ARRAY['A@x.test','a@x.test','Blind@x.test'],'extended send keeps both external local-parts');
+
+UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES ('mail.external_send','SMTP case',1,'{"external":true}',true,
+  jsonb_build_object('kind','named','user_id',:reviewer));
+SELECT is((SELECT message_id FROM smtp_submit_resolved(:actor,:s,'case-held','<case-held>',:'personal',
+  :'tos',:'ccs','case-held',NULL,NULL,'body',NULL,4,false,:'env','send_on_behalf',:'shared',:'personal',NULL)),
+  NULL::bigint,'a held on-behalf submission has no Sent ID');
+SELECT id AS req FROM approval_requests WHERE requester_user_id=:actor AND status='pending'
+  AND consumer_type='mail.external_send' AND payload->>'p_raw_ref'='case-held' \gset
+SELECT ok((SELECT payload->'p_webhook_envelope_rcpts'=:'env'::jsonb
+    AND payload#>>'{p_to_addrs,0,email}'='A@x.test' AND payload#>>'{p_cc_addrs,0,email}'='a@x.test'
+    AND payload#>>'{p_bcc_addrs,0,email}'='Blind@x.test'
+    FROM approval_requests WHERE id=:req AND requester_user_id=:actor)
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id IN (:d,:s,:r) AND raw_ref='case-held')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id IN (:d,:s) AND raw_ref='case-held'),
+  'approval captures original RCPT ordinals and canonical delivery lists before handoff');
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','release'),'applied',
+  'on-behalf release revalidates and dispatches the approved addresses');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''approve'',''repeat'')',:req,:reviewer),
+  'BZ108',NULL,'an applied request cannot release twice');
+SELECT drain_outbound_hot();
+SELECT drain_outbound_hot();
+SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE mailbox_id=:s AND raw_ref='case-held'
+  AND from_addr=:'personal'),ARRAY['A@x.test','a@x.test','Blind@x.test'],
+  'approval and repeated drains preserve the exact remote set');
+SELECT ok((SELECT count(*)=1 AND bool_and(to_addrs='[{"email":"A@x.test","name":"First"}]'
+    AND cc_addrs='[{"email":"a@x.test","name":"Lower"}]' AND bcc_addrs='[]')
+  FROM messages WHERE mailbox_id=:r AND raw_ref='case-held'),
+  'replay delivers one local copy with neither blind address disclosed');
+SELECT * FROM finish();
+ROLLBACK;

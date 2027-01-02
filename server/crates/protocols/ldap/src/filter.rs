@@ -1,98 +1,131 @@
 //! Attribute identifiers are a closed map; only assertion values enter SQL
 //! parameters. Undefined terms use SQL NULL, including under NOT.
 use crate::{ad_schema_map::MAX_LEGACY_DN_BYTES, anr_resolver::MAX_QUERY_BYTES};
-use ldap3_proto::proto::LdapFilter;
+use ldap3_proto::proto::{LdapFilter, LdapSubstringFilter};
 
 pub fn sql(f: &LdapFilter, ou: &str, start: usize, values: &mut Vec<String>) -> String {
+    if contains_nul(f) {
+        return "NULL::boolean".into();
+    }
     match f {
         LdapFilter::And(children) | LdapFilter::Or(children) => {
-            let parts = children
+            let and = matches!(f, LdapFilter::And(_));
+            if children.is_empty() {
+                return if and { "TRUE" } else { "FALSE" }.into();
+            }
+            children
                 .iter()
-                .map(|child| sql(child, ou, start, values))
-                .filter(|x| !x.is_empty())
-                .map(|x| format!("({x})"))
-                .collect::<Vec<_>>();
-            parts.join(if matches!(f, LdapFilter::And(_)) {
-                " AND "
-            } else {
-                " OR "
-            })
+                .map(|child| format!("({})", sql(child, ou, start, values)))
+                .collect::<Vec<_>>()
+                .join(if and { " AND " } else { " OR " })
         }
-        LdapFilter::Not(child) => {
-            let child = sql(child, ou, start, values);
-            if child.is_empty() {
-                child
+        LdapFilter::Not(child) => format!("NOT ({})", sql(child, ou, start, values)),
+        LdapFilter::Equality(name, value) if name.eq_ignore_ascii_case("objectClass") => {
+            let Some(classes) = super::directory::projected_classes(ou) else {
+                return "NULL::boolean".into();
+            };
+            if classes
+                .iter()
+                .any(|class| class.eq_ignore_ascii_case(value))
+            {
+                "TRUE".into()
             } else {
-                format!("NOT ({child})")
+                "FALSE".into()
             }
         }
-        LdapFilter::Equality(name, value) | LdapFilter::Approx(name, value) => assertion(
-            ou,
-            name,
-            Some(value),
-            matches!(f, LdapFilter::Approx(..)),
-            false,
-            start,
-            values,
-        ),
-        LdapFilter::Substring(name, parts) => {
-            let value = parts
-                .initial
-                .iter()
-                .chain(parts.any.iter())
-                .chain(parts.final_.iter())
-                .map(String::as_str)
-                .collect::<String>();
-            assertion(ou, name, Some(&value), false, true, start, values)
-        }
         LdapFilter::Present(name) if name.eq_ignore_ascii_case("objectClass") => "TRUE".into(),
-        LdapFilter::Present(name) => assertion(ou, name, None, false, false, start, values),
+        LdapFilter::Equality(name, _)
+        | LdapFilter::Approx(name, _)
+        | LdapFilter::Substring(name, _)
+        | LdapFilter::Present(name) => assertion(ou, name, f, start, values),
         // Unknown matching rules are Undefined, so a negation remains
         // Undefined and cannot turn an unsupported assertion into a match.
         _ => "NULL::boolean".into(),
     }
 }
 
+// A decoded assertion may contain a literal NUL. PostgreSQL text cannot
+// represent it. Keep just that assertion Undefined, including under NOT.
+pub(super) fn contains_nul(filter: &LdapFilter) -> bool {
+    match filter {
+        LdapFilter::Equality(_, value) | LdapFilter::Approx(_, value) => value.contains('\0'),
+        LdapFilter::Substring(_, parts) => parts
+            .initial
+            .iter()
+            .chain(&parts.any)
+            .chain(&parts.final_)
+            .any(|part| part.contains('\0')),
+        _ => false,
+    }
+}
+
+fn push_literal(pattern: &mut String, value: &str) {
+    for ch in value.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+}
+
+pub(super) fn empty_substring(parts: &LdapSubstringFilter) -> bool {
+    parts
+        .initial
+        .iter()
+        .chain(&parts.any)
+        .chain(&parts.final_)
+        .all(String::is_empty)
+}
+
+fn substring_pattern(parts: &LdapSubstringFilter) -> Option<String> {
+    if empty_substring(parts) {
+        return None;
+    }
+    let mut pattern = String::new();
+    if let Some(initial) = &parts.initial {
+        push_literal(&mut pattern, initial);
+    }
+    // ILIKE matches the whole value. Each LDAP gap contributes exactly one %.
+    pattern.push('%');
+    for part in &parts.any {
+        push_literal(&mut pattern, part);
+        pattern.push('%');
+    }
+    if let Some(end) = &parts.final_ {
+        push_literal(&mut pattern, end);
+    }
+    Some(pattern)
+}
+
 fn assertion(
     ou: &str,
     name: &str,
-    value: Option<&str>,
-    approx: bool,
-    substring: bool,
+    filter: &LdapFilter,
     start: usize,
     values: &mut Vec<String>,
 ) -> String {
-    let name = name.trim().to_lowercase();
-    // Handle literal assertions before the general substring normalization.
-    // An empty equality must never turn into a presence test.
-    if ou == "people" && !approx && !substring {
-        match (name.as_str(), value) {
-            ("anr", Some(query)) => return anr(query, start, values),
+    let name = name.to_ascii_lowercase();
+    if ou == "people" {
+        match (name.as_str(), filter) {
+            ("anr", LdapFilter::Equality(_, query)) => return anr(query, start, values),
             ("proxyaddresses" | "legacyexchangedn", _) => {
+                let value = match filter {
+                    LdapFilter::Equality(_, value) => Some(value.as_str()),
+                    LdapFilter::Present(_) => None,
+                    _ => return "NULL::boolean".into(),
+                };
                 return exchange_attribute(name == "legacyexchangedn", value, start, values);
+            }
+            ("mail", LdapFilter::Present(_)) => {
+                return "COALESCE(v.address_blob,'')<>''".into();
             }
             _ => {}
         }
     }
-    let value = value.unwrap_or_default().trim().replace('*', "");
-    if ou == "people" && name == "mail" {
-        if value.is_empty() {
-            return "COALESCE(v.address_blob,'')<>''".into();
-        }
-        values.push(if approx || substring {
-            format!("%{value}%")
-        } else {
-            value
-        });
-        let i = start + values.len();
-        return if approx || substring {
-            format!("v.address_blob ILIKE ${i}")
-        } else {
-            format!("EXISTS (SELECT 1 FROM jsonb_array_elements(v.addresses) address WHERE LOWER(address->>'email')=LOWER(${i}))")
-        };
-    }
     let col = match (ou, name.as_str()) {
-        ("people", "cn" | "displayname") => "v.display_name",
+        ("people", "mail") => "address->>'email'",
+        ("people", "cn") => "SPLIT_PART(v.email,'@',1)",
+        ("people", "displayname") => "v.display_name",
         ("people", "sn") => "v.last_name",
         ("people", "givenname") => "v.first_name",
         ("people", "telephonenumber") => "v.phone",
@@ -110,16 +143,42 @@ fn assertion(
         ("contacts", "ou" | "department") => "c.department",
         _ => return "NULL::boolean".into(),
     };
-    if value.is_empty() {
-        return format!("{col} IS NOT NULL");
-    }
-    let like = name != "mail" || substring;
-    values.push(if like { format!("%{value}%") } else { value });
+    let people_mail = ou == "people" && name == "mail";
+    let (value, like) = match filter {
+        LdapFilter::Present(_) => return format!("{col} IS NOT NULL"),
+        LdapFilter::Equality(_, value) => (value.clone(), false),
+        LdapFilter::Substring(_, parts) => {
+            let Some(pattern) = substring_pattern(parts) else {
+                return "NULL::boolean".into();
+            };
+            (pattern, true)
+        }
+        LdapFilter::Approx(_, value) if !value.trim().is_empty() => {
+            if name == "mail" && !people_mail {
+                (value.trim().to_owned(), false)
+            } else {
+                let mut pattern = String::from("%");
+                push_literal(&mut pattern, value.trim());
+                pattern.push('%');
+                (pattern, true)
+            }
+        }
+        _ => return "NULL::boolean".into(),
+    };
+    values.push(value);
     let i = start + values.len();
-    if like {
-        format!("{col} ILIKE ${i}")
+    let predicate = if like {
+        format!(r"{col} ILIKE ${i} ESCAPE E'\\'")
     } else {
         format!("LOWER({col})=LOWER(${i})")
+    };
+    if people_mail {
+        // An ordered substring must match a single address, never span aliases.
+        format!(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements(v.addresses) address WHERE {predicate})"
+        )
+    } else {
+        predicate
     }
 }
 
@@ -225,6 +284,90 @@ mod tests {
     use LdapFilter::{And, Approx, Equality, Not, Present, Substring};
 
     #[test]
+    fn object_class_equality_matches_only_projected_classes() {
+        let mut values = vec![];
+        for (class, expected) in [
+            ("top", ["TRUE", "TRUE", "TRUE", "TRUE"]),
+            ("PeRsOn", ["TRUE", "TRUE", "FALSE", "FALSE"]),
+            ("organizationalPerson", ["TRUE", "TRUE", "FALSE", "FALSE"]),
+            ("INETorgPerson", ["TRUE", "TRUE", "FALSE", "TRUE"]),
+            ("groupOfNames", ["FALSE", "FALSE", "TRUE", "FALSE"]),
+            ("room", ["FALSE", "FALSE", "FALSE", "TRUE"]),
+            ("person%", ["FALSE", "FALSE", "FALSE", "FALSE"]),
+        ] {
+            let filter = Equality("ObjectCLASS".into(), class.into());
+            let ous = ["people", "contacts", "groups", "resources"];
+            for (ou, result) in ous.into_iter().zip(expected) {
+                assert_eq!(sql(&filter, ou, 0, &mut values), result, "{ou} {class}");
+            }
+        }
+        assert!(values.is_empty());
+    }
+
+    #[test]
+    fn equality_binds_the_whole_literal_even_when_empty() {
+        let mut values = vec!["Sales".to_owned(), "Sales/%".to_owned()];
+        let filter = And(vec![
+            Equality("objectClass".into(), "person".into()),
+            Equality("cn".into(), r" A%_*\B ".into()),
+            Equality("sn".into(), String::new()),
+            Present("sn".into()),
+        ]);
+        assert_eq!(
+            sql(&filter, "people", 1, &mut values),
+            "(TRUE) AND (LOWER(SPLIT_PART(v.email,'@',1))=LOWER($4)) \
+             AND (LOWER(v.last_name)=LOWER($5)) AND (v.last_name IS NOT NULL)"
+        );
+        assert_eq!(values, ["Sales", "Sales/%", r" A%_*\B ", ""]);
+    }
+
+    #[test]
+    fn substring_preserves_gaps_anchors_and_literal_pattern_characters() {
+        let mut values = vec![];
+        let parts = LdapSubstringFilter {
+            initial: Some("Al%".into()),
+            any: vec![" ".into(), r"b_\c".into()],
+            final_: Some("z*".into()),
+        };
+        let filter = Substring("cn".into(), parts);
+        assert_eq!(
+            sql(&filter, "contacts", 0, &mut values),
+            r"c.display_name ILIKE $1 ESCAPE E'\\'"
+        );
+        assert_eq!(values, [r"Al\%% %b\_\\c%z*"]);
+        for (input, pattern) in [("Al*", "Al%"), ("*Al", "%Al"), ("*Al*", "%Al%")] {
+            let filter = Substring("cn".into(), input.into());
+            let mut values = vec![];
+            assert_eq!(
+                sql(&filter, "groups", 0, &mut values),
+                r"m.display_name ILIKE $1 ESCAPE E'\\'"
+            );
+            assert_eq!(values, [pattern]);
+        }
+    }
+
+    #[test]
+    fn approximate_names_still_match_within_a_value() {
+        let mut values = vec![];
+        let filter = Approx("displayName".into(), "Al_".into());
+        assert_eq!(
+            sql(&filter, "people", 1, &mut values),
+            r"v.display_name ILIKE $2 ESCAPE E'\\'"
+        );
+        assert_eq!(values, [r"%Al\_%"]);
+    }
+
+    #[test]
+    fn mail_substrings_cannot_span_aliases() {
+        let mut values = vec![];
+        let filter = Substring("mail".into(), "bob*@example.test".into());
+        let condition = sql(&filter, "people", 1, &mut values);
+        assert!(condition.contains("jsonb_array_elements(v.addresses)"));
+        assert!(condition.contains("address->>'email' ILIKE $2"));
+        assert_eq!(values, ["bob%@example.test"]);
+    }
+
+    #[test]
     fn anr_matches_individual_alias_prefixes_after_subtree_parameters() {
         let mut values = vec!["Sales".to_owned(), "Sales/%".to_owned()];
         let filter = And(vec![
@@ -294,6 +437,8 @@ mod tests {
             Equality("legacyExchangeDN".into(), "/cn=a\n".into()),
             Approx("legacyExchangeDN".into(), "/cn=a".into()),
             Substring("proxyAddresses".into(), "smtp:*".into()),
+            Substring("cn".into(), LdapSubstringFilter::default()),
+            Substring("objectClass".into(), "per*".into()),
         ] {
             let mut values = vec![];
             assert_eq!(

@@ -38,6 +38,13 @@ const acl: SearchAclSnapshot = {
 };
 const empty = { rows: [], facets: [] };
 
+function inheritField<T extends object>(record: T, field: keyof T): T {
+	const fixture = { ...record };
+	Reflect.deleteProperty(fixture, field);
+	Object.setPrototypeOf(fixture, { [field]: record[field] });
+	return fixture;
+}
+
 describe('projectScopedFacets', () => {
 	it('counts only visible unique rows and keeps authorized search rank', () => {
 		const mixed = { scopeKey, total: 999, hits: [...page.hits, file, { ...file, id: 'unlisted' }] };
@@ -102,15 +109,356 @@ describe('projectScopedFacets', () => {
 		}
 	});
 
+	it('fails closed when a permission getter replaces a denial in either direction', () => {
+		const deny = { ...grant(file), canReadTitle: false };
+		const other = { ...grant(file), id: 'other' };
+		for (const [before, after] of [[deny, other], [other, deny]] as const) {
+			const grants: SearchGrant[] = [
+				{ ...grant(file), get canReadTitle() { grants[1] = after; return true; } },
+				before,
+			];
+			expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+		}
+	});
+
+	it('rejects a denial retargeted in place during permission evaluation in either grant order', () => {
+		const hit = { ...file, get title(): never { throw new Error('Read disputed title'); } };
+		for (const [before, after] of [[file.id, 'other'], ['other', file.id]] as const) {
+			for (const denialFirst of [true, false]) {
+				const deny = { ...grant(file), id: before, canReadTitle: false };
+				const allow = {
+					...grant(file),
+					get canReadTitle() { deny.id = after; return true; },
+				};
+				const grants = denialFirst ? [deny, allow] : [allow, deny];
+				expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
+			}
+		}
+	});
+
+	it('rejects an in-place hit replacement during permission evaluation before reading its title', () => {
+		const hits = [file];
+		const decision = {
+			...grant(file),
+			get canReadTitle() {
+				hits[0] = { ...file, get title(): never { throw new Error('Read replacement title'); } };
+				return true;
+			},
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits }, {
+			...acl, grants: [decision],
+		})).toStrictEqual(empty);
+	});
+
+	it('does not read a title if the hit version changes after the initial match', () => {
+		let version = file.version;
+		const hit = {
+			...file,
+			get version() {
+				const matched = version;
+				version = 'v3';
+				return matched;
+			},
+			get title(): never { throw new Error('Read stale title'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+	});
+
+	it('does not read a title if checking its version replaces the grant with a denial', () => {
+		const grants = [grant(file)];
+		const hit = {
+			...file,
+			get version() {
+				grants[0] = { ...grant(file), canReadTitle: false };
+				return file.version;
+			},
+			get title(): never { throw new Error('Read revoked title'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
+	});
+
+	it('does not read a title if checking its version retargets another denial to the hit', () => {
+		const deny = { ...grant(file), id: 'other', canReadTitle: false };
+		const hit = {
+			...file,
+			get version() { deny.id = file.id; return file.version; },
+			get title(): never { throw new Error('Read disputed title'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [grant(file), deny],
+		})).toStrictEqual(empty);
+	});
+
+	it('rejects in-place grant changes during version matching before reading the title', () => {
+		for (const change of [{ canReadTitle: false }, { id: 'other' }, { version: 'v3' }]) {
+			const decision = { ...grant(file) };
+			const hit = {
+				...file,
+				get version() { Object.assign(decision, change); return file.version; },
+				get title(): never { throw new Error('Read stale title'); },
+			};
+			expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+				...acl, grants: [decision],
+			})).toStrictEqual(empty);
+		}
+	});
+
+	it('does not read a preview after its title revokes preview access in place', () => {
+		const decision = { ...grant(file) };
+		const hit = {
+			...file,
+			get title() { decision.canReadSnippet = false; return file.title; },
+			get snippet(): never { throw new Error('Read revoked preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [decision],
+		})).toStrictEqual(empty);
+	});
+
+	it('does not read a preview if the title replaces another grant with a conflicting denial', () => {
+		const grants = [grant(file), grant(transcript)];
+		const hit = {
+			...file,
+			get title() { grants[1] = { ...grant(file), canReadTitle: false }; return file.title; },
+			get snippet(): never { throw new Error('Read disputed preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, { ...acl, grants })).toStrictEqual(empty);
+	});
+
+	it('does not read a preview if the title changes the hit identity in place', () => {
+		for (const change of [{ id: 'other' }, { kind: 'folder' }, { version: 'v3' }]) {
+			const hit = {
+				...file,
+				get title() { Object.assign(this, change); return file.title; },
+				get snippet(): never { throw new Error('Read mismatched preview'); },
+			};
+			expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+		}
+	});
+
+	it('discards a title-only result if reading the title changes the hit version', () => {
+		const hit = {
+			...transcript,
+			get title() { this.version = 'v2'; return 'Updated title'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+	});
+
+	it('discards rows and facets if the last preview changes an earlier hit version', () => {
+		const earlier = { ...transcript };
+		const hit = {
+			...file,
+			get snippet() { earlier.version = 'v2'; return 'Last preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [earlier, hit] }, acl)).toStrictEqual(empty);
+	});
+
+	it('discards rows and facets if the last preview revokes an earlier grant in place', () => {
+		const earlier = { ...grant(transcript) };
+		const hit = {
+			...file,
+			get snippet() { earlier.canReadTitle = false; return 'Last preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [transcript, hit] }, {
+			...acl, grants: [earlier, grant(file)],
+		})).toStrictEqual(empty);
+	});
+
+	it('discards rows and facets if the last preview retargets a denial to an earlier hit', () => {
+		const deny = { ...grant(transcript), id: 'other', canReadTitle: false };
+		const hit = {
+			...file,
+			get snippet() { deny.id = transcript.id; return 'Last preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [transcript, hit] }, {
+			...acl, grants: [grant(transcript), grant(file), deny],
+		})).toStrictEqual(empty);
+	});
+
+	it('stops before the preview and discards earlier rows if the title revokes search', () => {
+		const snapshot = { ...acl };
+		const hit = {
+			...file,
+			get title() { snapshot.canSearch = false; return file.title; },
+			get snippet(): never { throw new Error('Read revoked preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [transcript, hit] }, snapshot)).toStrictEqual(empty);
+	});
+
+	it('discards all rows and counts if the page changes scope during the last preview', () => {
+		const response = { scopeKey, hits: [transcript, file] };
+		response.hits[1] = {
+			...file,
+			get snippet() { response.scopeKey = 'other'; return 'Stale preview'; },
+		};
+		expect(projectScopedFacets(scopeKey, response, acl)).toStrictEqual(empty);
+	});
+
+	it.each([
+		{ field: 'grants', aclChange: { grants: [{ ...grant(file), canReadTitle: false }] }, pageChange: {} },
+		{ field: 'search permission', aclChange: { canSearch: false }, pageChange: {} },
+		{ field: 'ACL scope', aclChange: { scopeKey: 'other' }, pageChange: {} },
+		{ field: 'page scope', aclChange: {}, pageChange: { scopeKey: 'other' } },
+		{ field: 'hits', aclChange: {}, pageChange: { hits: [] } },
+	])('does not read titles if $field changes during permission evaluation', ({ aclChange, pageChange }) => {
+		const hit = { ...file, get title(): never { throw new Error('Read revoked title'); } };
+		const response = { scopeKey, hits: [hit] };
+		const snapshot = { ...acl, grants: [grant(file)] };
+		snapshot.grants[0] = {
+			...grant(file),
+			get canReadTitle() {
+				Object.assign(snapshot, aclChange);
+				Object.assign(response, pageChange);
+				return true;
+			},
+		};
+		expect(projectScopedFacets(scopeKey, response, snapshot)).toStrictEqual(empty);
+	});
+
+	it('fails closed when reading an identity removes or adds a denial', () => {
+		const deny = { ...grant(file), canReadTitle: false };
+		for (const hasDenial of [true, false]) {
+			const grants: SearchGrant[] = [{
+				...grant(file),
+				get id() {
+					if (hasDenial) grants.pop();
+					else grants.push(deny);
+					return file.id;
+				},
+			}];
+			if (hasDenial) grants.push(deny);
+			expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+		}
+	});
+
+	it('cannot match a stale hit by rereading the grant version', () => {
+		let reads = 0;
+		const current = {
+			...grant(file),
+			get version() { return ++reads === 1 ? 'v3' : file.version; },
+		};
+		expect(projectScopedFacets(scopeKey, page, { ...acl, grants: [current] })).toStrictEqual(empty);
+	});
+
+	it('checks every hit for an item against a single grant version', () => {
+		const mixed = { scopeKey, hits: [{ ...file, version: 'v1' }, file] };
+		let reads = 0;
+		const current = {
+			...grant(file),
+			get version() { return ++reads === 1 ? 'v3' : file.version; },
+		};
+		expect(projectScopedFacets(scopeKey, mixed, { ...acl, grants: [current] })).toStrictEqual(empty);
+		expect(reads).toBe(1);
+		expect(projectScopedFacets(scopeKey, mixed, acl)).toStrictEqual({
+			rows: [{ key: 'file:drive-item', kind: 'file', title: 'Agenda', snippet: 'Discussion topics' }],
+			facets: [{ kind: 'file', count: 1 }],
+		});
+	});
+
+	it('keeps the original preview decision while reading the title', () => {
+		const decision = { ...grant(file), canReadSnippet: false };
+		const hit = {
+			...file,
+			get title() { decision.canReadSnippet = true; return file.title; },
+			get snippet(): never { throw new Error('Read denied preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [decision],
+		})).toStrictEqual({
+			rows: [{ key: 'file:drive-item', kind: 'file', title: 'Agenda' }],
+			facets: [{ kind: 'file', count: 1 }],
+		});
+	});
+
+	it('uses the authorized folder kind for preview suppression, rows and counts', () => {
+		const folder: SearchHit = { ...file, kind: 'folder' };
+		let kind = folder.kind;
+		const hit: SearchHit = {
+			...folder,
+			get kind() { return kind; },
+			get title() { kind = file.kind; return folder.title; },
+			get snippet(): never { throw new Error('Read folder preview'); },
+		};
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, {
+			...acl, grants: [grant(folder)],
+		})).toStrictEqual({
+			rows: [{ key: 'folder:drive-item', kind: 'folder', title: 'Agenda' }],
+			facets: [{ kind: 'folder', count: 1 }],
+		});
+	});
+
 	it('fails closed on malformed snapshots and non-boolean permissions', () => {
 		const malformed: readonly unknown[] = [
 			{}, Object.create(acl), { ...acl, grants: null }, { ...acl, canSearch: 'true' },
+			inheritField(acl, 'scopeKey'), inheritField(acl, 'grants'),
 			{ ...acl, grants: [Object.create(grant(file))] },
 			{ ...acl, grants: [null, { ...grant(file), canReadTitle: 1 }] },
 		];
 		for (const snapshot of malformed) {
 			expect(projectScopedFacets(scopeKey, page, snapshot as SearchAclSnapshot)).toStrictEqual(empty);
 		}
+	});
+
+	it('returns no rows or counts for missing pages and inherited page fields', () => {
+		const malformed: readonly unknown[] = [
+			null, undefined, inheritField(page, 'scopeKey'), inheritField(page, 'hits'),
+		];
+		for (const response of malformed) {
+			expect(projectScopedFacets(scopeKey, response as SearchPage, acl)).toStrictEqual(empty);
+		}
+	});
+
+	it('rejects grants and hits inherited through sparse array slots', () => {
+		const grants = new Array<SearchGrant>(1);
+		const hits = new Array<SearchHit>(1);
+		Object.setPrototypeOf(grants, [grant(file)]);
+		Object.setPrototypeOf(hits, [file]);
+		expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits }, acl)).toStrictEqual(empty);
+	});
+
+	it('requires explicit item identity on both the hit and its grant', () => {
+		const allow = grant(file);
+		for (const field of ['kind', 'id', 'version'] as const) {
+			const inherited = inheritField(allow, field);
+			const hit = inheritField(file, field);
+			expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+			for (const grants of [[inherited], [allow, inherited], [inherited, allow]]) {
+				expect(projectScopedFacets(scopeKey, page, { ...acl, grants })).toStrictEqual(empty);
+			}
+		}
+	});
+
+	it('rejects an inherited hit id exposed while reading the kind', () => {
+		const hit = {
+			...file, id: 'unlisted',
+			get kind() { Reflect.deleteProperty(this, 'id'); return file.kind; },
+			get title(): never { throw new Error('Read unlisted title'); },
+		};
+		Object.setPrototypeOf(hit, { id: file.id });
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [hit] }, acl)).toStrictEqual(empty);
+	});
+
+	it('rejects an inherited grant id even if its getter installs an own id', () => {
+		const decision = grant(file);
+		Reflect.deleteProperty(decision, 'id');
+		Object.setPrototypeOf(decision, {
+			get id() {
+				Object.defineProperty(decision, 'id', { value: 'other' });
+				return file.id;
+			},
+		});
+		expect(projectScopedFacets(scopeKey, page, { ...acl, grants: [decision] })).toStrictEqual(empty);
+	});
+
+	it('omits inherited titles and previews even when the matching grant allows both', () => {
+		const missingTitle = inheritField(file, 'title');
+		const missingPreview = inheritField(file, 'snippet');
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [missingTitle] }, acl)).toStrictEqual(empty);
+		expect(projectScopedFacets(scopeKey, { scopeKey, hits: [missingPreview] }, acl)).toStrictEqual({
+			rows: [{ key: 'file:drive-item', kind: 'file', title: 'Agenda' }],
+			facets: [{ kind: 'file', count: 1 }],
+		});
 	});
 });
 

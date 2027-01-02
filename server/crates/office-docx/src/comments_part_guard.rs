@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::comment_anchor_guard::{paragraph_parent, review_text};
 pub use crate::comment_anchor_guard::{
     MAX_AUTHOR_BYTES, MAX_COMMENTS, MAX_XML_BYTES, MAX_XML_DEPTH,
 };
@@ -293,9 +294,7 @@ fn check_nodes(doc: &Document<'_>) -> Result<()> {
             return Err(Error::InvalidText);
         }
         if node.is_text()
-            && !node
-                .parent_element()
-                .is_some_and(|p| p.has_tag_name((W, "t")))
+            && !node.parent_element().is_some_and(review_text)
             && !node
                 .text()
                 .is_some_and(|s| s.trim_matches(XML_S).is_empty())
@@ -304,6 +303,9 @@ fn check_nodes(doc: &Document<'_>) -> Result<()> {
         }
         if !node.is_element() {
             continue;
+        }
+        if node.has_tag_name((W, "delText")) && node.children().any(|n| n.is_element()) {
+            return Err(Error::UnsupportedMarkup);
         }
         // ancestors() includes the element itself, even for empty leaves.
         if node.ancestors().filter(Node::is_element).count() > MAX_XML_DEPTH
@@ -645,9 +647,7 @@ impl Inventory {
             let owner = self.comments.get(&id).ok_or(Error::InvalidRange)?.root;
             if tag.name() == "commentReference" {
                 if !parent.has_tag_name((W, "r"))
-                    || !parent
-                        .parent_element()
-                        .is_some_and(|p| p.has_tag_name((W, "p")))
+                    || !parent.parent_element().is_some_and(paragraph_parent)
                     || self.comments.get(&owner).ok_or(Error::InvalidRange)?.range != Range::Ended
                 {
                     return Err(Error::InvalidRange);
@@ -658,7 +658,7 @@ impl Inventory {
                 }
                 comment.referenced = true;
             } else {
-                if owner != id || !parent.has_tag_name((W, "p")) {
+                if owner != id || !paragraph_parent(parent) {
                     return Err(Error::InvalidRange);
                 }
                 let comment = self.comments.get_mut(&id).ok_or(Error::InvalidRange)?;

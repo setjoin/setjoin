@@ -62,13 +62,11 @@ impl SuppressedRefusals {
         if !due {
             return None;
         }
+        let pending = self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
         let counts: Vec<(&'static str, u64)> = OUTCOMES
-            .iter()
-            .zip(self.counts.iter())
-            .filter_map(|(name, count)| {
-                let n = count.swap(0, Ordering::AcqRel);
-                (n > 0).then_some((*name, n))
-            })
+            .into_iter()
+            .zip(pending)
+            .filter(|&(_, n)| n > 0)
             .collect();
         if counts.is_empty() {
             return None;
@@ -78,11 +76,17 @@ impl SuppressedRefusals {
             .map(|(name, n)| format!("{name}={n}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let _ = writeln!(
+        let written = writeln!(
             out,
             "threat refusal rows suppressed by budget (since last report): {summary}"
         );
         *last = Some(done());
+        written.ok()?;
+        for (count, n) in self.counts.iter().zip(pending) {
+            if n > 0 {
+                count.fetch_sub(n, Ordering::Relaxed);
+            }
+        }
         Some(counts)
     }
 }
@@ -190,6 +194,27 @@ mod tests {
         assert_eq!(report(&s, t0 + Duration::from_secs(61)), None);
         assert_eq!(
             report(&s, t0 + Duration::from_secs(120)),
+            Some(vec![("lockout", 1)])
+        );
+    }
+
+    #[test]
+    fn failed_write_preserves_counts_and_throttles_retries() {
+        let t0 = Instant::now();
+        let s = fresh();
+        s.count("lockout");
+        let mut full: &mut [u8] = &mut [];
+        assert_eq!(s.report_at(t0, &mut full, || t0), None);
+        assert_eq!(report(&s, t0), None);
+        s.count("lockout");
+        let retry = t0 + EMIT_INTERVAL;
+        let reported = s.report_at(retry, &mut Vec::new(), || {
+            s.count("lockout");
+            retry
+        });
+        assert_eq!(reported, Some(vec![("lockout", 2)]));
+        assert_eq!(
+            report(&s, retry + EMIT_INTERVAL),
             Some(vec![("lockout", 1)])
         );
     }

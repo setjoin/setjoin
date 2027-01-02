@@ -94,8 +94,21 @@ impl HoldManager {
     /// Includes overlapping cases. Search-specific coverage still requires
     /// checking item membership before making a retention decision.
     pub fn active_for_mailbox(&self, mailbox_id: i64) -> impl Iterator<Item = &Hold> {
+        self.unreleased_for_mailbox_at(mailbox_id, i64::MAX)
+    }
+
+    /// A release recorded after the decision time cannot clear protection
+    /// for that decision, including after a clock rollback.
+    pub(crate) fn unreleased_for_mailbox_at(
+        &self,
+        mailbox_id: i64,
+        now: i64,
+    ) -> impl Iterator<Item = &Hold> {
         self.holds.values().filter(move |hold| {
-            hold.release.is_none() && hold.binding.scope.mailbox_id == mailbox_id
+            hold.binding.scope.mailbox_id == mailbox_id
+                && hold
+                    .release
+                    .is_none_or(|r| r.released_at_unix_seconds > now)
         })
     }
 

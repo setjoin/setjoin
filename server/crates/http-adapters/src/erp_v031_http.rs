@@ -162,9 +162,9 @@ fn json_body(request: &Request<Bytes>) -> Result<&[u8], Error> {
         || !parts
             .next()
             .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
-        || parts
-            .next()
-            .is_some_and(|v| !v.eq_ignore_ascii_case("charset=utf-8"))
+        || parts.next().is_some_and(|v| {
+            !v.eq_ignore_ascii_case("charset=utf-8") && !v.eq_ignore_ascii_case("charset=\"utf-8\"")
+        })
         || parts.next().is_some()
     {
         return Err(Error::MediaType);
@@ -365,11 +365,7 @@ fn reply(result: Result<String, Error>, scheme: &str, request_id: &str) -> Respo
         Err(error) => {
             let problem = error.problem();
             let mut reply = response::render_problem(&problem, None, scheme, request_id);
-            if problem.status() == StatusCode::METHOD_NOT_ALLOWED {
-                reply
-                    .headers_mut()
-                    .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-            }
+            crate::erp_company_context_adapter::problem_headers(&mut reply);
             reply
         }
     }
@@ -581,9 +577,13 @@ mod tests {
                 ..context(SEQUENCE)
             },
         ] {
+            let error = Error::Context(Denial::InvalidSession);
+            assert_eq!(prepare(&ON, &req, &ctx, authority()).err(), Some(error));
+            let response = reply(Err(error), "https", "request-1");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(
-                prepare(&ON, &req, &ctx, authority()).err(),
-                Some(Error::Context(Denial::InvalidSession))
+                response.headers()[header::WWW_AUTHENTICATE],
+                "Negotiate, Bearer realm=\"mailserver\""
             );
         }
     }
@@ -767,6 +767,25 @@ mod tests {
         };
         assert_eq!(period.reason.as_deref(), Some("Correction"));
         assert_eq!(encode(&period, ()).unwrap(), "null");
+    }
+
+    #[test]
+    fn accepts_quoted_utf8_charset() {
+        let mut req = request("{}");
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=\"UTF-8\""),
+        );
+        assert_eq!(json_body(&req), Ok(&b"{}"[..]));
+        for media in [
+            "application/json; charset=\"UTF-16\"",
+            "application/json; charset=\"UTF-8",
+            "application/json; charset=\"UTF-8\"; charset=utf-8",
+        ] {
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
+            assert_eq!(json_body(&req), Err(Error::MediaType));
+        }
     }
 
     #[test]

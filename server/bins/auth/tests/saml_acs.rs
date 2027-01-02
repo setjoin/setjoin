@@ -8,7 +8,7 @@ mod flows;
 use common::listener::{auth_server, Server};
 use flows::{request, Err};
 use serde_json::{json, Value};
-use setjoin_auth::AuthServer;
+use setjoin_auth::{AuthServer, Config};
 use setjoin_conformance::harness::Db;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -111,6 +111,7 @@ impl Default for Opts {
 struct World {
     c: tokio_postgres::Client,
     srv: Server,
+    native: Arc<AuthServer>,
     old: Vec<(&'static str, Option<bool>)>,
     accounts: Vec<fixture::Account>,
     /// admin_audit_log is append-only: rows from earlier runs stay, so each world counts
@@ -164,16 +165,24 @@ impl World {
         .await?;
         let mut config = flows::config()?;
         config.issuer = "mailserver".into();
+        // Use the default threat thresholds and trust only the fixture's loopback peer.
+        config.threat = Config::threat_from_lookup(&|_, _| None, &config.secret, config.profile)?;
+        config.client_proxy = std::net::Ipv4Addr::LOCALHOST.to_string();
         let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
-        let native = Arc::new(match http {
+        let native = match http {
             Some(http) => {
                 let native = AuthServer::load_with_rp_http(exec, config, http.clone()).await?;
                 http.check_fetches("initial registry load");
                 native
             }
             None => AuthServer::load(exec, config).await?,
-        });
-        let srv = auth_server(native).await;
+        };
+        let native = Arc::new(
+            native
+                .with_threat_gate_dsns(db.app_dsn(), db.worker_dsn())
+                .await?,
+        );
+        let srv = auth_server(native.clone()).await;
         let audit_base: i64 = c
             .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
             .await?
@@ -181,6 +190,7 @@ impl World {
         Ok(Self {
             c,
             srv,
+            native,
             old,
             accounts: Vec::new(),
             audit_base,
@@ -213,6 +223,7 @@ impl World {
         // A failed test body can leave a transaction open on this connection.
         let _ = self.c.batch_execute("ROLLBACK").await;
         self.srv.close().await;
+        drop(self.native);
         self.c
             .execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
             .await?;
@@ -326,6 +337,26 @@ fn form(xml: &str, relay: &str) -> String {
         percent_encoding::utf8_percent_encode(relay, percent_encoding::NON_ALPHANUMERIC)
     )
 }
+
+// Give independent POST cases separate threat counters, including on reruns.
+// Keep the synthetic addresses within the IPv6 documentation prefix.
+fn acs_client_ip() -> String {
+    let mut bytes = uuid::Uuid::new_v4().into_bytes();
+    bytes[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    std::net::Ipv6Addr::from(bytes).to_string()
+}
+
+async fn post_acs(
+    w: &World,
+    payload: impl Into<Vec<u8>>,
+    headers: &[(&str, &str)],
+) -> Result<flows::Reply, Err> {
+    let ip = acs_client_ip();
+    let mut headers = headers.to_vec();
+    headers.push(("x-forwarded-for", &ip));
+    flows::request_bytes(w.srv.addr, "POST", &acs_path(), payload.into(), &headers).await
+}
+
 async fn acs(
     w: &World,
     xml: &str,
@@ -337,7 +368,7 @@ async fn acs(
     if !cookie.is_empty() {
         headers.push(("cookie", cookie.as_str()));
     }
-    request(w.srv.addr, "POST", &acs_path(), form(xml, relay), &headers).await
+    post_acs(w, form(xml, relay), &headers).await
 }
 fn answer(started: &Started, name_id: &str, assertion_id: &str) -> String {
     let o = Opts_ {
@@ -418,6 +449,47 @@ fn tracking(s: &Started) -> String {
 }
 
 // ---- SP-initiated login ---------------------------------------------------------
+
+#[tokio::test]
+async fn acs_challenges_only_the_client_with_repeated_failures() -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let mut w = World::start(Opts::default()).await?;
+    let result = async {
+        let user = w.account("samlacs-challenge").await?;
+        w.link_normalized(user.user, "challenge-subject").await?;
+        let s = start_login(&w).await?;
+        let cookie = tracking(&s);
+        let ip = acs_client_ip();
+        let path = acs_path();
+        let headers = [
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", "https://idp.example.test"),
+            ("cookie", cookie.as_str()),
+        ];
+        let mut repeated = headers.to_vec();
+        repeated.push(("x-forwarded-for", &ip));
+        for _ in 0..3 {
+            let r = request(w.srv.addr, "POST", &path, String::new(), &repeated).await?;
+            assert_eq!(r.0, 400);
+        }
+        let payload = form(&answer(&s, "challenge-subject", "_a-challenge"), &s.relay);
+        let r = request(w.srv.addr, "POST", &path, payload.clone(), &repeated).await?;
+        assert_eq!(r.0, 403);
+        assert_eq!(r.1["x-threat-reason"], "captcha");
+        assert!(set_cookies(&r).is_empty());
+        assert_eq!(w.audit().await?, ["saml.acs.malformed"; 3]);
+        assert_eq!(w.sessions(user.user).await?, 0);
+
+        // Admission refused the POST before consuming the assertion or tracking cookie.
+        let r = post_acs(&w, payload, &headers).await?;
+        assert_eq!(r.0, 303);
+        assert_eq!(w.sessions(user.user).await?, 1);
+        Ok::<_, Err>(())
+    }
+    .await;
+    w.close().await?;
+    result
+}
 
 #[tokio::test]
 async fn sp_initiated_login_mints_a_session_and_is_audited() {
@@ -577,11 +649,6 @@ async fn every_failure_class_is_audited_without_a_session() {
                     },
                     &spec,
                 ),
-            };
-            let xml = if matches!(label, "unsigned" | "badsig") || label == "wrongirt" {
-                xml
-            } else {
-                xml
             };
             let r = acs(&w, &xml, &s.relay, &[tracking(&s)]).await?;
             assert_eq!(r.0, 401, "{label}: {}", r.2);
@@ -938,13 +1005,60 @@ async fn link_nameid(through_gateway: bool) {
 // ---- transport shape ------------------------------------------------------------
 
 #[tokio::test]
+async fn duplicate_acs_fields_clear_only_an_unambiguous_tracking_cookie() {
+    let _serial = SERIAL.lock().await;
+    let w = World::start(Opts::default()).await.unwrap();
+    let result = async {
+        let started = start_login(&w).await?;
+        let cookie = tracking(&started);
+        let relay = format!("RelayState={}", started.relay);
+        let response = "SAMLResponse=QQ%3D%3D";
+        for (payload, clear) in [
+            (format!("{response}&{response}&{relay}"), true),
+            (format!("{relay}&{response}&{response}"), true),
+            (format!("{response}&{relay}&{relay}"), false),
+            (format!("{relay}&{response}&{response}&{relay}"), false),
+        ] {
+            let reply = post_acs(
+                &w,
+                payload,
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("cookie", cookie.as_str()),
+                ],
+            )
+            .await?;
+            assert_eq!(reply.0, 400);
+            let cookies = set_cookies(&reply);
+            if clear {
+                assert_eq!(cookies.len(), 1);
+                assert!(cookies[0].starts_with(&format!(
+                    "{}=; Path={}; Max-Age=0;",
+                    started.cookie,
+                    acs_path()
+                )));
+            } else {
+                assert!(cookies.is_empty());
+            }
+        }
+        assert_eq!(w.audit().await?, ["saml.acs.malformed"; 4]);
+        Ok::<_, Err>(())
+    }
+    .await;
+    w.close().await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn malformed_oversized_and_ambiguous_posts_are_refused() {
+    use http_body_util::{BodyExt, Limited};
+
     let _serial = SERIAL.lock().await;
     let w = World::start(Opts::default()).await.unwrap();
     let result = async {
         let h = [("content-type", "application/x-www-form-urlencoded")];
         for raw in [b"SAMLResponse=\xff".to_vec(), b"SAMLResponse=%GG".to_vec()] {
-            let rejected = flows::request_bytes(w.srv.addr, "POST", &acs_path(), raw, &h).await?;
+            let rejected = post_acs(&w, raw, &h).await?;
             common::factors::verify(
                 &acs_path(),
                 rejected,
@@ -955,48 +1069,45 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
             w.audit().await?,
             ["saml.acs.malformed", "saml.acs.malformed"]
         );
-        let r = request(w.srv.addr, "POST", &acs_path(), "SAMLResponse=".into(), &h).await?;
+        let interrupted = Limited::new(setjoin_auth::body("SAMLResponse="), 0)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            .boxed();
+        let post = hyper::Request::post(acs_path())
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(interrupted)?;
+        let rejected = w.native.handle(post).await;
+        assert_eq!(rejected.status(), 400);
+        assert_eq!(rejected.headers()["x-threat-reason"], "invalid_body");
+        // The threat reader rejects interrupted bodies before the ACS handler runs.
+        assert_eq!(w.audit().await?, ["saml.acs.malformed"; 2]);
+        let r = post_acs(&w, "SAMLResponse=", &h).await?;
         assert_eq!(r.0, 400);
-        let r = request(
-            w.srv.addr,
-            "POST",
-            &acs_path(),
-            "SAMLResponse=!!!&RelayState=x".into(),
-            &h,
-        )
-        .await?;
+        let r = post_acs(&w, "SAMLResponse=!!!&RelayState=x", &h).await?;
         assert_eq!(r.0, 400);
-        let r = request(
-            w.srv.addr,
-            "POST",
-            &acs_path(),
-            "SAMLResponse=QQ%3D%3D&SAMLResponse=QQ%3D%3D".into(),
-            &h,
-        )
-        .await?;
+        let r = post_acs(&w, "SAMLResponse=QQ%3D%3D&SAMLResponse=QQ%3D%3D", &h).await?;
         assert_eq!(r.0, 400, "a repeated SAMLResponse is ambiguous");
-        let r = request(
-            w.srv.addr,
-            "POST",
-            &acs_path(),
-            "SAMLResponse=QQ%3D%3D".into(),
+        let r = post_acs(
+            &w,
+            "SAMLResponse=QQ%3D%3D",
             &[("content-type", "application/json")],
         )
         .await?;
         assert_eq!(r.0, 400);
         let big = format!("SAMLResponse={}", "A".repeat(2 << 20));
-        let r = request(w.srv.addr, "POST", &acs_path(), big, &h).await?;
+        let r = post_acs(&w, big, &h).await?;
         assert_eq!(r.0, 413);
+        assert!(r.1.get("x-threat-reason").is_none());
+        let audit = w.audit().await?;
+        assert_eq!(audit.len(), 7);
+        assert_eq!(audit[..6], ["saml.acs.malformed"; 6]);
+        assert_eq!(audit[6], "saml.acs.oversize");
         let huge = format!("SAMLResponse={}", "A".repeat(5 << 20));
-        let r = request(w.srv.addr, "POST", &acs_path(), huge, &h).await?;
+        let r = post_acs(&w, huge, &h).await?;
         assert_eq!(r.0, 413);
+        assert_eq!(r.1["x-threat-reason"], "body_too_large");
         let r = request(w.srv.addr, "GET", &acs_path(), String::new(), &[]).await?;
         assert_eq!(r.0, 405);
-        let audit = w.audit().await?;
-        assert!(
-            audit.iter().all(|a| a.starts_with("saml.acs.")) && audit.len() >= 8,
-            "{audit:?}"
-        );
+        assert_eq!(w.audit().await?, audit);
         Ok::<_, Err>(())
     }
     .await;

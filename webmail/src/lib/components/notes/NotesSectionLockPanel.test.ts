@@ -162,6 +162,17 @@ describe('Idle lock and backoff', () => {
 		expect(container.innerHTML).not.toContain(open.title);
 	});
 
+	it('expires the remaining grant after a clock advance followed by rollback', async () => {
+		const { container } = setup([open]);
+		vi.setSystemTime(open.relockAtMs - 500);
+		await fireEvent(window, new Event('pageshow'));
+		expect(screen.getByRole('timer')).toHaveTextContent('Locks in 1 s');
+		vi.setSystemTime(start);
+		await advance(500);
+		expect(container.innerHTML).not.toContain(open.title);
+		expect(screen.getByRole('button')).toHaveAccessibleName('Unlock Section 1');
+	});
+
 	it('ignores a stale lock click if a background timer was throttled', async () => {
 		const { onLock, onUnlock } = setup([open]);
 		vi.setSystemTime(open.relockAtMs);
@@ -210,6 +221,50 @@ describe('Idle lock and backoff', () => {
 		await advance(0);
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(button).toHaveAccessibleName('Lock now Finance');
+	});
+
+	it('reports a pending failure on the current row after an equivalent refresh', async () => {
+		const { onUnlock, rerender, container } = setup([locked]);
+		const pending = Promise.withResolvers<void>();
+		onUnlock.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(screen.getByRole('button'));
+		await rerender({ sections: [{ ...locked }] });
+		expect(screen.getByRole('status')).toHaveTextContent('Request in progress');
+		pending.reject(new Error('private detail'));
+		await advance(0);
+		expect(screen.getByRole('alert')).toHaveTextContent('Check the lock status');
+		expect(container.innerHTML).not.toContain('private detail');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onUnlock.mock.calls).toEqual([[locked.id], [locked.id]]);
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('retires the previous unlock and lock error when the same section relocks', async () => {
+		const { onUnlock, onLock, rerender } = setup([locked]);
+		const previous = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		onUnlock.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		await rerender({ sections: [{ ...open, id: locked.id }] });
+		await advance(2500);
+		expect(button).toHaveAttribute('aria-disabled', 'false');
+		await fireEvent.click(button);
+		expect(onUnlock).toHaveBeenCalledTimes(2);
+		previous.reject(new Error('stale'));
+		await advance(0);
+		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(screen.queryByRole('alert')).toBeNull();
+		current.resolve();
+		await advance(0);
+
+		await rerender({ sections: [{ ...open, id: locked.id, relockAtMs: start + 5000 }] });
+		onLock.mockRejectedValueOnce(new Error('failed'));
+		await fireEvent.click(button);
+		expect(screen.getByRole('alert')).toHaveTextContent('Check the lock status');
+		await advance(2500);
+		expect(button).toHaveAccessibleName('Unlock Section 1');
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('keeps a new request pending when an earlier grant for the same ID settles', async () => {

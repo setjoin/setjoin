@@ -12,10 +12,10 @@ export interface FreeBusyDay {
 // Preserve fractional busy boundaries. Rounding an end down to the minute
 // (or even the millisecond) could incorrectly open the following slot.
 const NS_PER_MS = BigInt(1_000_000);
-const MINUTE = BigInt(60_000) * NS_PER_MS;
+export const MINUTE = BigInt(60_000) * NS_PER_MS;
 // Match the directory availability limits (organizer plus up to 32 peers).
-const MAX_PEOPLE = 33;
-const MAX_WINDOW = BigInt(26 * 60) * MINUTE;
+export const MAX_PEOPLE = 33;
+export const MAX_WINDOW = BigInt(26 * 60) * MINUTE;
 const UTC = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
 
 interface Span {
@@ -34,7 +34,7 @@ function instant(value: string): bigint | null {
 	return BigInt(ms) * NS_PER_MS + BigInt((match[2] ?? '').padEnd(9, '0'));
 }
 
-function span(interval: AvailabilityInterval): Span | null {
+export function span(interval: AvailabilityInterval): Span | null {
 	const start = instant(interval?.start);
 	const end = instant(interval?.end);
 	return start !== null && end !== null && start < end ? { start, end } : null;

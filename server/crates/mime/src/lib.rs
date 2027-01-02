@@ -60,7 +60,8 @@ pub use transfer::{
 };
 pub use walk::{rewrite_parts, walk_parts, WalkError};
 
-use bytes::find;
+use header_folding_abuse_guard::MAX_HEADER_BYTES;
+use nested_multipart_depth_guard::Policy as MimeLimits;
 
 /// Encode a system mail body, retaining CRLF lines and soft wrapping after 75 columns.
 pub fn quoted_printable(text: &str) -> String {
@@ -97,62 +98,224 @@ fn encode_quoted_printable(bytes: &[u8]) -> String {
     out
 }
 
-/// Unfold continuation lines while retaining field order.
+fn strip_eol(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line)
+}
+
+fn header_lines(headers: &[u8]) -> impl Iterator<Item = &[u8]> {
+    headers.split_inclusive(|&b| b == b'\n').map(strip_eol)
+}
+
+/// Unfold continuation lines up to the first empty line, retaining field order.
 pub fn unfold_headers(headers: &[u8]) -> Vec<u8> {
-    let mut unfolded: Vec<Vec<u8>> = Vec::new();
-    let mut buf: Vec<u8> = Vec::new();
-    for line in headers.split(|c| *c == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if !line.is_empty() && (line[0] == b' ' || line[0] == b'\t') {
-            buf.push(b' ');
-            buf.extend_from_slice(line.trim_ascii());
-        } else {
-            if !buf.is_empty() {
-                unfolded.push(std::mem::take(&mut buf));
+    unfold(headers, true)
+}
+
+fn unfold(headers: &[u8], collapse_whitespace: bool) -> Vec<u8> {
+    if headers.len() > MAX_HEADER_BYTES {
+        return Vec::new();
+    }
+    let mut unfolded = Vec::with_capacity(headers.len());
+    for line in header_lines(headers) {
+        if line.is_empty() {
+            break;
+        } else if matches!(line.first(), Some(b' ' | b'\t')) {
+            if collapse_whitespace {
+                unfolded.push(b' ');
+                unfolded.extend_from_slice(line.trim_ascii());
+            } else {
+                unfolded.extend_from_slice(line);
             }
-            buf = line.to_vec();
+        } else {
+            if !unfolded.is_empty() {
+                unfolded.push(b'\n');
+            }
+            unfolded.extend_from_slice(line);
         }
     }
-    if !buf.is_empty() {
-        unfolded.push(buf);
-    }
-    unfolded.join(&b'\n')
+    unfolded
 }
 
-/// Unfolded, undecoded bytes of the first matching ASCII field.
-pub fn header_value(body: &[u8], name: &str) -> Vec<u8> {
-    let header_end = header_split(body).map(|(end, _)| end);
-    let headers = header_end.map_or(body, |end| &body[..end]);
-    let headers = unfold_headers(headers);
-    for line in headers.split(|c| *c == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(i) = line.iter().position(|c| *c == b':').filter(|i| *i > 0) else {
+fn field_values<'a>(fields: &'a [u8], name: &'a str) -> impl Iterator<Item = &'a [u8]> {
+    fields.split(|&b| b == b'\n').filter_map(move |line| {
+        let i = line.iter().position(|&b| b == b':')?;
+        (i > 0 && line[..i].eq_ignore_ascii_case(name.as_bytes()))
+            .then(|| line[i + 1..].trim_ascii())
+    })
+}
+
+fn first_field<'a>(fields: &'a [u8], name: &'a str) -> &'a [u8] {
+    field_values(fields, name).next().unwrap_or_default()
+}
+
+fn content_id(fields: &[u8]) -> Result<Option<&[u8]>, WordError> {
+    let mut ids = field_values(fields, "Content-ID");
+    let Some(id) = ids.next() else {
+        return Ok(None);
+    };
+    // Compare literal IDs throughout the tree. An encoded word could otherwise
+    // yield a second spelling of the same ID after the walk.
+    let max = inline_cid_ref_cap_guard::Policy::MAX.max_id_bytes + 2;
+    if ids.next().is_some() || id.is_empty() || id.len() > max || id.starts_with(b"=?") {
+        return Err(WordError::Invalid);
+    }
+    Ok(Some(id))
+}
+
+// A second declaration must not change whether we descend into a container.
+fn entity_content_type(fields: &[u8]) -> Result<&[u8], WordError> {
+    let mut types = field_values(fields, "Content-Type");
+    // Only an absent declaration can inherit the entity's default type.
+    let content = match types.next() {
+        Some([]) => return Err(WordError::Invalid),
+        Some(value) => value,
+        None => &[],
+    };
+    let mut encodings = field_values(fields, "Content-Transfer-Encoding");
+    let encoding = encodings.next();
+    if types.next().is_some() || encodings.next().is_some() {
+        return Err(WordError::Invalid);
+    }
+    if encoding.is_some_and(|value| {
+        value.is_empty()
+            || (is_multipart(content)
+                && TransferEncoding::parse(value) != Ok(TransferEncoding::Identity))
+    }) {
+        return Err(WordError::Invalid);
+    }
+    Ok(content)
+}
+
+// Validate physical lines before unfolding can hide controls or an invalid
+// field name such as "Content-ID " next to a valid singleton.
+fn checked_fields(headers: &[u8]) -> Result<Vec<u8>, WordError> {
+    if headers.len() > MAX_HEADER_BYTES {
+        return Err(WordError::Invalid);
+    }
+    let mut changed_fold = false;
+    for (number, line) in header_lines(headers).enumerate() {
+        if line.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127) {
+            return Err(WordError::Invalid);
+        }
+        if number > 0 && matches!(line.first(), Some(b' ' | b'\t')) {
+            changed_fold |= line.strip_prefix(b" ") != Some(line.trim_ascii());
             continue;
-        };
-        if line[..i].eq_ignore_ascii_case(name.as_bytes()) {
-            return line[i + 1..].trim_ascii().to_vec();
+        }
+        let end = line
+            .iter()
+            .position(|b| *b == b':')
+            .ok_or(WordError::Invalid)?;
+        if end == 0 || !line[..end].iter().all(u8::is_ascii_graphic) {
+            return Err(WordError::Invalid);
         }
     }
-    Vec::new()
+    let fields = unfold_headers(headers);
+    if changed_fold {
+        let content = first_field(&fields, "Content-Type");
+        if is_multipart(content) {
+            // RFC 5322 removes only the line break. Collapsing whitespace
+            // inside a quoted parameter must not select a different boundary.
+            let literal = unfold(headers, false);
+            let original = first_field(&literal, "Content-Type");
+            if original != content
+                && walk::boundary_strict(original).map_err(|_| WordError::Invalid)?
+                    != walk::boundary_strict(content).map_err(|_| WordError::Invalid)?
+            {
+                return Err(WordError::Invalid);
+            }
+        }
+    }
+    Ok(fields)
 }
 
-/// Imports retain an unrecognized word verbatim for inspection.
+fn header_block(message: &[u8]) -> &[u8] {
+    header_split(message).map_or(message, |(end, _)| &message[..end])
+}
+
+/// Unfolded, undecoded bytes of the first matching ASCII field. An ambiguous
+/// Content-ID cannot identify a part.
+pub fn header_value(body: &[u8], name: &str) -> Vec<u8> {
+    let headers = header_block(body);
+    if name.eq_ignore_ascii_case("Content-ID") {
+        let Ok(fields) = checked_fields(headers) else {
+            return Vec::new();
+        };
+        return content_id(&fields)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_vec();
+    }
+    let fields = unfold_headers(headers);
+    first_field(&fields, name).to_vec()
+}
+
+fn decode_header_word(raw: &[u8]) -> Result<Vec<u8>, WordError> {
+    use encoded_word_charset_guard::{validate_word, Error};
+    match validate_word(raw) {
+        Ok(()) | Err(Error::UnsupportedCharset) => decode_word(raw),
+        Err(_) => Err(WordError::Invalid),
+    }
+}
+
+// RFC 2047 §5 permits words in display names and comments. Decoding the
+// whole field before parsing would let encoded text supply mailbox syntax.
+fn address_field(name: &str) -> bool {
+    let name = match name.split_once('-') {
+        Some((prefix, field)) if prefix.eq_ignore_ascii_case("Resent") => field,
+        _ => name,
+    };
+    ["From", "Sender", "Reply-To", "To", "Cc", "Bcc"]
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+/// Imports retain unrecognized words and leave address fields for the address parser.
 pub fn extract_header(body: &[u8], name: &str) -> Vec<u8> {
     let raw = header_value(body, name);
-    decode_word(&raw).unwrap_or(raw)
+    if address_field(name) {
+        return raw;
+    }
+    decode_header_word(&raw).unwrap_or(raw)
 }
 
-/// Live SMTP refuses malformed encoded metadata. A missing field, mixed
-/// text and unsupported charsets keep their unfolded literal bytes.
+// RFC 2047 §6.2 ignores whitespace between adjacent encoded words. Preflight
+// bounds the entire run but allows plain tokens, so decode every token or none.
+fn decode_subject_words(raw: &[u8]) -> Option<Vec<u8>> {
+    use rfc2047_encoded_word_cap_guard::{inspect, Input, Policy};
+
+    let report = inspect(Input::UnfoldedHeader(raw), Policy::MAX).ok()?;
+    let mut decoded = Vec::with_capacity(report.decoded_bytes);
+    for word in raw.split(|byte| matches!(byte, b' ' | b'\t')) {
+        if !word.is_empty() {
+            decoded.extend(decode_word(word).ok()?);
+        }
+    }
+    Some(decoded)
+}
+
+/// Live SMTP refuses a malformed single word or one used as an entire
+/// address field. Only Subject joins complete runs of supported words.
+/// Mixed text, unsupported charsets and unrecognized runs stay literal.
 pub fn checked_header(body: &[u8], name: &str) -> Result<Vec<u8>, WordError> {
-    let raw = header_value(body, name);
-    if !raw.starts_with(b"=?")
-        || !raw.ends_with(b"?=")
-        || raw.iter().filter(|b| **b == b'?').count() != 4
-    {
+    let fields = checked_fields(header_block(body))?;
+    content_id(&fields)?;
+    let raw = first_field(&fields, name).to_vec();
+    if !raw.starts_with(b"=?") || !raw.ends_with(b"?=") {
         return Ok(raw);
     }
-    match decode_word(&raw) {
+    if raw.iter().filter(|b| **b == b'?').count() != 4
+        && raw.iter().any(|b| matches!(b, b' ' | b'\t'))
+    {
+        if name.eq_ignore_ascii_case("Subject") {
+            return Ok(decode_subject_words(&raw).unwrap_or(raw));
+        }
+        return Ok(raw);
+    }
+    match decode_header_word(&raw) {
+        Ok(_) if address_field(name) => Err(WordError::Invalid),
         Err(WordError::Charset) => Ok(raw),
         result => result,
     }
@@ -214,11 +377,19 @@ pub fn parse_address_list(s: &[u8]) -> String {
     serde_json::Value::Array(recipients).to_string()
 }
 
-/// The header block end and separator length the body extractors use.
-fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
-    let crlf = find(msg, b"\r\n\r\n").map(|i| (i, 4));
-    let lf = find(msg, b"\n\n").map(|i| (i, 2));
-    crlf.into_iter().chain(lf).min()
+/// Return the header length and separator length without scanning past the header budget.
+/// Missing or oversized header blocks have no usable separator.
+pub fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
+    let window = msg.get(..MAX_HEADER_BYTES + 2).unwrap_or(msg);
+    let mut offset = 0;
+    for wire in window.split_inclusive(|&b| b == b'\n') {
+        if wire == b"\n" || wire == b"\r\n" {
+            let end = strip_eol(&msg[..offset]).len();
+            return (offset <= MAX_HEADER_BYTES).then_some((end, offset + wire.len() - end));
+        }
+        offset += wire.len();
+    }
+    None
 }
 
 fn body_part(headers: &[u8], body: &[u8], kind: &[u8]) -> Vec<u8> {
@@ -229,29 +400,49 @@ fn body_part(headers: &[u8], body: &[u8], kind: &[u8]) -> Vec<u8> {
     trim_space(&decode_charset(&decoded, kind)).to_vec()
 }
 
+fn is_multipart(content: &[u8]) -> bool {
+    content
+        .get(..b"multipart/".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+}
+
 fn body(msg: &[u8], wanted: &[u8]) -> Vec<u8> {
+    if msg.len() > MimeLimits::MAX.max_wire_bytes {
+        return Vec::new();
+    }
     let Some((end, sep)) = header_split(msg) else {
         return Vec::new();
     };
     let headers = &msg[..end];
     let body = &msg[end + sep..];
-    let content = header_value(headers, "Content-Type");
-    if !content.to_ascii_lowercase().starts_with(b"multipart/") {
+    let fields = unfold_headers(headers);
+    let Ok(id) = content_id(&fields) else {
+        return Vec::new();
+    };
+    let Ok(content) = entity_content_type(&fields) else {
+        return Vec::new();
+    };
+    // Legacy single-part imports retain text despite malformed unrelated
+    // headers or an unparseable media type. Only HTML needs a positive match.
+    if !is_multipart(content) {
         if wanted == b"text/html"
-            && !parse_media_type(&content).is_ok_and(|(kind, _)| kind == wanted)
+            && !parse_media_type(content).is_ok_and(|(kind, _)| kind == wanted)
         {
             return Vec::new();
         }
-        return body_part(headers, body, &content);
+        return body_part(headers, body, content);
+    }
+    // Enforce physical-line validation on multipart outer headers before walk.
+    if checked_fields(headers).is_err() {
+        return Vec::new();
     }
     let mut found = Vec::new();
-    let walked = walk_parts(&content, body, &mut |headers, part| {
+    let walked = walk::walk_with_id(id, content, body, &mut |headers, part, content| {
         if !found.is_empty() {
             return;
         }
-        let content = header_value(headers, "Content-Type");
-        if parse_media_type(&content).is_ok_and(|(kind, _)| kind == wanted) {
-            found = body_part(headers, part, &content);
+        if parse_media_type(content).is_ok_and(|(kind, _)| kind == wanted) {
+            found = body_part(headers, part, content);
         }
     });
     if walked.is_err() {
@@ -313,6 +504,66 @@ impl ImportFields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smtp_subject_joins_only_adjacent_encoded_words() {
+        // RFC 2047 §6.2 ignores inter-word folding and whitespace. The space
+        // represented by the underscore is part of the decoded subject.
+        for gap in [" ", " \t  ", "\r\n\t"] {
+            let words = format!("=?ISO-8859-1?Q?Caf=E9_?={gap}=?UTF-8?B?5piO5aSp?=");
+            let wire = format!("sUbJeCt: {words}\r\nContent-Type: {words}\r\n\r\n");
+            let raw = words.replace("\r\n\t", " ").into_bytes();
+            assert_eq!(
+                checked_header(wire.as_bytes(), "subject").unwrap(),
+                "Café 明天".as_bytes()
+            );
+            assert_eq!(
+                checked_header(wire.as_bytes(), "Content-Type").unwrap(),
+                raw
+            );
+            assert_eq!(ImportFields::parse(wire.as_bytes()).subject, raw);
+        }
+    }
+
+    #[test]
+    fn smtp_subject_keeps_the_entire_unrecognized_run_literal() {
+        for value in [
+            "",
+            "=?UTF-8?Q?one?= and =?UTF-8?Q?two?=",
+            "=?UTF-8?Q?one?= =?unknown?Q?two?=",
+            "=?UTF-8?Q?one?= =?UTF-8?Q?bad=G0?=",
+            "=?UTF-8?Q?one?= =?UTF-8?B?YQ?=",
+            "=?UTF-8?Q?=3D?= =?US-ASCII?Q?=3F?=",
+        ] {
+            let wire = format!("Subject: {value}\r\n\r\n");
+            assert_eq!(
+                checked_header(wire.as_bytes(), "Subject").unwrap(),
+                value.as_bytes()
+            );
+        }
+        assert_eq!(
+            checked_header(b"Subject: =?UTF-8?Q?bad=G0?=\r\n\r\n", "Subject"),
+            Err(WordError::Invalid)
+        );
+    }
+
+    #[test]
+    fn smtp_subject_respects_the_encoded_word_limit_across_folds() {
+        let limit = rfc2047_encoded_word_cap_guard::Policy::MAX.max_words;
+        let words = vec!["=?UTF-8?Q?a?="; limit];
+        let wire = format!("Subject: {}\r\n\r\n", words.join("\r\n "));
+        assert_eq!(
+            checked_header(wire.as_bytes(), "Subject").unwrap(),
+            vec![b'a'; limit]
+        );
+
+        let wire = format!("Subject: {}\r\n =?UTF-8?Q?b?=\r\n\r\n", words.join("\r\n "));
+        let literal = format!("{} =?UTF-8?Q?b?=", words.join(" "));
+        assert_eq!(
+            checked_header(wire.as_bytes(), "Subject").unwrap(),
+            literal.as_bytes()
+        );
+    }
 
     #[test]
     fn import_fields_stores_address_in_from_addr_and_display_name_in_from_name() {

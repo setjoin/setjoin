@@ -23,7 +23,8 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { DriveMirrorStatus } from "../../../../webmail/src/lib/native/types.js";
 import { SqlMirrorIndex } from "../../../../webmail/src/lib/drive/sync/schema.js";
-import { configureAllowedOrigins, registerHandlers } from "./ipc";
+import { bindIpcSender, disposeIpc, ipcSenderSignal, registerHandlers } from "./ipc";
+import { APP_ORIGIN_ARGUMENT, isSenderAllowed } from "./security/ipc-origin";
 import { WindowsRoots } from "./drive/windowsRoot";
 import { rootDialogs, spacePickerLabel } from "./drive/rootDialogs";
 import { packagedDriveChoices } from "./drive/packagedDrive";
@@ -70,8 +71,8 @@ let pickDriveSpace: (() => void) | undefined;
 //     validation (r2 item 4): renderer input never widens the policy directly;
 //   - the chunk-transfer BEARER (token-owner pattern, C3/C14/C15): the token
 //     the renderer mints arrives via drive_mirror_refresh_token and is kept
-//     alive by MirrorService's native-token renewals, teed through the
-//     MirrorService fetchFn below. The bearer's LIFETIME is bound to the
+//     alive by MirrorService's native-token renewals. Only accepted changes
+//     reach onTokenChange below. The bearer's LIFETIME is bound to the
 //     admitted origin (r2 item 4): the owner only vouches for a token minted
 //     for the currently-admitted origin, so a re-configuration never sends the
 //     previous origin's bearer to the new one. Renderer-supplied bearers are
@@ -91,6 +92,21 @@ const driveTokenOwner: DriveTokenOwner = {
 			: null,
 };
 
+// Only the main-process mirror can send offline-core's mirror parameter object.
+// Reject non-array IPC parameters before crossing the shared dbExec binding.
+function sqlBinding(native: NativeBinding, caller: "renderer" | "mirror"): NativeBinding {
+	return {
+		...native,
+		dbExec(appKey, sql, paramsJson) {
+			if (appKey !== "drive") return native.dbExec(appKey, sql, paramsJson);
+			const params: unknown = JSON.parse(paramsJson);
+			if (!Array.isArray(params)) throw new Error("Drive SQL parameters must be an array");
+			const args = caller === "mirror" ? JSON.stringify({ mirror: params }) : paramsJson;
+			return native.dbExec(appKey, sql, args);
+		},
+	};
+}
+
 /** Lazily open the same drive metadata store MirrorService uses and wrap it
  * in the shared mirror index (dc_*), so the membership checker consults the
  * authoritative disk index. Locked/failed opens deny (fail-closed). */
@@ -99,8 +115,9 @@ function driveMetadataIndex(native: NativeBinding, userDataDir: string): SqlMirr
 	try {
 		native.dbOpen(path.join(userDataDir, appKeyDbFile("drive")), "drive", "standard");
 		// Mirrors service.ts's nativeDbLike glue (private there; one tiny adapter).
+		const db = sqlBinding(native, "mirror");
 		driveIndex = new SqlMirrorIndex({
-			exec: async (sql, params = []) => native.dbExec("drive", sql, JSON.stringify(params)),
+			exec: async (sql, params = []) => db.dbExec("drive", sql, JSON.stringify(params)),
 			query: async (sql, params = []) =>
 				JSON.parse(native.dbQuery("drive", sql, JSON.stringify(params))) as never,
 		});
@@ -255,10 +272,34 @@ let ipcHandlersRegistered = false;
 let currentWindow: BrowserWindow | undefined;
 let mamLifecycleOwner: MamLifecycleOwner | undefined;
 
-const openWebmailLabel: Record<TrayLocale, string> = {
-	en: "Open Webmail",
-	de: "Webmail öffnen",
-	zh: "打开网页版邮箱",
+const trayLabels = {
+	en: {
+		openWebmail: "Open Webmail",
+		off: "Drive: not syncing",
+		vaultLocked: "Drive: unlock to sync",
+		authExpired: "Drive: waiting for sign-in",
+		policyBlocked: "Drive: sync blocked",
+		pending: "Drive: changes pending",
+		initial: "Drive: not synced yet",
+	},
+	de: {
+		openWebmail: "Webmail öffnen",
+		off: "Drive: keine Synchronisierung",
+		vaultLocked: "Drive: zum Synchronisieren entsperren",
+		authExpired: "Drive: Anmeldung ausstehend",
+		policyBlocked: "Drive: Synchronisierung blockiert",
+		pending: "Drive: ausstehende Änderungen",
+		initial: "Drive: noch nicht synchronisiert",
+	},
+	zh: {
+		openWebmail: "打开网页版邮箱",
+		off: "Drive：同步未启动",
+		vaultLocked: "Drive：解锁以同步",
+		authExpired: "Drive：等待登录",
+		policyBlocked: "Drive：同步受阻",
+		pending: "Drive：有更改待同步",
+		initial: "Drive：尚未同步",
+	},
 };
 
 function openWebmail(): void {
@@ -273,26 +314,46 @@ function openWebmail(): void {
 	win.focus();
 }
 
+function trayStatusLabel({ running, paused, perSpace }: DriveMirrorStatus): string {
+	const strings = TRAY_STRINGS[trayLocale];
+	const labels = trayLabels[trayLocale];
+	if (paused) return strings.paused;
+	if (perSpace.some((s) => s.state === "error")) return strings.error;
+	if (perSpace.some((s) => s.state === "vault-locked")) return labels.vaultLocked;
+	if (perSpace.some((s) => s.state === "auth-expired")) return labels.authExpired;
+	if (perSpace.some((s) => s.state === "policy-blocked")) return labels.policyBlocked;
+	if (!running || perSpace.length === 0) return labels.off;
+	if (perSpace.some((s) => s.state === "syncing")) return strings.syncing;
+	// The legacy pendingUploads count includes queued deletes, moves and renames.
+	if (perSpace.some((s) => s.pendingUploads > 0)) return labels.pending;
+	if (perSpace.some((s) => s.lastSyncMs === null)) return labels.initial;
+	return strings.idle;
+}
+
+async function openDriveFolder(root: string): Promise<void> {
+	// Electron resolves with an error string on failure. Keep OS paths out of IPC.
+	try {
+		if (await shell.openPath(root) === "") return;
+	} catch {
+		// A rejected call has the same outcome.
+	}
+	throw new Error("Drive folder could not be opened");
+}
+
 function renderTrayMenu(status: DriveMirrorStatus): void {
 	if (!tray) return;
 	const strings = TRAY_STRINGS[trayLocale];
-	const label = status.paused
-		? strings.paused
-		: status.perSpace.some((s) => s.state === "error")
-			? strings.error
-			: status.perSpace.some((s) => s.state === "syncing")
-				? strings.syncing
-				: strings.idle;
+	const label = trayStatusLabel(status);
 	tray.setToolTip(label);
 	tray.setContextMenu(
 		Menu.buildFromTemplate([
 			{ label, enabled: false },
 			{ type: "separator" },
-			{ label: openWebmailLabel[trayLocale], click: openWebmail },
+			{ label: trayLabels[trayLocale].openWebmail, click: openWebmail },
 			...(pickDriveSpace ? [{ label: spacePickerLabel[trayLocale], click: pickDriveSpace }] : []),
 			{ label: strings.open, click: () => {
 				const root = process.platform === "win32" ? mirrorService?.activeRoots()[0] : mirrorBaseDir;
-				if (root) void shell.openPath(root);
+				if (root) void openDriveFolder(root).catch(error => console.error(error.message));
 			} },
 			{
 				label: status.paused ? strings.resume : strings.pause,
@@ -320,11 +381,12 @@ function nativeModuleDir(): string | undefined {
 }
 
 function createWindow(): void {
-	const devServerUrl = process.env.ELECTRON_DEV_SERVER_URL;
+	const devServerUrl = app.isPackaged ? undefined : process.env.ELECTRON_DEV_SERVER_URL;
 	const indexPath = webmailIndexPath();
 
-	const appOrigins = devServerUrl ? [new URL(devServerUrl).origin] : [pathToFileURL(indexPath).href];
-	configureAllowedOrigins(appOrigins);
+	const origin = devServerUrl ? new URL(devServerUrl).origin : pathToFileURL(indexPath).href;
+	if (devServerUrl && !isSenderAllowed(devServerUrl, [origin])) throw new Error("Invalid dev server");
+	const appOrigins = [origin];
 
 	const win = new BrowserWindow({
 		width: 1280,
@@ -334,23 +396,34 @@ function createWindow(): void {
 			sandbox: true,
 			nodeIntegration: false,
 			preload: path.join(__dirname, "preload.js"),
+			additionalArguments: [APP_ORIGIN_ARGUMENT + origin],
 		},
 	});
 	currentWindow = win;
-	if (typeof win.on === "function") {
-		win.on("closed", () => {
-			if (currentWindow === win) currentWindow = undefined;
-			// Window-closed resilience (#555): restore main-process polling loop immediately
-			// when the renderer wakeup channel closes so mirror sync/revocations never stall.
-			mirrorService?.setWakeupConnected(false);
-		});
-	}
-	if (typeof win.webContents?.on === "function") {
-		win.webContents.on("render-process-gone", () => {
-			// Renderer crash resilience (#555): restore main-process polling loop immediately.
-			mirrorService?.setWakeupConnected(false);
-		});
-	}
+	const releasePermissions = applySessionLockdown(session.defaultSession, win.webContents, appOrigins);
+	let retire = bindIpcSender(win.webContents, origin);
+	win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+		if (currentWindow === win && isMainFrame && !isSameDocument) {
+			retire = bindIpcSender(win.webContents, origin);
+		}
+	});
+	win.webContents.on("did-navigate", () => {
+		if (currentWindow !== win) return;
+		// The outgoing document could still invoke IPC until the main frame committed.
+		retire = bindIpcSender(win.webContents, origin);
+		mirrorService?.setWakeupConnected(false);
+	});
+	win.once("closed", () => {
+		retire();
+		if (currentWindow !== win) return;
+		releasePermissions();
+		currentWindow = undefined;
+		mirrorService?.setWakeupConnected(false);
+	});
+	win.webContents.on("render-process-gone", () => {
+		retire();
+		if (currentWindow === win) mirrorService?.setWakeupConnected(false);
+	});
 
 	// ── Native binding + handlers (all through the origin-gated wrapper) ──
 	const native = loadNativeBinding(nativeModuleDir());
@@ -363,8 +436,8 @@ function createWindow(): void {
 		ipcHandlersRegistered = true;
 		registerHandlers(makeVaultHandlers(native, userDataDir));
 		registerHandlers(makeSecureStoreHandlers(native));
-		registerHandlers(makeDbHandlers(native, userDataDir));
-		registerHandlers(makeAttachmentTransferHandlers(native, session.defaultSession));
+		registerHandlers(makeDbHandlers(sqlBinding(native, "renderer"), userDataDir));
+		registerHandlers(makeAttachmentTransferHandlers(native, session.defaultSession, ipcSenderSignal));
 		// Trusted wiring (Astra item 3): the confinement provider is consulted per
 		// call — production is NOT permanently empty; it widens when the mirror
 		// service is constructed below and when drive_mirror_configure arrives.
@@ -376,15 +449,18 @@ function createWindow(): void {
 				showNotification: (title, body) => new Notification({ title, body }).show(),
 				pickFilePath: async () => {
 					if (!currentWindow) return null;
+					const signal = ipcSenderSignal();
 					const r = await dialog.showOpenDialog(currentWindow, {
 						properties: ["openFile"],
 					});
+					signal.throwIfAborted();
 					return r.canceled || r.filePaths.length === 0 ? null : r.filePaths[0];
 				},
 				openExternalUrl: (url) => shell.openExternal(url),
 			}),
 		);
 		const mamHandlers = makeMamHandlers(native, {
+			allowedOrigin: process.env.SETJOIN_GATEWAY_ORIGIN,
 			clearStorage: async () => {
 				await session.defaultSession.clearStorageData();
 				await session.defaultSession.clearCache();
@@ -441,38 +517,23 @@ function createWindow(): void {
 		mirrorBaseDir = path.join(app.getPath("home"), "setjoin Drive");
 		trayLocale = normalizeLocale(app.getLocale());
 		mirrorService = new MirrorService({
-			native,
+			native: sqlBinding(native, "mirror"),
 			userDataDir,
 			// Raw, un-authenticated fetch — main has no server-origin cookie
 			// (C3/C14/C15: the renderer mints a bearer token via
 			// POST /api/drive/native-token and hands it over through
 			// driveMirror.refreshToken; MirrorService slides it forward itself).
-			// The tee below keeps MAIN as the bearer owner (Astra item 3): every
-			// successful native-token renewal updates main's owned token so the
-			// chunk-transfer handlers always hold the same live credential as sync.
-			// The captured token is bound to the ADMITTED origin (r2 item 4) — the
-			// guard already pins the tee to `${driveServerOrigin}/...`, and the
-			// recorded origin is what getBearer() vouches against.
 			fetchFn: async (input, init) => {
 				if (process.platform === "win32" && !devServerUrl &&
 					new URL(input).origin !== enrolledGatewayOrigin(native)) throw new Error("Unpaired Drive origin");
-				const res = await fetch(input, { ...init, redirect: "error" });
-				try {
-					if (
-						driveServerOrigin !== "" &&
-						res.ok &&
-						input === `${driveServerOrigin}/api/drive/native-token`
-					) {
-						const body = (await res.clone().json()) as { token?: unknown };
-						if (typeof body.token === "string" && body.token) {
-							driveTokenValue = body.token;
-							driveTokenOrigin = driveServerOrigin;
-						}
-					}
-				} catch {
-					// the tee is best-effort — never break the underlying sync request
-				}
-				return res;
+				return fetch(input, { ...init, redirect: "error" });
+			},
+			// A raw response or a late IPC completion cannot authorize chunk
+			// transfers. MirrorService checks the session before publishing.
+			onTokenChange: (origin, token) => {
+				if (!driveServerOrigin || origin !== driveServerOrigin) return;
+				driveTokenValue = token;
+				driveTokenOrigin = token ? origin : "";
 			},
 			mirrorBase: mirrorBaseDir,
 			windowsRoots: process.platform === "win32" ? new WindowsRoots(userDataDir, rootDialogs(trayLocale)) : undefined,
@@ -480,8 +541,9 @@ function createWindow(): void {
 			serverOrigin: process.platform === "win32" && devServerUrl ? parseTrustedServerOrigin(appOrigins[0]) ?? "" : "",
 			deviceLabel: os.hostname(),
 			locale: app.getLocale(),
-			openPath: (p) => void shell.openPath(p),
+			openPath: openDriveFolder,
 			localOffice: createLocalOfficeLauncher(),
+			officeSenderSignal: ipcSenderSignal,
 			onStateChange: (s) => renderTrayMenu(s),
 		});
 		// Complete the bounded composition-root integration (Astra item 3 + r2
@@ -511,32 +573,20 @@ function createWindow(): void {
 		const mirrorHandlersWithOwner: HandlerMap = {
 			...mirrorHandlers,
 			drive_mirror_configure: async (cfg: unknown) => {
-				// Underlying service FIRST: a configure the mirror layer rejects must
-				// never widen the policy (sync throws and promise rejections both skip
-				// admission); only an accepted configuration is validated + admitted.
-				if (process.platform === "win32") {
-					const origin = parseTrustedServerOrigin((cfg as { serverOrigin?: unknown })?.serverOrigin);
-					if (!origin || origin !== (cfg as { serverOrigin: string }).serverOrigin || !appOrigins.includes(origin)) throw new Error("Untrusted Drive origin");
-				}
+				// Validate before changing mirror state. Only publish accepted configurations.
+				const server = (cfg as { serverOrigin: string }).serverOrigin;
+				if (parseTrustedServerOrigin(server) !== server || (devServerUrl && server !== origin) ||
+					(process.platform === "win32" && !devServerUrl)) throw new Error("Untrusted Drive origin");
 				const result = await mirrorHandlers.drive_mirror_configure(cfg);
 				admitConfiguredDriveOrigin(native, userDataDir, cfg);
 				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
 				return result;
 			},
-			drive_mirror_refresh_token: async (token: unknown, expiresAt: unknown) => {
+			drive_mirror_refresh_token: async (token: unknown, expiresAt: unknown, selection: unknown) => {
 				if (process.platform === "win32" && !devServerUrl) throw new Error("Use paired Drive session");
-				const result = await mirrorHandlers.drive_mirror_refresh_token(token, expiresAt);
+				if (typeof token !== "string" || !token || typeof expiresAt !== "string") throw new Error("Invalid Drive bearer");
+				const result = await mirrorHandlers.drive_mirror_refresh_token(token, expiresAt, selection);
 				if (process.platform === "win32") widenDriveConfinement(native, userDataDir);
-				// Main takes ownership of the bearer the moment it crosses the IPC
-				// boundary; the renderer's copy is one hand-off, never the source.
-				// The captured token is bound to the CURRENTLY ADMITTED origin (r2
-				// item 4): a token handed over before any origin is admitted — or
-				// after a re-admission it was not minted for — can never credential a
-				// chunk transfer.
-				if (typeof token === "string" && token !== "" && driveServerOrigin !== "") {
-					driveTokenValue = token;
-					driveTokenOrigin = driveServerOrigin;
-				}
 				return result;
 			},
 		};
@@ -544,9 +594,6 @@ function createWindow(): void {
 		tray = new Tray(nativeImage.createEmpty());
 		renderTrayMenu({ running: false, paused: false, perSpace: [], issues: [] });
 	}
-
-	// ── Session lockdown (ADR-013 invariant 4) ──
-	applySessionLockdown(session.defaultSession, win.webContents, appOrigins);
 
 	if (devServerUrl) {
 		void win.loadURL(devServerUrl);
@@ -558,11 +605,12 @@ function createWindow(): void {
 app.whenReady().then(() => {
 	createWindow();
 	app.on("activate", () => {
-		if (BrowserWindow.getAllWindows().length === 0) createWindow();
+		if (!mirrorShutdown && BrowserWindow.getAllWindows().length === 0) createWindow();
 	});
 });
 
 app.on("browser-window-blur", () => mamLifecycleOwner?.pause());
+app.on("will-quit", disposeIpc);
 app.on("browser-window-focus", () => mamLifecycleOwner?.resume());
 
 app.on("window-all-closed", () => {

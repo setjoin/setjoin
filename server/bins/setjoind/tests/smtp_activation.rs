@@ -36,6 +36,9 @@ async fn read_reply(peer: &mut BufReader<impl tokio::io::AsyncRead + Unpin>) -> 
 /// One case disables the SMTP toggles the other needs enabled: libtest's threads must take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[path = "smtp_ews_tests.rs"]
+mod ews_tests;
+
 #[tokio::test]
 async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
     let _serial = SERIAL.lock().await;

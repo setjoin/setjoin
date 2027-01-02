@@ -166,6 +166,23 @@ describe('Recording caption sync', () => {
 		expect(status).not.toHaveTextContent('failed');
 	});
 
+	it('keeps the same report locked when the parent supplies a fresh callback', async () => {
+		const { onRecheck, rerender } = setup();
+		const request = Promise.withResolvers<void>();
+		onRecheck.mockReturnValueOnce(request.promise);
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		const replacement = vi.fn();
+		await rerender({ onRecheck: replacement });
+		expect(button).toHaveAttribute('aria-busy', 'true');
+		await fireEvent.click(button);
+		expect(replacement).not.toHaveBeenCalled();
+		request.resolve();
+		await tick();
+		await fireEvent.click(button);
+		expect(replacement).toHaveBeenCalledOnce();
+	});
+
 	it('ignores late failures after replacement', async () => {
 		const { onRecheck, rerender, status } = setup();
 		const request = Promise.withResolvers<void>();

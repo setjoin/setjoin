@@ -445,14 +445,15 @@ impl<A: Authority> FileApi<A> {
             after: subscription.watermark,
             limit: MAX_PAGE_SIZE,
         };
-        let page = read(query).inspect_err(|error| {
+        let mut require_rescan = |error: &Error| {
             if *error == Error::RescanRequired {
                 subscription.needs_rescan = true;
             }
-        })?;
+        };
+        let page = read(query).inspect_err(&mut require_rescan)?;
         page.validate(query)?;
         if page.scanned_through != query.after {
-            apply(&page)?;
+            apply(&page).inspect_err(require_rescan)?;
             subscription.watermark = page.scanned_through;
         }
         Ok(page.has_more)
@@ -1110,6 +1111,32 @@ mod tests {
     }
 
     #[test]
+    fn rescan_required_during_apply_blocks_the_old_subscription() {
+        let mut api = api();
+        let mut feed = subscribe(&mut api);
+        let read = |query| Ok(delta(query, 11, vec![change(11)]));
+        assert_eq!(
+            api.reconcile(&mut feed, None, read, |_| Err(RescanRequired)),
+            Err(RescanRequired)
+        );
+        let mut queried = false;
+        assert_eq!(
+            api.reconcile(
+                &mut feed,
+                None,
+                |query| {
+                    queried = true;
+                    read(query)
+                },
+                |_| Ok(()),
+            ),
+            Err(RescanRequired)
+        );
+        assert!(!queried);
+        assert_eq!(feed.watermark(), 10);
+    }
+
+    #[test]
     fn read_and_apply_failures_leave_the_same_page_due() {
         let mut api = api();
         let mut feed = subscribe(&mut api);
@@ -1129,5 +1156,131 @@ mod tests {
         assert_eq!(feed.watermark(), 10);
         assert_eq!(api.reconcile(&mut feed, None, read, |_| Ok(())), Ok(false));
         assert_eq!(feed.watermark(), 11);
+    }
+
+    // #966 F06 (#1117). The host supplies the journal and a fallible local mirror.
+    #[test]
+    fn f06_restores_one_removed_head_after_a_failed_local_write() {
+        use crate::sync_restore_history::{
+            plan_restore, FileHead, FileScope, FileState, Origin, Protection, RestoreAction,
+            RestoreRequest, RestoreSource,
+        };
+
+        let mut journal = api();
+        let mut downloads = api();
+        let original = FileVersion {
+            version: VersionId::new(5).unwrap(),
+            ..file(1)
+        };
+        let bytes: &[u8] = b"memo";
+        let rows = [original];
+        let page = journal.list(listing(&rows), None, 1).unwrap();
+        let Continuation::Complete(mut feed) = page.continuation else {
+            panic!("one file must complete the listing");
+        };
+        assert_eq!(page.files, rows);
+        let mut mirror = vec![(page.files[0], "memo.txt", bytes)];
+        assert_eq!(feed.watermark(), 10);
+        journal.authority.operation = Some(Operation::Changes);
+        downloads.authority.operation = Some(Operation::Download(original));
+
+        // Undeletion advances the journal while retaining the content version.
+        let deleted = FileHead {
+            file: FileScope {
+                tenant_id: original.space.tenant_id,
+                space_id: original.space.space_id.get(),
+                file_id: original.node.get(),
+            },
+            version_id: original.version.get(),
+            generation: 2,
+            state: FileState::Deleted,
+        };
+        let request = RestoreRequest {
+            file: deleted.file,
+            source_version_id: deleted.version_id,
+            expected_generation: deleted.generation,
+        };
+        let source = RestoreSource {
+            file: deleted.file,
+            version_id: deleted.version_id,
+            generation: deleted.generation,
+            origin: Origin::RecycleBin {
+                deleted_at_secs: 40,
+                purge_at_secs: 60,
+            },
+            sha256: digest(bytes).0,
+            protection: Protection {
+                delete_protected: false,
+                legal_hold: false,
+                worm_until_secs: None,
+                strong_reference: None,
+            },
+        };
+        let plan = plan_restore(request, source, deleted, bytes, 50).unwrap();
+        assert_eq!(plan.action, RestoreAction::Undelete);
+        assert_eq!(plan.expected_head, deleted);
+        assert_eq!(plan.source, source);
+        let restored = FileVersion {
+            space: original.space,
+            node: NodeId::new(plan.source.file.file_id).unwrap(),
+            version: VersionId::new(plan.source.version_id).unwrap(),
+        };
+
+        let changes = [
+            Change {
+                kind: ChangeKind::Removed(original.node),
+                ..change(11)
+            },
+            change(12),
+        ];
+        let mut reads = Vec::new();
+        let mut fail_write = true;
+        for (through, expected, watermark, attempts) in [
+            (11, Ok(false), 11, 0),
+            (12, Err(Unavailable), 11, 1),
+            (12, Ok(false), 12, 2),
+            (12, Ok(false), 12, 2),
+        ] {
+            let result = journal.reconcile(
+                &mut feed,
+                None,
+                |query| {
+                    reads.push(query.after);
+                    let rows = changes
+                        .iter()
+                        .copied()
+                        .filter(|c| c.sequence > query.after && c.sequence <= through)
+                        .collect();
+                    Ok(delta(query, through, rows))
+                },
+                |page| {
+                    assert_eq!(page.changes.len(), 1);
+                    if page.changes[0] == changes[0] {
+                        assert_eq!(mirror.pop(), Some((original, "memo.txt", bytes)));
+                        return Ok(());
+                    }
+                    assert_eq!(page.changes, [changes[1]]);
+                    assert_eq!(page.changes[0].kind, ChangeKind::Upsert(restored.node));
+                    let body = downloads.download(restored, original, bytes)?;
+                    assert_eq!(body.len(), 4);
+                    assert_eq!(digest(body).0, plan.source.sha256);
+                    if std::mem::take(&mut fail_write) {
+                        return Err(Unavailable);
+                    }
+                    mirror.push((restored, "memo.txt", body));
+                    Ok(())
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(feed.watermark(), watermark);
+            assert_eq!(downloads.authority.calls, attempts);
+            if watermark == 11 {
+                assert!(mirror.is_empty());
+            } else {
+                assert_eq!(mirror, [(original, "memo.txt", bytes)]);
+            }
+        }
+        assert_eq!(reads, [10, 11, 11, 12]);
+        assert_eq!(journal.authority.calls, 5); // Initial listing and four polls.
     }
 }

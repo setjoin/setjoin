@@ -4,7 +4,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import { t } from '$lib/i18n';
+import Menu from './Menu.svelte';
 import Table from './Table.svelte';
 import type { TableColumn } from './table';
 
@@ -93,6 +95,9 @@ describe('Table', () => {
 
 		await rerender({ columns, rows, scrollLabel: 'Risk accounts table' });
 		expect(scrollRegion.getAttribute('aria-label')).toBe('Risk accounts table');
+
+		await rerender({ columns, rows, scrollLabel: '   ' });
+		expect(screen.getByRole('region', { name: 'Data table' })).toBe(scrollRegion);
 	});
 
 	it('supports row selection, indeterminate header state, and swaps utility toolbar for batch toolbar in place', async () => {
@@ -157,6 +162,146 @@ describe('Table', () => {
 		expect(container.querySelector('[data-selection-live="true"][aria-live="polite"]')?.textContent?.trim()).toContain('1 selected');
 		expect(batchBar.querySelector('.sj-table__batch-count')?.textContent).toContain('1 selected');
 		expect(batchBar.querySelector('[data-bulk-btn="true"]')?.textContent).toContain('Bulk (1, page)');
+	});
+
+	it('keeps row and header checks aligned with the controlled selection until changes are accepted', async () => {
+		const onSelectionChange = vi.fn();
+		const { rerender } = render(Table, {
+			columns, rows, selectable: true, selectedKeys: new SvelteSet(['b-001', 'b-002']), onSelectionChange
+		});
+		const row = screen.getByRole('checkbox', { name: /alpha\.txt/i });
+		const header = screen.getByRole('checkbox', { name: /select all rows on this page/i });
+
+		await fireEvent.click(row);
+		expect([...onSelectionChange.mock.calls[0][0]]).toEqual(['b-002']);
+		expect(row).toBeChecked();
+		expect(row.closest('label')).toHaveClass('sj-check--on');
+		expect(row.closest('tr')).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.click(header);
+		expect([...onSelectionChange.mock.calls[1][0]]).toEqual([]);
+		expect(header).toBeChecked();
+		expect(header.closest('label')).toHaveClass('sj-check--on');
+		expect(onSelectionChange).toHaveBeenCalledTimes(2);
+
+		await rerender({ selectedKeys: new SvelteSet(['b-002']) });
+		expect(row).not.toBeChecked();
+		expect(row.closest('label')).not.toHaveClass('sj-check--on');
+		expect(row.closest('tr')).toHaveAttribute('aria-selected', 'false');
+		expect(header).toBePartiallyChecked();
+	});
+
+	it('drops positional selection when a different row takes the same index but keeps stable IDs', async () => {
+		const onSelectionChange = vi.fn();
+		const props = { columns, selectable: true, onSelectionChange };
+		const { rerender } = render(Table, {
+			...props, rows: [{ name: 'first.txt' }, rows[0]]
+		});
+		await fireEvent.click(screen.getByRole('checkbox', { name: /select all rows on this page/i }));
+		expect([...onSelectionChange.mock.calls[0][0]]).toEqual(['0', 'b-001']);
+
+		await rerender({ ...props, rows: [{ name: 'next.txt' }, { ...rows[0] }] });
+		expect(screen.getByRole('checkbox', { name: /next\.txt/i })).not.toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /alpha\.txt/i })).toBeChecked();
+		expect(screen.getByRole('checkbox', { name: /select all rows on this page/i })).toBePartiallyChecked();
+		expect(onSelectionChange).toHaveBeenCalledTimes(2);
+		expect(onSelectionChange).toHaveBeenLastCalledWith(new SvelteSet(['b-001']), 'page');
+	});
+
+	it.each([false, true])('blocks ambiguous row selection when an ID matches a fallback index (all matching: %s)', async (allMatchingSelected) => {
+		const onSelectionChange = vi.fn();
+		const batchActions = createRawSnippet((params: () => { count: number }) => ({
+			render: () => `<button type="button">Bulk (${params().count})</button>`,
+		}));
+		const { container, rerender } = render(Table, {
+			columns, rows: [{ name: 'first.txt' }, { id: 0, name: 'second.txt' }],
+			selectable: true, selectedKeys: new SvelteSet(['0']), allMatchingSelected,
+			totalCount: 50, onSelectAllMatching: vi.fn(), onSelectionChange, batchActions
+		});
+
+		expect(screen.getByText('first.txt')).toBeInTheDocument();
+		expect(screen.getByText('second.txt')).toBeInTheDocument();
+		const boxes = screen.getAllByRole('checkbox');
+		expect(boxes).toHaveLength(3);
+		for (const box of boxes) {
+			expect(box).toBeDisabled();
+			expect(box).not.toBeChecked();
+			await fireEvent.click(box);
+		}
+		expect(onSelectionChange).not.toHaveBeenCalled();
+		expect(screen.queryByRole('button', { name: /Bulk/ })).toBeNull();
+		expect(container.querySelector('[data-cross-page-banner]')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+		expect(onSelectionChange).toHaveBeenCalledWith(new SvelteSet<string>(), 'page');
+
+		await rerender({ rows, selectedKeys: new SvelteSet(['b-001']), allMatchingSelected: false });
+		expect(screen.getByRole('button', { name: 'Bulk (1)' })).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('checkbox', { name: /select all rows on this page/i }));
+		expect([...onSelectionChange.mock.calls[1][0]]).toEqual(['b-001', 'b-002']);
+	});
+
+	it('keeps an empty page from clearing cross-page selection through the header', async () => {
+		const onSelectionChange = vi.fn();
+		const { rerender } = render(Table, {
+			columns, rows: [], selectable: true, totalCount: 50, allMatchingSelected: true,
+			scrollLabel: 'Files', onSelectionChange
+		});
+		const header = screen.getByRole('checkbox');
+		expect(header).toBeDisabled();
+		expect(header).not.toBeChecked();
+		await fireEvent.click(header);
+		expect(onSelectionChange).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+		expect(onSelectionChange).toHaveBeenCalledTimes(1);
+		expect(onSelectionChange).toHaveBeenCalledWith(new SvelteSet<string>(), 'page');
+		expect(screen.getByRole('region', { name: 'Files' })).toHaveFocus();
+		await rerender({ rows, allMatchingSelected: false });
+		expect(header).toBeEnabled();
+		await fireEvent.click(header);
+		expect([...onSelectionChange.mock.calls[1][0]]).toEqual(['b-001', 'b-002']);
+	});
+
+	it.each([undefined, 1, 2.5, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+		'withholds all-matching actions for an unreliable total of %s while allowing Cancel',
+		async (totalCount) => {
+			const onSelectionChange = vi.fn();
+			const batchActions = createRawSnippet((params: () => { count: number; scope: string }) => ({
+				render: () => `<button type="button">Bulk (${params().count}, ${params().scope})</button>`,
+			}));
+			const { container, rerender } = render(Table, {
+				columns, rows, selectable: true, selectedKeys: new SvelteSet(['b-001']),
+				allMatchingSelected: true, totalCount, onSelectAllMatching: vi.fn(), onSelectionChange, batchActions
+			});
+			expect(screen.queryByRole('button', { name: /Bulk/ })).toBeNull();
+			expect(container.querySelector('[data-selection-live]')?.textContent?.trim()).toBe('');
+			expect(container.querySelector('[data-cross-page-banner]')).toBeNull();
+			await fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+			expect(onSelectionChange).toHaveBeenCalledWith(new SvelteSet<string>(), 'page');
+
+			await rerender({ totalCount: 50 });
+			expect(screen.getByRole('button', { name: 'Bulk (50, all)' })).toBeInTheDocument();
+		}
+	);
+
+	it('requires a boolean opt-in before expanding a page selection to all matches', async () => {
+		const batchActions = createRawSnippet((params: () => { count: number; scope: string }) => ({
+			render: () => `<button type="button">Bulk (${params().count}, ${params().scope})</button>`,
+		}));
+		const { rerender } = render(Table, {
+			columns, rows, selectable: true, selectedKeys: new SvelteSet(['b-001']),
+			allMatchingSelected: 'false' as unknown as boolean, totalCount: 50,
+			onSelectAllMatching: vi.fn(), batchActions
+		});
+		const header = screen.getByRole('checkbox', { name: /select all rows on this page/i });
+		const second = screen.getByRole('checkbox', { name: /beta\.txt/i });
+		expect(header).toBePartiallyChecked();
+		expect(second).not.toBeChecked();
+		expect(screen.getByRole('button', { name: 'Bulk (1, page)' })).toBeInTheDocument();
+		expect(screen.queryByText('All 50 matching items selected.')).toBeNull();
+
+		await rerender({ allMatchingSelected: true });
+		expect(header).toBeChecked();
+		expect(second).toBeChecked();
+		expect(screen.getByText('All 50 matching items selected.')).toBeInTheDocument();
 	});
 
 	it('enforces page-scoped select-all and shows explicit cross-page opt-in banner only when all page rows selected', async () => {
@@ -230,6 +375,28 @@ describe('Table', () => {
 		);
 	});
 
+	it('leaves Escape to a nested menu before clearing the batch selection', async () => {
+		render(Table, { columns, rows, selectable: true });
+		const checkbox = screen.getByRole('checkbox', { name: /alpha\.txt/i });
+		await fireEvent.click(checkbox);
+		render(Menu, {
+			target: screen.getByRole('region', { name: t('table.batch.toolbar') }),
+			props: { label: 'Actions', items: [{ id: 'move', label: 'Move' }] }
+		});
+		const trigger = screen.getByRole('button', { name: 'Actions' });
+		await fireEvent.click(trigger);
+		const item = screen.getByRole('menuitem', { name: 'Move' });
+		await fireEvent.keyDown(item, { key: 'Escape' });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(checkbox).toBeChecked();
+		expect(trigger).toHaveFocus();
+		await fireEvent.keyDown(trigger, { key: 'Escape', isComposing: true });
+		expect(checkbox).toBeChecked();
+		await fireEvent.keyDown(trigger, { key: 'Escape' });
+		expect(checkbox).not.toBeChecked();
+		expect(checkbox).toHaveFocus();
+	});
+
 	it('clears selection and restores focus on Cancel click or Escape inside batch toolbar', async () => {
 		const onSelectionChange = vi.fn();
 		const { container } = render(Table, {
@@ -245,7 +412,7 @@ describe('Table', () => {
 		const cancelBtn = screen.getByRole('button', { name: /^cancel$/i });
 		cancelBtn.focus();
 		await fireEvent.click(cancelBtn);
-		expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(), 'page');
+		expect(onSelectionChange).toHaveBeenLastCalledWith(new SvelteSet<string>(), 'page');
 		expect(document.activeElement).toBe(headerCheckbox);
 
 		// Also Escape inside batch toolbar
@@ -323,7 +490,7 @@ describe('Table', () => {
 
 		// Clicking header checkbox while allMatchingSelected is true clears selection
 		await fireEvent.click(headerCheckbox);
-		expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(), 'page');
+		expect(onSelectionChange).toHaveBeenLastCalledWith(new SvelteSet<string>(), 'page');
 	});
 
 	it('mounts a persistent aria-live="polite" selection announcer at 0 selected and updates on 0 -> 1', async () => {

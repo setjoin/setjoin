@@ -151,6 +151,8 @@ impl Notice {
 
 struct HoldNotices {
     custodian_id: i64,
+    case_id: i64,
+    location_id: i64,
     state: HoldState,
     // Append only. Only the newest version can receive an acknowledgement.
     versions: Vec<Notice>,
@@ -186,6 +188,8 @@ impl NoticeGuard {
         for a in assignments {
             let entry = HoldNotices {
                 custodian_id: a.custodian_id,
+                case_id: a.case_id,
+                location_id: a.location_id,
                 state: a.state,
                 versions: Vec::new(),
             };
@@ -207,6 +211,9 @@ impl NoticeGuard {
             return Err(Error::Forbidden);
         }
         let hold = self.assignment(released.hold_id, released.custodian_id)?;
+        if released.case_id != hold.case_id || released.location_id != hold.location_id {
+            return Err(Error::Forbidden);
+        }
         hold.state = HoldState::Released;
         Ok(())
     }
@@ -708,6 +715,14 @@ mod tests {
             },
             Assignment {
                 hold_id: 9,
+                ..released
+            },
+            Assignment {
+                case_id: 9,
+                ..released
+            },
+            Assignment {
+                location_id: 9,
                 ..released
             },
         ] {

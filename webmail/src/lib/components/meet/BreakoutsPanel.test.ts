@@ -3,6 +3,8 @@
 // calls, and the informational-not-alarming failure copy (D3 wire note).
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { mount, tick, unmount } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import BreakoutsPanel from './BreakoutsPanel.svelte';
 import { MeetError, type Breakout } from '$lib/meet/api';
 import type { SheetParticipant } from './ControlsBar.svelte';
@@ -92,12 +94,158 @@ describe('BreakoutsPanel — open (no breakouts yet)', () => {
 });
 
 describe('BreakoutsPanel — rooms open', () => {
+	it('keeps opened rooms and a pending assignment across unrelated meeting updates', async () => {
+		const meeting = fromStore(writable(baseProps()));
+		const pending = Promise.withResolvers<void>();
+		openBreakouts.mockResolvedValueOnce({ breakouts: ROOMS });
+		assignBreakout.mockReturnValueOnce(pending.promise);
+		const panel = mount(BreakoutsPanel, {
+			target: document.body,
+			props: {
+				...baseProps(),
+				get breakouts() { return meeting.current.breakouts; },
+				get assignments() { return meeting.current.assignments; },
+				get participants() { return meeting.current.participants; },
+			},
+		});
+		try {
+			await tick();
+			await fireEvent.click(screen.getByTestId('breakouts-open'));
+			const alice = await screen.findByTestId('breakouts-assign-u:2');
+			await fireEvent.change(alice, { target: { value: '10' } });
+			meeting.current = { ...meeting.current, participants: PARTICIPANTS.slice(0, 2) };
+			await tick();
+			expect(screen.queryByTestId('breakouts-assign-u:3')).toBeNull();
+			expect(screen.getByTestId('breakouts-assign-u:2')).toHaveValue('10');
+			expect(alice).toBeDisabled();
+			meeting.current = { ...meeting.current, assignments: { 'u:2': 11 } };
+			await tick();
+			expect(alice).toHaveValue('11');
+			pending.resolve();
+			await pending.promise;
+			await tick();
+			expect(alice).toBeEnabled();
+			expect(alice).toHaveValue('11');
+		} finally {
+			await unmount(panel);
+		}
+	});
+
+	it.each(['open', 'close-all'])('accepts a pending %s after an equivalent room snapshot', async (action) => {
+		const pending = Promise.withResolvers<unknown>();
+		const request = action === 'open' ? openBreakouts : closeBreakouts;
+		request.mockReturnValueOnce(pending.promise);
+		const rooms = action === 'open' ? [] : ROOMS;
+		const { rerender } = render(BreakoutsPanel, baseProps({ breakouts: rooms }));
+		await fireEvent.click(screen.getByTestId(`breakouts-${action}`));
+		await rerender({ breakouts: rooms.map((room) => ({ ...room })) });
+		expect(screen.getByTestId(`breakouts-${action}`)).toBeDisabled();
+		pending.resolve(action === 'open' ? { breakouts: ROOMS } : undefined);
+		await pending.promise;
+		await tick();
+		expect(screen.getByTestId(action === 'open' ? 'breakouts-close-all' : 'breakouts-open')).toBeEnabled();
+	});
+
+	it.each(['open', 'close-all'])('retires %s on room changes without unlocking a newer request', async (action) => {
+		const old = Promise.withResolvers<unknown>();
+		const current = Promise.withResolvers<unknown>();
+		const request = action === 'open' ? openBreakouts : closeBreakouts;
+		request.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const rooms = action === 'open' ? [] : ROOMS;
+		const { rerender, unmount } = render(BreakoutsPanel, baseProps({ breakouts: rooms }));
+		const button = () => screen.getByTestId(`breakouts-${action}`);
+		await fireEvent.click(button());
+		expect(button()).toBeDisabled();
+		await rerender({ breakouts: action === 'open' ? ROOMS : [] });
+		await rerender({ breakouts: rooms });
+		expect(button()).toBeEnabled();
+		await fireEvent.click(button());
+		expect(request).toHaveBeenCalledTimes(2);
+		old.reject(new Error('retired'));
+		await old.promise.catch(() => undefined);
+		await tick();
+		expect(toasts).toHaveLength(0);
+		expect(button()).toBeDisabled();
+		unmount();
+		current.reject(new Error('closed'));
+		await current.promise.catch(() => undefined);
+		expect(toasts).toHaveLength(0);
+	});
+
+	it.each(['open', 'close-all'])('keeps a newer room and assignment after a late %s response', async (action) => {
+		const pending = Promise.withResolvers<unknown>();
+		const request = action === 'open' ? openBreakouts : closeBreakouts;
+		request.mockReturnValueOnce(pending.promise);
+		const { rerender } = render(BreakoutsPanel, baseProps({
+			breakouts: action === 'open' ? [] : ROOMS, onJoinRoom: vi.fn(),
+		}));
+		await fireEvent.click(screen.getByTestId(`breakouts-${action}`));
+		expect(request).toHaveBeenCalledOnce();
+		await rerender({
+			breakouts: [{ breakoutId: 12, idx: 1, title: 'New room' }], assignments: { 'u:2': 12 },
+		});
+		pending.resolve(action === 'open' ? { breakouts: ROOMS } : undefined);
+		await pending.promise;
+		await tick();
+		expect(screen.getByTestId('breakouts-join-12')).toBeVisible();
+		expect(screen.queryByTestId('breakouts-join-10')).toBeNull();
+		expect(screen.getByTestId('breakouts-assign-u:2')).toHaveValue('12');
+	});
+
 	it('D3: lists ONLY assignable targets — self and guests are filtered client-side', () => {
 		render(BreakoutsPanel, baseProps({ breakouts: ROOMS }));
 		expect(screen.queryByTestId('breakouts-assign-u:1')).toBeNull(); // self
 		expect(screen.queryByTestId('breakouts-assign-g:9')).toBeNull(); // guest
 		expect(screen.getByTestId('breakouts-assign-u:2')).toBeTruthy();
 		expect(screen.getByTestId('breakouts-assign-u:3')).toBeTruthy();
+	});
+
+	it('omits identities that cannot be converted to an exact member ID', () => {
+		const invalid = ['cc:2', 'u:0', 'u:1e2', 'u:9007199254740993'];
+		const participants = invalid.map((identity) => ({ ...PARTICIPANTS[1], identity }));
+		render(BreakoutsPanel, baseProps({ breakouts: ROOMS, participants }));
+		expect(screen.queryAllByTestId(/^breakouts-assign-/)).toHaveLength(0);
+	});
+
+	it('locks only the pending participant and preserves a fresher assignment after rejection', async () => {
+		const pending = Promise.withResolvers<void>();
+		assignBreakout.mockReturnValueOnce(pending.promise);
+		const props = baseProps({ breakouts: ROOMS });
+		const { rerender } = render(BreakoutsPanel, props);
+		const alice = screen.getByTestId('breakouts-assign-u:2');
+		await fireEvent.change(alice, { target: { value: '10' } });
+		expect(alice).toBeDisabled();
+		expect(screen.getByTestId('breakouts-assign-u:3')).toBeEnabled();
+		await rerender({ ...props, assignments: { 'u:2': 11 } });
+		expect(alice).toHaveValue('11');
+		pending.reject(new Error('offline'));
+		await vi.waitFor(() => expect(alice).toBeEnabled());
+		expect(alice).toHaveValue('11');
+		expect(assignBreakout).toHaveBeenCalledExactlyOnceWith(42, 2, 10);
+	});
+
+	it('keeps a new assignment locked when the same participant’s previous room assignment fails', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		assignBreakout.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		const { rerender } = render(BreakoutsPanel, baseProps({ breakouts: ROOMS }));
+		const alice = () => screen.getByTestId('breakouts-assign-u:2');
+		await fireEvent.change(alice(), { target: { value: '10' } });
+		await rerender({ breakouts: [], assignments: {} });
+		await rerender({ breakouts: [{ breakoutId: 12, idx: 1, title: 'New room' }] });
+		expect(alice()).toBeEnabled();
+		await fireEvent.change(alice(), { target: { value: '12' } });
+		expect(assignBreakout.mock.calls).toEqual([[42, 2, 10], [42, 2, 12]]);
+		old.reject(new Error('retired'));
+		await old.promise.catch(() => undefined);
+		await tick();
+		expect(toasts).toHaveLength(0);
+		expect(alice()).toBeDisabled();
+		expect(alice()).toHaveValue('12');
+		current.resolve();
+		await current.promise;
+		await tick();
+		expect(alice()).toBeEnabled();
 	});
 
 	it('a default (NULL) title renders via defaultName with the room idx', () => {

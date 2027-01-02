@@ -19,6 +19,9 @@
 
 	function readReport(input: DocxTableSafetyReport | null) {
 		if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+		const fields = ['maxNestingDepth', 'depthLimit', 'maxGridSpan', 'spanLimit',
+			'gridCells', 'mergedCells', 'refusedVMerge', 'refusedGridSpan'];
+		if (!fields.every(key => Object.hasOwn(input, key))) return null;
 		const { maxNestingDepth, depthLimit, maxGridSpan, spanLimit,
 			gridCells, mergedCells, refusedVMerge, refusedGridSpan } = input;
 		const counts = [maxNestingDepth, depthLimit, maxGridSpan, spanLimit,
@@ -32,6 +35,9 @@
 		// A refusal can precede grid expansion. Never present an incomplete grid as a clean scan.
 		if (!maxNestingDepth && (gridCells || maxGridSpan || blocked)) return null;
 		if (!blocked && maxNestingDepth && (!maxGridSpan || maxGridSpan > gridCells || maxNestingDepth > gridCells)) {
+			return null;
+		}
+		if (!blocked && maxGridSpan > 1 && (!mergedCells || mergedCells - 1 > Math.floor((gridCells - maxGridSpan) / 2))) {
 			return null;
 		}
 		return { maxNestingDepth, depthLimit, maxGridSpan, spanLimit, gridCells, mergedCells,

@@ -32,6 +32,7 @@
 	type FieldKey = (typeof FIELDS)[number];
 
 	type Mapping = Partial<Record<FieldKey, number>>;
+	type ImportResult = { imported: number; skipped: number; errors: string[] | null };
 
 	let step = $state<'choose' | 'map' | 'result'>('choose');
 	// vCard (.vcf) is self-describing — it skips the column-map step, but reuses the
@@ -44,11 +45,13 @@
 	let strategy = $state<'skip' | 'overwrite'>('skip');
 	let busy = $state(false);
 	let error = $state('');
-	let result = $state<{ imported: number; skipped: number; errors: string[] } | null>(null);
+	let result = $state<ImportResult | null>(null);
+	let opening: symbol | undefined;
 
-	// Reset the wizard each time it opens.
+	// The parent keeps this component mounted between openings.
 	$effect(() => {
 		if (!open) return;
+		opening = Symbol();
 		step = 'choose';
 		format = 'csv';
 		file = null;
@@ -59,7 +62,12 @@
 		busy = false;
 		error = '';
 		result = null;
+		return () => { opening = undefined; };
 	});
+
+	function current(owner: symbol) {
+		return open && owner === opening;
+	}
 
 	function columnOptions() {
 		return [
@@ -73,6 +81,8 @@
 	}
 
 	async function onFile(e: Event) {
+		const owner = opening;
+		if (!owner || !open || busy) return;
 		const input = e.currentTarget as HTMLInputElement;
 		const f = input.files?.[0] ?? null;
 		file = f;
@@ -94,14 +104,15 @@
 				'/api/contacts/import/csv/preview',
 				{ method: 'POST', body },
 			);
+			if (!current(owner)) return;
 			headers = data.headers ?? [];
 			mapping = data.mapping ?? {};
 			sample = data.sample ?? [];
 			step = 'map';
 		} catch (err) {
-			error = parseError(err).message;
+			if (current(owner)) error = parseError(err).message;
 		} finally {
-			busy = false;
+			if (current(owner)) busy = false;
 		}
 	}
 
@@ -111,7 +122,8 @@
 	}
 
 	async function doImport() {
-		if (busy || !file) return;
+		const owner = opening;
+		if (!owner || !open || busy || !file) return;
 		busy = true;
 		error = '';
 		try {
@@ -121,21 +133,29 @@
 			body.append('strategy', strategy);
 			if (format === 'csv') body.append('mapping', JSON.stringify(mapping));
 			const endpoint = format === 'vcf' ? '/api/contacts/import/vcf' : '/api/contacts/import/csv';
-			result = await typedFetch<{ imported: number; skipped: number; errors: string[] }>(endpoint, {
+			const receipt = await typedFetch<ImportResult>(endpoint, {
 				method: 'POST',
 				body,
 			});
+			if (!current(owner)) {
+				// A completed write still needs a list refresh after dismissal.
+				if (receipt.imported > 0) onDone?.();
+				return;
+			}
+			result = receipt;
 			step = 'result';
 			onDone?.();
+			// A successful request can still report rejected cards or no records at all.
+			if (!receipt.errors?.length && (receipt.imported > 0 || receipt.skipped > 0)) onClose();
 		} catch (err) {
-			error = parseError(err).message;
+			if (current(owner)) error = parseError(err).message;
 		} finally {
-			busy = false;
+			if (current(owner)) busy = false;
 		}
 	}
 </script>
 
-<Dialog {open} title={t('contacts.import.title')} onClose={onClose} wide>
+<Dialog {open} title={t('contacts.import.title')} onClose={onClose} wide focusableBody={step === 'result'}>
 	{#snippet children()}
 		<div class="csv-body">
 			{#if error}<div class="csv-error" role="alert">{error}</div>{/if}
@@ -205,16 +225,18 @@
 					</table>
 				{/if}
 			{:else if step === 'result' && result}
-				<div class="csv-result">
+				<div class="csv-result" role="status">
 					{t('contacts.csv.result', {
 						imported: String(result.imported),
 						skipped: String(result.skipped)
 					})}
 				</div>
 				{#if result.errors?.length}
-					<ul class="csv-errors">
-						{#each result.errors as err, i (i)}<li>{err}</li>{/each}
-					</ul>
+					<div role="alert">
+						<ul class="csv-errors">
+							{#each result.errors as err, i (i)}<li>{err}</li>{/each}
+						</ul>
+					</div>
 				{/if}
 			{/if}
 		</div>

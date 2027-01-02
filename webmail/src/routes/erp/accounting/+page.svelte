@@ -15,6 +15,7 @@
 	} from '$lib/components/erp/fiscal-periods/validator';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { isAccessDenied, ownData as own, routeEnabled, validLiveScope } from '../ownData';
 
 	interface AccountingSnapshot {
 		tenantId: string;
@@ -35,13 +36,6 @@
 	let { data = { enabled: false } }: { data?: PageData } = $props();
 	const fiscal = $derived(copy[$locale]);
 
-	function own<T extends object, K extends keyof T>(source: T | null | undefined, key: K): T[K] | undefined {
-		// Track key presence on reactive props without evaluating an accessor.
-		if (!source || typeof source !== 'object' || !(key in source)) return undefined;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		return desc && Object.prototype.hasOwnProperty.call(desc, 'value') ? desc.value : undefined;
-	}
-
 	function hasFields<T extends object>(record: T | undefined, ...keys: (keyof T)[]): record is T {
 		return !!record && keys.every(key => own(record, key) !== undefined);
 	}
@@ -56,8 +50,9 @@
 		return true;
 	}
 
-	const enabled = $derived(own(data, 'enabled') === true);
+	const enabled = $derived(routeEnabled(data));
 	const client = $derived(enabled ? own(data, 'liveClient') : undefined);
+	const transition = $derived(own(client, 'fiscalPeriodTransition'));
 	const tenantId = $derived(enabled ? own(data, 'tenantId') : undefined);
 	// V031 has no access probe. Keep denials for this mount across client and snapshot refreshes.
 	const deniedScopes = new SvelteSet<string>();
@@ -118,7 +113,7 @@
 		if (!snapshot || typeof tenantId !== 'string' || !tenantId || !actorId ||
 			own(snapshot, 'tenantId') !== tenantId || own(snapshot, 'actorId') !== actorId ||
 			!hasFields(membership, 'companyId', 'actorId', 'revoked') ||
-			(client && typeof own(client, 'fiscalPeriodTransition') !== 'function')) return null;
+			(client && (typeof transition !== 'function' || !validLiveScope(tenantId, activeCompanyId)))) return null;
 
 		const period = own(snapshot, 'period');
 		const fx = own(snapshot, 'fx');
@@ -142,6 +137,14 @@
 		return { scopeKey, actorId, membership, period, fx, voucher, accounts };
 	});
 
+	// A chart refresh must not reseed the draft for the same immutable voucher.
+	const previewVoucher = $derived(view?.voucher);
+
+	function hasChartCodes({ cash, revenue }: NonNullable<AccountingSnapshot['accounts']>) {
+		return typeof cash === 'string' && !!cash.trim() &&
+			typeof revenue === 'string' && !!revenue.trim() && cash !== revenue;
+	}
+
 	// Equivalent refreshes keep the submission lock. Losing access ends this lifetime
 	// even if the same company and period are subsequently selected again.
 	const context = $derived(view && client ? JSON.stringify([
@@ -149,9 +152,10 @@
 	]) : null);
 	let status = $state<'idle' | 'pending' | 'success' | 'error' | 'stale'>('idle');
 	let lifetime: AbortSignal;
+	let prevKey: { context: typeof context; transition: typeof transition } | undefined;
 	$effect.pre(() => {
-		void context;
-		void client;
+		if (prevKey && prevKey.context === context && prevKey.transition === transition) return;
+		prevKey = { context, transition };
 		lifetime = getAbortSignal();
 		status = 'idle';
 	});
@@ -160,22 +164,22 @@
 	async function startClosing() {
 		const sender = client;
 		const send = own(sender, 'fiscalPeriodTransition');
-		if (!sender || typeof send !== 'function' || !context || !tenantId || !view?.scopeKey ||
+		if (!sender || typeof send !== 'function' || send !== transition || !context || !tenantId || !view?.scopeKey ||
 			view.period.state !== 'open' || (status !== 'idle' && status !== 'error')) return;
 		const scopeKey = view.scopeKey;
 		const source = context;
 		const signal = lifetime;
-		const stillCurrent = () => !signal.aborted && client === sender && context === source;
+		const stillCurrent = () => !signal.aborted && transition === send && context === source;
 		const request: FiscalPeriodTransitionRequest = {
 			tenantId, companyId: view.period.companyId, periodId: view.period.id, state: 'closing'
 		};
 		status = 'pending';
 		try {
-			await send.call(sender, request, { enabled: true, signal, stillCurrent });
-			if (stillCurrent()) status = 'success';
+			const result = await send.call(sender, request, { enabled: true, signal, stillCurrent });
+			if (stillCurrent()) status = result === null ? 'success' : 'error';
 		} catch (error) {
 			if (!stillCurrent()) return;
-			if (error instanceof AccountingError && [401, 403].includes(error.problem.status)) {
+			if (isAccessDenied(error instanceof AccountingError ? error.problem : error)) {
 				deniedScopes.add(scopeKey);
 				return;
 			}
@@ -206,7 +210,7 @@
 			</Card>
 		{:else}
 			{@const company = { status: 'active', companyId: view.period.companyId, identityId: view.actorId } as const}
-			{#if view.accounts}
+			{#if view.accounts && hasChartCodes(view.accounts)}
 				<Card title={labels.chart}>
 					<dl>
 						<dt>{view.accounts.cash}</dt>
@@ -217,7 +221,7 @@
 				</Card>
 			{/if}
 			{#key tenantId}
-				<JournalVoucher enabled {company} voucher={view.voucher} />
+				<JournalVoucher enabled {company} voucher={previewVoucher} />
 				<FiscalPeriods enabled activeCompanyId={company.companyId} actorId={view.actorId}
 					membership={view.membership} period={view.period} fx={view.fx} canReopen={view === demo} />
 			{/key}

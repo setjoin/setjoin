@@ -17,8 +17,15 @@ import { createRawSnippet, tick } from 'svelte';
 import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
+import { registerShortcut } from '$lib/hooks/useKeyboard.svelte';
+import * as deferredViews from '$lib/components/deferredViews';
+import * as shellOverlays from '$lib/components/shellOverlays';
+import * as riskDialog from '$lib/components/RiskRemediation.svelte';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
+import { riskRemediation } from '$lib/stores/riskRemediation';
+import { requestTour, tourRequest } from '$lib/onboarding/request.svelte';
+import { hasSeenTour, markTourSeen, seenKey } from '$lib/onboarding/tour.svelte';
 import { Toast, showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
@@ -1013,12 +1020,14 @@ describe('Guest route allowlist (P11c / C-6)', () => {
 		expect(mockGoto).not.toHaveBeenCalledWith('/inbox', { replaceState: true });
 	});
 
-	it('a guest at /chat with caps absent sees no member shell or command-palette actions', async () => {
+	it('a guest at /chat with caps absent sees no member shell or command-palette actions', async ({ onTestFinished }) => {
 		setPathname('/chat');
 		setGuestAuthenticated();
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays').mockResolvedValue(shellOverlays);
+		onTestFinished(() => load.mockRestore());
 		const { getByLabelText, queryByLabelText, findByRole } = render(Layout);
-
-		await vi.runAllTimersAsync().catch(() => {});
+		await tick();
+		expect(load).toHaveBeenCalledOnce();
 		expect(getByLabelText('Chat')).toBeTruthy();
 		expect(queryByLabelText('Mail')).toBeNull();
 		expect(queryByLabelText('Settings')).toBeNull();
@@ -1391,6 +1400,328 @@ describe('main landmark ownership (#893)', () => {
 	);
 });
 
+describe('Signed-in shell overlays', () => {
+	afterEach(() => {
+		touRemediation.set({ pending: false });
+		riskRemediation.set({ pending: false });
+		localStorage.removeItem(seenKey('alice@test.local'));
+		vi.restoreAllMocks();
+	});
+
+	it('leaves the overlay bundle unloaded at login, then starts it once when the shell mounts', async () => {
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays');
+		setPathname('/');
+		setUnauthenticated();
+		const { queryByRole, getByRole } = render(Layout);
+		await tick();
+		expect(load).not.toHaveBeenCalled();
+		expect(queryByRole('button', { name: 'Menu' })).toBeNull();
+
+		setAuthenticated();
+		await tick();
+		expect(getByRole('button', { name: 'Menu' })).toBeInTheDocument();
+		expect(load).toHaveBeenCalledOnce();
+		await load.mock.results[0].value;
+		await tick();
+		expect(load).toHaveBeenCalledOnce();
+		expect(queryByRole('dialog')).toBeNull();
+	});
+
+	function delayOverlays(fail = false) {
+		const waiting = Promise.withResolvers<typeof shellOverlays>();
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays')
+			.mockReturnValueOnce(waiting.promise)
+			.mockResolvedValue(shellOverlays);
+		return async () => {
+			// A guest remount can finish before the original member request.
+			if (load.mock.calls.length > 1) {
+				await load.mock.results.at(-1)?.value;
+				await tick();
+			}
+			if (fail) {
+				waiting.reject(new Error('untrusted chunk URL'));
+				await expect(waiting.promise).rejects.toThrow('untrusted chunk URL');
+			} else {
+				waiting.resolve(shellOverlays);
+				await waiting.promise;
+			}
+			await tick();
+		};
+	}
+
+	it('replaces pending help with one palette and returns focus to the original trigger', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const trigger = getByRole('button', { name: 'Menu' });
+		try {
+			trigger.focus();
+			await fireEvent.keyDown(trigger, { key: '?' });
+			const pending = await findByRole('dialog', { name: t('common.loading') });
+			await fireEvent.keyDown(pending, { key: 'k', ctrlKey: true });
+			expect(pending).toHaveFocus();
+		} finally {
+			await release();
+		}
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		expect(getByRole('dialog')).toBe(palette);
+		const input = within(palette).getByRole('combobox');
+		await waitFor(() => expect(input).toHaveFocus());
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		expect(queryByRole('dialog')).toBeNull();
+		expect(trigger).toHaveFocus();
+	});
+
+	it('ignores IME, handled and repeating shortcuts before and during loading', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const trigger = getByRole('button', { name: 'Menu' });
+		async function ignoredKeys(target: HTMLElement) {
+			const expected = target === trigger ? null : target;
+			for (const shortcut of [{ key: '?' }, { key: 'k', metaKey: true }]) {
+				for (const ignored of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+					await fireEvent.keyDown(target, { ...shortcut, ...ignored });
+					expect(queryByRole('dialog')).toBe(expected);
+				}
+				target.addEventListener('keydown', event => event.preventDefault(), { once: true });
+				await fireEvent.keyDown(target, shortcut);
+				expect(queryByRole('dialog')).toBe(expected);
+			}
+		}
+		try {
+			await ignoredKeys(trigger);
+			await fireEvent.keyDown(trigger, { key: '?' });
+			const pending = getByRole('dialog', { name: t('common.loading') });
+			await ignoredKeys(pending);
+		} finally {
+			await release();
+		}
+		expect(await findByRole('dialog', { name: 'Keyboard shortcuts' })).toHaveFocus();
+	});
+
+	it.each([
+		['risk', false], ['risk', true], ['terms', false], ['terms', true],
+	] as const)('keeps %s in charge of focus when a pending import settles (failure=%s)', async (kind, fail) => {
+		const release = delayOverlays(fail);
+		vi.spyOn(deferredViews, 'loadRiskRemediation').mockResolvedValue(riskDialog);
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const title = kind === 'risk' ? t('risk_rem.title') : 'AUP';
+		try {
+			await fireEvent.keyDown(document, { key: 'k', ctrlKey: true });
+			expect(getByRole('dialog', { name: t('common.loading') })).toHaveFocus();
+			if (kind === 'risk') {
+				riskRemediation.set({ pending: true });
+			} else {
+				vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
+					url.includes('/terms/pending')
+						? [{ id: 1, name: title, version: 1, body_md: 'Terms', require_scroll: true }]
+						: {}
+				)));
+				touRemediation.set({ pending: true, touId: 1 });
+			}
+			const mandatory = await findByRole('dialog', { name: title });
+			expect(mandatory.contains(document.activeElement)).toBe(true);
+		} finally {
+			await release();
+		}
+		const mandatory = getByRole('dialog', { name: title });
+		expect(getByRole('dialog')).toBe(mandatory);
+		for (const key of [{ key: '?' }, { key: 'k', ctrlKey: true }, { key: 'Escape' }]) {
+			await fireEvent.keyDown(document.activeElement!, key);
+			expect(getByRole('dialog')).toBe(mandatory);
+			expect(mandatory.contains(document.activeElement)).toBe(true);
+		}
+		riskRemediation.set({ pending: false });
+		touRemediation.set({ pending: false });
+		await tick();
+		expect(queryByRole('dialog')).toBeNull();
+	});
+
+	function renderTourInbox() {
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays').mockResolvedValue(shellOverlays);
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+		vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 40));
+		const view = render(Layout, {
+			props: {
+				children: createRawSnippet(() => ({
+					render: () => '<div><button data-tour="compose">Write</button><input data-tour="search"></div>'
+				})),
+			},
+		});
+		async function settleTour() {
+			await tick();
+			const request = load.mock.results.at(-1);
+			if (request?.type !== 'return') throw new Error('Missing tour view request');
+			await request.value;
+			await tick();
+			// Let the host measure the first anchor set, then cross the real
+			// three-second fallback for an Inbox with unresolved readiness.
+			await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+			clock.mockReturnValue(3001);
+			return view.findByRole('region', { name: 'Switch between your apps' });
+		}
+		return { ...view, settleTour };
+	}
+
+	it('keeps auto-start silent but offers retry for an explicit replay, even when already seen', async () => {
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays')
+			.mockRejectedValueOnce(new Error('untrusted chunk URL'));
+		setAuthenticated();
+		markTourSeen('alice@test.local');
+		const { getByRole, queryByRole, findByRole, settleTour } = renderTourInbox();
+		await tick();
+		expect(queryByRole('dialog')).toBeNull();
+		const trigger = getByRole('button', { name: 'Menu' });
+		trigger.focus();
+		requestTour(true);
+		const retry = await findByRole('button', { name: 'Retry' });
+		expect(getByRole('dialog')).toHaveFocus();
+		await fireEvent.click(retry);
+		const tour = await settleTour();
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(queryByRole('dialog')).toBeNull();
+		const next = within(tour).getByRole('button', { name: 'Next' });
+		await waitFor(() => expect(next).toHaveFocus());
+		await fireEvent.keyDown(next, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+
+	it('cancels pending replay on Escape and drops a later replay on shell exit', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		try {
+			const trigger = getByRole('button', { name: 'Menu' });
+			trigger.focus();
+			requestTour(true);
+			const pending = await findByRole('dialog', { name: t('common.loading') });
+			await fireEvent.keyDown(pending, { key: 'Escape' });
+			expect(trigger).toHaveFocus();
+			expect(tourRequest.pending).toBe(false);
+			requestTour(true);
+			await tick();
+			expect(getByRole('dialog')).toHaveFocus();
+			setUnauthenticated();
+			await tick();
+			expect(tourRequest).toMatchObject({ pending: false, force: false, trigger: null });
+			setGuestAuthenticated();
+			await tick();
+		} finally {
+			await release();
+		}
+		expect(queryByRole('dialog')).toBeNull();
+		expect(tourRequest.pending).toBe(false);
+	});
+
+	it('gives the quick command drawer Escape ahead of an active welcome tour', async () => {
+		setAuthenticated();
+		const member = { email: 'alice@test.local', isAdmin: false, hasMailbox: true, userId: 7 };
+		user.set(member);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: member });
+		jmapSession.set({
+			username: member.email, apiUrl: '/jmap', downloadUrl: '', uploadUrl: '', eventSourceUrl: '', state: 's1',
+			accounts: { '42': { name: member.email, isPersonal: true, accountCapabilities: {} } },
+			primaryAccounts: { 'urn:ietf:params:jmap:mail': '42' }, capabilities: {},
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		});
+		const { getByRole, queryByRole, findByRole, settleTour } = renderTourInbox();
+		const tour = await settleTour();
+		const trigger = getByRole('button', { name: 'Customize quick commands' });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const drawer = getByRole('dialog', { name: 'Customize quick commands' });
+		expect(drawer).toHaveFocus();
+		expect(tour).not.toBeInTheDocument();
+		await fireEvent.keyDown(drawer, { key: 'k', ctrlKey: true });
+		expect(getByRole('dialog')).toBe(drawer);
+		await fireEvent.keyDown(drawer, { key: 'Escape' });
+		expect(queryByRole('dialog')).toBeNull();
+		expect(trigger).toHaveFocus();
+		expect(hasSeenTour(member.email)).toBe(false);
+		const resumed = await findByRole('region', { name: 'Write a new message' });
+		await fireEvent.keyDown(trigger, { key: 'Escape' });
+		expect(resumed).not.toBeInTheDocument();
+		expect(hasSeenTour(member.email)).toBe(true);
+	});
+
+	it('keeps first-use focus, dismisses pending work and opens only the latest request', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		const menu = getByRole('button', { name: 'Menu' });
+		const archive = vi.fn();
+		const stopArchive = registerShortcut('e', archive);
+		try {
+			await fireEvent.click(menu);
+			const pending = await findByRole('dialog', { name: t('common.loading') });
+			expect(pending).toHaveFocus();
+			await fireEvent.keyDown(within(pending).getByRole('button', { name: 'Close' }), { key: 'e' });
+			expect(archive).not.toHaveBeenCalled();
+			await fireEvent.keyDown(pending, { key: 'Escape' });
+			expect(menu).toHaveFocus();
+			expect(queryByRole('dialog')).toBeNull();
+			await fireEvent.keyDown(menu, { key: 'e' });
+			expect(archive).toHaveBeenCalledOnce();
+			await fireEvent.keyDown(menu, { key: 'k', ctrlKey: true });
+			const loadingPalette = getByRole('dialog', { name: t('common.loading') });
+			expect(loadingPalette).toHaveFocus();
+			await fireEvent.keyDown(loadingPalette, { key: 'e' });
+			expect(archive).toHaveBeenCalledOnce();
+		} finally {
+			stopArchive();
+			await release();
+		}
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		expect(queryByRole('dialog', { name: 'Navigation menu' })).toBeNull();
+		const input = within(palette).getByRole('combobox');
+		await waitFor(() => expect(input).toHaveFocus());
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		expect(menu).toHaveFocus();
+	});
+
+	it('drops a pending shortcut request when its shell disappears', async () => {
+		const release = delayOverlays();
+		setAuthenticated();
+		const { findByRole, queryByRole } = render(Layout);
+		try {
+			await fireEvent.keyDown(document, { key: '?' });
+			expect(await findByRole('dialog', { name: t('common.loading') })).toHaveFocus();
+			setUnauthenticated();
+			await tick();
+			expect(queryByRole('dialog')).toBeNull();
+			setGuestAuthenticated();
+			await tick();
+		} finally {
+			await release();
+		}
+		expect(queryByRole('dialog')).toBeNull();
+		await fireEvent.keyDown(document, { key: '?' });
+		const dialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(dialog).queryByRole('heading', { name: 'Mail' })).toBeNull();
+	});
+
+	it('offers a local retry after an import failure without losing the drawer trigger', async () => {
+		const load = vi.spyOn(deferredViews, 'loadShellOverlays')
+			.mockRejectedValueOnce(new Error('untrusted chunk URL'));
+		setAuthenticated();
+		const { getByRole, findByRole, container } = render(Layout);
+		const trigger = getByRole('button', { name: 'Menu' });
+		await fireEvent.click(trigger);
+		const retry = await findByRole('button', { name: 'Retry' });
+		expect(container.textContent).not.toContain('untrusted chunk URL');
+		expect(load).toHaveBeenCalledOnce();
+		await fireEvent.click(retry);
+		const drawer = await findByRole('dialog', { name: 'Navigation menu' });
+		expect(load).toHaveBeenCalledTimes(2);
+		expect(drawer).toHaveFocus();
+		await fireEvent.keyDown(drawer, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+});
+
 // ── Theme toggle persistence & sync (#693) ───────────────────────────────────
 
 describe('global navigation focus and theme persistence', () => {
@@ -1417,10 +1748,10 @@ describe('global navigation focus and theme persistence', () => {
 	it('restores the global menu trigger when a tap did not focus it', async () => {
 		setPathname('/inbox');
 		setAuthenticated();
-		const { getByRole } = render(Layout);
+		const { getByRole, findByRole } = render(Layout);
 		const trigger = getByRole('button', { name: 'Menu' });
 		await fireEvent.click(trigger);
-		const drawer = getByRole('dialog', { name: 'Navigation menu' });
+		const drawer = await findByRole('dialog', { name: 'Navigation menu' });
 		expect(drawer).toHaveFocus();
 		await fireEvent.keyDown(drawer, { key: 'Escape' });
 		expect(trigger).toHaveFocus();
@@ -1429,10 +1760,10 @@ describe('global navigation focus and theme persistence', () => {
 	it('toggling from GlobalDrawer persists sj-theme and stays in sync with rail', async () => {
 		setPathname('/inbox');
 		setAuthenticated();
-		const { getByLabelText, getByRole } = render(Layout);
+		const { getByLabelText, findByRole } = render(Layout);
 
 		await fireEvent.click(getByLabelText('Menu'));
-		const drawer = getByRole('dialog', { name: 'Navigation menu' });
+		const drawer = await findByRole('dialog', { name: 'Navigation menu' });
 		const drawerThemeBtn = within(drawer).getByRole('button', { name: 'Dark mode' });
 		await fireEvent.click(drawerThemeBtn);
 

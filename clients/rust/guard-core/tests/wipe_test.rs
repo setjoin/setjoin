@@ -100,6 +100,12 @@ fn test_wipe_scrubs_ciphertext_from_disk() {
             .unwrap();
         // Capture the encrypted seed exactly as stored — these bytes must not survive.
         let raw = rusqlite::Connection::open(&db_path).unwrap();
+        // SQLite permits a NULL key in this TEXT PRIMARY KEY rowid table.
+        raw.execute(
+            "INSERT INTO meta (key,value) SELECT NULL,seed_enc FROM totp_accounts",
+            [],
+        )
+        .unwrap();
         raw.query_row("SELECT seed_enc FROM totp_accounts LIMIT 1", [], |r| {
             r.get(0)
         })

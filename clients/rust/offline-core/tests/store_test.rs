@@ -85,6 +85,49 @@ fn test_store_crud_and_fts() {
 }
 
 #[test]
+fn failed_profile_reopen_preserves_the_live_outbound_queue() {
+    use offline_core::OfflineError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let c = core(&dir, "reopen");
+    let path = dir.path().join("drive.db").to_string_lossy().into_owned();
+    let open = |profile: &str| c.open_store("drive".into(), path.clone(), profile.into());
+    open("standard").unwrap();
+    c.exec(
+        "drive".into(),
+        "INSERT INTO oc_outbound(payload) VALUES ('pending')".into(),
+        "[]".into(),
+    )
+    .unwrap();
+
+    assert!(matches!(open("unknown"), Err(OfflineError::Crypto(_))));
+    assert!(c.is_open("drive".into()));
+    open("standard").unwrap();
+    c.exec(
+        "drive".into(),
+        "UPDATE oc_meta SET value = 'unknown' WHERE key = 'cryptoProfile'".into(),
+        "[]".into(),
+    )
+    .unwrap();
+    assert!(matches!(open("unknown"), Err(OfflineError::Crypto(_))));
+    c.exec(
+        "drive".into(),
+        "DELETE FROM oc_meta WHERE key = 'cryptoProfile'".into(),
+        "[]".into(),
+    )
+    .unwrap();
+    assert!(matches!(open("standard"), Err(OfflineError::Database(_))));
+    let rows = c
+        .query(
+            "drive".into(),
+            "SELECT payload FROM oc_outbound".into(),
+            "[]".into(),
+        )
+        .unwrap();
+    assert_eq!(rows, r#"[{"payload":"pending"}]"#);
+}
+
+#[test]
 fn test_store_opens_only_with_correct_key() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mail.db").to_string_lossy().to_string();
@@ -257,6 +300,45 @@ fn test_exec_batch_rejects_vacuum_into() {
             .is_err(),
         "lone VACUUM INTO must be rejected"
     );
+}
+
+#[test]
+fn failed_wipe_stays_incomplete_until_store_and_sidecars_are_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = core(&dir, "wipe-retry");
+    let path = dir.path().join("mail.db");
+    let journal = dir.path().join("mail.db-journal");
+    let open = |profile: &str| {
+        c.open_store(
+            "mail".into(),
+            path.to_string_lossy().into_owned(),
+            profile.into(),
+        )
+    };
+    open("standard").unwrap();
+    for profile_flip in [false, true] {
+        if profile_flip {
+            c.exec("mail".into(), "BEGIN IMMEDIATE".into(), "[]".into())
+                .expect("start the profile read before blocking journal access");
+        }
+        std::fs::create_dir(&journal).unwrap();
+        if profile_flip {
+            assert!(open("").is_err());
+        } else {
+            assert!(c.wipe("mail".into()).is_err());
+        }
+        assert!(!c.is_open("mail".into()));
+        assert!(c.wipe("mail".into()).is_err());
+        assert!(open("standard").is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(c.wipe("mail".into()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::remove_file(&path).unwrap();
+        c.wipe("mail".into()).unwrap();
+        open("standard").unwrap();
+    }
 }
 
 #[test]

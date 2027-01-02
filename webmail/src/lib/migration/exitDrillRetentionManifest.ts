@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 /** Stage 0 uses synthetic identifiers and redacted evidence references only. */
 export type ExitDecision = 'observe' | 'rollback' | 'request-source-exit';
 
@@ -125,7 +127,8 @@ function assessDrill(drill: Partial<ExitDrill>, asOf: string) {
 	const lateWrite = timestamp(drill.oldDeviceWriteAt, asOf);
 	if (stop === null || !identifier(drill.stopReceipt)) issues.push('missing-stop');
 	if (restore === null || !identifier(drill.restoreReceipt)) issues.push('missing-recovery');
-	if (lateWrite === null || stop === null || lateWrite <= stop
+	if (lateWrite === null || stop === null || restore === null
+		|| lateWrite <= stop || lateWrite >= restore
 		|| !identifier(drill.oldDeviceWriteReceipt) || drill.oldDeviceWrite !== 'rejected') {
 		issues.push('late-write-not-rejected');
 	}
@@ -194,12 +197,13 @@ function signed(review: ExitDrillReview | undefined, reviewerId: string, target:
 /** The target detects stale synthetic reviews. It cannot authenticate evidence or authorize an action. */
 export function buildExitDrillRetentionManifest(batch: ExitDrillBatch, asOf: string, reviews: Reviews = {}) {
 	const { scope, decision } = batch;
-	const source = new Set(batch.sourceIds);
+	const source = new SvelteSet<string>(Array.isArray(batch.sourceIds) ? batch.sourceIds : []);
 	const validInventory = source.size > 0 && source.size === batch.sourceIds.length
 		&& [...source].every(identifier);
-	const exportComplete = validInventory && exactCoverage(source, batch.verifiedExportIds);
+	const exportComplete = validInventory && Array.isArray(batch.verifiedExportIds)
+		&& exactCoverage(source, batch.verifiedExportIds);
 	const unmigrated = Object.freeze(batch.unmigrated.map(row => retentionRow(row, asOf)));
-	const accountedFor = validInventory && exactCoverage(source, [
+	const accountedFor = validInventory && Array.isArray(batch.migratedIds) && exactCoverage(source, [
 		...batch.migratedIds, ...unmigrated.map(row => row.objectId)
 	]);
 	const drill = assessDrill(batch.drill, asOf);
@@ -213,7 +217,10 @@ export function buildExitDrillRetentionManifest(batch: ExitDrillBatch, asOf: str
 
 	// Failed exit checks must still be reviewable for continued observation or rollback.
 	const reviewBlockers: string[] = [];
-	if (!validReviewDay || !validScope(scope)) reviewBlockers.push('invalid-review-scope');
+	if (!validReviewDay || !validScope(scope) || !Array.isArray(batch.sourceIds)
+		|| !Array.isArray(batch.verifiedExportIds) || !Array.isArray(batch.migratedIds)) {
+		reviewBlockers.push('invalid-review-scope');
+	}
 	const reviewable = decision === 'observe' || decision === 'rollback'
 		|| (decision === 'request-source-exit' && exitBlockers.length === 0);
 	const reviewTarget = reviewable && !reviewBlockers.length ? reviewTargetFor(batch, asOf) : null;

@@ -86,6 +86,9 @@ fn parse_work_args(
     }
     let (fs, extra) = super::parse_silent(&flags_first, string_flags, bool_flags)?;
     positional.extend(extra);
+    if positional.len() > 1 {
+        return Err("unexpected extra positional argument".into());
+    }
     Ok((fs, positional))
 }
 
@@ -238,7 +241,7 @@ async fn dlq_replay(args: &[String]) -> Result<(), String> {
     )?;
     let reset_idem = super::truth(super::value(&fs, "reset-idempotency"));
     let force = super::truth(super::value(&fs, "force"));
-    let yes = super::truth(super::value(&fs, "yes")) || super::truth(super::value(&fs, "y"));
+    let yes = super::truth(super::value(&fs, "yes"));
     let json_out = super::truth(super::value(&fs, "json"));
     let all_mode = super::truth(super::value(&fs, "all"));
     let kind = super::value(&fs, "kind");
@@ -314,7 +317,7 @@ async fn dlq_purge(args: &[String]) -> Result<(), String> {
         &["kind", "older-than-days"],
         &["include-unreplayed", "yes", "y", "json", "quiet"],
     )?;
-    let yes = super::truth(super::value(&fs, "yes")) || super::truth(super::value(&fs, "y"));
+    let yes = super::truth(super::value(&fs, "yes"));
     let json_out = super::truth(super::value(&fs, "json"));
     let include_unreplayed = super::truth(super::value(&fs, "include-unreplayed"));
     let kind = super::value(&fs, "kind");

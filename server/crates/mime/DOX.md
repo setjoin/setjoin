@@ -8,13 +8,24 @@ detached signatures and link rewriting.
 
 ## Message fields
 
+`header_split` provides the bounded header length and separator length for body
+extraction and [inbound attachment detection](../protocols/smtp/src/inbound/DOX.md#attachment-detection).
+An absent or out-of-budget separator yields no split.
+
 `header_value` reads the first matching ASCII field name, unfolds continuations
 and leaves the value encoded. Read transfer and media declarations this way.
 `extract_header` decodes a single RFC 2047 word in UTF-8, US-ASCII or ISO-8859-1
-when possible. Imports preserve the literal value if decoding fails. Live SMTP
-uses `checked_header` to refuse malformed data in a recognized encoded word.
-Unsupported charsets and mixed text stay literal. Message bodies cannot supply
-header fields.
+when possible. Imports preserve the unfolded literal for multiple words or
+failed decoding. Message bodies cannot supply header fields.
+
+Live SMTP uses `checked_header`. A malformed payload in a single recognized
+word is an error. Only Subject also joins complete runs of supported B or Q
+words. Ignore separating spaces, tabs and folds, preserving spaces encoded
+inside words. The [run limits](src/rfc2047_encoded_word_cap_guard.rs) are
+256 words, 75 wire bytes per word including delimiters, and 16 KiB each
+for the unfolded value and decoded UTF-8. Mixed text, unsupported charsets,
+malformed words within a run or a failed limit check leave the entire
+unfolded value literal. Never decode only part of a run.
 
 `parse_from` returns display name then address. `ImportFields` stores the
 address in `from_addr` and the name in `from_name` (#221). Invalid authors
@@ -186,6 +197,8 @@ comments or strings can also match. `SafeEditable` only qualifies the input for 
 
 Run `cargo nextest run --locked -p setjoin-mime` and
 `cargo nextest run --locked -p setjoin-mailboxes --test suite_misc -E 'test(mimeutil_vectors::)'`.
+The `smtp_subject_` cases in [the parser](src/lib.rs) check folded B and Q
+words, literal fallback, single-word errors, imports and the word limit.
 [Mailbox inputs](../domains/mailboxes/tests/vectors/) cover 139 messages, 92
 address lists and 43 media types. The tests check fields against explicit
 message semantics. The [SMTP suite](../protocols/smtp/DOX.md) verifies the

@@ -56,6 +56,7 @@
 	import { tick } from 'svelte';
 	import { locale } from '$lib/i18n';
 	import { Badge, Button, Spinner, nextToolbarIndex } from '$lib/components/ui';
+	import { uniqueRevisionIds } from './uniqueBindings';
 
 	interface Props {
 		family: 'word' | 'sheet';
@@ -79,7 +80,9 @@
 
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
-	const position = $derived(currentRevisionId === null ? -1 : revisionIds.indexOf(currentRevisionId));
+	const revisions = $derived(uniqueRevisionIds(revisionIds));
+	const position = $derived(currentRevisionId !== null && revisions.has(currentRevisionId)
+		? revisionIds.indexOf(currentRevisionId) : -1);
 	const comments = $derived(Number.isSafeInteger(commentCount) && commentCount >= 0 ? commentCount : 0);
 	const findings = $derived.by(() => {
 		const counts = { circular: 0, unresolved: 0, volatile: 0 };
@@ -87,7 +90,7 @@
 		return warningKinds.filter(kind => counts[kind]).map(kind => `${labels[kind]} ${counts[kind]}`).join(' · ');
 	});
 
-	let toolbar: HTMLDivElement;
+	let toolbar = $state<HTMLDivElement>();
 	let focused = $state<Command | null>(null);
 	type Operation = {
 		family: Props['family'];
@@ -97,7 +100,8 @@
 	let operation = $state.raw<Operation | null>(null);
 	const feedback = $derived(operation?.result);
 	const working = $derived(busy || feedback === 'pending');
-	const unavailable = $derived(disabled || !onReview);
+	const supported = $derived(family === 'word' || family === 'sheet');
+	const unavailable = $derived(!supported || disabled || !onReview);
 	const blocked = $derived(working || unavailable || error);
 	const failure = $derived(error ? labels.error : feedback === 'failed' ? labels.failed : '');
 
@@ -115,7 +119,7 @@
 		if (readOnly && (type === 'accept' || type === 'reject')) return null;
 		const target = position + (type === 'previous' ? -1 : type === 'next' ? 1 : 0);
 		const revisionId = revisionIds[target];
-		return Number.isSafeInteger(revisionId) && revisionId >= 0 ? { type, revisionId } : null;
+		return revisions.has(revisionId) ? { type, revisionId } : null;
 	}
 
 	const commands = $derived((family === 'word' ? wordCommands : sheetCommands).map(type => ({
@@ -129,7 +133,7 @@
 	async function run(type: Command) {
 		const action = actionFor(type);
 		if (!action || !onReview) return;
-		const hadFocus = toolbar.contains(document.activeElement);
+		const hadFocus = toolbar?.contains(document.activeElement);
 		const request: Operation = { family, readOnly, result: 'pending' };
 		operation = request;
 		let result: Operation['result'] | null = null;
@@ -163,11 +167,14 @@
 			event.preventDefault();
 			event.stopPropagation();
 			const next = nextToolbarIndex(index, event.key, commands);
-			toolbar.querySelectorAll('button')[next]?.focus();
+			toolbar?.querySelectorAll('button')[next]?.focus();
 		}
 	}
 </script>
 
+{#if !supported}
+	<p role="alert">{labels.disabled}</p>
+{:else}
 <div class="review">
 	<div
 		bind:this={toolbar}
@@ -218,6 +225,7 @@
 	</div>
 	{#if failure}<p id="{uid}-error" role="alert">{failure}</p>{/if}
 </div>
+{/if}
 
 <style>
 	.review, [role="toolbar"], [role="status"] {

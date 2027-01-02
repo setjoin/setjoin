@@ -64,19 +64,37 @@ pub async fn read_json_object<T: serde::de::DeserializeOwned>(
 
 /// Compact JSON without rounding large PostgreSQL numbers or rewriting strings.
 pub fn compact_json(raw: &str) -> Option<String> {
-    serde_json::from_str::<&serde_json::value::RawValue>(raw).ok()?;
+    if serde_json::from_str::<Document>(raw).is_err() {
+        // RawValue accepts numbers outside f64 range but skips decoded key
+        // and Unicode checks. Verify syntax first, then recheck the document
+        // with only number tokens replaced. Always emit the original spelling.
+        serde_json::from_str::<&serde_json::value::RawValue>(raw).ok()?;
+        let masked = compact_tokens(raw, true);
+        serde_json::from_str::<Document>(&masked).ok()?;
+    }
     Some(compact_jsonb(raw))
 }
 
 /// Strip whitespace outside strings in already valid PostgreSQL JSONB text.
 /// This does no validation. Use compact_json for unverified text.
 pub fn compact_jsonb(raw: &str) -> String {
+    compact_tokens(raw, false)
+}
+
+fn compact_tokens(raw: &str, mask_numbers: bool) -> String {
     let (mut out, mut in_str, mut esc) = (String::with_capacity(raw.len()), false, false);
-    for ch in raw.chars() {
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
         if !in_str {
             if ch == '"' {
                 in_str = true;
                 out.push(ch);
+            } else if mask_numbers && matches!(ch, '-' | '0'..='9') {
+                out.push('0');
+                chars = chars
+                    .as_str()
+                    .trim_start_matches(|c| matches!(c, '0'..='9' | '.' | 'e' | 'E' | '+' | '-'))
+                    .chars();
             } else if !ch.is_ascii_whitespace() {
                 out.push(ch);
             }
@@ -210,12 +228,24 @@ pub async fn read_multipart(
     request: &mut Request<impl Body<Data = Bytes> + Unpin>,
     cap: usize,
 ) -> Result<multer::Multipart<'static>, ()> {
-    let content_type = request
+    let mut types = request
         .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .ok_or(())?;
+        .get_all(hyper::header::CONTENT_TYPE)
+        .iter();
+    let content_type = types.next().ok_or(())?.to_str().map_err(|_| ())?;
+    if types.next().is_some() {
+        return Err(());
+    }
     let boundary = multer::parse_boundary(content_type).map_err(|_| ())?;
+    // RFC 2046 section 5.1.1 applies to the unquoted delimiter value.
+    if !(1..=70).contains(&boundary.len())
+        || boundary.ends_with(' ')
+        || !boundary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&b))
+    {
+        return Err(());
+    }
     let bytes = read_body(request, cap).await.map_err(|_| ())?;
     let stream =
         futures_util::stream::once(

@@ -1,5 +1,6 @@
 import type { Mailbox } from '$lib/types/jmap';
 import { tokenizeSearch } from '$lib/search/searchIntent';
+import { SvelteDate } from 'svelte/reactivity';
 
 /**
  * JMAP Email/query filter conditions produced by the search-operator parser.
@@ -38,7 +39,7 @@ function unquote(value: string): string {
 	return value;
 }
 
-// `is:<x>` → the reducer's hasKeyword value. Unknown values are ignored.
+// `is:<x>` → the reducer's hasKeyword value. Unknown values stay in the text.
 const KEYWORD_MAP: Record<string, string> = {
 	unread: '$unseen',
 	read: '$seen',
@@ -58,18 +59,20 @@ function parseDate(value: string): string | null {
 	const rel = value.match(/^(\d+)([dwmy])$/i);
 	if (rel) {
 		const days = { d: 1, w: 7, m: 30, y: 365 }[rel[2].toLowerCase()] ?? 1;
-		return new Date(Date.now() - parseInt(rel[1], 10) * days * 86400_000).toISOString();
+		const date = new SvelteDate(Date.now() - Number(rel[1]) * days * 86400_000);
+		return date.getUTCFullYear() >= 1 ? date.toISOString() : null;
 	}
 	return value || null;
 }
 
-// Parse a size like `5M`/`500K`/`2G` (optional leading `<`/`>`) into bytes.
-// ponytail: 1024-based; flip to 1000 if we ever mirror Gmail's suffix convention exactly.
+// Raw saved searches and quick filters bypass the typed preview's unit conversion.
 function parseSize(value: string): number | null {
-	const m = value.replace(/^[<>]/, '').match(/^(\d+(?:\.\d+)?)([kmg])?b?$/i);
+	const m = value.replace(/^[<>]/, '').match(/^(\d+(?:\.\d+)?)([kmgt])?b?$/i);
 	if (!m) return null;
-	const mult = { k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[(m[2] || '').toLowerCase()] ?? 1;
-	return Math.round(parseFloat(m[1]) * mult);
+	const unit = (m[2] ?? '').toLowerCase();
+	const mult = { k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 }[unit] ?? 1;
+	const bytes = Math.round(parseFloat(m[1]) * mult);
+	return bytes <= 1024 ** 4 ? bytes : null;
 }
 
 /**
@@ -115,21 +118,21 @@ export function parseSearch(raw: string, mailboxes: Mailbox[]): SearchFilter {
 			if (value.toLowerCase() === 'attachment') filter.hasAttachment = true;
 			else bareWords.push(token);
 		} else if (key === 'is') {
-			const kw = KEYWORD_MAP[value.toLowerCase()];
-			if (kw) filter.hasKeyword = kw;
+			const keyword = value.toLowerCase();
+			if (Object.hasOwn(KEYWORD_MAP, keyword)) filter.hasKeyword = KEYWORD_MAP[keyword];
 			else bareWords.push(token);
 		} else if (key === 'before' || key === 'older' || key === 'older_than') {
 			const d = parseDate(value);
 			if (d) filter.before = d;
+			else bareWords.push(token);
 		} else if (key === 'after' || key === 'newer' || key === 'newer_than') {
 			const d = parseDate(value);
 			if (d) filter.after = d;
-		} else if (key === 'larger' || key === 'size') {
+			else bareWords.push(token);
+		} else if (key === 'larger' || key === 'size' || key === 'smaller') {
 			const b = parseSize(value);
-			if (b !== null) filter.minSize = b;
-		} else if (key === 'smaller') {
-			const b = parseSize(value);
-			if (b !== null) filter.maxSize = b;
+			if (b === null) bareWords.push(token);
+			else filter[key === 'smaller' ? 'maxSize' : 'minSize'] = b;
 		} else {
 			// Unknown operator — keep the raw token as text rather than dropping it.
 			bareWords.push(token);

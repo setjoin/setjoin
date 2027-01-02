@@ -8,9 +8,11 @@ use tokio::{
     time::timeout,
 };
 
-pub const BEFORE_AUTH: &str = "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE";
-pub const AFTER_AUTH: &str = "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE CONDSTORE QRESYNC";
-pub const BEFORE_TLS: &str = "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE STARTTLS LOGINDISABLED";
+pub const BEFORE_AUTH: &str = "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE ESEARCH";
+pub const AFTER_AUTH: &str =
+    "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE ESEARCH CONDSTORE QRESYNC";
+pub const BEFORE_TLS: &str =
+    "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE ESEARCH STARTTLS LOGINDISABLED";
 pub const CLOSED: &str = "* OK [CLOSED] Previous mailbox closed";
 pub const NO_MAILBOX: &str = "NO No such mailbox";
 pub const NO_AUTH: &str = "NO Authentication required";

@@ -1,3 +1,5 @@
+import { SvelteMap } from 'svelte/reactivity';
+
 // Function packs in server/crates/spreadsheet/DOX.md. Issue numbers are not consecutive.
 export const familyIds = [
 	'X01', 'X02', 'X03', 'X04', 'X05', 'X06', 'X07', 'X08', 'X09', 'X10',
@@ -25,13 +27,22 @@ function isCount(value: unknown): value is number {
 	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isReport(value: unknown): value is FamilyReport {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-	const keys = Object.keys(value);
-	if (keys.length !== 5 || !['id', 'status', 'total', 'passed', 'failed'].every(k => keys.includes(k))) {
-		return false;
+function readReport(value: unknown): FamilyReport | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const report: Record<string, unknown> = {};
+	for (const key of Object.getOwnPropertyNames(value)) {
+		if (!(key in value)) return null;
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		if (!field) return null;
+		if (!field.enumerable) continue;
+		if (!['id', 'status', 'total', 'passed', 'failed'].includes(key) || !('value' in field)) return null;
+		report[key] = field.value;
 	}
-	const { id, status, total, passed, failed } = value as Record<string, unknown>;
+	return Object.keys(report).length === 5 && isReport(report) ? report : null;
+}
+
+function isReport(value: Record<string, unknown>): value is FamilyReport {
+	const { id, status, total, passed, failed } = value;
 	if (!familyIds.some(key => key === id) || !isCount(total) || !isCount(passed) ||
 		!isCount(failed) || passed + failed > total) return false;
 
@@ -48,11 +59,21 @@ function isReport(value: unknown): value is FamilyReport {
 
 /** An absent family has unknown counts. A malformed report invalidates the entire snapshot. */
 export function parseMatrix(input: unknown) {
-	if (!Array.isArray(input) || input.length > familyIds.length) return null;
-	const reports = new Map<FamilyId, FamilyReport>();
-	for (const item of input) {
-		if (!isReport(item) || reports.has(item.id)) return null;
-		reports.set(item.id, item);
+	const reports = new SvelteMap<FamilyId, FamilyReport>();
+	try {
+		if (!Array.isArray(input)) return null;
+		const length: unknown = Object.getOwnPropertyDescriptor(input, 'length')?.value;
+		if (!isCount(length) || length > familyIds.length) return null;
+		for (let index = 0; index < length; index++) {
+			if (!(index in input)) return null;
+			const slot = Object.getOwnPropertyDescriptor(input, index);
+			if (!slot || !('value' in slot)) return null;
+			const item = readReport(slot.value);
+			if (!item || reports.has(item.id)) return null;
+			reports.set(item.id, item);
+		}
+	} catch {
+		return null;
 	}
 
 	const byStatus: Record<Status, number> = { verified: 0, partial: 0, unsupported: 0, unverified: 0 };

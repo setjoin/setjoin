@@ -1,6 +1,8 @@
 //! Welcome mail source editing and synthetic acknowledgements. Never render or send.
 use super::{label, text, Access, Error, Requests, Scope, Ticket, BODY_BYTES};
 
+const SUBJECT_BYTES: usize = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Locale {
     En,
@@ -24,7 +26,7 @@ pub struct Content {
 
 impl Content {
     fn check(&self) -> Result<(), Error> {
-        text(&self.subject, 1024)?;
+        text(&self.subject, SUBJECT_BYTES)?;
         if self.subject.contains(['\r', '\n']) {
             return Err(Error::Invalid);
         }
@@ -92,7 +94,7 @@ const TOKENS: [&str; 5] = [
 ];
 
 /// One pass over bounded UTF-8. Substitutions and unknown tokens stay literal.
-fn substitute(source: &str, values: &[&str; 5]) -> Result<String, Error> {
+fn substitute(source: &str, values: &[&str; 5], limit: usize) -> Result<String, Error> {
     let mut output = String::new();
     let mut rest = source;
     for _ in 0..source.len() {
@@ -104,7 +106,7 @@ fn substitute(source: &str, values: &[&str; 5]) -> Result<String, Error> {
             .zip(values)
             .find_map(|(token, sample)| rest.strip_prefix(*token).map(|tail| (tail, *sample)))
         {
-            if output.len().checked_add(sample.len()).ok_or(Error::Limit)? > BODY_BYTES {
+            if output.len().checked_add(sample.len()).ok_or(Error::Limit)? > limit {
                 return Err(Error::Limit);
             }
             output.push_str(sample);
@@ -113,7 +115,7 @@ fn substitute(source: &str, values: &[&str; 5]) -> Result<String, Error> {
             output.push(first);
             rest = rest.get(first.len_utf8()..).ok_or(Error::Invalid)?;
         }
-        if output.len() > BODY_BYTES {
+        if output.len() > limit {
             return Err(Error::Limit);
         }
     }
@@ -230,7 +232,7 @@ impl Welcome {
         };
         let field = selection.field.ok_or(Error::UnsupportedField)?;
         let (source, limit) = match field {
-            Field::Subject => (&mut current.subject, 1024),
+            Field::Subject => (&mut current.subject, SUBJECT_BYTES),
             Field::Plain => (&mut current.plain, BODY_BYTES),
             Field::Html => (&mut current.html, BODY_BYTES),
         };
@@ -272,9 +274,9 @@ impl Welcome {
             }
         }
         Ok(Content {
-            subject: substitute(&c.subject, &samples)?,
-            plain: substitute(&c.plain, &samples)?,
-            html: substitute(&c.html, &samples)?,
+            subject: substitute(&c.subject, &samples, SUBJECT_BYTES)?,
+            plain: substitute(&c.plain, &samples, BODY_BYTES)?,
+            html: substitute(&c.html, &samples, BODY_BYTES)?,
         })
     }
 
@@ -320,6 +322,9 @@ impl Welcome {
             return Err(Error::Stale);
         }
         self.requests.consume(ticket)?;
+        if op == Operation::Load {
+            self.load_failed = true;
+        }
         self.check(access)?;
         if op != Operation::Load {
             self.requests.scope.write(access)?;
@@ -327,7 +332,6 @@ impl Welcome {
         let changed = ticket.request.revision != self.revision;
         match receipt {
             Receipt::Load(data) => {
-                self.load_failed = true;
                 let Some(data) = data else {
                     return Ok(Outcome::Failed);
                 };

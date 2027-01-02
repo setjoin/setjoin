@@ -59,6 +59,7 @@ fn cheapest_missing(combos: Option<&Vec<Value>>, completed: &[String]) -> Vec<St
     let Some(combos) = combos else {
         return default_step_up_methods();
     };
+    let mut best = Vec::new();
     for combo in combos {
         let Some(items) = combo.as_array() else {
             continue;
@@ -69,9 +70,15 @@ fn cheapest_missing(combos: Option<&Vec<Value>>, completed: &[String]) -> Vec<St
             .filter(|f| !completed.iter().any(|c| c == f))
             .map(str::to_owned)
             .collect();
-        if !missing.is_empty() {
+        if missing.len() == 1 {
             return missing;
         }
+        if !missing.is_empty() && (best.is_empty() || missing.len() < best.len()) {
+            best = missing;
+        }
+    }
+    if !best.is_empty() {
+        return best;
     }
     if let Some(first) = combos.first().and_then(Value::as_array) {
         return first
@@ -228,6 +235,46 @@ pub(super) fn dispatch(p: &Value, c: &Context, s: &Snapshot) -> Result {
             r.step_up_methods = default_step_up_methods();
         }
     }
-    r.limited_web = r.decision == "allow" && grants.iter().any(|g| g["type"] == "limited_web");
+    r.limited_web = matches!(r.decision.as_str(), "allow" | "notify")
+        && grants.iter().any(|g| g["type"] == "limited_web");
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strength_step_up_uses_fewest_missing_factors_and_keeps_first_tie() {
+        let policy = json!({"actions": {
+            "grants": [{"type": "require_strength", "strength_id": 9}]
+        }});
+        let snapshot = Snapshot {
+            strengths: vec![json!({
+                "id": 9, "min_acr": "aal2",
+                "requirement": [["totp", "push"], ["password", "webauthn"], ["totp"]]
+            })],
+            ..Default::default()
+        };
+        let context = Context {
+            current_acr: "aal1".into(),
+            completed_factors: Some(vec!["password".into()]),
+            ..Default::default()
+        };
+        let result = dispatch(&policy, &context, &snapshot);
+        assert_eq!(result.decision, "step_up");
+        assert_eq!(result.step_up_methods, ["webauthn"]);
+    }
+
+    #[test]
+    fn all_grants_preserve_limited_web_with_notify_in_either_order() {
+        for (first, second) in [("notify", "limited_web"), ("limited_web", "notify")] {
+            let policy = json!({"actions": {
+                "operator": "all", "grants": [{"type": first}, {"type": second}]
+            }});
+            let result = dispatch(&policy, &Context::default(), &Snapshot::default());
+            assert_eq!(result.decision, "notify");
+            assert!(result.limited_web);
+        }
+    }
 }

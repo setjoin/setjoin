@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use setjoin_http_wire::json_string;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{
@@ -316,8 +316,9 @@ fn decode_claims<T: serde::de::DeserializeOwned>(
     limit: usize,
 ) -> Result<Vec<T>, serde_json::Error> {
     use serde::de::{Deserializer, Error, IgnoredAny, SeqAccess, Visitor};
+    use setjoin_contracts::json::Object;
     struct Batch<T>(usize, std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Batch<T> {
+    impl<'de, T: serde::de::DeserializeOwned> Visitor<'de> for Batch<T> {
         type Value = Vec<T>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "at most {} claims", self.0)
@@ -325,7 +326,7 @@ fn decode_claims<T: serde::de::DeserializeOwned>(
         fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<Vec<T>, A::Error> {
             let mut out = Vec::new();
             for _ in 0..self.0 {
-                let Some(row) = rows.next_element()? else {
+                let Some(Object(row)) = rows.next_element::<Object<T>>()? else {
                     return Ok(out);
                 };
                 out.push(row);
@@ -355,16 +356,27 @@ struct Claim {
 }
 
 impl Claim {
-    fn decode_batch(raw: &str, limit: usize) -> Result<Vec<Self>, serde_json::Error> {
+    fn decode_batch(
+        raw: &str,
+        limit: usize,
+        event_id: Option<&str>,
+    ) -> Result<Vec<Self>, serde_json::Error> {
         let claims = decode_claims::<Self>(raw, limit)?;
-        if !claims.iter().all(Self::is_valid) {
+        let mut ids = HashSet::new();
+        if !claims.iter().all(|claim| {
+            ids.insert(claim.id)
+                && event_id.is_none_or(|id| id == claim.event_id)
+                && claim.is_valid()
+        }) {
             return Err(serde::de::Error::custom("invalid durable delivery claim"));
         }
         Ok(claims)
     }
 
     fn is_valid(&self) -> bool {
-        let Ok(Value::Object(body)) = serde_json::from_str(self.request_body.get()) else {
+        let Ok(Value::Object(body)) =
+            setjoin_contracts::json::parse_json(self.request_body.get().as_bytes())
+        else {
             return false;
         };
         self.id > 0
@@ -446,14 +458,14 @@ impl DispatcherRunner {
     }
 
     fn ensure_started(&self) -> Option<mpsc::Sender<Task>> {
-        if self.inner.stopping.load(Ordering::SeqCst) {
-            return None;
-        }
         let mut slot = self
             .inner
             .executor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
         if slot.is_none() {
             let (tx, rx) = mpsc::channel::<Task>(QUEUE);
             let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -580,6 +592,9 @@ impl DispatcherRunner {
     }
 
     pub async fn enqueue_durable(&self, event: &CloudEvent) -> Result<(), String> {
+        if event.id.trim().is_empty() || event.kind.trim().is_empty() {
+            return Err("invalid durable event identity".into());
+        }
         let body = event.marshal();
         let types = format!("[{}]", json_string(&event.kind));
         self.inner
@@ -599,10 +614,10 @@ impl DispatcherRunner {
     }
 
     pub async fn claim_durable(&self, event_id: Option<&str>) -> usize {
+        let _turn = self.inner.claim_turn.lock().await;
         let Some(tx) = self.ensure_started() else {
             return 0;
         };
-        let _turn = self.inner.claim_turn.lock().await;
         let mut permits = Vec::new();
         while permits.len() < BATCH {
             match self.inner.admission.clone().try_acquire_owned() {
@@ -631,7 +646,7 @@ impl DispatcherRunner {
                 return 0;
             }
         };
-        let claims = match Claim::decode_batch(&raw, permits.len()) {
+        let claims = match Claim::decode_batch(&raw, permits.len(), event_id) {
             Ok(c) => c,
             Err(e) => {
                 drop(_turn);
@@ -973,7 +988,7 @@ impl PublicationWorkerRunner {
         };
         for claim in claims {
             if claim.id <= 0
-                || claim.event_id.is_empty()
+                || claim.event_id.trim().is_empty()
                 || claim.attempt_count < 1
                 || claim.attempt_count > 12
             {
@@ -1051,6 +1066,25 @@ fn response_preview(bytes: Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_claims_require_named_fields() {
+        let valid = r#"[{"id":1,"event_id":"event-1","attempt_count":1}]"#;
+        assert!(decode_claims::<PublicationClaim>(valid, 1).is_ok());
+        assert!(decode_claims::<PublicationClaim>(r#"[[1,"event-1",1]]"#, 1).is_err());
+    }
+
+    #[test]
+    fn durable_claim_rejects_ambiguous_event_identity() {
+        let raw = r#"[{"id":1,"operation":"5e51ec42-9584-4241-a0d9-61c3b7b9e09c",
+            "subscription_id":2,"event_id":"event-3","event_type":"changed",
+            "request_body":{"id":"other","id":"event-3"},
+            "attempt":1,"url":"https://example.test"}]"#;
+        assert!(Claim::decode_batch(raw, 1, None).is_err());
+        let valid = raw.replace(r#""id":"other","#, "");
+        assert!(Claim::decode_batch(&valid, 1, Some("event-3")).is_ok());
+    }
+
     #[test]
     fn response_preview_preserves_text_and_never_invents_replacement_characters() {
         assert_eq!(

@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Take},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{timeout, timeout_at, Instant},
@@ -71,6 +71,53 @@ pub struct PeerStream {
     slot: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
+// Count bytes consumed by read_exact, including when its future is cancelled.
+const FRAME_BUDGET: u64 = 4 + wire::MAX_FRAME_LEN as u64;
+
+struct FrameRead<'a> {
+    stream: &'a PeerStream,
+    reader: Take<&'a mut Reader>,
+    complete: bool,
+}
+
+impl Drop for FrameRead<'_> {
+    fn drop(&mut self) {
+        if !self.complete && self.reader.limit() < FRAME_BUDGET {
+            self.stream.close();
+        }
+    }
+}
+
+pub(super) struct FrameWriter<'a> {
+    stream: &'a PeerStream,
+    writer: tokio::sync::MutexGuard<'a, Writer>,
+    close_on_drop: bool,
+}
+
+impl FrameWriter<'_> {
+    pub(super) async fn write(mut self, f: &Frame) -> Result<(), WireError> {
+        // Cancellation after a partial write must close before releasing the writer.
+        self.close_on_drop = true;
+        let result = tokio::select! {
+            biased;
+            _ = self.stream.closed.cancelled() => {
+                return Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()));
+            }
+            result = wire::write_frame(&mut *self.writer, f) => result,
+        };
+        self.close_on_drop = matches!(result, Err(WireError::Io(_)));
+        result
+    }
+}
+
+impl Drop for FrameWriter<'_> {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            self.stream.close();
+        }
+    }
+}
+
 impl PeerStream {
     pub fn new(
         domain: &str,
@@ -100,41 +147,54 @@ impl PeerStream {
     /// Serialize reads so a second concurrent caller waits.
     pub async fn read_frame(&self) -> Result<Frame, WireError> {
         let mut r = self.reader.lock().await;
+        let mut frame = FrameRead {
+            stream: self,
+            reader: (&mut *r).take(FRAME_BUDGET),
+            complete: false,
+        };
         tokio::select! {
-            _ = self.closed.cancelled() => Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into())),
-            f = wire::read_frame(&mut *r) => f,
+            biased;
+            _ = self.closed.cancelled() => {
+                Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()))
+            }
+            f = wire::read_frame(&mut frame.reader) => {
+                frame.complete = f.is_ok();
+                f
+            }
         }
     }
 
     pub async fn write_frame(&self, f: &Frame) -> Result<(), WireError> {
-        let mut w = self.writer.lock().await;
-        self.write_locked(&mut w, f).await
+        self.reserve_writer().await.write(f).await
     }
 
-    async fn write_locked(
-        &self,
-        w: &mut tokio::sync::MutexGuard<'_, Writer>,
-        f: &Frame,
-    ) -> Result<(), WireError> {
-        if self.closed.is_cancelled() {
-            return Err(WireError::Io(std::io::ErrorKind::ConnectionAborted.into()));
+    pub(super) async fn reserve_writer(&self) -> FrameWriter<'_> {
+        FrameWriter {
+            stream: self,
+            writer: self.writer.lock().await,
+            close_on_drop: false,
         }
-        wire::write_frame(&mut **w, f).await
     }
 
     /// Fire-and-forget write: dropped (Ok(false)) when another writer holds the
-    /// stream; bounded by `deadline` while writing (Ok(false) on expiry too).
+    /// stream. Expiry during a write also returns Ok(false) but closes the
+    /// stream because a length prefix or part of the body may already be out.
     pub async fn try_write_frame(&self, f: &Frame, deadline: Duration) -> Result<bool, WireError> {
-        let Ok(mut w) = self.writer.try_lock() else {
+        let Ok(writer) = self.writer.try_lock() else {
             return Ok(false);
         };
-        match timeout(deadline, self.write_locked(&mut w, f)).await {
+        let reserved = FrameWriter {
+            stream: self,
+            writer,
+            close_on_drop: false,
+        };
+        match timeout(deadline, reserved.write(f)).await {
             Ok(r) => r.map(|_| true),
             Err(_) => Ok(false),
         }
     }
 
-    /// Close the transport; a blocked reader wakes with an error.
+    /// Close the transport and wake blocked reads and writes with an error.
     pub fn close(&self) {
         self.closed.cancel();
         self.slot
@@ -150,6 +210,10 @@ impl PeerStream {
 
     pub fn is_closed(&self) -> bool {
         self.closed.is_cancelled()
+    }
+
+    pub(super) async fn closed(&self) {
+        self.closed.cancelled().await;
     }
 
     fn attach_slot(&self, p: OwnedSemaphorePermit) {
@@ -193,8 +257,12 @@ async fn read_hello<R: AsyncRead + Unpin>(r: &mut R) -> Result<Hello, FedError> 
             f.kind
         )));
     }
-    Hello::decode(f.payload.as_deref())
-        .map_err(|e| FedError::other(format!("unmarshal hello: {e}")))
+    let hello = Hello::decode(f.payload.as_deref())
+        .map_err(|e| FedError::other(format!("unmarshal hello: {e}")))?;
+    if hello.from_domain.is_empty() {
+        return Err(FedError::DomainMismatch("empty peer domain".into()));
+    }
+    Ok(hello)
 }
 
 /// `federation_peer_authorize`: the local allow-list and scope gate, run after
@@ -229,6 +297,18 @@ pub async fn accept_stream(
     tls: Arc<rustls::ServerConfig>,
     lookup: &AnchorLookup,
     hello: &Hello,
+    db: &dyn FedDb,
+    scope: &str,
+    bounds: &Bounds,
+) -> Result<PeerStream, FedError> {
+    accept_with_hello(conn, tls, lookup, || Some(hello), db, scope, bounds).await
+}
+
+async fn accept_with_hello<'a>(
+    conn: TcpStream,
+    tls: Arc<rustls::ServerConfig>,
+    lookup: &AnchorLookup,
+    hello: impl FnOnce() -> Option<&'a Hello>,
     db: &dyn FedDb,
     scope: &str,
     bounds: &Bounds,
@@ -287,6 +367,7 @@ pub async fn accept_stream(
         Ok(r) => r?,
     }
 
+    let hello = hello().ok_or(FedError::Disabled)?;
     timeout_at(
         hello_deadline,
         wire::write_frame(&mut tls_conn, &hello.frame()),
@@ -312,6 +393,9 @@ pub async fn dial(
     if !flags.federation_enabled() {
         return Err(FedError::Disabled);
     }
+    if endpoint.domain.is_empty() {
+        return Err(FedError::DomainMismatch("empty peer domain".into()));
+    }
     let cfg = identity
         .client_config(anchor, &endpoint.domain)
         .map_err(FedError::Other)?;
@@ -330,6 +414,9 @@ pub async fn dial(
             Ok(Err(e)) => return Err(map_tls_error(e)),
         },
     };
+    if !flags.federation_enabled() {
+        return Err(FedError::Disabled);
+    }
     // Bound both the hello write and the peer hello read by the same dial
     // deadline so a peer that stalls after TLS cannot hang the dialer (#257).
     let exchange = async {
@@ -347,6 +434,9 @@ pub async fn dial(
             Ok(r) => r?,
         },
     };
+    if !flags.federation_enabled() {
+        return Err(FedError::Disabled);
+    }
     if peer_hello.from_domain != endpoint.domain {
         return Err(FedError::DomainMismatch(format!(
             "federation: peer domain does not match the asserted/expected identity: expected {}, got {}",
@@ -422,6 +512,9 @@ pub async fn listen(
                 return Err(FedError::other(format!("federation: accept: {e}")));
             }
         };
+        if !flags.federation_enabled() {
+            continue;
+        }
         let Ok(hs) = handshake_slots.clone().try_acquire_owned() else {
             drop(conn);
             log.warn("federation: in-flight handshake bound reached — dropping connection");
@@ -443,13 +536,31 @@ pub async fn listen(
             log.clone(),
             on_stream.clone(),
         );
+        let flags = flags.clone();
+        let ctx = ctx.clone();
         tokio::spawn(async move {
             let _hs = hs;
-            match accept_stream(conn, tls, &lookup, &hello, db.as_ref(), &scope, &bounds).await {
-                Ok(stream) => {
+            let enabled = || !ctx.is_cancelled() && flags.federation_enabled();
+            let handshake = accept_with_hello(
+                conn,
+                tls,
+                &lookup,
+                || enabled().then_some(&hello),
+                db.as_ref(),
+                &scope,
+                &bounds,
+            );
+            let result = tokio::select! {
+                biased;
+                _ = ctx.cancelled() => return,
+                result = handshake => result,
+            };
+            match result {
+                Ok(stream) if enabled() => {
                     stream.attach_slot(cs);
                     on_stream(stream);
                 }
+                Ok(stream) => stream.close(),
                 Err(e) => log.warn(format!("federation: inbound stream rejected: {e}")),
             }
         });

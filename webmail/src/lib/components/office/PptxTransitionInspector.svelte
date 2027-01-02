@@ -64,6 +64,8 @@
 </script>
 
 <script lang="ts">
+	import { untrack } from 'svelte';
+	import { uniqueBindings } from './uniqueBindings';
 	import { Button, Dialog, Input, Radio, Select } from '$lib/components/ui';
 
 	let {
@@ -104,8 +106,14 @@
 		};
 	}
 
-	const source = $derived(value !== 'unknown' && Object.hasOwn(effects, value.effect)
-		&& Object.hasOwn(effects[value.effect].variants, value.variant) ? value : null);
+	const validSlide = $derived(typeof slideId === 'string' ? !!slideId && slideId === slideId.trim()
+		: Number.isSafeInteger(slideId) && slideId > 0);
+	const source = $derived(validSlide && value !== 'unknown' && value != null
+		&& typeof value.effect === 'string' && Object.hasOwn(effects, value.effect)
+		&& typeof value.variant === 'string' && Object.hasOwn(effects[value.effect].variants, value.variant)
+		&& Number.isInteger(value.durationMs) && (value.advanceAfterMs === null || Number.isInteger(value.advanceAfterMs))
+		&& (value.sound === 'none' || value.sound === 'stopPrevious' ||
+			(typeof value.sound === 'object' && typeof value.sound?.relId === 'string')) ? value : null);
 	const incoming = $derived(revoked || !source ? null : $state.snapshot(source));
 
 	function sameTransition(a: PptxTransition | null, b: PptxTransition | null) {
@@ -124,8 +132,9 @@
 	}
 
 	let editor = $state(createEditor());
+	let prevKey = untrack(() => slideId);
 	$effect.pre(() => {
-		if (editor.id === slideId && editor.locked === readOnly && editor.revoked === revoked) {
+		if (Object.is(prevKey, slideId) && editor.locked === readOnly && editor.revoked === revoked) {
 			if (sameTransition(incoming, editor.incoming)) return;
 			// A controlled parent can echo the transition before or after onSave resolves.
 			if (incoming && editor.incoming &&
@@ -135,6 +144,7 @@
 			}
 		}
 		// A different slide, access mode or external transition owns its own async result.
+		prevKey = slideId;
 		editor = createEditor();
 	});
 
@@ -145,13 +155,16 @@
 	const variants = $derived(Object.entries(selected.variants).map(([value, label]) => ({ value, label })));
 	const soundOptions = $derived([
 		{ value: 'none', label: 'No sound' }, { value: 'stopPrevious', label: 'Stop previous sound' },
-		...sounds.map(sound => ({ value: 'play:' + sound.relId, label: sound.name }))
+		...uniqueBindings(sounds, sound => sound.relId)
+			.filter(sound => !/[\s\p{Cc}]/u.test(sound.relId))
+			.map(sound => ({ value: 'play:' + sound.relId, label: sound.name }))
 	]);
 
 	function milliseconds(text: string) {
+		if (!/^-?(?:\d+|\d*\.\d{1,3})$/.test(text)) return NaN;
 		const seconds = Number(text);
 		const ms = Math.round(seconds * 1000);
-		if (!text.trim() || ms / 1000 !== seconds) return NaN;
+		if (ms / 1000 !== seconds) return NaN;
 		return ms === 0 ? 0 : ms;
 	}
 
@@ -185,7 +198,7 @@
 	}
 
 	function navigate(event: KeyboardEvent, index: number) {
-		if (disabled || editor.confirming || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+		if (disabled || editor.confirming || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const last = categories.length - 1;
 		switch (event.key) {
 			case 'ArrowLeft': index = index === 0 ? last : index - 1; break;

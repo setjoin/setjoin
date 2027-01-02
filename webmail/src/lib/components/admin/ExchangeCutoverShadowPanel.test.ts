@@ -126,6 +126,61 @@ describe('Exchange shadow migration', () => {
 		expect(review()).toBeDisabled();
 	});
 
+	it.each(['resolve', 'reject'] as const)('rejects a replayed early poll after switching runs while a fence change settles (%s)', async (outcome) => {
+		const { onFenceChange, rerender } = setup();
+		let settle!: () => void;
+		onFenceChange.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+			settle = outcome === 'resolve' ? resolve : reject;
+		}));
+		const earlyPoll: MigrationSnapshot = { ...snapshot };
+		const control = screen.getByRole('switch', { name: 'DAV' });
+		await fireEvent.click(control);
+		await rerender({ snapshot: earlyPoll });
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for confirmation');
+		await rerender({ snapshot: { ...snapshot, runId: 'run-18' } });
+		settle();
+		await tick();
+		expect(review()).toBeEnabled();
+
+		await rerender({ snapshot: earlyPoll });
+		expect(screen.getByRole('status')).toHaveTextContent(outcome === 'resolve' ? 'Refresh the run' : 'Change unconfirmed');
+		expect(review()).toBeDisabled();
+		expect(control).toBeDisabled();
+		await fireEvent.click(control);
+		expect(onFenceChange).toHaveBeenCalledTimes(1);
+
+		await rerender({ snapshot: { ...earlyPoll } });
+		expect(control).toBeEnabled();
+		expect(review()).toBeEnabled();
+	});
+
+	it('rejects a snapshot seen before the submission poll, including across successive fence changes', async () => {
+		const { onFenceChange, rerender } = setup();
+		const earlier: MigrationSnapshot = { ...snapshot };
+		const control = screen.getByRole('switch', { name: 'DAV' });
+		await rerender({ snapshot: earlier });
+		await rerender({ snapshot: { ...snapshot } });
+		await fireEvent.click(control);
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Refresh the run'));
+
+		await rerender({ snapshot: earlier });
+		expect(review()).toBeDisabled();
+		expect(control).toBeDisabled();
+
+		const refreshed: MigrationSnapshot = { ...snapshot, writeFences: { ...snapshot.writeFences, DAV: false } };
+		await rerender({ snapshot: refreshed });
+		expect(control).toBeEnabled();
+		await rerender({ snapshot: { ...refreshed } });
+		await fireEvent.click(control);
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Refresh the run'));
+		await rerender({ snapshot: refreshed });
+		expect(control).toBeDisabled();
+		expect(onFenceChange).toHaveBeenCalledTimes(2);
+
+		await rerender({ snapshot: { ...snapshot } });
+		expect(review()).toBeEnabled();
+	});
+
 	it('blocks cutover while a fence removal is unconfirmed', async () => {
 		const { onFenceChange } = setup();
 		onFenceChange.mockRejectedValueOnce(new Error('private detail'));
@@ -199,6 +254,27 @@ describe('Dual signoff', () => {
 		expect(review()).toBeDisabled();
 	});
 
+	it('retains pending and submitted cutovers when another checkpoint also writes', async () => {
+		const { onCutover, onFenceChange, rerender } = setup();
+		let resolve!: () => void;
+		onCutover.mockReturnValueOnce(new Promise<void>((done) => { resolve = done; }));
+		await fireEvent.click(review());
+		await sign();
+		await fireEvent.click(button('Confirm cutover'));
+
+		await rerender({ snapshot: { ...snapshot, authorityEpoch: 43 } });
+		await fireEvent.click(screen.getByRole('switch', { name: 'DAV' }));
+		expect(onFenceChange).toHaveBeenCalledTimes(1);
+		await rerender({ snapshot });
+		expect(screen.getByRole('status')).toHaveTextContent('Waiting for confirmation');
+		expect(review()).toBeDisabled();
+		resolve();
+		expect(await screen.findByText(/Cutover requested/)).toBeInTheDocument();
+		await rerender({ snapshot: { ...snapshot } });
+		expect(review()).toBeDisabled();
+		expect(onCutover).toHaveBeenCalledTimes(1);
+	});
+
 	it('requires fresh evidence after a rejected cutover and never retries automatically', async () => {
 		const { onCutover, rerender } = setup();
 		let reject!: () => void;
@@ -228,6 +304,20 @@ describe('Dual signoff', () => {
 		await fireEvent.click(button('Cancel'));
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(onCutover).not.toHaveBeenCalled();
+	});
+
+	it('keeps signoff across fence callback changes but retires it for a new cutover action', async () => {
+		const { rerender, onCutover } = setup();
+		await fireEvent.click(review());
+		await sign();
+		await rerender({ onFenceChange: undefined });
+		expect(button('Confirm cutover')).toBeEnabled();
+		expect(screen.getByLabelText('Customer acceptance owner ID')).toHaveValue('customer-1');
+		const replacement = vi.fn<(request: CutoverRequest) => Promise<void>>();
+		await rerender({ onCutover: replacement });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(onCutover).not.toHaveBeenCalled();
+		expect(replacement).not.toHaveBeenCalled();
 	});
 
 	it('retires an open confirmation when loss appears or the checkpoint changes', async () => {

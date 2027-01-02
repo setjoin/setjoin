@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
-import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { t } from '$lib/i18n';
 
 // ── Client module spy setup ───────────────────────────────────────────────────
 // vi.mock is hoisted to the top of the module by Vitest. All tests in this file
@@ -10,6 +11,7 @@ const mockGetAccessReview = vi.fn();
 const mockDecideAccessReviewItem = vi.fn();
 const mockDecideAccessReviewBulk = vi.fn();
 const mockCloseAccessReview = vi.fn();
+const mockShowToast = vi.hoisted(() => vi.fn());
 
 vi.mock('$lib/admin/accessReviews', () => ({
 	getAccessReview: (...args: unknown[]) => mockGetAccessReview(...args),
@@ -24,7 +26,7 @@ vi.mock('$lib/components/ui', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('$lib/components/ui')>();
 	return {
 		...actual,
-		showToast: vi.fn(),
+		showToast: mockShowToast,
 	};
 });
 
@@ -132,6 +134,7 @@ describe('AccessReviewCampaign', () => {
 	it('renders campaign name in breadcrumb and header', async () => {
 		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
 		expect(container.textContent).toContain('Q1 2026 Review');
+		expect(container.querySelector('.sj-arc-name')).toHaveFocus();
 	});
 
 	it('shows Back breadcrumb button', async () => {
@@ -281,6 +284,73 @@ describe('AccessReviewCampaign (behavioral)', () => {
 		expect(decision).toBe('keep');
 	});
 
+	it('drops selections on search and only submits visible selected rows', async () => {
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
+		const panel = within(container);
+		await fireEvent.click(panel.getAllByRole('checkbox')[0]);
+		expect(container.querySelector('.sj-arc-bulk-bar')).not.toBeNull();
+		await fireEvent.input(panel.getByRole('textbox'), { target: { value: 'alice' } });
+		expect(container.querySelector('.sj-arc-bulk-bar')).toBeNull();
+		expect(container.textContent).not.toContain(ITEMS[1].userEmail);
+
+		mockDecideAccessReviewBulk.mockResolvedValueOnce({ applied: 1, skipped: 0 });
+		await fireEvent.click(panel.getAllByRole('checkbox')[0]);
+		await fireEvent.click(panel.getByRole('button', { name: t('admin.access_reviews.keep_selected') }));
+		expect(mockDecideAccessReviewBulk.mock.calls).toEqual([[OPEN_CAMPAIGN.id, [101], 'keep']]);
+	});
+
+	it('reconciles a partial bulk receipt and prevents conflicting decisions and closure while pending', async () => {
+		const pending = Promise.withResolvers<{ applied: number; skipped: number }>();
+		mockDecideAccessReviewBulk.mockReturnValueOnce(pending.promise);
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
+		const panel = within(container);
+		mockGetAccessReview.mockResolvedValueOnce({
+			campaign: OPEN_CAMPAIGN,
+			items: [{ ...ITEMS[0], decision: 'keep' }, ITEMS[1], ITEMS[2]]
+		});
+		await fireEvent.click(panel.getByRole('button', { name: 'Keep all remaining' }));
+		expect(panel.getByRole('button', { name: 'Close review' })).toBeDisabled();
+		expect(panel.getByRole('button', { name: 'Keep all remaining' })).toBeDisabled();
+		const decisions = container.querySelectorAll('.sj-arc-toggle');
+		expect(decisions).toHaveLength(4);
+		for (const button of decisions) {
+			expect(button).toBeDisabled();
+		}
+		pending.resolve({ applied: 1, skipped: 1 });
+		await waitFor(() => expect(container).toHaveTextContent('2 / 3 reviewed'));
+		expect(mockGetAccessReview).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toContain(ITEMS[1].userEmail);
+		expect(container.textContent).not.toContain(ITEMS[0].userEmail);
+		await waitFor(() => expect(panel.getByRole('button', { name: 'Close review' })).toBeEnabled());
+	});
+
+	it('blocks closure and bulk decisions until an optimistic row decision rolls back', async () => {
+		const pending = Promise.withResolvers<void>();
+		mockDecideAccessReviewItem.mockReturnValueOnce(pending.promise);
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
+		const panel = within(container);
+		await fireEvent.click(container.querySelector('.sj-arc-toggle')!);
+		expect(container.textContent).not.toContain(ITEMS[0].userEmail);
+		expect(panel.getByRole('button', { name: 'Close review' })).toBeDisabled();
+		expect(panel.getByRole('button', { name: 'Keep all remaining' })).toBeDisabled();
+		pending.reject(new Error('Decision rejected'));
+		await waitFor(() => expect(container.textContent).toContain(ITEMS[0].userEmail));
+		expect(panel.getByRole('button', { name: 'Close review' })).toBeEnabled();
+		expect(panel.getByRole('button', { name: 'Keep all remaining' })).toBeEnabled();
+		expect(mockDecideAccessReviewItem.mock.calls).toEqual([[OPEN_CAMPAIGN.id, 101, 'keep']]);
+	});
+
+	it('withholds stale editable decisions when reconciliation fails', async () => {
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
+		const panel = within(container);
+		mockDecideAccessReviewBulk.mockResolvedValueOnce({ applied: 1, skipped: 1 });
+		mockGetAccessReview.mockRejectedValueOnce(new Error('Refresh failed'));
+		await fireEvent.click(panel.getByRole('button', { name: 'Keep all remaining' }));
+		expect(await panel.findByRole('alert')).toBeVisible();
+		expect(panel.queryByRole('button', { name: 'Close review' })).toBeNull();
+		expect(container.querySelector('.sj-arc-toggle')).toBeNull();
+	});
+
 	// (d) Close confirm dialog shows revoked/kept/not-reviewed breakdown
 	it('(d) Close dialog shows revoked/kept/not-reviewed counts', async () => {
 		const mixedItems: ItemLike[] = [
@@ -309,6 +379,56 @@ describe('AccessReviewCampaign (behavioral)', () => {
 		expect(stats[1].textContent).toContain('1');
 		// Stat 2: undecided count = 1
 		expect(stats[2].textContent).toContain('1');
+	});
+
+	async function confirmClose(container: HTMLElement) {
+		const panel = within(container);
+		await fireEvent.click(panel.getByRole('button', { name: 'Close review' }));
+		const dialog = within(await panel.findByRole('dialog'));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Close review' }));
+	}
+
+	it('reports only confirmed applied revocations after refreshing the closed campaign', async () => {
+		const items = [
+			{ ...ITEMS[0], decision: 'revoke' },
+			{ ...ITEMS[2], decision: 'revoke' },
+			{ ...ITEMS[1], decision: 'keep' }
+		];
+		const { container } = await mountWithItems({ ...OPEN_CAMPAIGN, reviewed: 3 }, items);
+		const refresh = Promise.withResolvers<{ campaign: CampaignLike; items: ItemLike[] }>();
+		mockGetAccessReview.mockReturnValueOnce(refresh.promise);
+		await confirmClose(container);
+		await waitFor(() => expect(mockGetAccessReview).toHaveBeenCalledTimes(2));
+		expect(mockCloseAccessReview.mock.calls).toEqual([[OPEN_CAMPAIGN.id]]);
+		expect(mockShowToast).not.toHaveBeenCalled();
+
+		refresh.resolve({
+			campaign: { ...CLOSED_CAMPAIGN, id: OPEN_CAMPAIGN.id, name: OPEN_CAMPAIGN.name },
+			items: [
+				{ ...items[0], appliedAt: CLOSED_CAMPAIGN.closedAt },
+				items[1],
+				{ ...items[2], appliedAt: CLOSED_CAMPAIGN.closedAt }
+			]
+		});
+		await waitFor(() => expect(mockShowToast.mock.calls).toEqual([
+			[t('admin.access_reviews.close_done', { revoked: '1' })]
+		]));
+		expect(container).toHaveTextContent('1 revoked · 1 kept · 0 not reviewed');
+	});
+
+	it.each(['failed', 'still open', 'different campaign', 'incomplete'])('withholds close success on refresh (%s)', async (result) => {
+		const { container } = await mountWithItems(OPEN_CAMPAIGN, ITEMS);
+		if (result === 'failed') mockGetAccessReview.mockRejectedValueOnce(new Error('Refresh failed'));
+		else if (result === 'incomplete') mockGetAccessReview.mockResolvedValueOnce({
+			campaign: { ...CLOSED_CAMPAIGN, id: OPEN_CAMPAIGN.id }, items: ITEMS.slice(1)
+		});
+		else mockGetAccessReview.mockResolvedValueOnce({
+			campaign: result === 'still open' ? OPEN_CAMPAIGN : CLOSED_CAMPAIGN, items: ITEMS
+		});
+		await confirmClose(container);
+		expect(await within(container).findByRole('alert')).toBeVisible();
+		expect(mockShowToast).not.toHaveBeenCalled();
+		expect(within(container).queryByRole('button', { name: 'Close review' })).toBeNull();
 	});
 
 	// (e) decide revert-on-error: decideAccessReviewItem rejects → row decision reverts

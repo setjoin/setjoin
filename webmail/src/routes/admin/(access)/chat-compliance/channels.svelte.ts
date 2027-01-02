@@ -11,10 +11,11 @@
 // Drive's MembersSheet numeric-id gap), so identity is resolved best-effort
 // from whatever adminListChatChannels() responses either panel has already
 // seen (its own mount-time prefetch, its own channel search, or the other
-// panel's fetch — `byId` is a single module-scoped cache, not per-panel). An
+// panel's fetch within the same compliance session). An
 // id never seen in a channel's participant projection still falls back to a
 // bare #id.
 import { t } from '$lib/i18n';
+import { SvelteMap } from 'svelte/reactivity';
 import type { ChatChannelRow, ChatChannelParticipant } from '$lib/admin/client';
 
 export function channelDisplayName(c: Pick<ChatChannelRow, 'name' | 'participants'>): string {
@@ -41,18 +42,11 @@ export function retentionLabel(c: Pick<ChatChannelRow, 'classification' | 'effec
 	return t(key, { n: String(c.effectiveRetentionDays) });
 }
 
-class ChannelCache {
-	byId = $state(new Map<number, ChatChannelRow>());
+export class ChannelCache {
+	private readonly byId = new SvelteMap<number, ChatChannelRow>();
 
 	remember(rows: ChatChannelRow[]) {
 		for (const c of rows) this.byId.set(c.id, c);
-		this.byId = new Map(this.byId);
-	}
-
-	/** Test-only: drop everything so one test's fetched channels don't leak
-	 *  identity into the next (this cache is a module singleton). */
-	reset() {
-		this.byId = new Map();
 	}
 
 	/** "Name (#id)" once the channel has been seen; a bare "#id" otherwise. */
@@ -81,5 +75,3 @@ class ChannelCache {
 		return name ? `${name} (#${userId})` : `#${userId}`;
 	}
 }
-
-export const channelCache = new ChannelCache();

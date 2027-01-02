@@ -19,15 +19,25 @@
 		Text: 'CONCAT CONCATENATE EXACT FIND LEFT LEN LOWER MID PROPER REPLACE RIGHT SEARCH SUBSTITUTE TEXT TEXTAFTER TEXTBEFORE TEXTJOIN TEXTSPLIT TRIM UPPER VALUE'
 	}).flatMap(([category, names]) => names.split(' ').map(name => ({ name, category, kind: 'built-in' as const })));
 
+	function canInsert(row: CatalogRow) {
+		// A version lock can record a rejected spelling. Reopening a file is a separate check.
+		return row.status === 'version-locked' && !row.excludedBy &&
+			['input', 'wizard'].every(operation =>
+				row.checks.some(check => check.operation === operation && check.actual?.available === true)
+			);
+	}
+
 	function available(entries: readonly (Entry | CatalogRow)[]) {
 		const functions: { name: string; category: string }[] = [];
 		const seen = new SvelteSet<string>();
 		for (const row of entries) {
-			if ('status' in row && (row.status !== 'version-locked' || row.excludedBy)) continue;
+			if ('status' in row && !canInsert(row)) continue;
 			if (row.kind !== 'built-in' && row.kind !== 'legacy-alias') continue;
-			const name = row.name.trim().toUpperCase();
+			const spelling = row.name.trim();
+			if (!/^[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)*$/.test(spelling)) continue;
+			const name = spelling.toUpperCase();
 			const category = row.category?.trim();
-			if (!category || seen.has(name) || !/^[A-Z][A-Z0-9]*(?:\.[A-Z0-9]+)*$/.test(name)) continue;
+			if (!category || seen.has(name)) continue;
 			seen.add(name);
 			functions.push({ name, category });
 		}
@@ -87,7 +97,9 @@
 	let results: HTMLDivElement | undefined;
 	let locked = $derived(readOnly || revoked);
 	// Reset even when the next cell has identical text or access changes mid-edit.
-	let source = $derived({ cell: revoked ? '' : activeCell, text: revoked ? '' : formula, locked });
+	const sourceCell = $derived(revoked ? '' : activeCell);
+	const sourceText = $derived(revoked ? '' : formula);
+	let source = $derived({ cell: sourceCell, text: sourceText, locked });
 	let address = $derived(source.cell);
 	let draft = $derived(source.text);
 	let addressError = $state(false);
@@ -156,7 +168,7 @@
 	}
 
 	function insert(name: string) {
-		if (!open || locked || !editor) return;
+		if (!open || locked || !editor || !matches.some(item => item.name === name)) return;
 		const offset = draft.startsWith('=') ? 1 : 0;
 		let start = Math.max(offset, editor.selectionStart);
 		let end = Math.max(offset, editor.selectionEnd);

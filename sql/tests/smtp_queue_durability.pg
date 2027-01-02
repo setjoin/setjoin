@@ -1,0 +1,171 @@
+-- V036 preserves an accepted envelope through a transaction abort, drain
+-- and duplicate drain. Physical crash recovery requires a durable cluster.
+BEGIN;
+SELECT plan(24);
+
+SELECT is(
+  (SELECT array_agg(relname::text ORDER BY relname) FROM pg_class
+    WHERE relnamespace='public'::regnamespace AND relpersistence='p'
+      AND ((relkind='r' AND relname IN ('outbound_queue','outbound_queue_hot'))
+        OR (relkind='S' AND relname='outbound_queue_id_seq'))),
+  ARRAY['outbound_queue','outbound_queue_hot','outbound_queue_id_seq'],
+  'both queues and their ID sequence are permanent');
+SELECT ok((SELECT count(*)=2 AND bool_and(a.attnum=17 AND a.atttypid='boolean'::regtype
+      AND a.attnotnull AND a.attidentity='' AND a.attgenerated=''
+      AND pg_get_expr(d.adbin,d.adrelid) IS NOT DISTINCT FROM 'false')
+    FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+    WHERE a.attrelid IN ('public.outbound_queue'::regclass,'public.outbound_queue_hot'::regclass)
+      AND a.attname='requires_binarymime' AND NOT a.attisdropped),
+  'both heaps append the same required transfer flag with a legacy false default');
+SELECT is(
+  (SELECT count(DISTINCT a.attrelid) FROM pg_attribute a
+    JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+    JOIN pg_depend dep ON dep.classid='pg_attrdef'::regclass AND dep.objid=d.oid
+    WHERE a.attrelid IN ('public.outbound_queue'::regclass,'public.outbound_queue_hot'::regclass)
+      AND a.attname='id' AND dep.refclassid='pg_class'::regclass
+      AND dep.refobjid='public.outbound_queue_id_seq'::regclass),
+  2::bigint,'both queue IDs default to the same persistent sequence');
+
+SELECT is(
+  (SELECT count(DISTINCT c.oid) FROM pg_class c
+     JOIN pg_attribute a ON a.attrelid=c.oid AND a.attname='id' AND NOT a.attisdropped
+     JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+    WHERE c.oid IN ('public.outbound_queue'::regclass,'public.outbound_queue_hot'::regclass)
+      AND pg_get_expr(d.adbin,d.adrelid) =
+          format('nextval(%L::regclass)','public.outbound_queue_id_seq'::regclass)),
+  2::bigint,'both queue ID defaults consume exactly one value from the shared sequence');
+SELECT ok(
+  (SELECT meta.seqincrement=1 AND meta.seqcache=1 AND NOT meta.seqcycle
+      AND pg_get_serial_sequence('public.outbound_queue','id')::regclass=meta.seqrelid
+      AND s.last_value::numeric+s.is_called::integer<=meta.seqmax
+      AND s.last_value::numeric+s.is_called::integer>
+          greatest(0,(SELECT max(id) FROM public.outbound_queue),(SELECT max(id) FROM public.outbound_queue_hot))
+    FROM pg_sequence meta CROSS JOIN public.outbound_queue_id_seq s
+    WHERE meta.seqrelid='public.outbound_queue_id_seq'::regclass),
+  'the next available queue ID is ahead of both heaps without calling nextval');
+
+\ir _a03_shared.sql
+SELECT mail_delegation_policy_set(:reviewer,:s,'{"messageCopyForSentAsEnabled":true}',
+  'test both authorized Sent destinations');
+SELECT grant_instance AS grant_id FROM mailbox_delegates
+  WHERE user_id=:actor AND mailbox_id=:s AND permission='send_as' \gset
+SELECT throws_ok(format($q$SELECT * FROM smtp_submission_send(%s,%s,'empty','<empty>',%L,
+    '[{"email":"forged@outside.example"}]','[]','[]','empty',NULL,NULL,'body',NULL,4,false,NULL,'[]')$q$,
+    :actor,:d,:'personal'),'BZ301',NULL,'a To header cannot replace an empty SMTP envelope');
+
+-- Neither recipient appears in the headers. Queue both in envelope order
+-- and ignore the address in the uncorroborated Bcc header.
+SELECT smtp_submission_reserve(:actor,:d,:'personal','owner',
+  '["two@outside.example","one@outside.example"]','owner') AS reserved \gset
+SELECT set_config('app.smtp_submission_transfer',jsonb_build_object(
+  'xid',pg_current_xact_id()::text,'authority',:'reserved'::jsonb->'authority',
+  'envelope',:'reserved'::jsonb->'envelope','raw_ref','owner','message_id','<owner>',
+  'requires_binarymime',true)::text,true);
+SELECT message_id AS mine FROM smtp_submission_send(:actor,:d,'owner','<owner>',:'personal',
+  '[]','[]','[{"email":"forged@outside.example"}]','owner',NULL,NULL,'body',NULL,4,false,NULL,
+  '["two@outside.example","one@outside.example"]') \gset
+SELECT ok((SELECT to_addrs='[]' AND cc_addrs='[]' AND
+    bcc_addrs='[{"email":"two@outside.example"},{"email":"one@outside.example"}]'
+  FROM messages WHERE mailbox_id=:d AND id=:mine),
+  'empty recipient lists are arrays and the Sent copy keeps only authorized blind recipients');
+SELECT ok((SELECT rcpt_addrs=ARRAY['two@outside.example','one@outside.example']
+    AND status='pending' AND attempt_count=0 AND message_pk=:mine AND from_addr=:'personal' AND requires_binarymime
+  FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='owner'),
+  'owner submission queues its exact blind envelope once');
+
+SELECT message_id AS delegated FROM smtp_submit_resolved(:actor,:s,'delegate','<delegate>',:'shared',
+  '[]','[]','delegate',NULL,NULL,'body',NULL,4,false,'["delegate@outside.example"]',
+  'send_as',:'shared',:'personal',:'grant_id') \gset
+SELECT ok((SELECT q.rcpt_addrs=ARRAY['delegate@outside.example'] AND q.from_addr=:'shared'
+      AND q.message_pk=:delegated AND q.status='pending' AND q.attempt_count=0 AND NOT q.requires_binarymime
+      AND m.to_addrs='[]' AND m.cc_addrs='[]' AND m.bcc_addrs='[{"email":"delegate@outside.example"}]'
+    FROM outbound_queue_hot q JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id
+    WHERE q.mailbox_id=:s AND q.raw_ref='delegate'),
+  'delegated queue points to the canonical Sent copy with empty To and Cc');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id IN (:d,:s) AND raw_ref='delegate'),
+  2::bigint,'a second delegated Sent copy creates no second queue item');
+
+SELECT message_id AS later FROM smtp_submission_send(:actor,:d,'later','<later>',:'personal',
+  '[{"email":"later@outside.example"}]','[]','[]','later',NULL,NULL,'body',NULL,4,false,
+  now()+interval '1 hour','["later@outside.example"]') \gset
+SELECT ok((SELECT message_pk=:later AND status='deferred' AND next_attempt_at=now()+interval '1 hour'
+    FROM outbound_queue WHERE mailbox_id=:d AND raw_ref='later')
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='later'),
+  'a scheduled send goes directly to the deferred queue');
+
+UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES ('mail.external_send','SMTP durable replay',1,'{"external":true}',true,
+  jsonb_build_object('kind','named','user_id',:reviewer));
+SELECT is((SELECT message_id FROM smtp_submission_send(:actor,:d,'held','<held>',:'personal',
+  '[]','[]','[]','held',NULL,NULL,'body',NULL,4,false,NULL,'["review@outside.example"]')),
+  NULL::bigint,'approval defers the external handoff');
+SELECT id AS req FROM approval_requests WHERE requester_user_id=:actor
+  AND consumer_type='mail.external_send' AND status='pending' AND payload->>'p_raw_ref'='held' \gset
+SELECT ok((SELECT payload->'p_to_addrs'='[]' AND payload->'p_cc_addrs'='[]'
+    AND payload->'requires_binarymime'='false'::jsonb
+    AND payload->'p_bcc_addrs'='[{"email":"review@outside.example"}]'
+    AND payload->'p_webhook_envelope_rcpts'='["review@outside.example"]'
+    FROM approval_requests WHERE id=:req AND requester_user_id=:actor)
+  AND NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id=:d AND raw_ref='held')
+  AND NOT EXISTS (SELECT FROM outbound_queue WHERE mailbox_id=:d AND raw_ref='held')
+  AND NOT EXISTS (SELECT FROM messages WHERE mailbox_id=:d AND raw_ref='held'),
+  'held arrays stay non-null and no copy or queue item is released');
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','release'),'applied',
+  'unfenced approval replays through SMTP reservation');
+SELECT ok((SELECT q.rcpt_addrs=ARRAY['review@outside.example'] AND q.status='pending' AND NOT q.requires_binarymime
+    AND m.to_addrs='[]' AND m.cc_addrs='[]' AND m.bcc_addrs='[{"email":"review@outside.example"}]'
+    FROM outbound_queue_hot q JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id
+    WHERE q.mailbox_id=:d AND q.raw_ref='held'),
+  'replay hands off only the envelope recipient');
+
+CREATE TEMP TABLE accepted AS SELECT id, to_jsonb(q) AS payload FROM outbound_queue_hot q
+  WHERE mailbox_id IN (:s,:d);
+SELECT is((SELECT count(DISTINCT id) FROM accepted),3::bigint,
+  'owner, delegated and released submissions have distinct queue IDs');
+SAVEPOINT collision;
+INSERT INTO outbound_queue(id,mailbox_id,message_id,from_addr,rcpt_addrs,raw_ref)
+  SELECT id,:d,'<collision>',:'personal',ARRAY['other@outside.example'],'other'
+  FROM outbound_queue_hot WHERE mailbox_id=:d AND message_pk=:mine
+  RETURNING id AS collision_id,to_jsonb(outbound_queue) AS original \gset
+SELECT throws_ok('SELECT drain_outbound_hot()','23505',NULL,
+  'a different cold payload with the same queue ID aborts the drain');
+SELECT ok((SELECT count(*)=3 AND bool_and(a.payload=to_jsonb(q))
+    FROM outbound_queue_hot q JOIN accepted a USING (id) WHERE q.mailbox_id IN (:s,:d))
+  AND (SELECT count(*)=1 AND bool_and(q.id=:collision_id AND to_jsonb(q)=:'original'::jsonb)
+    FROM outbound_queue q JOIN accepted a USING (id) WHERE q.mailbox_id IN (:s,:d)),
+  'a collision preserves both the marked handoff and the conflicting row without a partial move');
+ROLLBACK TO collision;
+SAVEPOINT interrupted;
+SELECT drain_outbound_hot();
+SELECT count(*)=3 AND bool_and(a.payload=to_jsonb(q)) AS moved
+  FROM outbound_queue q JOIN accepted a USING (id) WHERE q.mailbox_id IN (:s,:d) \gset
+ROLLBACK TO interrupted;
+SELECT ok(:'moved'::boolean,'the interrupted drain had already copied every column');
+SELECT ok((SELECT count(*)=3 AND bool_and(a.payload=to_jsonb(q))
+    FROM outbound_queue_hot q JOIN accepted a USING (id) WHERE q.mailbox_id IN (:s,:d))
+  AND NOT EXISTS (SELECT FROM outbound_queue q JOIN accepted a USING (id) WHERE q.mailbox_id IN (:s,:d)),
+  'rollback restores the hot rows and leaves no duplicate cold rows');
+SELECT drain_outbound_hot();
+SELECT drain_outbound_hot();
+SELECT ok(NOT EXISTS (SELECT FROM outbound_queue_hot WHERE mailbox_id IN (:s,:d))
+  AND (SELECT count(*)=3 AND bool_and(a.payload=to_jsonb(q)) FROM outbound_queue q
+       JOIN accepted a USING (id) WHERE q.mailbox_id IN (:s,:d)),
+  'two successful drains preserve the accepted IDs, recipients and metadata exactly once');
+SELECT ok((SELECT count(*)=4 AND count(*) FILTER (WHERE message_pk=:later
+    AND status='deferred' AND next_attempt_at=now()+interval '1 hour')=1
+  FROM outbound_queue WHERE mailbox_id IN (:s,:d)),
+  'drain leaves the deferred send untouched and creates no extra rows');
+SELECT id AS queued,xmin::text AS selected_version FROM outbound_queue
+  WHERE mailbox_id=:d AND message_pk=:mine AND requires_binarymime \gset
+SAVEPOINT changed_mode;
+UPDATE outbound_queue SET requires_binarymime=false WHERE id=:queued AND mailbox_id=:d;
+SELECT is_empty(format('SELECT * FROM smtp_outbound_claim(%s,%s,0,%L)',:queued,:d,:'selected_version'),
+  'a worker cannot claim a row using a transfer mode selected before an update');
+ROLLBACK TO changed_mode;
+SELECT ok((SELECT requires_binarymime AND status='pending' AND attempt_count=0
+   FROM outbound_queue WHERE id=:queued AND mailbox_id=:d)
+   AND NOT EXISTS (SELECT FROM smtp_outbound_claims WHERE queue_id=:queued AND mailbox_id=:d),
+   'rollback restores the original declaration without a live claim');
+SELECT * FROM finish();
+ROLLBACK;

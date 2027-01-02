@@ -14,6 +14,7 @@ use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
     ids::{Digest, RecordingId},
 };
+use std::sync::Arc;
 
 pub const MAX_SEGMENTS: usize = 86_400;
 pub const MAX_SEGMENT_DURATION_US: u64 = 60_000_000;
@@ -63,7 +64,7 @@ pub enum ManifestError {
 #[derive(Debug, PartialEq, Eq)]
 pub struct SegmentManifest {
     fence: ManifestFence,
-    entries: Vec<ManifestEntry>,
+    entries: Arc<[ManifestEntry]>,
     total_duration_us: u64,
 }
 
@@ -139,14 +140,26 @@ pub fn build_segment_manifest(
     }
     Ok(SegmentManifest {
         fence,
-        entries,
+        entries: entries.into(),
         total_duration_us,
     })
 }
 
 impl SegmentManifest {
+    pub(super) fn recording(&self) -> RecordingId {
+        self.fence.recording
+    }
+
+    pub(super) fn meeting_scope(&self) -> ResourceScope {
+        self.fence.authority.scope
+    }
+
     pub fn entries(&self) -> &[ManifestEntry] {
         &self.entries
+    }
+
+    pub(super) fn shared_entries(&self) -> Arc<[ManifestEntry]> {
+        Arc::clone(&self.entries)
     }
 
     pub fn total_duration_us(&self) -> u64 {

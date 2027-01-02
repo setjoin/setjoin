@@ -96,6 +96,7 @@ pub fn validate_headers(message: &[u8]) -> Result<(), HeaderError> {
         ("In-Reply-To", false),
         ("References", false),
         ("MIME-Version", false),
+        ("Content-ID", false),
         ("Content-Type", false),
         ("Content-Transfer-Encoding", false),
     ];

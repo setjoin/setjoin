@@ -1,13 +1,15 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack, type ComponentProps } from 'svelte';
-	import type { BomEdgeAddRequest, createV033OpsCnClient } from '$lib/api/erp/v033OpsCn';
+	import { onDestroy, untrack, type ComponentProps } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { V033ProblemError, type BomEdgeAddRequest, type createV033OpsCnClient } from '$lib/api/erp/v033OpsCn';
 	import MrpBom from '$lib/components/erp/mrp-bom/MrpBom.svelte';
 	import MrpConsumption from '$lib/components/erp/mrp-consumption/MrpConsumption.svelte';
 	import { copy } from '$lib/components/erp/shell-gate/copy';
 	import { Button, Card, Input } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { isAccessDenied } from '../ownData';
 
 	type BomGrant = Exclude<ComponentProps<typeof MrpBom>['access'], 'revoked' | undefined>;
 	type Snapshot = Pick<ComponentProps<typeof MrpBom>, 'workOrder'>
@@ -113,19 +115,23 @@
 	const consumption = $derived({ order, scope: untrack(() => consumptionScope) });
 
 	// A new grant gets a new lifetime even when switching back to the same company.
-	const live = $derived(client && typeof bomEdgeAdd === 'function' && bomScope && consumptionScope
-		? { client, bomEdgeAdd, controller: new AbortController() } : null);
+	const denied = new SvelteSet<string>();
+	const live = $derived(typeof bomEdgeAdd === 'function' && bomScope && consumptionScope && !denied.has(bomScope)
+		? { bomEdgeAdd, bomScope, controller: new AbortController() } : null);
 	let phase = $state<'idle' | 'pending' | 'saved' | 'failed' | 'invalid'>('idle');
 	let parent = $state('');
 	let component = $state('');
 	let quantity = $state('');
 	const busy = $derived(phase === 'pending');
+	let prevKey: typeof live | undefined;
 	$effect.pre(() => {
-		const current = live;
+		if (prevKey === live) return;
+		prevKey?.controller.abort();
+		prevKey = live;
 		phase = 'idle';
 		parent = component = quantity = '';
-		return () => current?.controller.abort();
 	});
+	onDestroy(() => prevKey?.controller.abort());
 
 	function positiveInteger(value: string) {
 		return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
@@ -134,7 +140,7 @@
 	async function addComponent(event: SubmitEvent) {
 		event.preventDefault();
 		const current = live;
-		if (!current || busy || phase === 'saved') return;
+		if (!current || !client || busy || phase === 'saved') return;
 		if (![parent, component, quantity].every(positiveInteger) || parent === component) {
 			phase = 'invalid';
 			return;
@@ -147,10 +153,12 @@
 		const stillCurrent = () => !signal.aborted && current === live;
 		phase = 'pending';
 		try {
-			const result = await current.bomEdgeAdd.call(current.client, request, { enabled: true, signal, stillCurrent });
+			const result = await current.bomEdgeAdd.call(client, request, { enabled: true, signal, stillCurrent });
 			if (stillCurrent()) phase = result === null ? 'saved' : 'failed';
-		} catch {
-			if (stillCurrent()) phase = 'failed';
+		} catch (error) {
+			if (!stillCurrent()) return;
+			if (isAccessDenied(error instanceof V033ProblemError ? error.problem : error)) denied.add(current.bomScope);
+			else phase = 'failed';
 		}
 	}
 

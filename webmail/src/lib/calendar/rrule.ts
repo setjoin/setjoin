@@ -1,6 +1,8 @@
 // rrule.ts — pure RFC 5545 RRULE compose/parse helpers for the recurrence editor.
 // The single home for RRULE string logic (no RRULE assembly lives in components).
 
+import { SvelteDate, SvelteMap, SvelteSet } from 'svelte/reactivity';
+
 export type Freq = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY';
 
 export type RecurrenceEnd =
@@ -15,8 +17,8 @@ export interface RecurrenceParts {
 	end: RecurrenceEnd;
 }
 
-const SUPPORTED_FREQS = new Set<string>(['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY']);
-const UNSUPPORTED_PARTS = new Set<string>(['BYHOUR', 'BYMINUTE', 'BYSECOND', 'BYEASTER']);
+const SUPPORTED_FREQS = new SvelteSet<string>(['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY']);
+const UNSUPPORTED_PARTS = new SvelteSet<string>(['BYHOUR', 'BYMINUTE', 'BYSECOND', 'BYEASTER']);
 
 // Format an ISO date (YYYY-MM-DD) as an RFC 5545 UTC UNTIL value (YYYYMMDDT000000Z).
 function formatUntil(isoDate: string): string {
@@ -31,6 +33,15 @@ function parseUntil(value: string): string {
 	return `${m[1]}-${m[2]}-${m[3]}`;
 }
 
+function validUntil(value: string): boolean {
+	if (!/^\d{8}(?:T(?:[01]\d|2[0-3])[0-5]\d(?:[0-5]\d|60)Z?)?$/.test(value)) return false;
+	if (value.startsWith('0000')) return false;
+	// Check the calendar date independently of the viewer's time zone and DST.
+	const day = parseUntil(value);
+	const date = new SvelteDate(`${day}T00:00:00Z`);
+	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
+}
+
 function stripRrulePrefix(trimmed: string): string {
 	return trimmed.slice(0, 6).toUpperCase() === 'RRULE:' ? trimmed.slice(6).trim() : trimmed;
 }
@@ -42,29 +53,49 @@ export function validateRrule(rrule: string | null | undefined): string | null {
 	const initial = rrule.trim();
 	if (initial === '') return null;
 	const trimmed = stripRrulePrefix(initial);
+	if (!trimmed) return 'RRULE missing required FREQ part';
 
 	let freq: string | undefined;
+	let ordinalDay = false;
+	const seen = new SvelteSet<string>();
 	for (const rawSegment of trimmed.split(';')) {
 		const segment = rawSegment.trim();
-		if (!segment) continue;
 		const eqIdx = segment.indexOf('=');
-		const key = (eqIdx >= 0 ? segment.slice(0, eqIdx) : segment).trim().toUpperCase();
-		const value = (eqIdx >= 0 ? segment.slice(eqIdx + 1) : '').trim().toUpperCase();
+		if (eqIdx < 1) return 'Invalid RRULE part';
+		const key = segment.slice(0, eqIdx).trim().toUpperCase();
+		const value = segment.slice(eqIdx + 1).trim().toUpperCase();
+		if (!value) return 'Empty RRULE value';
+		if (seen.has(key)) return `Duplicate ${key} part in RRULE`;
+		seen.add(key);
 		if (key === 'FREQ') {
-			if (freq !== undefined) {
-				return 'Duplicate FREQ part in RRULE';
-			}
 			freq = value;
+		} else if (key === 'COUNT' || key === 'INTERVAL') {
+			// RFC 5545 integers are signed 32-bit. Both parts require positive digits.
+			if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 2147483647) {
+				return `Invalid RRULE ${key}`;
+			}
+		} else if (key === 'UNTIL' && !validUntil(value)) {
+			return 'Invalid RRULE UNTIL';
+		} else if (key === 'BYDAY') {
+			for (const day of value.split(',')) {
+				const match = /^([+-]?(?:0?[1-9]|[1-4]\d|5[0-3]))?(?:SU|MO|TU|WE|TH|FR|SA)$/.exec(day.trim());
+				if (!match) return 'Invalid RRULE BYDAY';
+				if (match[1]) ordinalDay = true;
+			}
 		} else if (UNSUPPORTED_PARTS.has(key)) {
 			return `Unsupported RRULE part: ${key} (only DAILY, WEEKLY, MONTHLY, YEARLY date-level rules are supported)`;
 		}
 	}
 
+	if (seen.has('COUNT') && seen.has('UNTIL')) return 'RRULE cannot contain both COUNT and UNTIL';
 	if (!freq) {
 		return 'RRULE missing required FREQ part';
 	}
 	if (!SUPPORTED_FREQS.has(freq)) {
 		return `Unsupported RRULE frequency: ${freq} (supported: DAILY, WEEKLY, MONTHLY, YEARLY)`;
+	}
+	if (ordinalDay && (freq === 'DAILY' || freq === 'WEEKLY' || seen.has('BYWEEKNO'))) {
+		return 'Invalid ordinal BYDAY in RRULE';
 	}
 	return null;
 }
@@ -98,23 +129,23 @@ export function parseRrule(rrule: string | null | undefined): RecurrenceParts | 
 	if (validateRrule(rrule) !== null) return null;
 
 	const normalized = stripRrulePrefix(rrule.trim());
-	const map = new Map<string, string>();
+	const map = new SvelteMap<string, string>();
 	for (const segment of normalized.split(';')) {
 		const eqIdx = segment.indexOf('=');
 		if (eqIdx < 0) continue;
 		const key = segment.slice(0, eqIdx).trim().toUpperCase();
-		const value = segment.slice(eqIdx + 1).trim();
+		const value = segment.slice(eqIdx + 1).trim().toUpperCase();
 		if (key) map.set(key, value);
 	}
 
 	const freq = map.get('FREQ')?.toUpperCase() as Freq | undefined;
 	if (!freq || !SUPPORTED_FREQS.has(freq)) return null;
 
-	const interval = map.has('INTERVAL') ? parseInt(map.get('INTERVAL')!, 10) || 1 : 1;
+	const interval = Number(map.get('INTERVAL') ?? 1);
 
 	let end: RecurrenceEnd = { type: 'never' };
 	if (map.has('COUNT')) {
-		end = { type: 'count', count: parseInt(map.get('COUNT')!, 10) || 1 };
+		end = { type: 'count', count: Number(map.get('COUNT')) };
 	} else if (map.has('UNTIL')) {
 		end = { type: 'until', until: parseUntil(map.get('UNTIL')!) };
 	}

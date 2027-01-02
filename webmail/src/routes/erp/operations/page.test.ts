@@ -69,6 +69,38 @@ describe('ERP operations', () => {
 		expect(screen.getByText(/The schedule is unavailable/)).toBeVisible();
 	});
 
+	it.each(['tenantId', 'companyId'] as const)('hides retained suite references when %s changes locally', async key => {
+		const { rerender } = render(Page, { props: { data } });
+		expect(screen.getByRole('region', { name: 'Suite references' })).toHaveTextContent(data.references[0].label);
+		await rerender({ data: {
+			...data, scope: { ...data.scope, [key]: 'other' }, subscription: { ...data.subscription, [key]: 'other' }
+		} });
+		expect(screen.queryByText(/Order review in/)).toBeNull();
+		expect(screen.getByRole('region', { name: 'Subscription preview' })).toHaveTextContent('Draft');
+	});
+
+	it('withdraws retained suite references on revocation even when company IDs still match', async () => {
+		const { container, rerender } = render(Page, { props: { data } });
+		expect(container).toHaveTextContent(data.references[0].label);
+		await rerender({ data: { ...data, scope: { ...data.scope, revoked: true } } });
+		expect(container).not.toHaveTextContent(/Order review in/);
+		expect(screen.queryByRole('region', { name: 'Suite references' })).toBeNull();
+		await rerender({ data });
+		expect(container).toHaveTextContent(data.references[0].label);
+	});
+
+	it('does not restore mismatched references when the host drops company scope', async () => {
+		const standalone = { enabled: true, record, references: data.references };
+		const { container, rerender } = render(Page, { props: { data: standalone } });
+		expect(container).toHaveTextContent(data.references[0].label);
+		await rerender({ data: { ...standalone, scope: { ...data.scope, companyId: 'company-b' } } });
+		expect(container).not.toHaveTextContent(/Order review in/);
+		await rerender({ data: standalone });
+		expect(container).not.toHaveTextContent(/Order review in/);
+		await rerender({ data });
+		expect(container).toHaveTextContent(data.references[0].label);
+	});
+
 	it('clears the page and discards local changes when switched off', async () => {
 		const { container, rerender } = render(Page, { props: { data } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));

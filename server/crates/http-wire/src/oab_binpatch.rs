@@ -125,6 +125,15 @@ pub struct Revision {
     pub crc: u32,
 }
 
+impl Revision {
+    // The oldest parent can predate the retained Diffs. Otherwise the Diff
+    // that produced this revision also specifies its decoded size.
+    pub(crate) fn valid_source_size<'a>(self, mut diffs: impl Iterator<Item = File<'a>>) -> bool {
+        (OAB_HEADER_BYTES..=MAX_FILE_BYTES).contains(&self.size)
+            && !diffs.any(|file| file.seq == self.seq && file.uncompressed_size != self.size)
+    }
+}
+
 fn check_expansion(encoded: u32, decoded: u32) -> Result<(), Error> {
     if encoded == 0 || decoded == 0 {
         return Err(Error::InvalidSize);
@@ -246,12 +255,7 @@ impl Manifest<'_> {
         if url != format!("/OAB/{tenant_id}/{abp_id}/{}", diff.filename) {
             return Err(Error::WrongScope);
         }
-        if !(OAB_HEADER_BYTES..=MAX_FILE_BYTES).contains(&base.size)
-            || self
-                .diffs
-                .iter()
-                .any(|file| file.seq == base.seq && file.uncompressed_size != base.size)
-        {
+        if !base.valid_source_size(self.diffs.iter().copied()) {
             return Err(Error::WrongSource);
         }
         Ok(diff)

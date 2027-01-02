@@ -1,10 +1,11 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { Button, Card } from '$lib/components/ui';
 	import { locale, localeCode } from '$lib/i18n';
 	import { copy } from './copy';
-	import { validateSalesOrder, type ConfirmationRequest, type SalesOrderInput } from './salesOrder';
+	import { reviewSalesOrder, type ConfirmationRequest, type SalesOrderInput } from './salesOrder';
 
 	interface Props extends SalesOrderInput {
 		/** Omit for a local review. Only a validated reference set leaves the component. */
@@ -13,17 +14,11 @@
 
 	let { enabled = false, access, order, fulfillment, onConfirm }: Props = $props();
 	const statusId = $props.id();
-	const view = $derived(validateSalesOrder({ enabled, access, order, fulfillment }));
-	// Compare validated values so refreshing equivalent snapshots keeps the submission lock.
-	const confirmationKey = $derived.by(() => {
-		if (!view.request || !view.review || !access || !order) return null;
-		const { orderId, deliveryId, deliveryDate, invoiceId, currency } = view.review;
-		return JSON.stringify([
-			access.tenantId, access.companyId, access.identityKey, access.sessionGeneration,
-			access.canConfirmBelowCost === true, !!onConfirm,
-			orderId, deliveryId, deliveryDate, invoiceId, currency,
-			order.lines.map(line => [line.lineId, line.quantity, line.unitPriceMinor, line.unitCostMinor])
-		]);
+	let validationRevision = $state(0);
+	const view = $derived.by(() => {
+		void validationRevision;
+		const { result, confirmationKey } = reviewSalesOrder({ enabled, access, order, fulfillment });
+		return { ...result, onConfirm, confirmationKey };
 	});
 	const labels = $derived(copy[$locale]);
 	const display = $derived.by(() => {
@@ -62,17 +57,30 @@
 	const canSubmit = $derived(!!view.request && (phase === null || phase === 'failed'));
 	const message = $derived(view.state === 'off' ? '' : labels[phase ?? view.state]);
 	let revision = 0;
+	let prevKey: string | null = null;
+	let prevHasCallback = false;
 	$effect.pre(() => {
 		// A restored grant or draft must not accept a completion from its previous lifetime.
-		void confirmationKey;
-		phase = null;
-		return () => { revision++; };
+		const key = view.confirmationKey;
+		if (prevKey !== key) {
+			prevKey = key;
+			revision++;
+			phase = null;
+		}
+		prevHasCallback = !!view.onConfirm;
+		if (prevHasCallback ? phase === 'checked' : phase === 'failed') phase = null;
 	});
+	onDestroy(() => { revision++; });
 
 	async function submit() {
+		if (!canSubmit) return;
+		// Plain props can change in place without invalidating the cached review.
+		validationRevision++;
 		const request = view.request;
-		const send = onConfirm;
-		if (!request || !canSubmit) return;
+		const send = view.onConfirm;
+		if (!request) return;
+		// Props can change before the displayed review and button label update.
+		if (view.confirmationKey !== prevKey || !!send !== prevHasCallback) return;
 		if (!send) {
 			phase = 'checked';
 			return;
@@ -81,10 +89,12 @@
 		const submittedRevision = revision;
 		phase = 'pending';
 		try {
-			await send(request);
+			await send({ ...request });
 			if (submittedRevision === revision) phase = 'requested';
 		} catch {
 			if (submittedRevision === revision) phase = 'failed';
+		} finally {
+			if (submittedRevision === revision) validationRevision++;
 		}
 	}
 </script>
@@ -130,7 +140,7 @@
 							disabled={!canSubmit}
 							onclick={() => void submit()}
 						>
-							{onConfirm ? labels.submit : labels.check}
+							{view.onConfirm ? labels.submit : labels.check}
 						</Button>
 					{/if}
 				</div>

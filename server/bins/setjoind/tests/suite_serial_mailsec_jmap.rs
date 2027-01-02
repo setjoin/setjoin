@@ -1,6 +1,5 @@
 //! Consolidated integration test suite `suite_serial_mailsec_jmap` (preserves exact submodule test coverage).
 
-#[allow(dead_code)]
 pub mod common;
 #[allow(dead_code)]
 pub mod divfix;

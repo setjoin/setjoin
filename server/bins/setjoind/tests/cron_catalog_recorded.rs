@@ -36,12 +36,12 @@ const CASES: &[Case] = &[
     Case {
         task: "drain-outbound-hot",
         at: EVERY,
-        seed: &["INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id) VALUES ('gofree-cron-hot','a@x.test',ARRAY['b@x.test'],'ref-hot',$MB)"],
+        seed: &["INSERT INTO outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,mailbox_id,dedup_key,message_pk) VALUES ('gofree-cron-hot','a@x.test',ARRAY['b@x.test','c@x.test'],'ref-hot',$MB,'gofree-cron-dedup',91743)"],
         observe: &[
-            ("hot", "SELECT message_id FROM outbound_queue_hot WHERE message_id='gofree-cron-hot'"),
-            ("queue", "SELECT message_id||':'||status||':'||attempt_count FROM outbound_queue WHERE message_id='gofree-cron-hot'"),
+            ("hot", "SELECT to_jsonb(q)::text FROM outbound_queue_hot q WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'"),
+            ("queue", "SELECT to_jsonb(q)::text FROM outbound_queue q WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'"),
         ],
-        cleanup: &["DELETE FROM outbound_queue_hot WHERE message_id='gofree-cron-hot'", "DELETE FROM outbound_queue WHERE message_id='gofree-cron-hot'"],
+        cleanup: &["DELETE FROM outbound_queue_hot WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'", "DELETE FROM outbound_queue WHERE mailbox_id=$MB AND message_id='gofree-cron-hot'"],
     },
     Case {
         task: "dispatch-scheduled-actions",
@@ -58,8 +58,11 @@ const CASES: &[Case] = &[
     Case {
         task: "scan-due-reminders",
         at: EVERY,
-        seed: &["INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,subject,flag_due_at) VALUES ($MB,1,'gofree-cron-flag','a@x.test','t','ref-flag',1,'gofree-cron-flag',now()-interval '1 hour')"],
-        observe: &[("reminders", "SELECT (payload->>'source_type')||':'||(payload->>'title')||':'||status||':'||action_kind FROM scheduled_actions WHERE mailbox_id=$MB ORDER BY id")],
+        seed: &["INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,subject,is_flagged,flag_reminder_at) VALUES ($MB,1,'gofree-cron-flag','a@x.test','t','ref-flag',1,'gofree-cron-flag',true,now()-interval '1 hour')"],
+        observe: &[
+            ("flag", "SELECT id||':'||flag_reminder_at FROM messages WHERE mailbox_id=$MB AND message_id='gofree-cron-flag'"),
+            ("reminders", "SELECT (payload->>'source_type')||':'||(payload->>'source_id')||':'||fire_at||':'||status||':'||action_kind||':'||(payload ?| ARRAY['title','body']) FROM scheduled_actions WHERE mailbox_id=$MB ORDER BY id"),
+        ],
         cleanup: &["DELETE FROM scheduled_action_log WHERE action_id IN (SELECT id FROM scheduled_actions WHERE mailbox_id=$MB)", "DELETE FROM scheduled_actions WHERE mailbox_id=$MB", "DELETE FROM messages WHERE mailbox_id=$MB"],
     },
     Case {
@@ -577,22 +580,30 @@ async fn check_effects(
     let task = case.task;
     match task {
         "drain-outbound-hot" => {
-            assert_eq!(before["hot"], ["gofree-cron-hot"]);
+            assert_eq!(before["hot"].len(), 1);
+            let accepted: serde_json::Value = serde_json::from_str(&before["hot"][0])?;
+            assert_eq!(accepted["status"], "pending");
+            assert_eq!(accepted["attempt_count"], 0);
+            assert_eq!(accepted["message_pk"], 91743);
+            assert_eq!(
+                accepted["rcpt_addrs"],
+                serde_json::json!(["b@x.test", "c@x.test"])
+            );
             assert!(before["queue"].is_empty() && after["hot"].is_empty());
-            assert_eq!(after["queue"], [format!("{}:pending:0", before["hot"][0])]);
+            assert_eq!(
+                after["queue"], before["hot"],
+                "drain must preserve every column"
+            );
         }
         "dispatch-scheduled-actions" => check_dispatch(before, after),
         "scan-due-reminders" => {
             assert!(before["reminders"].is_empty());
-            let flag = owner
-                .query_one(
-                    "SELECT subject FROM messages WHERE message_id='gofree-cron-flag'",
-                    &[],
-                )
-                .await?;
+            assert_eq!(before["flag"].len(), 1);
+            assert_eq!(after["flag"], before["flag"]);
+            // V020 keeps the subject and body out of the queue.
             assert_eq!(
                 after["reminders"],
-                [format!("flag:{}:pending:remind", flag.get::<_, &str>(0))]
+                [format!("flag:{}:pending:remind:false", before["flag"][0])]
             );
         }
         "retry-outbound-queue" => {

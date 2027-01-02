@@ -1,6 +1,7 @@
 //! A link is authorized by the established session and its sealed flow, never
 //! by the address asserted by a provider or an HTTP-owned target user.
 use super::*;
+use crate::identity_links::{fresh_at, now};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use setjoin_pg::{CommandOutcome, StatementFailure, Type};
@@ -17,20 +18,6 @@ struct Wire {
     expires_at: i64,
 }
 pub struct LinkFlow(Wire);
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-fn fresh(session: &crate::session::Session, seconds: i64) -> bool {
-    matches!(session.text("acr"), "aal2" | "aal3")
-        && session
-            .claims()
-            .get("iat")
-            .and_then(Value::as_i64)
-            .is_some_and(|iat| (now() as i128) - (iat as i128) <= seconds as i128)
-}
 fn row(rows: &[setjoin_pg::Row]) -> Result<Value, StatementFailure> {
     rows.first()
         .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -62,10 +49,11 @@ impl LinkFlow {
         kind: &str,
         provider_key: String,
     ) -> Option<Self> {
+        let at = now()?;
         if session.user() <= 0
             || cookie.is_empty()
             || session.text("jti").is_empty()
-            || !fresh(session, 300)
+            || !fresh_at(session, at, 300)
         {
             return None;
         }
@@ -76,7 +64,7 @@ impl LinkFlow {
             flow_id: uuid::Uuid::new_v4().to_string(),
             session_jti: session.text("jti").into(),
             session_hash: format!("{:x}", Sha256::digest(cookie.as_bytes())),
-            expires_at: now() + 600,
+            expires_at: at.checked_add(600)?,
         }))
     }
     pub fn flow_id(&self) -> &str {
@@ -141,11 +129,14 @@ impl LinkFlow {
     fn open_kind(wire: &str, master: &[u8], kind: &str, key: &str) -> Option<Self> {
         let bytes = crate::webauthn::CookieCipher::new(master).open(wire)?;
         let v: Wire = serde_json::from_slice(&bytes).ok()?;
+        Self::admit(v, kind, key, now()?)
+    }
+    fn admit(v: Wire, kind: &str, key: &str, at: i64) -> Option<Self> {
         if v.kind != kind
             || v.provider_key != key
             || v.flow_id.is_empty()
             || v.session_jti.is_empty()
-            || v.expires_at < now()
+            || at >= v.expires_at
         {
             return None;
         }
@@ -158,10 +149,12 @@ impl LinkFlow {
         exec: &AuthDb,
     ) -> Result<AuthorizedLink, &'static str> {
         let w = &self.0;
+        let at = now().ok_or("linking session changed")?;
         if session.text("typ") != "access"
             || session.user() != w.user_id
             || format!("{:x}", Sha256::digest(raw.as_bytes())) != w.session_hash
-            || !fresh(session, 900)
+            || at >= w.expires_at
+            || !fresh_at(session, at, 900)
         {
             return Err("linking session changed");
         }
@@ -183,6 +176,24 @@ impl LinkFlow {
         Ok(AuthorizedLink(self))
     }
 }
+#[cfg(test)]
+#[test]
+fn link_flow_expiry_is_exclusive_for_both_providers() {
+    for kind in ["oidc", "saml"] {
+        let wire = || Wire {
+            kind: kind.into(),
+            provider_key: "provider".into(),
+            flow_id: "flow".into(),
+            session_jti: "session".into(),
+            expires_at: 1000,
+            ..Wire::default()
+        };
+        assert!(LinkFlow::admit(wire(), kind, "provider", 999).is_some());
+        assert!(LinkFlow::admit(wire(), kind, "provider", 1000).is_none());
+        assert!(LinkFlow::admit(wire(), kind, "provider", 1001).is_none());
+    }
+}
+
 impl LinkFlow {
     /// The cross-site callback verified an assertion for this sealed flow but cannot prove the
     /// session (the SameSite=Strict `access_token` cookie is not sent, #547): hold the assertion,

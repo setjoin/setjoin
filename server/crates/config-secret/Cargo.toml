@@ -5,9 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+artifact-signing = ["dep:aws-lc-rs", "dep:pkcs8"]
+
 [dependencies]
 aes-gcm = { version = "=0.10.3", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["non-fips", "alloc"], optional = true }
 base64 = "=0.22.1"
+pkcs8 = { version = "=0.11.0", default-features = false, optional = true }
 ring = "=0.17.14"
 serde = { version = "=1.0.230", features = ["derive"] }
 setjoin-contracts = { path = "../contracts", features = ["json"] }

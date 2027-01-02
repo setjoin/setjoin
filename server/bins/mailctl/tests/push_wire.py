@@ -1,4 +1,4 @@
-"""Protocol verification at the fake peer: HTTP/2 HPACK and RFC 8291 Web Push."""
+"""Protocol verification at the fake peer: HTTP/2 HPACK, RFC 8291 and RFC 8292."""
 
 import base64
 import ctypes as C
@@ -212,15 +212,18 @@ def webpush(headers, encrypted, url):
     assert headers.get("content-encoding") == "aes128gcm"
     assert headers.get("ttl") == "60"
     authorization = headers.get("authorization", "")
-    assert authorization.startswith("vapid "), authorization
-    parts = dict(field.strip().split("=", 1) for field in authorization[6:].split(","))
+    assert authorization.startswith("vapid ")
+    fields = authorization[6:].split(",")
+    assert len(fields) == 2
+    parts = dict(field.strip().split("=", 1) for field in fields)
     token = parts["t"]
     head, claims, sig = token.split(".")
     claim = json.loads(b64(claims))
     header = json.loads(b64(head))
     public = b64(parts["k"])
-    assert public == b"", "Web Push must keep the empty public key parameter"
-    verification_public = (HERE / "fixtures/push-web-public.der").read_bytes()[-65:]
+    assert len(public) == 65 and public[0] == 0x04
+    client = (HERE / "fixtures/push-web-public.der").read_bytes()[-65:]
+    assert public == client, "VAPID key must match the fixture signer"
     assert header == {"typ": "JWT", "alg": "ES256"}
     assert abs(claim["exp"] - time.time() - 43200) < 60
     assert claim["aud"] == url
@@ -233,12 +236,13 @@ def webpush(headers, encrypted, url):
     key_size = encrypted[20]
     assert key_size == 65
     peer = encrypted[21 : 21 + key_size]
+    assert peer != public, "Web Push encryption and signing keys must differ"
     cipher = encrypted[21 + key_size :]
     with tempfile.TemporaryDirectory(
         prefix="gofree-mctl3-webpush-", dir="/tmp"
     ) as temp:
         temp = Path(temp)
-        (temp / "vapid.pem").write_bytes(pem("PUBLIC KEY", SPKI + verification_public))
+        (temp / "vapid.pem").write_bytes(pem("PUBLIC KEY", SPKI + public))
         (temp / "signature").write_bytes(signature)
         (temp / "jwt").write_bytes((head + "." + claims).encode())
         checked = subprocess.run(
@@ -255,15 +259,7 @@ def webpush(headers, encrypted, url):
             capture_output=True,
             check=False,
         )
-        assert checked.returncode == 0, repr(
-            (
-                checked.stdout,
-                checked.stderr,
-                len(public),
-                header,
-                public == ((HERE / "fixtures/push-web-public.der").read_bytes()[-65:]),
-            )
-        )
+        assert checked.returncode == 0, repr((checked.stdout, checked.stderr))
         (temp / "peer.pem").write_bytes(pem("PUBLIC KEY", SPKI + peer))
         shared = subprocess.check_output(
             [
@@ -277,7 +273,6 @@ def webpush(headers, encrypted, url):
             ],
             stderr=subprocess.DEVNULL,
         )
-    client = (HERE / "fixtures/push-web-public.der").read_bytes()[-65:]
     auth = b"\x01" * 16
     prk = hmac.new(auth, shared, hashlib.sha256).digest()
     ikm = hkdf(prk, b"WebPush: info\0" + client + peer, 32)

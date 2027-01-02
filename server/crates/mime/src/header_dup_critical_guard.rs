@@ -153,7 +153,7 @@ mod tests {
     use proptest::prelude::*;
     use proptest::test_runner::RngSeed;
 
-    const SINGLETONS: [&str; 14] = [
+    const SINGLETONS: [&str; 15] = [
         "From",
         "Sender",
         "Reply-To",
@@ -166,6 +166,7 @@ mod tests {
         "Subject",
         "Date",
         "MIME-Version",
+        "Content-ID",
         "Content-Type",
         "Content-Transfer-Encoding",
     ];
@@ -173,7 +174,7 @@ mod tests {
     #[test]
     fn each_singleton_is_independent_and_case_insensitive() {
         let fields = SINGLETONS.map(|name| (name, ""));
-        assert_eq!(inspect_unfolded(&fields, Policy::MAX), Ok(14));
+        assert_eq!(inspect_unfolded(&fields, Policy::MAX), Ok(15));
         for name in SINGLETONS {
             let other = name.to_ascii_uppercase();
             let lower = name.to_ascii_lowercase();

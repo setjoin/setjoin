@@ -11,7 +11,8 @@
 
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { Dialog, Input, Textarea, Button, showToast } from '$lib/components/ui';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { Dialog, Input, Textarea, Button, Spinner, showToast } from '$lib/components/ui';
 	import ScopeSetMemberControl, { type ScopeChipMember } from './ScopeSetMemberControl.svelte';
 	import {
 		adminGetScopeSet,
@@ -47,7 +48,8 @@
 	let name = $state(initial?.name ?? '');
 	let description = $state(initial?.description ?? '');
 	let members = $state<ScopeChipMember[]>([]);
-	let originalKeys = $state<Set<string>>(new Set());
+	const originalKeys = new SvelteSet<string>();
+	let ready = $state(!editing);
 
 	let nameError = $state('');
 	let error = $state('');
@@ -86,7 +88,15 @@
 				adminDeptTree().catch(() => [] as TreeNode[]),
 				adminListDirectoryGroups().catch(() => [])
 			]);
-			const deptMap = new Map<number, { name: string; userCount: number }>();
+			if (full.id !== initial.id || !Number.isSafeInteger(full.id) || full.id < 1 ||
+				!Array.isArray(full.members) || !full.members.every((m) =>
+					(m?.memberType === 'ou' || m?.memberType === 'group' || m?.memberType === 'user') &&
+					Number.isSafeInteger(m.memberId) && m.memberId > 0
+				) || new SvelteSet(full.members.map(memberKey)).size !== full.members.length) {
+				error = t('admin.unavailable.service_unavailable.title');
+				return;
+			}
+			const deptMap = new SvelteMap<number, { name: string; userCount: number }>();
 			const walk = (ns: TreeNode[]) => {
 				for (const n of ns) {
 					deptMap.set(n.id, { name: n.name, userCount: n.userCount });
@@ -94,8 +104,8 @@
 				}
 			};
 			walk(tree);
-			const groupMap = new Map(groups.map((g) => [g.id, g]));
-			const chips: ScopeChipMember[] = (full.members ?? []).map((m) => {
+			const groupMap = new SvelteMap(groups.map((g) => [g.id, g] as const));
+			const chips: ScopeChipMember[] = full.members.map((m) => {
 				if (m.memberType === 'ou') {
 					const d = deptMap.get(m.memberId);
 					return { memberType: 'ou', memberId: m.memberId, name: d?.name ?? m.label ?? `#${m.memberId}`, seats: d?.userCount ?? 0 };
@@ -107,8 +117,9 @@
 				return { memberType: 'user', memberId: m.memberId, name: m.label ?? `#${m.memberId}`, seats: 1 };
 			});
 			members = chips;
-			originalKeys = new Set(chips.map(memberKey));
+			for (const chip of chips) originalKeys.add(memberKey(chip));
 			description = full.description ?? description;
+			ready = true;
 		} catch (e) {
 			error = parseError(e).message;
 		}
@@ -141,6 +152,7 @@
 	let saveDisabled = $derived(name.trim() === '' || (reasonRequired && reason.trim() === ''));
 
 	function requestClose() {
+		if (saving) return;
 		if (dirty) {
 			showDiscard = true;
 		} else {
@@ -153,6 +165,7 @@
 	}
 
 	async function doSave(confirmedLarge: boolean) {
+		if (!ready || saving || saveDisabled || showLargeConfirm) return;
 		if (!validateName()) return;
 		if (members.length === 0) return;
 		const seats = members.reduce((acc, m) => acc + (m.seats ?? 0), 0);
@@ -162,30 +175,36 @@
 		}
 		saving = true;
 		error = '';
+		const submitted = members;
 		const r = reasonRequired ? reason.trim() || undefined : undefined;
 		try {
-			let id = initial?.id;
-			if (id == null) {
+			if (initial == null) {
 				const created = await adminCreateScopeSet(
-					{ name: name.trim(), description: description.trim() || undefined },
+					{
+						name: name.trim(),
+						description: description.trim() || undefined,
+						members: submitted.map(({ memberType, memberId }) => ({ memberType, memberId }))
+					},
 					r
 				);
-				id = created.id;
-				for (const m of members) {
-					await adminAddScopeSetMember(id, { memberType: m.memberType, memberId: m.memberId }, r);
+				if (!Number.isSafeInteger(created.id) || created.id < 1) {
+					error = t('admin.unavailable.service_unavailable.title');
+					return;
 				}
 			} else {
-				await adminUpdateScopeSet(id, { name: name.trim(), description: description.trim() }, r);
-				const curKeys = new Set(members.map(memberKey));
-				for (const m of members) {
+				await adminUpdateScopeSet(initial.id, { name: name.trim(), description: description.trim() }, r);
+				const curKeys = new SvelteSet(submitted.map(memberKey));
+				for (const m of submitted) {
 					if (!originalKeys.has(memberKey(m))) {
-						await adminAddScopeSetMember(id, { memberType: m.memberType, memberId: m.memberId }, r);
+						await adminAddScopeSetMember(initial.id, { memberType: m.memberType, memberId: m.memberId }, r);
+						originalKeys.add(memberKey(m));
 					}
 				}
 				for (const key of originalKeys) {
 					if (!curKeys.has(key)) {
 						const [mt, mid] = key.split(':');
-						await adminRemoveScopeSetMember(id, { memberType: mt as ScopeChipMember['memberType'], memberId: Number(mid) }, r);
+						await adminRemoveScopeSetMember(initial.id, { memberType: mt as ScopeChipMember['memberType'], memberId: Number(mid) }, r);
+						originalKeys.delete(key);
 					}
 				}
 			}
@@ -223,6 +242,7 @@
 					hint={t('admin.scope_sets.name_hint')}
 					error={nameError}
 					bind:value={name}
+					disabled={!ready || saving}
 					onblur={validateName}
 					required
 				/>
@@ -232,6 +252,7 @@
 				<Textarea
 					label={t('admin.scope_sets.description_optional')}
 					bind:value={description}
+					disabled={!ready || saving}
 					rows={2}
 					maxlength={500}
 				/>
@@ -243,19 +264,24 @@
 						label={t('admin.audit.reason.label')}
 						hint={t('admin.audit.reason.helper', { area: 'scope_sets' })}
 						bind:value={reason}
+						disabled={saving}
 						rows={2}
 						maxlength={1000}
 					/>
 				</div>
 			{/if}
 
-			<ScopeSetMemberControl
-				bind:members
-				{saving}
-				{saveDisabled}
-				onSave={onSaveClicked}
-				onCancel={requestClose}
-			/>
+			{#if ready}
+				<ScopeSetMemberControl
+					bind:members
+					{saving}
+					{saveDisabled}
+					onSave={onSaveClicked}
+					onCancel={requestClose}
+				/>
+			{:else if !error}
+				<Spinner size={16} label={t('common.loading')} />
+			{/if}
 		</div>
 	{/snippet}
 </Dialog>

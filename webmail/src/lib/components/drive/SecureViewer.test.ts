@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/svelte/svelte5';
 import { flushSync } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
 import SecureViewer from './SecureViewer.svelte';
 import type { VersionMeta } from '$lib/drive/opener.svelte';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
+import { t } from '$lib/i18n';
 
 const { httpRequest } = vi.hoisted(() => ({
 	httpRequest: vi.fn().mockResolvedValue({ status: 401, ok: false }),
@@ -56,7 +58,7 @@ describe('SecureViewer', () => {
 
 	function expectLeakBalanced(): void {
 		expect([...revokedUrls].sort()).toEqual([...createdUrls].sort());
-		expect(new Set(revokedUrls).size).toBe(revokedUrls.length);
+		expect(new SvelteSet(revokedUrls).size).toBe(revokedUrls.length);
 	}
 
 	beforeEach(() => {
@@ -110,6 +112,20 @@ describe('SecureViewer', () => {
 		expect((screen.getByAltText('report.png') as HTMLImageElement).src).toBe('blob:mock-1'); // createdUrls[0] — instrumented harness
 	});
 
+	it.each([
+		{ status: 204, classification: 'regular', contentType: 'image/png' },
+		{ status: 206, classification: 'secure', contentType: 'application/msword' },
+	] as const)('rejects HTTP $status before decoding $contentType', async ({ status, classification, contentType }) => {
+		const blob = vi.fn(async () => new Blob(['partial']));
+		httpRequest.mockResolvedValue({ status, blob });
+		render(SecureViewer, {
+			version: version({ classification, contentType }), source: { kind: 'online' }, onclose: vi.fn(),
+		});
+		await screen.findByText(t('drive.viewer.loadFailed'));
+		expect(blob).not.toHaveBeenCalled();
+		expect(createObjectURL).not.toHaveBeenCalled();
+	});
+
 	it('secure online image never requests original bytes and offers governed export', async () => {
 		render(SecureViewer, { version: version(), source: { kind: 'online' }, onclose: vi.fn() });
 		await vi.waitFor(() => expect(screen.getByText(/governed export request/i)).toBeTruthy());
@@ -144,18 +160,36 @@ describe('SecureViewer', () => {
 		expect(screen.queryByText('Request download')).toBeNull();
 	});
 
-	it('never renders SVG via <img> — sanitized sandboxed iframe instead', async () => {
+	it.each(['image/png', 'video/mp4'])('does not read or stream vault originals for a view-only guest (%s)', async (contentType) => {
+		user.set({ email: 'guest@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		const query = vi.fn();
+		const serveStart = vi.fn();
+		(window as unknown as { setjoinNative: unknown }).setjoinNative = { drive: { serveStart }, db: { query } };
+		const manifest = { contentSha256: 'x', size: 5, chunks: [{ sha256: 'sha-a', size: 5 }] };
+		const { container } = render(SecureViewer, {
+			version: version({ contentType }), source: { kind: 'vault', manifest }, onclose: vi.fn(),
+		});
+		await screen.findByText(/no view-only rendition/i);
+		expect(container.querySelector('.watermark')).toBeTruthy();
+		expect(query).not.toHaveBeenCalled();
+		expect(serveStart).not.toHaveBeenCalled();
+		expect(httpRequest).not.toHaveBeenCalled();
+	});
+
+	it.each(['image/svg+xml', 'image/svg+xml; charset=UTF-8', 'Image/SVG+XML'])('sandboxes and sanitizes %s instead of using an image URL', async (contentType) => {
 		httpRequest.mockResolvedValue({
 			status: 200,
 			blob: async () => ({ text: async () => '<svg onload="evil()"><script>evil()</script></svg>' }),
 		});
 		const { container } = render(SecureViewer, {
-			version: version({ classification: 'regular', contentType: 'image/svg+xml', name: 'x.svg' }),
+			version: version({ classification: 'regular', contentType, name: 'x.svg' }),
 			source: { kind: 'online' },
 			onclose: vi.fn(),
 		});
 		await vi.waitFor(() => expect(container.querySelector('iframe')).toBeTruthy());
 		const frame = container.querySelector('iframe')!;
+		expect(container.querySelector('img')).toBeNull();
+		expect(createObjectURL).not.toHaveBeenCalled();
 		expect(frame.getAttribute('sandbox')).toBe('');
 		expect(frame.getAttribute('srcdoc')).not.toContain('onload');
 		expect(frame.getAttribute('srcdoc')).not.toContain('<script>');

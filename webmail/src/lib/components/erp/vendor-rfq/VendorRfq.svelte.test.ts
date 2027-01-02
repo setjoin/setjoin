@@ -79,6 +79,21 @@ describe('VendorRfq', () => {
 		expect(bids).toHaveTextContent('900.719.925.474.099,30 EUR');
 	});
 
+	it.each([
+		{ currency: 'JPY', scale: 1n, unitEnd: ',001', totalEnd: ',010' },
+		{ currency: 'EUR', scale: 100n, unitEnd: ',000.01', totalEnd: ',000.10' },
+		{ currency: 'KWD', scale: 1000n, unitEnd: ',000.001', totalEnd: ',000.010' }
+	])('keeps $currency minor units exact beyond the finite number range', ({ currency, scale, unitEnd, totalEnd }) => {
+		const unitPriceMinor = 10n ** 309n * scale + 1n;
+		const entry = vendor({ catalog: null, bid: { ...bid, currency, unitPriceMinor } });
+		render(VendorRfq, { enabled: true, scope, snapshot: { ...snapshot([entry]), currency } });
+		const bids = region('Bid evaluation');
+		const groups = ',000'.repeat(102);
+		expect(bids).toHaveTextContent(`${currency} 1${groups}${unitEnd}`);
+		expect(bids).toHaveTextContent(`${currency} 10${groups}${totalEnd}`);
+		expect(bids).not.toHaveTextContent('∞');
+	});
+
 	it('shows catalog and bid amounts only where comparable and never offers an award', () => {
 		render(VendorRfq, props());
 		const directory = region('Vendor directory and catalog prices');
@@ -126,6 +141,20 @@ describe('VendorRfq', () => {
 		expect(live).toHaveTextContent('Bids available for review: 0.');
 		expect(region('Bid evaluation')).not.toHaveTextContent('EUR 119.90');
 		expect(region('Bid evaluation')).toHaveTextContent('Expired');
+	});
+
+	it.each([
+		{ term: 'Lee', change: { contact: undefined } },
+		{ term: 'Atlas', change: { name: 'Birch' } }
+	])('clears a removed search value ($term) even when the vendor ID stays the same', async ({ term, change }) => {
+		const { rerender } = render(VendorRfq, { enabled: true, scope, snapshot: snapshot() });
+		await fireEvent.input(search(), { target: { value: term } });
+		expect(search()).toHaveValue(term);
+		await rerender({ snapshot: snapshot([vendor(change)]) });
+		expect(search()).toHaveValue('');
+		expect(screen.getAllByText('V-1')).toHaveLength(2);
+		expect(screen.queryByText(term)).toBeNull();
+		expect(status()).toHaveTextContent('Vendors shown: 1 of 1.');
 	});
 
 	it('changes language, dates, amounts and live feedback in place', async () => {

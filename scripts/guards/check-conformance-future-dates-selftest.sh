@@ -39,10 +39,11 @@ expect_pass() {
 }
 
 expect_fail() {
-  local name="$1" needle="$2" today="${3:-2026-11-29}"
-  if run_guard "$today"; then
-    bad "$name — expected FAIL ($needle)"
-  elif grep -qF "$needle" "$TMP/out"; then
+  local name="$1" needle="$2" today="${3:-2026-11-29}" status=0
+  run_guard "$today" || status=$?
+  if [[ "$status" != 1 ]]; then
+    bad "$name — expected exit 1, got $status"
+  elif grep -qF -- "$needle" "$TMP/out"; then
     pass "$name"
   else
     bad "$name — failed without expected message '$needle'"
@@ -65,6 +66,7 @@ JSON
 expect_fail "all JSON fixtures use the same date rules" "suite/divergences.json"
 rm -f "$TMP/conf/suite/divergences.json"
 expect_pass "safe 2100 dates and markdown pass"
+expect_fail "2100 enters the inclusive horizon in 2090" "suite/safe.json: 2100-01-01" "2090-01-01"
 
 # 2. Positive detection: ISO-8601, iCal basic/DATE, RFC 2822 within 10y horizon.
 cat >"$TMP/conf/suite/bad-iso.json" <<'JSON'
@@ -90,6 +92,16 @@ cat >"$TMP/conf/suite/bad-rfc2822.json" <<'JSON'
 JSON
 expect_fail "detect RFC 2822 date" "suite/bad-rfc2822.json"
 rm -f "$TMP/conf/suite/bad-rfc2822.json"
+
+printf '%s\n' '{"ics":"BEGIN:VTODO\r\ndUe;VALUE=DATE:20310103\r\nEND:VTODO"}' >"$TMP/conf/suite/case.json"
+expect_fail "mixed-case iCal property after escaped newline" "suite/case.json: 20310103"
+printf '%s\n' '{"stamp":"20310102t100000z"}' >"$TMP/conf/suite/case.json"
+expect_fail "lowercase iCal timestamp" "suite/case.json: 20310102t100000"
+printf '%s\n' '{"hdr":"Date: 01 jAn 2031 00:00:00 +0000"}' >"$TMP/conf/suite/case.json"
+expect_fail "mixed-case RFC 2822 month" "suite/case.json: 01 jAn 2031"
+printf '%s\n' '{"label":"overdue:20310103","ics":"X-DUE:20310103"}' >"$TMP/conf/suite/case.json"
+expect_pass "property name suffixes are not iCal DATE properties"
+rm -f "$TMP/conf/suite/case.json"
 
 # 3. Allowlisted file passes; stale allowlist entry fails.
 cat >"$TMP/conf/suite/allow-me.json" <<'JSON'

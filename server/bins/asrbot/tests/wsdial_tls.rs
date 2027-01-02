@@ -56,7 +56,7 @@ async fn wsdial_tls_connect_negotiates_x25519mlkem768_and_honors_pqc_toggle() {
 
     for (pqc, expected) in [
         (None, NamedGroup::X25519MLKEM768),
-        (Some(false), NamedGroup::X25519),
+        (Some(false), NamedGroup::secp384r1),
     ] {
         let acc = acc.clone();
         let listener = listener.clone();
@@ -99,7 +99,7 @@ async fn wsdial_wss_dial_negotiates_x25519mlkem768_and_honors_pqc_toggle() {
 
     for (pqc, expected) in [
         (None, NamedGroup::X25519MLKEM768),
-        (Some(false), NamedGroup::X25519),
+        (Some(false), NamedGroup::secp384r1),
     ] {
         let acc = acc.clone();
         let listener = listener.clone();

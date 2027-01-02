@@ -1,5 +1,5 @@
 import { test, expect, type Page, type APIRequestContext } from './fixtures/test';
-import { loginAsUser, loginAs, apiToken } from './helpers';
+import { loginAsUser, loginAs, apiToken, psql } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';
 
 /**
@@ -8,14 +8,12 @@ import { TEST_USERS } from './fixtures/test-data';
  * this session (sharing-delegation.spec.ts covers the grant/revoke UI); this
  * spec covers the OTHER side: the delegate actually USING alice's mailbox —
  * sidebar section, context-guard signals, read, attachment download (the
- * blob.go Download delegate arm), send-as landing in the SHARED Sent, and
- * the revoked-mid-session danger state.
+ * blob.go Download delegate arm), Send As copy placement with the default
+ * shared-copy setting off, and the revoked-mid-session danger state.
  *
- * Arrange is API-first per the binding contract ("alice grants the delegate
- * full_access (API arrange)") — the grant UI itself is sharing-delegation
- * .spec.ts's job, not this one's. The read/attachment fixtures are alice
- * COMPOSING to the delegate (real send path, real S3-backed blob — not a
- * raw-SQL attachment stub), per e2e/AGENTS.md rule 5: never repurpose
+ * Alice grants full_access and send_as separately via the API for the Send As
+ * journey. sharing-delegation.spec.ts covers the grant UI. Alice sends the
+ * delegate a real message with an S3-backed attachment. Never repurpose
  * alice's 3 numbered/pile/HTML seeded messages (this spec also marks-as-read
  * whatever it opens — read-on-expand — so touching a shared fixture message
  * would poison another spec's unread-count assertion).
@@ -71,6 +69,9 @@ async function aliceComposeAndSend(
     await alicePage.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
     await expect(alicePage).toHaveURL(/inbox/);
     await composeAndSend(alicePage, opts);
+    // The delegate's view uses manual refresh. Finish delivery before its first read.
+    await alicePage.locator('.sj-mail-sidebar').getByRole('button', { name: 'Sent', exact: true }).click();
+    await expect(alicePage.getByText(opts.subject, { exact: true })).toBeVisible({ timeout: 15000 });
   } finally {
     await alicePage.close();
   }
@@ -124,19 +125,21 @@ test.describe('Shared-mailbox use surface @user', () => {
     }
   });
 
-  test('full_access: sidebar → read → download attachment → send-as → shared Sent → revoke → access removed', async ({
-    page,
-    request,
-    baseURL,
-  }) => {
+  test.beforeEach(async ({ context, baseURL }) => {
     // Exercise both real send-undo flows using the supported five-second preference
     // across both Alice's isolated arrange page and the delegate's page.
     const appOrigin = new URL('/', baseURL).origin;
-    await page.context().addInitScript((origin) => {
+    await context.addInitScript((origin) => {
       if (location.origin === origin) {
         localStorage.setItem('sj-undo-window', '5');
       }
     }, appOrigin);
+  });
+
+  test('full_access: sidebar → read → download attachment → send-as → shared Sent isolation → revoke → delegate Sent', async ({
+    page,
+    request,
+  }) => {
     const readSubject = `E2E shared-mailbox read ${ts}`;
     const sendAsSubject = `E2E shared-mailbox send-as ${ts}`;
     const fileName = `shared-e2e-${ts}.txt`;
@@ -151,10 +154,12 @@ test.describe('Shared-mailbox use surface @user', () => {
       fileBody: `shared mailbox attachment body ${ts}`,
     });
 
-    // ── Arrange: alice grants admin full_access on HER OWN mailbox (API). ──
+    // Full access permits shared drafts. Submission requires a separate Send As grant.
     const aliceToken = await apiToken(request, TEST_USERS.alice.email, TEST_USERS.alice.password);
     const delegateId = await grantDelegate(request, aliceToken, TEST_USERS.admin.email, 'full_access');
     leakedDelegateId = delegateId;
+    const sendAsDelegateId = await grantDelegate(request, aliceToken, TEST_USERS.admin.email, 'send_as');
+    expect(sendAsDelegateId).toBe(delegateId);
 
     // ── The delegate's session: USING alice's shared mailbox. ──
     await loginAs(page, TEST_USERS.admin.email, TEST_USERS.admin.password);
@@ -183,33 +188,63 @@ test.describe('Shared-mailbox use surface @user', () => {
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe(fileName);
 
-    // Compose send-as: SIGNAL 3 (From Select) presets to alice's address + the
-    // "Sending as" caption; send lands the copy in the SHARED mailbox's Sent
-    // (sending-mailbox semantics — the accountId used for the submission).
+    // The draft-only warning also names Alice. Verify the selected Send As identity.
     await sidebar.getByRole('button', { name: 'Compose' }).click();
-    await expect(page.locator('.cp-from-caption')).toContainText(TEST_USERS.alice.email);
-    await page.getByRole('combobox', { name: 'To' }).fill(TEST_USERS.alice.email); // arbitrary peer (self); keeps this spec bob-free
-    await page.getByRole('textbox', { name: 'Subject' }).fill(sendAsSubject);
-    await page.locator('.ProseMirror').click();
+    const compose = page.getByTestId('compose-screen');
+    const mailboxId = psql(`SELECT id FROM mailboxes WHERE email = '${TEST_USERS.alice.email}'
+      AND is_primary AND delegated_sent_policy = 'both' AND NOT message_copy_for_sent_as_enabled`);
+    expect(mailboxId).toMatch(/^\d+$/);
+    expect(new URL(page.url()).searchParams.get('mbx')).toBe(mailboxId);
+    await expect(compose.getByRole('combobox', { name: 'From', exact: true })).toHaveValue(`s:${mailboxId}:as`);
+    await expect(compose.locator('.cp-from-caption')).toContainText(TEST_USERS.alice.email);
+    await compose.getByRole('combobox', { name: 'To' }).fill(TEST_USERS.alice.email);
+    await compose.getByRole('textbox', { name: 'Subject' }).fill(sendAsSubject);
+    await compose.locator('.ProseMirror').click();
     await page.keyboard.type('Sending as the shared mailbox.');
-    // Scoped to the compose overlay (see composeAndSend's comment above) — the
-    // already-open message's reading pane keeps its own inline-reply Send
-    // mounted behind the compose overlay.
-    await page.getByTestId('compose-screen').getByRole('button', { name: 'Send', exact: true }).click();
+    const send = compose.getByRole('button', { name: 'Send', exact: true });
+    await expect(send).toBeEnabled();
+    const submission = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/jmap' && response.request().method() === 'POST' &&
+      (response.request().postData() ?? '').includes('"EmailSubmission/set"'));
+    await send.click();
+    const ack = await submission;
+    expect(ack.ok()).toBe(true);
+    expect(ack.request().postDataJSON().methodCalls).toContainEqual([
+      'EmailSubmission/set', expect.objectContaining({
+        accountId: mailboxId,
+        create: { 'sub-1': expect.objectContaining({ delegateMode: 'send_as', onSendUndoWindowSeconds: 5 }) },
+      }), expect.any(String),
+    ]);
     await expect(page.getByRole('button', { name: /undo/i })).toBeVisible({ timeout: 10000 });
-    await expect(page.getByTestId('compose-screen')).toBeHidden({ timeout: 10000 });
+    await expect(compose).toBeHidden({ timeout: 10000 });
 
+    // V035 defaults Send As copies to delegate-only. Wait for the worker's
+    // committed Sent membership before querying the manual-refresh shared view.
+    await expect.poll(() => psql(`SELECT mb.email, m.from_addr FROM mailboxes mb
+      JOIN messages m ON m.mailbox_id = mb.id
+      JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at
+      JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = mb.id
+      WHERE mb.is_primary AND (mb.id = ${mailboxId} OR mb.email = '${TEST_USERS.admin.email}')
+        AND m.subject = '${sendAsSubject}' AND NOT m.is_deleted AND t.name = 'Sent'`),
+      { timeout: 15000 }).toBe(`${TEST_USERS.admin.email}|${TEST_USERS.alice.email}`);
+
+    await sidebar.getByRole('button', { name: /^Inbox(?:\s+\d+)?$/ }).click();
+    await expect(page.getByText(sendAsSubject, { exact: true })).toBeVisible();
     await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();
-    await expect(page.getByText(sendAsSubject)).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText(readSubject, { exact: true })).toBeVisible();
+    await expect(page.getByText(sendAsSubject, { exact: true })).toHaveCount(0);
 
     // A live ScopeRevoked frame must evict the open shared mailbox without
     // requiring another click or a denied JMAP read.
     await revokeDelegate(request, aliceToken, delegateId);
     leakedDelegateId = 0;
     await expect(page.getByText('You no longer have access to this mailbox')).toBeVisible({ timeout: 10000 });
-    await expect(page.getByText(sendAsSubject)).toHaveCount(0);
+    await expect(page.getByText(readSubject, { exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: 'Back to my mail' }).click();
     await expect(page).toHaveURL(/\/inbox$/);
+    await expect(page.getByRole('combobox', { name: 'Sort by', exact: true })).toBeEnabled();
+    await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();
+    await expect(page.getByText(sendAsSubject, { exact: true })).toBeVisible({ timeout: 15000 });
   });
 
   test('manual refresh reports access removed after a missed revocation push', async ({ page, request }) => {

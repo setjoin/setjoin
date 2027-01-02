@@ -178,6 +178,7 @@ impl Fixture {
             .unwrap();
         for sql in [
             "DELETE FROM public.pst_import_items WHERE mailbox_id=$1 AND user_id=$2",
+            "DELETE FROM public.pst_import_deliveries WHERE mailbox_id=$1 AND user_id=$2",
             "DELETE FROM public.pst_import_batches WHERE mailbox_id=$1 AND user_id=$2",
             "DELETE FROM public.recoverable_item_versions WHERE mailbox_id=$1 AND user_id=$2",
         ] {
@@ -562,9 +563,9 @@ async fn check_hold(fx: &Fixture) {
     );
 }
 
-const FIRST: &[u8] = br#"{"message_id":"<one@example.test>","from":"a@example.test","raw":"From: a@example.test\r\n\r\none"}"#;
-const LAST: &[u8] = br#"{"message_id":"<two@example.test>","from":"a@example.test","raw":"From: a@example.test\r\n\r\ntwo"}"#;
-const RAW_BYTES: i64 = b"From: a@example.test\r\n\r\none".len() as i64;
+const FIRST_RAW: &str = "From: a@example.test\r\n\r\none";
+const LAST_RAW: &str = "From: a@example.test\r\n\r\ntwo";
+const RAW_BYTES: i64 = FIRST_RAW.len() as i64;
 const BROKEN: &[u8] = b"{broken";
 const CHANGED: &[u8] = b"damaged";
 const BEGIN_IMPORT: &str = "SELECT public.pst_import_begin($1,sha256('fixture.pst'),
@@ -611,8 +612,34 @@ impl Fixture {
         result
     }
 
-    async fn begin_import(&self) -> String {
-        self.worker_query(BEGIN_IMPORT, &[&self.mailbox, &FIRST, &BROKEN, &LAST])
+    // Pin both envelopes to the provisioned UTC month. Replays need the exact
+    // bytes hashed in the manifest, including the original receipt timestamp.
+    async fn pst_envelopes(&self) -> [Vec<u8>; 2] {
+        let rows = self
+            .owner
+            .query(
+                r#"SELECT convert_to(jsonb_build_object(
+                       'message_id', message_id, 'from', 'a@example.test', 'raw', raw,
+                       'folder_path', 'Inbox', 'destination_tag', 'Inbox',
+                       'received_at', to_char(now() AT TIME ZONE 'UTC',
+                                              'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                       'is_read', false, 'is_flagged', false,
+                       'content_sha256', encode(sha256(convert_to(raw, 'UTF8')), 'hex')
+                   )::text, 'UTF8')
+                   FROM (VALUES (1, '<one@example.test>', $1::text),
+                                (4, '<two@example.test>', $2::text))
+                        AS items(ordinal, message_id, raw)
+                   ORDER BY ordinal"#,
+                &[&FIRST_RAW, &LAST_RAW],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        [0_usize, 1].map(|i| rows[i].get(0))
+    }
+
+    async fn begin_import(&self, first: &[u8], last: &[u8]) -> String {
+        self.worker_query(BEGIN_IMPORT, &[&self.mailbox, &first, &BROKEN, &last])
             .await
             .unwrap()
             .get(0)
@@ -666,22 +693,23 @@ async fn pst_restart_quarantines_corruption_and_replays_receipts_once() {
     with_fixture(
         "pst_restart_quarantines_corruption_and_replays_receipts_once",
         async |fx: &Fixture| {
+            let [first, last] = fx.pst_envelopes().await;
             let denied = fx
                 .app_query(
                     fx.user,
                     BEGIN_IMPORT,
                     &[
                         (&fx.mailbox, Type::INT8),
-                        (&FIRST, Type::BYTEA),
+                        (&first, Type::BYTEA),
                         (&BROKEN, Type::BYTEA),
-                        (&LAST, Type::BYTEA),
+                        (&last, Type::BYTEA),
                     ],
                 )
                 .await
                 .unwrap_err();
             assert_eq!(denied.sqlstate.as_deref(), Some("42501"));
 
-            let batch = fx.begin_import().await;
+            let batch = fx.begin_import(&first, &last).await;
             let denied = fx
                 .app_query(
                     fx.user,
@@ -690,7 +718,7 @@ async fn pst_restart_quarantines_corruption_and_replays_receipts_once() {
                         (&fx.mailbox, Type::INT8),
                         (&batch, Type::TEXT),
                         (&1_i32, Type::INT4),
-                        (&FIRST, Type::BYTEA),
+                        (&first, Type::BYTEA),
                     ],
                 )
                 .await
@@ -704,22 +732,22 @@ async fn pst_restart_quarantines_corruption_and_replays_receipts_once() {
                     &[
                         (&fx.mailbox, Type::INT8),
                         (&batch, Type::TEXT),
-                        (&FIRST, Type::BYTEA),
+                        (&first, Type::BYTEA),
                         (&BROKEN, Type::BYTEA),
-                        (&LAST, Type::BYTEA),
+                        (&last, Type::BYTEA),
                     ],
                 )
                 .await;
             assert!(fingerprint.get::<_, bool>(0));
             let reordered = fx
-                .worker_query(BEGIN_IMPORT, &[&fx.mailbox, &LAST, &BROKEN, &FIRST])
+                .worker_query(BEGIN_IMPORT, &[&fx.mailbox, &last, &BROKEN, &first])
                 .await
                 .unwrap_err();
             assert_sqlstate(reordered, "23505");
             assert_sqlstate(fx.item(&batch, 2, CHANGED).await.unwrap_err(), "22023");
             fx.checkpoint(&batch, [4, 0, 0, 0, 4]).await;
 
-            let first: i64 = fx.item(&batch, 1, FIRST).await.unwrap().get("message_id");
+            let first_id: i64 = fx.item(&batch, 1, &first).await.unwrap().get("message_id");
             fx.checkpoint(&batch, [4, 1, 1, 0, 3]).await;
             for (ordinal, bytes, reason) in
                 [(2, CHANGED, "digest_mismatch"), (3, BROKEN, "invalid_item")]
@@ -731,22 +759,22 @@ async fn pst_restart_quarantines_corruption_and_replays_receipts_once() {
                 assert!(row.get::<_, bool>("measured"));
             }
             fx.checkpoint(&batch, [4, 3, 1, 2, 1]).await;
-            assert_eq!(fx.begin_import().await, batch);
-            let replay = fx.item(&batch, 1, FIRST).await.unwrap();
-            assert_eq!(replay.get::<_, i64>("message_id"), first);
+            assert_eq!(fx.begin_import(&first, &last).await, batch);
+            let replay = fx.item(&batch, 1, &first).await.unwrap();
+            assert_eq!(replay.get::<_, i64>("message_id"), first_id);
             let bad_replay = fx.item(&batch, 2, CHANGED).await.unwrap();
             assert_eq!(
                 bad_replay.get::<_, &str>("quarantine_reason"),
                 "digest_mismatch"
             );
-            assert_sqlstate(fx.item(&batch, 1, LAST).await.unwrap_err(), "23505");
+            assert_sqlstate(fx.item(&batch, 1, &last).await.unwrap_err(), "23505");
 
             // Fail after import_message has run. The message and receipt must
             // roll back together, leaving the same ordinal available for retry.
             fx.apply("mailbox", [1, RAW_BYTES, 2 * RAW_BYTES].map(Some))
                 .await
                 .unwrap();
-            let error = fx.item(&batch, 4, LAST).await.unwrap_err();
+            let error = fx.item(&batch, 4, &last).await.unwrap_err();
             assert_eq!(
                 error.as_db_error().unwrap().message(),
                 "ProhibitSendReceive"
@@ -760,22 +788,22 @@ async fn pst_restart_quarantines_corruption_and_replays_receipts_once() {
                 let mut worker = connect(&fx.worker_dsn).await;
                 let tx = fx.worker_tx(&mut worker).await;
                 let tentative = tx
-                    .query_one(IMPORT_ITEM, &[&fx.mailbox, &batch, &4_i32, &LAST])
+                    .query_one(IMPORT_ITEM, &[&fx.mailbox, &batch, &4_i32, &last])
                     .await
                     .unwrap();
                 assert!(tentative.get::<_, Option<i64>>("message_id").is_some());
                 tx.rollback().await.unwrap();
             }
-            assert_eq!(fx.begin_import().await, batch);
+            assert_eq!(fx.begin_import(&first, &last).await, batch);
             fx.checkpoint(&batch, [4, 3, 1, 2, 1]).await;
-            let last: i64 = fx.item(&batch, 4, LAST).await.unwrap().get("message_id");
-            assert_ne!(first, last);
+            let last_id: i64 = fx.item(&batch, 4, &last).await.unwrap().get("message_id");
+            assert_ne!(first_id, last_id);
             assert_eq!(
-                fx.item(&batch, 4, LAST)
+                fx.item(&batch, 4, &last)
                     .await
                     .unwrap()
                     .get::<_, i64>("message_id"),
-                last
+                last_id
             );
             fx.checkpoint(&batch, [4, 4, 2, 2, 0]).await;
             let destinations = fx

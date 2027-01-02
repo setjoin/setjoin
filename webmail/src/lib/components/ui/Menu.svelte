@@ -41,23 +41,25 @@
 	}: Props = $props();
 
 	let open = $state(false);
-	let activeIndex = $state(0);
+	let activeId = $state<string>();
+	const activeIndex = $derived(items.findIndex((item) => item.id === activeId && !item.disabled));
 	let root = $state<HTMLDivElement | null>(null);
 	let triggerEl = $state<HTMLButtonElement | null>(null);
 	let itemEls = $state<HTMLButtonElement[]>([]);
 
 	function focusItem(i: number) {
 		if (i < 0 || i >= items.length) return;
-		activeIndex = i;
-		itemEls[activeIndex]?.focus();
+		activeId = items[i].id;
+		itemEls[i]?.focus();
 	}
 
 	async function openMenu(key: 'Home' | 'End') {
 		const idx = nextEnabledMenuIndex(items, -1, key);
 		if (idx === -1) return;
+		activeId = items[idx].id;
 		open = true;
 		await tick();
-		focusItem(idx);
+		if (open) itemEls[activeIndex]?.focus();
 	}
 
 	function close(refocusTrigger: boolean) {
@@ -72,7 +74,8 @@
 	}
 
 	function onTriggerKeydown(e: KeyboardEvent) {
-		if (disabled) return;
+		if (disabled || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			void openMenu('Home');
@@ -83,13 +86,11 @@
 	}
 
 	function onItemKeydown(e: KeyboardEvent) {
+		if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 		if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+			if (e.altKey || e.ctrlKey || e.metaKey) return;
 			e.preventDefault();
 			focusItem(nextEnabledMenuIndex(items, activeIndex, e.key));
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopPropagation();
-			close(true);
 		} else if (e.key === 'Tab') {
 			open = false; // let focus proceed naturally
 		}
@@ -100,6 +101,10 @@
 		onSelect?.(item.id);
 		close(true);
 	}
+
+	$effect(() => {
+		if (open && (disabled || activeIndex === -1)) close(!disabled);
+	});
 
 	$effect(() => {
 		if (!open) return;
@@ -141,6 +146,7 @@
 					disabled={item.disabled}
 					tabindex={i === activeIndex ? 0 : -1}
 					bind:this={itemEls[i]}
+					onfocus={() => { activeId = item.id; }}
 					onclick={() => onItemClick(item)}
 					onkeydown={onItemKeydown}
 				>

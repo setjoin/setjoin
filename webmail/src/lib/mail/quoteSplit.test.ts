@@ -58,6 +58,17 @@ describe('splitQuotedText', () => {
 		expect(splitQuotedText(text).quoted).toBeNull();
 	});
 
+	it('keeps a fresh line after a lone carriage return visible', () => {
+		const text = 'Top.\r\n> quoted\rMy answer below the quote.';
+		expect(splitQuotedText(text)).toEqual({ main: text, quoted: null });
+	});
+
+	it.each(['\r\n', '\r', '\n'])('preserves line endings inside both parts, case %#', (eol) => {
+		const main = ['First', 'Second'].join(eol);
+		const quoted = ['On Tuesday Ada wrote:', '> old', '> older', ''].join(eol);
+		expect(splitQuotedText(main + eol + eol + quoted)).toEqual({ main, quoted });
+	});
+
 	it('whole-body quote → no split', () => {
 		expect(splitQuotedText('> only\n> quote').quoted).toBeNull();
 	});

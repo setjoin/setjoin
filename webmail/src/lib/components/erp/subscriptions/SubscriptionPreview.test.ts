@@ -154,6 +154,26 @@ describe('SubscriptionPreview', () => {
 			.toEqual(['activate', 'renew', 'pause', 'resume', 'cancel']);
 	});
 
+	it('keeps the applied price and terminal cancellation independent of callback edits', async () => {
+		const { onPreview } = setup();
+		onPreview.mockImplementation(event => {
+			if (event.action === 'changePrice') {
+				Object.assign(event.next, { priceMinor: 700n });
+				Object.assign(event.proration, { adjustmentMinor: 0n });
+			} else if (event.action === 'cancel') {
+				event.next = { ...event.next, status: 'active' };
+			}
+		});
+		await draftChange();
+		await fireEvent.click(button('Change price'));
+		expect(screen.getByLabelText('New price in minor units')).toHaveValue('499');
+		expect(screen.getByRole('status')).toHaveTextContent('Last adjustment in minor units · EUR -251');
+		await fireEvent.click(button('Cancel subscription'));
+		expect(screen.getByRole('status')).toHaveTextContent('Cancelled');
+		expect(screen.getAllByRole('button')).toEqual([button('Reset preview')]);
+		expect(onPreview.mock.calls.map(([event]) => event.action)).toEqual(['changePrice', 'cancel']);
+	});
+
 	it('blocks resumption and billing at the failure limit until the balance is settled', async () => {
 		const { onPreview } = setup();
 		const live = screen.getByRole('status');

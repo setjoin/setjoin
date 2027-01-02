@@ -76,7 +76,8 @@
 	let saveError = $state('');
 
 	let fName = $state('');
-	let fPriority = $state(100);
+	let fPriority = $state('100');
+	const priorityValid = $derived(/^-?\d+$/.test(fPriority) && Number.isSafeInteger(Number(fPriority)));
 	let fEnabled = $state(true);
 	let fOverwrite = $state(false);
 	let fPrimaryTemplate = $state('');
@@ -351,7 +352,7 @@
 		if (!canWrite) return;
 		editing = null;
 		fName = '';
-		fPriority = policies.length > 0 ? Math.max(...policies.map((p) => p.priority)) + 10 : 100;
+		fPriority = String(policies.length > 0 ? Math.max(...policies.map((p) => p.priority)) + 10 : 100);
 		fEnabled = true;
 		fOverwrite = false;
 		fPrimaryTemplate = '{first_initial}{surname}@{domain}';
@@ -370,7 +371,7 @@
 		if (!canWrite || listError) return;
 		editing = p;
 		fName = p.name;
-		fPriority = p.priority;
+		fPriority = String(p.priority);
 		fEnabled = p.enabled;
 		fOverwrite = p.overwriteDirectoryAddress;
 		fPrimaryTemplate = p.primaryTemplate;
@@ -448,6 +449,7 @@
 	}
 
 	function parseAdOu(): string[] {
+		if (editing?.condAdOu && condAdOu === editing.condAdOu.join(', ')) return editing.condAdOu;
 		return condAdOu
 			.split(',')
 			.map((s) => s.trim())
@@ -467,7 +469,7 @@
 	function buildInput(): EmailAddressPolicyInput {
 		return {
 			name: fName.trim(),
-			priority: fPriority,
+			priority: Number(fPriority),
 			enabled: fEnabled,
 			overwriteDirectoryAddress: fOverwrite,
 			primaryTemplate: fPrimaryTemplate.trim(),
@@ -478,7 +480,7 @@
 	}
 
 	async function save() {
-		if (!canWrite || saving) return;
+		if (!canWrite || saving || !priorityValid) return;
 		if (!fName.trim()) { saveError = t('admin.eap.name') + ' — required'; return; }
 		if (!fPrimaryTemplate.trim()) { saveError = t('admin.eap.primary_template') + ' — required'; return; }
 		if (fOverwrite && !overwriteConfirmed) { saveError = t('admin.eap.override_warning'); return; }
@@ -717,7 +719,7 @@
 
 	// ── DR4 + DR2: apply flow ──
 	function requestApply(policyId: number | null, policy: EmailAddressPolicy | null = null) {
-		if (!canWrite || applyLocked || loading || Boolean(listError)) return;
+		if (!canWrite || saving || applyLocked || loading || Boolean(listError)) return;
 		if (policyId !== null && showEditor && editorDirty) return;
 		const targetPolicy = policy ?? (policyId !== null ? policies.find((p) => p.id === policyId) ?? null : null);
 		resetApplyMatchCount();
@@ -1186,7 +1188,7 @@
 {#if showEditor}
 <Dialog open={showEditor} wide={true} title={editing ? t('admin.eap.edit') : t('admin.eap.new_policy')} onClose={requestCloseEditor}>
 	{#snippet children()}
-		<div class="editor">
+		<fieldset class="editor" disabled={saving}>
 			{#if saveError}
 				<div class="alert alert-danger" role="alert">{saveError}</div>
 			{/if}
@@ -1198,9 +1200,9 @@
 					<Input label={t('admin.eap.name')} value={fName}
 						oninput={(e) => { fName = (e.target as HTMLInputElement).value; editorChanged('other'); }}
 						placeholder="Engineering staff" maxlength={120} />
-					<Input label={t('admin.eap.priority')} type="number" value={String(fPriority)}
+					<Input label={t('admin.eap.priority')} type="number" value={fPriority}
 						hint="Lower numbers match first"
-						oninput={(e) => { fPriority = parseInt((e.target as HTMLInputElement).value) || 0; editorChanged('other'); }} />
+						oninput={(e) => { fPriority = (e.target as HTMLInputElement).value; editorChanged('other'); }} />
 				</div>
 			</section>
 
@@ -1413,16 +1415,16 @@
 					</div>
 				{/if}
 			</section>
-		</div>
+		</fieldset>
 	{/snippet}
 	{#snippet footer()}
 		{#if editing && editorDirty}
 			<span class="apply-footer-note" role="status">{t('admin.eap.dirty_apply_blocked')}</span>
 		{/if}
 		{#if editing}
-			<Button variant="secondary" onclick={() => requestApply(editing!.id, editing)} disabled={loading || !!listError || editorDirty || applyLocked || !canWrite}>{t('admin.eap.apply_now')}</Button>
+			<Button variant="secondary" onclick={() => requestApply(editing!.id, editing)} disabled={saving || loading || !!listError || editorDirty || applyLocked || !canWrite}>{t('admin.eap.apply_now')}</Button>
 		{/if}
-		<Button variant="primary" onclick={save} disabled={saving || !canWrite}>{saving ? '…' : t('common.save')}</Button>
+		<Button variant="primary" onclick={save} disabled={saving || !priorityValid || !canWrite}>{saving ? '…' : t('common.save')}</Button>
 		<Button variant="ghost" onclick={requestCloseEditor} disabled={saving}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
@@ -1537,7 +1539,7 @@
 	:global(.apply-panel__ok) { color: var(--success-fg); }
 
 	/* Editor */
-	.editor { display: flex; flex-direction: column; gap: 18px; }
+	.editor { display: flex; flex-direction: column; gap: 18px; border: 0; margin: 0; padding: 0; min-width: 0; }
 	.grp {
 		display: flex; flex-direction: column; gap: 12px;
 		padding: 14px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md);

@@ -13,6 +13,10 @@ pub fn updated_body(name: &str) -> String {
     done(format!("{{\"display_name\":{}}}", s(name)))
 }
 
+fn profile_payload(name: &str) -> String {
+    format!("profile.update:{name}")
+}
+
 pub async fn profile_update(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -20,7 +24,7 @@ pub async fn profile_update(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
-    let env = user_envelope(user, operation, name);
+    let env = user_envelope(user, operation, &profile_payload(name));
     factory
         .run_user_write_contract_pipelined(
             user,
@@ -45,4 +49,16 @@ pub async fn quota_get(factory: &TxFactory, user: &UserPrincipal) -> Option<Stri
     Some(done(format!(
         "{{\"quotaBytes\":{quota},\"usedBytes\":{used}}}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile_payload;
+
+    #[test]
+    fn display_name_cannot_double_as_an_account_command() {
+        let command = "sessions.revoke_all";
+        assert_ne!(profile_payload(command), command);
+        assert_ne!(profile_payload(command), profile_payload("undo:5"));
+    }
 }

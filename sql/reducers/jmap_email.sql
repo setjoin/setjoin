@@ -1,20 +1,12 @@
 -- JMAP Email/* reducers (RFC 8621 §4)
 
--- jmap_email_get: return Email objects for given ids.
-CREATE OR REPLACE FUNCTION jmap_email_get(
-  p_mailbox_id BIGINT,
-  p_ids        BIGINT[],
-  p_properties TEXT[] DEFAULT NULL
-) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+-- All Email reads, including changes and deleted mail, require mayReadItems.
+-- Submission grants are independent of access to mailbox contents.
+CREATE OR REPLACE FUNCTION public.jmap_email_read_state(p_mailbox_id BIGINT)
+RETURNS BIGINT STABLE SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
-  v_actor      BIGINT := NULLIF(current_setting('app.current_user_id', true), '')::bigint;
-  v_result    JSONB := '[]'::JSONB;
-  -- messages%ROWTYPE (not RECORD): a concrete composite so it can be passed to
-  -- message_to_jmap_email(p_row messages) — a RECORD can't cast to a named type.
-  v_row       messages%ROWTYPE;
-  v_state     BIGINT;
-  v_obj       JSONB;
-  v_found     TEXT[] := ARRAY[]::TEXT[];
+  v_actor BIGINT := NULLIF(current_setting('app.current_user_id', true), '')::bigint;
+  v_state BIGINT;
 BEGIN
   -- A selected mailbox alone must not override a supplied actor or a revoked grant.
   SELECT mb.jmap_email_state INTO v_state
@@ -26,7 +18,7 @@ BEGIN
       AND ((v_actor IS NULL AND mb.user_id IS NOT NULL) OR (
         EXISTS (SELECT 1 FROM public.users u WHERE u.id = v_actor AND u.enabled)
         AND (mb.user_id = v_actor OR public.rls_mailbox_delegate_for_current_user(
-          mb.id, ARRAY['read','send_as','send_on_behalf','full_access']))
+          mb.id, ARRAY['read','full_access']))
       ))
     )
   );
@@ -34,7 +26,73 @@ BEGIN
     RAISE EXCEPTION 'Account not found'
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
   END IF;
+  RETURN v_state;
+END;
+$$ LANGUAGE plpgsql;
 
+REVOKE ALL ON FUNCTION public.jmap_email_read_state(bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_read_state(bigint) TO setjoin_app, setjoin_worker;
+
+-- An Email/set item is recoverable only when message_snooze reports a
+-- caller error. The exception block rolls back that item's effects before
+-- returning to the still-locked batch. A missing Snoozed tag also uses
+-- BZ030, but is a server fault and must abort the entire transaction.
+CREATE OR REPLACE FUNCTION public.jmap_email_set_snooze(
+  p_mailbox_id BIGINT,
+  p_message_id BIGINT,
+  p_until TIMESTAMPTZ
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_hint TEXT;
+  v_error TEXT;
+BEGIN
+  BEGIN
+    RETURN public.message_snooze(p_mailbox_id, p_message_id, p_until);
+  EXCEPTION WHEN SQLSTATE 'BZ030' OR SQLSTATE 'BZ031' THEN
+    GET STACKED DIAGNOSTICS v_hint = PG_EXCEPTION_HINT;
+    IF v_hint IS JSON OBJECT THEN
+      CASE
+        WHEN SQLSTATE = 'BZ030' AND v_hint::jsonb->>'type' = 'message_not_found' THEN
+          v_error := 'notFound';
+        WHEN SQLSTATE = 'BZ031' AND v_hint::jsonb->>'type' = 'snooze_past' THEN
+          v_error := 'invalidArguments';
+        ELSE
+          RAISE;
+      END CASE;
+    ELSE
+      RAISE;
+    END IF;
+  END;
+  RETURN jsonb_build_object('snoozed', false, 'messageId', p_message_id::text, 'type', v_error);
+END;
+$$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_email_set_snooze(bigint,bigint,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_set_snooze(bigint,bigint,timestamptz) TO setjoin_app, setjoin_worker;
+
+-- jmap_email_get: return Email objects for given ids.
+CREATE OR REPLACE FUNCTION jmap_email_get(
+  p_mailbox_id BIGINT,
+  p_ids        BIGINT[],
+  p_properties TEXT[] DEFAULT NULL
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_result    JSONB := '[]'::JSONB;
+  -- messages%ROWTYPE (not RECORD): a concrete composite so it can be passed to
+  -- message_to_jmap_email(p_row messages) — a RECORD can't cast to a named type.
+  v_row       messages%ROWTYPE;
+  v_state     BIGINT := public.jmap_email_read_state(p_mailbox_id);
+  -- Opt in only for an authenticated owner's selected mailbox. A read
+  -- grant or a mailbox-only call cannot recover a personal reply target.
+  v_reply_parent BOOLEAN := 'replyParentId' = ANY(p_properties)
+    AND p_mailbox_id = NULLIF(current_setting('app.current_mailbox_id', true), '')::bigint
+    AND EXISTS (
+      SELECT 1 FROM public.account_scope(p_mailbox_id) AS owner_scope
+      WHERE owner_scope.user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint
+    );
+  v_obj       JSONB;
+  v_found     TEXT[] := ARRAY[]::TEXT[];
+BEGIN
   FOR v_row IN
     SELECT m.*
     FROM messages m
@@ -89,6 +147,19 @@ BEGIN
         ELSE NULL
       END
     );
+    -- A replacement draft will be created with this local Email ID.
+    -- Require the stored tuple and the unambiguous create-time lookup
+    -- to select the same live message, even with duplicate wire headers.
+    IF v_reply_parent AND v_row.is_draft AND v_row.reply_parent_id > 0
+       AND v_row.reply_parent_id <> v_row.id AND NULLIF(v_row.in_reply_to, '') IS NOT NULL THEN
+      v_obj := v_obj || COALESCE((
+        SELECT jsonb_build_object('replyParentId', parent.id::text)
+        FROM public.verified_reply_parent(p_mailbox_id, v_row.reply_parent_id,
+          v_row.reply_parent_received_at, v_row.in_reply_to) AS parent
+        JOIN public.resolve_reply_parent(p_mailbox_id, to_jsonb(v_row.reply_parent_id::text)) AS resolved
+          ON (resolved.id, resolved.received_at) = (parent.id, parent.received_at)
+      ), '{}'::jsonb);
+    END IF;
     -- Property projection: when p_properties is given, keep only requested keys
     -- (id is always retained as the object identity). NULL => full object (legacy).
     -- ponytail: jsonb_each filter; upgrade to a jsonb_path_exists index if hotpath.
@@ -125,7 +196,7 @@ CREATE OR REPLACE FUNCTION jmap_email_query(
   p_limit       INT   DEFAULT 50
 ) RETURNS JSONB AS $$
 DECLARE
-  v_state       BIGINT;
+  v_state       BIGINT := public.jmap_email_read_state(p_mailbox_id);
   v_ids         TEXT[];
   v_total       INT;
   v_sql         TEXT := '';
@@ -139,13 +210,6 @@ DECLARE
   v_text        TEXT;
   v_other       BIGINT;
 BEGIN
-  SELECT jmap_email_state INTO v_state
-  FROM mailboxes WHERE id = p_mailbox_id;
-  IF v_state IS NULL THEN
-    RAISE EXCEPTION 'Account not found'
-      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
-  END IF;
-
   -- Parse filter
   IF p_filter IS NOT NULL THEN
     IF p_filter ? 'inAllMail' THEN
@@ -368,12 +432,11 @@ CREATE OR REPLACE FUNCTION jmap_email_changes(
   p_max_changes INT DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
-  v_current   BIGINT;
+  v_current   BIGINT := public.jmap_email_read_state(p_mailbox_id);
   v_since     BIGINT := p_since_state::BIGINT;
   v_oldest    BIGINT;
   v_new_state BIGINT;
-  v_count     INT    := 0;
-  v_prev_seq  BIGINT;
+  v_next_seq  BIGINT;
   v_created   BIGINT[] := '{}';
   v_updated   BIGINT[] := '{}';
   v_destroyed BIGINT[] := '{}';
@@ -382,13 +445,6 @@ DECLARE
   v_cursor_at       TIMESTAMPTZ;
   r RECORD;
 BEGIN
-  -- R1: always filter by auth-derived mailbox id
-  SELECT jmap_email_state INTO v_current FROM mailboxes WHERE id = p_mailbox_id;
-  IF v_current IS NULL THEN
-    RAISE EXCEPTION 'Account not found'
-      USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
-  END IF;
-
   IF v_since > v_current THEN
     RAISE EXCEPTION 'Cannot calculate changes'
       USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
@@ -434,18 +490,41 @@ BEGIN
 
   v_new_state := v_current;
 
-  -- Collapse per entity_id (latest op; created+destroyed cancels).
-  -- Walk in state_seq order; apply the soft cap at state_seq GROUP boundaries only
-  -- (never split a group — all ids sharing a state_seq are an atomic batch).
+  -- Charge each ID at its first appearance. Ties share a rank, so the first
+  -- excluded sequence starts only after a complete group reaches the cap.
+  -- Later updates of admitted IDs alone do not consume another page.
+  IF p_max_changes > 0 THEN
+    WITH first_seen AS (
+      SELECT MIN(state_seq) AS seq
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = 'email'
+         AND state_seq > v_since AND state_seq <= v_current
+       GROUP BY entity_id
+    ), ranked AS (
+      SELECT seq, rank() OVER (ORDER BY seq) AS first_position FROM first_seen
+    )
+    SELECT MIN(seq) INTO v_next_seq FROM ranked WHERE first_position > p_max_changes;
+
+    IF v_next_seq IS NOT NULL THEN
+      SELECT MAX(state_seq) INTO v_new_state
+        FROM jmap_changes_journal
+       WHERE mailbox_id = p_mailbox_id AND datatype = 'email'
+         AND state_seq > v_since AND state_seq < v_next_seq;
+      v_has_more := TRUE;
+    END IF;
+  END IF;
+
+  -- Collapse only the selected prefix. Updates beyond the cursor must not
+  -- move an earlier creation onto a later page.
   FOR r IN
     WITH per_id AS (
       SELECT entity_id,
              (array_agg(op ORDER BY state_seq DESC))[1] AS latest_op,
              bool_or(op = 'created')   AS had_created,
-             bool_or(op = 'destroyed') AS had_destroyed,
              MAX(state_seq)            AS max_seq
         FROM jmap_changes_journal
-       WHERE mailbox_id = p_mailbox_id AND datatype = 'email' AND state_seq > v_since AND op <> 'resync'  -- R1
+       WHERE mailbox_id = p_mailbox_id AND datatype = 'email'
+         AND state_seq > v_since AND state_seq <= v_new_state AND op <> 'resync'  -- R1
        GROUP BY entity_id
     )
     SELECT entity_id, latest_op, had_created, max_seq
@@ -457,20 +536,6 @@ BEGIN
       CONTINUE;
     END IF;
 
-    -- Soft cap: only trigger at a state_seq GROUP boundary, never mid-group.
-    -- ponytail: v_prev_seq tracks the last emitted group; crossing to a new seq
-    -- is the only legal cut point. A single oversized group is always returned
-    -- whole (first iteration: v_prev_seq IS NULL → can't be a boundary yet).
-    IF p_max_changes IS NOT NULL
-       AND v_count >= p_max_changes
-       AND v_prev_seq IS NOT NULL
-       AND r.max_seq > v_prev_seq
-    THEN
-      v_has_more  := TRUE;
-      v_new_state := v_prev_seq;  -- last fully-emitted state_seq is the new cursor
-      EXIT;
-    END IF;
-
     IF r.latest_op = 'destroyed' THEN
       v_destroyed := v_destroyed || r.entity_id;
     ELSIF r.had_created THEN
@@ -478,8 +543,6 @@ BEGIN
     ELSE
       v_updated   := v_updated   || r.entity_id;
     END IF;
-    v_count    := v_count + 1;
-    v_prev_seq := r.max_seq;
   END LOOP;
 
   RETURN jsonb_build_object(
@@ -487,9 +550,9 @@ BEGIN
     'oldState',      p_since_state,
     'newState',      v_new_state::TEXT,
     'hasMoreChanges', v_has_more,
-    'created',   COALESCE(to_jsonb(v_created),   '[]'::JSONB),
-    'updated',   COALESCE(to_jsonb(v_updated),   '[]'::JSONB),
-    'destroyed', COALESCE(to_jsonb(v_destroyed), '[]'::JSONB)
+    'created',   v_created::TEXT[],
+    'updated',   v_updated::TEXT[],
+    'destroyed', v_destroyed::TEXT[]
   );
 END;
 $$ LANGUAGE plpgsql STABLE;
@@ -710,6 +773,8 @@ BEGIN
       IF v_patch ? 'mailboxIds' OR v_has_mb_patch THEN
         DECLARE
           v_new_primary BIGINT;
+          v_added_location BIGINT;
+          v_initial_tags BIGINT[];
           v_tag_id      BIGINT;
           v_add_group   TEXT;
           v_want_tags   BIGINT[] := '{}'::BIGINT[];
@@ -739,6 +804,7 @@ BEGIN
             WHERE mt.message_id = v_id
               AND mt.received_at = v_msg_received_at
               AND m.mailbox_id = p_mailbox_id;
+            v_initial_tags := v_want_tags;
 
             IF array_length(v_patch_mb_del, 1) IS NOT NULL THEN
               SELECT COALESCE(array_agg(t), '{}'::BIGINT[])
@@ -764,6 +830,9 @@ BEGIN
               END IF;
               IF NOT (v_tag_id = ANY(v_want_tags)) THEN
                 v_want_tags := array_append(v_want_tags, v_tag_id);
+                IF v_add_group = 'location' THEN
+                  v_added_location := v_tag_id;
+                END IF;
               END IF;
             END LOOP;
           END IF;
@@ -772,11 +841,17 @@ BEGIN
            WHERE mailbox_id = p_mailbox_id AND name = 'Inbox'
              AND exclusive_group = 'location' AND id = ANY(v_want_tags);
           IF v_old_folder IS NOT NULL AND v_old_folder = ANY(v_want_tags) THEN
-            v_new_primary := v_old_folder;
+            -- Archive can promote a surviving user label. Its inverse
+            -- restores the location as the IMAP folder without losing labels.
+            v_new_primary := COALESCE(v_added_location, v_old_folder);
           ELSIF v_patch ? 'mailboxIds' THEN
             -- A return from Trash needs a new primary. Preserve the existing
             -- whole-map behavior for label-only moves and other destinations.
             v_new_primary := COALESCE(v_inbox_id, v_old_folder, v_want_tags[1]);
+          ELSIF v_old_folder IS NULL AND v_initial_tags @> v_want_tags AND v_initial_tags <@ v_want_tags THEN
+            -- A previous whole-map Archive can leave no primary. A repeated
+            -- removal must not assign one, rewrite UIDs or advance state.
+            v_new_primary := NULL;
           ELSE
             SELECT u.t INTO v_new_primary
             FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)
@@ -948,10 +1023,14 @@ BEGIN
       WHERE mailbox_id = p_mailbox_id AND id = v_id AND received_at = v_received_at;
       PERFORM public.cancel_source_reminders(p_mailbox_id, 'flag', v_id);
 
-      -- Find current primary (location) tag
-      SELECT tag_id INTO v_primary_tag
-      FROM public.message_tags
-      WHERE message_id = v_id AND received_at = v_received_at AND is_primary = TRUE
+      -- Archive and mute can leave a label primary, even alongside Trash.
+      -- Use the pre-destroy location for both the decision and the journal.
+      SELECT mt.tag_id INTO v_primary_tag
+      FROM public.message_tags mt
+      JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+      WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+        AND t.exclusive_group = 'location'
+      ORDER BY mt.is_primary DESC, mt.tag_id
       LIMIT 1;
 
       IF v_trash_id IS NOT NULL AND v_primary_tag IS DISTINCT FROM v_trash_id THEN
@@ -960,8 +1039,11 @@ BEGIN
         PERFORM public.transition_message_location(v_id, v_received_at, 'Trash', p_mailbox_id, 'user', FALSE);
       ELSE
         -- Already in Trash (or no Trash tag exists) → soft-delete
-        DELETE FROM public.message_tags
-        WHERE message_id = v_id AND received_at = v_received_at;
+        DELETE FROM public.message_tags mt
+        USING public.messages m
+        WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+          AND m.id = mt.message_id AND m.received_at = mt.received_at
+          AND m.mailbox_id = p_mailbox_id;
 
         UPDATE public.messages SET is_deleted = TRUE, deleted_at = NOW()
         WHERE id = v_id AND received_at = v_received_at
@@ -1005,7 +1087,7 @@ BEGIN
     'notDestroyed', v_notDestroyed
   );
 END;
-$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 -- jmap_email_query_deleted: list soft-deleted emails for recovery.
 CREATE OR REPLACE FUNCTION jmap_email_query_deleted(
@@ -1019,6 +1101,8 @@ DECLARE
   v_row     messages%ROWTYPE;
   v_total   INT;
 BEGIN
+  PERFORM public.jmap_email_read_state(p_mailbox_id);
+
   SELECT COUNT(*) INTO v_total
   FROM messages m
   WHERE m.mailbox_id = p_mailbox_id AND m.is_deleted;
@@ -1064,7 +1148,7 @@ GRANT EXECUTE ON FUNCTION public.jmap_email_query_deleted(bigint,integer,integer
 -- INPUT: p_ids (BIGINT[], REQUIRED) — deleted email IDs to recover
 -- SIDE EFFECTS: UPDATE messages SET is_deleted=FALSE; transition_message_location(Inbox, notify=FALSE);
 --               UPDATE mailboxes quota with check_quota() guard;
---               notify_state_change(mailbox, NULL) → push on 'tag:{mailbox_id}'
+--               one created change per success at the batch state and one push on 'tag:{mailbox_id}'
 CREATE OR REPLACE FUNCTION jmap_email_recover(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[]
@@ -1076,7 +1160,12 @@ DECLARE
   v_id            BIGINT;
   v_received_at   TIMESTAMPTZ;
   v_size_bytes    BIGINT;
+  v_imap_uid      BIGINT;
+  v_removed_tag   BIGINT;
   v_recovered_ids BIGINT[] := '{}'::BIGINT[];
+  v_removed_tags  BIGINT[] := '{}'::BIGINT[];
+  v_legacy_uids   BIGINT[] := '{}'::BIGINT[];
+  v_idx           INT;
   v_had_inbox     BOOLEAN;
 BEGIN
   -- Canonical #481 lock order (mailboxes -> messages -> message_tags).
@@ -1085,9 +1174,18 @@ BEGIN
   FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
   LOOP
     BEGIN
-      SELECT received_at, size_bytes INTO v_received_at, v_size_bytes
-      FROM messages
-      WHERE id = v_id AND mailbox_id = p_mailbox_id AND is_deleted;
+      -- The journal identifies a message by ID alone. As in purge, reject
+      -- an ID shared by two receipt times before changing either partition.
+      SELECT m.received_at, m.size_bytes, m.imap_uid
+        INTO v_received_at, v_size_bytes, v_imap_uid
+      FROM public.messages m
+      WHERE m.id = v_id AND m.mailbox_id = p_mailbox_id AND m.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM public.messages other
+          WHERE other.mailbox_id = p_mailbox_id AND other.id = v_id
+            AND other.received_at <> m.received_at
+        )
+      FOR UPDATE;
 
       IF NOT FOUND THEN
         v_notRecovered := v_notRecovered || jsonb_build_object(v_id::TEXT,
@@ -1103,16 +1201,30 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- Restore message
-      UPDATE messages SET is_deleted = FALSE, deleted_at = NULL
-      WHERE id = v_id AND received_at = v_received_at
-        AND mailbox_id = p_mailbox_id;
-
-      -- Move back to Inbox through the single location seam. Batch loop with ONE
-      -- batch-collapsed bump + precise journal rows after the loop.
+      -- A retained Inbox UID survives recovery. Only a primary location
+      -- displaced by the swap is a source folder for QRESYNC. folder_id
+      -- can mirror another label and will point at Inbox after the swap.
       v_had_inbox := public.rule_message_in_inbox(p_mailbox_id, v_id, v_received_at);
-      PERFORM transition_message_location(v_id, v_received_at, 'Inbox', p_mailbox_id, 'user', FALSE);
+      v_removed_tag := NULL;
       IF NOT v_had_inbox THEN
+        SELECT mt.tag_id INTO v_removed_tag
+        FROM public.message_tags mt
+        JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+        WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+          AND mt.is_primary AND t.exclusive_group = 'location'
+        FOR UPDATE OF mt;
+      END IF;
+
+      UPDATE public.messages SET is_deleted = FALSE, deleted_at = NULL
+      WHERE id = v_id AND received_at = v_received_at
+        AND mailbox_id = p_mailbox_id AND is_deleted;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Message recovery refused'
+          USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
+      END IF;
+
+      IF NOT v_had_inbox THEN
+        PERFORM transition_message_location(v_id, v_received_at, 'Inbox', p_mailbox_id, 'user', FALSE);
         PERFORM public.rule_rescue(p_mailbox_id, v_id, v_received_at, 'inbox');
       END IF;
 
@@ -1120,6 +1232,8 @@ BEGIN
       WHERE id = p_mailbox_id;
 
       v_recovered_ids := array_append(v_recovered_ids, v_id);
+      v_removed_tags := array_append(v_removed_tags, v_removed_tag);
+      v_legacy_uids := array_append(v_legacy_uids, v_imap_uid);
       v_recovered := v_recovered || to_jsonb(v_id::TEXT);
     EXCEPTION WHEN OTHERS THEN
       v_notRecovered := v_notRecovered || jsonb_build_object(v_id::TEXT,
@@ -1130,8 +1244,11 @@ BEGIN
   -- Batch-collapse (#554): ONE bump + N precise 'created' journal rows + ONE push (no resync sentinel).
   IF array_length(v_recovered_ids, 1) IS NOT NULL THEN
     v_new_state := bump_email_state(p_mailbox_id);
-    FOREACH v_id IN ARRAY v_recovered_ids LOOP
-      PERFORM append_email_change(p_mailbox_id, v_new_state, v_id, 'created');
+    FOR v_idx IN 1..array_length(v_recovered_ids, 1) LOOP
+      PERFORM public.append_email_change(
+        p_mailbox_id, v_new_state, v_recovered_ids[v_idx], 'created',
+        v_removed_tags[v_idx], v_legacy_uids[v_idx]
+      );
     END LOOP;
     PERFORM app_notify('tag:' || p_mailbox_id, json_build_object(
       'event', 'state_change', 'tag_id', NULL, 'state', v_new_state)::TEXT);
@@ -1154,13 +1271,8 @@ $$ LANGUAGE plpgsql;
 -- CREATE OR REPLACE would otherwise leave both overloads and make a 2-arg call
 -- ambiguous ("function is not unique"). No-op on a fresh baseline load.
 DROP FUNCTION IF EXISTS jmap_email_purge(BIGINT, BIGINT[]);
--- p_notify (DEFAULT TRUE): the JMAP purge path pushes a resync so connected
--- clients drop the ids. IMAP EXPUNGE/CLOSE pass FALSE — the message was already
--- soft-deleted (is_deleted) via a path that already emitted its 'destroyed' delta,
--- so a second resync-forcing notify here would needlessly invalidate every
--- client's Email/changes cursor. The blob-dedup + hard-delete still run; only the
--- push is suppressed (arch A8 — routing IMAP expunge through this reducer instead
--- of a raw DELETE that leaked the raw_ref blob).
+-- IMAP EXPUNGE/CLOSE pass TRUE: only physical removal retires the membership
+-- UID for QRESYNC. FALSE suppresses the batch journal and push.
 CREATE OR REPLACE FUNCTION jmap_email_purge(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[],
@@ -1176,22 +1288,29 @@ DECLARE
   v_imap_uid    BIGINT;
   v_folder_id   BIGINT;
   v_primary_tag BIGINT;
-  v_shared      INT;
   v_purged_ids  BIGINT[] := '{}'::BIGINT[];
   v_purged_tags BIGINT[] := '{}'::BIGINT[];
   v_purged_uids BIGINT[] := '{}'::BIGINT[];
+  v_hint        TEXT;
   v_idx         INT;
 BEGIN
-  -- Canonical #481 lock order (mailboxes -> messages).
+  -- Canonical #481 lock order (mailboxes -> messages -> message_tags).
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
   LOOP
     BEGIN
-      SELECT received_at, raw_ref, imap_uid, folder_id
+      -- An ID alone must identify one message in this mailbox across partitions.
+      SELECT m.received_at, m.raw_ref, m.imap_uid, m.folder_id
         INTO v_received_at, v_raw_ref, v_imap_uid, v_folder_id
-      FROM messages
-      WHERE id = v_id AND mailbox_id = p_mailbox_id AND is_deleted;
+      FROM messages m
+      WHERE m.id = v_id AND m.mailbox_id = p_mailbox_id AND m.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM messages other
+          WHERE other.mailbox_id = p_mailbox_id AND other.id = v_id
+            AND other.received_at <> m.received_at
+        )
+      FOR UPDATE;
 
       IF NOT FOUND THEN
         v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
@@ -1199,44 +1318,64 @@ BEGIN
         CONTINUE;
       END IF;
 
-      SELECT mt.tag_id INTO v_primary_tag
-      FROM message_tags mt
-      WHERE mt.message_id = v_id
-        AND mt.received_at = v_received_at
-        AND mt.is_primary = TRUE
-      LIMIT 1;
+      -- The membership trigger needs the parent's read flag and size. Remove
+      -- all labels here so the parent size trigger has nothing left to debit.
+      -- A hold or failed DELETE rolls back this entire item's subtransaction.
+      WITH removed AS (
+        DELETE FROM message_tags mt USING tags t
+        WHERE mt.message_id = v_id AND mt.received_at = v_received_at
+          AND mt.tag_id = t.id AND t.mailbox_id = p_mailbox_id
+        RETURNING mt.tag_id, mt.is_primary
+      )
+      SELECT tag_id INTO v_primary_tag FROM removed WHERE is_primary
+      ORDER BY (tag_id = v_folder_id) DESC, tag_id LIMIT 1;
 
-      -- Deduplication check: is raw_ref shared by other messages?
-      SELECT COUNT(*) INTO v_shared
-      FROM messages
-      WHERE raw_ref = v_raw_ref
-        AND mailbox_id = p_mailbox_id  -- #470: another tenant's row must not decide (existence oracle); the cleanup worker re-checks globally
-        AND (id != v_id OR received_at != v_received_at);
-
-      IF v_shared = 0 THEN
-        -- Safe to queue blob for deletion
+      -- Inline MIME has no object to collect and can exceed the hint index key limit.
+      -- Check sharing only in this mailbox (#470). The worker rechecks globally.
+      IF v_raw_ref !~ E'[\r\n]' AND NOT EXISTS (
+        SELECT 1 FROM messages
+        WHERE mailbox_id = p_mailbox_id AND raw_ref = v_raw_ref
+          AND (id != v_id OR received_at != v_received_at)
+      ) THEN
         INSERT INTO orphaned_message_blobs(raw_ref)
         VALUES (v_raw_ref)
         ON CONFLICT DO NOTHING;
       END IF;
 
-      -- Hard-delete the message row
-      DELETE FROM messages WHERE id = v_id AND received_at = v_received_at
-        AND mailbox_id = p_mailbox_id;
+      -- Never fall back to a cascade on a skipped or out-of-scope label.
+      -- A BEFORE DELETE trigger can also silently suppress the parent delete.
+      DELETE FROM messages m
+      WHERE m.id = v_id AND m.received_at = v_received_at
+        AND m.mailbox_id = p_mailbox_id AND m.is_deleted
+        AND NOT EXISTS (
+          SELECT 1 FROM message_tags mt
+          WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+        );
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Message purge refused'
+          USING ERRCODE = 'BZ020', HINT = '{"type":"message_not_found"}';
+      END IF;
 
       v_purged_ids  := array_append(v_purged_ids,  v_id);
       v_purged_tags := array_append(v_purged_tags, COALESCE(v_primary_tag, v_folder_id));
       v_purged_uids := array_append(v_purged_uids, v_imap_uid);
       v_purged := v_purged || to_jsonb(v_id::TEXT);
-    EXCEPTION WHEN OTHERS THEN
+    EXCEPTION WHEN SQLSTATE 'BZ015' THEN
+      GET STACKED DIAGNOSTICS v_hint = PG_EXCEPTION_HINT;
+      IF (CASE WHEN v_hint IS JSON OBJECT THEN v_hint::jsonb->>'type' END)
+           IS DISTINCT FROM 'litigation_hold' THEN
+        RAISE;
+      END IF;
+      v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
+        jsonb_build_object('type', 'litigation_hold'));
+    WHEN OTHERS THEN
       v_notPurged := v_notPurged || jsonb_build_object(v_id::TEXT,
         jsonb_build_object('type', 'invalidArguments', 'description', 'Purge failed'));
     END;
   END LOOP;
 
   -- Batch-collapse (#554): ONE bump + N precise 'destroyed' journal rows (with
-  -- pre-delete folder_id + imap_uid for QRESYNC VANISHED) + ONE push — unless
-  -- the caller (IMAP expunge) already notified the soft-delete.
+  -- pre-delete folder_id + imap_uid for QRESYNC VANISHED) + ONE push.
   IF p_notify AND array_length(v_purged_ids, 1) IS NOT NULL THEN
     v_new_state := bump_email_state(p_mailbox_id);
     FOR v_idx IN 1..array_length(v_purged_ids, 1) LOOP
@@ -1280,6 +1419,7 @@ DECLARE
     v_row record;
     v_raw_ref text;
     v_refs text[] := '{}';
+    v_purged integer := 0;
 BEGIN
     -- A scoped request cannot see all live raw references, even if it has
     -- accidentally been granted EXECUTE. Match the existing blob-GC boundary.
@@ -1410,7 +1550,11 @@ BEGIN
             -- Only an actual litigation-hold refusal is a successful skip.
             CONTINUE;
         END;
-        v_refs := array_append(v_refs, v_raw_ref);
+        v_purged := v_purged + 1;
+        -- Count inline MIME deletions without retaining their bodies as blob keys.
+        IF v_raw_ref !~ E'[\r\n]' THEN
+            v_refs := array_append(v_refs, v_raw_ref);
+        END IF;
     END LOOP;
 
     -- Check the whole returned set only after the last deletion. The separate
@@ -1422,7 +1566,7 @@ BEGIN
         ORDER BY r.ref
         ON CONFLICT DO NOTHING;
     END IF;
-    RETURN cardinality(v_refs);
+    RETURN v_purged;
 END;
 $$;
 

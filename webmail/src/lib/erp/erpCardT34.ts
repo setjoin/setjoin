@@ -1,3 +1,5 @@
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 // Stage-0 pure synthetic TypeScript ERP boundary model. No file or transfer is created.
 export const erpCardT34 = Object.freeze({
 	stage: 0, enabled: false, g0Status: 'no-go', liveVerification: 'pending'
@@ -99,7 +101,7 @@ function positive(value: number): boolean {
 function day(value: string): boolean {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
 	const time = Date.parse(value);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+	return Number.isFinite(time) && new SvelteDate(time).toISOString().slice(0, 10) === value;
 }
 
 function isList(value: unknown): value is readonly unknown[] {
@@ -108,7 +110,7 @@ function isList(value: unknown): value is readonly unknown[] {
 
 function uniqueIds(values: readonly string[]): boolean {
 	if (!isList(values) || !values.length) return false;
-	const seen = new Set<string>();
+	const seen = new SvelteSet<string>();
 	for (const value of values) {
 		if (!id(value) || seen.has(value)) return false;
 		seen.add(value);
@@ -215,7 +217,6 @@ export function modelErpCardT34(events: readonly ExportEvent[]) {
 	for (const event of events) {
 		if (!event || !day(event.on) || event.on < lastDay) return result('invalid-event');
 		lastDay = event.on;
-		if (outcome === 'cancelled') return result('cancelled');
 		if (event.kind === 'create') {
 			const { request, job, current } = event;
 			if (!validRequest(request)) return result('invalid-request');
@@ -244,8 +245,7 @@ export function modelErpCardT34(events: readonly ExportEvent[]) {
 		if (denied) return result(denied);
 		if (event.kind === 'cancel') {
 			if (event.jobId !== job.jobId) return result('invalid-job');
-			outcome = 'cancelled';
-			continue;
+			return result('cancelled');
 		}
 		if (event.kind !== 'generate' && event.kind !== 'download') return result('invalid-event');
 		const { file } = event;

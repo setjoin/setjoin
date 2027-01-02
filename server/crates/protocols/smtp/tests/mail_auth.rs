@@ -227,7 +227,7 @@ async fn network_dns_preserves_txt_records_and_orders_mx_by_priority() {
         proto::{
             op::{Message, ResponseCode},
             rr::{
-                rdata::{MX, TXT},
+                rdata::{A, MX, TXT},
                 Name, RData, Record, RecordType,
             },
         },
@@ -269,6 +269,7 @@ async fn network_dns_preserves_txt_records_and_orders_mx_by_priority() {
                     RData::MX(MX::new(100, Name::from_ascii("late.test.").unwrap())),
                     RData::MX(MX::new(10, Name::from_ascii("early.test.").unwrap())),
                 ],
+                ("a.smtp2.test.", RecordType::A) => vec![RData::A(A::new(192, 0, 2, 1))],
                 ("nodata.smtp2.test.", _) => vec![],
                 ("temporary.smtp2.test.", _) => {
                     reply.metadata.response_code = ResponseCode::ServFail;
@@ -299,6 +300,12 @@ async fn network_dns_preserves_txt_records_and_orders_mx_by_priority() {
     .build()
     .unwrap();
     let dns = SystemDns::from_resolver(resolver);
+    assert_eq!(dns.has_a_record("a.smtp2.test").await, Ok(true));
+    assert_eq!(dns.has_a_record("nodata.smtp2.test.").await, Ok(false));
+    assert_eq!(
+        dns.has_a_record("temporary.smtp2.test").await,
+        Err(DnsError::Temporary)
+    );
     assert_eq!(
         dns.lookup(DnsType::Txt, "utf8.smtp2.test").await.unwrap(),
         vec!["café"]

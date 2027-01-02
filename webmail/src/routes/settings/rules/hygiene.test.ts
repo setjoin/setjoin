@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import type { UserRule } from '$lib/api/rules';
-import type { RuleHealthRule } from '$lib/rules/ruleHealthDiagnostics';
+import {
+	confirmRuleHealthAction, diagnoseRuleHealth, type RuleHealthDismissal, type RuleHealthRule
+} from '$lib/rules/ruleHealthDiagnostics';
 import type { ReplayEvidence, SuggestionSubject, TriageNoiseInput } from '$lib/rules/triageNoiseCleanup';
 import { authenticated, authGeneration, user } from '$lib/stores/auth';
 import { discoveryRevision, jmapSession } from '$lib/stores/session';
@@ -56,6 +58,17 @@ function source(changes: Partial<TriageNoiseInput> = {}, rules: RuleHealthRule[]
 
 function evidence(id: number, changes: Partial<RuleHealthRule> = {}): RuleHealthRule {
 	return { scope, id, priority: id, enabled: true, stopProcessing: false, matchClasses: [], ...changes };
+}
+
+function healthSource(
+	revision: string, priority: number, dismissals: readonly RuleHealthDismissal[] = [], matches = 30
+): RuleReviewSource {
+	const input = source({}, [
+		evidence(3, { priority: 30, matchClasses: ['direct'], attribution: { rescues: 3, matches } }),
+		evidence(2, { priority, matchClasses: ['list'], history: { enabledDays: 60, matches: 0 } }),
+		evidence(1, { priority: 10, matchClasses: ['list'], stopProcessing: true })
+	]);
+	return { ...input, snapshot: { ...input.snapshot, revision, dismissals } };
 }
 
 function stored({ id, enabled, priority, stopProcessing }: RuleHealthRule): UserRule {
@@ -136,6 +149,30 @@ describe('personal rule review', () => {
 		expect(ruleReview(source({}, rows), viewer, rules.slice(0, -1))?.health).toEqual([]);
 	});
 
+	it('requires strict priority and dismisses all findings for one rule', () => {
+		const review = (input: RuleReviewSource) => ruleReview(input, viewer, input.snapshot.rules.map(stored));
+		const dead = { kind: 'dead', rule: { id: 2 }, blockers: [] };
+		const shadowed = { kind: 'shadowed', rule: { id: 2 }, blockers: [{ id: 1 }] };
+		const regret = { kind: 'high-regret', rule: { id: 3 }, blockers: [] };
+		expect(review(healthSource('v1', 10))?.health).toMatchObject([dead, regret]);
+
+		const input = healthSource('v2', 20);
+		expect(review(input)?.health).toMatchObject([dead, shadowed, regret]);
+		const finding = diagnoseRuleHealth(input.snapshot).find(item => item.ruleId === 2 && item.kind === 'dead');
+		if (!finding) throw new Error('Expected Rule 2 to be dead');
+		const selection = { finding, action: 'dismiss' } as const;
+		expect(confirmRuleHealthAction(input.snapshot, { ...selection, confirmed: false })).toBeNull();
+		const intent = confirmRuleHealthAction(input.snapshot, { ...selection, confirmed: true });
+		if (intent?.action !== 'dismiss') throw new Error('Expected a dismissal');
+		const { dismissal } = intent;
+		expect(dismissal).toStrictEqual({ scope, ruleId: 2 });
+		expect(review(healthSource('v3', 20, [dismissal]))?.health).toMatchObject([regret]);
+		expect(review(healthSource('v4', 20, [dismissal], 31))?.health).toEqual([]);
+		const foreign = { ...dismissal, scope: { ...scope, mailboxId: '502' } };
+		expect(review(healthSource('v5', 20, [foreign]))).toBeNull();
+		expect(review(healthSource('v6', 20))?.health).toMatchObject([dead, shadowed, regret]);
+	});
+
 	it('withholds health findings when the snapshot omits an enabled server or hybrid rule', () => {
 		const row = evidence(2, { history: { enabledDays: 60, matches: 0 }, matchClasses: ['list'] });
 		const earlier = stored(evidence(1, { stopProcessing: true, matchClasses: ['list'] }));
@@ -198,8 +235,8 @@ function openPage(input = source(), apps = { mail: true }) {
 	};
 	api.listRules.mockResolvedValue(input.snapshot.rules.map(stored));
 	api.replayRule.mockResolvedValue(clearReplay);
-	render(RulesPage, { props: { data: { ruleReview } } });
-	return openCleanup;
+	const { rerender } = render(RulesPage, { props: { data: { ruleReview } } });
+	return { openCleanup, rerender, ruleReview };
 }
 
 function noWrites() {
@@ -252,8 +289,29 @@ describe('rule review confirmations', () => {
 		noWrites();
 	});
 
+	const dead = ['Rule 2', 'Dead · No matches in 60 days'];
+	const shadowed = ['Rule 2', 'Shadowed · Earlier rules stop processing all matching messages.', 'Rule 1'];
+	const regret = ['Rule 3', 'High regret · 3 rescues in 30 matches'];
+	it.each([
+		{ scenario: 'a priority tie', input: healthSource('v1', 10), expected: [dead, regret] },
+		{ scenario: 'a higher-priority stop', input: healthSource('v2', 20), expected: [dead, shadowed, regret] },
+		{ scenario: 'a reloaded dismissal', input: healthSource('v3', 20, [{ scope, ruleId: 2 }]), expected: [regret] }
+	])('shows read-only Rule health evidence for $scenario', async ({ input, expected }) => {
+		const { openCleanup } = openPage(input);
+		const region = await screen.findByRole('region', { name: 'Rule health' });
+		expect(region).toBeVisible();
+		const items = within(region).getAllByRole('listitem');
+		expect(items).toHaveLength(expected.length);
+		items.forEach((item, index) => {
+			for (const text of expected[index]) expect(item).toHaveTextContent(text);
+		});
+		expect(openCleanup).not.toHaveBeenCalled();
+		expect(api.replayRule).not.toHaveBeenCalled();
+		noWrites();
+	});
+
 	it('shows diagnostic evidence without edits and dismisses only the selected suggestion after confirmation', async () => {
-		const openCleanup = openPage(source({}, [evidence(1, { history: { enabledDays: 60, matches: 0 } })]));
+		const { openCleanup } = openPage(source({}, [evidence(1, { history: { enabledDays: 60, matches: 0 } })]));
 		expect(await screen.findByRole('region', { name: 'Rule health' })).toHaveTextContent('No matches in 60 days');
 		const cancel = await choose('Suggested rules', 'Dismiss');
 		await fireEvent.click(cancel.getByRole('button', { name: 'Cancel' }));
@@ -267,7 +325,7 @@ describe('rule review confirmations', () => {
 	});
 
 	it.each(['Bundle', 'Unsubscribe'])('hands off %s only once after confirmation', async name => {
-		const openCleanup = openPage();
+		const { openCleanup } = openPage();
 		const cancel = await choose('Noise cleanup', name);
 		await fireEvent.click(cancel.getByRole('button', { name: 'Cancel' }));
 		const dialog = await choose('Noise cleanup', name);
@@ -283,7 +341,7 @@ describe('rule review confirmations', () => {
 	});
 
 	it('does not consume a rejected handoff and retires open confirmations when discovery is revoked', async () => {
-		const openCleanup = openPage();
+		const { openCleanup } = openPage();
 		openCleanup.mockReturnValueOnce(false);
 		const dialog = await choose('Noise cleanup', 'Bundle');
 		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm' }));
@@ -317,6 +375,19 @@ describe('rule review confirmations', () => {
 		expect(api.createRule).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...program, name }));
 		expect(await screen.findByRole('switch', { name })).toBeChecked();
 		expect(screen.queryByRole('region', { name: 'Suggested rules' })).toBeNull();
+	});
+
+	it('keeps a suggested draft across route data updates until its source is removed', async () => {
+		const { rerender, ruleReview } = openPage();
+		const dialog = await choose('Suggested rules', 'Review rule');
+		await rerender({ data: { ruleReview } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Confirm' }));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Edited name' } });
+		await rerender({ data: { ruleReview } });
+		expect(screen.getByLabelText('Name')).toHaveValue('Edited name');
+		await rerender({ data: {} });
+		expect(screen.queryByRole('button', { name: 'Save rule' })).toBeNull();
+		noWrites();
 	});
 
 	it('withdraws a suggested draft when the authenticated session changes', async () => {

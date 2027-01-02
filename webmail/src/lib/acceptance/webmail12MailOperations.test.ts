@@ -12,6 +12,13 @@ const saved = {
 } as const;
 
 describe('W12 T19 · draft exit before the first autosave tick', () => {
+	it('never reuses an exhausted draft revision or save attempt', () => {
+		const draft = { ...openDraft(editor), revision: Number.MAX_SAFE_INTEGER };
+		expect(updateDraft(draft, edit)).toEqual(draft);
+		const dirty = { ...updateDraft(openDraft(editor), edit), attempt: Number.MAX_SAFE_INTEGER };
+		expect(updateDraft(dirty, 'save')).toEqual(dirty);
+	});
+
 	for (const draftId of [null, 'existing']) {
 		for (const exit of ['escape', 'close'] as const) {
 			it(`protects ${draftId ?? 'new'} on ${exit} until explicit discard`, () => {
@@ -30,6 +37,17 @@ describe('W12 T19 · draft exit before the first autosave tick', () => {
 			});
 		}
 	}
+
+	it('rejects edits to draft identity and requires a receipt to close a pending save', () => {
+		const original = openDraft(editor);
+		for (const field of ['accountId', 'windowId', 'draftId']) {
+			expect(updateDraft(original, { ...edit, field: field as 'subject' })).toEqual(original);
+		}
+		const pending = updateDraft(updateDraft(updateDraft(original, edit), 'save'), 'close');
+		expect(updateDraft(pending, { ...saved, kind: 'unknown' as 'receipt' })).toEqual(pending);
+		expect(updateDraft(pending, { ...saved, savedId: 1 as unknown as string }))
+			.toMatchObject({ view: 'confirm-exit', save: 'failed', subject: edit.value });
+	});
 
 	it('keeps a failed save recoverable and closes only on the matching retry', () => {
 		const pending = updateDraft(updateDraft(openDraft(editor), edit), 'save');
@@ -89,6 +107,13 @@ describe('W12 T19 · move to Trash only', () => {
 
 	it('requires a grant and a unique destination and never invents a successful receipt', () => {
 		expect(moveToTrash(mail, target, false, ['bin'], moved).write).toBeNull();
+		for (const result of [
+			moveToTrash(mail, target, 'false' as unknown as boolean, ['bin'], moved),
+			moveToTrash(mail, target, true, 'x' as unknown as string[], moved),
+			moveToTrash(mail, target, true, [42] as unknown as string[], moved),
+		]) {
+			expect(result).toMatchObject({ outcome: 'hidden', write: null, items: mail });
+		}
 		for (const ids of [[], ['bin', 'other']]) {
 			expect(moveToTrash(mail, target, true, ids, moved).write).toBeNull();
 		}
@@ -108,6 +133,14 @@ const created = { id: 's1', name: dialog.name, query } as const;
 const response = { accountId: '42', dialogId: 'dialog', attempt: 1, created } as const;
 
 describe('W12 T20 · personal saved searches and mail navigation', () => {
+	it('stops retrying after the last distinct attempt', () => {
+		const max = Number.MAX_SAFE_INTEGER;
+		const pending = updateSearch({ ...dialog, attempt: max - 1 }, 'save');
+		const failed = updateSearch(pending, { ...response, attempt: max, created: null });
+		expect(failed).toMatchObject({ status: 'failed', attempt: max });
+		expect(updateSearch(failed, 'retry')).toEqual(failed);
+	});
+
 	it('keeps the name and raw operators through rejection, retries the save once and reopens', () => {
 		const pending = updateSearch(dialog, 'enter');
 		expect(updateSearch(pending, 'save')).toEqual(pending);
@@ -125,10 +158,14 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 	});
 
 	it('rejects mismatched rows and ignores retired dialogs and other accounts', () => {
+		expect(updateSearch(dialog, 'unknown' as 'save')).toEqual(dialog);
 		const pending = updateSearch(dialog, 'save');
 		expect(updateSearch(pending, { ...response, accountId: '7' })).toEqual(pending);
 		expect(updateSearch(pending, { ...response, dialogId: 'old' })).toEqual(pending);
-		for (const row of [{ ...created, name: 'Bob' }, { ...created, query: 'other' }, { ...created, id: '' }]) {
+		for (const row of [
+			{ ...created, name: 'Bob' }, { ...created, query: 'other' }, { ...created, id: '' },
+			{ ...created, id: 1 as unknown as string }
+		]) {
 			expect(updateSearch(pending, { ...response, created: row }).status).toBe('failed');
 		}
 		for (const event of ['cancel', 'escape'] as const) {
@@ -157,6 +194,12 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 		}
 	});
 
+	it('requires an explicit nonblank shared mailbox ID in a grant list', () => {
+		const scalar = '17' as unknown as readonly string[];
+		expect(selectMailView(320, '42', scalar, { kind: 'shared', accountId: '7' })).toBeNull();
+		expect(selectMailView(320, '42', [' '], { kind: 'shared', accountId: ' ' })).toBeNull();
+	});
+
 	it('distinguishes empty folders from filters and retains the original scope for Clear', () => {
 		for (const scope of ['inbox', 'drafts']) {
 			expect(emptyMailView(scope, '', '')).toEqual({ reason: scope, clearTo: null });
@@ -169,6 +212,7 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 		const skip = { x: 0, y: 0, width: 44, height: 44 };
 		const filter = { ...skip, x: 44 };
 		expect(usableTouchTargets(320, skip, [filter])).toBe(true);
+		expect(usableTouchTargets(320, skip, new Array<typeof filter>(1))).toBe(false);
 		expect(usableTouchTargets(88, skip, [filter])).toBe(true);
 		for (const width of [87, -1, NaN, Infinity, -Infinity]) {
 			expect(usableTouchTargets(width, skip, [filter])).toBe(false);
@@ -245,6 +289,11 @@ describe('W12 T73 · synthetic notification archive', () => {
 
 	it('refuses ambiguous locations, snooze conflicts, duplicate tag IDs and duplicate messages', () => {
 		expect(validMailTags([inbox, ...preserved])).toBe(true);
+		const incomplete = [inbox];
+		incomplete.length = 2;
+		expect(validMailTags(incomplete)).toBe(false);
+		expect(archive([{ ...target, tags: incomplete }], session, archived))
+			.toMatchObject({ outcome: 'invalid', write: null });
 		for (const tags of [
 			[inbox, trash], [inbox, ...preserved, { id: 'scheduled', role: 'scheduled' }],
 			[inbox, { id: 'i', role: null }],
@@ -256,6 +305,19 @@ describe('W12 T73 · synthetic notification archive', () => {
 		expect(archive([...mail, mail[0]], session, archived).outcome).toBe('invalid');
 	});
 
+	it('cannot establish a unique target from an incomplete mailbox snapshot', () => {
+		const items = [mail[0]];
+		items.length = 2;
+		for (const incomplete of [items, [...items]]) {
+			expect(archive(incomplete, session, archived)).toEqual({
+				items: incomplete, outcome: 'invalid', write: null, focus: '/inbox?t=m1',
+			});
+			expect(moveToTrash(incomplete, target, true, ['bin'], moved)).toEqual({
+				items: incomplete, outcome: 'invalid', write: null, focus: null,
+			});
+		}
+	});
+
 	it('does not move a non-Inbox message or resubmit an in-flight notification', () => {
 		const items = [{ ...target, tags: [trash, ...preserved] }];
 		expect(archive(items, session, archived)).toEqual({
@@ -263,6 +325,8 @@ describe('W12 T73 · synthetic notification archive', () => {
 		});
 		expect(notificationClick(mail, click, ['m1'], origin, null, null))
 			.toEqual({ items: mail, outcome: 'in-flight', write: null, focus: null });
+		expect(notificationClick(mail, click, new Array<string>(1), origin, session, archived))
+			.toEqual({ items: mail, outcome: 'invalid', write: null, focus: '/inbox?t=m1' });
 	});
 
 	it('falls back to opening mail on failed, obsolete, redirected or incomplete discovery', () => {
@@ -273,6 +337,12 @@ describe('W12 T73 · synthetic notification archive', () => {
 			{ ...session, accounts: {} }, { ...session, primaryAccounts: { [capability]: '7' } },
 			{ ...session, accounts: { '42': { ...account, isReadOnly: true } } },
 			{ ...session, accounts: { '42': { ...account, accountCapabilities: {} } } },
+			{ ...session, primaryAccounts: { [capability]: 42 as unknown as string } },
+			...['false', []].map(value => ({
+				...session, accounts: { '42': { ...account, accountCapabilities: {
+					[capability]: value as unknown as Record<string, unknown>
+				} } }
+			})),
 		];
 		for (const discovery of failures) {
 			expect(archive(mail, discovery, archived)).toEqual({
@@ -296,6 +366,18 @@ describe('W12 T73 · synthetic notification archive', () => {
 				write: 'archive', focus: '/inbox?t=m1',
 			});
 		}
+	});
+
+	it('rejects unpaired surrogates without archiving or breaking valid focus links', () => {
+		for (const event of [
+			{ action: 'open', threadId: '\uD800' }, { action: 'archive', messageId: '\uDFFF' }
+		] as const) {
+			expect(notificationClick(mail, event, [], origin, session, archived)).toEqual({
+				items: mail, outcome: 'invalid', write: null, focus: '/inbox?t=',
+			});
+		}
+		const paired = { action: 'reply', threadId: '\uD83D\uDCE8' } as const;
+		expect(notificationClick(mail, paired, [], origin, null, null).focus).toBe('/inbox?t=%F0%9F%93%A8');
 	});
 
 	it('trims message IDs before encoding focus links and leaves blank IDs empty', () => {

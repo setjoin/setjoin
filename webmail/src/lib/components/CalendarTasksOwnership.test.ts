@@ -179,8 +179,13 @@ function createHarness() {
 	function indexEvents(list: CalendarEvent[]) {
 		for (const ev of list) eventsById.set(ev.id, ev);
 	}
-	function indexTasks(list: Task[]) {
-		for (const tk of list) tasksById.set(tk.id, tk);
+	function taskPage(list: Task[], args: Record<string, unknown>) {
+		const position = Number(args.position ?? 0);
+		// The gateway falls back to 50 for out-of-range Task/query limits.
+		const limit = typeof args.limit === 'number' && args.limit > 0 && args.limit <= 256 ? args.limit : 50;
+		const rows = list.slice(position, position + limit);
+		for (const task of rows) tasksById.set(task.id, task);
+		return { accountId: '71', state: 'tk1', position, ids: rows.map(task => task.id), total: list.length };
 	}
 
 	const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -192,11 +197,11 @@ function createHarness() {
 				downloadUrl: '/blobs',
 				uploadUrl: '/blobs',
 				username: 'alice@test.local',
-				accounts: { a1: { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
+				accounts: { '71': { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
 				primaryAccounts: {
-					'urn:ietf:params:jmap:mail': 'a1',
-					'urn:ietf:params:jmap:calendar': 'a1',
-					'urn:ietf:params:jmap:tasks': 'a1',
+					'urn:ietf:params:jmap:mail': '71',
+					'urn:ietf:params:jmap:calendars': '71',
+					'urn:ietf:params:jmap:tasks': '71',
 				},
 				capabilities: { 'urn:ietf:params:jmap:core': {} },
 			});
@@ -213,7 +218,7 @@ function createHarness() {
 
 			for (const [name, args, callId] of methodCalls) {
 				if (name === 'Calendar/get') {
-					responses.push([name, { list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
+					responses.push([name, { accountId: '71', list: [{ id: 'cal1', name: 'Personal', color: '#4A90D9' }], state: 'c1' }, callId]);
 				} else if (name === 'Identity/get') {
 					responses.push([name, { list: [], state: 'i1' }, callId]);
 				} else if (name === 'Calendar/delegateList') {
@@ -222,11 +227,12 @@ function createHarness() {
 					responses.push([name, { list: [], state: 'tl1' }, callId]);
 				} else if (name === 'CalendarEvent/query') {
 					const filter = (args.filter ?? {}) as Record<string, unknown>;
+					const page = { accountId: '71', state: 'ce1', position: args.position };
 					recordedEventQueries.push(filter);
 					const auto = autoEventHandler?.(filter) ?? null;
 					if (auto !== null) {
 						indexEvents(auto);
-						responses.push([name, { ids: auto.map((e) => e.id), total: auto.length }, callId]);
+						responses.push([name, { ...page, ids: auto.map((e) => e.id), total: auto.length }, callId]);
 					} else {
 						const deferred = createDeferred<CalendarEvent[]>();
 						pendingEventQueries.push({
@@ -236,12 +242,12 @@ function createHarness() {
 						});
 						const list = await deferred.promise;
 						indexEvents(list);
-						responses.push([name, { ids: list.map((e) => e.id), total: list.length }, callId]);
+						responses.push([name, { ...page, ids: list.map((e) => e.id), total: list.length }, callId]);
 					}
 				} else if (name === 'CalendarEvent/get') {
 					const ids = (args.ids as string[]) || [];
 					const list = ids.map((id) => eventsById.get(id)).filter((e): e is CalendarEvent => Boolean(e));
-					responses.push([name, { list, state: 'ce1' }, callId]);
+					responses.push([name, { accountId: '71', list, state: 'ce1' }, callId]);
 				} else if (name === 'CalendarEvent/set') {
 					const res = eventSetHandler
 						? eventSetHandler(args)
@@ -252,8 +258,7 @@ function createHarness() {
 					recordedTaskQueries.push(filter);
 					const auto = autoTaskHandler?.(filter) ?? null;
 					if (auto !== null) {
-						indexTasks(auto);
-						responses.push([name, { ids: auto.map((t) => t.id), total: auto.length }, callId]);
+						responses.push([name, taskPage(auto, args), callId]);
 					} else {
 						const isCal = 'afterDue' in filter || 'beforeDue' in filter;
 						const deferred = createDeferred<Task[] | 'forbidden' | 'accountNotFound'>();
@@ -265,13 +270,12 @@ function createHarness() {
 						});
 						const list = await deferred.promise;
 						if (typeof list === 'string') return jmapOk([['error', { type: list }, callId]]);
-						indexTasks(list);
-						responses.push([name, { ids: list.map((t) => t.id), total: list.length }, callId]);
+						responses.push([name, taskPage(list, args), callId]);
 					}
 				} else if (name === 'Task/get') {
 					const ids = (args.ids as string[]) || [];
 					const list = ids.map((id) => tasksById.get(id)).filter((t): t is Task => Boolean(t));
-					responses.push([name, { list, state: 'tk1' }, callId]);
+					responses.push([name, { accountId: '71', list, state: 'tk1', notFound: null }, callId]);
 				} else {
 					responses.push([name, {}, callId]);
 				}
@@ -386,6 +390,25 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		h.setAutoTasks(() => [{ ...JUNE_TASK, ...change }]);
 		await refresh(2);
 		await waitFor(() => expect(screen.queryByText(JUNE_TASK.title)).toBeNull());
+	});
+
+	it('shows an open deadline after a full page of completed tasks without replacing the board', async () => {
+		const h = createHarness();
+		h.setAutoEvents(() => []);
+		const completed = Array.from({ length: 256 }, (_, i): Task => ({
+			...JUNE_TASK, id: String(i + 1), status: 'completed', title: 'Finished task',
+		}));
+		h.setAutoTasks(() => [...completed, JUNE_TASK]);
+		tasksStore.set([BOARD_TASK]);
+
+		render(CalendarApp);
+
+		await screen.findByText(JUNE_TASK.title);
+		expect(screen.queryByText('Finished task')).toBeNull();
+		expect(h.recordedTaskQueries).toHaveLength(2);
+		expect(h.recordedTaskQueries[0]).toMatchObject({ afterDue: expect.any(String), beforeDue: expect.any(String) });
+		expect(h.recordedTaskQueries[1]).toEqual(h.recordedTaskQueries[0]);
+		expect(get(tasksStore)).toEqual([BOARD_TASK]);
 	});
 
 	it('refreshes calendar deadlines on a task-only wakeup', async () => {

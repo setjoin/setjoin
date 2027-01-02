@@ -73,16 +73,24 @@ async fn read_greeting(stream: &mut TcpStream) -> String {
 async fn cleanup(owner: &tokio_postgres::Client) {
     owner
         .batch_execute(&format!(
-            "SET session_replication_role = replica;
+            "BEGIN;
+             SET LOCAL session_replication_role = replica;
              DELETE FROM mailbox_audit_log WHERE mailbox_id = {MAILBOX_ID};
              DELETE FROM auth_event_log WHERE user_id = {USER_ID} OR email = '{EMAIL}';
-             RESET session_replication_role;
+             DELETE FROM recoverable_item_versions h USING mailboxes mb
+              WHERE h.mailbox_id = {MAILBOX_ID} AND h.user_id = {USER_ID}
+                AND mb.id = h.mailbox_id AND mb.domain_id = h.tenant_id AND mb.email = '{EMAIL}';
+             SET LOCAL session_replication_role = origin;
              DELETE FROM jmap_changes_journal WHERE mailbox_id = {MAILBOX_ID};
+             DELETE FROM message_retention_tags r USING messages m
+              WHERE m.mailbox_id = {MAILBOX_ID} AND (r.message_id,r.received_at) = (m.id,m.received_at);
+             UPDATE messages SET held = FALSE WHERE mailbox_id = {MAILBOX_ID} AND held;
              DELETE FROM messages WHERE mailbox_id = {MAILBOX_ID};
              DELETE FROM tags WHERE mailbox_id = {MAILBOX_ID};
              DELETE FROM mailboxes WHERE id = {MAILBOX_ID};
              DELETE FROM users WHERE id = {USER_ID};
-             DELETE FROM domains WHERE name = '{DOMAIN}';"
+             DELETE FROM domains WHERE name = '{DOMAIN}';
+             COMMIT;"
         ))
         .await
         .unwrap();
@@ -197,6 +205,40 @@ async fn email_state(owner: &tokio_postgres::Client) -> i64 {
 
 fn modseq_of(state: i64) -> i64 {
     state + 1
+}
+
+// Only the second delivery is due for purge. Keep the other deliveries under
+// their real policies and never overwrite a different policy on conflict.
+async fn expire_second_delivery(owner: &tokio_postgres::Client, id: i64) {
+    let n = owner
+        .execute(
+            "INSERT INTO message_retention_tags AS r (message_id, received_at, policy_id, expires_at)
+             SELECT m.id, m.received_at, p.id, now() - interval '1 day'
+               FROM messages m JOIN retention_policies p
+                 ON p.is_default AND p.domain_id IS NULL AND p.action = 'delete'
+              WHERE m.mailbox_id = $1 AND m.id = $2 AND m.raw_ref = 'raw-554-2'
+             ON CONFLICT (message_id, received_at) DO UPDATE SET expires_at = excluded.expires_at
+              WHERE r.policy_id = excluded.policy_id
+                AND EXISTS (SELECT 1 FROM messages m WHERE m.mailbox_id = $1 AND m.id = $2
+                             AND (m.id, m.received_at) = (r.message_id, r.received_at))",
+            &[&MAILBOX_ID, &id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "expire the exact second delivery in this fixture");
+}
+
+fn created_id(delta: &serde_json::Value) -> i64 {
+    let id = delta["created"][0]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert!(id > 0);
+    assert_eq!(delta["created"], serde_json::json!([id.to_string()]));
+    assert_eq!(delta["updated"], serde_json::json!([]));
+    assert_eq!(delta["destroyed"], serde_json::json!([]));
+    id
 }
 
 async fn jmap_changes(owner: &tokio_postgres::Client, since: i64) -> serde_json::Value {
@@ -383,9 +425,27 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     );
 
     let srch = send_cmd(&mut conn, &format!("a7 UID SEARCH MODSEQ {ms1}\r\n"), "a7").await;
-    assert!(
-        srch.contains(&format!("ALL {u1} MODSEQ {ms1}")),
-        "UID SEARCH MODSEQ mismatch: {srch}"
+    assert_eq!(
+        srch,
+        format!("* SEARCH {u1} (MODSEQ {ms1})\r\na7 OK SEARCH completed\r\n")
+    );
+    assert_eq!(
+        send_cmd(
+            &mut conn,
+            &format!("a7b UID SEARCH RETURN () MODSEQ {ms1}\r\n"),
+            "a7b"
+        )
+        .await,
+        format!("* ESEARCH (TAG \"a7b\") UID ALL {u1} MODSEQ {ms1}\r\na7b OK SEARCH completed\r\n")
+    );
+    assert_eq!(
+        send_cmd(
+            &mut conn,
+            &format!("a7c SEARCH MODSEQ {}\r\n", ms1 + 1),
+            "a7c"
+        )
+        .await,
+        "* SEARCH\r\na7c OK SEARCH completed\r\n"
     );
 
     // 5. Conditional UID STORE ... (UNCHANGEDSINCE ms0) MUST fail with [MODIFIED u1]
@@ -423,7 +483,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         "STORE reply must carry new MODSEQ ({ms2}): {cstore_ok}"
     );
     let jdelta1 = jmap_changes(owner, state1).await;
-    assert_eq!(jdelta1["updated"], serde_json::json!([m1]));
+    assert_eq!(jdelta1["updated"], serde_json::json!([m1.to_string()]));
     assert_eq!(jdelta1["newState"], state2.to_string());
 
     // 7. IMAP APPEND surfaces as exact 'created' in jmap_email_changes (no BZ011).
@@ -441,13 +501,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     let state3 = email_state(owner).await;
     assert_eq!(state3, state2 + 1);
     let jdelta2 = jmap_changes(owner, state2).await;
-    let created_arr = jdelta2["created"].as_array().unwrap();
-    assert_eq!(
-        created_arr.len(),
-        1,
-        "APPEND must record 1 created id: {jdelta2}"
-    );
-    let m3 = created_arr[0].as_i64().unwrap();
+    let m3 = created_id(&jdelta2);
     let u3: i64 = owner
         .query_one(
             "SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1",
@@ -465,10 +519,34 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     )
     .await;
     assert!(cpy.contains("a11 OK COPY completed"), "COPY failed: {cpy}");
+    assert!(
+        cpy.contains(&format!("* OK [COPYUID 554002 {u3} 1]")),
+        "{cpy}"
+    );
+    assert!(
+        !cpy.contains("VANISHED") && !cpy.contains("EXPUNGE"),
+        "{cpy}"
+    );
     let state4 = email_state(owner).await;
     assert_eq!(state4, state3 + 1);
     let jdelta3 = jmap_changes(owner, state3).await;
-    assert_eq!(jdelta3["updated"], serde_json::json!([m3]));
+    let copied = created_id(&jdelta3);
+    assert_ne!(copied, m3);
+    let row = owner
+        .query_one(
+            "SELECT dst.imap_modseq, src.imap_modseq
+               FROM messages dst JOIN messages src ON src.mailbox_id = dst.mailbox_id
+                AND src.id = $2 AND src.received_at = dst.received_at AND src.raw_ref = dst.raw_ref
+               JOIN tags t ON t.id = dst.folder_id AND t.mailbox_id = dst.mailbox_id AND t.name = 'Archive554'
+               JOIN message_tags mt ON mt.tag_id = t.id AND mt.is_primary AND mt.imap_uid = 1
+                AND (mt.message_id, mt.received_at) = (dst.id, dst.received_at)
+              WHERE dst.mailbox_id = $1 AND dst.id = $3",
+            &[&MAILBOX_ID, &m3, &copied],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), modseq_of(state4));
+    assert_eq!(row.get::<_, i64>(1), modseq_of(state3));
 
     // Append one more message and UID MOVE it to Trash -> surfaces as 'updated' in JMAP
     // and as VANISHED (EARLIER) from Inbox in QRESYNC.
@@ -484,9 +562,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     );
     let state4a = email_state(owner).await;
     let ms4a = modseq_of(state4a);
-    let m4 = jmap_changes(owner, state4).await["created"][0]
-        .as_i64()
-        .unwrap();
+    let m4 = created_id(&jmap_changes(owner, state4).await);
     let u4: i64 = owner
         .query_one(
             "SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1",
@@ -506,12 +582,13 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     let ms4b = modseq_of(state4b);
     assert_eq!(
         jmap_changes(owner, state4a).await["updated"],
-        serde_json::json!([m4])
+        serde_json::json!([m4.to_string()])
     );
 
     // 9. IMAP UID STORE \Deleted + EXPUNGE: unexpunged \Deleted is NOT vanished until
     //    EXPUNGE; EXPUNGE purges m2, bumps state to state6, emits * VANISHED + [HIGHESTMODSEQ],
     //    and surfaces as 'destroyed' in jmap_email_changes & QRESYNC even after hard DELETE!
+    expire_second_delivery(owner, m2).await;
     let mark_del = send_cmd(
         &mut conn,
         &format!("a12 UID STORE {u2} +FLAGS.SILENT (\\Deleted)\r\n"),
@@ -561,7 +638,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     assert_eq!(exists_m2, 0, "EXPUNGE must hard-delete m2");
 
     let jdelta4 = jmap_changes(owner, state4b).await;
-    assert_eq!(jdelta4["destroyed"], serde_json::json!([m2]));
+    assert_eq!(jdelta4["destroyed"], serde_json::json!([m2.to_string()]));
 
     // UID FETCH ... (CHANGEDSINCE ms4a VANISHED) reports BOTH moved u4 and expunged u2!
     let f_van = send_cmd(
@@ -577,6 +654,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         "UID FETCH CHANGEDSINCE VANISHED must report {u2} and {u4}: {f_van}"
     );
 
+    // Only FETCH items that need a header should touch the subject column.
     // A NULL subject is valid, an incompatible database column type is not.
     owner
         .batch_execute(
@@ -585,9 +663,15 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         )
         .await
         .expect("install incompatible fetch column");
+    let flags_only = send_cmd(
+        &mut conn,
+        &format!("f0a UID FETCH 1:* (FLAGS MODSEQ) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
+        "f0a",
+    )
+    .await;
     let bad_row = send_cmd(
         &mut conn,
-        &format!("f0 UID FETCH 1:* (FLAGS MODSEQ) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
+        &format!("f0 UID FETCH 1:* (FLAGS MODSEQ ENVELOPE) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
         "f0",
     )
     .await;
@@ -598,6 +682,16 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         )
         .await
         .expect("restore fetch column");
+    assert_eq!(
+        flags_only,
+        format!(
+            "* VANISHED (EARLIER) {u2},{u4}\r\n\
+             * 1 FETCH (UID {u1} FLAGS (\\Seen \\Flagged) MODSEQ ({ms2}))\r\n\
+             * 2 FETCH (UID {u3} FLAGS (\\Seen) MODSEQ ({}))\r\n\
+             f0a OK FETCH completed\r\n",
+            modseq_of(state3)
+        )
+    );
     assert_eq!(bad_row, "f0 NO Server error\r\n");
 
     // The reader must discard the entire snapshot when a later vanished UID is invalid.
@@ -607,7 +701,10 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
                  RENAME TO saved_vanished;
                CREATE FUNCTION public.imap_vanished_uids_since(bigint,bigint,bigint,boolean,bigint[])
                  RETURNS jsonb LANGUAGE sql STABLE AS $$
-                 SELECT '{"resyncRequired":false,"vanished":[1,"invalid"]}'::jsonb $$"#,
+                 SELECT CASE WHEN $5 IS NULL
+                   THEN '{"resyncRequired":false,"vanished":[1,"invalid"]}'::jsonb
+                   ELSE '{"resyncRequired":false,"vanished":[1,4294967296]}'::jsonb
+                 END $$"#,
         )
         .await
         .expect("install malformed delta in isolated database");
@@ -615,6 +712,13 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         &mut conn,
         &format!("f1 UID FETCH 1:* (FLAGS MODSEQ) (CHANGEDSINCE {ms1} VANISHED)\r\n"),
         "f1",
+    )
+    .await;
+    // Validate the whole payload before filtering to the requested UIDs.
+    let overflow = send_cmd(
+        &mut conn,
+        &format!("f1b UID FETCH 1:2 FLAGS (CHANGEDSINCE {ms1} VANISHED)\r\n"),
+        "f1b",
     )
     .await;
     let bad_select = send_cmd(
@@ -632,6 +736,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         .await
         .expect("restore vanished delta");
     assert_eq!(bad_fetch, "f1 NO Server error\r\n");
+    assert_eq!(overflow, "f1b NO Server error\r\n");
     assert_eq!(
         bad_select,
         "* OK [CLOSED] Previous mailbox closed\r\nf2 NO Server error\r\n"
@@ -925,6 +1030,7 @@ async fn run_edge_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     //    VANISHED, OR emit [HIGHESTMODSEQ ...] (RFC 7162 §6)!
     let sel_hold = send_cmd(&mut conn, "e15 SELECT INBOX\r\n", "e15").await;
     assert!(sel_hold.contains("e15 OK [READ-WRITE]"), "{sel_hold}");
+    expire_second_delivery(owner, m2).await;
     owner
         .execute(
             "UPDATE messages SET held = TRUE WHERE id = $1 AND mailbox_id = $2",
@@ -957,6 +1063,17 @@ async fn run_edge_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         held_still_exists, 1,
         "litigation-held message must survive EXPUNGE"
     );
+    let captured: bool = owner
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM recoverable_item_versions h
+              WHERE h.mailbox_id = $1 AND h.user_id = $2 AND h.message_id = $3
+                AND h.folder = 'Deletions' AND h.raw_ref = 'raw-554-2')",
+            &[&MAILBOX_ID, &USER_ID, &m2],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(captured, "the hold preserves the pre-deletion version");
 
     // Release hold so we can also prove:
     //   (a) Self-MOVE (INBOX -> INBOX) does NOT emit * VANISHED / * <seq> EXPUNGE

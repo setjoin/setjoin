@@ -1,3 +1,4 @@
+import { SvelteDate } from 'svelte/reactivity';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { v030CompanyTx, type V030Routes } from '$lib/api/erp/v030CompanyTx';
 import {
@@ -45,11 +46,11 @@ const sequence: DocumentSequence = {
 	companyId: north.companyId, series: 'INV', lastNumber: 41, asOfMs: Date.UTC(2026, 4, 1)
 };
 const accounting = createV031AccountingClient(routes);
-const send = vi.mocked(typedFetch);
+const send = vi.mocked(httpRequest);
 
 beforeEach(() => {
 	vi.mocked(httpRequest).mockReset();
-	send.mockReset();
+	vi.mocked(typedFetch).mockReset();
 });
 
 describe('ERP partner and document numbering scope (#1939)', () => {
@@ -60,7 +61,7 @@ describe('ERP partner and document numbering scope (#1939)', () => {
 		const roles = await client.companyTxEnter(north);
 		const member = { ...north, subjectId: 'member' };
 		const snapshot: ErpShellSnapshot = {
-			enabled: true, asOf: new Date(sequence.asOfMs).toISOString(),
+			enabled: true, asOf: new SvelteDate(sequence.asOfMs).toISOString(),
 			session: { ...member, companyName: 'North', guest: false },
 			bindings: roles.map(role => ({ ...member, role, active: true }))
 		};
@@ -80,7 +81,7 @@ describe('ERP partner and document numbering scope (#1939)', () => {
 			const start = send.mock.calls.length;
 			const party = { ...partyRequest, ...scope };
 			const next = { ...scope, seriesKey: sequence.series };
-			send.mockResolvedValueOnce('7').mockResolvedValueOnce('000001');
+			send.mockResolvedValueOnce(Response.json('7')).mockResolvedValueOnce(Response.json('000001'));
 			await expect(accounting.partyCreate(party, { enabled: true })).resolves.toBe('7');
 			await expect(accounting.sequenceNext(next, { enabled: true })).resolves.toBe('000001');
 
@@ -99,7 +100,7 @@ describe('ERP partner and document numbering scope (#1939)', () => {
 	it('rejects a party ID and a formatted number that arrive after a company switch', async () => {
 		let current = north;
 		const options = { enabled: true, stillCurrent: () => current.companyId === north.companyId };
-		send.mockResolvedValueOnce('7').mockResolvedValueOnce('000042');
+		send.mockResolvedValueOnce(Response.json('7')).mockResolvedValueOnce(Response.json('000042'));
 		const pendingParty = accounting.partyCreate(partyRequest, options);
 		const pendingNumber = accounting.sequenceNext({ ...north, seriesKey: sequence.series }, options);
 		const guards = () => send.mock.calls.map(([, request]) => request?.stillCurrent?.());

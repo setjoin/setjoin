@@ -358,6 +358,57 @@ async fn handle_extract_item(
     Ok(())
 }
 
+// A worker can be dropped at any await. Stop its watcher and signal any
+// remaining engine work even when the normal settlement path never runs.
+struct SearchLeaseMonitor {
+    work: Arc<AtomicBool>,
+    leader: Option<Arc<AtomicBool>>,
+    cancelled: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl SearchLeaseMonitor {
+    fn spawn(work: Arc<AtomicBool>, leader: Option<Arc<AtomicBool>>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(Self::lost(&work, leader.as_deref())));
+        let flag = Arc::clone(&cancelled);
+        let heartbeat = Arc::clone(&work);
+        let leadership = leader.clone();
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if Self::lost(&heartbeat, leadership.as_deref()) {
+                    flag.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        });
+        Self {
+            work,
+            leader,
+            cancelled,
+            handle,
+        }
+    }
+
+    fn lost(work: &AtomicBool, leader: Option<&AtomicBool>) -> bool {
+        work.load(Ordering::Acquire) || leader.is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    // Settlement cannot wait for the next poll to observe demotion.
+    fn is_lost(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || Self::lost(&self.work, self.leader.as_deref())
+    }
+}
+
+impl Drop for SearchLeaseMonitor {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.handle.abort();
+    }
+}
+
 /// Durable `WorkQueue` consumer for `"search.index_batch"`.
 pub struct SearchIndexConsumer<E, S>
 where
@@ -518,44 +569,20 @@ where
             self.lease_secs,
         );
 
-        let combined_lost = Arc::new(AtomicBool::new(false));
-        let hb_flag = Arc::clone(hb.lease_lost_flag());
-        let leader_flag = self.leader_lost.clone();
-        let combined_watch = Arc::clone(&combined_lost);
-        let monitor_handle = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(50));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if hb_flag.load(Ordering::Acquire)
-                    || leader_flag
-                        .as_deref()
-                        .is_some_and(|f| f.load(Ordering::Acquire))
-                {
-                    combined_watch.store(true, Ordering::Release);
-                    return;
-                }
-            }
-        });
-        if self
-            .leader_lost
-            .as_deref()
-            .is_some_and(|f| f.load(Ordering::Acquire))
-        {
-            combined_lost.store(true, Ordering::Release);
+        let work = Arc::clone(hb.lease_lost_flag());
+        let monitor = SearchLeaseMonitor::spawn(work, self.leader_lost.clone());
+        if monitor.is_lost() {
+            return Ok(());
         }
-
         let db = WorkerPoolSearchDb::new(queue.pool().clone());
         let batch_res = pipeline
-            .run_batch_cancellable(&payload, Some(Arc::clone(&combined_lost)))
+            .run_batch_cancellable(&payload, Some(Arc::clone(&monitor.cancelled)))
             .await;
-        monitor_handle.abort();
-        let lost_now = hb.is_lease_lost() || combined_lost.load(Ordering::Acquire);
+        if monitor.is_lost() {
+            return Ok(());
+        }
         match batch_res {
             Ok(summary) => {
-                if lost_now {
-                    return Ok(());
-                }
                 if let Some(fence) = &self.freshness {
                     for (corpus, remaining) in &summary.remaining_dirty {
                         fence.set_watermark(*corpus, summary.generation, *remaining);
@@ -576,7 +603,7 @@ where
                         )
                         .await?;
                 }
-                if hb.is_lease_lost() {
+                if monitor.is_lost() {
                     return Ok(());
                 }
                 let _ = queue
@@ -600,9 +627,6 @@ where
                 }
             }
             Err(err) => {
-                if hb.is_lease_lost() {
-                    return Ok(());
-                }
                 let delay = self.backoff.jittered_delay(item.attempts);
                 let _ = queue
                     .fail_transient(
@@ -821,37 +845,17 @@ where
             worker_id.to_owned(),
             self.lease_secs,
         );
-        let combined_lost = Arc::new(AtomicBool::new(
-            self.leader_lost
-                .as_deref()
-                .is_some_and(|f| f.load(Ordering::Acquire)),
-        ));
-        let hb_flag = Arc::clone(hb.lease_lost_flag());
-        let leader_flag = self.leader_lost.clone();
-        let watch = Arc::clone(&combined_lost);
-        let mon = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(50));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                if hb_flag.load(Ordering::Acquire)
-                    || leader_flag
-                        .as_deref()
-                        .is_some_and(|f| f.load(Ordering::Acquire))
-                {
-                    watch.store(true, Ordering::Release);
-                    return;
-                }
-            }
-        });
-
+        let work = Arc::clone(hb.lease_lost_flag());
+        let monitor = SearchLeaseMonitor::spawn(work, self.leader_lost.clone());
+        if monitor.is_lost() {
+            return Ok(());
+        }
         let _ = self.engine.reload_if_disk_epoch_advanced();
         let res = self
             .engine
-            .evict_and_compact_checked(&keys, Some(Arc::clone(&combined_lost)))
+            .evict_and_compact_checked(&keys, Some(Arc::clone(&monitor.cancelled)))
             .await;
-        mon.abort();
-        if hb.is_lease_lost() || combined_lost.load(Ordering::Acquire) {
+        if monitor.is_lost() {
             return Ok(());
         }
 
@@ -1092,6 +1096,35 @@ where
     poll_interval: Duration,
 }
 
+async fn next_leader_renewal(
+    tick: &mut tokio::time::Interval,
+    deadline: tokio::time::Instant,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::time::Instant> {
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        _ = shutdown.cancelled() => {
+            // Stop renewing, but fence a slow drain if it outlives the lease.
+            tokio::time::sleep_until(deadline).await;
+            None
+        }
+        _ = tick.tick() => Some(tokio::time::Instant::now()),
+    }
+}
+
+async fn renew_before_deadline<T>(
+    deadline: tokio::time::Instant,
+    heartbeat: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    let result = tokio::time::timeout_at(deadline, heartbeat).await.ok()?;
+    // A ready heartbeat can win the timeout poll after a delayed wake-up.
+    (tokio::time::Instant::now() < deadline).then_some(result)
+}
+
 impl<E, S> SearchLeaderElector<E, S>
 where
     E: SearchEngine + SearchIndexer + Send + Sync + 'static,
@@ -1231,7 +1264,8 @@ where
             let hb_node = ctx.node_id.clone();
             let hb_lease_secs = self.lease_secs;
             let hb_cancel = ctx.cancel.clone();
-            let hb_handle = tokio::spawn(async move {
+            let mut heartbeat = JoinSet::new();
+            heartbeat.spawn(async move {
                 let mut tick = tokio::time::interval(retry_interval);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await;
@@ -1240,10 +1274,8 @@ where
                         .lock()
                         .map(|g| *g)
                         .unwrap_or_else(|_| tokio::time::Instant::now());
-                    tokio::select! {
-                        biased;
-                        _ = hb_cancel.cancelled() => return,
-                        _ = tokio::time::sleep_until(current_deadline) => {
+                    match next_leader_renewal(&mut tick, current_deadline, &hb_cancel).await {
+                        None => {
                             // Local lease TTL expired without a successful renewal -> demote immediately!
                             Self::mark_demoted(
                                 &hb_lost,
@@ -1252,25 +1284,13 @@ where
                             );
                             return;
                         }
-                        _ = tick.tick() => {
-                            let renew_started = tokio::time::Instant::now();
-                            let remaining = current_deadline.saturating_duration_since(renew_started);
-                            if remaining.is_zero() {
-                                Self::mark_demoted(
-                                    &hb_lost,
-                                    hb_gate.as_deref(),
-                                    hb_freshness.as_deref(),
-                                );
-                                return;
-                            }
+                        Some(renew_started) => {
                             let (epoch, generation) = match hb_engine.health() {
                                 EngineHealth::Healthy { epoch, generation } => (epoch, generation),
                                 _ => (0, 0),
                             };
-                            // Bound the DB heartbeat call strictly by `remaining` so a hung
-                            // connection during network partition can NEVER block demotion past deadline.
-                            let hb_res = tokio::time::timeout(
-                                remaining,
+                            let hb_res = renew_before_deadline(
+                                current_deadline,
                                 heartbeat_search_leader(
                                     &hb_db,
                                     &hb_node,
@@ -1282,7 +1302,7 @@ where
                             )
                             .await;
                             match hb_res {
-                                Ok(Ok(true)) => {
+                                Some(Ok(true)) => {
                                     let next_deadline = renew_started + safe_lease_window;
                                     if let Ok(mut g) = hb_deadline.lock() {
                                         *g = next_deadline;
@@ -1301,7 +1321,7 @@ where
                                         gate.set_active_for(next_rem);
                                     }
                                 }
-                                Ok(Ok(false)) | Err(_) => {
+                                Some(Ok(false)) | None => {
                                     Self::mark_demoted(
                                         &hb_lost,
                                         hb_gate.as_deref(),
@@ -1309,7 +1329,7 @@ where
                                     );
                                     return;
                                 }
-                                Ok(Err(err)) => {
+                                Some(Err(err)) => {
                                     eprintln!("search-leader-elector: heartbeat error: {err}");
                                     if tokio::time::Instant::now() >= current_deadline {
                                         Self::mark_demoted(
@@ -1370,6 +1390,9 @@ where
                         eprintln!("search-purge-consumer: drain error: {err}");
                     }
                 }
+                if ctx.cancel.is_cancelled() || leader_lost.load(Ordering::Acquire) {
+                    break;
+                }
                 match index_consumer
                     .drain_once(&ctx.work_queue, &ctx.node_id, Some(&ctx.safe_leases))
                     .await
@@ -1428,7 +1451,7 @@ where
                 }
             }
 
-            hb_handle.abort();
+            heartbeat.shutdown().await;
             let was_active = !leader_lost.load(Ordering::Acquire);
             Self::mark_demoted(
                 &leader_lost,
@@ -1441,5 +1464,77 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn leader_renewal_cannot_outlive_the_original_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(
+            renew_before_deadline(deadline, async { true }).await,
+            Some(true)
+        );
+
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let renewal = renew_before_deadline(deadline, receive);
+        tokio::pin!(renewal);
+        assert!(futures_util::poll!(&mut renewal).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(send.send(true).is_ok());
+        assert!(renewal.await.is_none());
+
+        let mut started = false;
+        let expired = renew_before_deadline(deadline, async { started = true }).await;
+        assert!(expired.is_none());
+        assert!(!started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_renewals_but_still_signals_leader_expiry() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        assert!(next_leader_renewal(&mut tick, deadline, &shutdown)
+            .await
+            .is_some());
+        shutdown.cancel();
+        let renewal = next_leader_renewal(&mut tick, deadline, &shutdown);
+        let result = tokio::time::timeout_at(deadline + Duration::from_secs(1), renewal).await;
+        assert!(matches!(result, Ok(None)));
+        assert!(tokio::time::Instant::now() >= deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settlement_observes_lease_loss_before_the_next_poll() {
+        for demote in [true, false] {
+            let work = Arc::new(AtomicBool::new(false));
+            let leader = Arc::new(AtomicBool::new(false));
+            let monitor = SearchLeaseMonitor::spawn(work.clone(), Some(leader.clone()));
+            assert!(!monitor.is_lost());
+            let lost = if demote { leader } else { work };
+            lost.store(true, Ordering::Release);
+            assert!(!monitor.cancelled.load(Ordering::Acquire));
+            assert!(monitor.is_lost());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_search_worker_cancels_engine_and_stops_monitor() {
+        let work = Arc::new(AtomicBool::new(false));
+        let monitor = SearchLeaseMonitor::spawn(work.clone(), None);
+        let cancelled = Arc::clone(&monitor.cancelled);
+        let handle = monitor.handle.abort_handle();
+        tokio::task::yield_now().await;
+        assert!(!cancelled.load(Ordering::Acquire));
+        drop(monitor);
+        assert!(cancelled.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(handle.is_finished());
+        assert_eq!(Arc::strong_count(&work), 1);
     }
 }

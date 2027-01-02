@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'svelte';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -11,6 +12,7 @@ import en from '$lib/i18n/en';
 const mocks = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
 	return {
+		scopedAgentAudit: writable<{query: boolean; export: boolean; accessOnly: boolean} | null>(null),
 		adminPermissions: writable<string[]>([
 			'roles.manage',
 			'system.config',
@@ -40,6 +42,7 @@ vi.mock('$lib/stores/auth', async (importOriginal) => {
 	return {
 		...actual,
 		adminPermissions: mocks.adminPermissions,
+		scopedAgentAudit: mocks.scopedAgentAudit,
 		hasPermission: mocks.hasPermission,
 	};
 });
@@ -293,6 +296,7 @@ describe('/admin/agent-access governance page', () => {
 		sessionStorage.clear();
 		user.set({ email: ADMIN_A_EMAIL, isAdmin: true, hasMailbox: true });
 		jmapSession.set(null);
+		mocks.scopedAgentAudit.set(null);
 		mocks.adminPermissions.set([
 			'roles.manage',
 			'system.config',
@@ -348,6 +352,244 @@ describe('/admin/agent-access governance page', () => {
 		render(AgentAccessAdminPage);
 
 		expect(screen.queryByRole('tablist')).toBeNull();
+		expect(mocks.adminGetAgentOverview).not.toHaveBeenCalled();
+	});
+
+	it.each(['overview', 'clients', 'grants', 'audit'])(
+		'opens only Audit for a scoped reader restoring %s and retries the same query',
+		async (tab) => {
+			mocks.adminPermissions.set([]);
+			mocks.scopedAgentAudit.set({ query: true, export: false, accessOnly: true });
+			sessionStorage.setItem(uiStateKey(), JSON.stringify(persistedState({
+				tab, appliedAuditQuery: 'mail', appliedAuditOutcome: 'denied', auditOffset: 100,
+			})));
+			mocks.adminQueryAgentAudit
+				.mockRejectedValueOnce(Object.assign(new Error('Unavailable'), { status: 503 }))
+				.mockResolvedValue({
+					entries: [AUDIT_ENTRIES[2]], total: 101, auditPolicy: OVERVIEW_DATA.auditPolicy,
+				});
+			render(AgentAccessAdminPage);
+			await fireEvent.click(await screen.findByRole('button', { name: /retry/i }));
+			expect(await screen.findByText('drive_delete')).toBeInTheDocument();
+			expect(screen.getByText('Showing 101–101 of 101')).toBeInTheDocument();
+			expect(screen.getAllByRole('tab')).toHaveLength(1);
+			expect(screen.getByRole('tab', { name: 'Audit & Export', selected: true })).toHaveAttribute('tabindex', '0');
+			expect(screen.queryByRole('button', { name: /Export (CSV|JSON)/ })).toBeNull();
+			expect(screen.queryByLabelText('Export audit reason')).toBeNull();
+			await fireEvent.click(screen.getAllByRole('button', { name: 'Refresh' })[0]!);
+			await screen.findByText('drive_delete');
+			expect(mocks.adminQueryAgentAudit).toHaveBeenCalledTimes(3);
+			for (const [params] of mocks.adminQueryAgentAudit.mock.calls) {
+				expect(params).toEqual({ q: 'mail', outcome: 'denied', offset: 100, limit: 100 });
+			}
+			expect(mocks.adminGetAgentOverview).not.toHaveBeenCalled();
+			expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(['first visit', 'unavailable saved tab'])(
+		'opens Audit without a governance request for an OU reader with global export on %s',
+		async (visit) => {
+			mocks.adminPermissions.set(['audit.export']);
+			mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+			if (visit === 'unavailable saved tab') {
+				sessionStorage.setItem(uiStateKey(), JSON.stringify(persistedState({ tab: 'grants' })));
+			}
+			render(AgentAccessAdminPage);
+			await screen.findByText('drive_delete');
+			expect(screen.getByRole('tab', { name: 'Audit & Export', selected: true })).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Export CSV' })).toBeEnabled();
+			expect(mocks.adminQueryAgentAudit).toHaveBeenCalledOnce();
+			expect(mocks.adminGetAgentOverview).not.toHaveBeenCalled();
+			expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+		},
+	);
+
+	it('restores a saved Overview for a global reader with scoped export', async () => {
+		mocks.adminPermissions.set(['audit.read']);
+		mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+		sessionStorage.setItem(uiStateKey(), JSON.stringify(persistedState({ tab: 'overview' })));
+		render(AgentAccessAdminPage);
+		await waitFor(() => expect(mocks.adminGetAgentOverview).toHaveBeenCalledOnce());
+		expect(screen.getByRole('tab', { name: 'Feature & Policy', selected: true })).toBeInTheDocument();
+		expect(mocks.adminQueryAgentAudit).not.toHaveBeenCalled();
+	});
+
+	it('opens scoped Audit alongside User Grants without an Overview request', async () => {
+		mocks.adminPermissions.set(['users.read']);
+		mocks.scopedAgentAudit.set({ query: true, export: false, accessOnly: true });
+		render(AgentAccessAdminPage);
+		await screen.findByText('drive_delete');
+		const audit = screen.getByRole('tab', { name: 'Audit & Export', selected: true });
+		const grants = screen.getByRole('tab', { name: 'User Grants' });
+		expect(screen.getAllByRole('tab')).toHaveLength(2);
+		await fireEvent.keyDown(audit, { key: 'ArrowLeft' });
+		expect(grants).toHaveFocus();
+		await fireEvent.click(grants);
+		await screen.findByText(ACTIVE_GRANT.name);
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Refresh' })[0]!);
+		await waitFor(() => expect(mocks.adminListAgentGrants).toHaveBeenCalledTimes(2));
+		expect(mocks.adminGetAgentOverview).not.toHaveBeenCalled();
+	});
+
+	it('retires forbidden Overview and Clients while keeping authorized Audit and Grants', async () => {
+		mocks.adminPermissions.set(['roles.manage']);
+		mocks.scopedAgentAudit.set({ query: true, export: false, accessOnly: false });
+		mocks.adminGetAgentOverview.mockRejectedValueOnce(
+			Object.assign(new Error('Overview denied'), { status: 403 }),
+		);
+		render(AgentAccessAdminPage);
+		await screen.findByText('drive_delete');
+		expect(screen.getByRole('tab', { name: 'Audit & Export', selected: true })).toBeInTheDocument();
+		expect(screen.getByRole('tab', { name: 'User Grants' })).toBeInTheDocument();
+		expect(screen.queryByRole('tab', { name: 'Feature & Policy' })).toBeNull();
+		expect(screen.queryByRole('tab', { name: 'OAuth Clients' })).toBeNull();
+		expect(mocks.adminGetAgentOverview).toHaveBeenCalledTimes(1);
+	});
+
+	it('restores scoped export with global read and keeps Audit after an export refusal', async () => {
+		mocks.adminPermissions.set(['audit.read']);
+		mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+		sessionStorage.setItem(uiStateKey(), JSON.stringify(persistedState({ tab: 'audit' })));
+		mocks.adminExportAgentAuditText.mockRejectedValueOnce(
+			Object.assign(new Error('Export forbidden'), { status: 403 }),
+		);
+		render(AgentAccessAdminPage);
+		await screen.findByText('drive_delete');
+		expect(mocks.adminGetAgentOverview).not.toHaveBeenCalled();
+		const csv = screen.getByRole('button', { name: 'Export CSV' });
+		await fireEvent.click(csv);
+		expect(screen.getByText(/requires a reason/i)).toBeInTheDocument();
+		expect(mocks.adminExportAgentAuditText).not.toHaveBeenCalled();
+		await fireEvent.input(screen.getByLabelText('Export audit reason'), { target: { value: 'Case 45' } });
+		await fireEvent.click(csv);
+		await screen.findByText('Export forbidden');
+		expect(URL.createObjectURL).not.toHaveBeenCalled();
+		expect(screen.getByText('drive_delete')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Export JSON' }));
+		await waitFor(() => expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledTimes(1));
+		expect(mocks.adminExportAgentAuditText).toHaveBeenLastCalledWith(
+			expect.objectContaining({ format: 'json', reason: 'Case 45' }),
+		);
+		await fireEvent.click(screen.getByRole('tab', { name: 'OAuth Clients' }));
+		await screen.findByText(ACTIVE_CLIENT.clientName);
+	});
+
+	it('clears Audit on query denial and discards a pending export until a successful retry', async () => {
+		mocks.adminPermissions.set([]);
+		mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+		const download = deferred<string>();
+		mocks.adminExportAgentAuditText.mockReturnValueOnce(download.promise);
+		render(AgentAccessAdminPage);
+		await screen.findByText('drive_delete');
+		await fireEvent.input(screen.getByLabelText('Export audit reason'), { target: { value: 'Case 46' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+		expect(mocks.adminExportAgentAuditText).toHaveBeenCalledOnce();
+		mocks.adminQueryAgentAudit.mockRejectedValueOnce(
+			Object.assign(new Error('Audit forbidden'), { status: 403 }),
+		);
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Refresh' })[0]!);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Audit forbidden');
+		expect(screen.queryByText('drive_delete')).toBeNull();
+		expect(screen.queryByText(/Audit policy:/)).toBeNull();
+		expect(screen.queryByText('Showing 1–3 of 3')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Export CSV' })).toBeNull();
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Refresh' })[0]!);
+		await screen.findByText('drive_delete');
+		expect(screen.getByLabelText('Export audit reason')).toHaveValue('');
+		download.resolve('old export');
+		await download.promise;
+		expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+	});
+
+	it.each(['discovery', 'identity', 'revocation', 'unmount'])(
+		'retires audit results and unfinished downloads on %s',
+		async (change) => {
+			mocks.adminPermissions.set([]);
+			mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+			jmapSession.set({ username: ADMIN_A_EMAIL } as never);
+			const download = deferred<string>();
+			type AuditPage = { entries: unknown[]; total: number; auditPolicy: typeof OVERVIEW_DATA.auditPolicy };
+			const read = deferred<AuditPage>();
+			const next = deferred<AuditPage>();
+			const view = render(AgentAccessAdminPage);
+			await screen.findByText('drive_delete');
+			expect(screen.getByText(/Audit policy: standard/)).toBeInTheDocument();
+			mocks.adminExportAgentAuditText.mockReturnValueOnce(download.promise);
+			mocks.adminQueryAgentAudit.mockReturnValueOnce(read.promise).mockReturnValueOnce(next.promise);
+			await fireEvent.input(screen.getByLabelText('Export audit reason'), { target: { value: 'Case 47' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Export JSON' }));
+			await fireEvent.click(screen.getAllByRole('button', { name: 'Refresh' })[0]!);
+			expect(mocks.adminExportAgentAuditText).toHaveBeenCalledOnce();
+			expect(mocks.adminQueryAgentAudit).toHaveBeenCalledTimes(2);
+
+			if (change === 'discovery') jmapSession.set({ username: ADMIN_A_EMAIL } as never);
+			if (change === 'identity') user.set({ email: 'admin-b@example.test', isAdmin: true, hasMailbox: true });
+			if (change === 'revocation') mocks.scopedAgentAudit.set(null);
+			if (change === 'unmount') view.unmount();
+			await tick();
+			expect(screen.queryByText(/Audit policy:/)).toBeNull();
+			expect(screen.queryByText('Organization Agent Audit Log (3)')).toBeNull();
+			expect(screen.queryByText('drive_delete')).toBeNull();
+			if (change === 'revocation') expect(screen.queryByRole('tablist')).toBeNull();
+			if (change === 'identity' || change === 'discovery') {
+				expect(mocks.adminQueryAgentAudit).toHaveBeenCalledTimes(3);
+				next.resolve({
+					entries: [makeAuditEntry(55)], total: 1,
+					auditPolicy: { ...OVERVIEW_DATA.auditPolicy, agentAuditRetentionDays: 42 },
+				});
+				await screen.findByText('user55@example.com');
+				expect(screen.getByLabelText('Export audit reason')).toHaveValue('');
+			}
+			read.resolve({ entries: AUDIT_ENTRIES, total: 3, auditPolicy: OVERVIEW_DATA.auditPolicy });
+			download.resolve('previous audit');
+			await tick();
+			expect(URL.createObjectURL).not.toHaveBeenCalled();
+			expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled();
+			expect(screen.queryByText('drive_delete')).toBeNull();
+			expect(screen.queryByText(/retention: 365 days/)).toBeNull();
+			if (change === 'identity' || change === 'discovery') {
+				expect(screen.getByText('Showing 1–1 of 1')).toBeInTheDocument();
+				expect(screen.getByText(/retention: 42 days/)).toBeInTheDocument();
+			}
+		},
+	);
+
+	it('ignores a late Overview after discovery replaces the same grants', async () => {
+		const prior = deferred<typeof OVERVIEW_DATA>();
+		mocks.adminGetAgentOverview.mockReturnValueOnce(prior.promise);
+		jmapSession.set({ username: ADMIN_A_EMAIL } as never);
+		render(AgentAccessAdminPage);
+		await waitFor(() => expect(mocks.adminGetAgentOverview).toHaveBeenCalledOnce());
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await screen.findByText('drive_delete');
+		jmapSession.set({ username: ADMIN_A_EMAIL } as never);
+		await waitFor(() => expect(mocks.adminQueryAgentAudit).toHaveBeenCalledTimes(2));
+		prior.resolve({ ...OVERVIEW_DATA, auditPolicy: { ...OVERVIEW_DATA.auditPolicy, agentAuditRetentionDays: 888 } });
+		await tick();
+		expect(screen.queryByText(/retention: 888 days/)).toBeNull();
+		mocks.adminGetAgentOverview.mockResolvedValueOnce({ ...OVERVIEW_DATA, clients: [REVOKED_CLIENT] });
+		await fireEvent.click(screen.getByRole('tab', { name: 'OAuth Clients' }));
+		await screen.findByText(REVOKED_CLIENT.clientName);
+		expect(screen.queryByText(ACTIVE_CLIENT.clientName)).toBeNull();
+	});
+
+	it('shows feature-off on scoped Audit and uses the current policy for CSV export after retry', async () => {
+		mocks.adminPermissions.set([]);
+		mocks.scopedAgentAudit.set({ query: true, export: true, accessOnly: true });
+		mocks.adminQueryAgentAudit.mockRejectedValueOnce(
+			Object.assign(new Error('Disabled'), { status: 404 }),
+		);
+		render(AgentAccessAdminPage);
+		await screen.findByText('Feature disabled');
+		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+		await screen.findByText('drive_delete');
+		await fireEvent.input(screen.getByLabelText('Export audit reason'), { target: { value: 'Case 48' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+		await waitFor(() => expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce());
+		expect(mocks.adminExportAgentAuditText).toHaveBeenCalledWith(
+			expect.objectContaining({ format: 'csv', reason: 'Case 48' }),
+		);
 		expect(mocks.adminGetAgentOverview).not.toHaveBeenCalled();
 	});
 

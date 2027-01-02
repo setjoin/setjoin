@@ -2,10 +2,12 @@ import { httpRequest, ProblemError, problemFromResponse, type HttpOptions } from
 import {
 	assertErpEnabled,
 	buildCompanyHeaders,
+	isErpApiPath,
 	redactProblemDetails,
 	validateCompanyId,
 	validateIdempotencyKey,
 	validateTenantId,
+	type ErpApiPath,
 	type ErpProblemDetails
 } from './shared-types';
 
@@ -88,7 +90,7 @@ export type V033Routes = Readonly<Record<
 	| 'erp_subscription_transition'
 	| 'erp_cn_einvoice_issue'
 	| 'erp_cn_seal_record',
-	`/api/${string}`
+	ErpApiPath
 >>;
 
 export class V033ProblemError extends Error {
@@ -130,6 +132,18 @@ function int32(value: unknown): number {
 	throw new TypeError('Expected ERP i32');
 }
 
+function cnVatRateBp(value: unknown): number {
+	const rate = int32(value);
+	if (![0, 600, 900, 1300].includes(rate)) throw new TypeError('Invalid CN VAT rate');
+	return rate;
+}
+
+function contractDigest(value: unknown): string {
+	const digest = text(value);
+	if (!/^[0-9a-f]{64}$/.test(digest)) throw new TypeError('Invalid contract digest');
+	return digest;
+}
+
 function flag(value: unknown = false): boolean {
 	if (typeof value !== 'boolean') throw new TypeError('Expected ERP boolean');
 	return value;
@@ -168,7 +182,7 @@ function encode<T extends CompanyRequest>(request: T, fields: Fields<T>) {
 
 async function readResult(response: Response): Promise<unknown> {
 	if (response.status === 204) return null;
-	if (!response.ok || response.status === 202) throw new Error('Unconfirmed ERP command');
+	if (response.status !== 200 && response.status !== 201) throw new Error('Unconfirmed ERP command');
 	try {
 		return await response.json();
 	} catch (cause) {
@@ -182,9 +196,7 @@ function bind<T extends CompanyRequest, R>(
 ) {
 	return async (request: T, options: V033Options = {}): Promise<R> => {
 		assertErpEnabled(options.enabled);
-		if (!/^\/api\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(path)) {
-			throw new TypeError('Invalid ERP route');
-		}
+		if (!isErpApiPath(path)) throw new TypeError('Invalid ERP route');
 		const dto = encode(request, fields);
 		const headers: Record<string, string> = { 'Content-Type': 'application/json', ...dto.headers };
 		if (options.idempotencyKey !== undefined) {
@@ -193,13 +205,14 @@ function bind<T extends CompanyRequest, R>(
 
 		const { signal, stillCurrent } = options;
 		const requireCurrent = () => {
-			if (signal?.aborted || (stillCurrent && !stillCurrent())) {
+			if (signal?.aborted || (stillCurrent !== undefined && stillCurrent() !== true)) {
 				throw new DOMException('Operation expired', 'AbortError');
 			}
 		};
-		let response: Response;
+		requireCurrent();
+		let data: unknown;
 		try {
-			response = await httpRequest(path, {
+			const response = await httpRequest(path, {
 				method: 'POST', cache: 'no-store', headers, body: dto.body,
 				signal, stillCurrent,
 				onError: res => {
@@ -207,13 +220,14 @@ function bind<T extends CompanyRequest, R>(
 					return problemFromResponse(res);
 				}
 			});
+			requireCurrent();
+			data = await readResult(response);
 		} catch (cause) {
+			if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
 			requireCurrent();
 			if (cause instanceof ProblemError) throw new V033ProblemError(cause);
 			throw cause;
 		}
-		requireCurrent();
-		const data = await readResult(response);
 		requireCurrent();
 		return result(data);
 	};
@@ -245,10 +259,10 @@ export function createV033OpsCnClient(routes: V033Routes) {
 			subId: id, state: text
 		}, unit),
 		cnEinvoiceIssue: bind<CnEinvoiceIssueRequest, string>(routes.erp_cn_einvoice_issue, {
-			invoiceId: id, fapiaoCode: text, fapiaoNumber: text, vatRateBp: int32, isRedLetter: flag
+			invoiceId: id, fapiaoCode: text, fapiaoNumber: text, vatRateBp: cnVatRateBp, isRedLetter: flag
 		}, id),
 		cnSealRecord: bind<CnSealRecordRequest, string>(routes.erp_cn_seal_record, {
-			sealKind: text, contractDigestSha256: text, requestedBy: id
+			sealKind: text, contractDigestSha256: contractDigest, requestedBy: id
 		}, id)
 	};
 }

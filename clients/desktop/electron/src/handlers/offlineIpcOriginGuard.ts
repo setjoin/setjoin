@@ -46,7 +46,7 @@ function own(record: object, key: string): unknown {
 }
 
 // Only serialized web origins. The shell's HTTP dev server is loopback-only.
-function validOrigin(value: string): boolean {
+export function validOrigin(value: string): boolean {
 	if (typeof value !== "string" || value.length > 2048) return false;
 	try {
 		const url = new URL(value);

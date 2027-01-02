@@ -35,6 +35,14 @@ fn route(action: &str) -> (&'static str, &'static str) {
         "delete" => ("DELETE", "/admin/conditional-access/policies/{id}"),
         "restore" => ("POST", "/admin/conditional-access/policies/{id}/restore"),
         "promote" => ("POST", "/admin/conditional-access/policies/{id}/promote"),
+        "impact" => (
+            "GET",
+            "/admin/conditional-access/policies/{id}/impact?window=7d&list=blocked_users",
+        ),
+        "summary" => (
+            "GET",
+            "/admin/conditional-access/policies/{id}/impact?window=7d",
+        ),
         "restore-from-audit" => (
             "POST",
             "/admin/conditional-access/policies/restore-from-audit",
@@ -95,9 +103,18 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             )
         }
     };
+    let retargeted = matches!(
+        label,
+        "retargeted-own" | "retargeted-mixed" | "retargeted-org" | "retargeted-confirm"
+    );
     // Test global, scoped and unprivileged callers.
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
+        "retargeted-confirm" => (vec!["access.policy_write"], Some(a.domain)),
+        "retargeted-own" | "retargeted-mixed" => (
+            vec!["access.policy_read", "access.policy_write"],
+            Some(a.domain),
+        ),
         "foreign" => (
             vec!["access.policy_read", "access.policy_write"],
             Some(b.domain),
@@ -163,8 +180,8 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             "ca1-beta",
             "",
             "report_only",
-            "user",
-            "9",
+            if retargeted { "global" } else { "user" },
+            if retargeted { "" } else { "9" },
             r#"{"ip_reputation":"critical"}"#,
             r#"{"action":"block"}"#,
             &none,
@@ -248,12 +265,28 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             )
             .await?;
     }
-    // Would-block sign-ins for BETA: the acting admin and the target user.
-    for (user, would) in [(a.user, "block"), (t.user, "block"), (a.user, "step_up")] {
+    // Webmail checks the preview against the list total. The audit counts blocked sign-ins.
+    let mut signins = vec![(a.user, "block"), (t.user, "block"), (a.user, "step_up")];
+    if action == "promote" || retargeted {
+        signins.extend([(a.user, "block"), (t.user, "block"), (b.user, "step_up")]);
+    }
+    if label == "retargeted-own" {
+        signins.retain(|(user, _)| *user != t.user);
+    }
+    for (user, would) in signins {
         owner
             .execute(
                 "INSERT INTO ca_signin_log(user_id,matched_policy_id,decision,would_decision,report_only) VALUES($1,$2,'allow',$3,true)",
                 &[&user, &BETA, &would],
+            )
+            .await?;
+    }
+    // DATABASE_SECURITY R1: narrowing the policy cannot grant access to past users.
+    if retargeted {
+        owner
+            .execute(
+                "UPDATE conditional_access_policies SET scope_type='user',scope_target=$2 WHERE id=$1",
+                &[&BETA, &a.user.to_string()],
             )
             .await?;
     }
@@ -328,7 +361,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             ("promote", "preview-clean") => ETA.to_string(),
             ("promote", "lockout") => ZETA.to_string(),
             ("promote", "already-on") => DELTA.to_string(),
-            ("promote", _) => BETA.to_string(),
+            ("promote" | "impact" | "summary", _) => BETA.to_string(),
             _ => ALPHA.to_string(),
         };
         let mut path = pattern.replace("{id}", &target);
@@ -380,7 +413,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     "null-confirm"=>r#"{"confirm":null}"#.into(),
                     "bad-json" => String::from("{"),
                     "empty-body" => String::from(""),
-                    "success" | "repeat" | "lockout" | "already-on" | "missing-confirm" | "foreign" => String::from("{\"confirm\":true}"),
+                    "success" | "repeat" | "lockout" | "already-on" | "missing-confirm" | "foreign" | "retargeted-confirm" => String::from("{\"confirm\":true}"),
                     "folded" => String::from("{\"CONFIRM\":true} trailing"),
                     _ => String::from("{}"),
                 },
@@ -446,16 +479,21 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                 )
             } else if action == "list" {
                 (200, expected::list(&before["policies"], label)?)
-            } else if action == "promote" && label == "preview-blocked" {
+            } else if action == "summary" {
                 (
-                    409,
-                    expected::preview(
-                        a.user,
-                        email_of(a.user).await?,
-                        t.user,
-                        email_of(t.user).await?,
-                    ),
+                    200,
+                    json!({"window":"7d","window_has_data":true,"matched":6,"would_block":4,
+                        "would_step_up":2,"would_notify":0,"distinct_users":3,"would_block_admins":1}),
                 )
+            } else if label == "retargeted-mixed" {
+                (404, check::problem(404, "", "policy not found"))
+            } else if matches!(label, "retargeted-org" | "retargeted-own" | "preview-blocked") {
+                let other = if label == "retargeted-own" {
+                    None
+                } else {
+                    Some((t.user, email_of(t.user).await?))
+                };
+                expected::impact(action, a.user, email_of(a.user).await?, other)
             } else if action == "promote" && matches!(label, "preview-clean" | "missing") {
                 (
                     200,

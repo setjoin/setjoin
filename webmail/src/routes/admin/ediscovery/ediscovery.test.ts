@@ -240,11 +240,10 @@ describe('admin eDiscovery', () => {
 		expect(api.fetch).toHaveBeenCalledTimes(4);
 	});
 
-	it('requires both write and export grants for search, hold and export', async () => {
+	it.each(['compliance.write', 'mail.export'])('withdraws search, hold and export on loss of %s', async (lost) => {
 		await renderPage(); await chooseCase();
-		grant(['reports.read', 'mail.export']);
-		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeDisabled());
-		grant(['reports.read', 'compliance.write']);
+		const remaining = PERMISSIONS.filter(permission => permission !== lost);
+		grant(remaining);
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeDisabled());
 		grant();
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled());
@@ -253,10 +252,11 @@ describe('admin eDiscovery', () => {
 		await startSearch();
 		await screen.findByText('Evidence');
 		await fireEvent.click(screen.getByRole('checkbox', { name: /Evidence.*legal@test/ }));
-		grant(['reports.read', 'mail.export']);
-		await waitFor(() => expect(screen.getByRole('button', { name: 'Hold (1)' })).toBeDisabled());
-		grant(['reports.read', 'compliance.write']);
-		await waitFor(() => expect(screen.queryByRole('button', { name: 'Export (1)' })).not.toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Hold (1)' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Export (1)' })).toBeEnabled();
+		grant(remaining);
+		await waitFor(() => expect(screen.queryByText('Evidence')).not.toBeInTheDocument());
+		expect(screen.queryByRole('button', { name: /Export|Hold/ })).not.toBeInTheDocument();
 		expect(api.fetch).toHaveBeenCalledTimes(3);
 	});
 
@@ -277,8 +277,9 @@ describe('admin eDiscovery', () => {
 	);
 
 	it('does not list cases without an eligible mail-console grant', async () => {
-		await renderAsUser(Page, {}, { isAdmin: true });
-		grant(['compliance.write', 'mail.export']);
+		await renderAsUser(Page, {}, { isAdmin: true }, {
+			capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['compliance.write', 'mail.export'] } } }
+		});
 		expect(await screen.findByText(/permission/i)).toBeInTheDocument();
 		expect(api.fetch).not.toHaveBeenCalled();
 	});
@@ -528,6 +529,27 @@ describe('admin eDiscovery', () => {
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled());
 		expect(screen.queryByText('Evidence')).not.toBeInTheDocument();
 		expect(api.fetch.mock.calls.filter((call) => call[0] === '/admin/ediscovery/cases')).toHaveLength(2);
+	});
+	it('discards a pending export across same-turn loss and restoration of compliance.write', async () => {
+		await renderPage(); await chooseCase();
+		const delayed = defer();
+		api.fetch.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(job()).mockReturnValueOnce(delayed.pending);
+		await fireEvent.input(screen.getByPlaceholderText('Keywords (body/subject search)'), { target: { value: 'evidence' } });
+		await startSearch();
+		await fireEvent.click(await screen.findByRole('checkbox', { name: /Evidence.*legal@test/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Export (1)' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Export' }));
+		const signal = (api.fetch.mock.calls[3][1] as RequestInit).signal;
+		grant(['reports.read', 'mail.export']);
+		grant();
+		expect(signal?.aborted).toBe(true);
+		delayed.release(mboxResponse());
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled());
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByText('Evidence')).not.toBeInTheDocument();
+		expect(createObjectURLMock).not.toHaveBeenCalled();
+		expect(api.fetch).toHaveBeenCalledTimes(4);
 	});
 	it('clears evidence and cancels a pending export when impersonation changes', async () => {
 		await renderPage(); await chooseCase();

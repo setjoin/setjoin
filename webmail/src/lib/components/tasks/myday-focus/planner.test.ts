@@ -61,6 +61,53 @@ describe('UTC focus plan', () => {
 		expect(planFocus(planner, [...tasks, task('a')], midnight)).toBeNull();
 	});
 
+	it.each([midnight - 1, midnight])('rejects missing plan fields and string membership at %i', atMs => {
+		const splitIds = { ...planner };
+		Reflect.set(splitIds, 'taskIds', 'zb');
+		expect(planFocus(splitIds, tasks, atMs)).toBeNull();
+		for (const field of ['accountId', 'timeZone', 'day', 'sourceTasks', 'taskIds']) {
+			const partial = { ...planner };
+			Reflect.deleteProperty(partial, field);
+			expect(planFocus(partial, tasks, atMs)).toBeNull();
+		}
+	});
+
+	it('rejects incomplete rows and sparse membership before and after rollover', () => {
+		const details = tasks.slice();
+		const sourceTasks = planner.sourceTasks.slice();
+		const taskIds = planner.taskIds.slice();
+		details.length += 1;
+		sourceTasks.length += 1;
+		taskIds.length += 1;
+		for (const atMs of [midnight - 1, midnight]) {
+			expect(planFocus(planner, details, atMs)).toBeNull();
+			expect(planFocus({ ...planner, sourceTasks }, tasks, atMs)).toBeNull();
+			expect(planFocus({ ...planner, taskIds }, tasks, atMs)).toBeNull();
+			for (const field of ['id', 'title']) {
+				const partial = { ...tasks[0] };
+				Reflect.deleteProperty(partial, field);
+				expect(planFocus(planner, [partial, ...tasks.slice(1)], atMs)).toBeNull();
+			}
+		}
+	});
+
+	it('distinguishes unowned details from a verified empty account', () => {
+		const empty = createMyDayPlanner(accountId, 'UTC', midnight, []);
+		const unowned = task('a');
+		Reflect.deleteProperty(unowned, 'accountId');
+		expect(planFocus(empty, [unowned], midnight)).toBeNull();
+		expect(planFocus(empty, [{ ...unowned, accountId: ' ' }], midnight)).toBeNull();
+		expect(planFocus(empty, [{ ...unowned, accountId: 'other' }], midnight)?.rows).toEqual([]);
+	});
+
+	it.each([midnight - 1, midnight])('rejects a foreign status for a matching unplanned deadline at %i', atMs => {
+		const sourceTasks = planner.sourceTasks.map(source => source.id === 'old'
+			? { ...source, accountId: 'other', status: 'completed' as const } : source);
+		expect(planFocus({ ...planner, sourceTasks }, tasks, atMs)).toBeNull();
+		const local = planner.sourceTasks.map(source => ({ ...source, accountId }));
+		expect(planFocus({ ...planner, sourceTasks: local }, tasks, atMs)).toEqual(planFocus(planner, tasks, atMs));
+	});
+
 	it('ignores other accounts even if an ID matches and projects no unrelated fields', () => {
 		const foreign = { ...task('z'), accountId: 'other', title: 'Foreign' };
 		const details = tasks.map(row => ({ ...row, description: 'Unrelated', href: '/tasks' }));
@@ -81,7 +128,7 @@ describe('safeTaskLink', () => {
 		'https://example.invalid/tasks', '//example.invalid/tasks', 'javascript:void(0)', 'data:text/plain,task',
 		'/tasks?next=/inbox', '/tasks#fragment', '/tasks/../inbox', '/tasks/%2e%2e', '/tasks%2f',
 		'/tasks\\other', '/tasks\n', ' /tasks', '/tasks\u200b', '/tasksmith', '/inbox', '', null, undefined,
-	])('drops unsafe or unknown destination %j', value => {
+	])('drops disallowed destinations %j', value => {
 		expect(safeTaskLink(value)).toBeNull();
 	});
 });

@@ -76,6 +76,52 @@ describe('/erp/inventory', () => {
 		expect(screen.queryByRole('textbox')).toBeNull();
 	});
 
+	it('withdraws all company previews when the active tenant is cleared or omitted', async () => {
+		const scoped = { ...data, activeTenantId: scope.tenantId };
+		const { container, rerender } = render(Page, { props: { data: scoped } });
+		for (const withdrawn of [{ ...data, activeTenantId: null }, data]) {
+			expect(container).toHaveTextContent('LOT-42');
+			expect(container).toHaveTextContent('CC-17');
+			await rerender({ data: withdrawn });
+			expect(container).not.toHaveTextContent(/Central|LOT-42|CC-17/);
+			expect(screen.queryByRole('textbox')).toBeNull();
+			await rerender({ data: scoped });
+		}
+	});
+
+	it('keeps lots, counts and move drafts with their tenant when company IDs coincide', async () => {
+		const scoped = { ...data, activeTenantId: scope.tenantId };
+		const { container, rerender } = render(Page, { props: { data: scoped } });
+		const reference = () => screen.getByRole('textbox', { name: 'Move reference' });
+		await fireEvent.input(reference(), { target: { value: 'MOVE-1' } });
+		const next = {
+			...data, activeTenantId: 'another-tenant', stock: [...data.stock],
+			countAccess: { ...data.countAccess }, moveGrant: { ...data.moveGrant }
+		};
+		await rerender({ data: next });
+		expect(container).not.toHaveTextContent(/LOT-42|CC-17/);
+		expect(reference()).toHaveValue('');
+		await rerender({ data: { ...next, stock: [{ ...data.stock[0] }], count: { ...data.count } } });
+		expect(container).toHaveTextContent('LOT-42');
+		expect(container).toHaveTextContent('CC-17');
+	});
+
+	it('does not bind an unseen lot from a list containing another tenant’s lot', async () => {
+		const scoped = { ...data, activeTenantId: scope.tenantId };
+		const { container, rerender } = render(Page, { props: { data: scoped } });
+		expect(container).toHaveTextContent('LOT-42');
+
+		const unseen = { ...data.stock[0], number: 'LOT-43' };
+		const next = { ...scoped, activeTenantId: 'another-tenant' };
+		await rerender({ data: { ...next, stock: [unseen, ...data.stock] } });
+		expect(container).not.toHaveTextContent(/LOT-42|LOT-43/);
+
+		await rerender({ data: { ...scoped, stock: [unseen] } });
+		expect(container).toHaveTextContent('LOT-43');
+		await rerender({ data: { ...next, stock: [unseen] } });
+		expect(container).not.toHaveTextContent('LOT-43');
+	});
+
 	it('clears all output and discards the move draft when switched off', async () => {
 		const { container, rerender } = render(Page, { props: { data } });
 		const reference = screen.getByRole('textbox', { name: 'Move reference' });

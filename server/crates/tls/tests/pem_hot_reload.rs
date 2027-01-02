@@ -322,6 +322,59 @@ async fn concurrent_handshakes_corrupt_cooldown_and_immediate_recovery() {
     assert_eq!(resolver.served_chain(), vec![cert2_der]);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn same_size_certificate_rotation_with_preserved_mtime_reloads_once() {
+    use std::fs::{File, FileTimes};
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+
+    let dir = TempDir::new("preserved-mtime");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let (first, key_pem, first_leaf, key) = gen_cert("first", None);
+    let (next, _, next_leaf, _) = gen_cert("second", Some(&key));
+    std::fs::write(&key_path, key_pem).unwrap();
+
+    let len = first.len().max(next.len());
+    let publish = |pem: String, times: FileTimes| {
+        let mut bytes = pem.into_bytes();
+        bytes.resize(len, b'\n');
+        atomic_write(&cert_path, &bytes);
+        File::options()
+            .write(true)
+            .open(&cert_path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    };
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let times = || FileTimes::new().set_modified(modified);
+    #[cfg(windows)]
+    let (initial, replacement) = (
+        times().set_created(modified),
+        times().set_created(modified + Duration::from_secs(60)),
+    );
+    #[cfg(unix)]
+    let (initial, replacement) = (times(), times());
+
+    publish(first, initial);
+    let before = std::fs::metadata(&cert_path).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+    assert_eq!(resolver.served_chain(), vec![first_leaf]);
+    publish(next, replacement);
+    let after = std::fs::metadata(&cert_path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    #[cfg(windows)]
+    assert_ne!(before.created().unwrap(), after.created().unwrap());
+    assert_eq!(resolver.served_chain(), vec![next_leaf.clone()]);
+    assert_eq!(resolver.served_chain(), vec![next_leaf]);
+    assert_eq!(resolver.reload_attempts(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn symlink_target_rotation_reloads_like_letsencrypt_live() {
@@ -364,6 +417,101 @@ fn symlink_target_rotation_reloads_like_letsencrypt_live() {
     std::fs::rename(&tmp_live_cert, &live_cert).unwrap();
 
     assert_eq!(resolver.served_chain(), vec![cert2_der]);
+}
+
+#[test]
+fn malformed_der_after_a_valid_chain_never_replaces_the_served_chain() {
+    let dir = TempDir::new("chain-der");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["mail.example.test".into()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let chain = format!("{}\n{}", leaf.pem(), ca.pem());
+    let key_pem = key.serialize_pem();
+    assert!(setjoin_tls::validate_pem_pair(chain.as_bytes(), key_pem.as_bytes()).is_ok());
+    std::fs::write(&cert_path, &chain).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+    let expected = vec![leaf.der().clone(), ca.der().clone()];
+    assert_eq!(resolver.served_chain(), expected);
+
+    // Valid PEM and base64, but the decoded empty sequence is not a certificate.
+    let broken = format!("{chain}\n-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n");
+    assert!(setjoin_tls::validate_pem_pair(broken.as_bytes(), key_pem.as_bytes()).is_err());
+    atomic_write(&cert_path, broken.as_bytes());
+    assert!(ReloadingPem::load(&cert_path, &key_path).is_err());
+    assert_eq!(resolver.served_chain(), expected);
+    assert_eq!(resolver.reload_attempts(), 1);
+}
+
+#[test]
+fn oversized_encoded_chain_preserves_the_served_leaf_until_repaired() {
+    let dir = TempDir::new("chain-size");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let (cert, key, leaf, signing_key) = gen_cert("original", None);
+    let (next, _, next_leaf, _) = gen_cert("replacement", Some(&signing_key));
+    std::fs::write(&cert_path, cert).unwrap();
+    std::fs::write(&key_path, &key).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+
+    // The DER alone fits. Only the per-entry TLS framing takes the list over budget.
+    let copies = 65_536 / (next_leaf.len() + 5) + 1;
+    let oversized = format!("{next}\n").repeat(copies);
+    assert!(copies * next_leaf.len() <= 65_536);
+    assert!(oversized.len() < (1 << 20));
+    let rejected = setjoin_tls::validate_pem_pair(oversized.as_bytes(), key.as_bytes());
+    assert_eq!(
+        rejected.err().as_deref(),
+        Some("TLS Certificate message exceeds 65535 bytes")
+    );
+    atomic_write(&cert_path, oversized.as_bytes());
+    assert!(ReloadingPem::load(&cert_path, &key_path).is_err());
+    assert_eq!(resolver.served_chain(), vec![leaf]);
+    assert_eq!(resolver.reload_attempts(), 1);
+
+    atomic_write(&cert_path, next.as_bytes());
+    assert_eq!(resolver.served_chain(), vec![next_leaf]);
+    assert_eq!(resolver.reload_attempts(), 2);
+}
+
+#[test]
+fn rejects_malformed_or_multiple_keys_after_a_matching_key() {
+    let dir = TempDir::new("key-tail");
+    let cert_path = dir.0.join("cert.pem");
+    let key_path = dir.0.join("key.pem");
+    let (cert, key, leaf, _) = gen_cert("original", None);
+    let (next_cert, next_key, next_leaf, _) = gen_cert("replacement", None);
+    std::fs::write(&cert_path, cert).unwrap();
+    std::fs::write(&key_path, &key).unwrap();
+    let resolver =
+        ReloadingPem::load_with_intervals(&cert_path, &key_path, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+
+    atomic_write(&cert_path, next_cert.as_bytes());
+    let truncated = key.split_once("-----END").unwrap().0;
+    for tail in [truncated, key.as_str()] {
+        let broken = format!("{next_key}\n{tail}");
+        assert!(setjoin_tls::validate_pem_pair(next_cert.as_bytes(), broken.as_bytes()).is_err());
+        atomic_write(&key_path, broken.as_bytes());
+        assert!(ReloadingPem::load(&cert_path, &key_path).is_err());
+        assert_eq!(resolver.served_chain(), vec![leaf.clone()]);
+    }
+    atomic_write(&key_path, next_key.as_bytes());
+    assert_eq!(resolver.served_chain(), vec![next_leaf]);
+    assert_eq!(resolver.reload_attempts(), 3);
 }
 
 #[test]

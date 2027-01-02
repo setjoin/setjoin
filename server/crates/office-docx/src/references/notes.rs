@@ -204,10 +204,19 @@ pub(super) fn edit(parts: &mut Parts, note: &Note, text: &str) -> Result<()> {
         .children()
         .find(|n| note_id(*n).is_ok_and(|(id, _)| id == note.id))
         .ok_or(Error::Index)?;
-    let mut paragraphs = node.children().filter(|n| n.has_tag_name((W, "p")));
+    // note_text projects the whole note, including table cells and wrapped
+    // paragraphs. Only edit when one direct paragraph owns every text slot.
+    let mut paragraphs = node.descendants().filter(|n| n.has_tag_name((W, "p")));
     let p = paragraphs.next().ok_or(Error::Invalid("note paragraph"))?;
-    if paragraphs.next().is_some() {
+    if p.parent() != Some(node) || paragraphs.next().is_some() {
         return Err(Error::Unsupported("multi-paragraph note replacement"));
+    }
+    let range = p.range();
+    if node.descendants().any(|n| {
+        n.has_tag_name((W, "tbl"))
+            || (super::body::run_text(&n) && !range.contains(&n.range().start))
+    }) {
+        return Err(Error::Unsupported("nested note replacement"));
     }
     let mut edits = Vec::new();
     let mut slots = p.descendants().filter(super::body::run_text);

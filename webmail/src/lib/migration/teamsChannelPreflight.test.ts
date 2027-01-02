@@ -121,6 +121,20 @@ describe('Teams channel preflight (#1046)', () => {
 		}
 	});
 
+	it('requires an actual ID at every inventory and attachment reader position', () => {
+		const missing = Array<number>(1);
+		expect(standard(channel([message(1)], { sourceMessageIds: missing }))).toMatchObject({
+			historyStatus: 'partial', messageCount: null, disposition: 'retain-at-source',
+			findings: ['history-incomplete'],
+		});
+		for (const patch of [{ sourceReaderIds: missing }, { proposedReaderIds: missing }]) {
+			const row = message(1, { attachments: [{ ...file, ...patch }] });
+			expect(standard(channel([row]))).toMatchObject({
+				disposition: 'retain-at-source', findings: ['readers-unconfirmed'],
+			});
+		}
+	});
+
 	it('validates the team even when there are no channels', () => {
 		const empty = teamsChannelPreflight({ teamId: 3, channels: [] });
 		expect(empty).toMatchObject({ blocked: false, standard: [], private: [], shared: [], unknown: [] });

@@ -294,7 +294,7 @@ export class WindowsRoots {
 		}
 		await verify();
 		let allowed = new Map<number, PlannedDownload>();
-		let excluded = new Map<number, string>();
+		let excluded = new Map<number, string>(fresh.excluded.map((file) => [file.nodeId, file.reason]));
 		let shortfall = fresh.blockers.some((b) => b.code === 'capacity-shortfall');
 		return {
 			root,

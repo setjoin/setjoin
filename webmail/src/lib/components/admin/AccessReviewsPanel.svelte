@@ -86,7 +86,9 @@
 </script>
 
 {#if campaignId != null}
-	<AccessReviewCampaignPanel id={campaignId} onBack={back} />
+	{#key campaignId}
+		<AccessReviewCampaignPanel id={campaignId} onBack={back} />
+	{/key}
 {:else}
 	<div class="sj-arv-head">
 		<div>
@@ -103,9 +105,9 @@
 		>
 	</div>
 
-	{#if error}<div class="sj-alert-danger" role="alert">{error}</div>{/if}
-
-	{#if loading}
+	{#if error}
+		<div class="sj-alert-danger" role="alert">{error}</div>
+	{:else if loading}
 		<div class="sj-arv-skeleton" aria-hidden="true">
 			{#each [1, 2, 3] as _}<div class="sj-arv-skel-row"></div>{/each}
 		</div>

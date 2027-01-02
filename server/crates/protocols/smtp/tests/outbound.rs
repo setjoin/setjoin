@@ -1,6 +1,9 @@
 //! Real queue ticks against a loopback SMTP peer and persisted attempts.
 use crate::{commit::CommitCut, support};
 use support::replay;
+#[path = "outbound_vacation.rs"]
+mod vacation;
+
 #[tokio::test]
 async fn a_second_tick_does_not_duplicate_delivery() {
     replay(
@@ -17,6 +20,15 @@ async fn partial_delivery_names_the_accepted_recipient() {
         "partial-first-rejected",
     )
     .await
+}
+
+#[tokio::test]
+async fn successful_mx_fallback_preserves_the_failed_recipient_diagnostic() {
+    let mut cases: serde_json::Value =
+        serde_json::from_str(include_str!("../oracle/outbound-partial-requests.json")).unwrap();
+    cases[0]["mx"]["dest.test"] = serde_json::json!(["first.dest.test.", "mx.dest.test."]);
+    cases[0]["replies"]["first.dest.test."] = serde_json::json!("450 unavailable");
+    replay(&cases.to_string(), "partial-first-rejected").await;
 }
 
 #[tokio::test]
@@ -70,7 +82,7 @@ async fn envelope_controls_are_rejected_before_any_mail_command() {
 }
 
 #[tokio::test]
-async fn remote_command_and_data_timeouts_defer_the_queue() {
+async fn timeouts_defer_only_before_the_message_body() {
     let corpus = include_str!("../oracle/outbound-timeout-requests.json");
     for case in support::cases(corpus, 4) {
         tokio::time::timeout(
@@ -134,6 +146,17 @@ async fn lost_settlement_commit_never_repeats_an_accepted_recipient() {
 }
 
 #[tokio::test]
+async fn declared_binary_retries_only_the_unaccepted_recipient_across_commit_loss() {
+    for scenario in [
+        Settlement::Cut(CommitCut::BeforeCommit),
+        Settlement::Cut(CommitCut::AfterCommit),
+        Settlement::Unavailable,
+    ] {
+        partial_delivery_with_mode(scenario, true).await;
+    }
+}
+
+#[tokio::test]
 async fn unresolved_settlement_cannot_authorize_a_retry() {
     partial_delivery(Settlement::Unavailable).await;
 }
@@ -144,7 +167,7 @@ async fn concurrent_ticks_can_only_claim_the_same_queue_version_once() {
 }
 
 #[tokio::test]
-async fn refused_settlement_commit_defers_without_an_orphan_receipt_or_trace() {
+async fn refused_settlement_retains_checkpoints_without_an_orphan_receipt_or_trace() {
     let mut cases = support::cases(include_str!("../oracle/outbound-requests.json"), 1);
     let case = &mut cases[0];
     case["name"] = "receipt-commit-refused".into();
@@ -189,6 +212,10 @@ async fn partial_acceptance_survives_two_local_commit_refusals() {
 }
 
 async fn partial_delivery(scenario: Settlement) {
+    partial_delivery_with_mode(scenario, false).await;
+}
+
+async fn partial_delivery_with_mode(scenario: Settlement, binary: bool) {
     use futures_util::future::BoxFuture;
     use setjoin_pg::WorkerPool;
     use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
@@ -197,14 +224,13 @@ async fn partial_delivery(scenario: Settlement) {
         Arc, Mutex,
     };
     use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
     };
 
     let _serial = support::SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-partial-narrow") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("smtp3-partial-narrow")
+        .expect("partial settlement requires a test database");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
@@ -218,17 +244,32 @@ async fn partial_delivery(scenario: Settlement) {
         .batch_execute(
             "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\
              INSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) \
-               VALUES (9350001,9348021,9350021,'thread-partial','<partial@smtp3.test>',now(),'Partial','sender@smtp3.test','fixture');\
-             INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
-               VALUES (9350011,'<partial@smtp3.test>','sender@smtp3.test',ARRAY['one@dest.test','two@dest.test']::text[],'From: sender@smtp3.test\r\nSubject: partial\r\n\r\nbody\r\n',0,9348021,9350001);",
+               VALUES (9350001,9348021,9350021,'thread-partial','<partial@smtp3.test>',now(),'Partial','sender@smtp3.test','fixture');",
         )
         .await
         .unwrap();
 
+    let raw = if binary {
+        "From: sender@smtp3.test\r\nSubject: partial\r\n\r\nleft\n.right"
+    } else {
+        "From: sender@smtp3.test\r\nSubject: partial\r\n\r\nbody\r\n"
+    };
+    owner
+        .execute(
+            "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,
+                                        mailbox_id,message_pk,requires_binarymime)
+             VALUES (9350011,'<partial@smtp3.test>','sender@smtp3.test',
+                     ARRAY['one@dest.test','two@dest.test'],$1,0,9348021,9350001,$2)",
+            &[&raw, &binary],
+        )
+        .await
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen_rcpts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let one_attempts = Arc::new(AtomicUsize::new(0));
+    let frames = Arc::new(AtomicUsize::new(0));
+    let frame_count = frames.clone();
     let seen_clone = seen_rcpts.clone();
     let one_clone = one_attempts.clone();
     let server = tokio::spawn(async move {
@@ -238,6 +279,7 @@ async fn partial_delivery(scenario: Settlement) {
             };
             let seen = seen_clone.clone();
             let one_count = one_clone.clone();
+            let frames = frame_count.clone();
             tokio::spawn(async move {
                 let mut io = BufReader::new(socket);
                 let _ = io.write_all(b"220 fake ready\r\n").await;
@@ -246,7 +288,17 @@ async fn partial_delivery(scenario: Settlement) {
                     let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
                     line.clear();
                     if cmd.starts_with("EHLO ") {
-                        let _ = io.write_all(b"250-fake\r\n250 PIPELINING\r\n").await;
+                        let ehlo: &[u8] = if binary {
+                            b"250-fake\r\n250-CHUNKING\r\n250 BINARYMIME\r\n"
+                        } else {
+                            b"250-fake\r\n250 PIPELINING\r\n"
+                        };
+                        let _ = io.write_all(ehlo).await;
+                    } else if binary && cmd.starts_with("MAIL FROM:") {
+                        if cmd != "MAIL FROM:<sender@smtp3.test> BODY=BINARYMIME" {
+                            return;
+                        }
+                        let _ = io.write_all(b"250 ok\r\n").await;
                     } else if cmd.starts_with("RCPT TO:") {
                         seen.lock().unwrap().push(cmd.clone());
                         if cmd == "RCPT TO:<one@dest.test>"
@@ -256,7 +308,17 @@ async fn partial_delivery(scenario: Settlement) {
                         } else {
                             let _ = io.write_all(b"250 ok\r\n").await;
                         }
-                    } else if cmd == "DATA" {
+                    } else if binary && cmd.starts_with("BDAT ") {
+                        let mut body = vec![0; raw.len()];
+                        if cmd != format!("BDAT {} LAST", raw.len())
+                            || io.read_exact(&mut body).await.is_err()
+                            || body != raw.as_bytes()
+                        {
+                            return;
+                        }
+                        frames.fetch_add(1, Ordering::SeqCst);
+                        let _ = io.write_all(b"250 queued\r\n").await;
+                    } else if cmd == "DATA" && !binary {
                         let _ = io.write_all(b"354 go\r\n").await;
                         let mut part = Vec::new();
                         while matches!(io.read_until(b'\n', &mut part).await, Ok(n) if n > 0) {
@@ -344,7 +406,13 @@ async fn partial_delivery(scenario: Settlement) {
             .batch_execute("BEGIN; SELECT FROM outbound_queue WHERE id=9350011 FOR UPDATE")
             .await
             .unwrap();
-        let tasks = [worker.clone(), worker.clone()]
+        let contender = Arc::new(OutboundWorker::new(
+            WorkerPool::from_dsn(db.worker_dsn(), 1).unwrap(),
+            Arc::new(NoRaw),
+            Arc::new(StaticNet(addr)),
+            "competitor.local".into(),
+        ));
+        let tasks = [worker.clone(), contender]
             .map(|worker| tokio::spawn(async move { worker.tick().await }));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -407,41 +475,56 @@ async fn partial_delivery(scenario: Settlement) {
         .expect("the wire cut must intercept settlement COMMIT");
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
-    let row = owner
-        .query_one(
-            "SELECT status, rcpt_addrs, attempt_count, last_error FROM outbound_queue WHERE id=9350011",
-            &[],
-        )
-        .await
-        .unwrap();
     if !lookup_available {
         worker.tick().await.unwrap();
-        worker.close().await;
-        server.abort();
-        let (_, stop, task, _) = proxy.unwrap();
-        stop.send(true).unwrap();
-        task.await.unwrap();
+        let row = owner
+            .query_one(
+                "SELECT status, rcpt_addrs, attempt_count FROM outbound_queue WHERE id=9350011",
+                &[],
+            )
+            .await
+            .unwrap();
         assert_eq!(
             row.get::<_, String>(0),
             "sending",
             "stay unconfirmed until recovery"
         );
         assert_eq!(row.get::<_, i32>(2), 0);
+        assert_eq!(
+            row.get::<_, Vec<String>>(1),
+            ["one@dest.test", "two@dest.test"]
+        );
         assert_eq!(crate::smtp_receipts(&owner, "outbound").await, before);
         assert_eq!(seen_rcpts.lock().unwrap().len(), 2);
         owner
-            .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+            .batch_execute(
+                "UPDATE smtp_outbound_claims SET claimed_at=now()-interval '6 minutes',
+                lease_until=now()-interval '1 second' WHERE queue_id=9350011",
+            )
             .await
             .unwrap();
-        return;
+        worker.tick().await.unwrap();
+        assert_eq!(seen_rcpts.lock().unwrap().len(), 2, "recovery is local");
     }
+    let row = owner
+        .query_one(
+            "SELECT status, rcpt_addrs, attempt_count, last_error, requires_binarymime
+             FROM outbound_queue WHERE id=9350011 AND mailbox_id=9348021",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(row.get::<_, String>(0), "deferred");
     assert_eq!(row.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
     assert_eq!(row.get::<_, i32>(2), 1);
-    assert!(row
-        .get::<_, Option<String>>(3)
-        .unwrap_or_default()
-        .starts_with("partial delivery (1/2 failed): "));
+    assert_eq!(row.get::<_, bool>(4), binary);
+    assert_eq!(frames.load(Ordering::SeqCst), usize::from(binary));
+    let reason = row.get::<_, String>(3);
+    if lookup_available {
+        assert!(reason.starts_with("partial delivery (1/2 failed): "));
+    } else {
+        assert_eq!(reason, "SMTP worker interrupted during delivery");
+    }
 
     assert_eq!(
         crate::smtp_receipts(&owner, "outbound").await - before,
@@ -466,13 +549,19 @@ async fn partial_delivery(scenario: Settlement) {
 
     let row2 = owner
         .query_one(
-            "SELECT status, rcpt_addrs FROM outbound_queue WHERE id=9350011",
+            "SELECT status, rcpt_addrs, requires_binarymime, attempt_count,
+                NOT EXISTS (SELECT FROM smtp_outbound_claims c WHERE c.queue_id=q.id)
+             FROM outbound_queue q WHERE q.id=9350011 AND q.mailbox_id=9348021",
             &[],
         )
         .await
         .unwrap();
     assert_eq!(row2.get::<_, String>(0), "delivered");
     assert_eq!(row2.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
+    assert_eq!(row2.get::<_, bool>(2), binary);
+    assert_eq!(row2.get::<_, i32>(3), 2);
+    assert!(row2.get::<_, bool>(4));
+    assert_eq!(frames.load(Ordering::SeqCst), 2 * usize::from(binary));
 
     assert_eq!(
         crate::smtp_receipts(&owner, "outbound").await - before,

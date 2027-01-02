@@ -11,6 +11,8 @@ const stores = await vi.hoisted(async () => {
 	type Account = { userId: number; accountType?: 'member' | 'guest' };
 	return {
 		user: writable<Account | null>(null),
+		authenticated: writable(true),
+		authInitializing: writable(false),
 		authIdentity: (account: Account) => String(account.userId),
 		authGeneration: writable(0),
 		discoveryRevision: writable(0),
@@ -33,6 +35,8 @@ beforeEach(() => {
 	vi.stubGlobal('fetch', request.mockClear());
 	page.url.search = '?repoId=42';
 	stores.user.set({ userId: 1, accountType: 'member' });
+	stores.authenticated.set(true);
+	stores.authInitializing.set(false);
 	stores.authGeneration.set(0);
 	stores.discoveryRevision.set(0);
 	stores.sessionResolved.set(true);
@@ -48,6 +52,21 @@ afterEach(() => {
 });
 
 describe('/drive/git', () => {
+	it('withdraws the panel during authentication and denies a signed-out cached member', async () => {
+		render(GitPage);
+		expect(screen.getByRole('region')).toBeVisible();
+		stores.authInitializing.set(true);
+		await tick();
+		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.queryByRole('region')).toBeNull();
+		stores.authenticated.set(false);
+		stores.authInitializing.set(false);
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ140'));
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(screen.queryByRole('region')).toBeNull();
+	});
+
 	it('waits for discovery and withdraws the panel and link when Drive is revoked', async () => {
 		stores.sessionResolved.set(false);
 		render(GitPage);

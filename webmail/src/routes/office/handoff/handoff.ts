@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type { components } from '$lib/edge/schema';
 
 type Schema = components['schemas'];
@@ -65,7 +66,7 @@ export function readableFile(id: number, rows: readonly FileMeta[]): FileMeta | 
 // Only Drive metadata identifies the main version. A newer row can belong to a branch.
 export function historyFor(file: FileMeta, versions: readonly Version[]): History | null {
 	if (!Array.isArray(versions)) return null;
-	const ids = new Set<number>();
+	const ids = new SvelteSet<number>();
 	for (const row of versions) {
 		if (!row || !positive(row.id) || ids.has(row.id) || (row.branchId !== null && !positive(row.branchId))
 			|| typeof row.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.sha256)
@@ -110,12 +111,14 @@ export function confirmedRestore(history: History, selected: Selection, input: s
 }
 
 export function restoreOutcome(
-	history: History, selected: Selection, result: Schema['Drive.PutVersionResult']
+	before: History, history: History, selected: Selection, result: Schema['Drive.PutVersionResult']
 ): 'uncertain' | 'conflictReplay' | 'conflict' | 'replayed' | 'restored' {
 	if (!result || history.file.nodeId !== selected.fileId || history.file.spaceId !== selected.spaceId ||
 		typeof result.conflict !== 'boolean' || (result.replayed !== undefined && typeof result.replayed !== 'boolean') ||
 		!positive(result.headVersionId) || result.versionId === selected.versionId ||
 		result.versionId === selected.baseVersionId || result.wormPending !== false) return 'uncertain';
+	if (!result.replayed && before.versions.some(row => row.id === result.versionId)) return 'uncertain';
+	if (history.versions.find(row => row.id === result.headVersionId)?.branchId !== null) return 'uncertain';
 	const saved = history.versions.find(row => row.id === result.versionId);
 	if (!saved || saved.sha256 !== selected.digest || saved.branchId !== result.branchId) return 'uncertain';
 	if (result.conflict) {

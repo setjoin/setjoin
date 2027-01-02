@@ -133,10 +133,16 @@
 	let pending = $state<symbol | null>(null);
 	let failed = $state(false);
 	const recheck = $derived(report && typeof onRecheck === 'function' ? { run: onRecheck } : null);
+	const canRecheck = $derived(recheck !== null);
+	let prevTrack: RecordingCaptionTrack | null | undefined;
+	let prevCanRecheck: boolean | undefined;
 
 	// A new report supersedes outstanding checks. Move focus before the action disappears.
 	$effect.pre(() => {
-		if (!recheck && actions?.contains(document.activeElement)) heading.focus();
+		if (track === prevTrack && canRecheck === prevCanRecheck) return;
+		prevTrack = track;
+		prevCanRecheck = canRecheck;
+		if (!canRecheck && actions?.contains(document.activeElement)) heading.focus();
 		pending = null;
 		failed = false;
 	});

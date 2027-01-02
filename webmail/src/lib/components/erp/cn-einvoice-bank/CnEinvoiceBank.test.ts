@@ -162,6 +162,39 @@ describe('CN digital e-invoice and bank preview', () => {
 		expect(document.body.innerHTML).not.toContain(number);
 	});
 
+	it('keeps the pending preview locked when a bank refresh only reorders the originals', async () => {
+		const response = Promise.withResolvers<void>();
+		const onPreview = vi.fn(() => response.promise);
+		const { rerender } = render(CnEinvoiceBank, { ...props, onPreview });
+		await selectRed();
+		await fireEvent.click(preview());
+
+		const originals = [...snapshot.originals].reverse();
+		await rerender({
+			snapshot: { ...snapshot, originals, bank: { status: 'pending', checkedAtMs: null } }
+		});
+		expect(screen.getByText('Connection pending')).toBeVisible();
+		expect(originals[0].number).toBe(snapshot.originals[1].number);
+		expect(status()).toHaveTextContent('Preparing the preview');
+		expect(field('Original blue-letter invoice')).toHaveValue(number);
+		expect(field('Reason for correction')).toHaveValue('discount');
+		expect(preview()).toBeDisabled();
+		await fireEvent.click(preview());
+		expect(onPreview).toHaveBeenCalledTimes(1);
+
+		response.resolve();
+		await response.promise;
+		await tick();
+		expect(status()).toHaveTextContent('Preview ready · Red-letter information · 9%');
+		expect(status()).toHaveTextContent(number);
+		expect(status()).toHaveTextContent('Sales discount');
+
+		await rerender({
+			snapshot: { ...snapshot, originals: [{ ...originals[0], redLetterStatus: 'issued' }, originals[1]] }
+		});
+		expectCleanDraft();
+	});
+
 	it('replaces revoked and unauthorized projections with the same opaque tombstone', async () => {
 		const { rerender } = render(CnEinvoiceBank, props);
 		await selectRed();

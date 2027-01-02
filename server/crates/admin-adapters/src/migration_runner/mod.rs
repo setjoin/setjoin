@@ -14,7 +14,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
 
 pub mod adaptive_throttle_policy;
@@ -90,10 +90,15 @@ pub struct MailFlags {
 }
 
 impl MailFlags {
+    // Receipt time selects the message and membership partition.
     fn message_date(self) -> Option<String> {
         self.received_at
             .or(self.sent_at)
             .map(|date| date.to_string())
+    }
+
+    fn sent_date(self) -> Option<String> {
+        self.sent_at.map(|date| date.to_string())
     }
 }
 
@@ -167,6 +172,27 @@ struct MailPayload<'a> {
 }
 
 impl SourceItem {
+    fn meeting_series(
+        &self,
+        checkpoint: &Checkpoint,
+    ) -> Result<Option<ews_series::Series>, &'static str> {
+        if self.kind != ItemKind::Calendar || self.change == Change::Delete {
+            return Ok(None);
+        }
+        match checkpoint {
+            Checkpoint::Delta {
+                kind: "ews_sync_state",
+                ..
+            } => ews_series::parse(&self.ics).map(Some),
+            // Graph emits a detached VEVENT for each move or cancellation.
+            Checkpoint::Delta {
+                kind: "m365_delta_link",
+                ..
+            } if self.ics.contains("\r\nRECURRENCE-ID") => ews_series::parse(&self.ics).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     fn imap_folder_path(&self) -> Vec<String> {
         // LIST maps special-use and localized folders to a canonical tag.
         // Otherwise the connector's first tag is just a leaf, not a path.
@@ -640,6 +666,32 @@ enum Stop {
     Failed(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PauseAction {
+    Paused,
+    Rejected(String),
+    Retry(std::time::Duration),
+    Fail(String),
+}
+
+fn pause_action(attempt: u8, result: Result<String, String>) -> PauseAction {
+    let error = match result {
+        Ok(status) if status == "paused" => return PauseAction::Paused,
+        Ok(status) => format!("unexpected pause status {status:?}"),
+        // Match format_pg_error's suffix. The reducer rejects inactive or missing
+        // jobs, and its unconditional fail transition could overwrite a saved pause.
+        Err(e) if e.ends_with("(SQLSTATE BZ048)") || e.ends_with("(SQLSTATE BZ049)") => {
+            return PauseAction::Rejected(e);
+        }
+        Err(e) => e,
+    };
+    match attempt {
+        1 => PauseAction::Retry(std::time::Duration::from_millis(50)),
+        2 => PauseAction::Retry(std::time::Duration::from_millis(100)),
+        _ => PauseAction::Fail(error),
+    }
+}
+
 impl Orchestrator {
     pub fn new(config: Config) -> Self {
         Self::with_provider_client(config, None)
@@ -662,7 +714,11 @@ impl Orchestrator {
 
     /// `StartJob`: begin a job on a background task.
     pub fn start_job(&self, id: i64) -> Result<(), String> {
-        let mut active = self.0.active.lock().expect("active jobs");
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .map_err(|_| "active jobs unavailable")?;
         self.start_job_locked(&mut active, id)
     }
 
@@ -685,7 +741,9 @@ impl Orchestrator {
         let inner = self.0.clone();
         tokio::spawn(async move {
             inner.clone().run_job(id, js.clone()).await;
-            let mut active = inner.active.lock().expect("active jobs");
+            // Cleanup can remove this task even if the lock is poisoned. Admission
+            // and resume still reject a poisoned map.
+            let mut active = inner.active.lock().unwrap_or_else(PoisonError::into_inner);
             if active.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &js)) {
                 active.remove(&id);
             }
@@ -694,7 +752,12 @@ impl Orchestrator {
     }
 
     fn state(&self, id: i64) -> Option<Arc<JobState>> {
-        self.0.active.lock().expect("active jobs").get(&id).cloned()
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
     }
 
     pub fn cancel_job(&self, id: i64) -> Result<(), String> {
@@ -717,7 +780,11 @@ impl Orchestrator {
     /// resume before it leaves `active`; if it is already running normally, acknowledge;
     /// if its task already exited (e.g. paused), start it again (#229, #317).
     pub fn resume_job(&self, id: i64) -> Result<(), String> {
-        let mut active = self.0.active.lock().expect("active jobs");
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .map_err(|_| "active jobs unavailable")?;
         match active.get(&id).cloned() {
             Some(js) => {
                 if js.paused() {
@@ -740,7 +807,7 @@ impl Orchestrator {
             .0
             .active
             .lock()
-            .expect("active jobs")
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
@@ -1178,11 +1245,10 @@ impl Inner {
         let _ = self.orchestrate(db, id, "cancel", None).await;
     }
 
-    /// Persist `paused` status, synchronously release the PostgreSQL session advisory
-    /// lock while `id` is still in `active`, and either hand off to a racing resume
-    /// (re-acquiring the lease and returning `true`) or remove `id` from `active` and
-    /// exit cleanly (returning `false`) so an immediate `/resume` or `/retry` can never
-    /// collide with lock teardown (#229, #317).
+    /// Hold the lease through pause retries and any fallback failure write.
+    /// Release it before removing the job from `active` so a new task cannot
+    /// collide with lock teardown. Only a confirmed pause can hand off to a
+    /// racing resume by reacquiring the lease and returning `true` (#229, #317).
     async fn finalize_pause(
         &self,
         db: &Db,
@@ -1190,19 +1256,49 @@ impl Inner {
         js: &Arc<JobState>,
         lease: &mut Option<WorkerSessionLock>,
     ) -> bool {
-        if js.cancelled() {
-            self.finalize_cancel(db, id).await;
-            return false;
-        }
-        let _ = self.orchestrate(db, id, "pause", None).await;
+        let mut attempt = 1;
+        let paused = loop {
+            if js.cancelled() {
+                self.finalize_cancel(db, id).await;
+                return false;
+            }
+            let result = self.orchestrate(db, id, "pause", None).await;
+            match pause_action(attempt, result) {
+                PauseAction::Paused => break true,
+                PauseAction::Rejected(e) => {
+                    eprintln!(
+                        "migration: pause rejected for inactive or missing job_id={id} error={e}"
+                    );
+                    break false;
+                }
+                PauseAction::Retry(delay) => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                PauseAction::Fail(e) => {
+                    eprintln!("migration: pause retries exhausted job_id={id} error={e}");
+                    let patch = json!({"errors": [format!("pause: {e}")]});
+                    if let Err(err) = self.orchestrate(db, id, "fail", Some(patch)).await {
+                        eprintln!(
+                            "migration: failed to record pause failure, releasing lease with \
+                             unknown status job_id={id} error={err}"
+                        );
+                    }
+                    break false;
+                }
+            }
+        };
         Self::release_job_lease(lease).await;
-        let mut active = self.active.lock().expect("active jobs");
+        let Ok(mut active) = self.active.lock() else {
+            eprintln!("migration: active jobs lock poisoned, skipping resume job_id={id}");
+            return false;
+        };
         if js.cancelled() {
             drop(active);
             self.finalize_cancel(db, id).await;
             return false;
         }
-        if js.resume_requested.swap(false, Ordering::SeqCst) {
+        if paused && js.resume_requested.swap(false, Ordering::SeqCst) {
             js.clear_pause();
             drop(active);
             match self.acquire_job_lease(id).await {
@@ -1550,22 +1646,10 @@ impl Inner {
                     }
                 }
                 ItemKind::Calendar | ItemKind::Contact => {
-                    let series = if item.kind == ItemKind::Calendar
-                        && item.change != Change::Delete
-                        && matches!(
-                            &batch.checkpoint,
-                            Checkpoint::Delta {
-                                kind: "ews_sync_state",
-                                ..
-                            }
-                        ) {
-                        Some(ews_series::parse(&item.ics).map_err(|e| {
-                            progress.items_failed += 1;
-                            Stop::Failed(e.into())
-                        })?)
-                    } else {
-                        None
-                    };
+                    let series = item.meeting_series(&batch.checkpoint).map_err(|e| {
+                        progress.items_failed += 1;
+                        Stop::Failed(e.into())
+                    })?;
                     match self
                         .import_aux_item(db, id, mailbox, &item, use_identity, series.as_ref())
                         .await
@@ -1797,6 +1881,7 @@ impl Inner {
                 .await;
         }
         let message_date = item.flags.message_date();
+        let sent_date = item.flags.sent_date();
         self.project_mail(
             db,
             mailbox,
@@ -1805,7 +1890,7 @@ impl Inner {
             "SELECT 'imported'::text, import_message($1,$2,$3,$4,$5,$6, \
              $7::text::jsonb,$8::text::jsonb,$9::text::jsonb,$10,$11,$12,$13, \
              $14,$15,$16,$17,$18::text::timestamptz, \
-             p_actor_id => NULL, p_domain_scope => NULL)",
+             p_actor_id => NULL, p_domain_scope => NULL, p_sent_at => $19::text::timestamptz)",
             &[
                 (&mailbox, Type::INT8),
                 (&tag, Type::INT8),
@@ -1825,6 +1910,7 @@ impl Inner {
                 (&item.flags.is_flagged, Type::BOOL),
                 (&reference, Type::TEXT),
                 (&message_date, Type::TEXT),
+                (&sent_date, Type::TEXT),
             ],
         )
         .await
@@ -1858,15 +1944,16 @@ impl Inner {
             flags,
         } = item.mail_payload(fields);
         let message_date = flags.message_date();
+        let sent_date = flags.sent_date();
         self.project_mail(
             db,
             mailbox,
             tag,
             item,
             "SELECT receipt->>'outcome', (receipt->>'targetId')::bigint \
-             FROM migration_apply_mail_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
+             FROM migration_apply_mail_object_v2($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
              $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19, \
-             $20,$21,$22,$23,$24::text::timestamptz) AS result(receipt)",
+             $20,$21,$22,$23,$24::text::timestamptz,$25::text::timestamptz) AS result(receipt)",
             &[
                 (&id, Type::INT8),
                 (&operation, Type::TEXT),
@@ -1892,6 +1979,7 @@ impl Inner {
                 (&flags.is_flagged, Type::BOOL),
                 (&raw_ref, Type::TEXT),
                 (&message_date, Type::TEXT),
+                (&sent_date, Type::TEXT),
             ],
         )
         .await
@@ -2061,6 +2149,52 @@ impl Inner {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pause_action_bounds_retries_and_requires_a_confirmed_pause() {
+        use std::time::Duration;
+
+        let transient = || Err("connection lost".to_owned());
+        assert_eq!(
+            pause_action(1, transient()),
+            PauseAction::Retry(Duration::from_millis(50))
+        );
+        assert_eq!(
+            pause_action(2, transient()),
+            PauseAction::Retry(Duration::from_millis(100))
+        );
+        assert_eq!(
+            pause_action(3, transient()),
+            PauseAction::Fail("connection lost".into())
+        );
+        assert_eq!(pause_action(3, Ok("paused".into())), PauseAction::Paused);
+        assert!(matches!(
+            pause_action(3, Ok(String::new())),
+            PauseAction::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn pause_action_preserves_inactive_and_missing_jobs() {
+        for code in ["BZ048", "BZ049"] {
+            let error = format_pg_error(StatementFailure {
+                sqlstate: Some(code.into()),
+                message: "rejected".into(),
+                hint: None,
+            });
+            for attempt in [1, 3] {
+                assert_eq!(
+                    pause_action(attempt, Err(error.clone())),
+                    PauseAction::Rejected(error.clone())
+                );
+            }
+        }
+        let error = "ERROR: BZ048 in message (SQLSTATE 40001)".to_owned();
+        assert_eq!(
+            pause_action(3, Err(error.clone())),
+            PauseAction::Fail(error)
+        );
+    }
+
     fn item(uid: u32, version: &str) -> SourceItem {
         SourceItem {
             kind: ItemKind::Mail,
@@ -2083,12 +2217,20 @@ mod tests {
     fn message_date_prefers_received_then_sent_and_leaves_undated_mail_null() {
         let mut source = item(1, "mail");
         assert_eq!(source.flags.message_date(), None);
+        assert_eq!(source.flags.sent_date(), None);
         let sent = Some("2025-04-01T13:45:00+02:00");
         let received = "2025-04-01T11:46:00.123456Z";
         for (date, expected) in [(None, "2025-04-01T11:45:00Z"), (Some(received), received)] {
-            microsoft::mail_state(&mut source, false, false, date, sent, []).unwrap();
+            assert!(microsoft::mail_state(&mut source, false, false, date, sent, []).is_ok());
             assert_eq!(source.flags.message_date().as_deref(), Some(expected));
+            assert_eq!(
+                source.flags.sent_date().as_deref(),
+                Some("2025-04-01T11:45:00Z")
+            );
         }
+        assert!(microsoft::mail_state(&mut source, false, false, Some(received), None, []).is_ok());
+        assert_eq!(source.flags.message_date().as_deref(), Some(received));
+        assert_eq!(source.flags.sent_date(), None);
     }
 
     #[test]
@@ -2168,6 +2310,7 @@ mod tests {
             assert_eq!(removed.size, 0);
             assert!(!removed.flags.is_read && !removed.flags.is_flagged);
             assert_eq!(removed.flags.message_date(), None);
+            assert_eq!(removed.flags.sent_date(), None);
             assert_eq!([removed.to, removed.cc, removed.bcc], ["[]"; 3]);
         }
     }

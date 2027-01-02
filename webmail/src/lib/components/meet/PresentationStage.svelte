@@ -25,6 +25,7 @@
 	//    first-use notice say it is never saved to the document or a replay.
 	import type { PresentationStore } from '$lib/meet/presentationStore.svelte';
 	import type { PresentationStageController } from './presentationStageController';
+	import { eligibleHandoffTargets } from './handoffTargets';
 	import PresentationRail from './PresentationRail.svelte';
 	import { Button, Dialog, IconButton, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -55,16 +56,27 @@
 	} = $props();
 
 	let canvasEl = $state<HTMLElement | undefined>();
-	let showHandoff = $state(false);
+	let handoffFor = $state<string | null>(null);
 	// In-progress local ink draft (normalized flat x,y pairs) — committed to
 	// the store's ephemeral plane on pointerup, never persisted anywhere.
 	let draftPoints = $state<number[]>([]);
-	let drawing = $state(false);
+	let drawingPointer: number | null = null;
 
 	const isPresenter = $derived(presentation.amPresenter);
 	const cp = $derived(presentation.checkpoint);
+	const targets = $derived(eligibleHandoffTargets(handoffTargets, cp?.myParticipantId));
+	const presenterKey = $derived(!controller && isPresenter && cp ? `${cp.presentationId}/${cp.presenterGeneration}` : null);
 	const page = $derived(presentation.currentPage);
 	const controlsDisabled = $derived(presentation.pageState === 'stale' || presentation.resyncing);
+	const inkKey = $derived(presenterKey && presentation.inkTool && page && !controlsDisabled
+		&& presentation.pageState === 'current' ? `${presenterKey}/${cp?.checkpointSeq}/${page.index}` : null);
+	let prevKey: string | null = null;
+	$effect.pre(() => {
+		if (inkKey === prevKey) return;
+		prevKey = inkKey;
+		drawingPointer = null;
+		draftPoints = [];
+	});
 	const presenterName = $derived(
 		presenterLabel !== '' ? presenterLabel : String(cp?.presenterParticipantId ?? ''),
 	);
@@ -80,7 +92,8 @@
 	 *  focus — the handler lives on the stage region, never on window, so
 	 *  typing anywhere else is unaffected by construction. */
 	function handleKeydown(e: KeyboardEvent): void {
-		if (isTypingTarget(e.target)) return;
+		if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+			|| isTypingTarget(e.target)) return;
 		if (controller) {
 			if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
 				e.preventDefault();
@@ -88,6 +101,7 @@
 			}
 			return;
 		}
+		if (controlsDisabled) return;
 		if (e.key === 'ArrowLeft' && isPresenter) {
 			e.preventDefault();
 			presentation.navigate(-1);
@@ -109,34 +123,32 @@
 	}
 
 	function handlePointerMove(e: PointerEvent): void {
-		if (!isPresenter) return;
+		if (!isPresenter || controlsDisabled) return;
 		const p = normalizedPoint(e);
 		if (!p) return;
 		if (presentation.pointerTool) presentation.sendPointer(p.x, p.y);
-		if (drawing && presentation.inkTool && draftPoints.length < 1024) draftPoints.push(p.x, p.y);
+		if (inkKey && drawingPointer === e.pointerId && draftPoints.length < 1024) draftPoints.push(p.x, p.y);
 	}
 
 	function handlePointerDown(e: PointerEvent): void {
-		if (!isPresenter || !presentation.inkTool) return;
+		if (!inkKey || drawingPointer !== null) return;
 		const p = normalizedPoint(e);
 		if (!p) return;
-		drawing = true;
+		drawingPointer = e.pointerId;
 		draftPoints = [p.x, p.y];
 	}
 
-	function handlePointerUp(): void {
-		if (!drawing) return;
-		drawing = false;
+	function handlePointerUp(e: PointerEvent): void {
+		if (drawingPointer !== e.pointerId) return;
+		drawingPointer = null;
 		const points = draftPoints;
 		draftPoints = [];
-		if (points.length >= 4) presentation.commitInk(points);
+		if (inkKey && e.type !== 'pointercancel' && points.length >= 4) presentation.commitInk(points);
 	}
 
 	function toggleInk(): void {
 		const next = !presentation.inkTool;
 		presentation.inkTool = next;
-		drawing = false;
-		draftPoints = [];
 		if (!next) presentation.clearInk(); // putting the pen away clears your ink
 	}
 
@@ -355,7 +367,7 @@
 					>
 						<Icon name="ScrollText" size={16} />
 					</IconButton>
-					<IconButton label={t('meet.presentation.stage.handoff')} disabled={controlsDisabled} onclick={() => (showHandoff = true)} data-testid="stage-handoff">
+					<IconButton label={t('meet.presentation.stage.handoff')} disabled={controlsDisabled} onclick={() => (handoffFor = presenterKey)} data-testid="stage-handoff">
 						<Icon name="Forward" size={16} />
 					</IconButton>
 					<Button variant="secondary" size="sm" onclick={() => void presentation.end()} data-testid="stage-end">
@@ -384,24 +396,24 @@
 	{/if}
 </div>
 
-{#if showHandoff && !controller}
-	<Dialog open={true} title={t('meet.presentation.stage.handoffTitle')} onClose={() => (showHandoff = false)}>
+{#if presenterKey !== null && handoffFor === presenterKey}
+	<Dialog open={true} title={t('meet.presentation.stage.handoffTitle')} onClose={() => (handoffFor = null)}>
 		{#snippet children()}
 			<div class="pres-stage__handoff">
 				{#if presentation.handoffReason}
 					<p class="pres-stage__handoff-reason" role="alert" data-testid="handoff-reason">{presentation.handoffReason}</p>
 				{/if}
-				{#if handoffTargets.length === 0}
+				{#if targets.length === 0}
 					<p class="pres-stage__handoff-empty" data-testid="handoff-empty">{t('meet.presentation.stage.handoffEmpty')}</p>
 				{:else}
 					<ul class="pres-stage__handoff-list" role="list">
-						{#each handoffTargets as p (p.participantId)}
+						{#each targets as p (p.participantId)}
 							<li class="pres-stage__handoff-row">
 								<span>{p.displayName}</span>
 								<Button
 									variant="secondary"
 									size="sm"
-									disabled={presentation.pendingGrant !== null}
+									disabled={controlsDisabled || presentation.pendingGrant !== null}
 									data-testid="handoff-grant-{p.participantId}"
 									onclick={() => void presentation.grantPresenter(p.participantId)}
 								>
@@ -414,7 +426,7 @@
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="secondary" onclick={() => (showHandoff = false)}>{t('common.close')}</Button>
+			<Button variant="secondary" onclick={() => (handoffFor = null)}>{t('common.close')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}

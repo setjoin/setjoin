@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use setjoin_contracts::ids::{ActorId, NodeId, SpaceId, VersionId};
+use std::collections::BTreeSet;
 use std::num::{NonZeroU128, NonZeroU64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +113,7 @@ pub struct CollabFile {
     file: File,
     app: App,
     head: Version,
+    known_versions: BTreeSet<VersionId>,
     lock_epoch: u64,
     lock: Option<Lock>,
 }
@@ -131,6 +133,7 @@ impl CollabFile {
             file,
             app,
             head,
+            known_versions: std::iter::once(head.id).chain(head.parent).collect(),
             lock_epoch: last_epoch,
             lock: None,
         }
@@ -237,9 +240,9 @@ impl CollabFile {
         now_secs: u64,
     ) -> Result<SaveOutcome, Error> {
         let conflict = self.check(edit, live, now_secs)?;
-        if [self.head, edit.base]
-            .iter()
-            .any(|v| draft_id == v.id || Some(draft_id) == v.parent)
+        if self.known_versions.contains(&draft_id)
+            || draft_id == edit.base.id
+            || Some(draft_id) == edit.base.parent
         {
             return Err(Error::ReusedVersion);
         }
@@ -267,6 +270,7 @@ impl CollabFile {
             .revision
             .checked_add(1)
             .ok_or(Error::RevisionExhausted)?;
+        self.known_versions.insert(draft_id);
         self.head = Version {
             id: draft_id,
             revision,

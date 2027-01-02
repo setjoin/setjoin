@@ -9,6 +9,7 @@ use setjoin_office_docx::redline_review_gate::{self as gate, Access, Counts};
 use setjoin_office_docx::review::{Attribution, CommentAnchor, OoxmlFragments, ReviewError};
 use setjoin_office_docx::review_pipeline::{self as pipeline, Edit, ReviewRequest};
 use setjoin_office_docx::three_way_merge::{Comment, MergeLimits, Paragraph, Run, Versions};
+use setjoin_office_docx::toc_footnote_plan::reindex_notes;
 use setjoin_office_docx::tracked_changes::{self, TrackedChanges};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -145,6 +146,92 @@ fn merged_resolution_and_nested_replies_follow_the_edited_paragraph() -> TestRes
     assert_eq!(resumed.document().comment_anchor_text(2)?, "A🌍字");
     resumed.resolve_thread(8)?;
     assert!(gate::evaluate(resumed.document(), Access::Editable)?.is_clear());
+    Ok(())
+}
+
+#[test]
+fn comments_inside_pending_text_revisions_survive_handoff() -> TestResult {
+    let mut review = TrackedChanges::from_text("A字")?;
+    review.track_deletion(0, 0, 2, by(1, "Editor"))?;
+    review.track_insertion(0, 1, "b🌍c", by(2, "Editor"))?;
+    let anchor = CommentAnchor {
+        paragraph: 0,
+        start: 2,
+        end: 3,
+    };
+    review.add_comment(by(0, "Reviewer"), "Keep?", anchor)?;
+    let parts = review.to_ooxml_fragments()?;
+    let document = format!(
+        r#"<w:document xmlns:w="{WML}">{}</w:document>"#,
+        parts.document_xml
+    );
+    let roots = anchors::validate(&document, Some(&parts.comments_xml))?;
+    assert_eq!(roots.comments, 1);
+    assert_eq!(validate_parts(&parts)?.comments, 1);
+
+    review.reply_to_comment(0, by(3, "Editor"), "Yes")?;
+    let parts = review.to_ooxml_fragments()?;
+    assert_eq!(validate_parts(&parts)?.max_thread_depth, 2);
+    let threads = CommentThreads::from_ooxml_fragments(&parts)?;
+    assert_eq!(threads.anchor(3)?, anchor);
+    let mut resumed = TrackedChanges::resume(&parts, review.last_revision_id())?;
+    assert_eq!(resumed, review);
+    assert_eq!(resumed.document().accepted_text(), "");
+    assert_eq!(resumed.document().rejected_text(), "A字");
+    resumed.reject_revision(1)?;
+    let pending = resumed.to_ooxml_fragments()?;
+    assert_eq!(validate_parts(&pending)?.comments, 2);
+    let mut reopened = TrackedChanges::resume(&pending, resumed.last_revision_id())?;
+    assert_eq!(reopened.document().comment_anchor_text(3)?, "🌍");
+    reopened.accept_revision(2)?;
+    assert_eq!(reopened.document().raw_text(), "Ab🌍c字");
+    assert_eq!(reopened.document().comment_anchor(3)?, anchor);
+    Ok(())
+}
+
+#[test]
+fn renumbering_notes_preserves_comments_and_pending_deletions() -> TestResult {
+    let mut review = open_review();
+    review.track_deletion(0, 1, 2, by(7, "Editor"))?;
+    review.reply_to_comment(0, by(7, "Reviewer"), "Check the globe")?;
+    let parts = review.to_ooxml_fragments()?;
+    let document = |id| {
+        let notes = format!(
+            r#"<w:p><w:r><w:footnoteReference w:id="{id}"/><w:endnoteReference w:id="{id}"/></w:r></w:p>"#
+        );
+        let body = parts
+            .document_xml
+            .replace("</w:body>", &format!("{notes}</w:body>"));
+        format!(r#"<w:document xmlns:w="{WML}">{body}</w:document>"#)
+    };
+    let definitions = |name: &str, id| {
+        format!(
+            r#"<w:{name}s xmlns:w="{WML}"><w:{name} w:id="{id}"><w:p><w:r><w:t>{name}</w:t></w:r></w:p></w:{name}></w:{name}s>"#
+        )
+    };
+    let plan = reindex_notes(
+        &document(7),
+        Some(&definitions("footnote", 7)),
+        Some(&definitions("endnote", 7)),
+    )?;
+    assert_eq!(plan.document_xml, document(1));
+    assert_eq!(plan.footnotes_xml, Some(definitions("footnote", 1)));
+    assert_eq!(plan.endnotes_xml, Some(definitions("endnote", 1)));
+    let report = comments::validate_parts(
+        &plan.document_xml,
+        &parts.comments_xml,
+        Some(&parts.comments_extended_xml),
+    )?;
+    assert_eq!(report.comments, 2);
+    assert_eq!(report.max_thread_depth, 2);
+    let again = reindex_notes(
+        &plan.document_xml,
+        plan.footnotes_xml.as_deref(),
+        plan.endnotes_xml.as_deref(),
+    )?;
+    assert_eq!(again.document_xml, plan.document_xml);
+    assert_eq!(again.footnotes_xml, plan.footnotes_xml);
+    assert_eq!(again.endnotes_xml, plan.endnotes_xml);
     Ok(())
 }
 

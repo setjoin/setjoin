@@ -48,6 +48,33 @@ enum Action {
     AdHealth,
 }
 
+impl Action {
+    fn authorize<T>(self, global: impl FnOnce() -> T, scoped: impl FnOnce() -> T) -> T {
+        match self {
+            // These handlers enforce user reach or filter the sync log by scope.
+            Self::Conflicts
+            | Self::Resolve
+            | Self::ResolveAll
+            | Self::FieldPolicyGet
+            | Self::FieldPolicySet
+            | Self::Principal
+            | Self::SyncLog
+            | Self::LdapSyncLog => scoped(),
+            Self::Config
+            | Self::LdapConfig
+            | Self::LdapPut
+            | Self::LdapTest
+            | Self::LdapPreview
+            | Self::LdapSync
+            | Self::LdapHealth
+            | Self::AdPut
+            | Self::AdTest
+            | Self::AdSync
+            | Self::AdHealth => global(),
+        }
+    }
+}
+
 fn action(method: &Method, path: &str) -> Option<Action> {
     let reads = matches!(*method, Method::GET | Method::HEAD);
     let table: [(bool, &str, Action); 19] = [
@@ -145,7 +172,9 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
         let ldap_runtime = self.ldap.clone();
         let ad_runtime = self.ad.clone();
         Box::pin(async move {
-            let what = action(r.method(), r.uri().path()).expect("matched route");
+            let Some(what) = action(r.method(), r.uri().path()) else {
+                return fail(404, "not found", &c, "");
+            };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
             let auth = match verdict {
@@ -205,7 +234,10 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
             let Some(admin_principal) = admin_opt.filter(|a| a.allows_any(required)) else {
                 return deny_console().await;
             };
-            let Ok(admin) = admin_principal.require_any_permission(required) else {
+            let Ok(admin) = what.authorize(
+                || admin_principal.require_global_permission(required),
+                || admin_principal.require_any_permission(required),
+            ) else {
                 return deny_console().await;
             };
             if ldap_runtime.is_none()
@@ -441,6 +473,9 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     .await
                     {
                         Ok(prepared) => prepared,
+                        Err(error) if error == ldap_admin::BIND_PASSWORD_REQUIRED => {
+                            return fail(400, ldap_admin::BIND_PASSWORD_REQUIRED, &c, &id);
+                        }
                         Err(error) => {
                             eprintln!("setjoin-gateway: ldap config save failed: {error}");
                             return fail(500, "failed to save LDAP config", &c, &id);
@@ -566,6 +601,9 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     .await
                     {
                         Ok(prepared) => prepared,
+                        Err(error) if error == ldap_admin::BIND_PASSWORD_REQUIRED => {
+                            return fail(400, ldap_admin::BIND_PASSWORD_REQUIRED, &c, &id);
+                        }
                         Err(error) => {
                             eprintln!("setjoin-gateway: ad config save failed: {error}");
                             return fail(500, "failed to save AD config", &c, &id);
@@ -761,8 +799,9 @@ fn code(error: &Rejection<setjoin_pg::StatementFailure>) -> Option<&str> {
 
 /// Go's `WriteError`: a minimal problem document, empty instance, no language.
 fn fail(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    let body = crate::problem::Problem::new(status, detail).body();
+    let code =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    let body = crate::problem::Problem::new(code.as_u16(), detail).body();
     setjoin_http_wire::response::problem_response(body, code, None, c.identity.proto, id)
 }
 fn no_content(c: &RequestContext, id: &str) -> Response<Body> {
@@ -802,5 +841,51 @@ impl crate::admin_identity_v2::SourceProbe for DirectoryProbe {
                 .await
                 .map_err(|failure| failure.credential_rejected)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_admin_denied_on_organization_wide_routes() {
+        // A domain, OU or scope-set grant satisfies only the scoped permission check.
+        for (method, path) in [
+            (Method::GET, "/api/admin/ad/config"),
+            (Method::PUT, "/api/admin/ad/config"),
+            (Method::POST, "/api/admin/ad/test-connection"),
+            (Method::POST, "/api/admin/ad/sync"),
+            (Method::GET, "/api/admin/ad/health"),
+            (Method::GET, "/api/admin/ldap/config"),
+            (Method::PUT, "/api/admin/ldap/config"),
+            (Method::POST, "/api/admin/ldap/test-connection"),
+            (Method::GET, "/api/admin/ldap/preview"),
+            (Method::POST, "/api/admin/ldap/sync"),
+            (Method::GET, "/api/admin/ldap/health"),
+        ] {
+            let route = action(&method, path).expect("registered route");
+            assert_eq!(route.authorize(|| Err(()), || Ok(())), Err(()), "{path}");
+            if method == Method::GET {
+                let head = action(&Method::HEAD, path).expect("registered HEAD route");
+                assert_eq!(head.authorize(|| Err(()), || Ok(())), Err(()), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_admin_reaches_user_and_log_scope_checks() {
+        for route in [
+            Action::Conflicts,
+            Action::Resolve,
+            Action::ResolveAll,
+            Action::FieldPolicyGet,
+            Action::FieldPolicySet,
+            Action::Principal,
+            Action::SyncLog,
+            Action::LdapSyncLog,
+        ] {
+            assert_eq!(route.authorize(|| Err(()), || Ok(())), Ok(()));
+        }
     }
 }

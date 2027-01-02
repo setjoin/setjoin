@@ -75,7 +75,7 @@ function server() {
 			'Email/get': { list: [message('private-' + account)] },
 			'Thread/get': { list: [{ id: '8', emailIds: ['7'] }] },
 			'SearchSnippet/get': { list: [{ emailId: '7', subject: 'snippet-' + account }] },
-			'ContactCard/query': { ids: ['7'] },
+			'ContactCard/query': { ids: ['7'], state: 's1', position: 0, total: 1 },
 			'ContactCard/get': { list: [{ id: '7', email: 'contact-' + account + '@example.test' }] },
 			'ContactCard/galSearch': { list: [{ id: '7', email: 'gal-' + account + '@example.test' }] }
 		};

@@ -163,7 +163,8 @@
 	}
 
 	const rows = $derived.by(() => {
-		if (revoked || !Array.isArray(report?.findings)) return null;
+		if (revoked || !report || typeof report !== 'object' || Array.isArray(report) ||
+			!Object.hasOwn(report, 'findings') || !Array.isArray(report.findings)) return null;
 		// The guard records one source per risk, including distinct package subtypes.
 		const findings: readonly XlsxSecurityFinding[] = report.findings;
 		if (findings.length > 64) return null;

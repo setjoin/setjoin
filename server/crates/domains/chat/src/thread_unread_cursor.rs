@@ -157,7 +157,7 @@ impl UnreadCursor {
 
     /// Keep only the newest version per ID. Deletion wins equal sequences.
     /// Never evict a pending tombstone to make room for another message.
-    pub fn reconcile(&mut self, access: Access, row: Message) -> Result<bool, CursorError> {
+    pub fn reconcile(&mut self, access: Access, mut row: Message) -> Result<bool, CursorError> {
         self.authorize(access)?;
         if row.scope != self.scope {
             return Err(CursorError::Denied);
@@ -169,21 +169,30 @@ impl UnreadCursor {
                     && id != row.message_id
                     && self.scope.thread_root.is_none_or(|root| root == id)
             }
-            Parent::Unavailable => false,
+            Parent::Unavailable => self.scope.thread_root.is_none(),
         };
         if !in_scope || row.message_id <= 0 || !(1..=self.change_seq).contains(&row.seq) {
             return Err(CursorError::InvalidMessage);
         }
-        if row.seq <= self.read_through {
+        if row.seq <= access.history_floor_seq {
             return Ok(false);
         }
-        if let Some(old) = self.pending.get(&row.message_id) {
+        if let Some(old) = self.pending.get_mut(&row.message_id) {
+            // Even an already-read version can identify the parent of a newer
+            // pending reply. Keep that ID so a refresh cannot change threads.
             if row.parent != old.parent {
-                return Err(CursorError::InvalidMessage);
+                match (old.parent, row.parent) {
+                    (Parent::ReplyTo(_), Parent::Unavailable) => row.parent = old.parent,
+                    (Parent::Unavailable, Parent::ReplyTo(_)) => old.parent = row.parent,
+                    _ if row.seq <= self.read_through => return Ok(false),
+                    _ => return Err(CursorError::InvalidMessage),
+                }
             }
             if row.seq < old.seq || (row.seq == old.seq && (old.deleted || !row.deleted)) {
                 return Ok(false);
             }
+        } else if row.seq <= self.read_through {
+            return Ok(false);
         } else if self.pending.len() >= MAX_PENDING_ROWS {
             self.retire();
             return Err(CursorError::ResyncRequired);
@@ -312,6 +321,127 @@ mod tests {
             )?;
             assert_eq!(counts(&mut cursor, auth)?, (expected.0 - 1, 1));
             assert_eq!(cursor.receipt(auth)?.read_through, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detached_replies_count_channel_mentions_and_keep_delete_order() -> Result<(), CursorError> {
+        let auth = access(CHANNEL);
+        let mut cursor = UnreadCursor::new(CHANNEL, auth, 0)?;
+        let detached = Message {
+            parent: Parent::Unavailable,
+            ..message(CHANNEL, 11, 8)
+        };
+        assert!(cursor.reconcile(auth, detached)?);
+        assert_eq!(counts(&mut cursor, auth)?, (0, 1));
+        let reply = Message {
+            parent: Parent::ReplyTo(10),
+            seq: 9,
+            ..detached
+        };
+        assert!(cursor.reconcile(auth, reply)?);
+        let deleted = Message {
+            deleted: true,
+            seq: 9,
+            ..detached
+        };
+        assert!(cursor.reconcile(auth, deleted)?);
+        assert!(!cursor.reconcile(auth, reply)?);
+        assert!(!cursor.reconcile(auth, detached)?);
+        for parent in [Parent::Root, Parent::ReplyTo(12)] {
+            let moved = Message {
+                parent,
+                seq: 10,
+                ..reply
+            };
+            assert_eq!(
+                cursor.reconcile(auth, moved),
+                Err(CursorError::InvalidMessage)
+            );
+        }
+        assert_eq!(counts(&mut cursor, auth)?, (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn late_parent_ids_prevent_reparenting_in_both_orders() -> Result<(), CursorError> {
+        let auth = access(CHANNEL);
+        let reply = Message {
+            parent: Parent::ReplyTo(10),
+            ..message(CHANNEL, 11, 8)
+        };
+        for (seq, deleted) in [(8, false), (8, true), (9, true)] {
+            let detached = Message {
+                parent: Parent::Unavailable,
+                seq,
+                deleted,
+                ..reply
+            };
+            for pair in [[reply, detached], [detached, reply]] {
+                let mut cursor = UnreadCursor::new(CHANNEL, auth, 0)?;
+                for row in pair {
+                    cursor.reconcile(auth, row)?;
+                }
+                let expected = (0, usize::from(!deleted));
+                assert_eq!(counts(&mut cursor, auth)?, expected);
+                let moved = Message {
+                    parent: Parent::ReplyTo(12),
+                    seq: 10,
+                    ..reply
+                };
+                assert_eq!(
+                    cursor.reconcile(auth, moved),
+                    Err(CursorError::InvalidMessage)
+                );
+                assert_eq!(counts(&mut cursor, auth)?, expected);
+                assert!(cursor.reconcile(auth, Message { seq: 10, ..reply })?);
+                assert_eq!(counts(&mut cursor, auth)?, (0, 1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_parent_survives_ack_order_while_tombstone_is_pending() -> Result<(), CursorError> {
+        let auth = Access {
+            history_floor_seq: 7,
+            ..access(CHANNEL)
+        };
+        let reply = Message {
+            parent: Parent::ReplyTo(10),
+            ..message(CHANNEL, 11, 8)
+        };
+        let tombstone = Message {
+            parent: Parent::Unavailable,
+            deleted: true,
+            seq: 9,
+            ..reply
+        };
+        for ack_first in [false, true] {
+            let mut cursor = UnreadCursor::new(CHANNEL, auth, 0)?;
+            assert!(cursor.reconcile(auth, tombstone)?);
+            let other = Message {
+                parent: Parent::ReplyTo(12),
+                seq: 7,
+                ..reply
+            };
+            assert!(!cursor.reconcile(auth, other)?);
+            if ack_first {
+                cursor.acknowledge(auth, 8)?;
+            }
+            assert!(!cursor.reconcile(auth, reply)?);
+            if !ack_first {
+                cursor.acknowledge(auth, 8)?;
+            }
+            assert!(!cursor.reconcile(auth, Message { seq: 8, ..other })?);
+            assert_eq!(
+                cursor.reconcile(auth, Message { seq: 10, ..other }),
+                Err(CursorError::InvalidMessage)
+            );
+            assert_eq!(counts(&mut cursor, auth)?, (0, 0));
+            assert!(cursor.reconcile(auth, Message { seq: 10, ..reply })?);
+            assert_eq!(counts(&mut cursor, auth)?, (0, 1));
         }
         Ok(())
     }

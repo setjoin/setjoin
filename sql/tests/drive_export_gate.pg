@@ -4,7 +4,7 @@
 -- under REAL RLS, not just superuser pgTAP — that's what proves the
 -- drive_export_approval_decide DEFINER/setjoin_worker footer is load-bearing).
 BEGIN;
-SELECT plan(20);
+SELECT plan(28);
 
 UPDATE feature_toggles SET enabled = true WHERE key IN ('feature.drive','feature.drive_compliance');
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (94100, 'dxg.test', TRUE);
@@ -34,6 +34,20 @@ SELECT set_config('app.current_user_id', '94101', false);
 -- ── Step A: request -> pending -> approve, G2 decide-time TTL ───────────────
 SELECT drive_export_request(94101, 94121, 'download', repeat('7',64));
 SELECT id AS reqid FROM approval_requests WHERE payload->>'token_hash' = repeat('7',64) \gset
+
+SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS cutoff \gset
+SELECT throws_ok(format('SELECT drive_export_approval_decide(%s,94102,''approve'',NULL,%s)', :reqid, :cutoff),
+                 'BZ108', NULL, 'expired approval cannot mint an export grant');
+SELECT throws_ok(format('SELECT drive_export_approval_decide(%s,94102,''deny'',NULL,%s)', :reqid, :cutoff),
+                 'BZ108', NULL, 'expired denial cannot close an export request');
+SELECT ok((SELECT status='pending' AND revision=1 AND decided_at IS NULL
+           FROM approval_requests WHERE id=:reqid)
+          AND NOT EXISTS (SELECT FROM drive_export_grants WHERE approval_id=:reqid)
+          AND NOT EXISTS (SELECT FROM drive_audit_log WHERE space_id=:gxp_id
+                          AND action IN ('export.approve','export.deny'))
+          AND NOT EXISTS (SELECT FROM notify_intents WHERE channel='approval_decided'
+                          AND payload::jsonb->>'request_id'=:reqid::text),
+          'expired export links leave no decision, grant, audit or event');
 
 -- G2: age the request 3 days PAST the 60-min grant TTL, then approve.
 UPDATE approval_requests SET created_at = now() - interval '3 days' WHERE id = :reqid;
@@ -69,6 +83,33 @@ SELECT is(drive_export_approval_decide(:reqid2, 94102, 'deny', 'nope'), 'denied'
 SELECT is((SELECT count(*) FROM drive_export_grants WHERE token_hash = repeat('8',64)), 0::bigint,
           'no grant on deny');
 SELECT ok((SELECT count(*) FROM drive_audit_log WHERE action = 'export.deny') >= 1, 'export.deny audited');
+
+SELECT drive_export_request(94101, 94121, 'download', repeat('f',64));
+SELECT id AS signed_req, floor(extract(epoch FROM expires_at))::bigint AS signed_exp
+  FROM approval_requests WHERE payload->>'token_hash'=repeat('f',64)
+  AND requester_user_id=94101 \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '94103', true);
+SELECT throws_ok(format('SELECT drive_export_approval_decide(%s,94102,''approve'',NULL,%s)',
+                        :signed_req, :signed_exp),
+                 '42501', 'Forbidden', 'a different member cannot supply the signed reviewer');
+SELECT set_config('app.current_user_id', '', true);
+SELECT throws_ok(format('SELECT drive_export_approval_decide(%s,94102,''deny'',NULL,%s)',
+                        :signed_req, :signed_exp),
+                 '42501', 'Forbidden', 'the app cannot decline a signed export without actor scope');
+RESET ROLE;
+SELECT ok((SELECT status='pending' AND revision=1 AND decided_by_user_id IS NULL
+             FROM approval_requests WHERE id=:signed_req AND requester_user_id=94101)
+          AND NOT EXISTS (SELECT FROM drive_export_grants WHERE approval_id=:signed_req),
+          'rejected actors leave the same signed export reviewable');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '94102', true);
+SELECT is(drive_export_approval_decide(:signed_req,94102,'approve',NULL,:signed_exp),
+          'applied', 'a live signed link with the correct app actor authorizes export');
+RESET ROLE;
+SELECT set_config('app.current_user_id', '94101', true);
+SELECT is((SELECT count(*) FROM drive_export_grants WHERE approval_id=:signed_req AND grantee=94101),
+          1::bigint, 'the signed approval mints one grant for the requester');
 
 -- ── Step D: expired grant refuses (regular-space direct grant, force-expired) ─
 SELECT drive_export_request(94101, 94120, 'download', repeat('c',64));

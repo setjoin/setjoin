@@ -22,7 +22,6 @@ pub mod admin_users_lifecycle_oracle;
 pub mod ca_policies_oracle;
 #[allow(dead_code)]
 pub mod ca_remaining_oracle;
-#[allow(dead_code)]
 pub mod common;
 #[allow(dead_code)]
 pub mod devices_oracle;

@@ -168,7 +168,7 @@ pub fn step_up_bindings(
         return None;
     }
     let issued = issued_at as f64;
-    if now < issued - 30.0 || now - issued > 300.0 {
+    if !now.is_finite() || now < issued - 30.0 || now - issued > 300.0 {
         return None;
     }
     let mut seen: Vec<&str> = Vec::new();
@@ -250,6 +250,10 @@ mod tests {
         assert!(!ok("aal2", &amr, 1000, 1301.0), "older than five minutes");
         assert!(ok("aal2", &amr, 1000, 1300.0));
         assert!(!ok("aal2", &amr, 1000, 969.0), "issued in the future");
+        assert!(ok("aal2", &amr, 1000, 970.0));
+        for now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!ok("aal2", &amr, 1000, now));
+        }
         assert!(!ok("aal2", &amr[..2], 1000, 1100.0), "no mfa marker");
         assert!(!ok("aal2", &["pwd".into(), "mfa".into()], 1000, 1100.0));
     }

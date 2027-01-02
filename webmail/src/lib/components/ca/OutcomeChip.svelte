@@ -19,24 +19,22 @@
 	let { outcome, size = 'md', count }: Props = $props();
 
 	// ponytail: $derived — one reactive lookup from the single-source map.
-	const meta: OutcomeMeta = $derived(outcomeChip(outcome));
+	const known = $derived(Object.hasOwn(_KNOWN, outcome));
+	const meta: OutcomeMeta = $derived(outcomeChip(known ? outcome : 'unknown'));
 
 	// Unknown/forward-compat: use the raw value as the label (§1).
-	const label = $derived(
-		outcome === 'unknown' || !(outcome in _KNOWN)
-			? (meta.key === 'ca.outcome.unknown' ? outcome : t(meta.key))
-			: t(meta.key)
-	);
+	const label = $derived(known ? t(meta.key) : outcome);
 
 	// For aria-label: use the per-outcome aria key when available, else fall back to tip text.
 	const ariaKey = $derived(
 		`${meta.key}.aria` in _ARIA_KEYS ? `${meta.key}.aria` : meta.tip
 	);
-	const ariaLabel = $derived(
-		count !== undefined
-			? t(ariaKey, { count: String(count) })
-			: t(ariaKey)
-	);
+	const ariaLabel = $derived.by(() => {
+		if (!known && typeof outcome === 'string' && outcome.trim()) {
+			return count === undefined ? outcome : `${outcome} · ${count}`;
+		}
+		return count !== undefined ? t(ariaKey, { count: String(count) }) : t(ariaKey);
+	});
 
 	// Display count as mono suffix when set.
 	const countSuffix = $derived(count !== undefined ? `· ${count}` : '');

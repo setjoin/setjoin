@@ -24,6 +24,73 @@ function send() {
 }
 
 describe('ActiveSync partnership evidence', () => {
+	it('never takes a wipe target from an inherited slot or lets an iterator hide a duplicate', () => {
+		const inherited: EasDevice[] = [];
+		inherited.length = 1;
+		Object.setPrototypeOf(inherited, [phone]);
+		const ambiguous = [phone, { ...phone, revoked: true }];
+		Object.defineProperty(ambiguous, Symbol.iterator, { value: () => [phone].values() });
+
+		expect(reconcile(inherited).rows).toBeNull();
+		expect(reconcile(ambiguous).rows).toBeNull();
+	});
+
+	it('rejects a conflicting enrollment appended while reading the wipe grant', () => {
+		const devices: EasDevice[] = [{
+			...phone,
+			get canWipe() {
+				devices.push({ ...phone, revoked: true });
+				return true;
+			}
+		}];
+
+		expect(reconcile(devices).rows).toBeNull();
+	});
+
+	it('retires a confirmed draft without invoking a grant getter that revokes the device', () => {
+		const draft = transition(review(), { type: 'input', value: 'WIPE Phone-7' });
+		const device = {
+			...phone,
+			get canWipe() {
+				this.revoked = true;
+				return true;
+			}
+		};
+
+		const next = reconcile([device], draft, true);
+		expect(device.revoked).toBe(false);
+		expect(next.rows).toBeNull();
+		expect(next.flow.phase).toBe('idle');
+		expect(canSubmit(next)).toBe(false);
+	});
+
+	it('rejects a slot getter that can replace an earlier wipe target without changing the length', () => {
+		const devices = [phone];
+		Object.defineProperty(devices, 1, {
+			get() {
+				devices[0] = { ...phone, canWipe: false };
+				return { ...phone, enrollmentId: 'enrollment-2', deviceId: 'Tablet' };
+			}
+		});
+
+		expect(reconcile(devices).rows).toBeNull();
+		expect(devices[0]).toBe(phone);
+	});
+
+	it('rejects an inherited wipe grant exposed while reading the device', () => {
+		const device = {
+			...phone,
+			canWipe: false,
+			get revoked() {
+				Reflect.deleteProperty(this, 'canWipe');
+				return false;
+			}
+		};
+		Object.setPrototypeOf(device, { canWipe: true });
+
+		expect(reconcile([device]).rows).toBeNull();
+	});
+
 	it('requires an unambiguous snapshot and explicit grants', () => {
 		const inherited = { ...phone };
 		Reflect.deleteProperty(inherited, 'revoked');
@@ -54,6 +121,55 @@ describe('ActiveSync partnership evidence', () => {
 			);
 			expect(review(reconcile([{ ...phone, partnership }])).flow.phase).toBe('confirming');
 		}
+	});
+
+	it('keeps revocation across an invalid list and a stale active refresh', () => {
+		const revoked = { ...phone, revoked: true };
+		const invalid = { ...phone, enrollmentId: 'enrollment-2', deviceId: 'Invalid ID' };
+		const unreadable = Proxy.revocable(phone, {});
+		unreadable.revoke();
+		const sparse: EasDevice[] = [];
+		sparse[1] = revoked;
+		for (const devices of [
+			[revoked, invalid], [invalid, revoked], [unreadable.proxy, revoked], [phone, revoked], sparse
+		]) {
+			const withdrawn = reconcile(devices, review(), true);
+			expect(withdrawn.rows).toBeNull();
+			expect(withdrawn.flow.phase).toBe('idle');
+			const stale = reconcile([phone], withdrawn);
+			expect(posture(stale, first(stale))).toMatchObject({ partnership: 'revoked', eligible: false });
+			expect(review(stale)).toBe(stale);
+			const replacement = reconcile([{ ...phone, enrollmentId: 'replacement' }], stale);
+			expect(review(replacement).flow.phase).toBe('confirming');
+		}
+	});
+
+	it('keeps enrollment denials when a missing policy verdict invalidates the same row', () => {
+		for (const [device, expected] of [
+			[{ ...phone, revoked: true }, 'revoked'],
+			[{ ...phone, partnership: 'wipePending' }, 'uncertain'],
+			[{ ...phone, partnership: 'wipeAcknowledged' }, 'uncertain'],
+			[{ ...phone, partnership: 'wiped' }, 'uncertain']
+		] as const) {
+			Reflect.deleteProperty(device, 'policyKey');
+			const withdrawn = reconcile([device], review(), true);
+			expect(withdrawn.rows).toBeNull();
+			expect(withdrawn.flow.phase).toBe('idle');
+			const stale = reconcile([phone], withdrawn);
+			expect(posture(stale, first(stale))).toMatchObject({ partnership: expected, eligible: false });
+			expect(review(stale)).toBe(stale);
+		}
+	});
+
+	it('blocks a repeat wipe without claiming completion from conflicting rows', () => {
+		const wiped = { ...phone, partnership: 'wiped' as const };
+		const ambiguous = reconcile([phone, wiped]);
+		expect(ambiguous.rows).toBeNull();
+		const stale = reconcile([phone], ambiguous);
+		expect(posture(stale, first(stale))).toMatchObject({ partnership: 'uncertain', eligible: false });
+		expect(review(stale)).toBe(stale);
+		const verified = reconcile([wiped], stale);
+		expect(posture(verified, first(verified)).partnership).toBe('wiped');
 	});
 
 	it('never rolls back a wipe or revocation on renewal, disappearance or stale reads', () => {

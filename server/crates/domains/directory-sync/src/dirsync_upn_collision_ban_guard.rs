@@ -231,14 +231,26 @@ struct Address {
     domain: Key,
 }
 
+enum Field {
+    Upn,
+    Mail,
+    Proxy,
+    Reserved,
+}
+
 impl Address {
-    fn parse(raw: &str, proxy: bool) -> Result<Self, Denial> {
+    fn parse(raw: &str, field: Field) -> Result<Self, Denial> {
         let canonical = lowercase(raw)?;
-        let value = if proxy {
-            canonical.strip_prefix("smtp:").unwrap_or(&canonical)
-        } else {
-            &canonical
+        let tagged = canonical.strip_prefix("smtp:");
+        let (value, smtp) = match field {
+            Field::Upn => (canonical.as_str(), false),
+            Field::Mail => (canonical.as_str(), true),
+            Field::Proxy => (tagged.unwrap_or(&canonical), true),
+            Field::Reserved => (tagged.unwrap_or(&canonical), tagged.is_some()),
         };
+        if smtp && !crate::proxy_addresses::is_plain_smtp(value) {
+            return Err(InvalidAddress);
+        }
         let (local, domain) = value.split_once('@').ok_or(InvalidAddress)?;
         if local.len() > 64
             || local.split('.').any(|part| {
@@ -278,15 +290,18 @@ impl Floor {
             .checked_add(2)
             .ok_or(ProxyLimit)?;
         claims.try_reserve(capacity).map_err(|_| AllocationFailed)?;
-        let upn = Address::parse(request.upn, false)?;
+        let upn = Address::parse(request.upn, Field::Upn)?;
         if !self.domains.contains(&upn.domain) {
             return Err(UnverifiedDomain);
         }
         claims.insert(upn.key);
-        let mail = request.mail.into_iter().map(|raw| (raw, false));
-        let proxies = request.proxy_addresses.iter().map(|&raw| (raw, true));
-        for (raw, proxy) in mail.chain(proxies) {
-            let address = Address::parse(raw, proxy)?;
+        let mail = request.mail.into_iter().map(|raw| (raw, Field::Mail));
+        let proxies = request
+            .proxy_addresses
+            .iter()
+            .map(|&raw| (raw, Field::Proxy));
+        for (raw, field) in mail.chain(proxies) {
+            let address = Address::parse(raw, field)?;
             if !self.domains.contains(&address.domain)
                 || (!self.allow_cross_domain && address.domain != upn.domain)
             {
@@ -299,7 +314,7 @@ impl Floor {
         // Stream the trusted snapshot. It can contain unrelated domains,
         // and no owner, including the caller, gets a collision exception.
         for raw in reserved {
-            let address = Address::parse(raw, true).map_err(|err| match err {
+            let address = Address::parse(raw, Field::Reserved).map_err(|err| match err {
                 InvalidAddress => InvalidInventory,
                 other => other,
             })?;
@@ -1097,7 +1112,12 @@ mod tests {
     #[test]
     fn malformed_inputs_never_become_empty_evidence() {
         let mut g = guard();
-        for reserved in [None, Some(["bad"].as_slice()), Some(["smtp:"].as_slice())] {
+        for reserved in [
+            None,
+            Some(["bad"].as_slice()),
+            Some(["smtp:"].as_slice()),
+            Some(["SMTP:IMCEAEX-bad@example.test"].as_slice()),
+        ] {
             assert_eq!(
                 check(&mut g, LIVE, NEW, Inventory { reserved, ..EMPTY }, 0),
                 Err(InvalidInventory)
@@ -1135,6 +1155,8 @@ mod tests {
         for proxy in [
             "smtp:",
             "SMTP:SMTP:x@example.test",
+            "SMTP:IMCEAEX-bad@example.test",
+            "imceaex-bad@example.test",
             "X500:CN=example",
             "sip:x@example.test",
         ] {
@@ -1145,7 +1167,28 @@ mod tests {
             };
             assert_eq!(check(&mut g, LIVE, request, EMPTY, 0), Err(InvalidAddress));
         }
+        let request = Request {
+            mail: Some("IMCEAEX-bad@example.test"),
+            ..NEW
+        };
+        assert_eq!(check(&mut g, LIVE, request, EMPTY, 0), Err(InvalidAddress));
         assert!(g.spent.is_empty());
+    }
+
+    #[test]
+    fn smtp_length_limit_does_not_reclassify_bare_login_keys() {
+        let label = "a".repeat(63);
+        let long = format!("{}@{label}.{label}.{}", "x".repeat(64), "b".repeat(62));
+        assert_eq!(long.len(), 255);
+        assert!(Address::parse(&long, Field::Upn).is_ok());
+        assert!(Address::parse(&long, Field::Reserved).is_ok());
+        for field in [Field::Mail, Field::Proxy] {
+            assert!(matches!(Address::parse(&long, field), Err(InvalidAddress)));
+        }
+        assert!(matches!(
+            Address::parse(&format!("smtp:{long}"), Field::Reserved),
+            Err(InvalidAddress)
+        ));
     }
 
     #[test]
@@ -1231,9 +1274,12 @@ mod tests {
         ]);
         for c in invalid {
             for raw in [format!("x{c}@example.test"), format!("x@exam{c}ple.test")] {
-                assert!(matches!(Address::parse(&raw, false), Err(InvalidAddress)));
                 assert!(matches!(
-                    Address::parse(&format!("smtp:{raw}"), true),
+                    Address::parse(&raw, Field::Upn),
+                    Err(InvalidAddress)
+                ));
+                assert!(matches!(
+                    Address::parse(&format!("smtp:{raw}"), Field::Proxy),
                     Err(InvalidAddress)
                 ));
             }

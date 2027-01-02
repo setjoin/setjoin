@@ -457,7 +457,7 @@ fn export(reply: &Reply, route: &str, label: &str, before: &Value) -> Result<(),
             Ok(())
         };
         card("cal2-seed-1","Alice Seed","ORG:=Evil Corp\r\nTITLE:Engineer\r\nROLE:Sales\r\nNOTE:line1\\nline2\\, with comma\r\nBDAY:19900203\r\n",
-        "EMAIL;TYPE=work:alice@seed.test\r\nTEL;TYPE=work:+100\r\nADR;TYPE=home:\\;\\;1 Main St\\;Town\\;R\\;123\\;X\r\nURL;TYPE=work:https://seed.test\r\nCATEGORIES:friends\\,work\r\n")?;
+        "EMAIL;TYPE=work:alice@seed.test\r\nTEL;TYPE=work:+100\r\nADR;TYPE=home:;;1 Main St;Town;R;123;X\r\nURL;TYPE=work:https://seed.test\r\nCATEGORIES:friends,work\r\n")?;
         if label != "contact" {
             card(
                 "cal2-seed-2",
@@ -541,7 +541,7 @@ fn vcard(uid: &str, name: &str, rename: bool) -> Value {
     r["notes"] = json!("hello, world");
     r["phones"] = json!([{"type":"cell","number":"+300"}]);
     r["urls"] = json!([{"type":"other","url":"https://v.test"}]);
-    r["addresses"] = json!([{"type":"home","street":"1 Rd","city":"City","region":"ST","code":"999","country":"Land"}]);
+    r["addresses"] = json!([{"type":"home","pobox":"","extaddr":"","street":"1 Rd","city":"City","region":"ST","code":"999","country":"Land"}]);
     r
 }
 

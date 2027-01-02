@@ -15,9 +15,8 @@
 	// as-is — the ONE sanctioned exception to this app's token-only styling
 	// contract. Everything OUTSIDE the canvas (this panel's own header/
 	// loading state) stays token-styled like every other Meet surface.
-	import { onDestroy, onMount } from 'svelte';
 	import type { MeetRoom } from '$lib/meet/room.svelte';
-	import type { WhiteboardHandle, WhiteboardTheme } from '$lib/meet/whiteboard';
+	import type { MountedWhiteboardHandle, WhiteboardTheme } from '$lib/meet/whiteboard';
 	import { chatStore } from '$lib/chat/store.svelte';
 	import { IconButton, Spinner, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -39,39 +38,76 @@
 	} = $props();
 
 	let canvasEl = $state<HTMLDivElement | undefined>();
-	let handle: WhiteboardHandle | null = null;
+	let handle: MountedWhiteboardHandle | null = null;
 	let loading = $state(true);
 	let mountFailed = $state(false);
+	type ExportGrant = { room: MeetRoom; channelId: number | null; exporting: boolean };
+	let activeGrant: ExportGrant | undefined;
+	$effect.pre(() => {
+		if (activeGrant?.room === room && activeGrant.channelId === chatChannelId) return;
+		const sameRoom = activeGrant?.room === room;
+		activeGrant = { room, channelId: chatChannelId, exporting: false };
+		if (sameRoom) {
+			// Keep the live scene, files and undo history across chat changes.
+			handle?.setExport(exportCallback(activeGrant));
+		} else {
+			loading = true;
+			mountFailed = false;
+		}
+	});
+
+	function exportCallback(grant: ExportGrant | undefined) {
+		if (!grant || grant.channelId == null) return undefined;
+		return (blob: Blob) => void exportToChat(blob, grant);
+	}
 
 	/** "Export PNG to chat" (spec §4.4): the PNG rides the EXISTING A2 chat
 	 *  attachment upload rail (chunked hash/upload + chat_message_send) — the
 	 *  same rail Composer's file-picker uses — so it inherits Drive
 	 *  governance/retention for free, no bespoke upload path. `send('', ...)`
 	 *  mirrors Composer's own attachment-only-message shape (design C2). */
-	async function exportToChat(blob: Blob): Promise<void> {
-		if (chatChannelId == null) return;
-		const channelId = chatChannelId;
-		if (chatStore.activeChannelId !== channelId) await chatStore.openChannel(channelId);
-		const file = new File([blob], `whiteboard-${Date.now()}.png`, { type: 'image/png' });
-		await Promise.allSettled(chatStore.addAttachments(channelId, null, [file]));
-		await chatStore.send('', null);
+	async function exportToChat(blob: Blob, grant: ExportGrant): Promise<void> {
+		const { room: owner, channelId } = grant;
+		const current = () => handle !== null && grant === activeGrant && room === owner && chatChannelId === channelId;
+		if (channelId == null || !current() || grant.exporting) return;
+		grant.exporting = true;
+		try {
+			if (chatStore.activeChannelId !== channelId) await chatStore.openChannel(channelId);
+			if (!current() || chatStore.activeChannelId !== channelId) return;
+			const file = new File([blob], `whiteboard-${Date.now()}.png`, { type: 'image/png' });
+			const uploads = await Promise.all(chatStore.addAttachments(channelId, null, [file]));
+			if (!current() || chatStore.activeChannelId !== channelId) return;
+			if (uploads.length !== 1) {
+				showToast(t('common.error'), { variant: 'danger' });
+				return;
+			}
+			await chatStore.send('', null);
+		} catch {
+			if (current()) showToast(t('common.error'), { variant: 'danger' });
+		} finally {
+			grant.exporting = false;
+		}
 	}
 
-	onMount(() => {
+	const currentRoom = $derived(room);
+	$effect(() => {
+		const owner = currentRoom;
 		let cancelled = false;
 		void (async () => {
 			try {
 				// Lazy by construction: this is the ONLY import of this module
 				// anywhere in the app, and it is dynamic — see the test guard.
 				const { mountWhiteboard, wireRoomSync } = await import('$lib/meet/whiteboard');
-				if (cancelled || !canvasEl) return;
+				if (cancelled || owner !== room || !canvasEl) return;
 				handle = mountWhiteboard(canvasEl, {
 					theme,
-					onChange: (elements) => room.sendWhiteboard(elements),
-					onExport: chatChannelId != null ? (blob) => void exportToChat(blob) : undefined,
-					onFull: () => showToast(t('meet.wb.full')),
+					onChange: (elements) => !cancelled && owner === room && owner.sendWhiteboard(elements),
+					onExport: exportCallback(activeGrant),
+					onFull: () => {
+						if (!cancelled) showToast(t('meet.wb.full'));
+					},
 				});
-				wireRoomSync(room, handle);
+				wireRoomSync(owner, handle);
 			} catch {
 				if (!cancelled) mountFailed = true;
 			} finally {
@@ -80,20 +116,17 @@
 		})();
 		return () => {
 			cancelled = true;
+			// B3 retro fix (design #9): unregister the room's wb listeners — they
+			// were wired to THIS panel's handle by wireRoomSync (whiteboard.ts);
+			// leaving them registered would let an incoming wb/wb_req frame call
+			// into a now-unmounted Excalidraw handle the next time one arrives,
+			// right up until (if ever) a future WhiteboardPanel re-mounts and
+			// overwrites them.
+			owner.onWhiteboard(null);
+			owner.onWhiteboardRequest(null);
+			handle?.unmount();
+			handle = null;
 		};
-	});
-
-	onDestroy(() => {
-		handle?.unmount();
-		handle = null;
-		// B3 retro fix (design #9): unregister the room's wb listeners — they
-		// were wired to THIS panel's handle by wireRoomSync (whiteboard.ts);
-		// leaving them registered would let an incoming wb/wb_req frame call
-		// into a now-unmounted Excalidraw handle the next time one arrives,
-		// right up until (if ever) a future WhiteboardPanel re-mounts and
-		// overwrites them.
-		room.onWhiteboard(null);
-		room.onWhiteboardRequest(null);
 	});
 
 	// D9: kept in sync with the app theme. No reactive theme store exists

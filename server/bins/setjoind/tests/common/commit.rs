@@ -87,9 +87,7 @@ pub async fn commit_cut_proxy(
                         || body.starts_with(b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     {
                         in_read_only = true;
-                    } else if body.starts_with(b"BEGIN") {
-                        in_read_only = false;
-                    } else if body == b"ROLLBACK\0" {
+                    } else if body.starts_with(b"BEGIN") || body == b"ROLLBACK\0" {
                         in_read_only = false;
                     } else if body == b"COMMIT\0" {
                         if in_read_only {

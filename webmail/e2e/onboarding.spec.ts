@@ -35,7 +35,7 @@ test.describe.serial('First-boot onboarding', () => {
 	test('local mailctl creates the only first administrator', async ({ page, allowExpectedErrors }) => {
 		test.skip(!MAILCTL_BIN || !OWNER_DSN, 'onboarding harness did not provide local mailctl and owner DSN');
 		await page.goto(`${SETUP_URL}/setup`);
-		await expect(page.getByRole('status')).toHaveText('Waiting for local setup to complete');
+		await expect(page.locator('.setup-card').getByRole('status')).toHaveText('Waiting for local setup to complete');
 		allowExpectedErrors({
 			reason: 'The setup probe retires when the first administrator is created locally',
 			http: { method: 'GET', url: /\/setup\/status$/, status: 404 },

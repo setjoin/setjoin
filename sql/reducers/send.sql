@@ -44,6 +44,22 @@ DECLARE
   v_sent_folder   BIGINT;
   v_sent_bytes    BIGINT;
   v_sent_exists   BOOLEAN := TRUE;
+  v_smtp          boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_transfer jsonb := CASE
+    WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb END;
+  v_requires_binarymime boolean := v_transfer IS NOT NULL AND v_transfer =
+    jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                       'message_id',p_message_id,'requires_binarymime',true);
+  -- Only worker-generated vacation sends enter the scoped evidence collector.
+  -- From remains the verified mailbox address for the message itself.
+  v_vacation      boolean := p_user_id IS NULL AND
+                             current_setting('app.smtp_vacation_creates',true) IS NOT DISTINCT FROM '[]';
+  v_envelope_from text;
+  v_delivery      jsonb;
+  v_creates       jsonb := '[]';
+  v_sent_at       timestamptz;
+  v_discard_rule_id bigint;
   v_message_id    BIGINT;
   v_rcpts         TEXT[];
   v_rcpt          TEXT;
@@ -60,14 +76,25 @@ DECLARE
   v_dlp_violation RECORD;
   v_prev_timeout  TEXT := current_setting('statement_timeout', true);
 BEGIN
-  IF p_user_id IS NOT NULL THEN
-    PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'User unavailable' USING ERRCODE='BZ002';
+  IF v_smtp THEN
+    IF p_user_id IS NOT NULL THEN
+      PERFORM public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,NULL,true);
+    ELSE
+      -- A nested vacation send has no actor and must reuse the reservation.
+      PERFORM public.smtp_submission_assert_target(
+        (SELECT domain_id FROM public.mailboxes WHERE id=p_mailbox_id AND email=p_from_addr),
+        p_mailbox_id);
     END IF;
+  ELSE
+    IF p_user_id IS NOT NULL THEN
+      PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'User unavailable' USING ERRCODE='BZ002';
+      END IF;
+    END IF;
+    PERFORM 1 FROM mailboxes mb WHERE mb.id=p_mailbox_id
+       OR (mb.user_id=p_user_id AND mb.is_primary) ORDER BY mb.id FOR UPDATE;
   END IF;
-  PERFORM 1 FROM mailboxes mb WHERE mb.id=p_mailbox_id
-     OR (mb.user_id=p_user_id AND mb.is_primary) ORDER BY mb.id FOR UPDATE;
   SELECT mb.* INTO v_mailbox FROM mailboxes mb
   WHERE mb.id = p_mailbox_id AND mb.enabled = TRUE AND public.mailbox_lifecycle_access_allowed(mb.id)
   FOR UPDATE;
@@ -106,6 +133,7 @@ BEGIN
     RAISE EXCEPTION 'Not authorized to send from this address'
       USING ERRCODE='BZ003', HINT='{"type":"send_as_unauthorized"}';
   END IF;
+  v_envelope_from := CASE WHEN v_vacation THEN '' ELSE p_from_addr END;
 
   -- 2. Sending quota check (reset daily by pg_cron)
   IF v_mailbox.sending_quota_reset_at < CURRENT_DATE THEN
@@ -152,6 +180,15 @@ BEGIN
     ELSIF p_source_message_id IS NULL AND current_setting('app.webhook_origin', true) = 'smtp_submission' THEN
       SELECT id, received_at, thread_id INTO v_parent_id, v_parent_at, v_parent_thread
         FROM public.resolve_reply_parent(p_mailbox_id, jsonb_build_array(p_in_reply_to));
+    END IF;
+  END IF;
+
+  IF v_smtp AND v_parent_id IS NOT NULL THEN
+    PERFORM 1 FROM public.messages m WHERE m.mailbox_id=p_mailbox_id
+      AND m.id=v_parent_id AND m.received_at=v_parent_at AND NOT m.is_deleted
+      ORDER BY m.mailbox_id,m.id,m.received_at FOR UPDATE NOWAIT;
+    IF NOT FOUND THEN
+      RAISE serialization_failure USING MESSAGE='SMTP reply parent changed';
     END IF;
   END IF;
 
@@ -287,6 +324,7 @@ BEGIN
                 'p_source_message_id',  p_source_message_id,
                 'p_source_received_at', p_source_received_at,
                 -- Private replay metadata, never a send() argument.
+                'suppress_vacation', current_setting('app.skip_vacation',true) IS NOT DISTINCT FROM 'true',
                 'dlp_attachments', v_dlp_attachments,
                 'reply_parent', CASE WHEN v_parent_id IS NOT NULL THEN
                   jsonb_build_object('id', v_parent_id, 'received_at', v_parent_at) END,
@@ -298,7 +336,8 @@ BEGIN
                   WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
                   ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
                 END
-              ),
+              ) || CASE WHEN v_smtp THEN jsonb_build_object('requires_binarymime',v_requires_binarymime)
+                        ELSE '{}'::jsonb END,
               v_match.winner_policy_id,
               v_akind,
               v_aref,
@@ -335,7 +374,7 @@ BEGIN
       -- is the ciphertext, built upstream WITH any signature already inside it), so
       -- mutating p_body_text/p_body_html would only corrupt the cleartext we are
       -- about to discard (3.4 stores the signature inside the encrypted blob).
-      IF NOT p_is_encrypted
+      IF NOT p_is_encrypted AND NOT v_vacation
          AND v_identity_sig IS NOT NULL AND v_identity_sig != ''
          AND p_body_text NOT LIKE '%' || v_identity_sig || '%' THEN
         p_body_text := p_body_text || E'\n\n-- \n' || v_identity_sig;
@@ -387,7 +426,7 @@ BEGIN
     -- sender's own copy (encrypt-to-self). Same flag that nulled the body above.
     CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE NULL END,
     v_mailbox.litigation_hold, now()
-  RETURNING id, size_bytes INTO v_message_id, v_sent_bytes;
+  RETURNING id, size_bytes, received_at INTO v_message_id, v_sent_bytes, v_sent_at;
 
   -- 4a. Add Sent tag (trigger handles location exclusivity and counters)
   PERFORM tag_message(v_message_id, now()::TIMESTAMPTZ, 'Sent', p_mailbox_id, 'send', TRUE);
@@ -397,7 +436,17 @@ BEGIN
   -- EXCEPTION rolls back the entire submission (Sent insert + quota bump +
   -- queue insert) — the user never sees a sent copy that never actually went out.
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
-    PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, p_mailbox_id, 'outbound');
+    -- Identical submissions in one transaction also share received_at.
+    -- Bind only this new Sent row while its rules run, even on discard.
+    IF v_requires_binarymime THEN
+      PERFORM set_config('app.smtp_submission_transfer',(v_transfer || jsonb_build_object(
+        'rule_target',jsonb_build_array(p_mailbox_id,v_message_id,v_sent_at)))::text,true);
+    END IF;
+    v_discard_rule_id := public.apply_rules_result(
+      v_message_id, v_sent_at, p_mailbox_id, 'outbound', FALSE, NULL, NULL, NULL);
+    IF v_requires_binarymime THEN
+      PERFORM set_config('app.smtp_submission_transfer',v_transfer::text,true);
+    END IF;
     PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
 
     -- 5.2 Re-read rule-mutated recipient/body columns. apply_action has no
@@ -418,6 +467,21 @@ BEGIN
       -- A discard action removed the copy before it consumed storage.
       v_sent_exists := FALSE;
       v_sent_bytes := 0;
+    END IF;
+  END IF;
+
+  IF v_smtp OR v_vacation THEN
+    IF v_sent_exists IS DISTINCT FROM (v_discard_rule_id IS NULL) THEN
+      RAISE serialization_failure USING MESSAGE='SMTP Sent result and message presence disagree';
+    END IF;
+    IF v_sent_exists AND v_vacation THEN
+      v_creates := jsonb_build_array(jsonb_build_object(
+        'mailbox_id',p_mailbox_id,'message_id',v_message_id,'received_at',v_sent_at));
+    END IF;
+    IF v_sent_exists AND v_smtp THEN
+      PERFORM set_config('app.smtp_submission_creates',
+        (current_setting('app.smtp_submission_creates')::jsonb || jsonb_build_object(
+          'mailbox_id',p_mailbox_id,'message_id',v_message_id,'received_at',v_sent_at))::text,true);
     END IF;
   END IF;
 
@@ -476,14 +540,15 @@ BEGIN
   -- recipients as delivery, including Bcc-only submissions.
   IF current_setting('app.skip_journaling', true) IS DISTINCT FROM 'true' THEN
     PERFORM public.journal_if_policy_matches(
-      p_message_id, p_from_addr, r.addr, p_raw_ref, v_mailbox.domain_id, 'outbound'
+      p_message_id, v_envelope_from, r.addr, p_raw_ref, v_mailbox.domain_id, 'outbound'
     ) FROM unnest(v_rcpts) AS r(addr);
   END IF;
 
-  -- 7. For local recipients, deliver directly via deliver() (avoids SMTP round-trip).
+  -- 7. Deliver locally with an explicit verified reverse path.
   --    We build a separate array of external recipients for the outbound queue.
   DECLARE
     v_external_rcpts TEXT[] := ARRAY[]::TEXT[];
+    v_local_delivered BOOLEAN := FALSE;
   BEGIN
     FOREACH v_rcpt IN ARRAY v_rcpts
     LOOP
@@ -494,20 +559,27 @@ BEGIN
       IF v_is_local THEN
         -- p_body_text/p_body_html are passed as the CLEARTEXT for the recipient's
         -- in-deliver scanning; deliver() nulls them for storage when p_is_encrypted.
-        PERFORM deliver(
-          p_raw_ref, p_message_id,
+        v_delivery := public.mail_deliver_attributed_v3(NULL,NULL,p_raw_ref,p_message_id,
           p_from_addr, (SELECT display_name FROM users WHERE id = p_user_id),
           v_rcpt,
           p_to_addrs, p_cc_addrs, '[]'::JSONB,
           p_subject, p_in_reply_to, p_references_hdr,
           p_body_text, p_body_html,
           p_size_bytes, p_has_attachments, now(),
-          'pass', NULL, NULL,
-          0.0, NULL,
-          p_is_encrypted => p_is_encrypted,
-          p_source_message_id => p_source_message_id,
-          p_source_received_at => p_source_received_at
-        );
+          'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,false,0,NULL,NULL,NULL,NULL,NULL,
+          p_is_encrypted,p_source_message_id,p_source_received_at,p_mailbox_id,NULL,
+          CASE WHEN p_user_id IS NOT NULL THEN v_envelope_from END);
+        -- A group can expand to zero or more delivered and discarded copies.
+        v_local_delivered := v_local_delivered
+          OR v_delivery @> '{"outcome":"delivered"}'::jsonb
+          OR v_delivery @> '{"leaves":[{"outcome":"delivered"}]}'::jsonb;
+        IF v_vacation THEN
+          SELECT v_creates || COALESCE(jsonb_agg(jsonb_build_object(
+            'mailbox_id',leaf->'subject_mailbox_id','message_id',leaf->'message_id',
+            'received_at',leaf->'received_at')),'[]'::jsonb) INTO v_creates
+          FROM jsonb_array_elements(COALESCE(v_delivery->'leaves',jsonb_build_array(v_delivery))) leaf
+          WHERE leaf->>'outcome'='delivered';
+        END IF;
         PERFORM set_config('statement_timeout', COALESCE(NULLIF(v_prev_timeout, ''), '0'), true);
       ELSE
         v_external_rcpts := array_append(v_external_rcpts, v_rcpt);
@@ -518,20 +590,25 @@ BEGIN
     IF array_length(v_external_rcpts, 1) > 0 THEN
       IF p_send_at IS NULL OR p_send_at <= now() THEN
         INSERT INTO outbound_queue_hot
-          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk,
+           requires_binarymime)
         VALUES
-          (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'pending', now(), p_mailbox_id, v_message_id,
+           v_requires_binarymime);
       ELSE
         INSERT INTO outbound_queue
-          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk)
+          (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id, message_pk,
+           requires_binarymime)
         VALUES
-          (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
+          (p_message_id, v_envelope_from, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id,
+           v_requires_binarymime);
       END IF;
     END IF;
-    -- 9. The Sent copy is provisional until every recipient is handed off.
-    -- A local-only send has no undoable queue row, even with a future date.
+    -- 9. Undo cannot retract a local copy, even while SMTP is deferred.
+    -- A local-only send still has no undoable queue row.
     IF cardinality(v_rcpts) > 0 AND
-       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
+       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0
+        OR v_local_delivered) THEN
       UPDATE public.messages SET submission_handed_off = true
        WHERE mailbox_id = p_mailbox_id AND id = v_message_id AND received_at = now();
       IF v_parent_id IS NOT NULL THEN
@@ -542,7 +619,12 @@ BEGIN
 
   -- 10. Notify clients: precise 'created' journal row for the Sent copy
   --     (offline #3, T8) + tag state bump + push on tag:{mailbox_id}.
-  PERFORM notify_state_change(p_mailbox_id, v_sent_folder, v_message_id, 'created');
+  IF v_sent_exists THEN
+    PERFORM notify_state_change(p_mailbox_id, v_sent_folder, v_message_id, 'created');
+  END IF;
+  IF v_vacation THEN
+    PERFORM set_config('app.smtp_vacation_creates',v_creates::text,true);
+  END IF;
 
   RETURN v_message_id;
 END;
@@ -722,6 +804,18 @@ DECLARE
   v_original_raw text := p_raw_ref;
   v_stage jsonb;
   v_unprocessed jsonb;
+  v_smtp boolean := NULLIF(current_setting('app.smtp_submission_phase',true),'') IS NOT NULL;
+  v_requires_binarymime boolean := CASE
+    WHEN v_smtp AND p_user_id IS NOT NULL AND public.rls_caller_is_privileged() THEN
+      NULLIF(current_setting('app.smtp_submission_transfer',true),'')::jsonb IS NOT DISTINCT FROM
+        jsonb_build_object('xid',pg_current_xact_id_if_assigned()::text,'raw_ref',p_raw_ref,
+                           'message_id',p_message_id,'requires_binarymime',true)
+    ELSE false END;
+  v_smtp_plan jsonb;
+  v_smtp_envelope jsonb;
+  v_sender_alias jsonb;
+  v_auto_bcc text;
+  v_approved_payload jsonb;
   v_prev_timeout text := current_setting('statement_timeout',true);
 BEGIN
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,p_mode,true);
@@ -756,6 +850,49 @@ BEGIN
      ) THEN
     RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
+  IF v_smtp AND v_delegated THEN
+    v_smtp_plan := NULLIF(current_setting('app.smtp_submission_reservation',true),'')::jsonb;
+    v_smtp_envelope := NULLIF(current_setting('app.webhook_envelope_rcpts',true),'')::jsonb;
+    v_sender_alias := v_smtp_plan->'sender_alias';
+    -- Custom settings cannot supply a copy destination. Recheck the
+    -- selected alias and its route under the complete reservation.
+    IF jsonb_typeof(v_sender_alias) IS DISTINCT FROM 'object'
+       OR v_smtp_plan IS DISTINCT FROM public.smtp_submission_plan(
+            p_user_id,p_mailbox_id,p_from_addr,p_mode,v_smtp_plan->'envelope')
+       OR (NOT v_approved AND v_smtp_envelope IS DISTINCT FROM v_smtp_plan->'envelope') THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission routing changed';
+    END IF;
+    IF v_approved THEN
+      -- This is the same immutable row locked by the deciding worker.
+      -- No pre-upgrade hold can establish which sender alias was selected
+      -- or whether it had a blind destination when the request was made.
+      SELECT a.payload INTO v_approved_payload FROM public.approval_requests a
+       WHERE a.id=NULLIF(current_setting('app.mail_approval_request_id',true),'')::bigint
+         AND a.consumer_type='mail.external_send' AND a.status='approved'
+         AND a.requester_user_id=p_user_id AND a.payload->>'p_mailbox_id'=p_mailbox_id::text
+         AND a.payload->>'p_webhook_origin'='smtp_submission'
+         AND a.payload->'p_webhook_envelope_rcpts'=v_smtp_envelope
+         AND a.payload->'authority'=v_identity AND a.payload->'evidence'=p_context;
+      IF NOT FOUND OR p_context->'sender_alias' IS DISTINCT FROM v_sender_alias
+         OR p_context->'to_addrs' IS DISTINCT FROM p_to_addrs
+         OR p_context->'cc_addrs' IS DISTINCT FROM p_cc_addrs
+         OR p_context->'bcc_addrs' IS DISTINCT FROM p_bcc_addrs THEN
+        RAISE EXCEPTION 'Sender copy authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      v_dlp_attachments := NULLIF(v_approved_payload->'dlp_attachments','null'::jsonb);
+    END IF;
+    -- Preserve visibility when an explicit RCPT already covers the copy.
+    -- Configured copies use the routing expansion budget, never a client
+    -- RCPT slot or an extra externally visible publication ordinal.
+    v_auto_bcc := v_sender_alias->>'target';
+    IF EXISTS (SELECT FROM jsonb_array_elements(v_smtp_plan->'recipients') r WHERE r->>'email'=v_auto_bcc) THEN
+      v_auto_bcc := NULL;
+    END IF;
+    IF v_approved AND v_auto_bcc IS NOT NULL AND
+       (p_context#>'{effective,bcc_addrs}' @> jsonb_build_array(jsonb_build_object('email',v_auto_bcc))) IS NOT TRUE THEN
+      RAISE EXCEPTION 'Sender copy was not approved' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+  END IF;
   PERFORM set_config('app.smtp_dlp_attachments','',true);
   v_policy := public.mail_policy_fingerprint(p_mailbox_id);
   v_evidence := jsonb_build_object('version',17,'authority',v_identity,
@@ -766,6 +903,18 @@ BEGIN
     'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
     'approved',v_approved,'staged_charge',0,
     'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  -- The worker pins the personal selector at submission. A future
+  -- approval reuses it even if the same address now has a new alias ID.
+  -- Keep this display metadata outside the authority compared at dispatch.
+  IF v_future AND NOT v_delegated AND NOT v_smtp
+     AND current_setting('app.webhook_origin',true) = 'jmap_submission'
+     AND p_context->'authority' = v_identity
+     AND jsonb_typeof(p_context->'jmap_identity_id') = 'string' THEN
+    v_evidence := v_evidence || jsonb_build_object('jmap_identity_id',p_context->'jmap_identity_id');
+  END IF;
+  IF v_sender_alias IS NOT NULL THEN
+    v_evidence := v_evidence || jsonb_build_object('sender_alias',v_sender_alias);
+  END IF;
   -- An owner can detach a reply without changing the wire. Compare all
   -- other fields against the scheduled source, but never use the saved
   -- header as authority for rescue.
@@ -776,6 +925,12 @@ BEGIN
      AND p_context ? 'reply_header' THEN
     v_evidence := v_evidence || jsonb_build_object('source_fingerprint',
       public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at,p_context->>'reply_header'));
+  END IF;
+  -- Even an unencrypted owner approval must still name the reviewed draft.
+  IF v_approved AND p_source_message_id IS NOT NULL AND (
+       v_evidence->>'source_fingerprint' IS NULL
+       OR v_evidence->>'source_fingerprint' IS DISTINCT FROM p_context->>'source_fingerprint') THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   IF (v_fire OR v_approved) AND p_context ? 'version' AND (
        p_context->>'version'<>'17'
@@ -828,6 +983,12 @@ BEGIN
     END IF;
   END IF;
   v_unprocessed := v_snapshot;
+  -- Keep the explicit, bounded lists for approval reservation. The selected
+  -- copy participates in transport, policy and the immutable effective list.
+  IF v_auto_bcc IS NOT NULL THEN
+    v_snapshot := jsonb_set(v_snapshot,'{bcc_addrs}',
+      (v_snapshot->'bcc_addrs') || jsonb_build_array(jsonb_build_object('email',v_auto_bcc)));
+  END IF;
   v_dlp_enabled := current_setting('app.skip_dlp',true) IS DISTINCT FROM 'true'
     AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.dlp'),true);
   IF v_fire AND (p_context ? 'version') AND (
@@ -858,6 +1019,16 @@ BEGIN
         p_mailbox_id,v_mailbox.domain_id,p_subject,v_snapshot->>'body_text',p_body_html,v_dlp_attachments,NULL) d;
     END IF;
   END IF;
+  IF v_smtp THEN
+    IF v_requires_binarymime AND v_snapshot->>'raw_ref' IS DISTINCT FROM v_original_raw THEN
+      RAISE serialization_failure USING MESSAGE='Prepared SMTP binary object changed';
+    END IF;
+    -- Effective recipients on older encrypted holds may lack optional lists.
+    v_snapshot := v_snapshot || jsonb_build_object(
+      'to_addrs',COALESCE(NULLIF(v_snapshot->'to_addrs','null'::jsonb),'[]'::jsonb),
+      'cc_addrs',COALESCE(NULLIF(v_snapshot->'cc_addrs','null'::jsonb),'[]'::jsonb),
+      'bcc_addrs',COALESCE(NULLIF(v_snapshot->'bcc_addrs','null'::jsonb),'[]'::jsonb));
+  END IF;
   p_to_addrs := v_snapshot->'to_addrs';
   p_cc_addrs := v_snapshot->'cc_addrs';
   p_bcc_addrs := v_snapshot->'bcc_addrs';
@@ -875,15 +1046,30 @@ BEGIN
   v_evidence := v_evidence || jsonb_build_object('verdict',v_verdict,'effective',
     jsonb_build_object('to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs,
       'forward',COALESCE(v_snapshot->'forward','[]')));
-  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM (
-    SELECT lower(btrim(r->>'email')) addr,min(n) ord
-    FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
-    GROUP BY lower(btrim(r->>'email'))) x;
+  -- Transport may have changed the recipients. Recompute SMTP keys with
+  -- the same local-domain rule as reservation, including approval replay.
+  -- Keep malformed addresses intact for the validation below.
+  WITH addresses AS (
+    SELECT btrim(r->>'email') AS email,n
+      FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
+  ), recipients AS (
+    SELECT CASE WHEN NOT v_smtp OR d.is_local THEN lower(a.email)
+                ELSE left(a.email,-length(split_part(a.email,'@',-1)))||lower(split_part(a.email,'@',-1))
+           END AS addr,min(n) AS ord
+      FROM addresses a LEFT JOIN public.domains d
+        ON v_smtp AND d.is_local AND lower(d.name)=lower(split_part(a.email,'@',-1))
+     GROUP BY 1
+  )
+  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM recipients;
   IF COALESCE(cardinality(v_rcpts),0)=0 OR EXISTS (SELECT 1 FROM unnest(v_rcpts) addr
-      WHERE addr IS NULL OR addr !~ '^[^@[:space:]]+@[^@[:space:]]+$') THEN
+      WHERE addr IS NULL OR (addr !~ '^[^@[:space:]]+@[^@[:space:]]+$'
+        AND (NOT v_smtp OR public.rule_forwarding_address_valid(to_jsonb(addr)) IS NOT TRUE))) THEN
     RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301';
   END IF;
   IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    IF v_smtp THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission policy changed';
+    END IF;
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   IF NOT v_approved
@@ -898,33 +1084,28 @@ BEGIN
       v_askip      BOOLEAN;
       v_ttl        INT;
     BEGIN
-      -- First external recipient domain across to/cc/bcc (NULL = all local).
-      -- ponytail: one domain drives the policy match (recipient_domain condition); a
-      -- per-domain fan-out is YAGNI until a policy actually keys on a specific domain.
-      SELECT split_part(addr, '@', 2) INTO v_ext_domain
-      FROM (
-        SELECT (jsonb_array_elements(COALESCE(p_to_addrs,  '[]'::JSONB))->>'email') AS addr
-        UNION ALL
-        SELECT (jsonb_array_elements(COALESCE(p_cc_addrs,  '[]'::JSONB))->>'email')
-        UNION ALL
-        SELECT (jsonb_array_elements(COALESCE(p_bcc_addrs, '[]'::JSONB))->>'email')
-        UNION ALL
-        SELECT value FROM jsonb_array_elements_text(v_snapshot->'forward')
-      ) r
-      WHERE r.addr IS NOT NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM domains d
-          WHERE lower(d.name) = lower(split_part(r.addr, '@', 2)) AND d.is_local
-        )
-      ORDER BY 1
-      LIMIT 1;
-
-      IF v_ext_domain IS NOT NULL THEN
-
-        SELECT * INTO v_match FROM approval_match_policies(
-          'mail.external_send',
-          jsonb_build_object('external', true, 'recipient_domain', v_ext_domain)
-        );
+      -- A configured copy must neither bypass review of its own domain
+      -- nor displace the review of a client recipient. Choose one winning
+      -- policy by priority across those destinations. Other submissions
+      -- retain their existing first-domain selection.
+      WITH external_domains AS (
+        SELECT DISTINCT split_part(addr,'@',-1) AS name
+          FROM (
+            SELECT jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs)->>'email' AS addr
+            UNION ALL SELECT jsonb_array_elements_text(v_snapshot->'forward')
+          ) r
+         WHERE r.addr IS NOT NULL AND NOT EXISTS (
+           SELECT FROM public.domains d WHERE d.is_local AND lower(d.name)=lower(split_part(r.addr,'@',-1)))
+         ORDER BY 1 LIMIT CASE WHEN v_sender_alias->>'target' IS NULL THEN 1 END
+      )
+      SELECT d.name,m.* INTO v_match
+        FROM external_domains d
+        CROSS JOIN LATERAL public.approval_match_policies('mail.external_send',
+          jsonb_build_object('external',true,'recipient_domain',d.name)) m
+        LEFT JOIN public.approval_policies ap ON ap.id=m.winner_policy_id AND ap.consumer_type='mail.external_send'
+       ORDER BY m.required DESC,ap.priority,d.name LIMIT 1;
+      IF FOUND THEN
+        v_ext_domain := v_match.name;
 
         IF v_match.required THEN
           SELECT kind, ref, skip INTO v_akind, v_aref, v_askip
@@ -976,6 +1157,7 @@ BEGIN
                 'p_source_message_id',  p_source_message_id,
                 'p_source_received_at', p_source_received_at,
                 -- Private replay metadata, never a send() argument.
+                'suppress_vacation', current_setting('app.skip_vacation',true) IS NOT DISTINCT FROM 'true',
                 'dlp_attachments', v_dlp_attachments,
                 'reply_parent', NULL,
                 -- Protocol wrappers set these transaction-local values before
@@ -986,7 +1168,8 @@ BEGIN
                   WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
                   ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
                 END
-              ),
+              ) || CASE WHEN v_smtp THEN jsonb_build_object('requires_binarymime',v_requires_binarymime)
+                        ELSE '{}'::jsonb END,
               v_match.winner_policy_id,
               v_akind,
               v_aref,
@@ -1028,6 +1211,10 @@ BEGIN
       spam_headers=CASE WHEN v_snapshot ? 'spam_headers' THEN
         COALESCE(spam_headers,'{}')||(v_snapshot->'spam_headers') ELSE spam_headers END
     WHERE mailbox_id=p_mailbox_id AND id=v_id AND received_at=p_source_received_at;
+    DELETE FROM public.message_tags mt USING public.tags t
+      WHERE mt.message_id=v_id AND mt.received_at=p_source_received_at
+        AND mt.tag_id=t.id AND t.mailbox_id=p_mailbox_id
+        AND t.exclusive_group='snooze';
     IF NOT EXISTS (
       SELECT 1 FROM public.message_tags
       WHERE message_id=v_id AND received_at=p_source_received_at
@@ -1043,6 +1230,18 @@ BEGIN
     v_result := public.mail_sent_finalize(p_user_id,p_mailbox_id,v_snapshot,v_at);
     v_dest := (v_result->>'canonical_mailbox_id')::bigint;
     v_id := (v_result->>'canonical_message_id')::bigint;
+    IF v_smtp THEN
+      -- Both copies use the handoff timestamp. Neither canonical choice
+      -- alone proves which independent Sent messages were created.
+      PERFORM set_config('app.smtp_submission_creates',
+        (current_setting('app.smtp_submission_creates')::jsonb ||
+          (SELECT jsonb_agg(jsonb_build_object('mailbox_id',c.mailbox_id,
+             'message_id',c.message_id,'received_at',v_at) ORDER BY c.mailbox_id)
+           FROM (VALUES (p_mailbox_id,(v_result->>'shared_message_id')::bigint),
+                        ((v_identity->>'personal_mailbox_id')::bigint,
+                         (v_result->>'delegate_message_id')::bigint)) c(mailbox_id,message_id)
+           WHERE c.message_id IS NOT NULL))::text,true);
+    END IF;
   END IF;
   IF v_delegated THEN
     INSERT INTO public.mailbox_audit_log(mailbox_id,actor_user_id,action,message_id,details,occurred_at)
@@ -1073,18 +1272,19 @@ BEGIN
   END IF;
   FOREACH v_rcpt IN ARRAY v_rcpts LOOP
     v_ordinal := v_ordinal+1;
-    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',2) AND is_local) THEN
-      PERFORM public.mail_deliver_attributed(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
+    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',-1) AND is_local) THEN
+      PERFORM public.mail_deliver_attributed_v3(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
         v_identity->>'wire_from',v_identity->>'wire_from_name',v_rcpt,p_to_addrs,p_cc_addrs,'[]',
         p_subject,p_in_reply_to,p_references_hdr,v_snapshot->>'body_text',p_body_html,
         p_size_bytes,p_has_attachments,v_at,'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,
         false,0,NULL,NULL,NULL,NULL,NULL,p_is_encrypted,COALESCE(p_source_message_id,v_id),
-        COALESCE(p_source_received_at,v_at),CASE WHEN p_source_message_id IS NULL THEN v_dest ELSE p_mailbox_id END,v_identity->>'sender_addr');
+        COALESCE(p_source_received_at,v_at),CASE WHEN p_source_message_id IS NULL THEN v_dest ELSE p_mailbox_id END,
+        v_identity->>'sender_addr',v_identity->>'envelope_from');
       PERFORM set_config('statement_timeout',COALESCE(NULLIF(v_prev_timeout,''),'0'),true);
     ELSE
       v_external := array_append(v_external,v_rcpt);
     END IF;
-    IF v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
+    IF NOT (v_smtp AND v_delegated) AND v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
       IF v_delegated THEN
         PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
           (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',v_rcpt,v_ordinal);
@@ -1093,14 +1293,23 @@ BEGIN
       END IF;
     END IF;
   END LOOP;
+  IF v_smtp AND v_delegated THEN
+    -- Publish the authenticated envelope, including its original ordinals,
+    -- as the owner wrapper does. Do not disclose an alias archive address.
+    PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
+      (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',r.addr,r.n::integer)
+    FROM jsonb_array_elements_text(v_smtp_envelope) WITH ORDINALITY r(addr,n);
+  END IF;
   IF cardinality(v_external)>0 THEN
     INSERT INTO public.outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at,
-      mailbox_id,message_pk,dedup_key)
+      mailbox_id,message_pk,dedup_key,requires_binarymime)
     VALUES(p_message_id,v_identity->>'envelope_from',v_external,v_snapshot->>'raw_ref',
-      'pending',now(),v_dest,v_id,p_context->>'dedup_key');
+      'pending',now(),v_dest,v_id,p_context->>'dedup_key',v_requires_binarymime);
   END IF;
-  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links)
-    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true
+  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links,
+    requires_binarymime)
+    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true,
+      v_requires_binarymime
       FROM jsonb_array_elements_text(v_snapshot->'forward');
   IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true')) THEN
     IF v_mailbox.litigation_hold THEN
@@ -1125,6 +1334,9 @@ BEGIN
         v_source.reply_parent_received_at,v_source.in_reply_to) parent;
   END IF;
   IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    IF v_smtp THEN
+      RAISE serialization_failure USING MESSAGE='SMTP submission policy changed';
+    END IF;
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   RETURN v_id;

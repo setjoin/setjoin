@@ -1,4 +1,5 @@
 //! Static typed SQL contract catalog for `setjoin-agent` (#719, ARCH-039).
+pub use setjoin_authz::principals::agent_audit::{ADMIN_AUDIT_QUERY, ADMIN_AUDIT_REASON_AREAS};
 use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope, Type};
 
 pub const AGENT_FEATURE_ENABLED: SqlContract = SqlContract {
@@ -384,8 +385,8 @@ pub const MAIL_GET_THREAD_ATTACHMENTS: SqlContract = SqlContract {
 pub const CALENDAR_LIST_OWNED: SqlContract = SqlContract {
     id: "agent.calendar_list_owned",
     domain: "agent",
-    sql: "SELECT id::text AS id, name, description, timezone, is_default, is_shared FROM public.calendars WHERE mailbox_id = $1 ORDER BY is_default DESC, name ASC, id ASC LIMIT 25",
-    params: &[Type::INT8],
+    sql: "SELECT id::text AS id, name, description, timezone, is_default, is_shared FROM public.calendars WHERE mailbox_id = $1 AND ($2::bigint IS NULL OR id = $2) ORDER BY is_default DESC, name ASC, id ASC LIMIT 26",
+    params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::TEXT),
         ColumnSpec::named("name", Type::TEXT),
@@ -704,11 +705,44 @@ pub const PENDING_ACTION_REJECT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const PENDING_ACTION_EXECUTION_POLICY: SqlContract = SqlContract {
+    id: "agent.pending_action_execution_policy",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_execution_policy($1, $2::text::uuid, $3::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_EXECUTION_POLICY_MAILBOX: SqlContract = SqlContract {
+    id: "agent.pending_action_execution_policy_mailbox",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_execution_policy($1, $2::text::uuid, $3::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_EXECUTION_POLICY_WORKER: SqlContract = SqlContract {
+    id: "agent.pending_action_execution_policy_worker",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_execution_policy($1, $2::text::uuid, $3::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const PENDING_ACTION_CLAIM_AND_EXECUTE: SqlContract = SqlContract {
     id: "agent.pending_action_claim_and_execute",
     domain: "agent",
-    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet, $4::text::jsonb, $5::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -718,8 +752,8 @@ pub const PENDING_ACTION_CLAIM_AND_EXECUTE: SqlContract = SqlContract {
 pub const PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX: SqlContract = SqlContract {
     id: "agent.pending_action_claim_and_execute_mailbox",
     domain: "agent",
-    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet, $4::text::jsonb, $5::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -729,8 +763,8 @@ pub const PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX: SqlContract = SqlContract {
 pub const PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER: SqlContract = SqlContract {
     id: "agent.pending_action_claim_and_execute_worker",
     domain: "agent",
-    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet, $4::text::jsonb, $5::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -958,30 +992,6 @@ pub const ADMIN_GRANT_REVOKE: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const ADMIN_AUDIT_QUERY: SqlContract = SqlContract {
-    id: "agent.admin_audit_query",
-    domain: "agent",
-    sql: "SELECT public.agent_admin_audit_query($1, $2, $3, $4::text::uuid, $5, $6, $7, $8::text::timestamptz, $9::text::timestamptz, $10, $11, $12)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT_ARRAY,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::INT4,
-        Type::INT4,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -1024,6 +1034,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PENDING_ACTION_GET,
     PENDING_ACTION_DECISION_INPUT,
     PENDING_ACTION_REJECT,
+    PENDING_ACTION_EXECUTION_POLICY,
+    PENDING_ACTION_EXECUTION_POLICY_MAILBOX,
+    PENDING_ACTION_EXECUTION_POLICY_WORKER,
     PENDING_ACTION_CLAIM_AND_EXECUTE,
     PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
     PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
@@ -1041,5 +1054,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ADMIN_OAUTH_CLIENT_REVOKE,
     ADMIN_GRANTS_LIST,
     ADMIN_GRANT_REVOKE,
+    ADMIN_AUDIT_REASON_AREAS,
     ADMIN_AUDIT_QUERY,
 ];

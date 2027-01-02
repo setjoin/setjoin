@@ -19,6 +19,7 @@ export const MAX_CSV_ROWS = 5_000;
 export interface CsvRecord {
 	line: number;
 	fields: string[];
+	singleQuotedField?: true;
 }
 
 export type CsvFileErrorCode =
@@ -153,7 +154,9 @@ export function parseCsvRecords(input: string): CsvParseResult {
 
 	const endRecord = () => {
 		fields.push(field);
-		records.push({ line: recordLine, fields });
+		const record: CsvRecord = { line: recordLine, fields };
+		if (afterQuote && fields.length === 1) record.singleQuotedField = true;
+		records.push(record);
 		fields = [];
 		field = '';
 		recordStarted = false;
@@ -175,9 +178,10 @@ export function parseCsvRecords(input: string): CsvParseResult {
 				continue;
 			}
 			if (ch === '\r' || ch === '\n') {
+				const start = i;
 				if (ch === '\r' && text[i + 1] === '\n') i += 2;
 				else i += 1;
-				field += '\n';
+				field += text.slice(start, i);
 				line += 1;
 				continue;
 			}
@@ -247,7 +251,7 @@ function isBlankRecord(record: CsvRecord): boolean {
 	// Only a physical line without delimiters (empty or whitespace) is blank.
 	// A row such as `,` or `,,` contains delimiters and is a data record with
 	// missing fields; it must be reconciled in the preview, never dropped.
-	return record.fields.length === 1 && record.fields[0].trim() === '';
+	return !record.singleQuotedField && record.fields.length === 1 && record.fields[0].trim() === '';
 }
 
 /**
@@ -348,12 +352,13 @@ export function validateCsv(input: string, context: CsvValidationContext): CsvVa
 		// correction: the first occurrence is the one the operator must fix.
 		if (key !== '') seenPairs.add(key);
 
+		const ambiguousCredentials = columnsMismatch && passwordIndex >= 0;
 		rows.push({
 			line: record.line,
 			status,
 			reason,
-			sourceEmail,
-			targetEmail,
+			sourceEmail: ambiguousCredentials ? '' : sourceEmail,
+			targetEmail: ambiguousCredentials ? '' : targetEmail,
 			hasPassword: password.length > 0,
 		});
 		counts.total += 1;

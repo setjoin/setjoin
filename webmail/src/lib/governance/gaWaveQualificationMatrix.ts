@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 // #796 Stage 0. The recorded verdicts come from PROGRAM_STATUS and the W6 record.
 // A fresh synthetic checklist never changes a recorded verdict or authorizes rollout.
 type WaveId = 'W0' | 'W1' | 'W2' | 'W3' | 'W4' | 'W5' | 'W6';
@@ -75,6 +77,8 @@ export interface ExchangeScope {
 	readonly deployment: string;
 	readonly windowsBuild: string;
 	readonly macBuild: string;
+	// Older receipts can omit the channel but cannot complete the Mac or customer review.
+	readonly macChannel?: string;
 	readonly adSetup: string;
 	readonly migrationPlan: string;
 	readonly recoveryPlan: string;
@@ -93,13 +97,13 @@ export const exchangeGates = Object.freeze([
 	labGate('read-only-assets', 5, [], [], 'closed'),
 	labGate('supported-lab', 8, [5], [], 'needs-info'),
 	labGate('windows-outlook', 11, [2], ['windowsBuild']),
-	labGate('mac-outlook', 14, [2], ['macBuild']),
+	labGate('mac-outlook', 14, [2], ['macBuild', 'macChannel']),
 	labGate('ad-login', 16, [], ['adSetup']),
 	labGate('ad-provisioning', 17, [16], ['adSetup']),
 	labGate('sample-migration', 19, [], ['migrationPlan']),
 	labGate('failure-recovery', 20, [19], ['migrationPlan', 'recoveryPlan']),
 	labGate('customer-decision', 1, [2, 5, 8, 11, 14, 16, 17, 19, 20],
-		['windowsBuild', 'macBuild', 'adSetup', 'migrationPlan', 'recoveryPlan'])
+		['windowsBuild', 'macBuild', 'macChannel', 'adSetup', 'migrationPlan', 'recoveryPlan'])
 ]);
 
 type ExchangeGate = (typeof exchangeGates)[number]['id'];
@@ -125,13 +129,13 @@ function matchesMedia(expected?: Media, actual?: Media): boolean {
 	if (!expected || !actual) return false;
 	const { baselineIndex, patchIndex } = expected;
 	return baselineIndex !== patchIndex && [baselineIndex, patchIndex].every(index =>
-		/^[a-f0-9]{64}$/.test(index) && index !== gaScope.v340Index
+		typeof index === 'string' && /^[a-f0-9]{64}$/.test(index) && index !== gaScope.v340Index
 	) && actual.baselineIndex === baselineIndex && actual.patchIndex === patchIndex;
 }
 
 export function gaWaveQualificationMatrix(input: QualificationInput = {}) {
 	const core = input.core ?? [];
-	const completed = new Set<WaveId>();
+	const completed = new SvelteSet<WaveId>();
 	const waves = gaWaves.map(wave => {
 		const blockedBy = Object.freeze(wave.requires.filter(id => !completed.has(id)));
 		const gates: readonly CoreGate[] = wave.gates;
@@ -148,7 +152,7 @@ export function gaWaveQualificationMatrix(input: QualificationInput = {}) {
 	});
 	const missing = Object.freeze(coreGates.filter(gate => !passed(core, gate)));
 
-	const reviewed = new Set<number>();
+	const reviewed = new SvelteSet<number>();
 	const lab = exchangeGates.map(gate => {
 		const blockedBy = Object.freeze(gate.requires.filter(issue => !reviewed.has(issue)));
 		const row = passed(input.exchange ?? [], gate.id);

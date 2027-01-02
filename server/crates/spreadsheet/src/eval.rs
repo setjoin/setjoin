@@ -51,7 +51,7 @@ use crate::address::CellAddr;
 use crate::entity_fields::{resolve_field_ref, EntityAccessPolicy, EntityFieldValue, EntityValue};
 use crate::formula::{
     is_unquoted_sheet_char, match_error_literal, parse_cell_ref_at, parse_qualifier_after_colon,
-    parse_quoted_qualifier, parse_whole_column_range, parse_whole_row_range,
+    parse_quoted_qualifier, parse_whole_column_range, parse_whole_row_range, sheet_names_equal,
 };
 use crate::model::Workbook;
 use crate::recalc::CellLocation;
@@ -136,6 +136,8 @@ pub(crate) enum RefShape {
 pub(crate) struct Reference {
     pub(crate) sheet: Option<String>,
     pub(crate) shape: RefShape,
+    /// The grid editor leaves a quoted INDIRECT address at its original coordinates.
+    pub(crate) literal_indirect: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -234,10 +236,19 @@ pub(crate) fn parse_with_bindings(
     text: &str,
     bind_calls: bool,
 ) -> std::result::Result<Expr, String> {
+    parse_with_options(text, bind_calls, true)
+}
+
+pub(crate) fn parse_with_options(
+    text: &str,
+    bind_calls: bool,
+    align_sumif: bool,
+) -> std::result::Result<Expr, String> {
     let trimmed = text.trim();
     let formula = trimmed.strip_prefix('=').unwrap_or(trimmed);
     let mut parser = Parser {
         bind_calls,
+        align_sumif,
         formula,
         pos: 0,
         depth: 0,
@@ -306,6 +317,7 @@ fn expr_depth(expr: &Expr) -> usize {
 
 struct Parser<'a> {
     bind_calls: bool,
+    align_sumif: bool,
     formula: &'a str,
     pos: usize,
     depth: usize,
@@ -392,14 +404,10 @@ impl<'a> Parser<'a> {
                 self.parse_unary()
                     .map(|operand| Expr::ImplicitIntersect(Box::new(operand)))
             }
-            Some('+') => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some('-') => {
+            Some(sign @ ('+' | '-')) => {
                 self.pos += 1;
                 self.parse_unary().map(|operand| Expr::Unary {
-                    negate: true,
+                    negate: sign == '-',
                     operand: Box::new(operand),
                 })
             }
@@ -493,6 +501,7 @@ impl<'a> Parser<'a> {
                     if let Some(range) = parse_whole_row_range(self.formula, self.pos) {
                         self.pos = range.end;
                         return Ok(Expr::Reference(Reference {
+                            literal_indirect: false,
                             sheet: None,
                             shape: RefShape::WholeRows {
                                 start: range.start_value,
@@ -517,7 +526,7 @@ impl<'a> Parser<'a> {
                     if let Some(spill) = stored_spill_reference(&name, &args) {
                         return Ok(spill);
                     }
-                    if name.eq_ignore_ascii_case("SUMIF") {
+                    if self.align_sumif && name.eq_ignore_ascii_case("SUMIF") {
                         functions_x01::align_sum_range(&mut args);
                     }
                     return Ok(if self.bind_calls {
@@ -667,6 +676,7 @@ impl<'a> Parser<'a> {
         if let Some(range) = parse_whole_row_range(self.formula, start) {
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet: None,
                 shape: RefShape::WholeRows {
                     start: range.start_value,
@@ -677,6 +687,7 @@ impl<'a> Parser<'a> {
         if let Some(range) = parse_whole_column_range(self.formula, start) {
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet: None,
                 shape: RefShape::WholeColumns {
                     start: range.start_value,
@@ -778,7 +789,7 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(second_sheet) = second_sheet {
                     let same = match &sheet {
-                        Some(first_sheet) => first_sheet.eq_ignore_ascii_case(&second_sheet),
+                        Some(first_sheet) => sheet_names_equal(first_sheet, &second_sheet),
                         None => false,
                     };
                     if !same {
@@ -792,6 +803,7 @@ impl<'a> Parser<'a> {
             }
             self.pos = next;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet,
                 shape: RefShape::Cells {
                     start_row: first.row,
@@ -807,6 +819,7 @@ impl<'a> Parser<'a> {
             }
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet,
                 shape: RefShape::WholeRows {
                     start: range.start_value,
@@ -822,6 +835,7 @@ impl<'a> Parser<'a> {
             }
             self.pos = range.end;
             return Ok(Expr::Reference(Reference {
+                literal_indirect: false,
                 sheet,
                 shape: RefShape::WholeColumns {
                     start: range.start_value,
@@ -836,6 +850,13 @@ impl<'a> Parser<'a> {
 /// Excel stores A1# as a call. Give dependency collection and reference
 /// consumers the same node for either spelling, retaining the authored text.
 fn stored_spill_reference(name: &str, args: &[Expr]) -> Option<Expr> {
+    if !name.eq_ignore_ascii_case("_xlfn.ANCHORARRAY") {
+        return None;
+    }
+    // Grid deletion replaces the qualified argument, leaving the wrapper.
+    if matches!(args, [Expr::Error(error)] if error == ERR_REF) {
+        return Some(Expr::Error(ERR_REF.to_owned()));
+    }
     let [Expr::Reference(reference)] = args else {
         return None;
     };
@@ -848,10 +869,7 @@ fn stored_spill_reference(name: &str, args: &[Expr]) -> Option<Expr> {
     else {
         return None;
     };
-    if start_row != end_row
-        || start_column != end_column
-        || !name.eq_ignore_ascii_case("_xlfn.ANCHORARRAY")
-    {
+    if start_row != end_row || start_column != end_column {
         return None;
     }
     Some(Expr::SpillRef {
@@ -1688,6 +1706,7 @@ fn evaluate_structured_ref(
             Err(literal) => return Value::error(literal),
         };
     let reference = Reference {
+        literal_indirect: false,
         sheet: None,
         shape: RefShape::Cells {
             start_row: start.row(),
@@ -3516,6 +3535,7 @@ pub(crate) fn evaluate_for_spill_with_budget(
 
 /// Build the parsed defined-name table from definitions already decoded from
 /// `<definedNames>`, keyed by `(local_sheet_id, lowercased name)`.
+#[cfg(test)]
 pub(crate) fn parse_defined_name_expressions(
     definitions: &[(Option<usize>, String, String)],
 ) -> ParsedNames {
@@ -3557,7 +3577,11 @@ pub(crate) fn fresh_eval_workbook(
         .sheets
         .iter()
         .any(|sheet| sheet.cells().any(|(_, c)| c.formula.is_some()));
-    if !has_formulas {
+    // The last formula may have been replaced while manual mode still
+    // displays its followers. A validation or formatting probe must see
+    // neither the old reference nor a previous obstruction.
+    let spill = &workbook.calc.spill;
+    if !has_formulas && spill.ranges.is_empty() && spill.blocked.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(workbook));
     }
     let mut clone = workbook.clone_without_undo();
@@ -3615,12 +3639,7 @@ fn evaluate_with_bindings(
     };
     let effective = fresh_eval_workbook(workbook)?;
     let wb = effective.as_ref();
-    let defs: Vec<(Option<usize>, String, String)> =
-        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
-            .into_iter()
-            .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
-            .collect();
-    let names = parse_defined_name_expressions(&defs);
+    let names = crate::recalc::standalone_names(wb)?;
     let overlay = build_effective_overlay(wb);
     let mut budget = EvalBudget::with_limits(
         EVAL_WORK_BUDGET,
@@ -3668,12 +3687,7 @@ pub(crate) fn evaluate_list_source(
     };
     let effective = fresh_eval_workbook(workbook)?;
     let wb = effective.as_ref();
-    let defs: Vec<(Option<usize>, String, String)> =
-        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
-            .into_iter()
-            .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
-            .collect();
-    let names = parse_defined_name_expressions(&defs);
+    let names = crate::recalc::standalone_names(wb)?;
     let overlay = build_effective_overlay(wb);
     let mut budget = EvalBudget::with_limits(
         EVAL_WORK_BUDGET,
@@ -3890,6 +3904,43 @@ mod tests {
     }
 
     #[test]
+    fn deleting_spill_anchor_row_preserves_ref_error_in_both_spellings() -> crate::Result<()> {
+        let mut book = workbook();
+        book.set_formula(1, addr("A2"), "=SEQUENCE(2)")?;
+        book.set_formula(0, addr("A1"), "=SUM('Quoted Sheet'!$A$2#)")?;
+        book.set_formula(
+            0,
+            addr("B1"),
+            "=SUM(_XLFN.AnchorArray('Quoted Sheet'!$A$2))",
+        )?;
+        book.recalculate()?;
+        for cell in ["A1", "B1"] {
+            assert_eq!(
+                book.effective_value(0, addr(cell)),
+                Some(&CellValue::Number(3.0))
+            );
+        }
+
+        book.delete_rows(1, 2, 1)?;
+        assert!(!book.recalculate_incremental()?.has_cycles());
+        assert!(book.spill_range(1, addr("A2")).is_none());
+        assert!(book.spilled_value(1, addr("A3")).is_none());
+        for (cell, formula) in [
+            ("A1", "SUM(#REF!)"),
+            ("B1", "SUM(_XLFN.AnchorArray(#REF!))"),
+        ] {
+            assert_eq!(
+                book.cell(0, addr(cell)).and_then(|c| c.formula.as_deref()),
+                Some(formula)
+            );
+            let error = CellValue::Error(ERR_REF.into());
+            assert_eq!(book.effective_value(0, addr(cell)), Some(&error));
+            assert_eq!(book.evaluate_cell(0, addr(cell))?, error);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn general_text_rounds_significant_digits_without_changing_arithmetic() {
         let book = workbook();
         for formula in [r#"(0.1+0.2)&"""#, r#"TEXT(0.1+0.2,"General")"#] {
@@ -4007,6 +4058,48 @@ mod tests {
         for (formula, expected) in cases {
             assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
         }
+    }
+
+    #[test]
+    fn qualified_range_endpoints_use_unicode_sheet_name_comparison() -> crate::Result<()> {
+        let mut book = workbook();
+        let sheet = book.add_sheet("Été")?;
+        book.set_cell_value(sheet, addr("A1"), CellValue::Number(2.0))?;
+        book.set_cell_value(sheet, addr("A2"), CellValue::Number(3.0))?;
+        assert_eq!(
+            eval(&book, 0, "SUM('ÉTÉ'!A1:'été'!A2)"),
+            CellValue::Number(5.0)
+        );
+        assert_eq!(
+            eval(&book, 0, "SUM('ÉTÉ'!A1:Sheet1!A2)"),
+            CellValue::Error(ERR_REF.into())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unary_plus_coerces_scalars_and_array_elements() {
+        let book = workbook();
+        assert_eq!(eval(&book, 0, "+TRUE"), CellValue::Number(1.0));
+        assert_eq!(eval(&book, 0, r#"+"42""#), CellValue::Number(42.0));
+        assert_eq!(
+            eval(&book, 0, r#"+"text""#),
+            CellValue::Error(ERR_VALUE.into())
+        );
+
+        let (result, _) = eval_spill(r#"+{FALSE,"2","text"}"#, "A1");
+        assert_eq!(
+            result,
+            EvalOutput::Array {
+                rows: 1,
+                cols: 3,
+                values: vec![
+                    CellValue::Number(0.0),
+                    CellValue::Number(2.0),
+                    CellValue::Error(ERR_VALUE.into()),
+                ],
+            }
+        );
     }
 
     #[test]
@@ -4561,6 +4654,9 @@ mod tests {
         for formula in [
             "IFERROR(UNKNOWN(Loop),10)",
             "IFERROR(ABS(Loop,1),10)",
+            "IFERROR(ROWS(INDEX(Loop)),10)",
+            "IFERROR(COLUMNS(OFFSET(Loop,0)),10)",
+            "IFERROR(ROW(INDIRECT(Loop,1,1)),10)",
             "IFERROR(SUM(1/0,Loop),10)",
             "IFERROR(CONCAT(Loop,\"x\"),10)",
             "IFERROR(ISERROR(Loop,1),10)",

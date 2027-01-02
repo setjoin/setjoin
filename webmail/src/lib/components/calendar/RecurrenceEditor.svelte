@@ -28,13 +28,19 @@
 	let count = $state<number>(seed?.end.type === 'count' ? seed.end.count : 10);
 	let until = $state<string>(seed?.end.type === 'until' ? seed.end.until : '');
 
+	// RFC 5545 positive integers. Numeric inputs can also contain exponent notation.
+	const maxInteger = 2_147_483_647;
+	function positiveInteger(value: number) {
+		return Number.isFinite(value) ? Math.min(maxInteger, Math.max(1, Math.trunc(value))) : 1;
+	}
+
 	function emit() {
 		if (freq === 'none') {
 			onChange(null);
 			return;
 		}
 		let end: RecurrenceEnd;
-		if (endType === 'count') end = { type: 'count', count: Math.max(1, count) };
+		if (endType === 'count') end = { type: 'count', count: positiveInteger(count) };
 		// Validate before emission: an "ends on" selection with no date yet (or a
 		// cleared date input) must never emit {type:'until', until:''} — a
 		// malformed UNTIL silently loses the bound in free/busy expansion. While
@@ -44,7 +50,7 @@
 
 		const parts: RecurrenceParts = {
 			freq,
-			interval: Math.max(1, interval || 1),
+			interval: positiveInteger(interval),
 			end
 		};
 		if (freq === 'WEEKLY' && byDay.length > 0) parts.byDay = [...byDay];
@@ -87,8 +93,9 @@
 				label={t('calendar.recurrence.interval_every')}
 				type="number"
 				min={1}
+				max={maxInteger}
 				value={String(interval)}
-				oninput={(e: Event) => { interval = Math.max(1, parseInt((e.currentTarget as HTMLInputElement).value, 10) || 1); emit(); }}
+				oninput={(e: Event) => { interval = positiveInteger((e.currentTarget as HTMLInputElement).valueAsNumber); emit(); }}
 			/>
 		</div>
 
@@ -113,9 +120,9 @@
 			<Select label={t('calendar.recurrence.ends')} value={endType} options={endOptions}
 				onchange={(e: Event) => { endType = (e.currentTarget as HTMLSelectElement).value as RecurrenceEnd['type']; emit(); }} />
 			{#if endType === 'count'}
-				<Input label={t('calendar.recurrence.occurrences')} type="number" min={1}
+				<Input label={t('calendar.recurrence.occurrences')} type="number" min={1} max={maxInteger}
 					value={String(count)}
-					oninput={(e: Event) => { count = Math.max(1, parseInt((e.currentTarget as HTMLInputElement).value, 10) || 1); emit(); }} />
+					oninput={(e: Event) => { count = positiveInteger((e.currentTarget as HTMLInputElement).valueAsNumber); emit(); }} />
 			{:else if endType === 'until'}
 				<Input label={t('calendar.recurrence.ends_on')} type="date"
 					bind:value={until} oninput={emit} />

@@ -73,6 +73,21 @@ describe('Outlook build and item approval', () => {
 		}
 	});
 
+	it('uses the selected permissions and scopes without invoking replacement iterators', () => {
+		const host = createOfficeJsOutlook(manifest, target(), compose);
+		const permissions = Object.defineProperty(['ReadItem'], Symbol.iterator, {
+			value: () => manifest.permissions.values()
+		});
+		expect(host.approve(compose, host.review, permissions, ['compose'])).toBeNull();
+		const allowed: OutlookScope[] = ['compose'];
+		const iterator = vi.fn(() => ['sendEvent'].values());
+		Object.defineProperty(allowed, Symbol.iterator, { value: iterator });
+		const session = host.approve(compose, host.review, manifest.permissions, allowed)!;
+		expect(session.begin(compose, 'body.setAsync').ok).toBe(true);
+		expect(session.reviewSend(compose)).toEqual({ ok: false, reason: 'permission' });
+		expect(iterator).not.toHaveBeenCalled();
+	});
+
 	it('rejects malformed contexts and snapshots the selected identity and API evidence', () => {
 		for (const patch of [
 			{ tenantId: '' }, { accountId: 'a\nb' }, { mailboxId: 'x\u007f' }, { itemId: 'x\u200b' },

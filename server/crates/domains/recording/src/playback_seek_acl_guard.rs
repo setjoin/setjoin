@@ -155,14 +155,18 @@ impl PlaybackSeekAclGuard {
         if scope != self.scope || now_secs < self.last_now_secs {
             return Err(Denied);
         }
-        // Reject malformed input and arithmetic overflow without a lookup.
-        // Only an authorized request can resolve a target against media bounds.
-        let target = parse_target(request)?;
+        // Expiry is terminal even when the range itself is malformed.
         let grant = self.grant.as_mut().ok_or(Denied)?;
         if now_secs >= grant.expires_at_secs() {
             self.grant = None;
             return Err(Denied);
         }
+        // Reject malformed input and arithmetic overflow without a lookup.
+        // Only an authorized request can resolve a target against media bounds.
+        let Ok(target) = parse_target(request) else {
+            self.last_now_secs = now_secs;
+            return Err(Denied);
+        };
         let Some(access) = authorize(scope) else {
             self.grant = None;
             return Err(Denied);
@@ -170,13 +174,14 @@ impl PlaybackSeekAclGuard {
         if access.policy.binding.scope != scope {
             return Err(Denied);
         }
-        if access.may_review_restricted {
-            access.require_direct_user()?;
-        }
+        // Observe same-scope withdrawals even if review is independently denied.
         self.last_now_secs = now_secs;
         grant
             .validate(access.policy, now_secs)
             .map_err(|_| Denied)?;
+        if access.may_review_restricted {
+            access.require_direct_user()?;
+        }
         if access.hold != LegalHold::Clear
             || !(1..=MAX_RANGE_BYTES).contains(&access.max_range_bytes)
         {
@@ -463,6 +468,42 @@ mod tests {
     }
 
     #[test]
+    fn malformed_range_at_expiry_retires_the_grant_before_clock_rollback() {
+        let mut session = guard();
+        let scope = access().policy.binding.scope;
+        for (now, request) in [(25, ByteRange(&["bytes=-"])), (11, SeekUs(0))] {
+            assert!(session
+                .admit(scope, now, request, |_| panic!(), |_, _| panic!())
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_range_at_watermark_expiry_blocks_clock_rollback() -> Result<(), Denied> {
+        let mut session = guard();
+        let mut current = access();
+        let scope = current.policy.binding.scope;
+        let rows = segments();
+        let mut admit = |now, request, live| {
+            session.admit(
+                scope,
+                now,
+                request,
+                |_| Some(live),
+                |_, _| Some(media(&rows)),
+            )
+        };
+        assert_eq!(admit(19, SeekUs(0), current)?.expires_at_secs, 20);
+        assert!(admit(20, ByteRange(&["bytes=-"]), current).is_err());
+        assert!(admit(19, SeekUs(0), current).is_err());
+        if let Some(mark) = &mut current.watermark {
+            mark.expires_at_secs = 30;
+        }
+        assert_eq!(admit(20, SeekUs(0), current)?.expires_at_secs, 25);
+        Ok(())
+    }
+
+    #[test]
     fn refreshed_watermark_cannot_extend_the_grant_or_replay_an_older_clock() {
         let mut session = guard();
         let mut current = access();
@@ -525,6 +566,21 @@ mod tests {
                 .is_err());
             assert!(session
                 .admit(scope, 12, SeekUs(0), |_| Some(access()), |_, _| panic!())
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn denied_review_still_records_a_same_scope_withdrawal() {
+        let mut session = guard();
+        let mut current = access();
+        let scope = current.policy.binding.scope;
+        current.origin = Origin::Impersonation;
+        current.may_review_restricted = true;
+        current.policy.consent = Consent::Withdrawn;
+        for live in [current, access()] {
+            assert!(session
+                .admit(scope, 11, SeekUs(0), |_| Some(live), |_, _| panic!())
                 .is_err());
         }
     }

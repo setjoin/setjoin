@@ -382,6 +382,7 @@ fn meeting_index(meetings: &[Meeting]) -> Result<MeetingIndex<'_>, VerificationE
         if event.uid.is_empty()
             || event.uid.trim() != event.uid
             || event.uid.contains(char::is_control)
+            || event.end.is_some_and(|end| end <= event.start)
             || (event.recurrence_id.is_some() && !event.recurrence_rule.is_empty())
             || index
                 .insert((event.uid.as_str(), event.recurrence_id), event)
@@ -394,7 +395,7 @@ fn meeting_index(meetings: &[Meeting]) -> Result<MeetingIndex<'_>, VerificationE
         if slot.is_some()
             && index
                 .get(&(uid, None))
-                .is_none_or(|master| master.recurrence_rule.is_empty())
+                .is_none_or(|master| master.recurrence_rule.trim().is_empty())
         {
             return Err(VerificationError::Meetings);
         }
@@ -510,8 +511,10 @@ pub enum RecoveryFailure {
     Reconciliation(Ledger),
 }
 
-/// Verify cutover first, then require exactly one authoritative delivery per
-/// original and newly accepted identity, in the target naming scheme.
+/// Verify one mailbox's cutover, then require exactly one authoritative delivery
+/// per original and newly accepted identity in the target naming scheme.
+/// The originals must establish one exact logical owner for the new delivery.
+/// This checks consistency of offline evidence and grants no authority.
 pub fn verify_recovery(
     source: &Snapshot,
     target_at_cutover: &Snapshot,
@@ -544,7 +547,7 @@ pub fn verify_recovery(
             target: drill.target_pending,
         });
     }
-    let ledger = reconcile(
+    let mut ledger = reconcile(
         target_at_cutover,
         Some(drill.new_mail),
         Side::Accepted,
@@ -552,6 +555,15 @@ pub fn verify_recovery(
         Side::Recovered,
         &Mapping::default(),
     );
+    // Acceptance and recovery can agree on the wrong mailbox. Only the verified
+    // originals establish the baseline, and aliases cannot substitute for it.
+    let originals = &source.messages;
+    if originals.is_empty() || originals.iter().any(|m| m.owner != drill.new_mail.owner) {
+        let differences = ledger.by_id.entry(drill.new_mail.id.clone()).or_default();
+        if let Err(index) = differences.binary_search(&Difference::Owner) {
+            differences.insert(index, Difference::Owner);
+        }
+    }
     if ledger.allows_cutover() {
         Ok(())
     } else {
@@ -833,13 +845,26 @@ mod tests {
             );
             assert_ne!(digest(&changed, &changed, &mail, SCOPE)?, original);
         }
+        let mut reversed_time = series.clone();
+        reversed_time[0].end = Some(series[0].start - 1);
+        let mut zero_duration = series.clone();
+        zero_duration[1].end = Some(series[1].start);
+        let mut blank_rule = series.clone();
+        blank_rule[0].recurrence_rule = " ".into();
         let mut invalid = series.clone();
         invalid[1].recurrence_rule = "FREQ=DAILY".into();
         let mut padded = series.clone();
         for meeting in &mut padded {
             meeting.uid.push(' ');
         }
-        for bad in [invalid, padded, [series[0].clone(), series[0].clone()]] {
+        for bad in [
+            reversed_time,
+            zero_duration,
+            blank_rule,
+            invalid,
+            padded,
+            [series[0].clone(), series[0].clone()],
+        ] {
             assert_eq!(
                 digest(&bad, &bad, &mail, SCOPE),
                 Err(VerificationError::Meetings)

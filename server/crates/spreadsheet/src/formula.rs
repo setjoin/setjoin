@@ -45,7 +45,10 @@ impl SheetReference {
 /// Strip surrounding whitespace and one optional leading `=` from caller text.
 pub(crate) fn normalize_formula(text: &str) -> &str {
     let trimmed = text.trim();
-    trimmed.strip_prefix('=').unwrap_or(trimmed)
+    trimmed
+        .strip_prefix('=')
+        .filter(|body| !body.trim_start().starts_with('='))
+        .unwrap_or(trimmed)
 }
 
 /// True when two Excel sheet names are equal under case folding.

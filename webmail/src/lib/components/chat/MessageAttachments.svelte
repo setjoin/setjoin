@@ -47,7 +47,8 @@
 	// contentUrl(versionId) do the real fetch — no new Go/SQL route needed
 	// (chat-bound spaces are always 'regular' classification, so content.go's
 	// X-Setjoin-Render gate never applies here).
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import type { StoreMessage } from '$lib/chat/store.svelte';
 	import type { ChatAttachment } from '$lib/chat/api';
 	import { Dialog } from '$lib/components/ui';
@@ -61,7 +62,7 @@
 	import SecureViewer from '$lib/components/drive/SecureViewer.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 
-	const OFFICE_TYPES = new Set([
+	const OFFICE_TYPES = new SvelteSet([
 		'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 		'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 		'application/vnd.openxmlformats-officedocument.presentationml.presentation',
@@ -109,7 +110,18 @@
 	// pipeline below but render it as a native <audio> player (voiceAttachment),
 	// not the generic image/file chip UI — nonVoiceAttachments excludes it so
 	// the two rendering paths never both fire for the same attachment.
-	let liveAttachments = $derived((message.attachments ?? []).filter((a) => a.fileNodeId > 0));
+	let liveAttachments = $derived.by(() => {
+		const attachments = message.attachments;
+		if (!attachments?.length) return [];
+		const seen = new SvelteSet<number>();
+		const duplicates = new SvelteSet<number>();
+		for (const a of attachments) {
+			if (seen.has(a.id)) duplicates.add(a.id);
+			seen.add(a.id);
+		}
+		return attachments.filter((a) => Number.isSafeInteger(a.id) && a.id > 0 && !duplicates.has(a.id) &&
+			Number.isSafeInteger(a.fileNodeId) && a.fileNodeId > 0);
+	});
 	let voiceAttachment = $derived(isVoice ? liveAttachments[0] : undefined);
 	let nonVoiceAttachments = $derived(isVoice ? [] : liveAttachments);
 	let imageAttachments = $derived(nonVoiceAttachments.filter((a) => (a.contentType ?? '').startsWith('image/')));
@@ -130,42 +142,69 @@
 		};
 	});
 
+	// A thumbnail and its download dialog belong to one access interval.
+	// Retire queued reads and release object URLs on revocation or teardown.
+	let generation = 0;
+	let prevKey: string | undefined;
+	function retireAttachments() {
+		generation++;
+		lightboxAttachmentId = null;
+		previewAttachmentId = null;
+		for (const url of Object.values(imageBlobUrls)) URL.revokeObjectURL(url);
+		imageBlobUrls = {};
+		resolved = {};
+	}
+	onDestroy(retireAttachments);
+	$effect.pre(() => {
+		const key = JSON.stringify([guestViewOnly, message.channelId, message.messageId,
+			liveAttachments.map((a) => [a.id, a.fileNodeId, a.contentType])]);
+		if (key === prevKey) return;
+		if (prevKey !== undefined) untrack(retireAttachments);
+		prevKey = key;
+	});
+
 	$effect(() => {
+		const owner = generation;
 		for (const a of liveAttachments) {
 			if (a.id in resolved) continue;
 			resolved[a.id] = { status: 'pending' };
-			void withFetchSlot(() => resolveAttachment(a));
+			void withFetchSlot(() => resolveAttachment(a, owner));
 		}
 	});
 
-	async function resolveAttachment(a: ChatAttachment): Promise<void> {
+	async function resolveAttachment(a: ChatAttachment, owner: number): Promise<void> {
+		if (owner !== generation) return;
 		try {
 			const rows = await getNodesMeta([a.fileNodeId]);
+			if (owner !== generation) return;
 			const meta = rows[0];
 			// Invisible/unknown/deleted node — nodes_meta.go silently omits it
 			// rather than 403/404ing (its own doc comment), indistinguishable
 			// from "no longer available", which IS the tombstone case here.
-			if (!meta || meta.headVersionId == null || meta.deletedAt) {
+			if (rows.length !== 1 || !meta || meta.nodeId !== a.fileNodeId || meta.headVersionId == null ||
+				!Number.isSafeInteger(meta.headVersionId) || meta.headVersionId < 1 || meta.deletedAt) {
 				resolved[a.id] = { status: 'unavailable' };
 				return;
 			}
 			resolved[a.id] = { status: 'ready', headVersionId: meta.headVersionId };
-			if (!guestViewOnly && (a.contentType ?? '').startsWith('image/')) await loadThumb(a.id, meta.headVersionId);
+			if (!guestViewOnly && (a.contentType ?? '').startsWith('image/')) await loadThumb(a.id, meta.headVersionId, owner);
 		} catch {
-			resolved[a.id] = { status: 'unavailable' };
+			if (owner === generation) resolved[a.id] = { status: 'unavailable' };
 		}
 	}
 
 	// Design H6: fetch via the authed client -> RAM blob -> object URL (never a
 	// bare <img src="/api/..."> — the browser would issue an unauthenticated,
-	// header-less request). Revoked in onDestroy below.
-	async function loadThumb(attachmentId: number, versionId: number): Promise<void> {
+	// header-less request).
+	async function loadThumb(attachmentId: number, versionId: number, owner: number): Promise<void> {
 		try {
 			const res = await fetchVersionContent(versionId);
+			if (owner !== generation || guestViewOnly) return;
 			const blob = await res.blob();
+			if (owner !== generation || guestViewOnly) return;
 			imageBlobUrls[attachmentId] = URL.createObjectURL(blob);
 		} catch {
-			markUnavailable(attachmentId);
+			if (owner === generation) markUnavailable(attachmentId);
 		}
 	}
 
@@ -182,10 +221,6 @@
 	function openPreview(attachmentId: number): void {
 		if (resolved[attachmentId]?.status === 'ready') previewAttachmentId = attachmentId;
 	}
-
-	onDestroy(() => {
-		for (const url of Object.values(imageBlobUrls)) URL.revokeObjectURL(url);
-	});
 </script>
 
 {#if isVoice}
@@ -298,7 +333,7 @@
 	</svelte:boundary>
 {/if}
 
-{#if lightboxAttachment}
+{#if !guestViewOnly && lightboxAttachment}
 	<Dialog open title={lightboxAttachment.filename} onClose={closeLightbox}>
 		{#snippet children()}
 			<div class="mrow__lightbox-body">

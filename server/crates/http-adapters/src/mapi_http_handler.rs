@@ -2,14 +2,15 @@
 //! caller and binds the mailbox and session before dispatch.
 #![forbid(unsafe_code)]
 
-use crate::Body;
+use crate::{mapi_dispatch as dispatch, Body};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{header, header::HeaderValue, HeaderMap, Method, Request, Response, StatusCode};
 use setjoin_authz::principals::MailboxPrincipal;
+use setjoin_contracts::authority::AuthorityKey;
 use setjoin_http_wire::{
     input::read_body, mapi_emsmdb_rop_table as table, mapi_freebusy as fb, mapi_http,
-    mapi_notification as notify, mapi_rop, mapi_rop_codec as rop,
+    mapi_notification as notify, mapi_rop, mapi_rop_bounds as bounds, mapi_rop_codec as rop,
     mapi_submit_message::ROP_SUBMIT_MESSAGE,
 };
 
@@ -24,7 +25,7 @@ pub struct ValidatedRequest<'a> {
     pub frame: mapi_http::Frame<'a, mapi_http::Request<'a>>,
     /// Decoded core ROPs. Other mailbox operations are validated separately
     /// and dispatched via the original Execute frame.
-    pub rops: Option<mapi_rop::RopBuffer<mapi_rop::RopRequest<'a>>>,
+    pub rops: Option<&'a mapi_rop::RopBuffer<mapi_rop::RopRequest<'a>>>,
 }
 
 impl MapiHttpHandler {
@@ -48,6 +49,31 @@ impl MapiHttpHandler {
         };
         authenticated(request, async move |operation| {
             dispatch(mailbox, operation).await
+        })
+        .await
+    }
+
+    /// The gateway supplies a live transport, never a list of handles to
+    /// retire. Only this path can validate a cascade from an earlier Execute.
+    pub(crate) async fn handle_execute(
+        &self,
+        request: Request<Body>,
+        mailbox: &MailboxPrincipal,
+        current: AuthorityKey,
+        binding: dispatch::MapiBinding<'_>,
+        execute: impl AsyncFnOnce(
+            &MailboxPrincipal,
+            dispatch::Scope<'_>,
+            dispatch::Operation<'_>,
+        ) -> Result<dispatch::Reply<'static>, dispatch::DispatchError>,
+    ) -> Response<Body> {
+        if !self.enabled {
+            return refusal(StatusCode::NOT_FOUND);
+        }
+        authenticated_with(request, async move |_, check| {
+            binding
+                .dispatch_execute(mailbox, current, execute, check)
+                .await
         })
         .await
     }
@@ -78,8 +104,22 @@ fn validate_headers(headers: &HeaderMap) -> Result<mapi_http::Headers<'_>, Statu
 }
 
 async fn authenticated(
-    mut request: Request<Body>,
+    request: Request<Body>,
     dispatch: impl AsyncFnOnce(ValidatedRequest<'_>) -> Result<Vec<u8>, mapi_http::Error>,
+) -> Response<Body> {
+    authenticated_with(request, async move |operation, check| {
+        let reply = dispatch(operation).await?;
+        check.validate(&reply, None).map(|(response, _)| response)
+    })
+    .await
+}
+
+async fn authenticated_with(
+    mut request: Request<Body>,
+    dispatch: impl AsyncFnOnce(
+        ValidatedRequest<'_>,
+        ReplyCheck<'_>,
+    ) -> Result<Response<Body>, mapi_http::Error>,
 ) -> Response<Body> {
     if request.method() != Method::POST {
         return refusal(StatusCode::METHOD_NOT_ALLOWED);
@@ -93,8 +133,19 @@ async fn authenticated(
     let Ok(request_id) = HeaderValue::from_str(headers.request_id) else {
         return refusal(StatusCode::BAD_REQUEST);
     };
+    let allow_chunked = request.version() == hyper::Version::HTTP_11;
+    let declared = match crate::mapi_emsmdb_adapter::frame_length(&fields, allow_chunked) {
+        Ok(Some(n)) if n > mapi_http::MAX_FRAME_BYTES => {
+            return refusal(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Ok(length) => length,
+        Err(status) => return refusal(status),
+    };
     let bytes = match read_body(&mut request, mapi_http::MAX_FRAME_BYTES).await {
-        Ok(bytes) => bytes,
+        Ok(bytes) if declared.is_some_and(|n| n != bytes.len()) => {
+            return refusal(StatusCode::BAD_REQUEST)
+        }
+        Ok(bytes) => Bytes::from(bytes),
         Err(413) => return refusal(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return refusal(StatusCode::BAD_REQUEST),
     };
@@ -103,23 +154,23 @@ async fn authenticated(
         Err(mapi_http::Error::LimitExceeded) => return refusal(StatusCode::PAYLOAD_TOO_LARGE),
         Err(_) => return refusal(StatusCode::BAD_REQUEST),
     };
-    let (rops, mailbox_batch, max_out) = match frame.body {
+    let (chain, mailbox_batch, max_out) = match frame.body {
         mapi_http::Request::Execute {
             flags,
             rop_buffer,
             max_rop_out,
         } => {
             let max_out = max_rop_out as usize;
-            match mapi_rop::decode_rgb_in(rop_buffer) {
-                Ok(rops) => (Some(rops), None, max_out),
-                Err(mapi_rop::RopError::UnknownOpcode(
+            match bounds::decode_execute(rop_buffer, max_rop_out) {
+                Ok(chain) => (Some(chain), None, max_out),
+                Err(bounds::Error::Wire(mapi_rop::RopError::UnknownOpcode(
                     rop::ROP_GET_PROPERTIES_SPECIFIC
                     | CREATE_MESSAGE
                     | ROP_SUBMIT_MESSAGE
                     | SET_COLUMNS
                     | QUERY_ROWS
                     | notify::ROP_REGISTER_NOTIFICATION,
-                )) => {
+                ))) => {
                     let Some(batch) = MailboxBatch::decode(rop_buffer, flags) else {
                         return refusal(StatusCode::BAD_REQUEST);
                     };
@@ -130,63 +181,125 @@ async fn authenticated(
         }
         _ => (None, None, 0),
     };
-    let Ok(reply) = dispatch(ValidatedRequest {
+    let operation = ValidatedRequest {
         headers,
         frame,
-        rops,
-    })
-    .await
-    else {
-        return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+        rops: chain.as_ref().map(bounds::RopChain::input),
     };
-    let Ok(parsed) = mapi_http::parse_response(kind, &reply) else {
-        return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+    let check = ReplyCheck {
+        fields: &fields,
+        bytes: &bytes,
+        kind,
+        request_id,
+        chain: chain.as_ref(),
+        mailbox_batch,
+        max_out,
     };
-    if let mapi_http::Response::Execute {
-        error_code,
-        rop_buffer,
-        ..
-    } = parsed.body
-    {
-        if rop_buffer.len() > max_out {
-            return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+    dispatch(operation, check)
+        .await
+        .unwrap_or_else(|_| refusal(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+/// Consumed once by either the byte-only callback or the locked transport.
+pub(crate) struct ReplyCheck<'a> {
+    fields: &'a HeaderMap,
+    bytes: &'a Bytes,
+    kind: mapi_http::RequestType,
+    request_id: HeaderValue,
+    chain: Option<&'a bounds::RopChain<'a>>,
+    mailbox_batch: Option<MailboxBatch<'a>>,
+    max_out: usize,
+}
+
+impl ReplyCheck<'_> {
+    /// Forward exactly the bounded bytes that yielded this check. The
+    /// gateway already dechunked the body and verified the credential.
+    pub(crate) fn execute_request(&self) -> Result<Request<Body>, mapi_http::Error> {
+        if self.kind != mapi_http::RequestType::Execute {
+            return Err(mapi_http::Error::InvalidStatus);
         }
-        if error_code == 0 || !rop_buffer.is_empty() {
-            let valid = match mailbox_batch {
-                Some(batch) => batch.check_reply(rop_buffer).is_some(),
-                None => mapi_rop::decode_rgb_out(rop_buffer).is_ok(),
-            };
-            if !valid {
-                return refusal(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut post = Request::post("/mapi/emsmdb/")
+            .body(
+                Full::new(Bytes::clone(self.bytes))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .map_err(|_| mapi_http::Error::InvalidHeader)?;
+        let headers = post.headers_mut();
+        headers.clone_from(self.fields);
+        headers.remove(header::COOKIE);
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.remove(header::CONTENT_LENGTH);
+        Ok(post)
+    }
+
+    pub(crate) fn validate(
+        self,
+        reply: &[u8],
+        retained: Option<(&[bounds::RetainedHandle], &[bounds::RetainedHandle])>,
+    ) -> Result<(Response<Body>, bool), mapi_http::Error> {
+        let Self {
+            kind,
+            request_id,
+            chain,
+            mailbox_batch,
+            max_out,
+            ..
+        } = self;
+        let parsed = mapi_http::parse_response(kind, reply)?;
+        let mut publish = false;
+        if let mapi_http::Response::Execute {
+            error_code,
+            rop_buffer,
+            flags,
+        } = parsed.body
+        {
+            if rop_buffer.len() > max_out
+                || (error_code == 0x047d && (flags != 0 || !rop_buffer.is_empty()))
+            {
+                return Err(mapi_http::Error::InvalidStatus);
+            }
+            if error_code == 0 || !rop_buffer.is_empty() {
+                let valid = match (chain, mailbox_batch) {
+                    (Some(chain), None) => match retained {
+                        Some((before, after)) => chain
+                            .preflight_retained_rgb_out(rop_buffer, before, after)
+                            .is_ok(),
+                        None => chain.preflight_rgb_out(rop_buffer).is_ok(),
+                    },
+                    (None, Some(batch)) => batch.check_reply(rop_buffer).is_some(),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(mapi_http::Error::InvalidStatus);
+                }
+                publish = error_code == 0;
             }
         }
+        // The gateway callback carries only the binary frame. EMSMDB signals
+        // ContextNotFound with MAPI_E_END_OF_SESSION in the failure status.
+        let code = match (kind, parsed.body) {
+            (
+                mapi_http::RequestType::Execute | mapi_http::RequestType::Disconnect,
+                mapi_http::Response::Failure {
+                    status_code: 0x8004_0200,
+                },
+            ) => "10",
+            _ => "0",
+        };
+        let request_type = match kind {
+            mapi_http::RequestType::Connect => "Connect",
+            mapi_http::RequestType::Execute => "Execute",
+            mapi_http::RequestType::Disconnect => "Disconnect",
+        };
+        // A completed operation has no intermediate PROCESSING records.
+        let mut reply = response(StatusCode::OK, [b"DONE\r\n\r\n".as_slice(), reply].concat());
+        let headers = reply.headers_mut();
+        headers.insert("x-requestid", request_id);
+        headers.insert("x-requesttype", HeaderValue::from_static(request_type));
+        headers.insert("x-responsecode", HeaderValue::from_static(code));
+        Ok((reply, publish))
     }
-    // The gateway callback carries only the binary frame. EMSMDB signals
-    // ContextNotFound with MAPI_E_END_OF_SESSION in the failure status.
-    let code = match (kind, parsed.body) {
-        (
-            mapi_http::RequestType::Execute | mapi_http::RequestType::Disconnect,
-            mapi_http::Response::Failure {
-                status_code: 0x8004_0200,
-            },
-        ) => "10",
-        _ => "0",
-    };
-    let request_type = match kind {
-        mapi_http::RequestType::Connect => "Connect",
-        mapi_http::RequestType::Execute => "Execute",
-        mapi_http::RequestType::Disconnect => "Disconnect",
-    };
-    // A completed operation has no intermediate PROCESSING records.
-    let mut reply = response(
-        StatusCode::OK,
-        [b"DONE\r\n\r\n".as_slice(), &reply].concat(),
-    );
-    let headers = reply.headers_mut();
-    headers.insert("x-requestid", request_id);
-    headers.insert("x-requesttype", HeaderValue::from_static(request_type));
-    headers.insert("x-responsecode", HeaderValue::from_static(code));
-    reply
 }
 
 const CREATE_MESSAGE: u8 = 0x06;
@@ -232,6 +345,9 @@ fn mailbox_buffer(rgb: &[u8]) -> Option<(&[u8], Vec<u32>)> {
 impl<'a> MailboxBatch<'a> {
     fn decode(rgb: &'a [u8], flags: u32) -> Option<Self> {
         let (list, handles) = mailbox_buffer(rgb)?;
+        if handles.contains(&0) {
+            return None;
+        }
         let assigned = |index: u8| {
             handles
                 .get(usize::from(index))
@@ -260,7 +376,6 @@ impl<'a> MailboxBatch<'a> {
                 let request = notify::RopRegisterNotification::decode(list).ok()?;
                 let index = request.output_handle_index;
                 if !assigned(request.input_handle_index)
-                    || handles.contains(&0)
                     || handles.get(usize::from(index)) != Some(&mapi_rop::EMPTY_HANDLE)
                 {
                     return None;
@@ -368,6 +483,9 @@ impl<'a> MailboxBatch<'a> {
                         if *expected.get(index)? == mapi_rop::EMPTY_HANDLE {
                             return None;
                         }
+                    }
+                    if matches!(reply, rop::Response::OpenFolder { ghost: Some(_), .. }) {
+                        continue;
                     }
                     if let Some(index) = output {
                         assign_handle(&mut expected, &handles, index)?;
@@ -626,6 +744,40 @@ mod tests {
         reject(req, 431).await;
     }
 
+    #[tokio::test]
+    async fn validates_framing_before_dispatch_or_execute_forwarding() {
+        for length in ["3", "5", "+4"] {
+            let mut req = request("Disconnect", vec![0; 4]);
+            req.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
+            reject(req, 400).await;
+        }
+        let mut req = execute(512);
+        req.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(mapi_http::MAX_FRAME_BYTES + 1),
+        );
+        reject(req, 413).await;
+        for (name, value) in [
+            (header::CONTENT_LENGTH, "4"),
+            (header::TRANSFER_ENCODING, "chunked"),
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::TRAILER, "x-requestid"),
+        ] {
+            let mut req = request("Disconnect", vec![0; 4]);
+            req.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+            req.headers_mut()
+                .append(name, HeaderValue::from_static(value));
+            reject(req, 400).await;
+        }
+        let mut req = request("Disconnect", vec![0; 4]);
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+        let reply = authenticated(req, async |_| encode(Reply::Disconnect { error_code: 0 })).await;
+        assert_eq!(completed(reply).await, [0; 12]);
+    }
+
     // One RopRelease targeting slot zero, followed by its handle table.
     fn execute(max_out: u32) -> Request<Body> {
         let mut bytes = vec![
@@ -713,6 +865,296 @@ mod tests {
     const ROWS: &[u8] = &[0x15, 0, 0, 0, 0, 0, 2, 1, 0, 0, 12, 0, 0, 0];
     const REGISTER: &[u8] = &[0x29, 4, 0, 1, 0x3e, 0, 1];
     const REGISTERED: &[u8] = &[0x29, 1, 0, 0, 0, 0];
+    const FOLDER: &[u8] = &[2, 4, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0];
+    const OPENED: &[u8] = &[2, 1, 0, 0, 0, 0, 1, 0];
+    const GHOST: &[u8] = &[2, 1, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, b'a', 0];
+
+    #[tokio::test]
+    async fn core_replies_match_every_record_and_the_final_table() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        let table = [5, 4, 1, 2, 0];
+        let rows = [5, 2, 0, 0, 0, 0, 7, 0, 0, 0];
+        let input = rgb(&[FOLDER, &table].concat(), &[42, e, e]);
+        let success = [OPENED, &rows].concat();
+        let output = rgb(&success, &[42, 43, 44]);
+        completed(exchange(&input, &output, output.len() as u32).await).await;
+        refused(
+            exchange(&input, &output, output.len() as u32 - 1).await,
+            500,
+        )
+        .await;
+        let failed = [2, 1, 1, 0, 0, 0];
+        let dependent_error = [5, 2, 0xb9, 4, 0, 0];
+        completed(
+            exchange(
+                &input,
+                &rgb(&[failed, dependent_error].concat(), &[42, e, e]),
+                512,
+            )
+            .await,
+        )
+        .await;
+        for bad in [
+            rgb(OPENED, &[42, 43, 44]),
+            rgb(&[success.as_slice(), &rows].concat(), &[42, 43, 44]),
+            rgb(&[&rows[..], OPENED].concat(), &[42, 43, 44]),
+            rgb(
+                &[OPENED, &[5, 1, 0, 0, 0, 0, 7, 0, 0, 0]].concat(),
+                &[42, 43, 44],
+            ),
+            rgb(
+                &[OPENED, &[4, 2, 0, 0, 0, 0, 7, 0, 0, 0]].concat(),
+                &[42, 43, 44],
+            ),
+            rgb(&[&failed[..], &rows].concat(), &[42, e, 44]),
+            rgb(&[failed, dependent_error].concat(), &[42, 43, e]),
+            rgb(&success, &[41, 43, 44]),
+            rgb(&success, &[42, e, 44]),
+            rgb(&success, &[42, 43, 0]),
+            rgb(&success, &[42, 42, 44]),
+            rgb(&success, &[42, 43, 43]),
+            rgb(&success, &[42, 43, 44, e]),
+        ] {
+            refused(exchange(&input, &bad, 512).await, 500).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn release_has_no_record_and_clears_only_retired_handles() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        let input = rgb(&[FOLDER, &[1, 4, 1]].concat(), &[42, e]);
+        let released = rgb(OPENED, &[42, e]);
+        completed(exchange(&input, &released, released.len() as u32).await).await;
+        for bad in [
+            rgb(&[], &[42, e]),
+            rgb(OPENED, &[42, 43]),
+            rgb(OPENED, &[e, e]),
+            rgb(&[OPENED, &[1, 1, 0, 0, 0, 0]].concat(), &[42, e]),
+        ] {
+            refused(exchange(&input, &bad, 512).await, 500).await;
+        }
+        for handles in [&[42][..], &[e, e], &[]] {
+            refused(
+                exchange(&rgb(&[1, 4, 0], &[42]), &rgb(&[], handles), 512).await,
+                500,
+            )
+            .await;
+        }
+        // The logon and its child are created and retired within one Execute.
+        let mut logon = vec![0xfe, 4, 0];
+        logon.extend([0; 11]);
+        let input = rgb(&[&logon[..], FOLDER, &[1, 4, 0]].concat(), &[e, e, 47]);
+        let mut reply = vec![0xfe, 0, 0, 0, 0, 0];
+        reply.extend([0; 1 + 13 * 8 + 2 + 16 + 16]);
+        reply.extend(OPENED);
+        completed(exchange(&input, &rgb(&reply, &[e, e, 47]), 512).await).await;
+        for handles in [[e, 43, 47], [e, e, e], [42, e, 47]] {
+            refused(exchange(&input, &rgb(&reply, &handles), 512).await, 500).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ghost_referrals_keep_empty_slots_in_core_and_property_batches() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        for (request, reply) in [
+            (FOLDER.to_vec(), GHOST.to_vec()),
+            ([FOLDER, GET].concat(), [GHOST, ROW].concat()),
+        ] {
+            let input = rgb(&request, &[42, e]);
+            let out = rgb(&reply, &[42, e]);
+            completed(exchange(&input, &out, out.len() as u32).await).await;
+            refused(exchange(&input, &rgb(&reply, &[42, 43]), 512).await, 500).await;
+        }
+        let mut get = GET.to_vec();
+        get[2] = 1;
+        let mut row = ROW.to_vec();
+        row[1] = 1;
+        let input = rgb(&[FOLDER, &get].concat(), &[42, e]);
+        refused(
+            exchange(&input, &rgb(&[GHOST, &row].concat(), &[42, e]), 512).await,
+            500,
+        )
+        .await;
+        completed(
+            exchange(
+                &input,
+                &rgb(&[GHOST, &[7, 1, 0xb9, 4, 0, 0]].concat(), &[42, e]),
+                512,
+            )
+            .await,
+        )
+        .await;
+        completed(exchange(&input, &rgb(&[OPENED, &row].concat(), &[42, 43]), 512).await).await;
+        let input = rgb(&[FOLDER, &[5, 4, 1, 2, 0]].concat(), &[42, e, e]);
+        let invalid = rgb(
+            &[GHOST, &[5, 2, 0, 0, 0, 0, 7, 0, 0, 0]].concat(),
+            &[42, e, 43],
+        );
+        refused(exchange(&input, &invalid, 512).await, 500).await;
+    }
+
+    #[tokio::test]
+    async fn short_execute_budget_allows_an_empty_protocol_failure_only() {
+        let reply = authenticated(execute(0), async |_| {
+            encode(Reply::Execute {
+                error_code: 0x047d,
+                flags: 0,
+                rop_buffer: &[],
+            })
+        })
+        .await;
+        let bytes = completed(reply).await;
+        assert!(matches!(
+            mapi_http::parse_response(mapi_http::RequestType::Execute, &bytes)
+                .unwrap()
+                .body,
+            Reply::Execute {
+                error_code: 0x047d,
+                rop_buffer: [],
+                ..
+            }
+        ));
+        let wrong = rgb(&[], &[42]);
+        let reply = authenticated(execute(512), async |_| {
+            encode(Reply::Execute {
+                error_code: 0x047d,
+                flags: 0,
+                rop_buffer: &wrong,
+            })
+        })
+        .await;
+        refused(reply, 500).await;
+    }
+
+    #[tokio::test]
+    async fn buffer_too_small_never_carries_flags_or_valid_rop_effects() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        for (input, valid) in [
+            (rgb(&[1, 4, 0], &[42]), rgb(&[], &[e])),
+            (rgb(FOLDER, &[42, e]), rgb(OPENED, &[42, 43])),
+            (rgb(CREATE, &[42, e]), rgb(CREATED, &[42, 43])),
+        ] {
+            completed(exchange(&input, &valid, 512).await).await;
+            for (flags, rop_buffer) in [(0, valid.as_slice()), (1, &[][..]), (1, valid.as_slice())]
+            {
+                let response = authenticated(mailbox_request(&input, 512), async |_| {
+                    encode(Reply::Execute {
+                        error_code: 0x047d,
+                        flags,
+                        rop_buffer,
+                    })
+                })
+                .await;
+                refused(response, 500).await;
+            }
+            let response = authenticated(mailbox_request(&input, 0), async |_| {
+                encode(Reply::Execute {
+                    error_code: 0x047d,
+                    flags: 0,
+                    rop_buffer: &[],
+                })
+            })
+            .await;
+            let payload = completed(response).await;
+            assert!(matches!(
+                mapi_http::parse_response(mapi_http::RequestType::Execute, &payload)
+                    .unwrap()
+                    .body,
+                Reply::Execute {
+                    error_code: 0x047d,
+                    flags: 0,
+                    rop_buffer: []
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_only_release_cannot_claim_incoming_descendants() {
+        let e = mapi_rop::EMPTY_HANDLE;
+        let input = rgb(&[1, 4, 0], &[42, 43, 50]);
+        completed(exchange(&input, &rgb(&[], &[e, 43, 50]), 512).await).await;
+        for forged in [[e, e, 50], [e, 43, e], [e, e, e]] {
+            refused(exchange(&input, &rgb(&[], &forged), 512).await, 500).await;
+        }
+        let input = rgb(&[FOLDER, &[1, 4, 0]].concat(), &[42, e]);
+        refused(exchange(&input, &rgb(OPENED, &[e, e]), 512).await, 500).await;
+    }
+
+    #[tokio::test]
+    async fn retained_execute_forwards_exact_bounded_frame_and_rejects_a_substituted_result() {
+        let input = rgb(&[1, 4, 0], &[42, 43, 50]);
+        let bytes = mapi_http::encode_request(&Frame {
+            body: mapi_http::Request::Execute {
+                flags: 0,
+                rop_buffer: &input,
+                max_rop_out: 512,
+            },
+            auxiliary: vec![mapi_http::AuxBlock {
+                version: 1,
+                kind: 2,
+                data: &[3, 4],
+            }],
+        })
+        .unwrap();
+        for (name, value) in [
+            (
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            ),
+            (header::CONTENT_LENGTH, HeaderValue::from(bytes.len())),
+        ] {
+            let mut post = request("Execute", bytes.clone());
+            post.headers_mut().insert(name, value);
+            check_retained_execute(post, &bytes).await;
+        }
+    }
+
+    async fn check_retained_execute(mut request: Request<Body>, bytes: &[u8]) {
+        request
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_static("unused=1"));
+        let response = authenticated_with(request, async |_, check| {
+            let post = check.execute_request()?;
+            assert_eq!(post.uri().path(), "/mapi/emsmdb/");
+            for name in [
+                header::COOKIE,
+                header::TRANSFER_ENCODING,
+                header::CONTENT_LENGTH,
+            ] {
+                assert!(!post.headers().contains_key(name));
+            }
+            assert_eq!(post.into_body().collect().await.unwrap().to_bytes(), bytes);
+            let before = [
+                bounds::RetainedHandle {
+                    handle: 42,
+                    logon: 4,
+                    root: true,
+                },
+                bounds::RetainedHandle {
+                    handle: 43,
+                    logon: 4,
+                    root: false,
+                },
+                bounds::RetainedHandle {
+                    handle: 50,
+                    logon: 5,
+                    root: true,
+                },
+            ];
+            let output = rgb(&[], &[mapi_rop::EMPTY_HANDLE; 3]);
+            let reply = encode(Reply::Execute {
+                error_code: 0,
+                flags: 0,
+                rop_buffer: &output,
+            })?;
+            check
+                .validate(&reply, Some((&before, &before[2..])))
+                .map(|(response, _)| response)
+        })
+        .await;
+        refused(response, 500).await;
+    }
 
     #[tokio::test]
     async fn execute_forwards_mailbox_rops_and_checks_the_reply_budget() {
@@ -772,6 +1214,11 @@ mod tests {
     async fn malformed_mailbox_rops_stop_before_dispatch() {
         let empty = mapi_rop::EMPTY_HANDLE;
         for input in [
+            rgb(&[1, 4, 0], &[empty]),
+            rgb(&[1, 4, 0], &[0]),
+            rgb(&[1, 4, 0, 1, 4, 0], &[42]),
+            rgb(&FOLDER.repeat(mapi_rop::MAX_ROPS + 1), &[42, empty]),
+            rgb(GET, &[0]),
             rgb(&GET[..GET.len() - 1], &[42]),
             rgb(GET, &[empty]),
             rgb(CREATE, &[42]),

@@ -101,6 +101,27 @@ fn with_authorized_uses_the_bound_cores_even_when_host_time_precedes_keystore_ti
 }
 
 #[test]
+fn wipe_during_callback_blocks_further_guard_and_offline_borrows() {
+    let mut fence = bound(CompanyScope::ReadWrite(41));
+    fence
+        .with_authorized(
+            SESSION,
+            Target::Company(41),
+            Operation::Write,
+            Some(LIVE),
+            NOW,
+            |mut access| {
+                access.guard().unwrap().mark_wiped().unwrap();
+                assert!(matches!(access.guard(), Err(SessionError::Locked)));
+                assert!(matches!(access.offline(), Err(SessionError::Locked)));
+            },
+        )
+        .unwrap();
+    assert!(!check(&mut fence, Target::Company(41), Operation::Read));
+    assert!(fence.session.guard.is_none() && fence.session.offline.is_none());
+}
+
+#[test]
 fn with_authorized_skips_callback_and_retires_on_stop_or_consolidation_write() {
     for (live, op) in [
         (
@@ -138,6 +159,42 @@ fn with_authorized_skips_callback_and_retires_on_stop_or_consolidation_write() {
             Operation::Read
         ));
     }
+}
+
+#[test]
+fn misrouted_live_sample_cannot_mask_a_bound_consolidation_write() {
+    let delayed = LiveAuthority {
+        session: SessionScope {
+            generation: 3,
+            ..SESSION
+        },
+        ..LIVE
+    };
+    let ids = [41, 42];
+    let mut fence = bound(CompanyScope::GroupConsolidationReadOnly(ids.to_vec()));
+    for (caller, operation, remains_active) in [
+        (SESSION, Operation::Read, true),
+        (delayed.session, Operation::Write, true),
+        (SESSION, Operation::Write, false),
+    ] {
+        let result = fence.authorize(
+            caller,
+            Target::GroupConsolidation(&ids),
+            operation,
+            Some(delayed),
+            NOW,
+        );
+        assert!(matches!(result, Err(SessionError::Locked)));
+        assert_eq!(
+            check(
+                &mut fence,
+                Target::GroupConsolidation(&ids),
+                Operation::Read
+            ),
+            remains_active
+        );
+    }
+    assert!(fence.session.guard.is_none() && fence.session.offline.is_none());
 }
 
 #[test]

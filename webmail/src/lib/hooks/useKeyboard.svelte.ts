@@ -24,12 +24,23 @@ function isTypingElement(el: HTMLElement | null): boolean {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-	if (e.defaultPrevented || e.isComposing || e.repeat) return;
-	if (localStorage.getItem('sj-keyboard-shortcuts') === 'false') return;
+	if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat || e.altKey) return;
+	try {
+		if (localStorage.getItem('sj-keyboard-shortcuts') === 'false') return;
+	} catch {
+		// Storage can be blocked. Leave the key alone until the preference is readable.
+		return;
+	}
 	// Never intercept when user is typing in an input, textarea, select, or contenteditable
 	const active = document.activeElement as HTMLElement | null;
 	const target = e.target as HTMLElement | null;
-	if (isTypingElement(active) || isTypingElement(target)) {
+	// Both activeElement and target can be retargeted to a shadow host.
+	const origin = e.composedPath()[0];
+	if (
+		isTypingElement(active) ||
+		isTypingElement(target) ||
+		(origin !== target && origin instanceof HTMLElement && isTypingElement(origin))
+	) {
 		return;
 	}
 

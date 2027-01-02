@@ -118,7 +118,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 .await
             {
                 Ok(ok) => ok,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let gal = worker.map(GatewayCardDavGal);
             let dom_c = setjoin_calendar::http::RequestContext {

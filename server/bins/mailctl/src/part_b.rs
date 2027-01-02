@@ -146,13 +146,17 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         return Ok(());
     }
     if action == "lock" {
-        let id = &need(args, 1, "usage: mailctl device lock <device_id>")?[0];
+        let [id] = args else {
+            return Err("usage: mailctl device lock <device_id>".into());
+        };
         o.confirm(&format!("Lock device {id}"))?;
         api.request("POST", &format!("/admin/mam/devices/{id}/lock"), None, true)?;
         return Ok(());
     }
     if action == "unlock" {
-        let id = &need(args, 1, "usage: mailctl device unlock <device_id>")?[0];
+        let [id] = args else {
+            return Err("usage: mailctl device unlock <device_id>".into());
+        };
         api.request(
             "POST",
             &format!("/admin/mam/devices/{id}/unlock"),
@@ -201,12 +205,12 @@ fn device(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         return Ok(());
     }
     if action == "wipe" {
-        let id = &need(
-            args,
-            1,
-            "usage: mailctl device wipe <device_id> [--level account|device]",
-        )?[0];
+        let usage = "usage: mailctl device wipe <device_id> [--level account|device]";
+        let id = &need(args, 1, usage)?[0];
         let fs = crate::flags::parse("device wipe", &args[1..], &["level"], &[], false);
+        if !fs.positional.is_empty() {
+            return Err(usage.into());
+        }
         let level = if fs.set("level") {
             fs.get("level")
         } else {
@@ -631,7 +635,9 @@ fn audit(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fa
             format!("/admin/audit/verify?{q}")
         };
         let v = api.request("GET", &path, None, true)?;
-        let rows = array(&v["chain"]);
+        let rows = v["chain"]
+            .as_array()
+            .ok_or("invalid response: expected an audit chain array")?;
         let broken = rows
             .iter()
             .filter(|r| !boolean(r, "valid"))
@@ -846,9 +852,7 @@ fn mailbox(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
         }
         positive(f.get("generation"), "generation")?;
         positive(f.get("approver-user"), "approver-user")?;
-        if f.get("preview-digest").len() != 64 {
-            return Err("--preview-digest must be a 64-character SHA-256 digest".into());
-        }
+        let digest = mailbox_digest(&f, "preview-digest")?;
         safe_reason(f.get("reason"))?;
         o.confirm(&format!("schedule permanent purge for mailbox {id}"))?;
         let key = new_uuid()?;
@@ -858,7 +862,7 @@ fn mailbox(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
             &format!("/admin/mailboxes/{id}/purge"),
             f.get("reason"),
             &key,
-            serde_json::json!({"expectedGeneration":f.get("generation"),"previewDigest":f.get("preview-digest").to_lowercase(),"approverUserId":f.get("approver-user"),"reason":f.get("reason"),"idempotencyKey":key}),
+            serde_json::json!({"expectedGeneration":f.get("generation"),"previewDigest":digest,"approverUserId":f.get("approver-user"),"reason":f.get("reason"),"idempotencyKey":key}),
         );
     }
     if action == "purge-approve" {
@@ -963,6 +967,14 @@ fn mailbox(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
     }
     // mailbox actions
     Err(format!("unknown mailbox action: {action}").into())
+}
+
+fn mailbox_digest(flags: &crate::flags::Flags, name: &str) -> Result<String, Failure> {
+    let raw = flags.get(name);
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("--{name} must be a 64-character SHA-256 digest").into());
+    }
+    Ok(raw.to_ascii_lowercase())
 }
 
 fn positive(raw: &str, name: &str) -> Result<String, Failure> {
@@ -1079,12 +1091,9 @@ fn mailbox_transition(
         if kind == "identity_link" {
             positive(f.get("identity-link"), "identity-link")?;
             positive(f.get("link-generation"), "link-generation")?;
-            if f.get("source-key-digest").len() != 64 {
-                return Err("--source-key-digest must be a 64-character SHA-256 digest".into());
-            }
             body["identityLinkId"] = f.get("identity-link").into();
             body["linkGeneration"] = f.get("link-generation").into();
-            body["sourceKeyDigest"] = f.get("source-key-digest").to_lowercase().into();
+            body["sourceKeyDigest"] = mailbox_digest(&f, "source-key-digest")?.into();
         }
     }
     if ["suspend", "detach-retain"].contains(&action) {
@@ -1274,14 +1283,29 @@ fn eap(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fail
     }
     if action == "apply" {
         let f = crate::flags::parse("eap apply", args, &["id"], &[], false);
-        let id = f.get("id").parse::<i64>().unwrap_or(0);
+        if !f.positional.is_empty() {
+            return Err("usage: mailctl eap apply [--id <id>]".into());
+        }
+        let id = if f.set("id") {
+            let id = decimal(f.get("id"), "policy ID")?;
+            if id <= 0 {
+                return Err("--id must be positive".into());
+            }
+            Some(id)
+        } else {
+            None
+        };
         let v = api.request(
             "POST",
             &format!("{path}/apply"),
-            Some(serde_json::json!({"policyId":if id==0{None}else{Some(id)}})),
+            Some(serde_json::json!({"policyId":id})),
             true,
         )?;
-        println!("Apply job enqueued: jobId={}", number(&v, "jobId"));
+        let job_id = v["jobId"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or("invalid job ID in policy apply response")?;
+        println!("Apply job enqueued: jobId={job_id}");
         return Ok(());
     }
     if action == "reorder" {
@@ -1553,10 +1577,12 @@ fn ca(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failu
         let impact = api
             .request("GET", &format!("{path}/{id}/impact"), None, true)
             .map_err(ca_exit)?;
-        if number(&impact, "would_block") > 0 && !f.boolean("yes") {
+        let would_block = impact["would_block"]
+            .as_u64()
+            .ok_or("invalid would_block count in policy impact response")?;
+        if would_block > 0 && !f.boolean("yes") {
             return Err(format!(
-                "promote would block {} user(s) — add --yes to confirm",
-                number(&impact, "would_block")
+                "promote would block {would_block} sign-in(s) — add --yes to confirm"
             )
             .into());
         }
@@ -1826,10 +1852,9 @@ pub(super) fn json_arg(raw: &str, prefix: &str) -> Result<Value, Failure> {
 }
 
 fn ca_exit(e: Failure) -> Failure {
-    let s = &e.message;
-    let code = if s.contains("HTTP 403") || s.contains("HTTP 401") {
+    let code = if matches!(e.status, 401 | 403) {
         3
-    } else if s.contains("HTTP 409") || s.contains("BZ087") {
+    } else if e.status == 409 || e.problem_code == "BZ087" {
         4
     } else {
         e.code
@@ -1877,7 +1902,9 @@ fn ca_diff(api: &Api, args: &[String]) -> Result<(), Failure> {
         changes: Value,
     }
     let result = Diff {
-        drift: boolean(&v, "drift"),
+        drift: v["drift"]
+            .as_bool()
+            .ok_or("invalid drift flag in policy diff response")?,
         changes: v["changes"].clone(),
     };
     Options {
@@ -2115,15 +2142,14 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
     if action == "diff" {
         let f = crate::flags::parse("", args, &["f"], &[], false);
         let desired = json_arg(&read_document(&f, true)?, "invalid JSON: ")?;
+        let desired = approval_entries(&desired)?;
         let live = api.request("GET", path, None, true).map_err(ca_exit)?;
+        let live = approval_entries(&live)?;
         let mut added = Vec::new();
         let mut changed = Vec::new();
         let mut removed = Vec::new();
-        for want in array(&desired) {
-            if let Some(have) = array(&live)
-                .iter()
-                .find(|h| approval_key(h) == approval_key(want))
-            {
+        for want in desired {
+            if let Some(have) = live.iter().find(|h| approval_key(h) == approval_key(want)) {
                 if approval_changed(have, want) {
                     changed.push(text(want, "name").to_owned());
                 }
@@ -2131,8 +2157,8 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
                 added.push(text(want, "name").to_owned());
             }
         }
-        for have in array(&live) {
-            if !array(&desired)
+        for have in live {
+            if !desired
                 .iter()
                 .any(|w| approval_key(w) == approval_key(have))
             {
@@ -2166,16 +2192,17 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
         let f = crate::flags::parse("approval apply", args, &["f"], &[], false);
         let raw = read_document(&f, false)?;
         let desired = json_arg(&raw, "invalid JSON: ")?;
-        let live = api.request("GET", path, None, true).map_err(ca_exit)?;
-        let raw_entries: Option<Vec<Box<serde_json::value::RawValue>>> =
+        let desired = approval_entries(&desired)?;
+        type Fields = std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>;
+        let raw_entries: Vec<Fields> =
             serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
+        let live = api.request("GET", path, None, true).map_err(ca_exit)?;
+        let live = approval_entries(&live)?;
         let mut created = 0;
         let mut updated = 0;
         let mut unchanged = 0;
-        for (i, want) in array(&desired).iter().enumerate() {
-            let have = array(&live)
-                .iter()
-                .find(|h| approval_key(h) == approval_key(want));
+        for (want, fields) in desired.iter().zip(raw_entries) {
+            let have = live.iter().find(|h| approval_key(h) == approval_key(want));
             if have.is_some_and(|h| !approval_changed(h, want)) {
                 unchanged += 1;
                 continue;
@@ -2189,9 +2216,6 @@ fn approval(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(),
                 body["consumerType"] = text(want, "consumerType").into();
                 ("POST", path.to_owned(), "create")
             };
-            let entry = raw_entries.as_ref().unwrap()[i].get();
-            let fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
-                serde_json::from_str(entry).unwrap();
             let entries = fields
                 .iter()
                 .filter(|(k, _)| ["conditions", "approverSpec"].contains(&k.as_str()))
@@ -2266,6 +2290,20 @@ pub(super) fn wire_output(o: &Options, ordered: &str) {
         println!("{ordered}");
     }
 }
+fn approval_entries(doc: &Value) -> Result<&[Value], Failure> {
+    let entries = doc.as_array().ok_or("expected an approval policy array")?;
+    let mut keys = std::collections::BTreeSet::new();
+    for entry in entries {
+        if text(entry, "consumerType").trim().is_empty() || text(entry, "name").trim().is_empty() {
+            return Err("approval policy requires consumerType and name".into());
+        }
+        if !keys.insert(approval_key(entry)) {
+            return Err("duplicate approval policy".into());
+        }
+    }
+    Ok(entries)
+}
+
 fn approval_key(v: &Value) -> String {
     format!("{}\0{}", text(v, "consumerType"), text(v, "name"))
 }
@@ -2468,22 +2506,31 @@ fn role(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fai
             return Err("--permissions is required".into());
         }
         role_reason(f.get("reason"), "create")?;
+        if !f.positional.is_empty() {
+            return Err("role create accepts flags only".into());
+        }
+        let domain = flag_default(&f, "domain-scope", "0")
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id >= 0)
+            .ok_or("--domain-scope must be zero or a positive domain ID")?;
         let mut body = serde_json::json!({"name":f.get("name"),"description":f.get("desc"),"permissions":csv_value(f.get("permissions"))});
-        let domain = f.get("domain-scope").parse::<i64>().unwrap_or(0);
         if domain > 0 {
             body["domainScope"] = domain.into();
         }
         let v = role_request(api, "POST", path, Some(body), true, f.get("reason"))?;
+        let id = v["id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or("invalid role ID in creation response")?;
         if o.json {
             #[derive(serde::Serialize)]
             struct Created {
                 id: i64,
             }
-            o.typed(&Created {
-                id: number(&v, "id"),
-            });
+            o.typed(&Created { id });
         } else {
-            println!("Role created: id={}", number(&v, "id"));
+            println!("Role created: id={id}");
         }
         return Ok(());
     }
@@ -2753,6 +2800,16 @@ fn resolve_user(api: &Api, email: &str) -> Result<i64, Failure> {
         .ok_or_else(|| format!("no user found with email {email:?}").into())
 }
 
+fn role_scope(role: &Value) -> Result<i64, Failure> {
+    match &role["domainScope"] {
+        Value::Null => Ok(0),
+        scope => scope
+            .as_i64()
+            .filter(|id| *id >= 0)
+            .ok_or_else(|| "invalid role domainScope".into()),
+    }
+}
+
 fn reconcile_roles(
     api: &Api,
     doc: &Value,
@@ -2760,12 +2817,55 @@ fn reconcile_roles(
     prune: bool,
     reason: &str,
 ) -> Result<bool, Failure> {
+    let roles = doc["roles"]
+        .as_array()
+        .ok_or("role document must contain a roles array")?;
+    let mut desired = std::collections::BTreeMap::new();
+    for role in roles {
+        let name = text(role, "name");
+        if name.trim().is_empty() || desired.insert(name, role).is_some() {
+            return Err("role names must be nonempty and unique".into());
+        }
+        role_scope(role)?;
+        if prune || role.get("members").is_some() {
+            let members = role["members"]
+                .as_array()
+                .ok_or("role members must be an array")?;
+            let mut emails = std::collections::BTreeSet::new();
+            for member in members {
+                let email = member.as_str().unwrap_or("");
+                if email.trim().is_empty() || !emails.insert(email) {
+                    return Err("role member emails must be nonempty and unique".into());
+                }
+            }
+        }
+    }
     let live = role_request(api, "GET", "/admin/roles", None, true, reason)?;
+    let live = live.as_array().ok_or("invalid role list response")?;
+    let mut current = std::collections::BTreeMap::new();
+    for role in live {
+        let name = text(role, "name");
+        if name.trim().is_empty() || number(role, "id") <= 0 || current.insert(name, role).is_some()
+        {
+            return Err("invalid or ambiguous role in list response".into());
+        }
+        if apply
+            && !boolean(role, "isBuiltin")
+            && role_scope(role)? > 0
+            && desired
+                .get(name)
+                .is_some_and(|r| r["domainScope"].is_null())
+        {
+            return Err(
+                format!("role {name:?}: set domainScope to 0 to clear domain scope").into(),
+            );
+        }
+    }
     let users = role_request(api, "GET", "/admin/users", None, true, reason)?;
     let mut changed = false;
-    for want in array(&doc["roles"]) {
+    for want in roles {
         let name = text(want, "name");
-        let have = array(&live).iter().find(|r| text(r, "name") == name);
+        let have = current.get(name).copied();
         let mut id = have.map(|r| number(r, "id")).unwrap_or(0);
         if have.is_none() {
             changed = true;
@@ -2779,7 +2879,10 @@ fn reconcile_roles(
                     body["domainScope"] = want["domainScope"].clone();
                 }
                 let v = role_request(api, "POST", "/admin/roles", Some(body), true, reason)?;
-                id = number(&v, "id");
+                id = v["id"]
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or("invalid role ID in creation response")?;
                 println!("+ created role {name:?} (id={id})");
             } else {
                 println!("+ create role {name:?}");
@@ -2795,20 +2898,24 @@ fn reconcile_roles(
                 .collect::<Vec<_>>();
             wp.sort();
             hp.sort();
+            let scope = role_scope(want)?;
+            let scope_changed = scope != role_scope(have)?;
             if !boolean(have, "isBuiltin")
                 && (text(want, "description") != text(have, "description")
                     || wp != hp
-                    || want["domainScope"] != have["domainScope"])
+                    || scope_changed)
             {
                 changed = true;
                 if apply {
+                    let mut body = serde_json::json!({"name":name,"description":text(want,"description"),"permissions":want["permissions"]});
+                    if scope_changed {
+                        body["domainScope"] = scope.into();
+                    }
                     role_request(
                         api,
                         "PUT",
                         &format!("/admin/roles/{id}"),
-                        Some(
-                            serde_json::json!({"name":name,"description":text(want,"description"),"permissions":want["permissions"]}),
-                        ),
+                        Some(body),
                         false,
                         reason,
                     )?;
@@ -2891,11 +2998,9 @@ fn reconcile_roles(
         }
     }
     if prune {
-        for r in array(&live) {
+        for r in live {
             let name = text(r, "name");
-            if boolean(r, "isBuiltin")
-                || array(&doc["roles"]).iter().any(|w| text(w, "name") == name)
-            {
+            if boolean(r, "isBuiltin") || desired.contains_key(name) {
                 continue;
             }
             changed = true;
@@ -2915,6 +3020,19 @@ fn reconcile_roles(
         }
     }
     Ok(changed)
+}
+
+fn office_provider(f: &crate::flags::Flags) -> Result<&str, Failure> {
+    let provider = flag_default(f, "provider", "collabora");
+    if matches!(provider, "" | "." | "..")
+        || provider.contains(['/', '\\', '?', '#', '%'])
+        || provider
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("--provider must be a single provider identifier".into());
+    }
+    Ok(provider)
 }
 
 fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
@@ -2955,7 +3073,7 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
         {
             return Err("usage: mailctl office configure --generation N --discovery-url URL --wopi-base-url URL --editor-url URL --reason TEXT [--profile existing-provider]".into());
         }
-        let provider = flag_default(&f, "provider", "collabora");
+        let provider = office_provider(&f)?;
         let profile = flag_default(&f, "profile", "existing-provider");
         let build = if f.get("build-id").is_empty() {
             Value::Null
@@ -3000,10 +3118,7 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
             api,
             o,
             "POST",
-            &format!(
-                "/admin/office/providers/{}/qualify",
-                flag_default(&f, "provider", "collabora")
-            ),
+            &format!("/admin/office/providers/{}/qualify", office_provider(&f)?),
             f.get("reason"),
             "",
             serde_json::json!({"expectedGeneration":generation,"syntheticReceiptId":receipt,"buildDigest":f.get("build-digest"),"routeRevision":route}),
@@ -3035,10 +3150,7 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
             api,
             o,
             "POST",
-            &format!(
-                "/admin/office/providers/{}/activate",
-                flag_default(&f, "provider", "collabora")
-            ),
+            &format!("/admin/office/providers/{}/activate", office_provider(&f)?),
             f.get("reason"),
             "",
             serde_json::json!({"expectedGeneration":generation,"qualificationId":f.get("qualification"),"scope":scope}),
@@ -3084,8 +3196,10 @@ fn office_mutation(
 
 fn json_object(raw: &str, prefix: &str) -> Result<Value, Failure> {
     let v = json_arg(raw, prefix)?;
-    if !v.is_object() && !v.is_null() {
-        let ty = if v.is_array() {
+    if !v.is_object() {
+        let ty = if v.is_null() {
+            "null"
+        } else if v.is_array() {
             "array"
         } else if v.is_number() {
             "number"
@@ -3139,15 +3253,14 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
     let mut statuses = Vec::new();
     let mut missing = 0;
     let mut blockers = 0;
-    let drive = array(&rows)
+    let drive_enabled = array(&rows)
         .iter()
         .rev()
-        .find(|r| text(r, "key") == "feature.drive");
-    let drive_off = drive.is_some_and(|r| {
-        !r["gatewayEffective"]
-            .as_bool()
-            .unwrap_or(boolean(r, "enabled"))
-    });
+        .find(|r| text(r, "key") == "feature.drive")
+        .and_then(|r| match &r["gatewayEffective"] {
+            Value::Null => r["enabled"].as_bool(),
+            value => value.as_bool(),
+        });
     for (key, label, configuration_hint) in specs {
         let row = array(&rows).iter().rev().find(|r| text(r, "key") == key);
         let empty = Value::Null;
@@ -3177,7 +3290,7 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
             "off"
         };
         if effective
-            && drive_off
+            && drive_enabled != Some(true)
             && array(&dependencies)
                 .iter()
                 .any(|v| v.as_str() == Some("feature.drive"))
@@ -3206,6 +3319,9 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
             }
         }
         statuses.push(status);
+    }
+    if blockers > 0 && drive_enabled.is_none() {
+        missing += 1;
     }
     let doctor = action == "doctor";
     let mut hints = Vec::new();

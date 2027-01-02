@@ -748,9 +748,7 @@ pub(super) fn history(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, B
         "outcome-failed" | "outcome-other" => (&[1, 3, 4], 3),
         "limit" => (&[0, 1], 6),
         "offset" => (&[2, 3], 6),
-        // Total is supplied by the page's window function. An empty page
-        // has no count row. The failure summary still covers the whole week.
-        "offset-past-end" | "range-offset" => (&[], 0),
+        "offset-past-end" | "range-offset" => (&[], 6),
         "negative-offset" | "plus-limit" => (&[0, 1, 2], 6),
         "success" | "extra-query" | "bad-limit" | "big-limit" | "zero-limit" | "range-limit" => {
             (&[0, 1, 2, 3, 4, 5], 6)

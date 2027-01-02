@@ -103,6 +103,7 @@ impl Notebook<'_> {
         self.scope == actor
             && self.version.id != [0; 16]
             && self.version.acl_version >= 0
+            && (self.version.acl_version > 0 || self.grants.is_empty())
             && self.grants.len() <= MAX_GRANTS
             && self.grants.keys().all(|&id| id > 0 && id != actor.owner)
     }
@@ -434,6 +435,20 @@ mod tests {
         assert_eq!(f.plan(), Err(MoveError::Unavailable));
         f.nodes[3].kind = Root { shared: true };
         f.section.protection = Protection::UnlockedFor(11);
+        assert_eq!(f.plan(), Err(MoveError::Unavailable));
+    }
+
+    #[test]
+    fn initial_acl_cannot_supply_members_on_either_side_of_a_move() {
+        let reader = Grants::from([(11, Reader)]);
+        let mut f = fixture(&reader, &reader);
+        f.section.notebook.version.acl_version = 0;
+        f.request.source = f.section.notebook.version;
+        assert_eq!(f.plan(), Err(MoveError::Unavailable));
+        f.section.notebook.version = SOURCE;
+        f.request.source = SOURCE;
+        f.destination.notebook.version.acl_version = 0;
+        f.request.destination = f.destination.notebook.version;
         assert_eq!(f.plan(), Err(MoveError::Unavailable));
     }
 

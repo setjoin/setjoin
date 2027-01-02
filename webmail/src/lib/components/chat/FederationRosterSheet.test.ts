@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { reset as endLogin } from '$lib/stores/auth';
 import FederationRosterSheet from './FederationRosterSheet.svelte';
 import type { FederationRoomRoster, FederationRoomMember } from '$lib/chat/api';
 import { toasts, clearToasts } from '$lib/components/ui';
@@ -131,6 +133,14 @@ describe('FederationRosterSheet', () => {
 		await waitFor(() => expect(onChanged).toHaveBeenCalled());
 	});
 
+	it('does not treat an unknown member state as removed and offer re-admission', async () => {
+		getFederationRoomRoster.mockResolvedValueOnce({ ...roster(), members: [{ ...member(), state: 'unknown' }] });
+		render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop });
+		expect(await screen.findByRole('alert')).toBeTruthy();
+		expect(screen.queryByText('Removed')).toBeNull();
+		expect(screen.queryByText('Re-admit…')).toBeNull();
+	});
+
 	it('a failed roster fetch shows the error text, not a blank sheet', async () => {
 		getFederationRoomRoster.mockRejectedValue(new Error('boom'));
 		render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop });
@@ -144,6 +154,99 @@ describe('FederationRosterSheet', () => {
 		await screen.findByText('a.test');
 		await fireEvent.click(screen.getByText('Remove'));
 		await waitFor(() => expect(toasts.length).toBeGreaterThan(0));
+	});
+
+	it('ignores a late hub roster after switching to a read-only spoke', async () => {
+		const first = Promise.withResolvers<FederationRoomRoster>();
+		getFederationRoomRoster.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce(roster({ isHub: false, hubDomain: 'other.test' }));
+		const { rerender } = render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop });
+		await waitFor(() => expect(getFederationRoomRoster).toHaveBeenCalledWith(5));
+		await rerender({ channelId: 6 });
+		await screen.findByText('Hub organization: other.test');
+		first.resolve(roster({ members: [member()] }));
+		await first.promise;
+		await tick();
+		expect(screen.getByText('Hub organization: other.test')).toBeTruthy();
+		expect(screen.queryByText('partner.test')).toBeNull();
+		expect(screen.queryByText('Invite organization…')).toBeNull();
+	});
+
+	it.each([{ canManage: false }, { channelId: 6 }, { open: false }])(
+		'preserves a draft on unrelated updates but retires it on %o', async (change) => {
+			const { rerender } = render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop });
+			await fireEvent.click(await screen.findByText('Invite organization…'));
+			await fireEvent.input(screen.getByLabelText('Organization domain'), { target: { value: 'partner.test' } });
+			await rerender({ onChanged: vi.fn() });
+			expect(screen.getByLabelText('Organization domain')).toHaveValue('partner.test');
+			await rerender(change);
+			expect(screen.queryByLabelText('Organization domain')).toBeNull();
+			await rerender({ open: true, channelId: 5, canManage: true });
+			await screen.findByText('Invite organization…');
+			expect(screen.queryByLabelText('Organization domain')).toBeNull();
+			expect(inviteFederationMember).not.toHaveBeenCalled();
+		},
+	);
+
+	it('keeps one write pending across rows and reopen, without blocking another channel', async () => {
+		const removal = Promise.withResolvers<void>();
+		removeFederationMember.mockReturnValueOnce(removal.promise);
+		getFederationRoomRoster.mockResolvedValue(roster({ members: [member(), member({ domain: 'other.test' })] }));
+		const onChanged = vi.fn();
+		const { rerender } = render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop, onChanged });
+		const [first, second] = await screen.findAllByText('Remove');
+		first.click();
+		second.click();
+		await tick();
+		expect(removeFederationMember).toHaveBeenCalledExactlyOnceWith(5, 'partner.test');
+		await rerender({ open: false });
+		await rerender({ open: true });
+		await fireEvent.click((await screen.findAllByText('Remove'))[0]);
+		expect(removeFederationMember).toHaveBeenCalledTimes(1);
+		await rerender({ channelId: 6 });
+		await fireEvent.click(await screen.findByText('Invite organization…'));
+		removal.resolve();
+		await removal.promise;
+		await tick();
+		expect(screen.getByLabelText('Organization domain')).toBeTruthy();
+		expect(getFederationRoomRoster).toHaveBeenCalledTimes(3);
+		expect(onChanged).not.toHaveBeenCalled();
+	});
+
+	it('closes on logout without registering the callback result as effect cleanup', async () => {
+		const cleanup = vi.fn();
+		const onClose = vi.fn(() => cleanup);
+		const { unmount } = render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose });
+		await screen.findByText('Invite organization…');
+		endLogin();
+		await tick();
+		expect(onClose).toHaveBeenCalledTimes(1);
+		expect(getFederationRoomRoster).toHaveBeenCalledTimes(1);
+		unmount();
+		expect(cleanup).not.toHaveBeenCalled();
+	});
+
+	it.each(['logout', 'unmount'])('drops a pending invite completion after %s', async (reason) => {
+		const invitation = Promise.withResolvers<void>();
+		inviteFederationMember.mockReturnValueOnce(invitation.promise);
+		const onChanged = vi.fn();
+		const { unmount } = render(FederationRosterSheet, { open: true, channelId: 5, canManage: true, onClose: noop, onChanged });
+		await fireEvent.click(await screen.findByText('Invite organization…'));
+		await fireEvent.input(screen.getByLabelText('Organization domain'), { target: { value: 'partner.test' } });
+		await fireEvent.input(screen.getByLabelText('Contact address'), { target: { value: 'bob@partner.test' } });
+		const submit = screen.getByText('Invite');
+		submit.click();
+		submit.click();
+		expect(inviteFederationMember).toHaveBeenCalledTimes(1);
+		if (reason === 'logout') endLogin();
+		else unmount();
+		await tick();
+		expect(screen.queryByLabelText('Contact address')).toBeNull();
+		invitation.resolve();
+		await invitation.promise;
+		await tick();
+		expect(getFederationRoomRoster).toHaveBeenCalledTimes(1);
+		expect(onChanged).not.toHaveBeenCalled();
 	});
 
 	// Pillar C2 Task 7 review (M3): the lastKey reseed guard never reset on

@@ -73,7 +73,7 @@ maintainers will start work that has to be torn up:
 - [x] **0.4** Startup recovery procedure: gateway checks PG on start, calls `startup_recovery()` PL/pgSQL function, resets in-flight queue items, cleans orphaned sessions, logs all actions to crash_events
 - [x] **0.5** `crash_events` table: append-only (trigger blocks UPDATE/DELETE), records component, severity, previous state, recovery action, admin_notified flag
 - [x] **0.6** `health_history` table + `health_check()` pg_cron job every 5 min: checks replication lag, queue depth, disk space, SeaweedFS, DKIM/TLS cert expiry, failed auth rate *(ClamAV definitions age intentionally deferred to 7.6 where ClamAV is introduced)*
-- [x] **0.7** Outbound queue durability: keep `outbound_queue` as LOGGED table; use unlogged `outbound_queue_hot` as fast staging buffer drained every 10s by pg_cron → survives crash without mail loss
+- [x] **0.7** [V036](../sql/REFERENCE.md#v036-upgrade) keeps both `outbound_queue_hot` and `outbound_queue` logged. Immediate sends stage durably before the transactional drain.
 - [x] **0.8** Power-loss recovery: on startup abort SeaweedFS multipart uploads > 1 hour old; reset outbound_queue items stuck in `status='sending'` > 5 min back to `status='pending'`
 
 ---
@@ -82,7 +82,7 @@ maintainers will start work that has to be torn up:
 - [x] **1.1** Core schema: domains, departments, users, mailboxes, messages (partitioned by month), tags, message_tags, blobs, message_attachments, aliases, mailbox_delegates, distribution_groups, rules, calendars, calendar_events, event_attendees, addressbooks, contacts, tasks, outbound_queue, message_trace, system_config, crash_events, health_history, compliance tables, identity_sync_log, sync_conflicts, user_devices
 - [x] **1.2** PL/pgSQL reducers: deliver(), send(), apply_rules() (inbound + outbound sides), eval_condition(), apply_action(), tag_retention(), enforce_retention(), journal_if_policy_matches(), drain_journal_queue(), startup_recovery(), health_check(), compute_thread_id(), check_quota(), next_imap_uid(), trace(), bump_email_state(), create_system_tags(), expand_group(), tag_message(), untag_message(), set_message_location(), process_snoozed_messages()
 - [x] **1.3** LISTEN/NOTIFY: pg_notify() wired into deliver() and send(); channels: tag:{id}; clients detect state drift via JMAP state tokens
-- [x] **1.4** Unlogged tables: sessions, ws_subscriptions, greylist, rate_limit_counters, smtp_sessions, outbound_queue_hot; each documented with crash behaviour
+- [x] **1.4** [Crash recovery](ref/CRASH_RECOVERY.md) covers unlogged sessions, ws_subscriptions, greylist, rate_limit_counters and smtp_sessions.
 - [x] **1.5** Attachment storage: blobs (SHA-256 dedup, SeaweedFS refs) + message_attachments (per-message); ref_count trigger; pg_cron orphan cleanup
 - [x] **1.6** Full-text search: tsvector on body/subject/from with trigger update; pg_trgm on contacts.display_name; GIN indexes on all TSV columns
 - [x] **1.7** Migration: V001–V010 migrations; pg_cron jobs (drain queue, create partitions, prune health, reset quotas, retry queue, process snoozed, process scheduled, purge deleted messages); default system_config seed

@@ -160,6 +160,7 @@ describe('CRM lead pipeline preview', () => {
 		expectUtc(status);
 		const inaccessible: CalendarFollowUp[] = [
 			{ access: 'revoked' },
+			{ ...followUp, startsAt: '0000-01-01T00:00:00Z' },
 			{ ...followUp, startsAt: '2031-02-29T00:15:00Z' }
 		];
 		for (const event of inaccessible) {
@@ -169,6 +170,7 @@ describe('CRM lead pipeline preview', () => {
 			expect(screen.getByRole('combobox')).toHaveValue('new');
 			expect(status).toHaveTextContent('The linked follow-up is unavailable.');
 			expect(container.querySelector('time')).toBeNull();
+			if (event.access === 'active') expect(container.innerHTML).not.toContain(event.startsAt);
 			for (const detail of [followUp.title, followUp.startsAt, followUp.calendarId, followUp.eventId]) {
 				expect(container.innerHTML).not.toContain(detail);
 			}

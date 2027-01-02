@@ -203,6 +203,44 @@ describe('settings-resource supersede + cancellation', () => {
 		expect(res.error).toBe('');
 		expect(res.pending).toBe(false);
 	});
+
+	it('keeps the previous data when an external abort races a successful load', async () => {
+		const external = new AbortController();
+		const res = makeResource({ v: 'kept' });
+		fetchMock.mockImplementationOnce(async () => {
+			external.abort();
+			return okResponse({ v: 'cancelled' });
+		});
+
+		expect(await res.load({ signal: external.signal })).toBeNull();
+		expect(res.data).toEqual({ v: 'kept' });
+		expect(res.error).toBe('');
+		expect(res.pending).toBe(false);
+	});
+
+	it('treats a custom abort reason as cancellation in both lanes', async () => {
+		const external = new AbortController();
+		const res = makeResource({ v: 'kept' });
+		fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+			const signal = init.signal;
+			if (!signal) throw new Error('Missing request signal');
+			return new Promise<Response>((_resolve, reject) => {
+				signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+			});
+		});
+		const load = res.load({ signal: external.signal });
+		const save = res.save({ url: '/api/settings/thing', method: 'PUT', signal: external.signal });
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		external.abort(new Error('Page closed'));
+
+		expect(await load).toBeNull();
+		expect(await save).toEqual({ ok: false });
+		expect(res.data).toEqual({ v: 'kept' });
+		expect(res.error).toBe('');
+		expect(res.saveError).toBe('');
+		expect(res.pending).toBe(false);
+		expect(res.saving).toBe(false);
+	});
 });
 
 describe('settings-resource save', () => {
@@ -308,6 +346,24 @@ describe('settings-resource save', () => {
 			signal: external.signal
 		});
 		expect(result).toEqual({ ok: false });
+		expect(res.saving).toBe(false);
+	});
+
+	it('skips JSON decoding when the save has already been cancelled', async () => {
+		const external = new AbortController();
+		const response = okResponse({ status: 'ok' });
+		const decode = vi.spyOn(response, 'json');
+		fetchMock.mockImplementationOnce(async () => {
+			external.abort();
+			return response;
+		});
+		const res = makeResource();
+		const result = await res.save({
+			url: '/api/settings/thing', method: 'PUT', parse: 'json', signal: external.signal,
+		});
+		expect(result).toEqual({ ok: false });
+		expect(decode).not.toHaveBeenCalled();
+		expect(res.saveError).toBe('');
 		expect(res.saving).toBe(false);
 	});
 

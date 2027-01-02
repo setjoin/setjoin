@@ -114,6 +114,54 @@ describe('Sales live confirmation', () => {
 		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
 	});
 
+	it('withholds live confirmation when the grant and order share an out-of-range company ID', () => {
+		const data = liveSales('9223372036854775808');
+		const { container } = render(Page, { props: { data } });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
+	it('withholds confirmation for a cyclic order panel', () => {
+		const data = liveSales();
+		Reflect.set(data.salesOrder, 'self', data.salesOrder);
+		const { container } = render(Page, { props: { data } });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
+	it.each(['accessor', 'function'])('withholds an order with a symbol-keyed %s without invoking it', kind => {
+		const data = liveSales();
+		const read = vi.fn(() => { throw new Error('Unexpected order read'); });
+		const descriptor = kind === 'accessor' ? { get: read } : { value: read };
+		Object.defineProperty(data.salesOrder.order, Symbol('extra'), descriptor);
+		const { container } = render(Page, { props: { data } });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(read).not.toHaveBeenCalled();
+		expect(data.liveClient.salesOrderConfirm).not.toHaveBeenCalled();
+	});
+
+	it.each(['revoked', 'snapshot'])('withdraws a pending inline order when %s becomes an accessor', async key => {
+		const data = liveSales();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.salesOrderConfirm.mockReturnValueOnce(pending.promise);
+		const { container, rerender } = render(Page, { props: { data } });
+		await submit();
+		const [, options] = send.mock.calls[0];
+		const read = vi.fn(() => { throw new Error('Unexpected host read'); });
+		await rerender({ data: Object.defineProperty({ ...data }, key, { get: read }) });
+		expect(read).not.toHaveBeenCalled();
+		expect(options.signal?.aborted).toBe(true);
+		expect(options.stillCurrent()).toBe(false);
+		expect(container).not.toHaveTextContent(data.salesOrder.order.orderId);
+		expect(confirmation().queryByRole('button')).toBeNull();
+		pending.resolve();
+		await tick();
+		expect(container).not.toHaveTextContent('Confirmation requested.');
+	});
+
 	it('sends only the trade fields on submit, guards duplicates and reuses the key on retry', async () => {
 		const data = liveSales();
 		const send = data.liveClient.salesOrderConfirm;
@@ -143,6 +191,31 @@ describe('Sales live confirmation', () => {
 		expect(send.mock.calls[1][1].idempotencyKey).toBe(options.idempotencyKey);
 		expect(await confirmation().findByText('Confirmation requested.')).toBeVisible();
 		expect(confirmation().getByRole('button')).toBeDisabled();
+	});
+
+	it('keeps the confirmation lock and retry key when only the client wrapper changes', async () => {
+		const data = liveSales();
+		const pending = Promise.withResolvers<void>();
+		const send = data.liveClient.salesOrderConfirm.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+		const { rerender } = render(Page, { props: { data } });
+		await submit();
+		const [, options] = send.mock.calls[0];
+		await rerender({ data: { ...data, liveClient: { ...data.liveClient } } });
+		expect(options.signal?.aborted).toBe(false);
+		expect(options.stillCurrent()).toBe(true);
+		expect(confirmation().getByRole('button')).toBeDisabled();
+		await submit();
+		expect(send).toHaveBeenCalledOnce();
+		pending.reject(new Error('unconfirmed'));
+		expect(await confirmation().findByText(/The request failed/)).toBeVisible();
+		await rerender({ data });
+		await submit();
+		expect(send.mock.calls[1][1].idempotencyKey).toBe(options.idempotencyKey);
+		expect(await confirmation().findByText('Confirmation requested.')).toBeVisible();
+
+		await rerender({ data: { ...data, liveClient: liveSales().liveClient } });
+		expect(options.signal?.aborted).toBe(true);
+		expect(confirmation().getByRole('button')).toBeEnabled();
 	});
 
 	it('cancels a pending command when disabled and starts clean on re-enable', async () => {
@@ -220,6 +293,31 @@ describe('Sales live confirmation', () => {
 		expect(send).toHaveBeenCalledTimes(1);
 	});
 
+	it('treats an explicitly empty company as withdrawn even on the first local render', async () => {
+		const { salesOrder, activeCompanyId } = liveSales();
+		const local = { enabled: true, snapshot: { salesOrder } };
+		const { container, rerender } = render(Page, { props: { data: { ...local, activeCompanyId: undefined } } });
+		expect(container).not.toHaveTextContent(salesOrder.order.orderId);
+		await rerender({ data: local });
+		expect(confirmation().queryByRole('button')).toBeNull();
+		await rerender({ data: { ...local, activeCompanyId } });
+		expect(confirmation().getByRole('button', { name: 'Check order' })).toBeEnabled();
+	});
+
+	it('does not recover a retained order as a local preview after losing the company', async () => {
+		const { salesOrder, activeCompanyId } = liveSales();
+		const local = { enabled: true, snapshot: { salesOrder } };
+		const { container, rerender } = render(Page, { props: { data: local } });
+		expect(container).toHaveTextContent(salesOrder.order.orderId);
+		await rerender({ data: { ...local, activeCompanyId: '22' } });
+		expect(container).not.toHaveTextContent(salesOrder.order.orderId);
+		await rerender({ data: local });
+		expect(container).not.toHaveTextContent(salesOrder.order.orderId);
+		expect(confirmation().queryByRole('button')).toBeNull();
+		await rerender({ data: { ...local, activeCompanyId } });
+		expect(confirmation().getByRole('button', { name: 'Check order' })).toBeEnabled();
+	});
+
 	it('discards a late denial even when the same company grant is restored', async () => {
 		const data = liveSales();
 		const pending = Promise.withResolvers<void>();
@@ -241,9 +339,13 @@ describe('Sales live confirmation', () => {
 		expect(confirmation().getByRole('button')).toBeEnabled();
 	});
 
-	it.each([401, 403])('keeps a %i denial across client replacements until a fresh grant', async status => {
+	it.each([
+		{ source: 'trade', status: 401 }, { source: 'trade', status: 403 },
+		{ source: 'transport', status: 401 }, { source: 'transport', status: 403 }
+	])('keeps a $source $status denial across client replacements until a fresh grant', async ({ source, status }) => {
 		const data = liveSales();
-		const send = data.liveClient.salesOrderConfirm.mockRejectedValueOnce(new TradeError({ status }));
+		const denial = source === 'trade' ? new TradeError({ status }) : { status };
+		const send = data.liveClient.salesOrderConfirm.mockRejectedValueOnce(denial);
 		const { container, rerender } = render(Page, { props: { data } });
 		await submit();
 		expect(await confirmation().findByText(/unavailable/)).toBeVisible();

@@ -9,7 +9,7 @@ use crate::{
     git_blob_gc_plan::BlobDigest,
     git_pack_delta_guard::RepoScope,
     lfs_multipart_plan::MAX_TTL_SECS,
-    lfs_pointer::{Operation, MAX_OBJECT_BYTES},
+    lfs_pointer::{Operation, EMPTY_OID, MAX_OBJECT_BYTES},
 };
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
@@ -132,7 +132,7 @@ fn parse_object(oid: &str, size: u64) -> Result<BlobDigest, QuotaError> {
     if digest == [0; 32] {
         return Err(QuotaError::InvalidOid);
     }
-    if size > MAX_OBJECT_BYTES {
+    if size > MAX_OBJECT_BYTES || (size != 0 && oid == EMPTY_OID) {
         return Err(QuotaError::InvalidSize);
     }
     // The basic LFS transfer permits an empty object, with exactly one OID.
@@ -496,6 +496,21 @@ mod tests {
         };
         guard.commit_upload(a, r, b"").unwrap();
         assert_eq!(guard.download(a, EMPTY, 0, b""), Ok(b"".as_slice()));
+    }
+
+    #[test]
+    fn nonzero_size_for_empty_oid_never_reserves_quota() -> Result<(), QuotaError> {
+        let mut guard = LfsQuotaGuard::new(POLICY, 7, 0)?;
+        let a = access(1, 1);
+        let before = guard.usage()?;
+        assert_eq!(guard.reserve_upload(a, EMPTY, 1), Err(InvalidSize));
+        assert_eq!(guard.check_download(a, EMPTY, 1), Err(InvalidSize));
+        assert_eq!(guard.usage()?, before);
+        assert!(matches!(
+            guard.reserve_upload(a, ABC, 3)?,
+            UploadDecision::Reserved(_)
+        ));
+        Ok(())
     }
 
     #[test]

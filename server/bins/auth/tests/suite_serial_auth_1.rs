@@ -2,7 +2,6 @@
 
 #[allow(dead_code)]
 pub mod common;
-#[allow(dead_code)]
 #[path = "../../../crates/domains/identity/tests/saml_acs/support.rs"]
 pub mod saml_support;
 

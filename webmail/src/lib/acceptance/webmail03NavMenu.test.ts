@@ -135,6 +135,20 @@ describe('W03 visibility and route ownership (#893)', () => {
 		expect(project({ ...admin, role: 'member', pathname: '/admin/my-roles' }).consoleMenuKey).toBeNull();
 	});
 
+	it('never infers console, page or permission grants from substrings of a scalar', () => {
+		const users = { ...admin, adminPages: ['/admin/users'] };
+		const office = { ...admin, pathname: '/admin/office', adminPages: ['/admin/office'] };
+		for (const input of [
+			{ ...users, consoles: 'auth-extra' },
+			{ ...users, adminPages: '/admin/users/other' },
+			{ ...office, permissions: 'office.view.extra' },
+		]) {
+			expect(project(input as unknown as Webmail03Snapshot)).toMatchObject({
+				titleKey: 'shell.view_unknown', sidebar: [], consoleMenuKey: null, assist: null,
+			});
+		}
+	});
+
 	it('recomputes the most specific single selection on forward and back without prefix collisions', () => {
 		expect(current('/inbox')).toEqual([['app.mail'], []]);
 		expect(current('/admin')).toEqual([['admin.console.mail'], ['/admin']]);
@@ -224,6 +238,36 @@ const phone = {
 describe('W03 synthetic layout and feedback', () => {
 	const nav = project(admin);
 
+	it('requires boolean evidence for navigation, focus and feedback', () => {
+		const failed = 'false' as unknown as boolean;
+		const global = { ...globalDrawer, focusEntered: failed, tabContained: failed };
+		const table = { ...region.table, selectionScopePreserved: failed };
+		expect(assess(nav, {
+			...phone, navigationEndReachable: failed, skipFocusedMain: failed,
+			drawers: { ...phone.drawers, global },
+			assist: { ...assist, forcedColorsUsable: failed, focusRestored: failed },
+			notification: { visible: 1, announcements: 1, undoOffered: failed, undoTabStops: 1 },
+			scrollRegions: [{ ...region, keyboardReachedEnd: failed, touchReachedEnd: failed, canExit: failed, table }],
+		})).toEqual([
+			'navigation-clipped', 'drawer-focus', 'assist-readability', 'assist-feedback',
+			'main-focus', 'notification', 'scroll-region', 'table-actions',
+		]);
+	});
+
+	it('reports missing layout measurements even when the other entries pass', () => {
+		const headingLevels = [1];
+		headingLevels.length = 2;
+		const boxes = new Array<typeof assist.trigger>(1);
+		expect(assess(nav, { ...phone, headingLevels })).toEqual(['heading']);
+		expect(assess(nav, { ...phone, controls: boxes })).toEqual(['hit-area']);
+		expect(assess(nav, { ...phone, scrollRegions: new Array<typeof region>(1) })).toEqual(['scroll-region']);
+		expect(assess(nav, { ...phone, assist: { ...assist, protectedAreas: boxes } })).toEqual(['assist-obstruction']);
+		const trigger = null as unknown as typeof assist.trigger;
+		const global = { ...globalDrawer, trigger };
+		expect(assess(nav, { ...phone, drawers: { ...phone.drawers, global } })).toEqual(['missing-trigger']);
+		expect(assess(nav, { ...phone, assist: { ...assist, trigger } })).toEqual(['missing-trigger', 'assist-obstruction']);
+	});
+
 	it('requires distinct reachable menu triggers and restores the right focus on Escape', () => {
 		expect(nav.globalMenuKey).toBe('shell.view_menu');
 		expect(nav.consoleMenuKey).toBe('admin.sidebar.open_menu');
@@ -247,6 +291,7 @@ describe('W03 synthetic layout and feedback', () => {
 			expect(assess(nav, { ...phone, width: 767, controls })).toEqual(['hit-area']);
 			expect(assess(nav, { ...phone, width: 767.5, controls })).toEqual(['hit-area']);
 			expect(assess(nav, { ...desktop, coarsePointer: true, controls })).toEqual(['hit-area']);
+			expect(assess(nav, { ...desktop, coarsePointer: null as unknown as boolean, controls })).toEqual(['hit-area']);
 		}
 		expect(assess(nav, { ...phone, controls: [{ x: 277, y: 50, width: 44, height: 44 }] }))
 			.toEqual(['hit-area']);
@@ -272,11 +317,13 @@ describe('W03 synthetic layout and feedback', () => {
 	});
 
 	it('rejects unnamed or trapped wide regions, repeated focus and ambiguous selection scope', () => {
-		for (const change of [{ name: ' ' }, { tabStops: 2 }, { canExit: false },
+		const missing = undefined as unknown as string;
+		for (const change of [{ name: ' ' }, { name: missing }, { tabStops: 2 }, { canExit: false },
 			{ keyboardReachedEnd: false }, { touchReachedEnd: false }]) {
 			expect(assess(nav, { ...phone, scrollRegions: [{ ...region, ...change }] })).toEqual(['scroll-region']);
 		}
-		for (const change of [{ actionsLabel: '' }, { selectRowLabel: 'Select all' }, { selectionScopePreserved: false }]) {
+		for (const change of [{ actionsLabel: '' }, { actionsLabel: missing }, { selectRowLabel: 'Select all' },
+			{ selectionScopePreserved: false }]) {
 			const table = { ...region.table, ...change };
 			expect(assess(nav, { ...phone, scrollRegions: [{ ...region, table }] })).toEqual(['table-actions']);
 		}
@@ -303,7 +350,9 @@ describe('W03 synthetic layout and feedback', () => {
 			expect(local.assist?.replyLocale).toBe(locale);
 			expect(assess(local, { ...phone, assist: { ...assist, replyLocale: locale } })).toEqual([]);
 		}
-		for (const change of [{ fontPx: 12 }, { darkContrast: 4.49 }, { lightContrast: NaN }, { forcedColorsUsable: false }]) {
+		expect(assess(nav, { ...phone, assist: { ...assist, lightContrast: 21, darkContrast: 21 } })).toEqual([]);
+		for (const change of [{ fontPx: 12 }, { darkContrast: 4.49 }, { lightContrast: NaN },
+			{ lightContrast: 21.01 }, { darkContrast: 21.01 }, { forcedColorsUsable: false }]) {
 			expect(assess(nav, { ...phone, assist: { ...assist, ...change } })).toEqual(['assist-readability']);
 		}
 		for (const change of [{ replyLocale: 'de' }, { announcements: ['history', 'reply', 'error'] },

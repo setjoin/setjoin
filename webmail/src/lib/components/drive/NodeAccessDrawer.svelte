@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import * as api from '$lib/drive/api';
 	import type { DriveACLGrant, DriveACLSubject, DriveCapability, DriveNode, DriveNodeAccess, DrivePreset } from '$lib/drive/api';
 	import { user } from '$lib/stores/auth';
@@ -36,6 +37,7 @@
 	let searchGeneration = 0;
 	let accessRequestSeq = 0;
 	let nodeGen = 0;
+	const nodeId = $derived(node.id);
 	let lastNodeId: number | null = null;
 	let addPanelEl = $state<HTMLDivElement | null>(null);
 	let addTriggerWrapEl = $state<HTMLDivElement | null>(null);
@@ -44,9 +46,10 @@
 	// Each draft edit or access reload produces a new snapshot. Keep its
 	// identity through preview and confirmation, even if an edit is undone.
 	const grantDraft = $derived.by(() => {
-		if (!selected || !access?.canManage || !access.writesEnabled || access.nodeId !== String(node.id)) return null;
+		if (!selected || !access?.canManage || !access.writesEnabled || access.nodeId !== String(nodeId)
+			|| !access.presets.includes(preset)) return null;
 		return {
-			nodeId: node.id, spaceId: access.spaceId, expectedEpoch: access.epoch,
+			nodeId, spaceId: access.spaceId, expectedEpoch: access.epoch,
 			body: { subjectKind: selected.kind, subjectId: selected.id, preset, scope },
 		};
 	});
@@ -74,7 +77,7 @@
 		if (!access || !Array.isArray(access.capabilities) || access.capabilities.length === 0) {
 			return null;
 		}
-		const caps = new Set(access.capabilities);
+		const caps = new SvelteSet(access.capabilities);
 		const sourceByCap: Partial<Record<DriveCapability, string[]>> = {};
 		for (const src of access.sources ?? []) {
 			const list = sourceByCap[src.capability] ?? [];
@@ -139,21 +142,43 @@
 		resetGrant();
 	}
 
-	async function load(keepDraft = false) {
+	async function load(conflict?: 'grant' | 'revoke' | 'inheritance') {
 		const targetNodeId = node.id;
 		const reqId = ++accessRequestSeq;
 		const currentNodeGen = nodeGen;
+		if (conflict !== 'inheritance') {
+			inheritancePreview = null;
+			inheritancePreviewRequestedBreak = null;
+			inheritanceError = '';
+		}
 		loading = true;
 		error = '';
 		try {
 			const nextAccess = await api.getNodeAccess(targetNodeId);
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
-			if (nextAccess.nodeId !== String(targetNodeId)) throw new Error(t('drive.access.changedWhileEditing'));
+			if (nextAccess.nodeId !== String(targetNodeId) ||
+				nextAccess.grants.some(grant => grant.relation === 'direct' && grant.anchorNodeId !== nextAccess.nodeId)) {
+				throw new Error(t('drive.access.changedWhileEditing'));
+			}
+			const target = revokeTarget;
+			if (target && (!nextAccess.canManage || !nextAccess.writesEnabled || nextAccess.spaceId !== access?.spaceId ||
+				!nextAccess.grants.some(grant => grant.relation === 'direct' && grant.anchorNodeId === nextAccess.nodeId &&
+					grant.grantId === target.grantId && grant.subjectKind === target.subjectKind &&
+					grant.subjectId === target.subjectId && grant.subjectLabel === target.subjectLabel &&
+					grant.preset === target.preset && grant.propagation === target.propagation))) {
+				revokeTarget = null;
+				announce = t('drive.access.changedWhileEditing');
+			}
 			access = nextAccess;
-			if (!keepDraft) resetGrant();
+			if (!nextAccess.governanceEnabled) {
+				requestOpen = false;
+				requestReason = '';
+			}
+			if (!conflict) resetGrant();
 		} catch (e) {
 			if (reqId !== accessRequestSeq || currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			access = null;
+			revokeTarget = null;
 			error = driveErrorMessage(e);
 		} finally {
 			if (reqId === accessRequestSeq && currentNodeGen === nodeGen) loading = false;
@@ -161,13 +186,12 @@
 	}
 
 	$effect(() => {
-		const currentId = node.id;
-		if (lastNodeId !== null && lastNodeId !== currentId) {
-			resetAllForNodeSwitch();
-		}
-		lastNodeId = currentId;
+		if (lastNodeId === nodeId) return;
+		if (lastNodeId !== null) resetAllForNodeSwitch();
+		lastNodeId = nodeId;
 		void load();
 	});
+	onDestroy(() => { nodeGen += 1; });
 
 	function resetGrant() {
 		searchGeneration += 1;
@@ -222,12 +246,12 @@
 
 	async function search() {
 		selected = null;
+		subjects = [];
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
 		const generation = ++searchGeneration;
 		const value = query.trim();
 		if (searchTrimmedLen < 2) {
-			subjects = [];
 			searching = false;
 			searchError = '';
 			searchHasRun = false;
@@ -305,12 +329,12 @@
 			announce = t('drive.access.grantSuccess', { name: selectedLabel });
 			addOpen = false;
 			await load();
-			onChanged?.();
+			if (currentNodeGen === nodeGen && node.id === targetNodeId) onChanged?.();
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			const message = driveErrorMessage(e);
 			if (e instanceof api.DriveError && e.status === 409) {
-				await load(true);
+				await load('grant');
 				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 				reviewedGrant = null;
 				mutationError = t('drive.access.changedWhileEditing');
@@ -322,7 +346,7 @@
 
 	async function revoke() {
 		const target = revokeTarget;
-		if (!target || !access) return;
+		if (!target || revokeBusy || loading || !access?.canManage || !access.writesEnabled) return;
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
 		const expectedEpoch = access.epoch;
@@ -334,11 +358,11 @@
 			announce = t('drive.access.revokeSuccess', { name: target.subjectLabel });
 			revokeTarget = null;
 			await load();
-			onChanged?.();
+			if (currentNodeGen === nodeGen && node.id === targetNodeId) onChanged?.();
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			if (e instanceof api.DriveError && e.status === 409) {
-				await load(true);
+				await load('revoke');
 				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 				mutationError = t('drive.access.changedWhileEditing');
 			} else mutationError = driveErrorMessage(e);
@@ -349,10 +373,11 @@
 
 	async function checkedPreview(id: number, requestedBreak: boolean) {
 		const preview = await api.previewNodeInheritance(id, requestedBreak);
-		if (!access || preview.nodeId !== String(id) || preview.spaceId !== access.spaceId ||
+		if (!access?.canManage || !access.writesEnabled || preview.nodeId !== String(id) || preview.spaceId !== access.spaceId ||
 			preview.epoch !== access.epoch || preview.requestedBreak !== requestedBreak ||
 			preview.currentBreak !== access.inheritanceBroken || requestedBreak === access.inheritanceBroken ||
-			preview.changed !== true || ![preview.affectedNodeCount, preview.affectedPrincipalCount]
+			preview.changed !== true || typeof preview.mayRemoveOfflineContent !== 'boolean' ||
+			![preview.affectedNodeCount, preview.affectedPrincipalCount]
 				.every(count => Number.isSafeInteger(count) && count >= 0)) {
 			throw new Error(t('drive.access.changedWhileEditing'));
 		}
@@ -362,16 +387,17 @@
 	async function previewInheritance(value: boolean) {
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
+		const accessRead = accessRequestSeq;
 		inheritanceBusy = true;
 		inheritanceError = '';
 		inheritancePreview = null;
 		inheritancePreviewRequestedBreak = value;
 		try {
 			const preview = await checkedPreview(targetNodeId, value);
-			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || accessRead !== accessRequestSeq) return;
 			inheritancePreview = preview;
 		} catch (e) {
-			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || accessRead !== accessRequestSeq) return;
 			inheritancePreview = null;
 			inheritanceError = driveErrorMessage(e, 'drive.access.inheritancePreviewFailed');
 		} finally {
@@ -381,7 +407,7 @@
 
 	async function applyInheritance() {
 		const preview = inheritancePreview;
-		if (!preview) return;
+		if (!preview || inheritanceBusy || loading || !access?.canManage || !access.writesEnabled) return;
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
 		inheritanceBusy = true;
@@ -394,19 +420,24 @@
 			inheritancePreview = null;
 			inheritancePreviewRequestedBreak = null;
 			await load();
-			onChanged?.();
+			if (currentNodeGen === nodeGen && node.id === targetNodeId) onChanged?.();
 		} catch (e) {
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
 			if (e instanceof api.DriveError && e.status === 409) {
 				const requestedBreak = preview.requestedBreak;
-				await load(true);
-				if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+				await load('inheritance');
+				if (currentNodeGen !== nodeGen || node.id !== targetNodeId || inheritancePreview !== preview) return;
+				if (!access?.canManage || !access.writesEnabled) {
+					inheritancePreview = null;
+					announce = t('drive.access.changedWhileEditing');
+					return;
+				}
 				try {
 					const refreshed = await checkedPreview(targetNodeId, requestedBreak);
-					if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+					if (currentNodeGen !== nodeGen || node.id !== targetNodeId || inheritancePreview !== preview) return;
 					inheritancePreview = refreshed;
 				} catch {
-					if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+					if (currentNodeGen !== nodeGen || node.id !== targetNodeId || inheritancePreview !== preview) return;
 					inheritancePreview = null;
 				}
 				inheritanceError = t('drive.access.changedWhileEditing');
@@ -417,9 +448,10 @@
 	}
 
 	async function submitRequest() {
-		if (!access || !$user?.userId || requesting || !reasonValid) return;
+		if (!access?.governanceEnabled || loading || !$user?.userId || requesting || !reasonValid) return;
 		const targetNodeId = node.id;
 		const currentNodeGen = nodeGen;
+		const accessRead = accessRequestSeq;
 		const reason = trimmedRequestReason;
 		const userId = String($user.userId);
 		requesting = true;
@@ -431,7 +463,8 @@
 				reason,
 			};
 			const preview = await api.previewDriveAccessRequest(targetNodeId, body);
-			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
+			if (currentNodeGen !== nodeGen || node.id !== targetNodeId || String($user?.userId) !== userId ||
+				accessRead !== accessRequestSeq) return;
 			if (preview.requestable !== true) throw new Error(t('drive.access.notRequestable'));
 			await api.createDriveAccessRequest(targetNodeId, { ...body, idempotencyKey: crypto.randomUUID() });
 			if (currentNodeGen !== nodeGen || node.id !== targetNodeId) return;
@@ -533,7 +566,7 @@
 			<section class="nad__section nad__actions">
 				<Button variant="ghost" onclick={() => (explainOpen = !explainOpen)}><Icon name="Info" size={14} />{t('drive.access.why')}</Button>
 				{#if access.canManage && access.writesEnabled}<Button variant="ghost" disabled={inheritanceBusy} onclick={() => previewInheritance(!(access?.inheritanceBroken ?? false))}><Icon name={access.inheritanceBroken ? 'ShieldCheck' : 'Shield'} size={14} />{access.inheritanceBroken ? t('drive.access.resumeInheritance') : t('drive.access.stopInheritance')}</Button>{/if}
-				{#if access.governanceEnabled && $user?.userId != null}<Button variant="ghost" onclick={() => { requestOpen = !requestOpen; mutationError = ''; }}><Icon name="Inbox" size={14} />{t('drive.access.request')}</Button>{/if}
+				{#if access.governanceEnabled && $user?.userId != null}<Button variant="ghost" disabled={requesting} onclick={() => { requestOpen = !requestOpen; mutationError = ''; }}><Icon name="Inbox" size={14} />{t('drive.access.request')}</Button>{/if}
 				{#if inheritanceError && inheritancePreview === null}
 					<div class="nad__inline-error" role="alert">
 						<p class="nad__error-text">{inheritanceError}</p>
@@ -541,7 +574,7 @@
 					</div>
 				{/if}
 				{#if explainOpen}<div class="nad-explain">{#if access.sources.length === 0}<p>{t('drive.access.noSource')}</p>{:else}<ul>{#each access.sources as source, i (`${source.capability}-${source.sourceKind}-${i}`)}<li><strong>{t(`drive.access.capability.${source.capability}`)}</strong><span>{t(`drive.access.source.${source.sourceKind}`)}</span></li>{/each}</ul>{/if}</div>{/if}
-				{#if requestOpen}<div class="nad-form"><p class="nad__request-summary">{t('drive.access.requestSummary', { name: node.name })}</p><Input label={t('drive.access.requestReason')} bind:value={requestReason} minlength={8} maxlength={1000} />{#if showRequestTooShort}<p class="nad__status" role="status">{t('drive.access.requestReasonTooShort')}</p>{/if}{#if mutationError}<p class="nad__error-text" role="alert">{mutationError}</p>{/if}<Button variant="primary" disabled={requesting || !reasonValid} onclick={submitRequest}>{requesting ? t('common.loading') : t('drive.access.submitRequest')}</Button></div>{/if}
+				{#if requestOpen}<div class="nad-form"><p class="nad__request-summary">{t('drive.access.requestSummary', { name: node.name })}</p><Input label={t('drive.access.requestReason')} bind:value={requestReason} disabled={requesting} minlength={8} maxlength={1000} />{#if showRequestTooShort}<p class="nad__status" role="status">{t('drive.access.requestReasonTooShort')}</p>{/if}{#if mutationError}<p class="nad__error-text" role="alert">{mutationError}</p>{/if}<Button variant="primary" disabled={requesting || !reasonValid} onclick={submitRequest}>{requesting ? t('common.loading') : t('drive.access.submitRequest')}</Button></div>{/if}
 			</section>
 		</div>
 	{/if}

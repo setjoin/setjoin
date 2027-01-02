@@ -115,6 +115,44 @@ describe('DOCX review pane', () => {
 		expect(filter).toHaveFocus();
 	});
 
+	it('does not present an unknown review kind as an actionable deletion', async () => {
+		const { rerender } = setup();
+		const unknown = { ...insertion, kind: 'formatting' } as unknown as DocxReviewItem;
+		await rerender({ items: [unknown] });
+		expect(screen.queryByRole('button', { name: /^(Deletion|Accept|Reject)/ })).toBeNull();
+		await rerender({ items: [unknown, insertion] });
+		expect(button('Accept')).toBeDisabled();
+		expect(button('Reject')).toBeDisabled();
+	});
+
+	it('checks revision IDs across filters independently of comment IDs', async () => {
+		const { filter, rerender, onReview } = setup();
+		await rerender({ items: [thread, insertion, { ...deletion, id: insertion.id }] });
+		expect(button('Resolve')).toBeEnabled();
+		await fireEvent.change(filter, { target: { value: 'insertions' } });
+		for (const name of ['Accept', 'Reject']) {
+			expect(button(name)).toBeDisabled();
+			await fireEvent.click(button(name));
+		}
+		await rerender({ items: [insertion, { ...insertion, text: 'Another change' }] });
+		expect(screen.getAllByRole('button', { name: 'Accept' })).toHaveLength(2);
+		await rerender({ items: [{ ...insertion, id: -1 }] });
+		expect(button('Accept')).toBeDisabled();
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ items });
+		expect(button('Accept')).toBeEnabled();
+	});
+
+	it('blocks root decisions when a reply shares the root ID', async () => {
+		const { rerender, onReview } = setup();
+		await rerender({ items: [thread, { ...resolved, id: thread.replies[0].id }] });
+		expect(button('Reopen')).toBeDisabled();
+		await fireEvent.click(button('Reopen'));
+		expect(onReview).not.toHaveBeenCalled();
+		await rerender({ items });
+		expect(button('Reopen')).toBeEnabled();
+	});
+
 	it('resolves and reopens the root without detaching its replies', async () => {
 		const { onReview, rerender, status } = setup();
 		await fireEvent.click(button('Resolve'));
@@ -128,6 +166,26 @@ describe('DOCX review pane', () => {
 		expect(status).toHaveTextContent('Comment reopened.');
 		await rerender({ items: [thread] });
 		expect(button('Resolve')).toBeEnabled();
+	});
+
+	it('blocks a reply beyond level 32 even when the parent appears later in the list', async () => {
+		const { rerender, onReview } = setup();
+		const replies = Array.from({ length: 31 }, (_, i) => ({
+			...thread.replies[0], id: i + 1, parentId: i, author: `Level ${i + 2}`
+		})).reverse();
+		await rerender({ items: [{ ...thread, replies }] });
+		expect(button('Reply to Level 31')).toBeEnabled();
+		expect(button('Reply to Level 32')).toBeDisabled();
+		await fireEvent.click(button('Reply to Level 32'));
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(onReview).not.toHaveBeenCalled();
+	});
+
+	it('keeps replies available when another thread has a long anchor', async () => {
+		const { rerender } = setup();
+		await rerender({ items: [thread, { ...resolved, anchorText: 'x'.repeat(16_385) }] });
+		await fireEvent.click(button('Reply to Lin'));
+		expect(screen.getByRole('textbox', { name: 'Reply to Lin' })).toBeEnabled();
 	});
 
 	it('validates a nested reply and posts only its parent ID and trimmed text', async () => {
@@ -156,6 +214,35 @@ describe('DOCX review pane', () => {
 		expect(screen.getByText('Reviewed by legal.')).toBeVisible();
 	});
 
+	it('keeps drafts through filtering and equivalent refreshes but discards removed or rebound targets', async () => {
+		const { filter, rerender, onReview } = setup();
+		await fireEvent.click(button('Reply to Sam'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Private draft' } });
+		await fireEvent.change(filter, { target: { value: 'insertions' } });
+		await rerender({ items: [{ ...thread }, insertion] });
+		await fireEvent.change(filter, { target: { value: 'all' } });
+		expect(screen.getByRole('textbox')).toHaveValue('Private draft');
+
+		await rerender({ items: [{ ...resolved, id: thread.id }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		await fireEvent.click(button('Reply to Lee'));
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Another draft' } });
+		await rerender({ items: [] });
+		await rerender({ items: [{ ...resolved, id: thread.id }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(onReview).not.toHaveBeenCalled();
+	});
+
+	it('discards a nested reply when a different thread reuses the same IDs', async () => {
+		const { rerender } = setup();
+		await fireEvent.click(button('Reply to Ari'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Private draft' } });
+		await rerender({ items: [{ ...thread, body: 'Different topic' }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(button('Reply to Ari')).toBeEnabled();
+	});
+
 	it('keeps the draft after a failed save and returns focus on Escape', async () => {
 		const { onReview } = setup();
 		onReview.mockRejectedValueOnce(new Error('internal detail'));
@@ -172,8 +259,8 @@ describe('DOCX review pane', () => {
 		expect(onReview).toHaveBeenCalledTimes(1);
 	});
 
-	it('permits inspection and filtering but blocks every write in read-only mode', async () => {
-		const { filter, status, onReview } = setup(false);
+	it.each([false, 'false'])('permits inspection but blocks writes with canReview = %j', async canReview => {
+		const { filter, status, onReview } = setup(canReview as boolean);
 		expect(status).toHaveTextContent('Read-only.');
 		for (const control of screen.getAllByRole('button', { name: /^(Reply|Resolve$|Reopen|Accept|Reject)/ })) {
 			expect(control).toBeDisabled();

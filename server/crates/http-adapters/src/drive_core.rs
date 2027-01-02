@@ -278,8 +278,8 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                 );
             }
             if path.ends_with("/restore") {
-                if let Err(reply) = name_rate(&factory, &user_principal, &path, &c, &id).await {
-                    return reply;
+                if let Some(stop) = name_rate(&factory, &user_principal, &path, &c, &id).await {
+                    return stop;
                 }
                 let Some(node) = segment(&r,3).and_then(|s|s.parse::<i64>().ok()) else {
                     return problem(400, "invalid node id", Some(&path), &c, id);
@@ -317,8 +317,8 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                     Err(_) => return problem(400, "invalid JSON", Some(&path), &c, id),
                 };
                 if fields.get("newName").is_some() || fields.get("newParentId").is_some() {
-                    if let Err(reply) = name_rate(&factory, &user_principal, &path, &c, &id).await {
-                        return reply;
+                    if let Some(stop) = name_rate(&factory, &user_principal, &path, &c, &id).await {
+                        return stop;
                     }
                 }
                 if fields
@@ -475,8 +475,8 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                         Ok(v) => v,
                         Err(_) => return problem(400, "invalid JSON", Some(&path), &c, id),
                     };
-                    if let Err(reply) = name_rate(&factory, &user_principal, &path, &c, &id).await {
-                        return reply;
+                    if let Some(stop) = name_rate(&factory, &user_principal, &path, &c, &id).await {
+                        return stop;
                     }
                     return result(
                         setjoin_drive::core::create_node(
@@ -980,12 +980,12 @@ async fn name_rate(
     path: &str,
     c: &RequestContext,
     id: &str,
-) -> Result<(), Response<Body>> {
+) -> Option<Response<Body>> {
     let Some(operation) = crate::jmap::random() else {
-        return Err(problem(500, "request failed", Some(path), c, id.into()));
+        return Some(problem(500, "request failed", Some(path), c, id.into()));
     };
     match setjoin_drive::core::allow_name_mutation(factory, user, operation).await {
-        setjoin_pg::CommandOutcome::Committed(v) if v == true => Ok(()),
+        setjoin_pg::CommandOutcome::Committed(v) if v == true => None,
         setjoin_pg::CommandOutcome::Committed(_) => {
             let mut r = typed_problem(
                 429,
@@ -998,9 +998,9 @@ async fn name_rate(
             );
             r.headers_mut()
                 .insert("retry-after", hyper::header::HeaderValue::from_static("60"));
-            Err(r)
+            Some(r)
         }
-        out => Err(result(out, 500, true, path, c, id.into())),
+        out => Some(result(out, 500, true, path, c, id.into())),
     }
 }
 
@@ -1043,14 +1043,9 @@ fn preview_response(
         };
         size = size.saturating_add(chunk_size);
     }
-    let range = r
-        .headers()
-        .get("range")
-        .and_then(|h| h.to_str().ok())
-        .filter(|s| !s.is_empty());
-    let bounds = if let Some(raw) = range {
-        match single_range(raw, size) {
-            Some(v) => v,
+    let range = if r.headers().contains_key("range") {
+        match super::content::single_range(r.headers(), size) {
+            Some((start, end)) => Some((start as u64, end as u64)),
             None => {
                 let mut out = problem(416, "invalid or multipart Range", None, c, id);
                 out.headers_mut().insert(
@@ -1065,8 +1060,9 @@ fn preview_response(
             }
         }
     } else {
-        (0, size.saturating_sub(1))
+        None
     };
+    let bounds = range.unwrap_or((0, size.saturating_sub(1)));
     let mut requests = Vec::new();
     if size > 0 {
         for (index, chunk) in chunks.iter().enumerate() {
@@ -1156,26 +1152,6 @@ fn preview_response(
         out.headers_mut().insert("content-length", value);
     }
     out
-}
-fn single_range(raw: &str, size: u64) -> Option<(u64, u64)> {
-    let raw = raw.strip_prefix("bytes=")?;
-    if raw.contains(',') {
-        return None;
-    }
-    let (start, end) = raw.split_once('-')?;
-    let start = start.parse::<i64>().ok()?;
-    if start < 0 || start as u64 >= size {
-        return None;
-    }
-    let end = if end.is_empty() {
-        size as i64 - 1
-    } else {
-        end.parse::<i64>().ok()?
-    };
-    if end < start {
-        return None;
-    }
-    Some((start as u64, (end as u64).min(size - 1)))
 }
 
 type PreviewFrames = std::pin::Pin<

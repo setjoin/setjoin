@@ -10,12 +10,13 @@ import ssl
 import struct
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from systemd_fixture import health
 
+CONNECT_TIMEOUT = 10
 CATALOG = (
     "http",
     "https",
@@ -120,7 +121,9 @@ class Traffic:
         with self.lock:
             self.attempted[name] += 1
         try:
-            return socket.create_connection(("127.0.0.1", self.ports[name]), timeout=10)
+            return socket.create_connection(
+                ("127.0.0.1", self.ports[name]), timeout=CONNECT_TIMEOUT
+            )
         except ConnectionRefusedError:
             with self.lock:
                 self.refused += 1
@@ -251,7 +254,9 @@ def _recv_exact(sock, buf, size):
     return out
 
 
-def _http_json(traffic, name, method, path, *, body=None, token=None, headers=None):
+def _http_json(
+    traffic, name, method, path, *, body=None, token=None, headers=None, connected=None
+):
     host, origin = _origin_header(traffic, name)
     raw = json.dumps(body).encode("utf-8") if body is not None else b""
     req = [
@@ -269,6 +274,9 @@ def _http_json(traffic, name, method, path, *, body=None, token=None, headers=No
         req.append(f"{k}: {v}")
     payload = ("\r\n".join(req) + "\r\n\r\n").encode("ascii") + raw
     with traffic.stream(name, traffic.connect(name)) as stream:
+        if connected is not None:
+            # A cancelled latch rejects a late connection before it can send.
+            connected.set_result(None)
         stream.sendall(payload)
         with http.client.HTTPResponse(stream) as response:
             response.begin()
@@ -569,9 +577,17 @@ class SyncContinuity:
         self.connections += 1
         return traffic.connect(self.scheme)
 
-    def _http(self, traffic, method, path, *, body=None, token=None):
+    def _http(self, traffic, method, path, *, body=None, token=None, connected=None):
         self.connections += 1
-        return _http_json(traffic, self.scheme, method, path, body=body, token=token)
+        return _http_json(
+            traffic,
+            self.scheme,
+            method,
+            path,
+            body=body,
+            token=token,
+            connected=connected,
+        )
 
     def _ws(self, traffic, token):
         self.connections += 1
@@ -592,13 +608,14 @@ class SyncContinuity:
         assert status == 200 and doc and doc.get("access_token"), (status, doc)
         return doc["access_token"]
 
-    def _post_message(self, traffic, label):
+    def _post_message(self, traffic, label, *, connected=None):
         status, _, doc = self._http(
             traffic,
             "POST",
             f"/api/chat/channels/{self.channel_id}/messages",
             body={"body": label},
             token=self.member_token,
+            connected=connected,
         )
         assert status in (200, 201) and doc and "seq" in doc, (status, doc)
         return int(doc["messageId"]), int(doc["seq"])
@@ -688,8 +705,8 @@ class SyncContinuity:
         self._wait_sse_channel_wakeup(self.sse_guest)
         self.wakeups["guestBefore"] += 1
 
-    def commit_during_handoff(self, traffic):
-        self.msg2 = self._post_message(traffic, "during-handoff")
+    def commit_during_handoff(self, traffic, *, connected=None):
+        self.msg2 = self._post_message(traffic, "during-handoff", connected=connected)
         assert self.msg2[1] > self.msg1[1]
 
     def after_handoff(self, traffic, staged):
@@ -743,9 +760,14 @@ class SyncContinuity:
                 assert all_rows == [self.msg1, self.msg2, self.msg3], all_rows
                 assert cursor_all >= self.msg3[1]
         finally:
-            for stream in (self.ws_member, self.sse_guest, self.sse_member):
-                if stream is not None:
-                    stream.close()
+            self.close()
+
+    def close(self):
+        for name in ("ws_member", "sse_guest", "sse_member"):
+            stream = getattr(self, name)
+            if stream is not None:
+                stream.close()
+                setattr(self, name, None)
 
     def summary(self):
         return {
@@ -756,6 +778,24 @@ class SyncContinuity:
             "guestMailboxDenied": self.guest_mailbox_denied,
             "sseReconnected": self.sse_reconnected,
         }
+
+
+def _queue_sync_post(pool, sync, traffic):
+    """Prove the sync connection is queued before the old bodies can drain."""
+    connected = Future()
+    post = pool.submit(sync.commit_during_handoff, traffic, connected=connected)
+    done, _ = wait(
+        (connected, post), timeout=CONNECT_TIMEOUT, return_when=FIRST_COMPLETED
+    )
+    if not done:
+        connected.cancel()
+        post.cancel()
+        raise TimeoutError("sync POST did not connect during handoff")
+    if post in done:
+        post.result()
+        raise AssertionError("sync POST completed before handoff")
+    connected.result()
+    return post
 
 
 def exercise(traffic, manager, *, staged=False, sync=None):
@@ -785,8 +825,11 @@ def exercise(traffic, manager, *, staged=False, sync=None):
             completed[name] += 1
 
     pending = []
+    # One sampler and one queued exchange per port, four HTTP(S) body
+    # holders and a worker that can connect the sync POST while all are busy.
+    workers = 2 * len(traffic.ports) + 4 + int(sync is not None)
     with (
-        ThreadPoolExecutor(max_workers=2 * len(traffic.ports) + 4) as pool,
+        ThreadPoolExecutor(max_workers=workers) as pool,
         ExitStack() as stack,
     ):
         verify(traffic.batch(pool, stack))
@@ -794,6 +837,7 @@ def exercise(traffic, manager, *, staged=False, sync=None):
         samples = {name: pool.submit(sample, name) for name in traffic.ports}
         with in_flight(traffic, pool, pending) as active:
             if sync is not None:
+                stack.callback(sync.close)
                 sync.before_handoff(traffic)
             manager.start()
             during_sync = None
@@ -824,7 +868,10 @@ def exercise(traffic, manager, *, staged=False, sync=None):
                 assert held.isdisjoint(owned_sockets(old))
                 assert all(not future.done() for future in queued.values())
                 if sync is not None:
-                    during_sync = pool.submit(sync.commit_during_handoff, traffic)
+                    during_sync = _queue_sync_post(pool, sync, traffic)
+                    manager.check()
+                    assert held <= owned_sockets(manager.owner)
+                    assert all(not future.done() for future in queued.values())
         if not staged:
             manager.finish()
         if during_sync is not None:

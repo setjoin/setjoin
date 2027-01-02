@@ -54,12 +54,14 @@ pub(crate) fn canonical(name: &str) -> &str {
 
 pub(super) fn bind_call(name: String, args: Vec<Expr>) -> Expr {
     // A literal A1 target is known to the graph even before evaluation.
-    // This preserves dependency order and C04 ghost/anchor edges.
-    if name.eq_ignore_ascii_case("INDIRECT") {
+    // Preserve dependency order and C04 ghost/anchor edges, and remember
+    // that the target text cannot be translated by a structural edit.
+    if name.eq_ignore_ascii_case("INDIRECT") || name.eq_ignore_ascii_case("_xlfn.INDIRECT") {
         if let [Expr::Text(text)] | [Expr::Text(text), Expr::Bool(true) | Expr::Missing] =
             args.as_slice()
         {
-            if let Ok(Some(r)) = indirect_ref(text, None) {
+            if let Ok(Some(mut r)) = indirect_ref(text, None) {
+                r.literal_indirect = true;
                 return Expr::Reference(r);
             }
         }
@@ -217,6 +219,7 @@ impl Grid {
     fn value(mut self, ctx: &mut EvalContext<'_>) -> Value {
         if let Some(o) = self.origin {
             let reference = Reference {
+                literal_indirect: false,
                 sheet: None,
                 shape: RefShape::Cells {
                     start_row: o.row_start,
@@ -316,7 +319,9 @@ impl<'b> Call<'_, 'b> {
             Expr::Call { name, args } => {
                 let upper = name.to_ascii_uppercase();
                 let name = canonical(&upper);
-                if matches!(name, "OFFSET" | "INDEX" | "INDIRECT") {
+                if matches!(name, "OFFSET" | "INDEX" | "INDIRECT")
+                    && arity(name).is_some_and(|bounds| bounds.contains(&args.len()))
+                {
                     self.depth += 1;
                     let result = self.resolve(name, args);
                     self.depth -= 1;
@@ -459,6 +464,9 @@ impl<'b> Call<'_, 'b> {
                 }
             }
         }
+        if !self.ctx.charge_text(&text) || text.encode_utf16().count() > MAX_TEXT_UNITS {
+            return Err(ERR_VALUE.into());
+        }
         Ok(Value::Text(text))
     }
 
@@ -560,9 +568,10 @@ impl<'b> Call<'_, 'b> {
             return Err(ERR_REF.into());
         }
         let def = &report.definition;
-        let mut measures = def.values.iter().enumerate().filter(|(_, (field, op))| {
+        let mut measures = def.values.iter().enumerate().filter(|(i, (field, op))| {
             measure.eq_ignore_ascii_case(field)
                 || measure.eq_ignore_ascii_case(&format!("{} of {field}", op.as_xml()))
+                || measure.eq_ignore_ascii_case(&def.data_caption(*i))
         });
         let (index, _) = measures.next().ok_or(ERR_REF)?;
         if measures.next().is_some() {
@@ -667,10 +676,15 @@ fn indirect_ref(text: &str, base: Option<CellAddr>) -> Outcome<Option<Reference>
     }
     if let Some(caller) = base {
         let shape = r1c1(&text[pos..], caller).ok_or(ERR_REF)?;
-        return Ok(Some(Reference { sheet, shape }));
+        return Ok(Some(Reference {
+            sheet,
+            shape,
+            literal_indirect: false,
+        }));
     }
     let mut parser = Parser {
         bind_calls: true,
+        align_sumif: true,
         formula: text,
         pos,
         depth: 0,
@@ -1114,6 +1128,17 @@ impl Search<'_> {
 // lengths to bound adversarial long partial matches without recursion.
 fn wildcard(pattern: &[char], text: &str, ctx: &mut EvalContext<'_>) -> Outcome<bool> {
     let chars: Vec<_> = text.to_lowercase().chars().collect();
+    // Keep whole-string lowercase for contextual forms such as final sigma.
+    // Only '?' needs source boundaries when a character expands (İ → i + dot).
+    // A zero marks a continuation where no source character starts.
+    let mut widths = Vec::new();
+    if chars.len() != text.chars().count() && pattern.contains(&'?') {
+        for c in text.chars() {
+            let width = c.to_lowercase().count();
+            widths.push(width);
+            widths.extend(std::iter::repeat_n(0, width - 1));
+        }
+    }
     let (mut p, mut t) = (0, 0);
     let mut star = None;
     while t < chars.len() {
@@ -1130,9 +1155,14 @@ fn wildcard(pattern: &[char], text: &str, ctx: &mut EvalContext<'_>) -> Outcome<
         if escaped {
             token = pattern.get(p + 1);
         }
-        if (!escaped && token == Some(&'?')) || token == Some(&chars[t]) {
+        let advance = if !escaped && token == Some(&'?') {
+            widths.get(t).copied().unwrap_or(1)
+        } else {
+            usize::from(token == Some(&chars[t]))
+        };
+        if advance != 0 {
             p += 1 + usize::from(escaped);
-            t += 1;
+            t += advance;
         } else if let Some((after, start)) = star {
             p = after;
             t = start + 1;
@@ -1156,6 +1186,18 @@ mod tests {
         let actual = book.effective_value(0, CellAddr::from_a1(addr)?);
         assert_eq!(actual, Some(&expected), "{addr}");
         Ok(())
+    }
+
+    #[test]
+    fn address_bounds_escaped_sheet_text_before_nested_evaluation() -> Result<()> {
+        let mut book = Workbook::new();
+        for (addr, count) in [("A1", 16_380), ("A2", 16_381)] {
+            let formula = format!("LEN(ADDRESS(1,1,1,TRUE,REPT(\"'\",{count})))");
+            book.set_formula(0, CellAddr::from_a1(addr)?, &formula)?;
+        }
+        book.recalculate()?;
+        check(&book, "A1", Number(32_767.0))?;
+        check(&book, "A2", Error("#VALUE!".into()))
     }
 
     #[test]

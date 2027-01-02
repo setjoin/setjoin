@@ -5,6 +5,8 @@
 //! failure. Only Provision can acknowledge a wipe.
 #![forbid(unsafe_code)]
 
+mod calendar;
+
 use crate::eas_command_adapter::{Exchange, SyncContext, SyncStore};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -82,7 +84,10 @@ pub struct ItemSnapshot<'a> {
 }
 
 /// Supply inline ApplicationData (no string table), including any negotiated
-/// body prefix. For mail supply the received time, for calendar the event end.
+/// body prefix. For mail supply the received time, for calendar the master's
+/// EndTime. For filtered calendar deltas supply complete timing fields from
+/// this checkpoint, including the series rule, zone and all exceptions when
+/// applicable. A sparse update cannot prove whether a series still overlaps.
 #[derive(Clone, Copy)]
 pub struct ServerChange<'a> {
     pub server_id: &'a str,
@@ -121,13 +126,27 @@ impl EasAirFilterAdapter {
         load: impl FnOnce(air::SyncOptions) -> Option<Snapshot<'a>>,
         publish: impl FnOnce(SyncKey, Option<air::Cursor<'a>>) -> bool,
     ) -> Response<Body> {
+        self.handle_with_receipt_policy(request, session, Some, load, publish)
+            .await
+    }
+
+    /// Recheck the partnership after buffering and keep the verified wire
+    /// policy key on both receipts and collection reset hints.
+    pub(crate) async fn handle_with_receipt_policy<'a>(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        session: Option<Session<'_, '_>>,
+        receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
+        load: impl FnOnce(air::SyncOptions) -> Option<Snapshot<'a>>,
+        publish: impl FnOnce(SyncKey, Option<air::Cursor<'a>>) -> bool,
+    ) -> Response<Body> {
         let result = match session {
             _ if !self.enabled => Err(StatusCode::NOT_FOUND),
             None => Err(StatusCode::UNAUTHORIZED),
             Some(_) if request.headers().contains_key(CONTENT_ENCODING) => {
                 Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
             }
-            Some(session) => process(request, session, load, publish).await,
+            Some(session) => process(request, session, receipt_policy, load, publish).await,
         };
         let (status, bytes) = match result {
             Ok(bytes) => (StatusCode::OK, bytes),
@@ -194,6 +213,7 @@ fn check_sync<B>(request: &Request<B>, minimum: ProtocolVersion) -> Result<()> {
 async fn process<'a>(
     mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     session: Session<'_, '_>,
+    receipt_policy: impl FnOnce(PolicyKey) -> Option<PolicyKey>,
     load: impl FnOnce(air::SyncOptions) -> Option<Snapshot<'a>>,
     publish: impl FnOnce(SyncKey, Option<air::Cursor<'a>>) -> bool,
 ) -> Result<Vec<u8>> {
@@ -202,7 +222,7 @@ async fn process<'a>(
     // discover a wipe from trusted telemetry before denying access.
     let key = header(&request, "x-ms-policykey")
         .and_then(|s| provision::parse_policy_key(s).ok())
-        .map_or(PolicyKey(0), |key| key);
+        .unwrap_or(PolicyKey(0));
     let device = session.provisioner;
     match device.verify(key, &session.evidence) {
         Ok(()) => {}
@@ -242,7 +262,7 @@ async fn process<'a>(
         let exchange = Exchange {
             context,
             previous,
-            policy: key,
+            policy: receipt_policy(key).ok_or(DENIED)?,
             version: header(&request, "ms-asprotocolversion").ok_or(BAD)?,
             bytes: &bytes,
         };
@@ -839,7 +859,7 @@ fn received_time(s: &str) -> Result<air::UtcDateTime> {
     .map_err(|_| BAD)
 }
 
-fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
+pub(super) fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
     // AirSyncBase Type, EstimatedDataSize, Truncated and Data. The enrolled
     // store supplies the prefix, so verify its length before publication.
     let [kind, size, truncated, data] = fields(&body.children, 17, [0x06, 0x0c, 0x0d, 0x0b])?;
@@ -852,9 +872,10 @@ fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
         None if truncated => &[],
         None => return Err(BAD),
     };
-    // ItemSnapshot has no trusted S/MIME classification.
+    // ItemSnapshot has no trusted S/MIME classification. Even an explicit
+    // MIMESupport=2 must not override a selected text rendition.
     let mime_allowed = options.mime_support == air::MimeSupport::All
-        && options.body_type != Some(air::BodyType::PlainText);
+        && options.body_type.is_none_or(air::BodyType::is_mime);
     let len = match (inline(kind.ok_or(BAD)?)?, data) {
         ("1", [Node::Text(s)]) if s.len() <= wbxml::MAX_BODY_BYTES && !s.contains('\0') => s.len(),
         ("1", []) => 0,
@@ -864,6 +885,7 @@ fn server_body(body: &Element<'_>, options: air::SyncOptions) -> Result<()> {
     };
     let len = u32::try_from(len).map_err(|_| BAD)?;
     if len as usize > wbxml::MAX_BODY_BYTES
+        || (truncated && len != 0 && options.body_type.is_some_and(air::BodyType::all_or_none))
         || options.truncation_size.is_some_and(|cap| len > cap)
         || size
             .map(decimal)
@@ -903,50 +925,6 @@ fn server_mail(
     Ok(())
 }
 
-fn server_recurrence(recurrence: &Element<'_>) -> Result<()> {
-    // MS-ASCAL Recurrence. Keep each selector on the Calendar code page.
-    let [kind, until, occurrences, interval, days, day, week, month] = fields(
-        &recurrence.children,
-        4,
-        [0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23],
-    )?;
-    if let Some(until) = until {
-        utc(inline(until)?)?;
-        if occurrences.is_some() {
-            return Err(BAD);
-        }
-    }
-    for (field, limit) in [
-        (occurrences, 999),
-        (interval, 999),
-        (days, 127),
-        (day, 31),
-        (week, 5),
-        (month, 12),
-    ] {
-        if let Some(field) = field {
-            if !(1..=limit).contains(&decimal(field)?) {
-                return Err(BAD);
-            }
-        }
-    }
-    let valid = match decimal(kind.ok_or(BAD)?)? {
-        0 => day.is_none() && week.is_none() && month.is_none(),
-        1 => days.is_some() && day.is_none() && week.is_none() && month.is_none(),
-        kind @ (2 | 5) => {
-            days.is_none() && day.is_some() && week.is_none() && month.is_some() == (kind == 5)
-        }
-        kind @ (3 | 6) => {
-            days.is_some() && day.is_none() && week.is_some() && month.is_some() == (kind == 6)
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err(BAD);
-    }
-    Ok(())
-}
-
 fn server_attendees(attendees: &Element<'_>) -> Result<()> {
     if !(1..=500).contains(&attendees.children.len()) {
         return Err(BAD);
@@ -978,40 +956,6 @@ fn server_attendees(attendees: &Element<'_>) -> Result<()> {
     Ok(())
 }
 
-fn server_calendar(nodes: &[Node<'_>], adding: bool, end_time: air::UtcDateTime) -> Result<()> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
-    let [subject, start, end, uid, zone, all_day, recurrence, attendees] =
-        fields(nodes, 4, [0x26, 0x27, 0x12, 0x28, 0x05, 0x06, 0x1b, 0x07])?;
-    let times = calendar_times(
-        start.map(inline).transpose()?,
-        end.map(inline).transpose()?,
-        adding,
-    )?;
-    if times.is_some_and(|(_, actual)| actual != end_time) {
-        return Err(BAD);
-    }
-    for field in [subject, uid].into_iter().flatten() {
-        inline(field)?;
-    }
-    if let Some(zone) = zone {
-        // TimeZone is a base64-encoded 172-byte TIME_ZONE_INFORMATION.
-        if STANDARD.decode(inline(zone)?).map_err(|_| BAD)?.len() != 172 {
-            return Err(BAD);
-        }
-    }
-    if let Some(all_day) = all_day {
-        bit(inline(all_day)?)?;
-    }
-    if let Some(recurrence) = recurrence {
-        server_recurrence(recurrence)?;
-    }
-    if let Some(attendees) = attendees {
-        server_attendees(attendees)?;
-    }
-    Ok(())
-}
-
 impl<'a> ServerChange<'a> {
     fn eligible(
         &self,
@@ -1019,6 +963,7 @@ impl<'a> ServerChange<'a> {
         now: air::UtcDateTime,
         cutoff: Option<air::UtcDateTime>,
         options: air::SyncOptions,
+        budget: &mut calendar::Budget,
     ) -> Result<bool> {
         let nodes = match self.command {
             ServerCommand::Add(fields) | ServerCommand::Change(fields) => fields,
@@ -1034,9 +979,7 @@ impl<'a> ServerChange<'a> {
                 Ok(received <= now && cutoff.is_none_or(|start| received >= start))
             }
             (CollectionClass::Calendar, Some(end)) => {
-                server_calendar(nodes, adding, end).map_err(|_| UNAVAILABLE)?;
-                // An ongoing or future event still overlaps the calendar window.
-                Ok(cutoff.is_none_or(|start| end > start))
+                calendar::eligible(nodes, adding, end, cutoff, budget).map_err(|_| UNAVAILABLE)
             }
             (CollectionClass::Contacts, None) => {
                 // FirstName, LastName, Email1Address, MobilePhoneNumber, CompanyName.
@@ -1077,6 +1020,7 @@ impl<'a> ItemSnapshot<'a> {
     ) -> Result<BTreeMap<&'a str, bool>> {
         let mut server = BTreeMap::new();
         let cutoff = options.filter_type.cutoff(self.now);
+        let mut budget = calendar::Budget::default();
         for change in &self.changes {
             let target = change.server_id;
             let live = match change.command {
@@ -1087,7 +1031,13 @@ impl<'a> ItemSnapshot<'a> {
                 return Err(UNAVAILABLE);
             }
             // Validate pending data again, preserving eligibility for paged server wins.
-            let eligible = change.eligible(self.collection.class, self.now, cutoff, options)?;
+            let eligible = change.eligible(
+                self.collection.class,
+                self.now,
+                cutoff,
+                options,
+                &mut budget,
+            )?;
             if server.insert(target, eligible || continuing).is_some() {
                 return Err(UNAVAILABLE);
             }
@@ -1360,6 +1310,8 @@ fn encode_page(id: &str, snapshot: &Snapshot<'_>, page: &air::Page<'_>) -> Resul
 
 #[cfg(test)]
 mod tests {
+    mod offline_replay;
+
     use super::*;
     use crate::eas_command_adapter::{self as command, SyncState};
     use setjoin_http_wire::eas_folder_sync as folder;
@@ -1458,6 +1410,7 @@ mod tests {
         foreign: AtomicBool,
         mail: Vec<Node<'static>>,
         event: Vec<Node<'static>>,
+        calendar_change: Option<Vec<Node<'static>>>,
         now: air::UtcDateTime,
     }
 
@@ -1517,11 +1470,20 @@ mod tests {
                 }
                 changes.push(last);
             } else if class == CollectionClass::Calendar && request.sync_key != SyncKey(0) {
-                changes.push(ServerChange {
-                    server_id: "shared",
-                    command: ServerCommand::Add(&self.event),
-                    filter_time: Some(self.now),
-                });
+                if state.items.get(id).and_then(|r| r.continuation).is_none() {
+                    changes.push(ServerChange {
+                        server_id: "shared",
+                        command: ServerCommand::Add(&self.event),
+                        filter_time: Some(self.now),
+                    });
+                }
+                if let Some(fields) = &self.calendar_change {
+                    changes.push(ServerChange {
+                        server_id: "other",
+                        command: ServerCommand::Change(fields),
+                        filter_time: Some(utc("20261201T100000Z").ok()?),
+                    });
+                }
             }
             let mut server_ids = BTreeSet::from(["shared", "other"]);
             let mut receipts = BTreeMap::new();
@@ -1583,6 +1545,17 @@ mod tests {
     }
 
     fn fixture() -> TestResult<(Arc<Store>, SyncContext)> {
+        fixture_with_mail(vec![node(2, 0x14, vec![Node::Text("server")])])
+    }
+
+    fn fixture_with_mail(mail: Vec<Node<'static>>) -> TestResult<(Arc<Store>, SyncContext)> {
+        fixture_with_fields(mail, None)
+    }
+
+    fn fixture_with_fields(
+        mail: Vec<Node<'static>>,
+        calendar_change: Option<Vec<Node<'static>>>,
+    ) -> TestResult<(Arc<Store>, SyncContext)> {
         let mut enrollment = 0;
         let store = Arc::new(Store {
             state: Mutex::new(SyncState::enroll(OWNER, &mut enrollment).map_err(diagnostic)?),
@@ -1590,11 +1563,12 @@ mod tests {
             writes: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
-            mail: vec![node(2, 0x14, vec![Node::Text("server")])],
+            mail,
             event: vec![
                 node(4, 0x27, vec![Node::Text("20261227T230000Z")]),
                 node(4, 0x12, vec![Node::Text("20261228T000000Z")]),
             ],
+            calendar_change,
             now: utc("20261228T000000Z").map_err(diagnostic)?,
         });
         let context = SyncContext {
@@ -2573,7 +2547,13 @@ mod tests {
                     filter_time: Some(now),
                 };
                 assert_eq!(
-                    change.eligible(CollectionClass::Mail, now, None, options),
+                    change.eligible(
+                        CollectionClass::Mail,
+                        now,
+                        None,
+                        options,
+                        &mut Default::default()
+                    ),
                     Ok(true)
                 );
             }
@@ -2729,9 +2709,87 @@ mod tests {
         assert_eq!(server_body(&body("0"), options), Err(BAD));
         options.body_type = Some(air::BodyType::PlainText);
         assert_eq!(server_body(&body("1"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::CompletePlainText);
+        assert_eq!(server_body(&body("1"), options), Err(BAD));
+        options.body_type = Some(air::BodyType::CompleteMime);
+        assert_eq!(server_body(&body("1"), options), Ok(()));
         options.body_type = Some(air::BodyType::Mime);
         options.mime_support = air::MimeSupport::SmimeOnly;
         assert_eq!(server_body(&body("1"), options), Err(BAD));
+    }
+
+    #[tokio::test]
+    async fn enrolled_all_or_none_checks_payload_before_committing_writes_or_keys() -> TestResult {
+        let text = Node::Text("é");
+        let raw = Node::Opaque(b"\0\xff");
+        for (requested, kind, truncated, payload, status) in [
+            ("1", "1", "0", Some(text.clone()), 200),
+            ("1", "1", "1", Some(text), 503),
+            ("1", "1", "1", None, 200),
+            ("1", "4", "0", Some(raw.clone()), 503),
+            ("4", "4", "0", Some(raw.clone()), 200),
+            ("4", "4", "1", Some(raw), 503),
+            ("4", "4", "1", Some(Node::Opaque(b"")), 200),
+            ("4", "4", "1", None, 200),
+            ("4", "1", "1", Some(Node::Text("a")), 503),
+        ] {
+            let mut fields = vec![
+                property(17, 6, kind),
+                property(17, 12, if truncated == "1" { "3" } else { "2" }),
+                property(17, 13, truncated),
+            ];
+            if let Some(data) = payload {
+                fields.push(node(17, 11, vec![data]));
+            }
+            let (store, ctx) = fixture_with_mail(vec![node(17, 10, fields)])?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, "in").await?;
+            let preference = node(
+                17,
+                5,
+                vec![
+                    property(17, 6, requested),
+                    property(17, 7, "2"),
+                    property(17, 8, "1"),
+                ],
+            );
+            let options = node(0, OPTIONS, vec![value(0x22, "2"), preference]);
+            let write = node(0, COMMANDS, vec![mark_read("other")]);
+            let request = batch("in", key, vec![options, write])?;
+            let reply = run(&ctx, "in", request.clone(), status).await?;
+            let committed = usize::from(status == 200);
+            assert_eq!(checkpoint(&ctx)?.item_key("in").0, key.0 + committed as u64);
+            assert_eq!(run(&ctx, "in", request, status).await?, reply);
+            assert_eq!(store.writes.load(Ordering::SeqCst), committed);
+            assert_eq!(checkpoint(&ctx)?.high_water().0, key.0 + committed as u64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_or_none_still_checks_truncated_bodies_without_an_estimate_or_cap() {
+        for (kind, requested, payload) in [
+            ("1", air::BodyType::CompletePlainText, Node::Text("x")),
+            ("4", air::BodyType::CompleteMime, Node::Opaque(b"x")),
+        ] {
+            let body = Element {
+                page: 17,
+                tag: 10,
+                children: vec![
+                    property(17, 6, kind),
+                    property(17, 13, "1"),
+                    node(17, 11, vec![payload]),
+                ],
+            };
+            let mut options = air::SyncOptions {
+                body_type: Some(requested),
+                mime_support: air::MimeSupport::All,
+                ..Default::default()
+            };
+            assert_eq!(server_body(&body, options), Err(BAD));
+            options.body_type = None;
+            assert_eq!(server_body(&body, options), Ok(()));
+        }
     }
 
     #[test]
@@ -2801,7 +2859,13 @@ mod tests {
                     filter_time,
                 };
                 assert_eq!(
-                    change.eligible(class, now, None, air::SyncOptions::default()),
+                    change.eligible(
+                        class,
+                        now,
+                        None,
+                        air::SyncOptions::default(),
+                        &mut Default::default()
+                    ),
                     Ok(true)
                 );
                 let extra = vec![node(0, COMMANDS, vec![change.encode()])];
@@ -2895,7 +2959,10 @@ mod tests {
                 command: ServerCommand::Change(&fields),
                 filter_time,
             };
-            assert_eq!(change.eligible(class, now, None, options), Err(UNAVAILABLE));
+            assert_eq!(
+                change.eligible(class, now, None, options, &mut Default::default()),
+                Err(UNAVAILABLE)
+            );
         }
         Ok(())
     }
@@ -2918,12 +2985,16 @@ mod tests {
         }
         let now = utc("20261228T000000Z").map_err(diagnostic)?;
         let cutoff = air::FilterType::TwoWeeks.cutoff(now);
-        let fields = [node(4, 0x26, vec![Node::Text("event")])];
         for (end, visible) in [
             ("20261214T000000Z", false),
             ("20261214T000001Z", true),
             ("20270101T000000Z", true),
         ] {
+            let fields = [
+                property(4, 0x26, "event"),
+                property(4, 0x27, "20261213T230000Z"),
+                property(4, 0x12, end),
+            ];
             let change = ServerChange {
                 server_id: "event",
                 command: ServerCommand::Change(&fields),
@@ -2934,11 +3005,728 @@ mod tests {
                     CollectionClass::Calendar,
                     now,
                     cutoff,
-                    air::SyncOptions::default()
+                    air::SyncOptions::default(),
+                    &mut Default::default(),
                 ),
                 Ok(visible)
             );
         }
+        Ok(())
+    }
+
+    mod calendar_recurrence;
+
+    // MS-ASCMD Calendar FilterType 4 and MS-ASCAL Recurrence/Exceptions.
+    // 1, 8 and 15 December 2026 are Tuesdays. The end of the first
+    // appointment remains the trusted wire value for the whole series.
+    fn tuesdays(bound: Node<'static>) -> Vec<Node<'static>> {
+        vec![
+            property(4, 0x27, "20261201T090000Z"),
+            property(4, 0x12, "20261201T100000Z"),
+            node(
+                4,
+                0x1b,
+                vec![property(4, 0x1c, "1"), property(4, 0x20, "4"), bound],
+            ),
+        ]
+    }
+
+    fn cancelled(original: &'static str) -> Node<'static> {
+        node(
+            4,
+            0x13,
+            vec![property(4, 0x16, original), property(4, 0x15, "1")],
+        )
+    }
+
+    fn moved(original: &'static str, start: &'static str, end: &'static str) -> Node<'static> {
+        node(
+            4,
+            0x13,
+            vec![
+                property(4, 0x16, original),
+                property(4, 0x15, "0"),
+                property(4, 0x27, start),
+                property(4, 0x12, end),
+            ],
+        )
+    }
+
+    fn calendar_visible(data: &[Node<'_>], end: &str, now: &str) -> Result<bool> {
+        let now = utc(now)?;
+        let options = air::SyncOptions {
+            filter_type: air::FilterType::TwoWeeks,
+            ..Default::default()
+        };
+        let change = ServerChange {
+            server_id: "series",
+            command: ServerCommand::Add(data),
+            filter_time: Some(utc(end)?),
+        };
+        change.eligible(
+            CollectionClass::Calendar,
+            now,
+            options.filter_type.cutoff(now),
+            options,
+            &mut Default::default(),
+        )
+    }
+
+    #[test]
+    fn calendar_series_compares_last_live_end_and_keeps_the_master_end() {
+        let end = "20261201T100000Z";
+        for bound in [
+            property(4, 0x1e, "3"),
+            property(4, 0x1d, "20261215T090000Z"),
+        ] {
+            let fields = tuesdays(bound);
+            for (now, expected) in [
+                ("20261228T000000Z", true),
+                ("20261229T095959Z", true),
+                ("20261229T100000Z", false),
+                ("20261229T100001Z", false),
+            ] {
+                assert_eq!(calendar_visible(&fields, end, now), Ok(expected));
+                assert_eq!(
+                    calendar_visible(&fields, "20261215T100000Z", now),
+                    Err(UNAVAILABLE)
+                );
+            }
+        }
+        let expired = tuesdays(property(4, 0x1d, "20261215T085959Z"));
+        assert_eq!(
+            calendar_visible(&expired, end, "20261228T000000Z"),
+            Ok(false)
+        );
+        let fortnightly = tuesdays(property(4, 0x1f, "2"));
+        assert_eq!(
+            calendar_visible(&fortnightly, end, "20261228T000000Z"),
+            Ok(true)
+        );
+        // The bounded scan must never report a negative for a truncated series.
+        assert_eq!(
+            calendar_visible(&fortnightly, end, "20381228T000000Z"),
+            Err(UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn calendar_series_overrides_replace_originals_and_do_not_extend_count() {
+        let last = "20261215T090000Z";
+        let earlier = "20261208T090000Z";
+        for (edits, visible) in [
+            (vec![cancelled(last)], false),
+            (
+                vec![
+                    cancelled("20261201T090000Z"),
+                    cancelled(earlier),
+                    cancelled(last),
+                ],
+                false,
+            ),
+            (
+                vec![moved(last, "20261212T160000Z", "20261212T170000Z")],
+                false,
+            ),
+            (
+                vec![moved(last, "20261213T230000Z", "20261214T000000Z")],
+                false,
+            ),
+            (
+                vec![moved(last, "20261213T230000Z", "20261214T000001Z")],
+                true,
+            ),
+            (
+                vec![
+                    cancelled(last),
+                    moved(earlier, "20270101T120000Z", "20270101T130000Z"),
+                ],
+                true,
+            ),
+            (
+                vec![node(
+                    4,
+                    0x13,
+                    vec![property(4, 0x16, last), property(4, 0x26, "new title")],
+                )],
+                true,
+            ),
+        ] {
+            let mut data = tuesdays(property(4, 0x1e, "3"));
+            data.push(node(4, 0x14, edits));
+            assert_eq!(
+                calendar_visible(&data, "20261201T100000Z", "20261228T000000Z"),
+                Ok(visible)
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_series_rejects_partial_duplicate_or_unmatched_exceptions_even_outside_window() {
+        let last = "20261215T090000Z";
+        for edits in [
+            vec![],
+            vec![cancelled(last); 2],
+            vec![cancelled(last); 129],
+            vec![cancelled("20261222T090000Z")],
+            vec![cancelled("20261208T090001Z")],
+            vec![moved(last, "20261208T090000Z", "20261208T100000Z")],
+            vec![moved(last, "20261208T100000Z", "20261208T100000Z")],
+            vec![node(
+                4,
+                0x13,
+                vec![property(4, 0x16, last), property(4, 0x27, last)],
+            )],
+            vec![node(
+                4,
+                0x13,
+                vec![
+                    property(4, 0x16, last),
+                    property(4, 0x15, "1"),
+                    property(4, 0x26, "conflicting"),
+                ],
+            )],
+            vec![node(
+                4,
+                0x13,
+                vec![property(4, 0x16, last), property(4, 0x15, "2")],
+            )],
+            vec![node(4, 0x13, vec![property(4, 0x15, "1")])],
+            vec![node(2, 0x13, vec![property(4, 0x16, last)])],
+            vec![Node::Text(last)],
+        ] {
+            let mut data = tuesdays(property(4, 0x1e, "3"));
+            data.push(node(4, 0x14, edits));
+            for now in ["20261201T090000Z", "20270131T000000Z"] {
+                assert_eq!(
+                    calendar_visible(&data, "20261201T100000Z", now),
+                    Err(UNAVAILABLE)
+                );
+            }
+        }
+        let mut orphan = tuesdays(property(4, 0x1e, "3"));
+        orphan.pop();
+        orphan.push(node(4, 0x14, vec![cancelled(last)]));
+        assert_eq!(
+            calendar_visible(&orphan, "20261201T100000Z", "20261228T000000Z"),
+            Err(UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn calendar_series_requires_a_matching_first_start_and_complete_bounded_expansion() {
+        for selectors in [
+            vec![(0x1c, "1"), (0x20, "2"), (0x1e, "3")],
+            vec![(0x1c, "1"), (0x20, "128")],
+            vec![
+                (0x1c, "1"),
+                (0x20, "4"),
+                (0x1e, "3"),
+                (0x1d, "20261215T090000Z"),
+            ],
+            vec![(0x1c, "0"), (0x1e, "0")],
+            vec![(0x1c, "0"), (0x1e, "1000")],
+            vec![(0x1c, "0"), (0x1d, "20261130T090000Z")],
+            vec![(0x1c, "0"), (0x1d, "20991215T090000Z")],
+            vec![(0x1c, "0"), (0x1f, "999"), (0x1e, "999")],
+        ] {
+            let fields = [
+                property(4, 0x27, "20261201T090000Z"),
+                property(4, 0x12, "20261201T100000Z"),
+                node(
+                    4,
+                    0x1b,
+                    selectors
+                        .into_iter()
+                        .map(|(tag, value)| property(4, tag, value))
+                        .collect(),
+                ),
+            ];
+            assert_eq!(
+                calendar_visible(&fields, "20261201T100000Z", "20261201T090000Z"),
+                Err(UNAVAILABLE)
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_series_maps_daily_monthly_relative_and_yearly_selectors() {
+        for (selectors, final_end_plus_two_weeks) in [
+            (vec![(0x1c, "0"), (0x1f, "2")], "20261217T100000Z"),
+            (vec![(0x1c, "0"), (0x20, "4")], "20261222T100000Z"),
+            (vec![(0x1c, "2"), (0x21, "1")], "20270115T100000Z"),
+            (
+                vec![(0x1c, "3"), (0x20, "4"), (0x22, "1")],
+                "20270119T100000Z",
+            ),
+            (
+                vec![(0x1c, "5"), (0x21, "1"), (0x23, "12")],
+                "20271215T100000Z",
+            ),
+            (
+                vec![(0x1c, "6"), (0x20, "4"), (0x22, "1"), (0x23, "12")],
+                "20271221T100000Z",
+            ),
+        ] {
+            let mut rule = vec![property(4, 0x1e, "2")];
+            rule.extend(
+                selectors
+                    .into_iter()
+                    .map(|(tag, value)| property(4, tag, value)),
+            );
+            let fields = [
+                property(4, 0x27, "20261201T090000Z"),
+                property(4, 0x12, "20261201T100000Z"),
+                node(4, 0x1b, rule),
+            ];
+            let earlier = final_end_plus_two_weeks.replace("T100000", "T095959");
+            assert_eq!(
+                calendar_visible(&fields, "20261201T100000Z", &earlier),
+                Ok(true)
+            );
+            assert_eq!(
+                calendar_visible(&fields, "20261201T100000Z", final_end_plus_two_weeks),
+                Ok(false)
+            );
+        }
+    }
+
+    fn eastern_zone() -> [u8; 172] {
+        let mut zone = [0; 172];
+        // UTC = local + 300 minutes in standard time, +240 in daylight.
+        zone[..4].copy_from_slice(&300i32.to_le_bytes());
+        zone[168..].copy_from_slice(&(-60i32).to_le_bytes());
+        for (offset, month, week) in [(68, 11u16, 1u16), (152, 3, 2)] {
+            // Relative SYSTEMTIME. Sundays at 02:00, first in November
+            // and second in March. No localized display name is needed.
+            zone[offset + 2..offset + 4].copy_from_slice(&month.to_le_bytes());
+            zone[offset + 6..offset + 8].copy_from_slice(&week.to_le_bytes());
+            zone[offset + 8..offset + 10].copy_from_slice(&2u16.to_le_bytes());
+        }
+        zone
+    }
+
+    fn zoned_weekly(
+        start: &str,
+        end: &str,
+        weekdays: &str,
+        all_day: &str,
+        zone: &[u8; 172],
+        now: &str,
+    ) -> Result<bool> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let zone = STANDARD.encode(zone);
+        let data = [
+            property(4, 0x05, &zone),
+            property(4, 0x06, all_day),
+            property(4, 0x27, start),
+            property(4, 0x12, end),
+            node(
+                4,
+                0x1b,
+                vec![
+                    property(4, 0x1c, "1"),
+                    property(4, 0x20, weekdays),
+                    property(4, 0x1e, "2"),
+                ],
+            ),
+        ];
+        calendar_visible(&data, end, now)
+    }
+
+    #[test]
+    fn calendar_series_uses_the_encoded_wall_clock_across_both_dst_transitions() {
+        let eastern = eastern_zone();
+        // The second 09:00-10:00 New York meeting ends an hour earlier
+        // in UTC in March, an hour later in November. Sunday 8 March is 23h.
+        for (start, end, mask, all_day, before, exact) in [
+            (
+                "20260303T140000Z",
+                "20260303T150000Z",
+                "4",
+                "0",
+                "20260324T135959Z",
+                "20260324T140000Z",
+            ),
+            (
+                "20261027T130000Z",
+                "20261027T140000Z",
+                "4",
+                "0",
+                "20261117T145959Z",
+                "20261117T150000Z",
+            ),
+            (
+                "20260301T050000Z",
+                "20260302T050000Z",
+                "1",
+                "1",
+                "20260323T035959Z",
+                "20260323T040000Z",
+            ),
+        ] {
+            assert_eq!(
+                zoned_weekly(start, end, mask, all_day, &eastern, before),
+                Ok(true)
+            );
+            assert_eq!(
+                zoned_weekly(start, end, mask, all_day, &eastern, exact),
+                Ok(false)
+            );
+        }
+        // 23:00 UTC on Monday is Tuesday in UTC+05:30.
+        let mut fixed = [0; 172];
+        fixed[..4].copy_from_slice(&(-330i32).to_le_bytes());
+        assert_eq!(
+            zoned_weekly(
+                "20261130T230000Z",
+                "20261201T000000Z",
+                "4",
+                "0",
+                &fixed,
+                "20261221T235959Z"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            zoned_weekly(
+                "20261130T230000Z",
+                "20261201T000000Z",
+                "4",
+                "0",
+                &fixed,
+                "20261222T000000Z"
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn calendar_series_refuses_unresolved_zones_gaps_and_folds() {
+        for (start, end) in [
+            ("20260301T073000Z", "20260301T083000Z"),
+            ("20261025T053000Z", "20261025T063000Z"),
+            ("20260301T063000Z", "20260301T073000Z"),
+        ] {
+            assert_eq!(
+                zoned_weekly(start, end, "1", "0", &eastern_zone(), start),
+                Err(UNAVAILABLE)
+            );
+        }
+        for (index, value) in [(68, 1), (70, 13), (154, 0), (158, 6), (160, 24), (166, 1)] {
+            let mut zone = eastern_zone();
+            zone[index] = value;
+            assert_eq!(
+                zoned_weekly(
+                    "20260303T140000Z",
+                    "20260303T150000Z",
+                    "4",
+                    "0",
+                    &zone,
+                    "20260324T140000Z"
+                ),
+                Err(UNAVAILABLE)
+            );
+        }
+        let mut zone = eastern_zone();
+        zone[168..].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert_eq!(
+            zoned_weekly(
+                "20260303T140000Z",
+                "20260303T150000Z",
+                "4",
+                "0",
+                &zone,
+                "20260324T140000Z"
+            ),
+            Err(UNAVAILABLE)
+        );
+    }
+
+    fn server_event<'a>(tag: u8, id: &'a str, fields: &[Node<'a>]) -> Node<'a> {
+        node(
+            0,
+            tag,
+            vec![
+                value(SERVER_ID, id),
+                node(0, APPLICATION_DATA, fields.to_vec()),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn enrolled_calendar_filter_sends_the_unchanged_live_master_and_replays_once(
+    ) -> TestResult {
+        for (edits, live) in [
+            (vec![], true),
+            (vec![cancelled("20261215T090000Z")], false),
+            (
+                vec![
+                    cancelled("20261215T090000Z"),
+                    moved("20261201T090000Z", "20261214T150000Z", "20261214T160000Z"),
+                ],
+                true,
+            ),
+        ] {
+            let mut series = tuesdays(property(4, 0x1e, "3"));
+            if !edits.is_empty() {
+                series.push(node(4, 0x14, edits));
+            }
+            let (store, ctx) = fixture_with_fields(vec![], Some(series.clone()))?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, "cal").await?;
+            let request = batch("cal", key, vec![node(0, OPTIONS, vec![value(0x18, "4")])])?;
+            let mut expected = vec![server_event(ADD, "shared", &store.event)];
+            if live {
+                expected.push(server_event(CHANGE, "other", &series));
+            }
+            let next = SyncKey(key.0 + 1);
+            let reply = run(&ctx, "cal", request.clone(), 200).await?;
+            assert_eq!(
+                reply,
+                encode("cal", next, "1", vec![node(0, COMMANDS, expected)]).map_err(diagnostic)?
+            );
+            let loads = store.loads.load(Ordering::SeqCst);
+            assert_eq!(run(&ctx, "cal", request, 200).await?, reply);
+            assert_eq!(store.loads.load(Ordering::SeqCst), loads);
+            assert_eq!(checkpoint(&ctx)?.item_key("cal"), next);
+            assert_eq!(checkpoint(&ctx)?.high_water(), next);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enrolled_calendar_unproven_late_delta_prevents_writes_and_key_advancement(
+    ) -> TestResult {
+        let mut orphan = tuesdays(property(4, 0x1e, "3"));
+        orphan.push(node(4, 0x14, vec![cancelled("20261222T090000Z")]));
+        for invalid in [
+            orphan,
+            vec![property(4, 0x26, "sparse")],
+            vec![
+                property(4, 0x06, "1"),
+                property(4, 0x27, "20261201T000000Z"),
+                property(4, 0x12, "20261201T100000Z"),
+            ],
+            vec![
+                property(4, 0x27, "20261201T090000Z"),
+                property(4, 0x12, "20261201T100001Z"),
+            ],
+        ] {
+            let (store, ctx) = fixture_with_fields(vec![], Some(invalid))?;
+            hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+            let key = initialize(&ctx, "cal").await?;
+            let write = add(vec![
+                property(4, 0x27, "20270101T090000Z"),
+                property(4, 0x12, "20270101T100000Z"),
+            ]);
+            let request = batch(
+                "cal",
+                key,
+                vec![
+                    value(WINDOW_SIZE, "1"),
+                    node(0, OPTIONS, vec![value(0x18, "4")]),
+                    node(0, COMMANDS, vec![write]),
+                ],
+            )?;
+            let loads = store.loads.load(Ordering::SeqCst);
+            for retry in 1..=2 {
+                run(&ctx, "cal", request.clone(), 503).await?;
+                assert_eq!(store.loads.load(Ordering::SeqCst), loads + retry);
+                assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+                assert_eq!(checkpoint(&ctx)?.high_water(), key);
+                assert_eq!(checkpoint(&ctx)?.item_key("cal"), key);
+            }
+            // The previous successful exchange is still replayable.
+            let baseline = batch("cal", SyncKey(0), vec![])?;
+            assert_eq!(
+                run(&ctx, "cal", baseline, 200).await?,
+                encode("cal", key, "1", vec![]).map_err(diagnostic)?
+            );
+            assert_eq!(store.loads.load(Ordering::SeqCst), loads + 2);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enrolled_unfiltered_calendar_pages_preserve_sparse_changes_and_order() -> TestResult {
+        let sparse = vec![property(4, 0x26, "title only")];
+        let (store, ctx) = fixture_with_fields(vec![], Some(sparse.clone()))?;
+        hierarchy(&ctx, SyncKey(0), FOLDERS).await?;
+        let first = initialize(&ctx, "cal").await?;
+        let second = SyncKey(first.0 + 1);
+        let last = SyncKey(first.0 + 2);
+        let request = |key| batch("cal", key, vec![value(WINDOW_SIZE, "1")]);
+        let first_reply = run(&ctx, "cal", request(first)?, 200).await?;
+        let shared = server_event(ADD, "shared", &store.event);
+        assert_eq!(
+            first_reply,
+            encode(
+                "cal",
+                second,
+                "1",
+                vec![
+                    node(0, MORE_AVAILABLE, vec![]),
+                    node(0, COMMANDS, vec![shared])
+                ]
+            )
+            .map_err(diagnostic)?
+        );
+        assert_eq!(run(&ctx, "cal", request(first)?, 200).await?, first_reply);
+        let second_reply = run(&ctx, "cal", request(second)?, 200).await?;
+        let other = server_event(CHANGE, "other", &sparse);
+        assert_eq!(
+            second_reply,
+            encode("cal", last, "1", vec![node(0, COMMANDS, vec![other])]).map_err(diagnostic)?
+        );
+        assert_eq!(run(&ctx, "cal", request(second)?, 200).await?, second_reply);
+        assert_eq!(checkpoint(&ctx)?.item_key("cal"), last);
+        assert_eq!(checkpoint(&ctx)?.high_water(), last);
+        assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unfiltered_all_day_events_require_local_midnight_without_expansion() -> TestResult {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let zone = STANDARD.encode(eastern_zone());
+        // The spring transition puts the two local midnights 23 hours apart.
+        for (start, end, expected) in [
+            ("20260308T050000Z", "20260309T040000Z", Ok(true)),
+            ("20260308T040000Z", "20260309T040000Z", Err(BAD)),
+            ("20260308T050000Z", "20260309T050000Z", Err(BAD)),
+        ] {
+            let mut fields = vec![
+                property(4, 0x05, &zone),
+                property(4, 0x06, "1"),
+                property(4, 0x27, start),
+                property(4, 0x12, end),
+            ];
+            let master_end = utc(end).map_err(diagnostic)?;
+            let check = |data: &[Node<'_>]| {
+                calendar::eligible(data, true, master_end, None, &mut Default::default())
+            };
+            assert_eq!(check(&fields), expected);
+            fields.push(node(4, 0x1b, vec![property(4, 0x1c, "0")]));
+            assert_eq!(check(&fields), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_series_enforces_all_day_boundaries_on_moved_exceptions() {
+        for (start, end, expected) in [
+            ("20261215T000000Z", "20261216T000000Z", Ok(true)),
+            ("20261215T010000Z", "20261216T000000Z", Err(UNAVAILABLE)),
+            ("20261215T000000Z", "20261216T010000Z", Err(UNAVAILABLE)),
+        ] {
+            let fields = [
+                property(4, 0x06, "1"),
+                property(4, 0x27, "20261201T000000Z"),
+                property(4, 0x12, "20261202T000000Z"),
+                node(
+                    4,
+                    0x1b,
+                    vec![property(4, 0x1c, "0"), property(4, 0x1e, "1")],
+                ),
+                node(4, 0x14, vec![moved("20261201T000000Z", start, end)]),
+            ];
+            assert_eq!(
+                calendar_visible(&fields, "20261202T000000Z", "20261228T000000Z"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_series_caps_distinct_exceptions_before_filtering() {
+        use jiff::{civil::date, ToSpan};
+        let dates: Vec<_> = date(2026, 12, 1)
+            .series(1.day())
+            .take(129)
+            .map(|day| day.strftime("%Y%m%dT090000Z").to_string())
+            .collect();
+        for (count, expected) in [(128, Ok(true)), (129, Err(UNAVAILABLE))] {
+            let edits = dates
+                .iter()
+                .take(count)
+                .map(|original| {
+                    node(
+                        4,
+                        0x13,
+                        vec![property(4, 0x16, original), property(4, 0x15, "1")],
+                    )
+                })
+                .collect();
+            let fields = [
+                property(4, 0x27, "20261201T090000Z"),
+                property(4, 0x12, "20261201T100000Z"),
+                node(
+                    4,
+                    0x1b,
+                    vec![property(4, 0x1c, "0"), property(4, 0x1e, "129")],
+                ),
+                node(4, 0x14, edits),
+            ];
+            assert_eq!(
+                calendar_visible(&fields, "20261201T100000Z", "20261228T000000Z"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_series_charges_the_entire_expired_suffix_to_one_budget() -> TestResult {
+        // For the first day in December each year, the depth guard charges
+        // 11 comparisons per day over 2026..=2036. 22 such rules fit its
+        // million-step limit. The 23rd fails even with a one-item page.
+        let data = [
+            property(4, 0x27, "20261201T090000Z"),
+            property(4, 0x12, "20261201T100000Z"),
+            node(
+                4,
+                0x1b,
+                vec![
+                    property(4, 0x1c, "6"),
+                    property(4, 0x1e, "10"),
+                    property(4, 0x20, "127"),
+                    property(4, 0x22, "1"),
+                    property(4, 0x23, "12"),
+                ],
+            ),
+        ];
+        let ids: Vec<_> = (1..=23).map(|i| i.to_string()).collect();
+        let end = utc("20261201T100000Z").map_err(diagnostic)?;
+        let mut snapshot = ItemSnapshot {
+            collection: sync::Collection {
+                binding: OWNER,
+                collection_id: "cal",
+                class: CollectionClass::Calendar,
+                server_ids: ids.iter().map(String::as_str).collect(),
+                receipts: BTreeMap::new(),
+            },
+            changes: ids
+                .iter()
+                .map(|id| ServerChange {
+                    server_id: id,
+                    command: ServerCommand::Add(&data),
+                    filter_time: Some(end),
+                })
+                .collect(),
+            now: utc("20400101T000000Z").map_err(diagnostic)?,
+        };
+        let options = air::SyncOptions {
+            filter_type: air::FilterType::TwoWeeks,
+            window_size: 1,
+            ..Default::default()
+        };
+        assert_eq!(snapshot.server_changes(options, false), Err(UNAVAILABLE));
+        snapshot.changes.pop();
+        let checked = snapshot
+            .server_changes(options, false)
+            .map_err(diagnostic)?;
+        assert_eq!(checked.len(), 22);
+        assert!(checked.values().all(|sent| !sent));
         Ok(())
     }
 

@@ -27,7 +27,9 @@ export interface DelegateScope {
 // null is a confirmed empty grant. Missing or unrelated evidence stays unknown.
 export function previewDelegate(calendarId: string, scope?: DelegateScope | null) {
 	if (scope === null) return null;
-	if (!scope || !calendarId.trim() || scope.calendarId !== calendarId || !scope.email.trim() ||
+	if (!scope || typeof calendarId !== 'string' || !calendarId.trim() || scope.calendarId !== calendarId ||
+		typeof scope.email !== 'string' || !scope.email.trim() ||
+		!['free_busy', 'limited_details', 'read', 'write', 'delegate'].includes(scope.role) ||
 		typeof scope.canRespondOnBehalf !== 'boolean' || typeof scope.canViewPrivate !== 'boolean') {
 		return undefined;
 	}
@@ -42,10 +44,10 @@ type Expansion = {
 
 // Accept iCalendar DATE / UTC DATE-TIME and ISO instants. Keep dates distinct from midnight.
 function canonical(value: string): string | null {
-	if (!value || value.length > 32) return null;
+	if (typeof value !== 'string' || value.length > 32) return null;
 	const iso = value
-		.replace(/^(\d{4})(\d{2})(\d{2})(?=T|$)/, '$1-$2-$3')
-		.replace(/T(\d{2})(\d{2})(\d{2})Z$/, 'T$1:$2:$3Z');
+		.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
+		.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, '$1-$2-$3T$4:$5:$6Z');
 	if (!/^\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.test(iso)) {
 		return null;
 	}
@@ -98,7 +100,8 @@ function expand(series: Series): Expansion {
 	const unsupported = { starts, state: 'unsupported' } as const;
 	const first = canonical(series.start);
 	// Named-zone recurrences need server expansion across DST transitions.
-	if (!first || !series.recurrenceRule || (series.timeZone && series.timeZone !== 'UTC')) {
+	if (!first || typeof series.recurrenceRule !== 'string' || !series.recurrenceRule ||
+		(series.timeZone && series.timeZone !== 'UTC')) {
 		return unsupported;
 	}
 	const rule = previewRule(series.recurrenceRule, first);
@@ -150,30 +153,34 @@ function expand(series: Series): Expansion {
 export function previewRecurrence(series: Series, overrides: readonly RecurrenceOverride[]) {
 	const { starts, state, until } = expand(series);
 	const last = Array.from(starts).at(-1);
-	const uid = series.uid?.trim() ? series.uid : null;
+	const uid = typeof series.uid === 'string' && series.uid.trim() ? series.uid : null;
 	const counts = new Map<string, number>();
-	const rows = overrides.map((row) => {
-		const id = canonical(row.recurrenceId ?? '');
-		const key = row.uid?.trim() && row.recurrenceId?.trim()
-			? JSON.stringify([row.uid, id ?? row.recurrenceId])
+	const rows = overrides.map((input) => {
+		const row: RecurrenceOverride = input ?? {};
+		const recurrenceId = typeof row.recurrenceId === 'string' ? row.recurrenceId : undefined;
+		const id = canonical(recurrenceId ?? '');
+		const key = typeof row.uid === 'string' && row.uid.trim() && recurrenceId?.trim()
+			? JSON.stringify([row.uid, id ?? recurrenceId])
 			: null;
 		if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
-		return { row, id, key };
+		return { row, recurrenceId, id, key };
 	});
-	const exceptions = rows.map(({ row, id, key }, index) => {
+	const exceptions = rows.map(({ row, recurrenceId, id, key }, index) => {
 		const duplicate = key !== null && (counts.get(key) ?? 0) > 1;
 		let match: 'orphan' | 'unchecked' | 'matched' = 'orphan';
-		if (uid && row.uid === uid && row.recurrenceId?.trim()) {
+		if (uid && row.uid === uid && key) {
 			if (id && starts.has(id)) match = 'matched';
 			else if (state === 'unsupported' || (state === 'limited' && id && last &&
 				id.length === last.length && id > last && (!until || id <= until))) {
 				match = 'unchecked';
 			}
 		}
-		const cancelled = row.status?.toLowerCase() === 'cancelled';
+		const invalidStatus = row.status != null && typeof row.status !== 'string';
+		if (invalidStatus && match === 'matched') match = 'unchecked';
+		const cancelled = typeof row.status === 'string' && row.status.toLowerCase() === 'cancelled';
 		const moved = row.start && !cancelled ? canonical(row.start) : null;
 		return {
-			index, recurrenceId: row.recurrenceId, original: id, duplicate, match,
+			index, recurrenceId, original: id, duplicate, match,
 			cancelled,
 			movedTo: moved && moved !== id ? moved : null
 		};

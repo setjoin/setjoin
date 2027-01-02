@@ -290,6 +290,8 @@ DECLARE
   v_changes     JSONB;
   v_target_uid  BIGINT;
   v_target_uids BIGINT[];
+  v_locked_uids BIGINT[];
+  v_locked_mboxes BIGINT[];
   v_level       TEXT;
   v_prev_level  TEXT;
 BEGIN
@@ -326,13 +328,22 @@ BEGIN
   CROSS JOIN LATERAL public.resolve_identity(req.email) ri
   WHERE ri.user_id IS NOT NULL;
 
-  IF v_target_uids IS NOT NULL THEN
-    PERFORM 1 FROM public.users WHERE id = ANY(v_target_uids) ORDER BY id FOR KEY SHARE;
+  -- A delete can win after identity resolution. Treat a missing target
+  -- like an unresolved address and apply changes only to users we locked.
+  v_locked_uids := ARRAY(
+    SELECT id FROM public.users WHERE id = ANY(v_target_uids) ORDER BY id FOR KEY SHARE
+  );
+
+  v_locked_mboxes := ARRAY(
+    SELECT id FROM public.mailboxes WHERE id IN (p_mailbox_id, v_owner_mbox) ORDER BY id FOR KEY SHARE
+  );
+  IF (p_mailbox_id = ANY(v_locked_mboxes) AND v_owner_mbox = ANY(v_locked_mboxes)) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Calendar not found'
+      USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
   END IF;
 
-  PERFORM 1 FROM public.mailboxes WHERE id IN (p_mailbox_id, v_owner_mbox) ORDER BY id FOR KEY SHARE;
-
-  SELECT mailbox_id INTO v_owner_mbox FROM public.calendars WHERE id = p_calendar_id FOR NO KEY UPDATE;
+  PERFORM 1 FROM public.calendars
+   WHERE id = p_calendar_id AND mailbox_id = v_owner_mbox FOR NO KEY UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Calendar not found'
       USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
@@ -363,8 +374,9 @@ BEGIN
   -- emit_scope_revoked checks live admin authority. Process the caller
   -- last across BOTH input arrays, including a grant followed by a revoke.
   FOR v_target_uid, v_level IN
-    SELECT key::bigint, value FROM jsonb_each_text(v_changes)
-     ORDER BY (key::bigint = v_caller_uid), key::bigint
+    SELECT u.id, v_changes ->> u.id::text
+      FROM unnest(v_locked_uids) AS u(id)
+     ORDER BY (u.id = v_caller_uid), u.id
   LOOP
     SELECT permission INTO v_prev_level
       FROM public.calendar_acls

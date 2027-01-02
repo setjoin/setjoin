@@ -1,4 +1,5 @@
 // Admin REST API client
+import { SvelteSet } from "svelte/reactivity";
 import { httpRequest, typedFetch } from "$lib/http";
 import { adminEdgeClient, toEdgeProblemError, type components } from "$lib/edge/client";
 import type { EffectiveCapabilitiesPayload } from "$lib/types/jmap";
@@ -39,7 +40,7 @@ const API_BASE = "/api";
  * The module's convention is encode-by-default (encodeURIComponent at the
  * call site); this helper is the guarded form for string segments whose
  * values may be server-sourced or config-sourced: it rejects the
- * segment-boundary hostiles outright (empty, '/', '?', '#', '..' — the
+ * segment-boundary hostiles outright (empty, '/', '?', '#', '.', '..' — the
  * request-retargeting primitives) instead of merely percent-encoding them,
  * then encodes so even benign delimiters cannot cross a segment.
  *
@@ -53,6 +54,7 @@ export function adminPathSegment(value: string | number): string {
   const segment = typeof value === "number" ? String(value) : value;
   if (
     segment.length === 0 ||
+    segment === "." ||
     segment.includes("/") ||
     segment.includes("?") ||
     segment.includes("#") ||
@@ -292,9 +294,13 @@ export interface Quota {
   sendingSentToday: number;
 }
 
-export async function adminUserQuota(id: number): Promise<Quota> {
-  const res = await adminFetch(`/admin/users/${id}/quota`);
-  return (await res.json()) as Quota;
+export async function adminUserQuota(id: number, request?: MailRequest): Promise<Quota> {
+  verifyReceipt(validId(id));
+  const quota = await mailJson<Quota>(`/admin/users/${id}/quota`, request, 200);
+  verifyReceipt(quota && [quota.quotaBytes, quota.usedBytes, quota.sendingQuotaDay, quota.sendingSentToday]
+    .every((value) => Number.isSafeInteger(value) && value >= 0)
+    && quota.sendingQuotaDay <= 2147483647 && quota.sendingSentToday <= 2147483647);
+  return quota;
 }
 
 export async function adminUserDelete(id: number): Promise<void> {
@@ -456,10 +462,18 @@ export async function adminUserImportCSV(file: File): Promise<{
 export async function adminUserSetQuota(
   id: number,
   patch: Partial<Quota>,
+  request?: MailRequest,
 ): Promise<void> {
-  await adminFetch(`/admin/users/${id}/quota`, {
+  verifyReceipt(validId(id));
+  const { quotaBytes, sendingQuotaDay } = patch;
+  verifyReceipt(
+    (quotaBytes !== undefined || sendingQuotaDay !== undefined) &&
+    (quotaBytes === undefined || validId(quotaBytes)) &&
+    (sendingQuotaDay === undefined || (validId(sendingQuotaDay) && sendingQuotaDay <= 2147483647)),
+  );
+  await mailResponse(`/admin/users/${id}/quota`, request, 204, {
     method: "PUT",
-    body: JSON.stringify(patch),
+    body: JSON.stringify({ quotaBytes, sendingQuotaDay }),
   });
 }
 
@@ -1127,9 +1141,10 @@ interface TraceFilters {
 
 type TraceSearchParams = TraceFilters & { limit?: number; offset?: number };
 
-function traceQuery(params: TraceSearchParams): string {
+function traceQuery(params: TraceSearchParams, paged: boolean): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
+    if (!paged && (key === "limit" || key === "offset")) continue;
     if (value === undefined || value === "") continue;
     const text = String(value);
     // datetime-local has no offset. Preserve already qualified timestamps,
@@ -1143,14 +1158,14 @@ function traceQuery(params: TraceSearchParams): string {
 }
 
 export async function adminTraceExport(params: TraceFilters): Promise<Blob> {
-  const res = await adminFetch("/admin/trace/export?" + traceQuery(params));
+  const res = await adminFetch("/admin/trace/export?" + traceQuery(params, false));
   return await res.blob();
 }
 
 export async function adminTraceSearch(
   params: TraceSearchParams,
 ): Promise<TraceResponse> {
-  const res = await adminFetch("/admin/trace?" + traceQuery(params));
+  const res = await adminFetch("/admin/trace?" + traceQuery(params, true));
   return (await res.json()) as TraceResponse;
 }
 
@@ -1303,8 +1318,14 @@ export interface FeatureToggle {
 export async function adminFeatureList(): Promise<FeatureToggle[]> {
   const res = await adminFetch("/admin/features");
   const rows = (await res.json()) as FeatureToggle[];
+  if (!Array.isArray(rows)) throw new Error("invalid feature registry response");
+  const keys = new SvelteSet<string>();
   for (const row of rows) {
     if (
+      typeof row?.key !== "string" || !row.key.trim() || keys.has(row.key) ||
+      typeof row.enabled !== "boolean" ||
+      typeof row.defaultEnabled !== "boolean" ||
+      typeof row.gatewayEffective !== "boolean" ||
       row.authserverEffective !== null ||
       row.authserverSource !== "not_reported" ||
       !["environment", "database", "default"].includes(row.gatewaySource) ||
@@ -1321,6 +1342,7 @@ export async function adminFeatureList(): Promise<FeatureToggle[]> {
     ) {
       throw new Error("invalid feature registry response");
     }
+    keys.add(row.key);
   }
   for (const row of rows) {
     row.changeMode ??= "";
@@ -3657,7 +3679,12 @@ export async function adminGetScopeSet(id: number): Promise<ScopeSet> {
 }
 
 export async function adminCreateScopeSet(
-  d: { name: string; domainId?: number | null; description?: string },
+  d: {
+    name: string;
+    domainId?: number | null;
+    description?: string;
+    members?: Pick<ScopeSetMember, "memberType" | "memberId">[];
+  },
   reason?: string,
 ): Promise<{ id: number }> {
   const res = await scopeSetFetch(

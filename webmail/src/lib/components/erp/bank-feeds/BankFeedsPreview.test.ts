@@ -27,7 +27,13 @@ const snapshot: BankFeedSnapshot = {
 };
 const authorized = { enabled: true, access, snapshot };
 const scopeKeys = ['companyId', 'identityId', 'capabilityId', 'scopeId'] as const;
+const incompleteHistory = [...euro.importedIds];
+incompleteHistory.length += 1;
 const blockedCases = [
+	{
+		reason: 'incomplete import history',
+		change: { snapshot: { ...snapshot, feeds: [{ ...euro, importedIds: incompleteHistory }, yen] } }
+	},
 	{ reason: 'revocation', change: { snapshot: { status: 'revoked' as const } } },
 	{ reason: 'missing access', change: { access: null } },
 	{ reason: 'capability loss', change: { access: { ...access, canPreview: false } } },

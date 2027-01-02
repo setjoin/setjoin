@@ -8,6 +8,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
+const MAX_DISCOVERY_BYTES: usize = 2 << 20;
 const UNSAFE: &str = "URL is not allowed (must be http/https to a public host)";
 #[derive(Clone, Default)]
 struct Policy {
@@ -240,13 +241,17 @@ pub async fn qualify_with_client(
 ) -> Result<(Value, String), String> {
     let policy =
         Policy::compile(target).map_err(|e| format!("compile private target policy: {e}"))?;
-    for (name, field) in [
-        ("proof discovery", "proofDiscoveryUrl"),
-        ("editor", "editorUrl"),
-        ("WOPI public base", "wopiPublicBaseUrl"),
+    for (name, field, proof) in [
+        ("proof discovery", "proofDiscoveryUrl", true),
+        ("editor", "editorUrl", false),
+        ("WOPI public base", "wopiPublicBaseUrl", false),
     ] {
-        url(target[field].as_str().unwrap_or(""), &policy, false)
+        let parsed = url(target[field].as_str().unwrap_or(""), &policy, proof)
             .map_err(|e| format!("{name} URL: {e}"))?;
+        let has_suffix = parsed.query().is_some() || parsed.fragment().is_some();
+        if field == "wopiPublicBaseUrl" && has_suffix {
+            return Err(format!("{name} URL: query and fragment are not allowed"));
+        }
     }
     let discovery_url = target["proofDiscoveryUrl"].as_str().unwrap_or("");
     let editor = target["editorUrl"].as_str().unwrap_or("");
@@ -436,7 +441,7 @@ async fn qualification_response(
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if bytes.len() + chunk.len() > 2 << 20 {
+        if bytes.len() + chunk.len() > MAX_DISCOVERY_BYTES {
             return Err("response exceeds 2 MiB".into());
         }
         bytes.extend_from_slice(&chunk);
@@ -444,12 +449,45 @@ async fn qualification_response(
     Ok(bytes)
 }
 
+async fn proof_body(
+    response: hyper::Response<impl hyper::body::Body<Data = bytes::Bytes> + Unpin>,
+) -> Result<Vec<u8>, String> {
+    use setjoin_http_wire::input::read_body;
+    use std::io::Read;
+    let mut encodings = response.headers().get_all("content-encoding").iter();
+    let gzip = match (encodings.next(), encodings.next()) {
+        (None, None) => false,
+        (Some(v), None) if v.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+        (Some(v), None) if v.as_bytes().eq_ignore_ascii_case(b"gzip") => true,
+        _ => return Err("unsupported discovery content encoding".into()),
+    };
+    let mut request = hyper::Request::new(response.into_body());
+    let bytes =
+        read_body(&mut request, MAX_DISCOVERY_BYTES)
+            .await
+            .map_err(|status| match status {
+                413 => "response exceeds 2 MiB",
+                _ => "incomplete discovery response",
+            })?;
+    if !gzip {
+        return Ok(bytes);
+    }
+    let mut decoded = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes.as_slice())
+        .take(MAX_DISCOVERY_BYTES as u64 + 1)
+        .read_to_end(&mut decoded)
+        .map_err(|e| e.to_string())?;
+    if decoded.len() > MAX_DISCOVERY_BYTES {
+        return Err("response exceeds 2 MiB".into());
+    }
+    Ok(decoded)
+}
+
 /// Runtime proof discovery uses a bare HTTP request: reqwest's implicit
 /// Accept: */* changes the frozen provider request. DNS is checked once and
 /// only the checked sockets are dialed. The optional address is a trusted
 /// fake-provider seam, never deployment or request configuration.
 async fn proof_fetch(raw: &str, pinned: Option<SocketAddr>) -> Result<Vec<u8>, String> {
-    use http_body_util::BodyExt;
     use tokio_rustls::rustls::{self, pki_types::ServerName};
     tokio::time::timeout(Duration::from_secs(5), async {
         let original = url(raw, &Policy::default(), true)?;
@@ -514,7 +552,7 @@ async fn proof_fetch(raw: &str, pinned: Option<SocketAddr>) -> Result<Vec<u8>, S
                 .header("accept-encoding", "gzip")
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .map_err(|e| e.to_string())?;
-            let mut response = sender
+            let response = sender
                 .send_request(request)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -540,31 +578,7 @@ async fn proof_fetch(raw: &str, pinned: Option<SocketAddr>) -> Result<Vec<u8>, S
                     response.status().as_u16()
                 ));
             }
-            let gzip = response
-                .headers()
-                .get("content-encoding")
-                .is_some_and(|v| v == "gzip");
-            let mut bytes = Vec::new();
-            while let Some(frame) = response.body_mut().frame().await {
-                let frame = frame.map_err(|e| e.to_string())?;
-                if let Ok(data) = frame.into_data() {
-                    let n = data.len().min((2 << 20) - bytes.len());
-                    bytes.extend_from_slice(&data[..n]);
-                    if bytes.len() == 2 << 20 {
-                        break;
-                    }
-                }
-            }
-            if gzip {
-                use std::io::Read;
-                let mut decoded = Vec::new();
-                flate2::read::GzDecoder::new(bytes.as_slice())
-                    .take(2 << 20)
-                    .read_to_end(&mut decoded)
-                    .map_err(|e| e.to_string())?;
-                return Ok(decoded);
-            }
-            return Ok(bytes);
+            return proof_body(response).await;
         }
         Err("WOPI discovery redirect left its HTTPS origin".into())
     })
@@ -593,5 +607,84 @@ fn simple_uppercase(c: char) -> char {
                 first
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::{Full, StreamBody};
+    use hyper::{body::Frame, header::HeaderValue, Response};
+
+    #[tokio::test]
+    async fn qualification_rejects_proof_discovery_fragments_before_fetch() {
+        let target = serde_json::json!({
+            "proofDiscoveryUrl": "https://provider.example/discovery#fragment"
+        });
+        assert!(qualify(&target)
+            .await
+            .is_err_and(|error| error.starts_with("proof discovery URL:")));
+    }
+
+    #[tokio::test]
+    async fn qualification_rejects_wopi_base_queries_and_fragments_before_fetch() {
+        for suffix in ["?", "?view=1", "#", "#section"] {
+            let target = serde_json::json!({
+                "proofDiscoveryUrl": "https://provider.example/discovery",
+                "editorUrl": "https://editor.example/edit?mode=write",
+                "wopiPublicBaseUrl": format!("https://files.example/prefix{suffix}")
+            });
+            assert!(qualify(&target)
+                .await
+                .is_err_and(|error| error.starts_with("WOPI public base URL:")));
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_discovery_requires_eof_at_the_wire_limit() {
+        let exact = Bytes::from(vec![b' '; MAX_DISCOVERY_BYTES]);
+        assert_eq!(
+            proof_body(Response::new(Full::new(exact.clone()))).await,
+            Ok(exact.to_vec())
+        );
+        for tail in [Ok(Frame::data(Bytes::from_static(b"x"))), Err("broken")] {
+            let frames = [Ok(Frame::data(exact.clone())), tail];
+            let body = StreamBody::new(futures_util::stream::iter(frames));
+            assert!(proof_body(Response::new(body)).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_discovery_checks_the_complete_gzip_payload() -> std::io::Result<()> {
+        fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(data)?;
+            encoder.finish()
+        }
+        let mut exact = vec![b' '; MAX_DISCOVERY_BYTES];
+        let mut compressed = gzip(&exact)?;
+        let response = |data: &[u8]| {
+            let mut reply = Response::new(Full::new(Bytes::copy_from_slice(data)));
+            reply
+                .headers_mut()
+                .insert("content-encoding", HeaderValue::from_static("GZip"));
+            reply
+        };
+        assert_eq!(proof_body(response(&compressed)).await, Ok(exact.clone()));
+        let mut stacked = response(&compressed);
+        stacked
+            .headers_mut()
+            .append("content-encoding", HeaderValue::from_static("gzip"));
+        assert!(proof_body(stacked).await.is_err());
+        let truncated = &compressed[..compressed.len() - 1];
+        assert!(proof_body(response(truncated)).await.is_err());
+        compressed.extend(gzip(b"x")?);
+        assert!(proof_body(response(&compressed)).await.is_err());
+        exact.push(b'x');
+        assert!(proof_body(response(&gzip(&exact)?)).await.is_err());
+        Ok(())
     }
 }

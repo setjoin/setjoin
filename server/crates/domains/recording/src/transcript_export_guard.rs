@@ -649,6 +649,22 @@ mod tests {
     }
 
     #[test]
+    fn fully_masked_words_with_folded_whitespace_export_as_silence() -> Result<(), ExportError> {
+        let roster = [participant(1)];
+        let rows = [TranscriptSegment {
+            pii_bytes: Some(&[1..4, 6..9]),
+            ..cue(1, 0, "\tone\r\ntwo ")
+        }];
+        for format in FORMATS {
+            assert_eq!(
+                export(format, grant(&roster, &rows))?,
+                export(format, grant(&roster, &[]))?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fully_withdrawn_export_matches_silence_and_still_charges_framing() -> Result<(), ExportError>
     {
         let roster = [

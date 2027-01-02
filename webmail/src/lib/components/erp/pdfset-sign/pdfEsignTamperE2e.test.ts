@@ -39,6 +39,13 @@ describe('PdfSet signature envelope tampering (#1976)', () => {
 			outerEnvelope: { ...proof, pdfVersionId: 'version-previous' }
 		},
 		'an unencrypted copy': { outerEnvelope: { ...proof, encrypted: false } },
+		'an unencrypted copy reporting encryption on read': {
+			outerEnvelope: new Proxy({ ...proof, encrypted: false }, {
+				get(target, key) {
+					return key === 'encrypted' ? true : Reflect.get(target, key);
+				}
+			})
+		},
 		'missing restoration evidence': { outerEnvelope: null },
 		'editable admission after signing': { admission: 'SafeEditable' }
 	};
@@ -65,6 +72,27 @@ describe('PdfSet signature envelope tampering (#1976)', () => {
 		// A late reply must withdraw even a previously verified completion.
 		await rerender({ envelope: altered });
 		expectWithheld(container, 'unverified');
+	});
+
+	it('withdraws completion for an unreadable proof and recovers with fresh evidence', async () => {
+		const { container, rerender } = render(PdfSetSignPreview, {
+			enabled: true, company, envelope: complete
+		});
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(copy.en.complete);
+		expect(status).toHaveTextContent(copy.en.preserved);
+
+		const { proxy, revoke } = Proxy.revocable(proof, {});
+		const unreadable = { ...complete, pdf: { ...pdf, outerEnvelope: proxy } };
+		revoke();
+		expect(validateEnvelope(company, unreadable)).toStrictEqual({ state: 'unavailable' });
+		await rerender({ envelope: unreadable });
+		expectWithheld(container, 'unavailable');
+
+		await rerender({ envelope: complete });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent(copy.en.complete);
+		expect(status).toHaveTextContent(copy.en.preserved);
 	});
 
 	it('hides signer and integrity diagnostics once the linked PDF grant is lost', async () => {

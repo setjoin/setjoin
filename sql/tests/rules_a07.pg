@@ -23,9 +23,14 @@ VALUES
 
 CREATE FUNCTION pg_temp.a07_receive(recipient text, sender text, sample text)
 RETURNS bigint LANGUAGE sql AS $$
-    SELECT deliver('a07-raw', '<' || sample || '@a07.test>', sender, 'Sender', recipient,
-        '[]', '[]', '[]', sample, NULL, NULL, 'synthetic', NULL, 100, FALSE, now(),
-        'pass', 'pass', 'pass', 0.0, NULL)
+    SELECT message_id FROM public.smtp_inbound_deliver_v2(jsonb_build_object(
+        'p_raw_ref','a07-raw','p_message_id','<' || sample || '@a07.test>',
+        'p_from_addr',sender,'p_from_name','Sender','p_rcpt_addr',recipient,
+        'p_to_addrs','[]'::jsonb,'p_cc_addrs','[]'::jsonb,'p_bcc_addrs','[]'::jsonb,
+        'p_subject',sample,'p_body_text','synthetic','p_size_bytes',100,'p_has_attachments',false,
+        'p_sent_at',now(),'p_spf_result','pass','p_dkim_result','pass','p_dmarc_result','pass',
+        'p_spam_score',0,'p_is_external',false,'p_is_name_spoof',false,
+        'p_suppress_vacation',false),sender,recipient)
 $$;
 SELECT pg_temp.a07_receive(:'recipient', :'sender', 'order') AS hit \gset
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:sender_mb AND body_text='A07 reply'),

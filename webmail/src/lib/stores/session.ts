@@ -25,7 +25,15 @@ const metadata = writable<MetadataSession | null>(null);
 export const metadataSession: Readable<MetadataSession | null> = readonly(metadata);
 let published: MetadataSession | null = null;
 let sessionRevision = 0;
+let publicationRevision = 0;
 let stopCredentials: (() => void) | undefined;
+
+// Native discovery publishes without retiring its own request or metadata proof.
+// Consumers still need to observe every replacement, even with identical grants.
+function publishSession(next: JmapSession | null) {
+	publicationRevision++;
+	uiSession.set(next);
+}
 
 function invalidateMetadata() {
 	if (!published) return;
@@ -40,7 +48,7 @@ function invalidateMetadata() {
 function replaceSession(next: JmapSession | null) {
 	sessionRevision++;
 	invalidateMetadata();
-	uiSession.set(next);
+	publishSession(next);
 }
 
 export const jmapSession: Writable<JmapSession | null> = {
@@ -51,7 +59,7 @@ export const jmapSession: Writable<JmapSession | null> = {
 
 // Read-only generation for consumers whose permissions can remain identical
 // across a session replacement. Do not copy discovery data into an access key.
-export const discoveryRevision = derived(jmapSession, () => sessionRevision);
+export const discoveryRevision = derived(jmapSession, () => publicationRevision);
 
 // Strict fail-closed app entitlements (ARCH-041): only apps explicitly
 // asserted true by the server's effectiveCapabilities.apps map are enabled.
@@ -196,7 +204,7 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 					// A synchronous caps observer can replace this UI object. Its
 					// publication must win without stranding the readiness gate.
 					didPublish = true;
-					uiSession.set(session);
+					publishSession(session);
 				},
 				allowReplacement(check) { replaceDesktop = check; }
 			});
@@ -215,7 +223,7 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			const proof = metadataProof(session, member, current);
 			if (!current()) return;
 			didPublish = true;
-			uiSession.set(session);
+			publishSession(session);
 			if (proof && current() && get(jmapSession) === session) {
 				stopCredentials = metadataCredentialRevision.subscribe(invalidateMetadata);
 				published = proof;
@@ -223,9 +231,11 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			}
 			return;
 		}
-		const res = await httpRequest(path, { loginRedirect: null, signal: mailLoginSignal(), stillCurrent: current, cache: 'no-store' });
+		const browserCurrent = () => current() && expectedSession === sessionRevision;
+		const res = await httpRequest(path, { loginRedirect: null, signal: mailLoginSignal(), stillCurrent: browserCurrent, cache: 'no-store' });
+		if (!browserCurrent()) return;
 		const session = await res.json() as JmapSession;
-		if (current() && session) jmapSession.set(session);
+		if (browserCurrent() && session) jmapSession.set(session);
 	} catch {
 		// non-ok / network error — strict fail-closed defaults remain active
 	} finally {
@@ -237,7 +247,8 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			(member || (!get(jmapSession) && (desktop ? replaceDesktop() : hasMailMember())))) {
 			// A reconnect can rotate credentials while older UI data is still
 			// visible. Replace the obsolete request once, never revive old proof.
-			await discoverSession(false, live);
+			if (expectedSession === sessionRevision) await discoverSession(false, live);
+			else sessionResolved.set(true); // Explicit browser withdrawal already settled the grants.
 		}
 	}
 }

@@ -33,11 +33,17 @@ and DNS-domain checks. Neither the journal nor the alternate failure route
 may match the sender, on-behalf-of address, any recipient (including Bcc)
 or any expanded member. Compare whole addresses case-insensitively.
 
-Under the same exclusive queue claim, read the latest record and the durable
-delivery receipt keyed by `(tenant_id, journal_mailbox_id, report_sha256)`.
-Pass `Option<DeliveryReceipt>` to `plan_replay`. After validating the report,
-it returns `AlreadyDelivered` only when all three fields match the record.
-Identical report bytes sent to different mailboxes require separate receipts.
+The [worker](../../worker-adapters/DOX.md#journal-delivery-1567) holds the
+same exclusive claim while reading the latest record and delivery receipt.
+The durable receipt key is
+`(tenant_id, journal_mailbox_id, transport_id, report_sha256)`.
+Even identical reports require separate receipts for distinct transports.
+
+After checking the transport ID, the worker passes the other three fields
+to `plan_replay` as a policy `DeliveryReceipt`. The policy validates the
+report and returns `AlreadyDelivered` only when those fields match the
+record. The redacted alert ID can repeat across transports. Never use it
+to deduplicate deliveries.
 
 Transient retry delays double from one minute to one hour, with ten total
 attempts and a seven-day window from first failure. Terminal failures and

@@ -1,4 +1,6 @@
 // ERP-04 preview only. A server must independently authorize and record real changes.
+import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+
 export type PeriodState = 'open' | 'closing' | 'closed';
 
 /** The caller supplies the current session's membership for the selected company. */
@@ -66,7 +68,7 @@ function utcDay(value: string): number {
 	}
 	const ms = Date.parse(value + 'T00:00:00Z');
 	// Date.parse normalizes some impossible dates (e.g. February 30).
-	return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value ? ms : NaN;
+	return Number.isFinite(ms) && new SvelteDate(ms).toISOString().slice(0, 10) === value ? ms : NaN;
 }
 
 /** Require an explicit UTC instant, with seconds and optional millisecond precision. */
@@ -79,8 +81,12 @@ export function utcInstant(value: string): number {
 	return Date.parse(value);
 }
 
+function hasText(value?: string): value is string {
+	return typeof value === 'string' && /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(value);
+}
+
 function validId(value?: string): value is string {
-	return typeof value === 'string' && value.length > 0 && value.trim() === value;
+	return hasText(value) && value.trim() === value;
 }
 
 /** Check scope before exposing any period or rate diagnostics. */
@@ -93,12 +99,31 @@ export function canAccessPeriod(scope?: CompanyScope, period?: FiscalPeriod, fx?
 }
 
 export function validPeriod(period?: FiscalPeriod): period is FiscalPeriod {
-	return !!period && validId(period.companyId) && typeof period.id === 'string' && !!period.id.trim() &&
+	return !!period && validId(period.companyId) && hasText(period.id) &&
 		['open', 'closing', 'closed'].includes(period.state) && utcDay(period.start) <= utcDay(period.end);
 }
 
-export function canPost(period: FiscalPeriod, postedAt: string, enabled = false, scope?: CompanyScope): boolean {
-	if (enabled !== true || !canAccessPeriod(scope, period) || !validPeriod(period) || period.state !== 'open') {
+function readPeriod(period: FiscalPeriod, companyId: string): FiscalPeriod {
+	const { id, start, end, state } = period;
+	return { companyId, id, start, end, state };
+}
+
+export function snapshotPeriod(period: FiscalPeriod): FiscalPeriod {
+	return readPeriod(period, period.companyId);
+}
+
+export function scopedPeriod(scope?: CompanyScope, source?: FiscalPeriod, fx?: FxSnapshot): FiscalPeriod | undefined {
+	const { activeCompanyId, actorId, membership } = scope ?? {};
+	if (!source || !activeCompanyId || !canAccessPeriod({ activeCompanyId, actorId, membership }, source, fx)) {
+		return undefined;
+	}
+	return readPeriod(source, activeCompanyId);
+}
+
+export function canPost(source: FiscalPeriod, postedAt: string, enabled = false, scope?: CompanyScope): boolean {
+	if (enabled !== true) return false;
+	const period = scopedPeriod(scope, source);
+	if (!validPeriod(period) || period.state !== 'open') {
 		return false;
 	}
 	const ms = utcInstant(postedAt);
@@ -117,37 +142,43 @@ function currencyCode(code: string): boolean {
 }
 
 // Keep readonly element types when checking the shape of a supplied snapshot.
-export function hasRateLists(snapshot?: FxSnapshot): snapshot is FxSnapshot {
+export function hasRateLists<T extends Pick<FxSnapshot, 'rates' | 'requiredCurrencies'>>(snapshot?: T): snapshot is T {
 	return !!snapshot && Array.isArray(snapshot.rates) && Array.isArray(snapshot.requiredCurrencies);
 }
 
 /** Check every supplied quote, then check coverage. Base currency needs no quote. */
-export function validateFxRates(snapshot?: FxSnapshot): Issue | null {
-	if (!hasRateLists(snapshot) || !validId(snapshot.companyId) ||
-		!Number.isSafeInteger(snapshot.maxAgeMs) || snapshot.maxAgeMs < 0) {
+export function validateFxRates(snapshot?: FxSnapshot, expectedCompanyId?: string): Issue | null {
+	if (!snapshot) return { code: 'invalidSnapshot' };
+	const companyId = snapshot.companyId;
+	if (expectedCompanyId !== undefined && companyId !== expectedCompanyId) return { code: 'unavailable' };
+	if (!validId(companyId)) return { code: 'invalidSnapshot' };
+	const { rates, requiredCurrencies, maxAgeMs, baseCurrency } = snapshot;
+	if (!hasRateLists({ rates, requiredCurrencies }) ||
+		!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 0) {
 		return { code: 'invalidSnapshot' };
 	}
 	const asOf = utcInstant(snapshot.asOf);
 	if (!Number.isFinite(asOf)) return { code: 'invalidSnapshot' };
-	if (!currencyCode(snapshot.baseCurrency)) return { code: 'invalidCurrency' };
+	if (!currencyCode(baseCurrency)) return { code: 'invalidCurrency' };
 
-	const seen = new Set<string>();
-	for (const quote of snapshot.rates) {
-		if (!quote || !currencyCode(quote.currency) || quote.currency === snapshot.baseCurrency) {
+	const seen = new SvelteSet<string>();
+	for (const quote of rates) {
+		const currency = quote?.currency;
+		if (!currencyCode(currency) || currency === baseCurrency) {
 			return { code: 'invalidCurrency' };
 		}
-		const { currency, rate, quotedAt } = quote;
+		const { rate, quotedAt } = quote;
 		if (seen.has(currency)) return { code: 'duplicateRate', currency };
 		if (!positiveRate(rate)) return { code: 'invalidRate', currency };
 		const at = utcInstant(quotedAt);
 		if (!Number.isFinite(at)) return { code: 'invalidQuoteTime', currency };
 		if (at > asOf) return { code: 'futureRate', currency };
-		if (asOf - at > snapshot.maxAgeMs) return { code: 'staleRate', currency };
+		if (asOf - at > maxAgeMs) return { code: 'staleRate', currency };
 		seen.add(currency);
 	}
-	for (const currency of snapshot.requiredCurrencies) {
+	for (const currency of requiredCurrencies) {
 		if (!currencyCode(currency)) return { code: 'invalidCurrency' };
-		if (currency !== snapshot.baseCurrency && !seen.has(currency)) {
+		if (currency !== baseCurrency && !seen.has(currency)) {
 			return { code: 'missingRate', currency };
 		}
 	}
@@ -171,27 +202,43 @@ type Result =
 
 export const nextState = Object.freeze({ open: 'closing', closing: 'closed', closed: 'open' } as const);
 
-export function validateTransition(change: Omit<Transition, 'at'>): Issue | null {
-	const { period, to } = change;
+function checkTransition(change: Omit<Transition, 'at'>): Issue | {
+	period: FiscalPeriod; to: PeriodState; actorId: string; reason: string | null;
+} {
 	if (change.enabled !== true) return { code: 'disabled' };
-	if (!canAccessPeriod(change, period, change.fx)) return { code: 'unavailable' };
+	const { activeCompanyId, actorId, membership, fx } = change;
+	const period = scopedPeriod({ activeCompanyId, actorId, membership }, change.period, fx);
+	if (!period) return { code: 'unavailable' };
 	if (!validPeriod(period)) return { code: 'invalidPeriod' };
+	const { to } = change;
 	if (nextState[period.state] !== to) return { code: 'invalidTransition' };
+	let reason: string | null = null;
 	if (to === 'open') {
 		if (change.canReopen !== true) return { code: 'reopenDenied' };
-		if (typeof change.reason !== 'string' || !change.reason.trim()) return { code: 'reasonRequired' };
+		const draft = change.reason;
+		if (!hasText(draft)) return { code: 'reasonRequired' };
+		reason = draft.trim();
 	}
-	return to === 'closed' ? validateFxRates(change.fx) : null;
+	if (to === 'closed') {
+		const issue = validateFxRates(fx, period.companyId);
+		if (issue) return issue;
+	}
+	return { period, to, actorId, reason };
+}
+
+export function validateTransition(change: Omit<Transition, 'at'>): Issue | null {
+	const result = checkTransition(change);
+	return 'code' in result ? result : null;
 }
 
 /** A successful preview always returns the new period and its audit event together. */
 export function transitionPeriod(change: Transition): Result {
-	const { period, to, actorId, at } = change;
-	const issue = validateTransition(change);
-	if (issue) return { ok: false, issue };
+	const result = checkTransition(change);
+	if ('code' in result) return { ok: false, issue: result };
+	const { at } = change;
 	if (!Number.isFinite(utcInstant(at))) return { ok: false, issue: { code: 'invalidAuditTime' } };
 
-	const reason = to === 'open' ? change.reason?.trim() ?? null : null;
+	const { period, to, actorId, reason } = result;
 	return {
 		ok: true,
 		period: { ...period, state: to },

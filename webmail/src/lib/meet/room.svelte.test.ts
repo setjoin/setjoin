@@ -4,6 +4,8 @@
 // fake EventEmitter that lets tests fire the exact RoomEvent callbacks
 // #wireEvents() registers.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render } from '@testing-library/svelte/svelte5';
+import CaptionsOverlay from '$lib/components/meet/CaptionsOverlay.svelte';
 
 type Handler = (...args: unknown[]) => void;
 
@@ -56,6 +58,7 @@ vi.mock('livekit-client', () => {
 			Disconnected: 'disconnected',
 			ParticipantConnected: 'participantConnected',
 			ParticipantDisconnected: 'participantDisconnected',
+			TrackSubscribed: 'trackSubscribed',
 			ConnectionQualityChanged: 'connectionQualityChanged',
 			ActiveSpeakersChanged: 'activeSpeakersChanged',
 			DataReceived: 'dataReceived',
@@ -74,7 +77,7 @@ vi.mock('./blur', () => ({
 	setBlur: (track: unknown, enabled: boolean) => setBlur(track, enabled),
 }));
 
-const { MeetRoom } = await import('./room.svelte');
+const { MeetRoom, MAX_STAGE_FRAME_BYTES } = await import('./room.svelte');
 
 beforeEach(() => {
 	lastRoom = undefined;
@@ -85,6 +88,31 @@ function encode(payload: Record<string, unknown>): Uint8Array {
 }
 
 describe('MeetRoom', () => {
+	it('rejects non-local media paths before passing the grant to LiveKit', async () => {
+		const mr = new MeetRoom('vp8');
+		for (const path of ['@other.example.test/rtc', '.other.example.test/rtc', '//other.example.test/rtc']) {
+			await expect(mr.connect('grant', path)).rejects.toThrow('Invalid meeting media path');
+		}
+		expect(lastRoom!.connect).not.toHaveBeenCalled();
+		expect(mr.connectionState).toBe('disconnected');
+	});
+
+	it('rejects oversized frames and invalid ink pairs before advancing the sender sequence', () => {
+		const mr = new MeetRoom('vp8');
+		const listener = vi.fn();
+		mr.onStage(listener);
+		const ink = { t: 'stage', v: 1, kind: 'ink', seq: 3, points: [0, 1] };
+		const send = (data: Record<string, unknown>) => lastRoom!.emit('dataReceived', encode(data), { identity: 'u:2' });
+		send({ ...ink, points: [0.5, 0.5, 1] });
+		send({ ...ink, points: [-0.1, 1] });
+		send({ ...ink, points: [0, 1.1] });
+		send({ ...ink, pad: ' '.repeat(MAX_STAGE_FRAME_BYTES) });
+		send({ ...ink, seq: Number.MAX_SAFE_INTEGER + 1 });
+		expect(listener).not.toHaveBeenCalled();
+		send(ink);
+		expect(listener).toHaveBeenCalledWith(ink, 'u:2');
+	});
+
 	it('connects to wss://<host>/rtc with the given token and applies the default-muted local media state', async () => {
 		// scheme follows the page (B1 gate fix): https page -> wss, http -> ws
 		vi.stubGlobal('location', { host: 'mail.example.com', protocol: 'https:' });
@@ -247,6 +275,30 @@ describe('MeetRoom', () => {
 			expect(mr.blurEnabled).toBe(true);
 		});
 
+		it('keeps blur through a camera-off join and move until the first camera enable', async () => {
+			const mr = new MeetRoom('vp9');
+			await mr.connect('main', '/rtc', { blurEnabled: true });
+			expect(mr.blurEnabled).toBe(true);
+			await mr.moveTo('child');
+			expect(mr.blurEnabled).toBe(true);
+			expect(lastRoom!.localParticipant.setCameraEnabled.mock.calls).toEqual([[false]]);
+			expect(setBlur).not.toHaveBeenCalled();
+			const track = { id: 'child-camera' };
+			lastRoom!.localParticipant.getTrackPublication.mockReturnValue({ videoTrack: track });
+			await mr.toggleCamera();
+			expect(setBlur).toHaveBeenCalledWith(track, true);
+		});
+
+		it('does not report a saved blur preference as active after attachment fails', async () => {
+			const mr = new MeetRoom('vp9');
+			await mr.connect('main', '/rtc', { blurEnabled: true });
+			lastRoom!.localParticipant.getTrackPublication.mockReturnValue({ videoTrack: {} });
+			setBlur.mockResolvedValueOnce(false);
+			await mr.toggleCamera();
+			expect(setBlur).toHaveBeenCalledOnce();
+			expect(mr.blurEnabled).toBe(false);
+		});
+
 		it('toggleCamera re-applies blur on the fresh track once the camera turns back on', async () => {
 			const mr = new MeetRoom('vp9');
 			// Sticky preference recorded while there is no track yet:
@@ -306,6 +358,72 @@ describe('MeetRoom — live captions (F8 attested-sender rule)', () => {
 		lastRoom!.emit('dataReceived', encode({ t: 'cc', sid: 's1', p: 'u:7', text: 'Hello world', final: true }), bot);
 		expect(mr.captionSegments).toHaveLength(2);
 		expect(mr.captionSegments[1]).toMatchObject({ text: 'Hello world', final: true, identity: 'u:7' });
+	});
+
+	it('keeps separate utterances when the bot reuses one microphone track', () => {
+		const mr = new MeetRoom('vp8', 'cc:42');
+		const say = (text: string, final: boolean) => lastRoom!.emit(
+			'dataReceived', encode({ t: 'cc', sid: 'TR_alice_mic', p: 'u:7', text, final }), { identity: 'cc:42' },
+		);
+		say('Y', false);
+		say('Yes', true);
+		say('Y', false);
+		say('Ye', false);
+		expect(mr.captionSegments.map((s) => s.text)).toEqual(['Y', 'Yes', 'Ye']);
+		expect(mr.finalsLog).toHaveLength(1);
+
+		say('Yes', true);
+		say('Yes', true); // A final can arrive without an interim.
+		const ids = mr.finalsLog.map((s) => s.lineId);
+		expect(ids).toHaveLength(3);
+		expect(ids.every(Boolean)).toBe(true);
+		expect(new Set(ids).size).toBe(3);
+		expect(mr.captionSegments.map((s) => s.lineId)).toEqual([ids[0], ids[0], ids[1], ids[1], ids[2]]);
+		expect(mr.finalsLog.every((s) => s.sid === 'TR_alice_mic' && s.text === 'Yes')).toBe(true);
+	});
+
+	it('brings a revised interim back into view after two utterances on another track', async () => {
+		const mr = new MeetRoom('vp8', 'cc:42');
+		const say = (p: string, text: string, final: boolean) => lastRoom!.emit(
+			'dataReceived', encode({ t: 'cc', sid: `TR_${p}_mic`, p, text, final }), { identity: 'cc:42' },
+		);
+		const props = () => ({ captionsOn: true, segments: mr.captionSegments, finalsLog: mr.finalsLog });
+		say('A', 'Meet', false);
+		const lineId = mr.captionSegments[0].lineId;
+		const overlay = render(CaptionsOverlay, props());
+		try {
+			say('B', 'Yes', true);
+			say('B', 'And', false);
+			await overlay.rerender(props());
+			const log = overlay.getByRole('log');
+			const yes = log.children[0];
+			expect(yes).toHaveTextContent('B: Yes');
+			expect(overlay.queryByText('Meet')).toBeNull();
+
+			say('A', 'Meet at noon', false);
+			await overlay.rerender(props());
+			const draft = overlay.getByText('Meet at noon');
+			expect(draft).toBeVisible();
+			expect(overlay.getByText('And')).toBeVisible();
+			expect(overlay.queryByText('Yes')).toBeNull();
+			expect(mr.captionSegments).toHaveLength(3);
+			expect(mr.captionSegments[2].lineId).toBe(lineId);
+			expect(log.children).toHaveLength(1);
+			expect(log.children[0]).toBe(yes);
+			expect(log).toHaveTextContent(/^B: Yes$/);
+
+			say('A', 'Meet at noon.', true);
+			await overlay.rerender(props());
+			expect(overlay.getByText('Meet at noon.')).toBe(draft);
+			expect(overlay.queryByText('Meet at noon')).toBeNull();
+			expect(overlay.getByText('And')).toBeVisible();
+			expect(log.children).toHaveLength(2);
+			expect(log.children[0]).toBe(yes);
+			expect(log.children[1]).toHaveTextContent('A: Meet at noon.');
+		} finally {
+			overlay.unmount();
+			mr.disconnect();
+		}
 	});
 
 	it('caps the ring at 6 segments, dropping the oldest', () => {
@@ -372,6 +490,24 @@ describe('MeetRoom — live captions (F8 attested-sender rule)', () => {
 
 // ── B3 Task 6: whiteboard data channel (F15 wb_sync chunking) ───────────────
 describe('MeetRoom — whiteboard data channel (F15 wb_sync chunking)', () => {
+	it('drops malformed sync parts before they can break or replace an in-flight board', () => {
+		const mr = new MeetRoom('vp8');
+		const listener = vi.fn();
+		mr.onWhiteboard(listener);
+		const send = (part: number, of: number, seq: number, elements: unknown) =>
+			lastRoom!.emit('dataReceived', encode({ t: 'wb_sync', part, of, seq, elements }), { identity: 'u:5' });
+		send(1, 2, 1, ['first']);
+		send(2, 3, 1, ['inconsistent']);
+		send(1, 1, 2, {});
+		send(0, 1, 2, []);
+		send(2, 1, 2, []);
+		send(1, 1001, 2, []);
+		send(1, 1, 2.5, []);
+		expect(listener).not.toHaveBeenCalled();
+		send(2, 2, 1, ['second']);
+		expect(listener.mock.calls).toEqual([[['first', 'second']]]);
+	});
+
 	it('sendWhiteboard publishes a single unchunked wb envelope', () => {
 		const mr = new MeetRoom('vp8');
 		lastRoom!.emit('connected');
@@ -465,6 +601,82 @@ describe('MeetRoom — whiteboard data channel (F15 wb_sync chunking)', () => {
 
 // ── B3 Task 6: moveTo (breakout forced-move choreography) ───────────────────
 describe('MeetRoom — moveTo (breakout move choreography)', () => {
+	it('drops old data during disconnect and after replacement, including captions and local hand state', async () => {
+		const mr = new MeetRoom('vp8', 'cc:42');
+		const old = lastRoom!;
+		const lateData = old.handlers.get('dataReceived')![0];
+		const caption = () => lateData(encode({ t: 'cc', sid: 'a', p: 'u:1', text: 'main', final: true }), { identity: 'cc:42' });
+		caption();
+		mr.toggleRaiseHand();
+		expect(mr.lastAttestedCcAt).toBeGreaterThan(0);
+		expect(mr.raisedHandSelf).toBe(true);
+		const moving = mr.moveTo('child');
+		caption();
+		expect(mr.finalsLog).toEqual([]);
+		await moving;
+		caption();
+		expect(mr.captionSegments).toEqual([]);
+		expect(mr.finalsLog).toEqual([]);
+		expect(mr.lastAttestedCcAt).toBe(0);
+		expect(mr.raisedHandSelf).toBe(false);
+	});
+
+	it('ignores device completions from the previous room after publishing in the child', async () => {
+		const mr = new MeetRoom('vp9');
+		const old = lastRoom!.localParticipant;
+		const pending = Promise.withResolvers<undefined>();
+		old.setMicrophoneEnabled.mockReturnValueOnce(pending.promise);
+		old.setCameraEnabled.mockReturnValueOnce(pending.promise);
+		old.setScreenShareEnabled.mockReturnValueOnce(pending.promise.catch(() => undefined));
+		old.getTrackPublication.mockReturnValue({ videoTrack: {} });
+		const blur = Promise.withResolvers<boolean>();
+		setBlur.mockReturnValueOnce(blur.promise);
+		const toggles = [mr.toggleMic(), mr.toggleCamera(), mr.toggleScreenShare(), mr.toggleBlur(true)];
+		await mr.moveTo('child');
+		pending.reject(new Error('Previous device closed'));
+		blur.resolve(true);
+		await Promise.all(toggles);
+		expect(lastRoom!.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(true);
+		expect(lastRoom!.localParticipant.setCameraEnabled).toHaveBeenCalledWith(true);
+		expect(mr.localMuted).toBe(false);
+		expect(mr.localCameraOff).toBe(false);
+		expect(mr.screenSharing).toBe(false);
+		expect(mr.blurEnabled).toBe(false);
+	});
+
+	it('retires the old roster before waiting for disconnect and ignores its retained callbacks after a move', async () => {
+		const mr = new MeetRoom('vp8');
+		const old = lastRoom!;
+		const pending = Promise.withResolvers<undefined>();
+		old.disconnect.mockReturnValueOnce(pending.promise);
+		old.remoteParticipants.set('u:2', { identity: 'u:2' });
+		old.emit('connected');
+		expect(mr.participants.map((p) => p.identity)).toEqual(['u:2']);
+		expect(mr.localParticipant).toBe(old.localParticipant);
+		const lateTrack = old.handlers.get('trackSubscribed')![0];
+		const lateRoster = old.handlers.get('participantConnected')![0];
+		const moving = mr.moveTo('synthetic-child');
+		expect(mr.mediaRevision).toBeNull();
+		expect(mr.participants).toHaveLength(0);
+		lateRoster();
+		expect(mr.participants).toHaveLength(0);
+		pending.resolve(undefined);
+		await moving;
+		const child = lastRoom!;
+		expect(mr.localParticipant).toBe(child.localParticipant);
+		child.remoteParticipants.set('u:3', { identity: 'u:3' });
+		child.emit('connected');
+		const revision = mr.mediaRevision;
+		const roster = mr.participants;
+		lateTrack();
+		lateRoster();
+		expect(mr.mediaRevision).toBe(revision);
+		expect(mr.participants).toBe(roster);
+		expect(roster.map((p) => p.identity)).toEqual(['u:3']);
+		child.emit('trackSubscribed');
+		expect(mr.mediaRevision).not.toBe(revision);
+	});
+
 	it('disconnects the old room, connects the new token, and preserves mute/camera/blur state across the gap', async () => {
 		vi.stubGlobal('location', { host: 'mail.example.com', protocol: 'https:' });
 		const mr = new MeetRoom('vp9');

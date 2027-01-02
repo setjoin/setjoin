@@ -52,6 +52,8 @@ fn marked(target: Target, kind: ReferenceKind, body: &str) -> String {
     format!(r#"<w:bookmarkStart w:id="{id}" w:name="{name}"/>{body}<w:bookmarkEnd w:id="{id}"/>"#)
 }
 
+const CAPTION_PROPERTIES: &str = r#"<w:pPr><w:pStyle w:val="Caption"/></w:pPr>"#;
+
 pub(super) fn caption_xml(c: &Caption) -> String {
     let mut object = run(&format!("{} ", c.label));
     let mut seq = if c.label.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
@@ -71,7 +73,7 @@ pub(super) fn caption_xml(c: &Caption) -> String {
     let number = marked(c.target, ReferenceKind::Object, &object);
     let text = marked(c.target, ReferenceKind::Text, &run(&c.text));
     let separator = run(": ");
-    format!(r#"<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr>{number}{separator}{text}</w:p>"#)
+    format!("<w:p>{CAPTION_PROPERTIES}{number}{separator}{text}</w:p>")
 }
 
 pub(super) fn reference_xml(target: Target, kind: ReferenceKind, value: &str) -> String {
@@ -126,7 +128,7 @@ fn read_reference(
             target,
             kind,
         },
-        value.parse().ok().filter(|&n| n > 0),
+        value.parse().ok(),
     ))
 }
 
@@ -571,8 +573,9 @@ impl Scan {
                 Replacement::Caption(i) => {
                     let c = &self.captions[i];
                     updated.push_str(&caption_xml(c));
+                    // Flow resolves inherited run visibility from the paragraph style.
                     plain.push_str(&format!(
-                        "<w:p>{}</w:p>",
+                        "<w:p>{CAPTION_PROPERTIES}{}</w:p>",
                         run(&format!("{}: {}", c.object(), c.text))
                     ));
                 }

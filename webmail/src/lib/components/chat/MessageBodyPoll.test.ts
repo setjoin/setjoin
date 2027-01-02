@@ -76,6 +76,34 @@ afterEach(() => {
 });
 
 describe('MessageBodyPoll', () => {
+	it.each(['77', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('rejects malformed poll ID %j before lookup', (pollId) => {
+		chatStore.pollResultsByPollId = { 77: results() };
+		render(MessageBodyPoll, { ...baseProps, canModerate: true, message: pollMsg({ payload: { pollId } }) });
+		expect(chatApi.pollResults).not.toHaveBeenCalled();
+		expect(screen.queryByLabelText('Tea')).toBeNull();
+		expect(screen.queryByText('Close poll')).toBeNull();
+	});
+
+	it('does not offer voting or closing with results for a different poll', () => {
+		chatStore.pollResultsByPollId = { 77: results({ pollId: 78, question: 'Other poll' }) };
+		render(MessageBodyPoll, { ...baseProps, canModerate: true, message: pollMsg() });
+		expect(screen.getByText('Pick one')).toBeTruthy();
+		expect(screen.queryByText('Other poll')).toBeNull();
+		expect(screen.queryByLabelText('Tea')).toBeNull();
+		expect(screen.queryByText('Close poll')).toBeNull();
+	});
+
+	it.each([0, -1, 1, 1.5, Number.MAX_SAFE_INTEGER + 1])('withholds poll actions for invalid or duplicate option ID %j', (optionId) => {
+		const [tea, coffee] = results().options;
+		chatStore.pollResultsByPollId = { 77: results({ options: [tea, { ...coffee, optionId }] }) };
+		render(MessageBodyPoll, { ...baseProps, canModerate: true, message: pollMsg() });
+		expect(screen.getByText('Pick one')).toBeTruthy();
+		expect(screen.queryByRole('radio')).toBeNull();
+		expect(screen.queryByText('Close poll')).toBeNull();
+		expect(chatApi.votePoll).not.toHaveBeenCalled();
+		expect(chatApi.closePoll).not.toHaveBeenCalled();
+	});
+
 	it('loads results on render and renders question/options as an accessible radiogroup with tallies', async () => {
 		vi.mocked(chatApi.pollResults).mockResolvedValue(results());
 		render(MessageBodyPoll, { ...baseProps, message: pollMsg() });
@@ -90,6 +118,18 @@ describe('MessageBodyPoll', () => {
 		expect(screen.getAllByText(/vote/).length).toBe(2);
 	});
 
+	it('binds options without non-reactive property warnings when results arrive', async () => {
+		vi.mocked(chatApi.pollResults).mockResolvedValueOnce(results());
+		const warn = vi.spyOn(console, 'warn');
+		try {
+			render(MessageBodyPoll, { ...baseProps, message: pollMsg() });
+			expect(await screen.findAllByRole('radio')).toHaveLength(2);
+			expect(warn.mock.calls.flat()).not.toContainEqual(expect.stringContaining('binding_property_non_reactive'));
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it('voting calls chatApi.votePoll then reloads results', async () => {
 		vi.mocked(chatApi.pollResults).mockResolvedValue(results());
 		vi.mocked(chatApi.votePoll).mockResolvedValue(undefined);
@@ -100,15 +140,51 @@ describe('MessageBodyPoll', () => {
 		await waitFor(() => expect(chatApi.pollResults).toHaveBeenCalledTimes(2));
 	});
 
-	// [UX #7/#14, whole-pipeline review] both used to fail silently/unhandled.
-	it('a rejected votePoll toasts instead of failing silently', async () => {
-		vi.mocked(chatApi.pollResults).mockResolvedValue(results());
+	it('keeps timeline and thread radio groups independent but locks both through the vote refresh', async () => {
+		chatStore.selfUserId = 1;
+		chatStore.pollResultsByPollId = { 77: results() };
+		const refresh = Promise.withResolvers<ChatPollResults>();
+		vi.mocked(chatApi.votePoll).mockResolvedValueOnce(undefined);
+		vi.mocked(chatApi.pollResults).mockReturnValueOnce(refresh.promise);
+		render(MessageBodyPoll, { ...baseProps, message: pollMsg(), canModerate: true });
+		render(MessageBodyPoll, { ...baseProps, message: pollMsg(), canModerate: true });
+		const teas = screen.getAllByLabelText('Tea');
+		const coffees = screen.getAllByLabelText('Coffee');
+		const close = screen.getAllByText('Close poll');
+		expect(teas).toHaveLength(2);
+		for (const tea of teas) expect(tea).toBeChecked();
+		await fireEvent.click(teas[0]);
+		expect(chatApi.votePoll).not.toHaveBeenCalled();
+		await fireEvent.click(coffees[0]);
+		await waitFor(() => expect(chatApi.pollResults).toHaveBeenCalledWith(77));
+		for (const control of [...teas, ...coffees, ...close]) expect(control).toBeDisabled();
+		await fireEvent.click(coffees[1]);
+		await fireEvent.click(close[1]);
+		expect(chatApi.votePoll).toHaveBeenCalledTimes(1);
+		expect(chatApi.closePoll).not.toHaveBeenCalled();
+		refresh.resolve(results({ options: [
+			{ optionId: 1, ordinal: 0, label: 'Tea', count: 1, voters: [2] },
+			{ optionId: 2, ordinal: 1, label: 'Coffee', count: 1, voters: [1] },
+		] }));
+		await waitFor(() => expect(close[1]).toBeEnabled());
+		for (const coffee of coffees) expect(coffee).toBeChecked();
+		for (const tea of teas) expect(tea).not.toBeChecked();
+	});
+
+	it.each([false, true])('a rejected vote restores the confirmed selection and allows retry (multi=%s)', async (multi) => {
+		chatStore.selfUserId = 1;
+		vi.mocked(chatApi.pollResults).mockResolvedValue(results({ multi }));
 		vi.mocked(chatApi.votePoll).mockRejectedValue(chatError('BZ161', 'access denied'));
 		render(MessageBodyPoll, { ...baseProps, message: pollMsg() });
-		await waitFor(() => expect(screen.getByLabelText('Coffee')).toBeTruthy());
-		await fireEvent.click(screen.getByLabelText('Coffee'));
+		const coffee = await screen.findByLabelText('Coffee');
+		await fireEvent.click(coffee);
 		await waitFor(() => expect(toasts.at(-1)?.message).toBe('access denied'));
 		expect(toasts.at(-1)?.variant).toBe('danger');
+		expect(screen.getByLabelText('Tea')).toBeChecked();
+		expect(coffee).not.toBeChecked();
+		expect(coffee).toBeEnabled();
+		await fireEvent.click(coffee);
+		expect(chatApi.votePoll).toHaveBeenCalledTimes(2);
 		clearToasts();
 	});
 

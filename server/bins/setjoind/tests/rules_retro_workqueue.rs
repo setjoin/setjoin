@@ -1168,18 +1168,29 @@ async fn cross_owner_transfer_vs_personal_create_respects_99_rule_cap_and_no_dea
     }
 }
 
+struct RetryCase<'a> {
+    mb_high: i64,
+    mb_low: i64,
+    rule_id: i64,
+    sql: &'a str,
+    uid: i64,
+}
+
 async fn assert_retry_releases_high_lock_and_holds_low_lock(
     owner: &Client,
     locker: &mut Client,
     contender: &mut Client,
     probe: &Client,
     contender_pid: i32,
-    mb_high: i64,
-    mb_low: i64,
-    rule_id: i64,
-    sql: &str,
-    uid: i64,
+    case: RetryCase<'_>,
 ) -> Result<(), BoxError> {
+    let RetryCase {
+        mb_high,
+        mb_low,
+        rule_id,
+        sql,
+        uid,
+    } = case;
     let lock_tx = locker.transaction().await?;
     lock_tx
         .query_one(
@@ -1307,11 +1318,13 @@ async fn scope_change_retry_releases_stale_locks_and_converges_without_deadlock(
             &mut contender,
             &probe,
             contender_pid,
-            mb_high,
-            mb_low,
-            upd_rule,
-            "SELECT public.rule_config_update($1, $2, NULL, 'Retried Rename', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
-            a.user,
+            RetryCase {
+                mb_high,
+                mb_low,
+                rule_id: upd_rule,
+                sql: "SELECT public.rule_config_update($1, $2, NULL, 'Retried Rename', NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+                uid: a.user,
+            },
         )
         .await?;
         let updated_row = owner
@@ -1335,11 +1348,13 @@ async fn scope_change_retry_releases_stale_locks_and_converges_without_deadlock(
             &mut contender,
             &probe,
             contender_pid,
-            mb_high,
-            mb_low,
-            del_rule,
-            "SELECT public.rule_config_delete($1, $2)",
-            a.user,
+            RetryCase {
+                mb_high,
+                mb_low,
+                rule_id: del_rule,
+                sql: "SELECT public.rule_config_delete($1, $2)",
+                uid: a.user,
+            },
         )
         .await?;
         let remaining: i64 = owner

@@ -1,7 +1,7 @@
 import type { Email, EmailAddress, Mailbox } from '$lib/types/jmap';
-import type { SearchFilter } from '$lib/stores/searchQuery';
+import { NO_MATCH_SENTINEL, type SearchFilter } from '$lib/stores/searchQuery';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
-import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
+import { isSystemLocation, isUserTag } from '$lib/stores/tagHelpers';
 import { composeSensitivity, type SensitivityChoice } from '$lib/mail/sensitivity';
 import { escapeHTML, sanitizeHTML } from '$lib/sanitize';
 
@@ -20,43 +20,71 @@ export function taskFromEmail(email: Pick<Email, 'id' | 'receivedAt' | 'subject'
 /** The Archive view id (A2). Archived mail = no location-group tag, not deleted. */
 export const ARCHIVE_VIEW: ViewId = 'archive';
 
-/**
- * Compute Reply-All recipients (A2): the original sender goes to To; every other
- * original to+cc recipient goes to Cc; the caller's own address is removed from
- * both. Case-insensitive on the self address and deduplicated.
- */
-export function replyAllRecipients(
+// Email/set accepts at most 1,000 recipients. Refuse an ambiguous projection
+// as a whole: a comma in one address must never create another recipient.
+const MAX_REPLY_RECIPIENTS = 1_000;
+
+/** Pass only a full Email/get projection. A list row omits Reply-To and Cc. */
+export function replyRecipients(
 	email: Email,
 	selfEmail: string,
+	aliases: readonly string[] = [],
+	all = false,
 ): { to: string[]; cc: string[] } {
-	const self = (selfEmail ?? '').toLowerCase();
-	const sender = email.from?.[0]?.email ?? '';
-	const to = sender ? [sender] : [];
-	const seen = new Set<string>([...to.map((a) => a.toLowerCase()), self]);
+	const empty = { to: [], cc: [] };
+	const seen = new Set([selfEmail.trim().toLowerCase()]);
+	for (const alias of aliases) {
+		if (typeof alias === 'string') seen.add(alias.trim().toLowerCase());
+	}
+	const to: string[] = [];
 	const cc: string[] = [];
-	for (const addr of [...(email.to ?? []), ...(email.cc ?? [])]) {
-		const e = addr.email;
-		if (!e) continue;
-		const key = e.toLowerCase();
-		if (seen.has(key)) continue;
-		seen.add(key);
-		cc.push(e);
+	let hasDestination = false;
+	function append(list: EmailAddress[] | undefined, target: string[]) {
+		if (list == null) return true;
+		if (!Array.isArray(list) || list.length > MAX_REPLY_RECIPIENTS) return false;
+		for (const addr of list) {
+			if (typeof addr?.email !== 'string' || addr.email.length > 998 || /[\r\n]/.test(addr.email)) return false;
+			const value = addr.email.trim();
+			if (!value) continue;
+			if (!/^[^@\s,;<>"]+@[^@\s,;<>"]+$/.test(value)) return false;
+			if (target === to) hasDestination = true;
+			const key = value.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			target.push(value);
+			if (to.length + cc.length > MAX_REPLY_RECIPIENTS) return false;
+		}
+		return true;
+	}
+	if (!append(email.replyTo, to) || (!hasDestination && !append(email.from, to))) return empty;
+	if (all) {
+		if (!append(email.to, cc) || !append(email.cc, cc)) return empty;
+		// On our own sent message, put the first other recipient in To.
+		if (hasDestination && !to.length && cc.length) to.push(cc.shift()!);
 	}
 	return { to, cc };
 }
 
-export function forwardPrefill(email: Email) {
+export function replyAllRecipients(email: Email, selfEmail: string, aliases?: readonly string[]) {
+	return replyRecipients(email, selfEmail, aliases, true);
+}
+
+function prefillBody(email: Email, action: 'forward' | 'resend') {
 	const sensitivity = composeSensitivity(email);
 	// Compose accepts HTML. Never seed restricted content, even if the user later changes the label.
 	let body = '';
 	if (sensitivity !== 'restricted') {
+		const preview = action === 'forward' ? email.preview : '';
 		body = (email.bodyHTML && sanitizeHTML(email.bodyHTML)) ||
-			escapeHTML(email.bodyText || email.preview || '').replace(/\r\n?|\n/g, '<br>');
+			escapeHTML(email.bodyText || preview || '').replace(/\r\n?|\n/g, '<br>');
 	}
+	return { body, sensitivity };
+}
+
+export function forwardPrefill(email: Email) {
 	return {
 		subject: 'Fwd: ' + (email.subject ?? ''),
-		body,
-		sensitivity,
+		...prefillBody(email, 'forward'),
 	};
 }
 
@@ -76,7 +104,6 @@ export function resendPrefill(email: Email): {
 	body: string;
 	sensitivity: SensitivityChoice;
 } {
-	const sensitivity = composeSensitivity(email);
 	const addrs = (list: EmailAddress[] | undefined): string =>
 		(list ?? []).map((a) => a.email).filter(Boolean).join(', ');
 	return {
@@ -84,8 +111,7 @@ export function resendPrefill(email: Email): {
 		cc: addrs(email.cc),
 		bcc: addrs(email.bcc),
 		subject: email.subject ?? '',
-		body: sensitivity === 'restricted' ? '' : email.bodyHTML ?? email.bodyText ?? '',
-		sensitivity,
+		...prefillBody(email, 'resend'),
 	};
 }
 
@@ -143,16 +169,15 @@ const SYSTEM_NAMES = new Set(['Snoozed', 'Scheduled', 'Muted', 'Other']);
  * Rules (mail-kit §3):
  * - inboxUnread = Inbox (role=inbox) unreadEmails count
  * - snoozedTotal = Snoozed (name='Snoozed') totalEmails (total, not unread)
- * - tagCounts[id] = totalEmails for each user-tag mailbox (no location role,
- *   not a system-named mailbox like Snoozed/Scheduled/Muted)
+ * - tagCounts[id] = totalEmails for each user label, excluding system tags.
  */
 export function computeCounts(mailboxes: Mailbox[]): MailCounts {
-	const inboxUnread = mailboxes.find((m) => m.role === 'inbox')?.unreadEmails ?? 0;
+	const inboxUnread = resolveViewMailbox('inbox', mailboxes)?.unreadEmails ?? 0;
 	const snoozedTotal = mailboxes.find((m) => m.name === 'Snoozed')?.totalEmails ?? 0;
 	const tagCounts: Record<string, number> = {};
 
 	for (const mb of mailboxes) {
-		if (mb.role && (LOCATION_ROLES as ReadonlyArray<string>).includes(mb.role)) continue;
+		if (!isUserTag(mb)) continue;
 		if (SYSTEM_NAMES.has(mb.name)) continue;
 		if (mb.totalEmails != null && mb.totalEmails > 0) {
 			tagCounts[mb.id] = mb.totalEmails;
@@ -182,13 +207,10 @@ export interface ThreadItem {
 export function resolveViewMailbox(view: ViewId, mailboxes: Mailbox[]): Mailbox | null {
 	switch (view) {
 		case 'inbox':
-			return mailboxes.find((m) => m.role === 'inbox') ?? null;
 		case 'sent':
-			return mailboxes.find((m) => m.role === 'sent') ?? null;
 		case 'drafts':
-			return mailboxes.find((m) => m.role === 'drafts') ?? null;
 		case 'trash':
-			return mailboxes.find((m) => m.role === 'trash') ?? null;
+			return mailboxes.find((m) => m.role === view && isSystemLocation(m)) ?? null;
 		case 'snoozed':
 			return mailboxes.find((m) => m.name === 'Snoozed') ?? null;
 		case 'scheduled':
@@ -212,9 +234,7 @@ export function resolveViewMailbox(view: ViewId, mailboxes: Mailbox[]): Mailbox 
  * All Mail instead of escaping its scope.
  */
 function isExplicitAllMailDestination(mailbox: Mailbox | undefined): boolean {
-	if (!mailbox?.role || !(LOCATION_ROLES as readonly string[]).includes(mailbox.role)) return false;
-	if (mailbox.role === 'archive') return false;
-	return !(mailbox.myRights?.mayRename === true || mailbox.myRights?.mayDelete === true);
+	return mailbox?.role !== 'archive' && isSystemLocation(mailbox);
 }
 
 /**
@@ -253,9 +273,9 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 		inArchive = true;
 	} else if (view === 'starred') {
 		starred = true;
-	} else {
-		const viewMb = resolveViewMailbox(view, mailboxes);
-		inMailbox = viewMb?.id;
+	} else if (view !== 'all') {
+		// A missing system folder must not turn a folder view into an unfiltered query.
+		inMailbox = resolveViewMailbox(view, mailboxes)?.id || NO_MATCH_SENTINEL;
 	}
 
 	const filter: Record<string, unknown> = {};

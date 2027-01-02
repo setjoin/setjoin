@@ -192,6 +192,62 @@ $$ LANGUAGE plpgsql;
 -- (#481). This serializes parent validation, reparenting and destruction
 -- without upgrading a shared mailbox lock after taking tag locks.
 
+-- Called after the mailbox lock, only for a non-null proposed parent.
+-- A create has no child id yet. For a move, exclude the edge being replaced
+-- and charge the entire moved subtree against the JMAP/FolderSync depth cap.
+CREATE OR REPLACE FUNCTION public.jmap_mailbox_parent_valid(
+  p_mailbox_id BIGINT,
+  p_parent_id  BIGINT,
+  p_child_id   BIGINT
+) RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_max_depth CONSTANT INT := 64; -- eas_folder_sync::MAX_DEPTH, top level is 1
+  v_parent_depth INT;
+BEGIN
+  -- Require a root. A missing or foreign hop, a repeated id, the child
+  -- itself or exhaustion of the depth budget all terminate short of one.
+  WITH RECURSIVE ancestors(parent_id, visited) AS (
+    SELECT t.parent_id, ARRAY[t.id]
+      FROM public.tags t
+     WHERE t.mailbox_id = p_mailbox_id AND t.id = p_parent_id
+       AND t.id IS DISTINCT FROM p_child_id
+    UNION ALL
+    SELECT t.parent_id, a.visited || t.id
+      FROM ancestors a JOIN public.tags t ON t.id = a.parent_id
+     WHERE t.mailbox_id = p_mailbox_id AND t.id IS DISTINCT FROM p_child_id
+       AND t.id <> ALL(a.visited) AND cardinality(a.visited) < v_max_depth - 1
+  )
+  SELECT cardinality(visited) INTO v_parent_depth FROM ancestors WHERE parent_id IS NULL;
+  IF NOT FOUND THEN
+    RETURN FALSE;
+  END IF;
+  IF p_child_id IS NULL THEN
+    RETURN TRUE;
+  END IF;
+
+  -- Each tag has a single parent. The only possible back edge in this
+  -- downward walk is the moved tag's old edge, which we must ignore.
+  RETURN NOT EXISTS (
+    WITH RECURSIVE subtree(id, depth) AS (
+      SELECT t.id, v_parent_depth + 1
+        FROM public.tags t
+       WHERE t.mailbox_id = p_mailbox_id AND t.id = p_child_id
+      UNION ALL
+      SELECT t.id, s.depth + 1
+        FROM subtree s JOIN public.tags t ON t.parent_id = s.id
+       WHERE t.mailbox_id = p_mailbox_id AND t.id <> p_child_id
+         AND s.depth <= v_max_depth
+    )
+    SELECT 1 FROM subtree WHERE depth > v_max_depth
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.jmap_mailbox_parent_valid(bigint,bigint,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_mailbox_parent_valid(bigint,bigint,bigint) TO setjoin_app, setjoin_worker;
+
 -- jmap_mailbox_set_create: create new user mailboxes (tags). A "mailbox" in this
 -- system is a TAG (a folder is a tag); creating one inserts a user tag
 -- (tag_type='user', imap_expose=TRUE) so it surfaces over IMAP + JMAP. System
@@ -249,11 +305,11 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- parentId, if given, must be an existing tag in the SAME mailbox (R3).
+      -- Check the entire chain even for a brand new leaf.
       v_parent_id := NULL;
       IF v_obj ? 'parentId' AND v_obj->>'parentId' IS NOT NULL THEN
         v_parent_id := (v_obj->>'parentId')::BIGINT;
-        IF NOT EXISTS (SELECT 1 FROM tags WHERE id = v_parent_id AND mailbox_id = p_mailbox_id) THEN
+        IF NOT public.jmap_mailbox_parent_valid(p_mailbox_id, v_parent_id, NULL) THEN
           v_notCreated := v_notCreated || jsonb_build_object(v_key,
             jsonb_build_object('type', 'invalidProperties',
               'properties', jsonb_build_array('parentId'),
@@ -409,13 +465,16 @@ DECLARE
   v_patch       JSONB;
   v_updated     JSONB := '[]'::JSONB;
   v_notUpdated  JSONB := '{}'::JSONB;
+  v_old_state   BIGINT;
   v_new_state   BIGINT;
   v_new_parent  BIGINT;
+  v_parent_patch BOOLEAN := FALSE;
 BEGIN
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  SELECT jmap_mailbox_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
   LOOP
+    v_parent_patch := v_parent_patch OR (v_patch ? 'parentId');
     BEGIN
       -- Prevent rename/reparent/recolor of system tags (Inbox/Sent/… carry product
       -- semantics + render with icons, not user hues — recolor is meaningless there).
@@ -426,26 +485,11 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- Validate parentId when the patch sets it. set_create only checks
-      -- same-mailbox existence (a fresh tag has no descendants); set_update must
-      -- ALSO reject self-parent and cycles, since reparenting an existing tag
-      -- under its own descendant would form a loop a recursive client tree-builder
-      -- could spin on. Without this, the bare COALESCE accepted ANY parentId value
-      -- (incl. a foreign mailbox's tag id).
+      -- An explicit null detaches the tag, including from a corrupt chain.
+      -- An absent parentId leaves the existing edge alone.
       IF v_patch ? 'parentId' AND v_patch->>'parentId' IS NOT NULL THEN
         v_new_parent := (v_patch->>'parentId')::BIGINT;
-        IF v_new_parent = v_id
-           OR NOT EXISTS (SELECT 1 FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id)
-           OR EXISTS (
-             WITH RECURSIVE anc(id, parent_id) AS (
-               SELECT id, parent_id FROM tags WHERE id = v_new_parent AND mailbox_id = p_mailbox_id
-               UNION ALL
-               SELECT t.id, t.parent_id FROM tags t
-                 JOIN anc ON t.id = anc.parent_id
-                WHERE t.mailbox_id = p_mailbox_id
-             )
-             SELECT 1 FROM anc WHERE id = v_id
-           ) THEN
+        IF NOT public.jmap_mailbox_parent_valid(p_mailbox_id, v_new_parent, v_id) THEN
           v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
             jsonb_build_object('type', 'invalidProperties',
               'properties', jsonb_build_array('parentId'),
@@ -478,16 +522,16 @@ BEGIN
     END;
   END LOOP;
 
-  -- Bump the mailbox/tag-level state and push on the canonical
-  -- 'tag:{mailbox_id}' channel (the channel the WS/IMAP consumers subscribe
-  -- to). The legacy 'mailbox:{id}' channel had NO subscriber, so Mailbox/set
-  -- (folder rename/reparent/subscribe) never reached the webmail. The push
-  -- payload carries 'state' so the consumer wakes and re-reads jmap_mailbox_state.
-  v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
+  -- A rejected move must leave the locked state and tag channel untouched.
+  -- Preserve the existing phase bump for batches without hierarchy edits.
+  v_new_state := v_old_state;
+  IF NOT v_parent_patch OR jsonb_array_length(v_updated) > 0 THEN
+    v_new_state := bump_mailbox_set_state(p_mailbox_id, 'mailbox_updated');
+  END IF;
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
-    'oldState', (v_new_state - 1)::TEXT,
+    'oldState', v_old_state::TEXT,
     'newState', v_new_state::TEXT,
     'updated', v_updated,
     'notUpdated', v_notUpdated
@@ -505,7 +549,7 @@ CREATE OR REPLACE FUNCTION jmap_mailbox_query(
   p_limit      INT   DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
-  v_state     BIGINT;
+  v_state     TEXT;
   v_total     BIGINT;
   v_ids       JSONB;
   v_where     TEXT := '';
@@ -517,7 +561,7 @@ BEGIN
   IF v_limit < 1 THEN v_limit := 1; END IF;
   IF v_limit > 256 THEN v_limit := 256; END IF;
 
-  SELECT jmap_mailbox_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
+  SELECT jmap_mailbox_state::TEXT INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
   IF v_state IS NULL THEN
     RAISE EXCEPTION 'Account not found'
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
@@ -526,7 +570,12 @@ BEGIN
   v_where := format('t.mailbox_id = %s', p_mailbox_id);
 
   IF p_filter IS NOT NULL THEN
-    IF p_filter ? 'parentId' AND p_filter->>'parentId' IS NOT NULL THEN
+    -- RFC 8621 §2.3: an explicit null selects roots. Omission allows all levels.
+    IF p_filter->'parentId' = 'null'::JSONB THEN
+      v_where := v_where || ' AND t.parent_id IS NULL';
+      -- Older versions returned descendants at this same mailbox counter.
+      v_state := 'root1-' || v_state;
+    ELSIF p_filter ? 'parentId' AND p_filter->>'parentId' IS NOT NULL THEN
       v_where := v_where || format(' AND t.parent_id = %s', (p_filter->>'parentId')::BIGINT);
     END IF;
     IF p_filter ? 'name' AND p_filter->>'name' IS NOT NULL THEN
@@ -572,7 +621,7 @@ BEGIN
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
-    'state', v_state::TEXT,
+    'state', v_state,
     'canCalculateChanges', true,
     'position', p_position,
     'total', v_total,
@@ -591,8 +640,12 @@ CREATE OR REPLACE FUNCTION jmap_mailbox_query_changes(
 DECLARE
   v_current_state BIGINT;
   v_since_state   BIGINT;
+  v_roots BOOLEAN := COALESCE(p_filter->'parentId' = 'null'::JSONB, FALSE);
+  v_query_state TEXT;
 BEGIN
-  v_since_state := p_since_query_state::BIGINT;
+  IF NOT v_roots THEN
+    v_since_state := p_since_query_state::BIGINT;
+  END IF;
 
   SELECT jmap_mailbox_state INTO v_current_state FROM mailboxes WHERE id = p_mailbox_id;
   IF v_current_state IS NULL THEN
@@ -600,13 +653,12 @@ BEGIN
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
   END IF;
 
-  -- BZ011 on any state mismatch: jmap_mailbox_set_destroy hard-DELETEs the tag
-  -- row with no tombstone, so a "removed" folder can never be enumerated once
-  -- state has advanced past it — the naive '[]' removed was always wrong for a
-  -- destroy. Byte-follow jmap_mailbox_changes' guard: equal state (no changes)
-  -- is the only case answerable correctly; any diff forces the client to
-  -- re-query from scratch instead of silently keeping a destroyed folder.
-  IF v_since_state != v_current_state THEN
+  -- No tombstones are available for a delta. Only the exact versioned
+  -- token proves a root listing used the corrected filter. Preserve numeric
+  -- comparison for every other query, including unfiltered mailbox scope.
+  v_query_state := CASE WHEN v_roots THEN 'root1-' ELSE '' END || v_current_state::TEXT;
+  IF (v_roots AND p_since_query_state IS DISTINCT FROM v_query_state)
+     OR (NOT v_roots AND v_since_state != v_current_state) THEN
     RAISE EXCEPTION 'Cannot calculate changes'
       USING ERRCODE = 'BZ011', HINT = '{"type":"cannotCalculateChanges"}';
   END IF;
@@ -614,7 +666,7 @@ BEGIN
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
     'oldQueryState', p_since_query_state,
-    'newQueryState', v_current_state::TEXT,
+    'newQueryState', v_query_state,
     'removed', '[]'::JSONB,
     'added', '[]'::JSONB
   );

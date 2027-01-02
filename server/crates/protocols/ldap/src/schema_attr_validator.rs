@@ -7,7 +7,7 @@ use crate::ad_schema_map::{
     MAX_SMTP_BYTES,
 };
 use crate::address_list_eval::MAX_LITERAL_BYTES;
-use crate::control_allowlist::MAX_OID_BYTES;
+use crate::control_allowlist::{numeric_oid, MAX_OID_BYTES};
 use crate::vlv_sort_plan::MAX_DN_BYTES;
 use ldap3_proto::proto::LdapPartialAttribute;
 use std::collections::BTreeSet;
@@ -177,12 +177,7 @@ pub fn validate_oid(oid: &str) -> Result<(), ValidationError> {
     let valid = if oid.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
         oid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     } else {
-        oid.contains('.')
-            && oid.split('.').all(|arc| {
-                !arc.is_empty()
-                    && (arc.len() == 1 || !arc.starts_with('0'))
-                    && arc.bytes().all(|b| b.is_ascii_digit())
-            })
+        numeric_oid(oid)
     };
     valid.then_some(()).ok_or(ValidationError::InvalidOid)
 }
@@ -318,6 +313,21 @@ mod tests {
             validate_attributes(&[attr("objectClass", &["person", "1.02"])]),
             Err(InvalidOid)
         );
+    }
+
+    #[test]
+    fn numeric_oids_require_valid_asn1_root_arcs() {
+        for oid in ["0.39", "1.39.40", "2.40", "2.999999999999999999999"] {
+            assert_eq!(validate_oid(oid), Ok(()), "{oid}");
+        }
+        for oid in ["3.0", "10.1", "0.40", "1.40.0", "1.256"] {
+            assert_eq!(validate_oid(oid), Err(InvalidOid), "{oid}");
+            assert_eq!(
+                validate_attributes(&[attr("objectClass", &[oid])]),
+                Err(InvalidOid)
+            );
+            assert_eq!(validate_dn(&format!("{oid}=Ada")), Err(InvalidDn));
+        }
     }
 
     #[test]

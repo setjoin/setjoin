@@ -1,4 +1,5 @@
 import { writable, get } from 'svelte/store';
+import { mailLoginGeneration } from '$lib/offline/mailLogin';
 import {
 	taskListGet,
 	taskListSet,
@@ -33,7 +34,8 @@ let resetRevision = 0;
 function isConfirmedListAccessLoss(err: unknown): boolean {
 	if (typeof err !== 'object' || err === null) return false;
 	const { status, jmapType } = err as { status?: unknown; jmapType?: unknown };
-	return status === 401 || status === 403 || jmapType === 'forbidden' || jmapType === 'notFound';
+	return status === 401 || status === 403 || jmapType === 'forbidden' || jmapType === 'notFound' ||
+		jmapType === 'accountNotFound';
 }
 
 export function reset(): void {
@@ -145,6 +147,7 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 }
 
 let viewLoadSeq = 0;
+mailLoginGeneration.subscribe(reset);
 
 /** Retire both active-view reads and independent per-list refreshes. */
 export function revokeTaskMailLinks(): void {
@@ -163,9 +166,10 @@ export async function loadActiveView(): Promise<void> {
 	listViewLoading.set(view.kind !== 'personal');
 	try {
 		if (view.kind === 'assigned') {
+			const revision = accessRevision;
 			const rows = await taskAssignedGet({ verify: true });
 			if (!current()) return;
-			assignedTasks.set(rows.filter((row) => !row.listId || !withdrawnListIds.has(row.listId)));
+			assignedTasks.set(rows.filter((row) => !row.listId || isListAccessCurrent(row.listId, revision)));
 			listLoadError.set(null);
 		} else if (view.kind === 'list') {
 			await fetchAndPublishListTasks(view.listId, current);
@@ -219,10 +223,7 @@ export async function deleteTaskList(listId: string): Promise<void> {
 	const revision = accessRevision;
 	await taskListSet(null, null, [listId], { verify: true });
 	if (owner !== resetRevision || !isListAccessCurrent(listId, revision)) return;
-	const v = get(activeView);
-	if (v.kind === 'list' && v.listId === listId) {
-		setActiveView({ kind: 'personal' });
-	}
+	withdrawTaskList(listId);
 	await loadLists();
 }
 
@@ -270,6 +271,9 @@ export async function refreshListTaskTarget(listId: string, isCurrent: () => boo
 	return fetchAndPublishListTasks(listId, isCurrent);
 }
 
+// A later edit can still hold a rejected optimistic row as its rollback target.
+const rejectedEdits = new WeakMap<AssignedTask, AssignedTask>();
+
 /** Optimistic status update with rollback on failure — the assigned-to-me
  *  view's only legal mutation. */
 export async function setAssignedStatus(taskId: string, status: string): Promise<void> {
@@ -280,8 +284,13 @@ export async function setAssignedStatus(taskId: string, status: string): Promise
 	try {
 		await taskAssignedSetStatus(taskId, status);
 	} catch (err) {
+		let rollback = prev;
+		for (let prior = rejectedEdits.get(prev); prior; prior = rejectedEdits.get(prior)) {
+			rollback = prior;
+		}
+		rejectedEdits.set(pending, rollback);
 		// A refresh, later edit or lost membership retires the optimistic row.
-		assignedTasks.update((rows) => rows.map((row) => row === pending ? prev : row));
+		assignedTasks.update((rows) => rows.map((row) => row === pending ? rollback : row));
 		throw err;
 	}
 }

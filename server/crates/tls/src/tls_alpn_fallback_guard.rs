@@ -67,7 +67,8 @@ pub struct Guard<'a> {
     binding: Binding,
     preference: HashMap<&'a [u8], usize>,
     min_wire_bytes: usize,
-    pinned: Option<&'a [u8]>,
+    // Some(None) pins the legacy protocol selected without ALPN.
+    pinned: Option<Option<&'a [u8]>>,
     terminal: Option<Error>,
     last_now: i64,
 }
@@ -129,7 +130,7 @@ impl<'a> Guard<'a> {
         let reason = match state {
             State::NoApplicationProtocol | State::Aborted => Error::Aborted,
             State::Downgraded => Error::Downgraded,
-            State::Negotiated(actual) if self.pinned.is_some() && actual != self.pinned => {
+            State::Negotiated(actual) if self.pinned.is_some_and(|pin| actual != pin) => {
                 Error::Downgraded
             }
             State::Retry | State::Negotiated(_) => return Ok(()),
@@ -156,6 +157,7 @@ impl<'a> Guard<'a> {
         if !(self.min_wire_bytes..=MAX_WIRE_BYTES).contains(&policy.max_wire_bytes)
             || self
                 .pinned
+                .flatten()
                 .is_some_and(|pin| extend_list(LIST_PREFIX, pin, policy.max_wire_bytes).is_none())
         {
             return Err(Error::InvalidPolicy);
@@ -182,7 +184,7 @@ impl<'a> Guard<'a> {
             State::Downgraded => return Err(Error::Downgraded),
             State::NoApplicationProtocol | State::Aborted => return Err(Error::Aborted),
         };
-        self.pinned = selected;
+        self.pinned = Some(selected);
         self.last_now = now;
         Ok(decision)
     }
@@ -193,7 +195,9 @@ impl<'a> Guard<'a> {
         offered: Option<&[&[u8]]>,
     ) -> Result<Option<&'a [u8]>, Error> {
         let Some(tokens) = offered else {
-            return if self.pinned.is_none() && matches!(policy.requirement, Requirement::Optional) {
+            return if self.pinned.flatten().is_none()
+                && matches!(policy.requirement, Requirement::Optional)
+            {
                 Ok(None)
             } else {
                 Err(Error::Downgraded)
@@ -222,7 +226,11 @@ impl<'a> Guard<'a> {
                 selected = Some(protocol);
             }
         }
-        if selected.is_none() || (self.pinned.is_some() && selected != self.pinned) {
+        // ClientHello.extensions must also fit the two-byte type and two-byte length.
+        if bytes > MAX_WIRE_BYTES - 4 {
+            return Err(Error::Aborted);
+        }
+        if selected.is_none() || self.pinned.is_some_and(|pin| selected != pin) {
             return Err(Error::Downgraded);
         }
         Ok(selected)
@@ -436,6 +444,35 @@ mod tests {
     }
 
     #[test]
+    fn optional_absence_pins_the_legacy_protocol_across_attempts() {
+        let missing = State::Negotiated(None);
+        for (first, decision) in [
+            (State::Retry, Decision::Retry),
+            (missing, Decision::WithoutAlpn),
+        ] {
+            for later in [State::Retry, GOOD] {
+                let mut g = https();
+                assert_eq!(g.check(binding(), first, OPTIONAL, None, 0), Ok(decision));
+                assert_eq!(
+                    g.check(binding(), later, OPTIONAL, BOTH, 1),
+                    Err(Error::Downgraded)
+                );
+                assert_eq!(g.observe(binding(), missing), Err(Error::Downgraded));
+            }
+        }
+        let mut g = https();
+        assert_eq!(
+            g.check(binding(), State::Retry, OPTIONAL, None, 0),
+            Ok(Decision::Retry)
+        );
+        assert_eq!(
+            g.check(binding(), missing, OPTIONAL, None, 1),
+            Ok(Decision::WithoutAlpn)
+        );
+        assert_eq!(g.observe(binding(), GOOD), Err(Error::Downgraded));
+    }
+
+    #[test]
     fn exact_requirements_survive_retry_and_reconnection() {
         for (required, other) in [(H2, HTTP1), (b"imap", b"smtp"), (b"smtp", b"imap")] {
             let policy = Policy {
@@ -608,6 +645,21 @@ mod tests {
     }
 
     #[test]
+    fn client_hello_extensions_include_the_alpn_header() {
+        // 4 + 2 + 255 * (1 + 255) + (1 + 248) = 65535.
+        for (len, expected) in [(248, Ok(Decision::Retry)), (249, Err(Error::Aborted))] {
+            let mut names: Vec<_> = (0..255).map(|n| format!("{n:0255}")).collect();
+            names.push("x".repeat(len));
+            let list: Vec<_> = names.iter().map(String::as_bytes).collect();
+            let mut g = Guard::new(binding(), &list).unwrap();
+            assert_eq!(
+                g.check(binding(), State::Retry, REQUIRED, Some(&list), 0),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn extension_data_must_fit_the_tls_length_field() {
         // 2 + 255 * (1 + 255) + (1 + 252) = 65535.
         let mut names: Vec<_> = (0..255).map(|n| format!("{n:0255}")).collect();
@@ -616,8 +668,12 @@ mod tests {
             let list: Vec<_> = names.iter().map(String::as_bytes).collect();
             let mut g = Guard::new(binding(), &list).unwrap();
             assert_eq!(
-                g.check(binding(), State::Retry, REQUIRED, Some(&list), 0),
+                g.check(binding(), State::Retry, REQUIRED, Some(&list[..255]), 0),
                 Ok(Decision::Retry)
+            );
+            assert_eq!(
+                g.check(binding(), State::Retry, REQUIRED, Some(&list), 0),
+                Err(Error::Aborted)
             );
         }
         names.last_mut().unwrap().push('x');

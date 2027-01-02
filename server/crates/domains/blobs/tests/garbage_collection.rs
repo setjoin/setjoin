@@ -2,13 +2,13 @@
 use setjoin_blobs::{
     gc::{
         BlobGcConfigRow, BlobGcRunner, BlobGcStore, Deletion, GcMode, MarkResult, PurgeBatch,
-        PurgeOutcome,
+        PurgeOutcome, TickSummary,
     },
     retention::Config,
     store::{BlobDeleteOutcome, BoxFuture, ObjectStore},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -30,6 +30,9 @@ impl ObjectStore for Storage {
             }
             if key.ends_with("/refused") {
                 return Err("storage refused deletion".into());
+            }
+            if key.ends_with("/locked") {
+                return Err("Object Lock".into());
             }
             self.staged.lock().unwrap().remove(key);
             Ok(())
@@ -64,8 +67,11 @@ struct State {
     intent_uncertain: bool,
     stale: bool,
     lease_lost: AtomicBool,
+    cancel_on_mark: Option<CancellationToken>,
     cancel_on_delete: Option<CancellationToken>,
-    candidates: Vec<String>,
+    scanned: Arc<AtomicBool>,
+    resume: Vec<String>,
+    claims: BTreeMap<String, &'static str>,
     orphans: Vec<String>,
     extracted_text: Arc<Mutex<u64>>,
 }
@@ -83,6 +89,9 @@ impl BlobGcStore for State {
     }
     fn run_mark(&self, _: i32, _: i32, _: i32) -> BoxFuture<'_, Result<MarkResult, String>> {
         Box::pin(async {
+            if let Some(cancel) = &self.cancel_on_mark {
+                cancel.cancel();
+            }
             Ok(MarkResult {
                 marked_eligible: 1,
                 reactivated: 0,
@@ -95,20 +104,26 @@ impl BlobGcStore for State {
         _: i32,
     ) -> BoxFuture<'_, Result<PurgeBatch, String>> {
         Box::pin(async {
+            self.scanned.store(true, Ordering::Relaxed);
             Ok(PurgeBatch {
-                resume: self.candidates.clone(),
-                candidates: Vec::new(),
+                resume: self.resume.clone(),
+                candidates: self.claims.keys().cloned().collect(),
             })
         })
     }
     fn claim_purging<'a>(
         &'a self,
-        _: &'a str,
+        sha: &'a str,
         _: i32,
         _: i32,
         _: i32,
     ) -> BoxFuture<'a, Result<String, String>> {
-        Box::pin(async { Ok("skipped".into()) })
+        Box::pin(async move {
+            self.claims
+                .get(sha)
+                .map(|status| (*status).to_owned())
+                .ok_or_else(|| format!("unexpected claim for {sha}"))
+        })
     }
     fn purge_one<'a>(
         &'a self,
@@ -177,10 +192,12 @@ impl BlobGcStore for State {
 
 #[tokio::test]
 async fn failed_staging_keys_are_reported_after_independent_cleanup() {
+    let locked = "tmp/blob-upload/locked".to_owned();
     let refused = "tmp/blob-upload/refused".to_owned();
     let unknown = "tmp/blob-upload/unknown".to_owned();
     let store = Arc::new(Storage {
         staged: Mutex::new(BTreeSet::from([
+            locked.clone(),
             refused.clone(),
             unknown.clone(),
             "tmp/blob-upload/unused".to_owned(),
@@ -196,10 +213,10 @@ async fn failed_staging_keys_are_reported_after_independent_cleanup() {
     let error = runner.tick_with_mode(GcMode::Live).await.unwrap_err();
     assert_eq!(
         *store.staged.lock().unwrap(),
-        BTreeSet::from([refused, unknown])
+        BTreeSet::from([locked, refused, unknown])
     );
     assert_eq!(*extracted_text.lock().unwrap(), 0);
-    assert_eq!(error, "blob GC deferred 2 staging keys");
+    assert_eq!(error, "blob GC deferred 3 staging keys");
 }
 
 #[tokio::test]
@@ -233,6 +250,24 @@ async fn losing_the_lease_or_cancelling_during_staging_stops_remaining_cleanup()
             assert!(cancel.is_cancelled());
         }
     }
+}
+
+#[tokio::test]
+async fn a_stale_listing_entry_cannot_override_a_fresh_or_unknown_staging_age() {
+    let protected = BTreeSet::from([
+        "tmp/blob-upload/fresh".to_owned(),
+        "tmp/blob-upload/missing-date".to_owned(),
+    ]);
+    let mut staged = protected.clone();
+    staged.insert("tmp/blob-upload/unused".to_owned());
+    let store = Arc::new(Storage {
+        staged: Mutex::new(staged),
+        timeout: false,
+    });
+    let runner = BlobGcRunner::new(State::default(), store.clone()).with_worm_config(Config::Off);
+    let summary = runner.tick_with_mode(GcMode::Live).await.unwrap();
+    assert_eq!(summary.staging_swept, 1);
+    assert_eq!(*store.staged.lock().unwrap(), protected);
 }
 
 #[tokio::test]
@@ -273,11 +308,91 @@ async fn staging_must_outlive_an_uncertain_intent_check_and_a_stale_worker() {
 }
 
 #[tokio::test]
+async fn cancellation_before_or_during_mark_stops_the_next_gc_phase() {
+    for (mode, before_mark) in [
+        (GcMode::Shadow, true),
+        (GcMode::Live, true),
+        (GcMode::Live, false),
+    ] {
+        let cancel = CancellationToken::new();
+        if before_mark {
+            cancel.cancel();
+        }
+        let state = State {
+            cancel_on_mark: Some(cancel.clone()),
+            ..State::default()
+        };
+        let scanned = state.scanned.clone();
+        let runner = BlobGcRunner::new(state, Arc::new(Storage::default()))
+            .with_worm_config(Config::Off)
+            .with_cancel(cancel);
+        let summary = runner.tick_with_mode(mode).await.unwrap();
+        assert_eq!(summary.marked_eligible, u64::from(!before_mark));
+        assert!(summary.budget_exhausted);
+        assert!(!scanned.load(Ordering::Relaxed));
+    }
+}
+
+#[tokio::test]
+async fn shadow_only_marks_and_live_requires_a_purging_claim_for_new_deletes() {
+    let resumed = "a".repeat(64);
+    let claimed = "b".repeat(64);
+    let mut claims = BTreeMap::from([
+        ("c".repeat(64), "reactivated"),
+        ("d".repeat(64), "cooldown"),
+        ("e".repeat(64), "skipped"),
+        ("f".repeat(64), "missing"),
+        ("0".repeat(64), "unknown"),
+    ]);
+    let protected: BTreeSet<_> = claims.keys().cloned().collect();
+    claims.insert(claimed.clone(), "purging");
+    let scanned = Arc::new(AtomicBool::new(false));
+    let state = State {
+        scanned: scanned.clone(),
+        resume: vec![resumed.clone(), resumed.clone()],
+        claims,
+        ..State::default()
+    };
+    let mut keys = protected.clone();
+    keys.extend([resumed, claimed]);
+    let store = Arc::new(Storage {
+        staged: Mutex::new(keys.clone()),
+        timeout: false,
+    });
+    let runner = BlobGcRunner::new(state, store.clone()).with_worm_config(Config::Off);
+
+    let shadow = runner.tick_with_mode(GcMode::Shadow).await.unwrap();
+    assert!(!scanned.load(Ordering::Relaxed));
+    assert_eq!(
+        shadow,
+        TickSummary {
+            mode: Some(GcMode::Shadow),
+            marked_eligible: 1,
+            ..TickSummary::default()
+        }
+    );
+    assert_eq!(*store.staged.lock().unwrap(), keys);
+
+    let live = runner.tick_with_mode(GcMode::Live).await.unwrap();
+    assert!(scanned.load(Ordering::Relaxed));
+    assert_eq!(
+        live,
+        TickSummary {
+            mode: Some(GcMode::Live),
+            marked_eligible: 1,
+            purged: 2,
+            ..TickSummary::default()
+        }
+    );
+    assert_eq!(*store.staged.lock().unwrap(), protected);
+}
+
+#[tokio::test]
 async fn a_timed_out_purge_stays_retryable_and_the_breaker_defers_other_objects() {
     let keys = ["a".repeat(64), "b".repeat(64)];
     let queue: BTreeSet<_> = keys.iter().cloned().collect();
     let state = || State {
-        candidates: keys.to_vec(),
+        resume: keys.to_vec(),
         ..State::default()
     };
     let mut store = Arc::new(Storage {
@@ -311,6 +426,33 @@ async fn a_timed_out_purge_stays_retryable_and_the_breaker_defers_other_objects(
 }
 
 #[tokio::test]
+async fn final_purge_at_error_limit_stops_later_sweeps() {
+    let key = "a".repeat(64);
+    let extracted_text = Arc::new(Mutex::new(1));
+    let state = State {
+        resume: vec![key.clone()],
+        orphans: vec!["refused".into()],
+        extracted_text: extracted_text.clone(),
+        ..State::default()
+    };
+    let store = Arc::new(Storage {
+        staged: Mutex::new(BTreeSet::from([key.clone()])),
+        timeout: true,
+    });
+    let runner = BlobGcRunner::new(state, store.clone())
+        .with_worm_config(Config::Off)
+        .with_s3_delete_timeout(Duration::from_millis(20))
+        .with_max_consecutive_errors(1);
+
+    let summary = runner.tick_with_mode(GcMode::Live).await.unwrap();
+    assert!(summary.circuit_breaker_tripped);
+    assert_eq!(summary.s3_errors, 1);
+    assert_eq!(summary.purged, 0);
+    assert!(store.staged.lock().unwrap().contains(&key));
+    assert_eq!(*extracted_text.lock().unwrap(), 1);
+}
+
+#[tokio::test]
 async fn invalid_retention_rejects_live_cleanup_before_any_storage_effect() {
     let key = "a".repeat(64);
     let store = Arc::new(Storage {
@@ -320,13 +462,17 @@ async fn invalid_retention_rejects_live_cleanup_before_any_storage_effect() {
     for invalid in [
         Config::Invalid,
         Config::On(setjoin_blobs::retention::Worm {
-            mode: "GOVERNANCE".into(),
+            mode: "legal".into(),
+            days: 7,
+        }),
+        Config::On(setjoin_blobs::retention::Worm {
+            mode: "governance".into(),
             days: 0,
         }),
     ] {
         let runner = BlobGcRunner::new(
             State {
-                candidates: vec![key.clone()],
+                resume: vec![key.clone()],
                 ..State::default()
             },
             store.clone(),

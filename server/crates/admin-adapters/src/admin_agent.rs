@@ -17,6 +17,8 @@ use setjoin_agent::admin::{
     AdminAgentPolicySetRequest, AuditQueryFilter,
 };
 use setjoin_agent::AgentError;
+use setjoin_authz::principals::agent_audit::{AgentAuditAction, AgentAuditProof};
+use setjoin_authz::principals::TxFactory;
 use setjoin_authz::token::KeySource;
 use setjoin_pg::AppPool;
 
@@ -27,7 +29,7 @@ const MAX_ADMIN_BODY_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub struct AdminAgentRoute<K: KeySource + 'static> {
     pub exec: AppPool,
-    pub tx_factory: setjoin_authz::principals::TxFactory,
+    pub tx_factory: TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
 }
@@ -41,35 +43,41 @@ enum Action {
     RevokeClient,
     ListGrants,
     RevokeGrant(String),
-    QueryAudit,
-    ExportAudit,
+}
+
+enum Route {
+    Admin(Action),
+    Audit(AgentAuditAction),
 }
 
 fn strip_api(path: &str) -> &str {
     path.strip_prefix("/api").unwrap_or(path)
 }
 
-fn action(method: &Method, raw_path: &str) -> Option<Action> {
+fn route(method: &Method, raw_path: &str) -> Option<Route> {
     let path = strip_api(raw_path);
-    match (method, path) {
-        (&Method::GET, "/admin/agent/overview") => Some(Action::Overview),
-        (&Method::PUT, "/admin/agent/feature") => Some(Action::SetFeature),
-        (&Method::PUT, "/admin/agent/policy") => Some(Action::SetPolicy),
-        (&Method::POST, "/admin/agent/clients") => Some(Action::UpsertClient),
-        (&Method::POST, "/admin/agent/clients/revoke") => Some(Action::RevokeClient),
-        (&Method::GET, "/admin/agent/grants") => Some(Action::ListGrants),
-        (&Method::GET, "/admin/agent/audit") => Some(Action::QueryAudit),
-        (&Method::GET, "/admin/agent/audit/export") => Some(Action::ExportAudit),
+    let action = match (method, path) {
+        (&Method::GET, "/admin/agent/overview") => Action::Overview,
+        (&Method::PUT, "/admin/agent/feature") => Action::SetFeature,
+        (&Method::PUT, "/admin/agent/policy") => Action::SetPolicy,
+        (&Method::POST, "/admin/agent/clients") => Action::UpsertClient,
+        (&Method::POST, "/admin/agent/clients/revoke") => Action::RevokeClient,
+        (&Method::GET, "/admin/agent/grants") => Action::ListGrants,
+        (&Method::GET, "/admin/agent/audit") => return Some(Route::Audit(AgentAuditAction::Query)),
+        (&Method::GET, "/admin/agent/audit/export") => {
+            return Some(Route::Audit(AgentAuditAction::Export));
+        }
         (&Method::POST, p) => {
             let rest = p.strip_prefix("/admin/agent/grants/")?;
             let grant_id = rest.strip_suffix("/revoke")?;
             if grant_id.is_empty() || grant_id.contains('/') {
                 return None;
             }
-            Some(Action::RevokeGrant(grant_id.to_owned()))
+            Action::RevokeGrant(grant_id.to_owned())
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(Route::Admin(action))
 }
 
 fn required_perms(what: &Action) -> &'static [&'static str] {
@@ -81,8 +89,6 @@ fn required_perms(what: &Action) -> &'static [&'static str] {
         }
         Action::ListGrants => admin::GRANTS_READ_PERMS,
         Action::RevokeGrant(_) => admin::GRANT_REVOKE_PERMS,
-        Action::QueryAudit => admin::AUDIT_READ_PERMS,
-        Action::ExportAudit => admin::AUDIT_EXPORT_PERMS,
     }
 }
 
@@ -96,7 +102,7 @@ fn is_global_only_action(what: &Action) -> bool {
 fn header_reason(req: &Request<Body>) -> Option<String> {
     req.headers()
         .get("x-audit-reason")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
@@ -111,17 +117,14 @@ struct AdminQuery {
 }
 
 impl AdminQuery {
-    fn read(action: &Action, query: Option<&str>) -> Result<Self, ()> {
+    fn read(route: &Route, query: Option<&str>) -> Result<Self, ()> {
         let Some(raw) = query else {
             return Ok(Self::default());
         };
         let mut fields = setjoin_identity::issuance::form(raw.as_bytes()).map_err(|_| ())?;
         let mut parsed = Self::default();
         let filter = &mut parsed.filter;
-        if matches!(
-            action,
-            Action::ListGrants | Action::QueryAudit | Action::ExportAudit
-        ) {
+        if matches!(route, Route::Admin(Action::ListGrants) | Route::Audit(_)) {
             filter.query = fields.remove("q");
             filter.user_id = fields
                 .remove("userId")
@@ -139,10 +142,10 @@ impl AdminQuery {
                 .transpose()
                 .map_err(|_| ())?;
         }
-        if matches!(action, Action::ListGrants) {
+        if matches!(route, Route::Admin(Action::ListGrants)) {
             parsed.status = fields.remove("status");
         }
-        if matches!(action, Action::QueryAudit | Action::ExportAudit) {
+        if matches!(route, Route::Audit(_)) {
             filter.grant_id = fields.remove("grantId");
             filter.client_id = fields.remove("clientId");
             filter.tool = fields.remove("tool");
@@ -150,7 +153,7 @@ impl AdminQuery {
             filter.from = fields.remove("from");
             filter.to = fields.remove("to");
         }
-        if matches!(action, Action::ExportAudit) {
+        if matches!(route, Route::Audit(AgentAuditAction::Export)) {
             parsed.format = fields.remove("format");
             parsed.reason = fields.remove("reason");
         }
@@ -213,7 +216,7 @@ fn download_response(
     res
 }
 
-fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Body> {
+fn map_agent_error(err: AgentError, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
     match err {
         AgentError::InvalidArgument(msg) if msg == "reason_required" => {
             crate::compliance::problem(400, "reason_required", c, id)
@@ -222,9 +225,7 @@ fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Bo
         AgentError::FeatureDisabled => {
             crate::compliance::problem(403, "agent_access_disabled", c, id)
         }
-        AgentError::StepUpRequired { reason, .. } => {
-            crate::compliance::problem(403, &reason, c, id)
-        }
+        AgentError::StepUpRequired { .. } => crate::agent::rest_error(err, path, c, id),
         AgentError::Forbidden(msg) => crate::compliance::problem(403, &msg, c, id),
         AgentError::NotFound(msg) => crate::compliance::problem(404, &msg, c, id),
         AgentError::Conflict(msg) => crate::compliance::problem(409, &msg, c, id),
@@ -234,6 +235,47 @@ fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Bo
         AgentError::Unavailable(_) => {
             crate::compliance::problem(503, setjoin_agent::SERVICE_UNAVAILABLE_DETAIL, c, id)
         }
+    }
+}
+
+async fn audit_response(
+    factory: &TxFactory,
+    proof: &AgentAuditProof,
+    query: AdminQuery,
+    header_reason: Option<String>,
+    path: &str,
+    c: &RequestContext,
+    id: &str,
+) -> Response<Body> {
+    let format = query.format.as_deref().unwrap_or("json");
+    let csv = format.eq_ignore_ascii_case("csv");
+    if !csv && !format.eq_ignore_ascii_case("json") {
+        return crate::compliance::problem(400, "format must be json or csv", c, id);
+    }
+    let reason = query.reason.or(header_reason);
+    let res = match admin::query_audit(factory, proof, query.filter, reason.as_deref()).await {
+        Ok(res) => res,
+        Err(e) => return map_agent_error(e, path, c, id),
+    };
+    match proof.action() {
+        AgentAuditAction::Query => json_ok(&res, c, id),
+        AgentAuditAction::Export if csv => download_response(
+            admin::audit_entries_to_csv(&res.entries),
+            "text/csv; charset=utf-8",
+            "agent-audit-export.csv",
+            c,
+            id,
+        ),
+        AgentAuditAction::Export => match serde_json::to_string_pretty(&res) {
+            Ok(json) => download_response(
+                json,
+                "application/json; charset=utf-8",
+                "agent-audit-export.json",
+                c,
+                id,
+            ),
+            Err(_) => crate::compliance::problem(500, "serialization failed", c, id),
+        },
     }
 }
 
@@ -254,7 +296,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
     }
 
     fn matches(&self, req: &Request<Body>) -> bool {
-        action(req.method(), req.uri().path()).is_some()
+        route(req.method(), req.uri().path()).is_some()
     }
 
     fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
@@ -274,7 +316,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
             self.issuer.clone(),
         );
         Box::pin(async move {
-            let Some(what) = action(r.method(), r.uri().path()) else {
+            let Some(route) = route(r.method(), r.uri().path()) else {
                 return crate::compliance::problem(404, "not found", &c, "");
             };
 
@@ -302,8 +344,11 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
             };
 
             let go_path = strip_api(r.uri().path()).to_owned();
-            let wanted = required_perms(&what);
-            let Some(admin_principal) = admin_principal else {
+            let wanted = match &route {
+                Route::Admin(what) => required_perms(what),
+                Route::Audit(action) => action.permissions(),
+            };
+            let denied = async {
                 let _ = setjoin_admin_identity::console_denied(
                     &factory,
                     &user_principal,
@@ -312,7 +357,31 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     operation,
                 )
                 .await;
-                return crate::compliance::problem(403, "Forbidden", &c, &id);
+                crate::compliance::problem(403, "Forbidden", &c, &id)
+            };
+            let Some(admin_principal) = admin_principal else {
+                return denied.await;
+            };
+            let what = match &route {
+                Route::Audit(action) => {
+                    let Ok(proof) = admin_principal.require_agent_audit(*action) else {
+                        return denied.await;
+                    };
+                    let Ok(query) = AdminQuery::read(&route, r.uri().query()) else {
+                        return crate::compliance::problem(400, "invalid query", &c, &id);
+                    };
+                    return audit_response(
+                        &factory,
+                        &proof,
+                        query,
+                        header_reason(&r),
+                        &go_path,
+                        &c,
+                        &id,
+                    )
+                    .await;
+                }
+                Route::Admin(what) => what,
             };
 
             let proof_res = match what {
@@ -329,23 +398,16 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                         None => admin_principal.require_any_permission(admin::OVERVIEW_PERMS),
                     }
                 }
-                _ if is_global_only_action(&what) => {
+                _ if is_global_only_action(what) => {
                     admin_principal.require_global_permission(wanted)
                 }
                 _ => admin_principal.require_any_permission(wanted),
             };
             let Ok(admin_proof) = proof_res else {
-                let _ = setjoin_admin_identity::console_denied(
-                    &factory,
-                    &user_principal,
-                    &go_path,
-                    &wanted.join("|"),
-                    operation,
-                )
-                .await;
-                return crate::compliance::problem(403, "Forbidden", &c, &id);
+                return denied.await;
             };
 
+            let failure = |err| map_agent_error(err, &go_path, &c, &id);
             let granted_perms: Vec<String> = wanted
                 .iter()
                 .copied()
@@ -353,14 +415,14 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                 .map(str::to_owned)
                 .collect();
             let hdr_reason = header_reason(&r);
-            let Ok(query) = AdminQuery::read(&what, r.uri().query()) else {
+            let Ok(query) = AdminQuery::read(&route, r.uri().query()) else {
                 return crate::compliance::problem(400, "invalid query", &c, &id);
             };
 
             match what {
                 Action::Overview => match admin::overview(&factory, &admin_proof).await {
                     Ok(ov) => json_ok(&ov, &c, &id),
-                    Err(e) => map_agent_error(e, &c, &id),
+                    Err(e) => failure(e),
                 },
                 Action::SetFeature => {
                     let Ok(req) =
@@ -383,7 +445,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::SetPolicy => {
@@ -406,7 +468,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::UpsertClient => {
@@ -428,7 +490,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::RevokeClient => {
@@ -450,7 +512,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::ListGrants => {
@@ -468,7 +530,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
                 Action::RevokeGrant(grant_id) => {
@@ -480,7 +542,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                         &factory,
                         &admin_proof,
                         &granted_perms,
-                        &grant_id,
+                        grant_id,
                         reason.as_deref(),
                         Some(&ip),
                         operation,
@@ -488,79 +550,7 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     .await
                     {
                         Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
-                    }
-                }
-                Action::QueryAudit => {
-                    match admin::query_audit(
-                        &factory,
-                        &admin_proof,
-                        &granted_perms,
-                        &query.filter,
-                        Some(&ip),
-                        false,
-                        hdr_reason.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(res) => json_ok(&res, &c, &id),
-                        Err(e) => map_agent_error(e, &c, &id),
-                    }
-                }
-                Action::ExportAudit => {
-                    let format = query
-                        .format
-                        .unwrap_or_else(|| "json".into())
-                        .to_ascii_lowercase();
-                    if format != "json" && format != "csv" {
-                        return crate::compliance::problem(
-                            400,
-                            "format must be json or csv",
-                            &c,
-                            &id,
-                        );
-                    }
-                    let reason = query.reason.or(hdr_reason);
-                    match admin::query_audit(
-                        &factory,
-                        &admin_proof,
-                        &granted_perms,
-                        &query.filter,
-                        Some(&ip),
-                        true,
-                        reason.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(res) => {
-                            if format == "csv" {
-                                let csv = admin::audit_entries_to_csv(&res.entries);
-                                download_response(
-                                    csv,
-                                    "text/csv; charset=utf-8",
-                                    "agent-audit-export.csv",
-                                    &c,
-                                    &id,
-                                )
-                            } else {
-                                match serde_json::to_string_pretty(&res) {
-                                    Ok(json) => download_response(
-                                        json,
-                                        "application/json; charset=utf-8",
-                                        "agent-audit-export.json",
-                                        &c,
-                                        &id,
-                                    ),
-                                    Err(_) => crate::compliance::problem(
-                                        500,
-                                        "serialization failed",
-                                        &c,
-                                        &id,
-                                    ),
-                                }
-                            }
-                        }
-                        Err(e) => map_agent_error(e, &c, &id),
+                        Err(e) => failure(e),
                     }
                 }
             }
@@ -573,6 +563,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audit_reason_preserves_utf8_and_rejects_invalid_input() -> Result<(), crate::BoxError> {
+        for (bytes, expected) in [
+            (" révision ".as_bytes(), Some("révision")),
+            ("\u{2003}".as_bytes(), None),
+            (b"\xff".as_slice(), None),
+        ] {
+            let request = Request::builder()
+                .header(
+                    "x-audit-reason",
+                    hyper::header::HeaderValue::from_bytes(bytes)?,
+                )
+                .body(Default::default())?;
+            assert_eq!(header_reason(&request).as_deref(), expected);
+            assert_eq!(
+                crate::admin_identity::missing_audit_reason(request.headers()),
+                expected.is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admin_step_up_preserves_required_factors() -> Result<(), crate::BoxError> {
+        use crate::problems::response_projection::{context, REQUEST_ID};
+        use http_body_util::BodyExt;
+        use serde_json::{json, Value};
+
+        let path = "/admin/agent/policy";
+        let response = map_agent_error(
+            AgentError::StepUpRequired {
+                reason: "step_up_required".into(),
+                required_factors: json!(["password", "totp"]),
+            },
+            path,
+            &context(),
+            REQUEST_ID,
+        );
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+        assert_eq!(response.headers()["x-request-id"], REQUEST_ID);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        let problem: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(problem["type"], "reauth_required");
+        assert_eq!(problem["detail"], "step_up_required");
+        assert_eq!(problem["instance"], path);
+        assert_eq!(problem["required_factors"], json!(["password", "totp"]));
+        Ok(())
+    }
+
+    #[test]
     fn unknown_admin_commit_omits_the_lookup_header() {
         let ctx = RequestContext {
             identity: setjoin_http_adapters::ClientIdentity {
@@ -581,7 +621,12 @@ mod tests {
             },
         };
         let operation = setjoin_contracts::ids::OperationId([0x9d; 16]);
-        let response = map_agent_error(AgentError::UnknownOutcome(operation), &ctx, "admin-policy");
+        let response = map_agent_error(
+            AgentError::UnknownOutcome(operation),
+            "/admin/agent/policy",
+            &ctx,
+            "admin-policy",
+        );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!response.headers().contains_key("x-operation-id"));
         assert_eq!(response.headers()["x-request-id"], "admin-policy");

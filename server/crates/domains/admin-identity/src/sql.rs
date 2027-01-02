@@ -54,7 +54,8 @@ pub const USERS_FLAGS: SqlContract = SqlContract {
           (SELECT m.id FROM mailboxes m WHERE m.user_id=u.id AND m.is_primary ORDER BY m.id LIMIT 1) AS mailbox_id \
           FROM unnest($1::bigint[]) AS u(id) CROSS JOIN LATERAL admin_effective_authority(u.id) AS ea \
           CROSS JOIN (SELECT EXISTS(SELECT 1 FROM admin_role_assignments WHERE user_id=$2 AND role_group_id=1 \
-               AND (expires_at IS NULL OR expires_at > now())) AS is_super, a0.perms, a0.scope \
+               AND (expires_at IS NULL OR expires_at > now()) \
+               AND admin_assignment_active(eligible, activated_until)) AS is_super, a0.perms, a0.scope \
                FROM admin_effective_authority($2) AS a0) a",
     params: &[Type::INT8_ARRAY, Type::INT8],
     columns: &[
@@ -355,7 +356,7 @@ pub const IS_GUEST_ACCOUNT: SqlContract = SqlContract {
 pub const USER_IN_SCOPE: SqlContract = SqlContract {
     id: "admin_identity.user_in_scope",
     domain: "admin-identity",
-    sql: "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND ($2::bigint <= 0 OR domain_id = $2))",
+    sql: "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND ($2::bigint = 0 OR domain_id = $2))",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::AdminRead,
@@ -562,7 +563,7 @@ pub const ROLES_LIST: SqlContract = SqlContract {
         "rg.id, rg.name, rg.description, rg.permissions, rg.domain_scope, rg.is_builtin, \
          COALESCE((SELECT COUNT(*) FROM admin_role_assignments WHERE role_group_id = rg.id), 0)::bigint, \
          rg.created_at::TEXT, rg.updated_at::TEXT",
-        " FROM admin_role_groups rg WHERE ($1::bigint <= 0 OR rg.domain_scope = $1::bigint) \
+        " FROM admin_role_groups rg WHERE ($1::bigint = 0 OR rg.domain_scope = $1::bigint) \
          ORDER BY rg.is_builtin DESC, rg.name ASC"
     ),
     params: &[Type::INT8],
@@ -590,7 +591,7 @@ pub const ROLE_GET: SqlContract = SqlContract {
         "rg.id, rg.name, rg.description, rg.permissions, rg.domain_scope, rg.is_builtin, \
          COALESCE((SELECT COUNT(*) FROM admin_role_assignments WHERE role_group_id = rg.id), 0)::bigint, \
          rg.created_at::TEXT, rg.updated_at::TEXT",
-        " FROM admin_role_groups rg WHERE rg.id = $1 AND ($2::bigint <= 0 OR rg.domain_scope = $2::bigint)"
+        " FROM admin_role_groups rg WHERE rg.id = $1 AND ($2::bigint = 0 OR rg.domain_scope = $2::bigint)"
     ),
     params: &[Type::INT8, Type::INT8],
     columns: &[
@@ -625,11 +626,12 @@ pub const ROLE_MEMBERS: SqlContract = SqlContract {
           CROSS JOIN LATERAL admin_effective_authority(ra.user_id) AS ea \
           CROSS JOIN (SELECT EXISTS(SELECT 1 FROM admin_role_assignments \
                        WHERE user_id=$2::bigint AND role_group_id=1 \
-                       AND (expires_at IS NULL OR expires_at > now())) AS is_super, a0.perms, a0.scope \
+                       AND (expires_at IS NULL OR expires_at > now()) \
+                       AND admin_assignment_active(eligible, activated_until)) AS is_super, a0.perms, a0.scope \
                       FROM admin_effective_authority($2::bigint) AS a0) act \
           LEFT JOIN admin_scope_sets ss ON ra.scope_type='set' AND ss.id = ra.scope_id \
           WHERE ra.role_group_id = $1 \
-          AND ($3::bigint <= 0 OR EXISTS (SELECT 1 FROM admin_role_groups rg \
+          AND ($3::bigint = 0 OR EXISTS (SELECT 1 FROM admin_role_groups rg \
                               WHERE rg.id = ra.role_group_id AND rg.domain_scope = $3::bigint)) \
           ORDER BY u.email",
     params: &[Type::INT8, Type::INT8, Type::INT8],
@@ -700,10 +702,12 @@ pub const EFFECTIVE_SOURCES: SqlContract = SqlContract {
     id: "admin_identity.effective_sources",
     domain: "admin-identity",
     sql: "SELECT rg.id, rg.name, rg.permissions, COALESCE(ra.domain_override, rg.domain_scope) \
-          FROM admin_role_assignments ra JOIN admin_role_groups rg ON rg.id = ra.role_group_id \
-          WHERE ra.user_id = $1 AND (ra.expires_at IS NULL OR ra.expires_at > now()) \
+          FROM users u LEFT JOIN (admin_role_assignments ra JOIN admin_role_groups rg ON rg.id = ra.role_group_id) \
+          ON ra.user_id = u.id AND (ra.expires_at IS NULL OR ra.expires_at > now()) \
+             AND admin_assignment_active(ra.eligible, ra.activated_until) \
+          WHERE u.id = $1 AND ($2::bigint = 0 OR u.domain_id = $2) \
           ORDER BY rg.name",
-    params: &[Type::INT8],
+    params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::named("name", Type::TEXT),
@@ -898,7 +902,7 @@ pub const ACCESS_REVIEWS_LIST: SqlContract = SqlContract {
           JOIN users u ON u.id = c.created_by \
           LEFT JOIN users cu ON cu.id = c.closed_by \
           LEFT JOIN access_review_items i ON i.campaign_id = c.id \
-          WHERE $1 <= 0 OR c.domain_scope = $1 \
+          WHERE $1 = 0 OR c.domain_scope = $1 \
           GROUP BY c.id, u.email, cu.email \
           ORDER BY (c.status='open') DESC, c.created_at DESC",
     params: &[Type::INT8],
@@ -925,7 +929,7 @@ pub const ACCESS_REVIEW_GET: SqlContract = SqlContract {
           FROM access_review_campaigns c \
           JOIN users u ON u.id = c.created_by \
           LEFT JOIN users cu ON cu.id = c.closed_by \
-          WHERE c.id = $1 AND ($2 <= 0 OR c.domain_scope = $2)",
+          WHERE c.id = $1 AND ($2 = 0 OR c.domain_scope = $2)",
     params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
@@ -1144,6 +1148,24 @@ pub const SCOPE_SET_CREATE: SqlContract = SqlContract {
     sql: "SELECT rust_admin_scope_set_create($1,$2,$3,$4,$5)",
     params: &[Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const SCOPE_SET_CREATE_WITH_MEMBERS: SqlContract = SqlContract {
+    id: "admin_identity.scope_set_create_with_members",
+    domain: "admin-identity",
+    sql: "SELECT rust_admin_scope_set_create_with_members($1,$2,$3,$4,$5::text::jsonb,$6)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
@@ -1933,7 +1955,7 @@ pub const IDV2_GROUP_MAPPINGS_SAML: SqlContract = SqlContract {
 pub const IDV2_GROUP_MAPPINGS_OIDC: SqlContract = SqlContract {
     id: "admin_identity.idv2_group_mappings_oidc",
     domain: "admin-identity",
-    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'oidc_provider_%_config'",
+    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'oidc!_provider!_%!_config' ESCAPE '!'",
     params: &[],
     columns: &[
         ColumnSpec::named("key", Type::TEXT),
@@ -2049,11 +2071,12 @@ pub const IDV2_INVENTORY_PROTECTED: SqlContract = SqlContract {
 pub const IDV2_INVENTORY_SECRETS: SqlContract = SqlContract {
     id: "admin_identity.idv2_inventory_secrets",
     domain: "admin-identity",
-    sql: "SELECT * FROM (WITH secret_rows AS (SELECT CASE WHEN key LIKE 'ad_sync_%' THEN 'ad' WHEN key LIKE 'ldap_sync_%' THEN 'ldap' END AS connector, \
+    sql: "SELECT * FROM (WITH secret_rows AS (SELECT CASE WHEN starts_with(key, 'ad_sync_') THEN 'ad' WHEN starts_with(key, 'ldap_sync_') THEN 'ldap' END AS connector, \
           CASE WHEN value IS NULL OR value = 'null'::jsonb OR value = '\"\"'::jsonb THEN 'unset' \
-          WHEN jsonb_typeof(value) = 'object' AND value->>'format' = 'setjoin-config-secret' AND value->>'version' = '1' AND value ? 'ciphertext' THEN 'encrypted' \
+          WHEN jsonb_typeof(value) = 'object' AND value->>'format' = 'setjoin-config-secret' AND value->>'version' = '1' \
+          AND jsonb_typeof(value->'ciphertext') = 'string' AND value->>'ciphertext' ~ '[^[:space:]]' THEN 'encrypted' \
           ELSE 'attention_required' END AS state FROM public.system_config \
-          WHERE right(key, 4) = '_enc' AND (key LIKE 'ad_sync_%' OR key LIKE 'ldap_sync_%')), \
+          WHERE right(key, 4) = '_enc' AND (starts_with(key, 'ad_sync_') OR starts_with(key, 'ldap_sync_'))), \
           connector_states AS (SELECT connector, CASE WHEN bool_or(state = 'attention_required') THEN 'attention_required' \
           WHEN bool_or(state = 'encrypted') THEN 'encrypted' ELSE 'unset' END AS state FROM secret_rows GROUP BY connector) \
           SELECT COALESCE(max(state) FILTER (WHERE connector = 'ad'), 'unset'), COALESCE(max(state) FILTER (WHERE connector = 'ldap'), 'unset') FROM connector_states) q",
@@ -2804,6 +2827,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SCOPE_SET_GET_UNSCOPED,
     SCOPE_SET_MEMBERS,
     SCOPE_SET_CREATE,
+    SCOPE_SET_CREATE_WITH_MEMBERS,
     SCOPE_SET_UPDATE,
     SCOPE_SET_DELETE,
     SCOPE_SET_MEMBER_ADD,

@@ -1,6 +1,6 @@
 -- Frozen Go's PUT /admin/dengbao/sod-mode (admin.SodModeHandler.Set): turning ON runs
 -- admin_sod_precheck() and the dengbao.sod_mode flip in ONE transaction, and any violation
--- leaves the toggle untouched; turning OFF is unconditional; both write the core audit row
+-- leaves the toggle untouched; turning OFF skips the precheck; both write the core audit row
 -- inside that transaction. Go's multi-statement transaction as one reducer call.
 -- p_actor is the verified token's user. Returns {"violations":[...]} (nothing written) or
 -- {"enabled":bool}. The feature_toggles trigger raises config_changed as for any flip.
@@ -11,6 +11,14 @@ DECLARE
  v_violations jsonb;
  v_before boolean;
 BEGIN
+ IF NOT public.rls_caller_is_privileged()
+    AND (p_actor IS NULL OR NULLIF(current_setting('app.current_user_id', true), '')::bigint IS DISTINCT FROM p_actor) THEN
+     RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
+ END IF;
+ PERFORM public.admin_authority_fence();
+ IF public.admin_org_wide_grant(p_actor, ARRAY['security.write']) IS NOT TRUE THEN
+  RAISE EXCEPTION 'Organization-wide security.write grant required' USING ERRCODE = '42501';
+ END IF;
  PERFORM public.feature_registry_lock();
  SELECT enabled INTO v_before FROM public.feature_toggles WHERE key='dengbao.sod_mode' FOR UPDATE;
  IF p_enabled THEN

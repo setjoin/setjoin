@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
 	createExtensionApproval, extensionApprovalLabel,
 	type ExtensionManifest, type ExtensionPermission
@@ -20,7 +21,7 @@ function running() {
 	expect(gate.approveAdmin(owner, initial, manifest.permissions)).toBe(true);
 	const consent = gate.review!;
 	const session = gate.approveUser(owner, consent, manifest.permissions)!;
-	const signals = new Map<ExtensionPermission, AbortSignal>();
+	const signals = new SvelteMap<ExtensionPermission, AbortSignal>();
 	for (const scope of manifest.permissions) {
 		expect(session.run(context, scope, signal => signals.set(scope, signal))).toBe(true);
 	}
@@ -65,7 +66,20 @@ describe('self-hosted extension review', () => {
 		expect(use).toHaveBeenCalledTimes(1);
 	});
 
-	it('rejects ambiguous identities, unsafe sources and unrecognized scopes', () => {
+	it('does not substitute iterator results for the scopes selected at either decision', () => {
+		const gate = createExtensionApproval(owner, manifest);
+		const selected: ExtensionPermission[] = [read];
+		const iterator = vi.fn(() => [send].values());
+		Object.defineProperty(selected, Symbol.iterator, { value: iterator });
+		expect(gate.approveAdmin(owner, gate.review!, selected)).toBe(true);
+		expect(gate.review?.adminGrants).toEqual([read]);
+		const session = gate.approveUser(owner, gate.review!, selected)!;
+		expect(session.run(context, send, vi.fn())).toBe(false);
+		expect(session.run(context, read, vi.fn())).toBe(true);
+		expect(iterator).not.toHaveBeenCalled();
+	});
+
+	it('rejects ambiguous identities, invalid sources and unrecognized scopes', () => {
 		for (const patch of [{ orgId: '' }, { accountId: 'alice\n' }]) {
 			expect(() => createExtensionApproval({ ...owner, ...patch }, manifest)).toThrow(TypeError);
 		}
@@ -242,7 +256,7 @@ it('labels each review state and permission in English, Chinese and German', () 
 		'pendingAdmin', 'pendingUser', 'approved', 'denied', 'revoked', 'closed', read, write, send
 	] as const) {
 		const labels = (['en', 'zh', 'de'] as const).map(locale => extensionApprovalLabel(code, locale));
-		expect(new Set(labels).size).toBe(3);
+		expect(new SvelteSet(labels).size).toBe(3);
 		expect(labels[1]).toMatch(/\p{Script=Han}/u);
 	}
 	expect(extensionApprovalLabel('approved', 'en')).toBe('Approved for selected permissions');

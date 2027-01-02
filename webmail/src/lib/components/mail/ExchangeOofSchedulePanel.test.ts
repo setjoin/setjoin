@@ -297,6 +297,58 @@ describe('ExchangeOofSchedulePanel', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('does not restore an external audience withdrawn in place while editing', async () => {
+		const settings = { ...enabled };
+		const { onChange, rerender } = mountPanel(settings);
+		await input(internal(), 'New internal reply');
+		settings.externalAudience = 'None';
+		settings.externalReply = '';
+		await fireEvent.click(save());
+		expect(onChange).not.toHaveBeenCalled();
+		expect(screen.getByRole('status')).toHaveTextContent(/unavailable/);
+		expect(screen.queryByRole('form')).toBeNull();
+		await rerender({ settings: { ...settings } });
+		expect(audience()).toHaveValue('None');
+		expect(save()).toBeDisabled();
+	});
+
+	it('retires the original snapshot after the host confirms a change in place', async () => {
+		const settings: ExchangeOofSettings = { ...enabled, externalAudience: 'None', externalReply: '' };
+		const original = { ...settings };
+		const { onChange } = mountPanel(settings);
+		onChange.mockImplementationOnce(async change => { Object.assign(settings, change); });
+		await select(audience(), 'Known');
+		await input(external(), enabled.externalReply);
+		await fireEvent.click(save());
+		expect(settings).toEqual(enabled);
+		await input(internal(), 'New internal reply');
+		Object.assign(settings, original);
+		await fireEvent.click(save());
+		expect(onChange).toHaveBeenCalledOnce();
+		expect(screen.getByRole('status')).toHaveTextContent(/unavailable/);
+	});
+
+	it('keeps edits and the pending save when only the write callback changes', async () => {
+		const { onChange, rerender } = mountPanel(enabled);
+		const pending = Promise.withResolvers<void>();
+		const saveDraft = vi.fn<(change: ExchangeOofSettings) => Promise<void>>(() => pending.promise);
+		await input(internal(), 'Keep this draft');
+		await rerender({ onChange: saveDraft });
+		expect(internal()).toHaveValue('Keep this draft');
+		await fireEvent.click(save());
+		expect(saveDraft).toHaveBeenCalledExactlyOnceWith({ ...enabled, internalReply: 'Keep this draft' });
+		await rerender({ onChange });
+		expect(internal()).toBeDisabled();
+		expect(internal()).toHaveValue('Keep this draft');
+		await fireEvent.submit(screen.getByRole('form'));
+		expect(onChange).not.toHaveBeenCalled();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(internal()).toBeEnabled();
+		expect(save()).toBeDisabled();
+	});
+
 	it('isolates a replacement snapshot from a late callback failure', async () => {
 		const { onChange, rerender } = mountPanel(enabled);
 		const pending = Promise.withResolvers<void>();

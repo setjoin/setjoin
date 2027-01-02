@@ -164,6 +164,26 @@ async fn tls_client(addr: std::net::SocketAddr) -> tokio_rustls::client::TlsStre
         .unwrap()
 }
 #[tokio::test]
+async fn implicit_tls_replaces_a_previous_starttls_configuration() {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = Server::default()
+        .with_threat_gate(Arc::new(FixtureGate))
+        .with_starttls(tls_server())
+        .with_tls(tls_server());
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+    let mut socket = tokio::time::timeout(Duration::from_secs(5), tls_client(addr))
+        .await
+        .unwrap();
+    client::verify_ready(&mut socket).await;
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn tls_auth_requires_the_directory() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -258,6 +278,122 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
             let replies = directory_contract::replies(name, i, msg, extra);
             client::exchange(&mut socket, name, step, replies).await;
         }
+        if name == "people-cn-filter" {
+            owner
+                .batch_execute(
+                    "UPDATE users SET display_name='Robert Builder' WHERE id=9342012;
+                     UPDATE mailboxes SET display_name='Robert Builder'
+                     WHERE id=9342022 AND user_id=9342012",
+                )
+                .await
+                .unwrap();
+            directory_contract::people_cn_after_rename(&mut socket).await;
+        }
+        if name == "people-boolean-filter" {
+            directory_contract::domain_filters(&mut socket).await;
+        }
+        if matches!(
+            name,
+            "people" | "people-boolean-filter" | "people-all-attrs"
+        ) {
+            // Invalid rebinds clear the old session before credential verification.
+            let mut rebind = client::decode(&requests[0]);
+            let LdapOp::BindRequest(bind) = &mut rebind.op else {
+                panic!("expected Bind")
+            };
+            let expected = if name == "people" {
+                bind.cred = ldap3_proto::proto::LdapBindCred::Simple(String::new());
+                LdapResultCode::InappropriateAuthentication
+            } else if name == "people-all-attrs" {
+                bind.dn = "cn=alice,ou=People,dc=other,dc=test".into();
+                LdapResultCode::InvalidCredentials
+            } else {
+                bind.dn = r"cn=alice,ou=People,dc=ldap1,dc=test\2".into();
+                LdapResultCode::InvalidCredentials
+            };
+            rebind.msgid = 524;
+            client::send(&mut socket, rebind).await;
+            assert_eq!(
+                client::receive(&mut socket).await,
+                client::message(524, client::bind(expected))
+            );
+            let mut search = client::decode(&requests[1]);
+            search.msgid = 525;
+            client::send(&mut socket, search).await;
+            let denied = client::result(LdapResultCode::InsufficentAccessRights, "");
+            assert_eq!(
+                client::receive(&mut socket).await,
+                client::message(525, LdapOp::SearchResultDone(denied))
+            );
+        }
+        let target = match name {
+            "compare-true" => Some((9342022_i64, "bob-alias@ldap1.test")),
+            "groups-compare" => Some((9342031, "team@ldap1.test")),
+            "resources-compare" => Some((9342032, "room@ldap1.test")),
+            _ => None,
+        };
+        if let Some((mailbox, mail)) = target {
+            // Keep the original Bind across committed changes. Check hidden and
+            // disabled separately, then ensure visibility can be restored.
+            for (hidden, enabled, visible) in [
+                (false, true, true),
+                (true, true, false),
+                (false, false, false),
+                (false, true, true),
+            ] {
+                let changed = owner
+                    .execute(
+                        "UPDATE mailboxes SET hidden_from_gal=$2, enabled=$3 \
+                         WHERE id=$1 AND domain_id=9342001",
+                        &[&mailbox, &hidden, &enabled],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(changed, 1);
+                directory_contract::mailbox_visibility(
+                    &mut socket,
+                    client::decode(&requests[1]),
+                    mail,
+                    visible,
+                )
+                .await;
+            }
+        }
+        if matches!(name, "compare-true" | "contacts-compare") {
+            use LdapResultCode::{CompareTrue, InvalidAttributeSyntax, NoSuchAttribute};
+            let display = if name == "compare-true" {
+                "Bob"
+            } else {
+                "External"
+            };
+            let mut cases = vec![
+                ("unknown", display, NoSuchAttribute),
+                ("displayName", display, CompareTrue),
+                ("cn", "a\0b", InvalidAttributeSyntax),
+            ];
+            if name == "contacts-compare" {
+                cases.extend([
+                    ("telephoneNumber", "Example Inc", NoSuchAttribute),
+                    ("O", "Example Inc", CompareTrue),
+                    ("company", "example inc", CompareTrue),
+                ]);
+            }
+            for (attribute, value, code) in cases {
+                let mut message = client::decode(&requests[1]);
+                let LdapOp::CompareRequest(compare) = &mut message.op else {
+                    panic!("expected Compare")
+                };
+                compare.atype = attribute.into();
+                compare.val = value.as_bytes().to_vec();
+                message.msgid = 526;
+                client::send(&mut socket, message).await;
+                assert_eq!(
+                    client::receive(&mut socket).await,
+                    client::message(526, LdapOp::CompareResult(client::result(code, ""))),
+                    "{attribute}"
+                );
+            }
+        }
         if matches!(name, "compare-true" | "groups-compare") {
             let mut bad = client::decode(&requests[1]);
             bad.msgid = 527;
@@ -278,19 +414,33 @@ async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
             let LdapOp::SearchRequest(search) = &mut next.op else {
                 panic!("expected search")
             };
-            if name == "paged-offset" {
+            let expected = if name == "paged-offset" {
+                let mut abandon = client::decode(&requests[1]);
+                abandon.msgid = 529;
+                abandon.ctrl = vec![ldap3_proto::control::LdapControl::SimplePagedResults {
+                    size: 0,
+                    cookie: vec![1],
+                }];
+                client::send(&mut socket, abandon).await;
+                let refused = client::result(LdapResultCode::UnwillingToPerform, "");
+                assert_eq!(
+                    client::receive(&mut socket).await,
+                    client::message(529, LdapOp::SearchResultDone(refused))
+                );
                 // A larger page may not overrule the caller's size limit.
                 search.sizelimit = 1;
                 next.ctrl = vec![ldap3_proto::control::LdapControl::SimplePagedResults {
                     size: 50,
                     cookie: vec![],
                 }];
+                "size-limit"
             } else {
                 // An unknown attribute remains Undefined under NOT.
                 search.filter =
                     ldap3_proto::proto::LdapFilter::Not(Box::new(search.filter.clone()));
-            }
-            let replies = directory_contract::replies(name, 1, next.clone(), extra);
+                name
+            };
+            let replies = directory_contract::replies(expected, 1, next.clone(), extra);
             client::send(&mut socket, next).await;
             for reply in replies {
                 assert_eq!(
@@ -599,11 +749,26 @@ async fn connection_limit_backpressures_until_a_slot_is_released() {
 
 #[tokio::test]
 async fn disconnect_cancels_a_blocked_directory_query() {
+    blocked_directory_query(false).await;
+}
+
+#[tokio::test]
+async fn search_deadline_cancels_a_blocked_query_and_discards_buffered_entries() {
+    blocked_directory_query(true).await;
+}
+
+async fn blocked_directory_query(timed: bool) {
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let db =
-        Db::for_case("ldap-disconnect-cancel").expect("LDAP tests require disposable PostgreSQL");
+    let case = if timed {
+        "ldap-search-deadline"
+    } else {
+        "ldap-disconnect-cancel"
+    };
+    let db = Db::for_case(case).expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
+    // Poll outside the lock transaction so each read gets fresh activity data.
+    let observer = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
         .await
@@ -642,22 +807,48 @@ async fn disconnect_cancels_a_blocked_directory_query() {
         .batch_execute("BEGIN; LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    socket
-        .write_all(&unhex(session["steps"][1]["request"].as_str().unwrap()))
-        .await
-        .unwrap();
+    if timed {
+        // Buffer domain and OU matches before reaching the locked People view.
+        let mut message = client::decode(&session["steps"][1]);
+        message.msgid = 530;
+        let LdapOp::SearchRequest(search) = &mut message.op else {
+            panic!("expected Search")
+        };
+        search.base = "dc=ldap1,dc=test".into();
+        search.scope = ldap3_proto::proto::LdapSearchScope::Subtree;
+        search.filter = ldap3_proto::proto::LdapFilter::Present("objectClass".into());
+        search.timelimit = 1;
+        client::send(&mut socket, message).await;
+    } else {
+        socket
+            .write_all(&unhex(session["steps"][1]["request"].as_str().unwrap()))
+            .await
+            .unwrap();
+    }
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                   WHERE datname=current_database() AND application_name='gofree-ldap1-cancel'
+                   AND wait_event_type='Lock')";
     let mut observed = false;
     for _ in 0..100 {
-        observed=owner.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-ldap1-cancel' AND wait_event_type='Lock')",&[]).await.unwrap().get(0);
+        observed = observer.query_one(waiting, &[]).await.unwrap().get(0);
         if observed {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    drop(socket);
+    if timed {
+        let expired = client::result(LdapResultCode::TimeLimitExceeded, "");
+        assert_eq!(
+            client::receive(&mut socket).await,
+            client::message(530, LdapOp::SearchResultDone(expired))
+        );
+        client::verify_ready(&mut socket).await;
+    } else {
+        drop(socket);
+    }
     let mut cancelled = false;
     for _ in 0..100 {
-        let active:bool=owner.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-ldap1-cancel' AND wait_event_type='Lock')",&[]).await.unwrap().get(0);
+        let active: bool = observer.query_one(waiting, &[]).await.unwrap().get(0);
         if !active {
             cancelled = true;
             break;
@@ -674,7 +865,7 @@ async fn disconnect_cancels_a_blocked_directory_query() {
     assert!(observed, "test did not reach the blocked real query");
     assert!(
         cancelled,
-        "disconnect left the directory query waiting for its SQL deadline"
+        "{case} left the directory query waiting for its SQL deadline"
     );
 }
 #[tokio::test]
@@ -802,9 +993,23 @@ async fn cancel_rejects_invalid_requests_and_reports_missing_targets() {
 
 #[tokio::test]
 async fn cancel_stops_an_active_directory_query() {
+    stop_active_directory_query(false).await;
+}
+
+#[tokio::test]
+async fn abandon_stops_an_active_directory_query_without_a_reply() {
+    stop_active_directory_query(true).await;
+}
+
+async fn stop_active_directory_query(abandon: bool) {
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let db = Db::for_case("ldap-active-cancel").expect("LDAP tests require disposable PostgreSQL");
+    let case = if abandon {
+        "ldap-active-abandon"
+    } else {
+        "ldap-active-cancel"
+    };
+    let db = Db::for_case(case).expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -856,27 +1061,32 @@ async fn cancel_stops_an_active_directory_query() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    use tokio_util::codec::Encoder;
-    let request = ldap3_proto::proto::LdapMsg {
-        msgid: 2,
-        op: ldap3_proto::proto::LdapOp::ExtendedRequest(ldap3_proto::proto::LdapExtendedRequest {
+    if abandon {
+        client::send(&mut socket, client::message(2, LdapOp::AbandonRequest(1))).await;
+        // Bind drains earlier operations. Its reply must be the next message
+        // even while the directory table remains locked.
+        client::verify_ready(&mut socket).await;
+    } else {
+        let request = LdapOp::ExtendedRequest(ldap3_proto::proto::LdapExtendedRequest {
             name: "1.3.6.1.1.8".into(),
             value: Some(vec![0x30, 3, 2, 1, 1]),
-        }),
-        ctrl: vec![],
-    };
-    let mut bytes = bytes::BytesMut::new();
-    ldap3_proto::LdapCodec::default()
-        .encode(request, &mut bytes)
-        .unwrap();
-    socket.write_all(&bytes).await.unwrap();
-    let mut cancel_code = None;
-    for _ in 0..2 {
-        socket.read_exact(&mut response).await.unwrap();
-        if response[5] == 0x78 {
-            cancel_code = Some(response[9]);
-            break;
-        }
+        });
+        client::send(&mut socket, client::message(2, request)).await;
+        let mut replies = [
+            client::receive(&mut socket).await,
+            client::receive(&mut socket).await,
+        ];
+        replies.sort_by_key(|reply| reply.msgid);
+        assert_eq!(
+            replies,
+            [
+                client::message(
+                    1,
+                    LdapOp::SearchResultDone(client::result(LdapResultCode::Canceled, ""))
+                ),
+                client::message(2, client::extended(LdapResultCode::Success, "")),
+            ]
+        );
     }
 
     let mut cancelled = false;
@@ -895,15 +1105,10 @@ async fn cancel_stops_an_active_directory_query() {
         .batch_execute(include_str!("../oracle/cleanup.sql"))
         .await
         .unwrap();
-    assert_eq!(
-        cancel_code,
-        Some(118),
-        "Cancel must find the in-flight directory operation"
-    );
     assert!(observed, "test did not reach the blocked real query");
     assert!(
         cancelled,
-        "Cancel left the directory query waiting for its SQL deadline"
+        "{case} left the directory query waiting for its SQL deadline"
     );
 }
 #[tokio::test]
@@ -1049,6 +1254,7 @@ struct InterleavedBinds {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     failed: tokio::sync::Notify,
+    tarpit_post_auth: std::sync::atomic::AtomicBool,
 }
 impl setjoin_threat::ThreatGate for InterleavedBinds {
     fn intercept<'a>(
@@ -1078,7 +1284,18 @@ impl setjoin_threat::ThreatGate for InterleavedBinds {
         &'a self,
         _: &'a mut setjoin_threat::ConnectionMeta,
     ) -> futures_util::future::BoxFuture<'a, (setjoin_threat::ThreatAction, String)> {
-        Box::pin(async { (setjoin_threat::ThreatAction::Allow, String::new()) })
+        use setjoin_threat::ThreatAction;
+        Box::pin(async move {
+            let action = if self
+                .tarpit_post_auth
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                ThreatAction::Tarpitted
+            } else {
+                ThreatAction::Allow
+            };
+            (action, String::new())
+        })
     }
 }
 
@@ -1108,6 +1325,7 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
         entered: Default::default(),
         release: Default::default(),
         failed: Default::default(),
+        tarpit_post_auth: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1179,6 +1397,30 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
             "failed pipelined Bind left an authenticated principal: {:?}",
             reply.op
         );
+
+        // The same valid credentials now receive a non-Allow post-auth decision.
+        gate.tarpit_post_auth
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.release.notify_one();
+        let mut socket = socket.into_inner();
+        client::exchange(
+            &mut socket,
+            "post-auth tarpit",
+            &people["steps"][0],
+            vec![client::bind(LdapResultCode::InvalidCredentials)],
+        )
+        .await;
+        assert!(!gate
+            .tarpit_post_auth
+            .load(std::sync::atomic::Ordering::SeqCst));
+        let denied = client::result(LdapResultCode::InsufficentAccessRights, "");
+        client::exchange(
+            &mut socket,
+            "post-auth tarpit",
+            &people["steps"][1],
+            vec![LdapOp::SearchResultDone(denied)],
+        )
+        .await;
     })
     .catch_unwind()
     .await;
@@ -1190,6 +1432,32 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
         .unwrap();
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn listener_stops_on_true_or_channel_closure_only() {
+    use futures_util::FutureExt;
+
+    for (initial, close) in [(true, false), (false, false), (false, true)] {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server = Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate)));
+        let (stop, rx) = watch::channel(initial);
+        let serving = server.serve(listener, rx);
+        tokio::pin!(serving);
+        if !initial {
+            assert!(serving.as_mut().now_or_never().is_none());
+            stop.send(false).unwrap();
+            assert!(serving.as_mut().now_or_never().is_none());
+            if close {
+                drop(stop);
+            } else {
+                stop.send(true).unwrap();
+            }
+        }
+        assert!(matches!(serving.now_or_never(), Some(Ok(()))));
     }
 }
 
@@ -1272,6 +1540,7 @@ async fn disconnect_during_bind_releases_connection_admission() {
         entered: Default::default(),
         release: Default::default(),
         failed: Default::default(),
+        tarpit_post_auth: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1457,6 +1726,9 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
             ),
             "TOTP user app password must bind cleanly: {reply:?}"
         );
+        let mut socket = framed.into_inner();
+        directory_contract::guest_visibility(&mut socket).await;
+        client::verify_ready(&mut socket).await;
     })
     .catch_unwind()
     .await;
